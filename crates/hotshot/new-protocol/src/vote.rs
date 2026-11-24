@@ -22,6 +22,7 @@ use std::{
 pub(crate) use accumulate::{Cert, CheckedAccumulator};
 use alloy::primitives::U256;
 use committable::Committable;
+use hotshot_contract_adapter::light_client::derive_signed_state_digest;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
@@ -229,9 +230,14 @@ impl<T: NodeType> Tally<T> for EpochRootTally<T> {
         // their signatures, by the accumulator, so the certificate does
         // not need to be validated again.
         if self.state_cert.is_none() {
-            self.state_cert = self
-                .state
-                .accumulate(&bls_key, &state_vote, &self.membership);
+            let signed_state_digest = derive_signed_state_digest(
+                &state_vote.light_client_state,
+                &state_vote.next_stake_table_state,
+                &state_vote.auth_root,
+            );
+            self.state_cert =
+                self.state
+                    .accumulate(&bls_key, &state_vote, signed_state_digest, &self.membership);
         }
 
         let (Some(q), Some(s)) = (&self.quorum_cert, &self.state_cert) else {
@@ -767,7 +773,11 @@ pub struct VoteStats {
 mod tests {
     use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
+    use alloy::primitives::B256;
     use committable::Committable;
+    use hotshot_contract_adapter::light_client::{
+        derive_signed_state_digest, validate_light_client_state_update_certificate,
+    };
     use hotshot_example_types::{
         node_stake::{TestNodeStakes, gen_node_lists},
         node_types::TestTypes,
@@ -775,28 +785,35 @@ mod tests {
     use hotshot_types::{
         data::{EpochNumber, ViewNumber},
         epoch_membership::EpochMembership,
+        light_client::{CircuitField, LightClientState, StakeTableState, StateKeyPair},
         message::UpgradeLock,
-        signature_key::BLSPubKey,
+        signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::{
             Certificate1, SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3,
             TimeoutEvidence, UpgradeCertificate,
         },
         simple_vote::{
-            HasEpoch, LockView, QuorumData2, QuorumVote2, SimpleVote, TimeoutData2, TimeoutData3,
-            TimeoutVote2, UpgradeProposalData, VersionedVoteData, Vote2Data,
+            HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
+            TimeoutData2, TimeoutData3, TimeoutVote2, UpgradeProposalData, VersionedVoteData,
+            Vote2Data,
         },
         stake_table::StakeTableEntries,
-        traits::{node_implementation::NodeType, signature_key::SignatureKey},
+        traits::{
+            node_implementation::NodeType,
+            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey},
+        },
         vote::{Certificate, HasViewNumber, Vote, VoteAccumulator},
     };
     use tokio::{sync::mpsc, time::timeout};
     use versions::{NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION, Upgrade};
 
-    use super::{Ballot, Cert, SimpleTally, TimeoutTally, VoteCollector};
+    use super::{Ballot, Cert, EpochRootTally, SimpleTally, Tally, TimeoutTally, VoteCollector};
     use crate::{
         cert_verifier::verify_timeout3,
         helpers::{test_timeout_epoch_lock, test_upgrade_lock},
-        message::{CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote2},
+        message::{
+            CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote1, Vote2,
+        },
         tests::common::utils::{
             TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
             mock_membership,
@@ -2242,5 +2259,72 @@ mod tests {
         task.accumulate_vote(make_upgrade_vote(UPGRADE_THRESHOLD, view));
         let cert = timeout(CERT_TIMEOUT, task.next()).await.unwrap().unwrap();
         assert_eq!(cert.view_number(), view);
+    }
+
+    /// Build an epoch-root `Vote1` for `node_index`. With `digest`, the LCV3
+    /// signature is made over that digest instead of the one derived from the state.
+    fn make_epoch_root_vote1(
+        node_index: u64,
+        view: ViewNumber,
+        digest: Option<CircuitField>,
+    ) -> Vote1<TestTypes> {
+        let keys = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
+        let light_client_state = LightClientState {
+            view_number: *view,
+            block_height: 1,
+            block_comm_root: CircuitField::from(7u64),
+        };
+        let next_stake_table_state = StakeTableState::default();
+        let auth_root = B256::ZERO;
+        let signed_state_digest = digest.unwrap_or_else(|| {
+            derive_signed_state_digest(&light_client_state, &next_stake_table_state, &auth_root)
+        });
+        let state_vote = LightClientStateUpdateVote2::<TestTypes> {
+            epoch: EpochNumber::genesis(),
+            light_client_state,
+            next_stake_table_state,
+            signature: <SchnorrPubKey as LCV3StateSignatureKey>::sign_state(
+                keys.sign_key_ref(),
+                signed_state_digest,
+            )
+            .unwrap(),
+            v2_signature: <SchnorrPubKey as LCV2StateSignatureKey>::sign_state(
+                keys.sign_key_ref(),
+                &light_client_state,
+                &next_stake_table_state,
+            )
+            .unwrap(),
+            auth_root,
+            signed_state_digest,
+        };
+        Vote1 {
+            vote: make_quorum_vote(node_index, view, EpochNumber::genesis()),
+            state_vote: Some(state_vote),
+        }
+    }
+
+    /// A state vote whose digest does not match its state is not counted.
+    #[tokio::test]
+    async fn state_vote_digest_must_match_its_state() {
+        let view = ViewNumber::new(1);
+        let coordinator = mock_membership();
+        let membership = coordinator
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap();
+        let mut tally = EpochRootTally::<TestTypes>::new(membership, test_upgrade_lock());
+
+        let other_digest = CircuitField::from(12345u64);
+        let _ = tally.add(make_epoch_root_vote1(0, view, Some(other_digest)));
+        let (_, state_cert) = (1..=THRESHOLD)
+            .find_map(|i| tally.add(make_epoch_root_vote1(i, view, None)))
+            .expect("certificates form from the matching votes");
+
+        validate_light_client_state_update_certificate(
+            &state_cert,
+            &coordinator,
+            &test_upgrade_lock(),
+        )
+        .await
+        .unwrap();
     }
 }
