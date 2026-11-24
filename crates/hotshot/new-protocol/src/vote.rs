@@ -22,6 +22,7 @@ use std::{
 pub(crate) use accumulate::{Cert, CheckedAccumulator};
 use alloy::primitives::U256;
 use committable::Committable;
+use hotshot_contract_adapter::light_client::derive_signed_state_digest;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
@@ -227,9 +228,14 @@ impl<T: NodeType> Tally<T> for EpochRootTally<T> {
         // their signatures, by the accumulator, so the certificate does
         // not need to be validated again.
         if self.state_cert.is_none() {
-            self.state_cert = self
-                .state
-                .accumulate(&bls_key, &state_vote, &self.membership);
+            let signed_state_digest = derive_signed_state_digest(
+                &state_vote.light_client_state,
+                &state_vote.next_stake_table_state,
+                &state_vote.auth_root,
+            );
+            self.state_cert =
+                self.state
+                    .accumulate(&bls_key, &state_vote, signed_state_digest, &self.membership);
         }
 
         let (Some(q), Some(s)) = (&self.quorum_cert, &self.state_cert) else {
@@ -767,7 +773,9 @@ mod tests {
     use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
     use committable::Committable;
-    use hotshot_contract_adapter::light_client::derive_signed_state_digest;
+    use hotshot_contract_adapter::light_client::{
+        derive_signed_state_digest, validate_light_client_state_update_certificate,
+    };
     use hotshot_example_types::{
         node_stake::{TestNodeStakes, gen_node_lists},
         node_types::TestTypes,
@@ -775,7 +783,7 @@ mod tests {
     use hotshot_types::{
         data::{EpochNumber, ViewNumber},
         epoch_membership::EpochMembership,
-        light_client::{LightClientState, StakeTableState, StateKeyPair},
+        light_client::{CircuitField, LightClientState, StakeTableState, StateKeyPair},
         message::UpgradeLock,
         signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::{
@@ -931,6 +939,38 @@ mod tests {
                 &cert.next_stake_table_state,
             ));
         }
+    }
+
+    /// A state vote whose LCV3 signature covers a digest other than the one
+    /// derived from its state is not counted, so the certificate stays valid.
+    #[tokio::test]
+    async fn state_vote_digest_must_match_its_state() {
+        let coordinator = mock_membership();
+        let membership = coordinator
+            .membership_for_epoch(Some(EpochNumber::genesis()))
+            .unwrap();
+        let mut tally = EpochRootTally::new(membership, test_upgrade_lock());
+
+        let mut mismatched_vote = make_epoch_root_vote(0);
+        let state_vote = mismatched_vote.state_vote.as_mut().unwrap();
+        state_vote.signed_state_digest = CircuitField::from(12345u64);
+        state_vote.signature = <SchnorrPubKey as LCV3StateSignatureKey>::sign_state(
+            StateKeyPair::generate_from_seed_indexed([0; 32], 0).sign_key_ref(),
+            state_vote.signed_state_digest,
+        )
+        .unwrap();
+        let _ = tally.add(mismatched_vote);
+
+        let (_, state_cert) = (1..=THRESHOLD)
+            .find_map(|i| tally.add(make_epoch_root_vote(i)))
+            .expect("certificates form from the matching votes");
+        validate_light_client_state_update_certificate(
+            &state_cert,
+            &coordinator,
+            &test_upgrade_lock(),
+        )
+        .await
+        .unwrap();
     }
 
     /// Create a signed QuorumVote2 (used for Certificate1 accumulation).

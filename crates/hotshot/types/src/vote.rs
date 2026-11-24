@@ -22,7 +22,7 @@ use crate::{
     PeerConfig,
     data::ViewNumber,
     epoch_membership::EpochMembership,
-    light_client::{LightClientState, StakeTableState},
+    light_client::{CircuitField, LightClientState, StakeTableState},
     message::UpgradeLock,
     simple_certificate::{LightClientStateUpdateCertificateV2, Threshold},
     simple_vote::{LightClientStateUpdateVote2, VersionedVoteData, Voteable},
@@ -284,10 +284,13 @@ impl<TYPES: NodeType> LightClientStateUpdateVoteAccumulator<TYPES> {
     /// Add a vote to the total accumulated votes for the given epoch.
     /// Returns the accumulator or the certificate if we
     /// have accumulated enough votes to exceed the threshold for creating a certificate.
+    ///
+    /// `signed_state_digest` is derived from the vote's state, never taken from the vote.
     pub fn accumulate(
         &mut self,
         key: &TYPES::SignatureKey,
         vote: &LightClientStateUpdateVote2<TYPES>,
+        signed_state_digest: CircuitField,
         membership: &EpochMembership<TYPES>,
     ) -> Option<LightClientStateUpdateCertificateV2<TYPES>> {
         let epoch = membership.epoch()?;
@@ -310,7 +313,7 @@ impl<TYPES: NodeType> LightClientStateUpdateVoteAccumulator<TYPES> {
         if !<TYPES::StateSignatureKey as LCV3StateSignatureKey>::verify_state_sig(
             &state_ver_key,
             &vote.signature,
-            vote.signed_state_digest,
+            signed_state_digest,
         ) {
             error!("Invalid light client state update vote {vote:?}");
             return None;
