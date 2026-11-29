@@ -119,10 +119,3 @@ After a seed, the epochs below its window have no stored stake table. The `Stake
 ## Consensus upgrades
 
 Mechanism and configuration: `doc/upgrades.md`.
-
-1. `UpgradeProposal` broadcast several views before the upgrade
-2. Validators vote; enough votes form an `UpgradeCertificate`
-3. Certificate attached to subsequent `QuorumProposal`s until the network upgrades
-
-Configured in the genesis TOML, view-based (`start_proposing_view`, `stop_proposing_view`, `start_voting_view`,
-`stop_voting_view`) or time-based (same fields as Unix timestamps).
