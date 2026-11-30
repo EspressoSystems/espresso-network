@@ -3,14 +3,13 @@
 //! store. Storage instances are the only processes that reach the store's database and its object
 //! store; the API instances get and put through them. Any number of them can share one database.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow};
 use chain_store::{Backend, ChainStore, payloads::PayloadStore, postgres::PostgresBackend};
 use clap::Parser;
 use espresso_types::SeqTypes;
 use store_api::{LocalStore, server};
-use store_service::MIN_KEEP_HEIGHTS;
 use tokio::{net::TcpListener, task::JoinSet};
 use tonic::transport::{Server, server::TcpIncoming};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
@@ -29,10 +28,14 @@ struct Options {
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_DATABASE")]
     database: String,
 
-    /// How many of the newest heights to keep; older ones are pruned. Keeps everything if unset.
-    /// At least [`MIN_KEEP_HEIGHTS`].
-    #[arg(long, env = "ESPRESSO_STORE_SERVICE_KEEP_HEIGHTS")]
-    keep_heights: Option<u64>,
+    /// How long to keep heights and payloads, such as `30d` or `12h`; older ones are deleted, but
+    /// never the newest 1024 heights. Keeps everything if unset.
+    #[arg(
+        long,
+        env = "ESPRESSO_STORE_SERVICE_RETENTION",
+        value_parser = store_service::parse_retention
+    )]
+    retention: Option<Duration>,
 
     /// The address of the consensus node's API, to take a share of its decide log and of its
     /// payloads from. Without it the instance only serves the store. Needs `--payload-store`:
@@ -82,12 +85,6 @@ struct Options {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
     init_logging();
-    if let Some(keep) = options.keep_heights {
-        ensure!(
-            keep >= MIN_KEEP_HEIGHTS,
-            "--keep-heights must be at least {MIN_KEEP_HEIGHTS}, not {keep}"
-        );
-    }
     let backend: Arc<dyn Backend> = Arc::new(
         PostgresBackend::connect(&options.database)
             .await
@@ -100,13 +97,6 @@ async fn main() -> anyhow::Result<()> {
 
     // The service runs as long as all of its parts do.
     let mut tasks = JoinSet::new();
-    if let Some(keep) = options.keep_heights {
-        let backend = backend.clone();
-        tasks.spawn(async move {
-            store_service::prune(backend, keep).await;
-            anyhow!("pruning stopped")
-        });
-    }
     // The payloads of the decide log are staged; those the API instances write, as repair fills
     // them, are uploaded at once.
     let mut store = ChainStore::shared(backend.clone());
@@ -121,6 +111,13 @@ async fn main() -> anyhow::Result<()> {
         tasks.spawn(async move {
             uploader.run().await;
             anyhow!("the payload uploader stopped")
+        });
+    }
+    if let Some(retention) = options.retention {
+        let store = store.clone();
+        tasks.spawn(async move {
+            store_service::prune(store, retention).await;
+            anyhow!("pruning stopped")
         });
     }
     if let Some(consensus_api) = options.consensus_api {

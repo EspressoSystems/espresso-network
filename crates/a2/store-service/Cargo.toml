@@ -20,6 +20,7 @@ consensus-api      = { workspace = true }
 espresso-types     = { workspace = true }
 futures            = { workspace = true }
 hotshot-types      = { workspace = true }
+jiff               = { workspace = true }
 jf-advz            = { workspace = true }
 membership         = { workspace = true }
 thiserror          = { workspace = true }

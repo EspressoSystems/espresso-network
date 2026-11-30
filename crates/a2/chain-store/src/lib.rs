@@ -277,6 +277,10 @@ const FORMAT: u8 = 1;
 /// How many application table entries [`ChainStore::app_entries`] asks the backend for at a time.
 const APP_PAGE: usize = 1024;
 
+/// How far apart the clocks of the store's writers, its database and the chain's block times may
+/// be. [`ChainStore::prune`] keeps payloads that much longer than the heights that name them.
+const CLOCK_SKEW: Duration = Duration::from_secs(3600);
+
 /// A store over a [`Backend`]. Clones share the backend.
 #[derive(Clone)]
 pub struct ChainStore {
@@ -370,6 +374,9 @@ impl ChainStore {
             .payloads
             .as_ref()
             .context("this store keeps no payloads by commitment")?;
+        // Before the payload is written, so that an expiry of the same payload under way ends
+        // first, and a later one finds it in use.
+        self.backend.use_payload(commitment).await?;
         let info = PayloadInfo::of(&payload, ns_table);
         let kept = payload.clone();
         let staged = match &self.staging {
@@ -417,6 +424,8 @@ impl ChainStore {
         );
         let index =
             tokio::task::spawn_blocking(move || PayloadIndex::of(&payload, &ns_table)).await?;
+        // So that the index is not written after the payload expired, with nothing to delete it.
+        self.backend.use_payload(commitment).await?;
         payloads::put_index(self.backend.as_ref(), commitment, &index).await?;
         // A block with the payload may be stored already, without the index; see `put`.
         if let Some(height) = self.backend.height_of(Column::Payload, commitment).await? {
@@ -473,6 +482,12 @@ impl ChainStore {
         writes: Vec<AppWrite>,
     ) -> anyhow::Result<()> {
         let header = item.leaf.block_header();
+        if self.payloads.is_some() && parts.payload.is_none() {
+            // Before the store reads whether the payload is uploaded, so that the payload does
+            // not expire under the block; writing the payload records its use itself.
+            let commitment = header.payload_commitment().to_string();
+            self.backend.use_payload(&commitment).await?;
+        }
         let kept = self.externalize(header, parts).await?;
         self.backend
             .put_with(row(item)?, kept.encode(Some(header))?, writes)
@@ -833,6 +848,47 @@ impl ChainStore {
         self.backend.prune_below(height).await
     }
 
+    /// Forgets what is older than `retention`: the heights whose blocks are, but never the
+    /// newest `keep` heights, and, for a store whose payloads live in its object store, the
+    /// payloads last in use before both `retention` and the earliest height kept. Returns how
+    /// many payloads it deleted.
+    pub async fn prune(&self, retention: Duration, keep: u64) -> anyhow::Result<usize> {
+        let cutoff = unix_time().saturating_sub(retention.as_secs());
+        if let (Some(newest), Some(old)) = (
+            self.backend.newest().await?,
+            self.backend.height_before(cutoff).await?,
+        ) {
+            let below = (old + 1).min((newest + 1).saturating_sub(keep));
+            if below > self.backend.floor().await? {
+                self.backend.prune_below(below).await?;
+            }
+        }
+        let Some(payloads) = &self.payloads else {
+            return Ok(0);
+        };
+        // The payload of a kept height was in use when its block was written, which is after the
+        // block's time, and so after the time of the earliest kept block.
+        let oldest = self.backend.oldest_time().await?.unwrap_or(cutoff);
+        let before = cutoff.min(oldest).saturating_sub(CLOCK_SKEW.as_secs());
+        self.expire_payloads(payloads, before).await
+    }
+
+    /// Deletes the payloads last in use before `time`, also from the cache of recent payloads, so
+    /// that the store no longer counts them as served.
+    async fn expire_payloads(
+        &self,
+        payloads: &payloads::PayloadStore,
+        time: u64,
+    ) -> anyhow::Result<usize> {
+        let expired = payloads::expire(self.backend.as_ref(), payloads, time).await?;
+        if let Some(recent) = &self.recent {
+            for commitment in &expired {
+                recent.remove(commitment);
+            }
+        }
+        Ok(expired.len())
+    }
+
     /// Takes or renews the lease `name` for `holder` for `ttl`; see [`Backend::lease`].
     pub async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
         self.backend.lease(name, holder, ttl).await
@@ -857,6 +913,13 @@ impl ChainStore {
     }
 }
 
+/// Now, in seconds since the epoch.
+pub(crate) fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// `item` as its backend stores it.
 fn row(item: &Item) -> anyhow::Result<Row> {
     Ok(Row {
@@ -864,6 +927,7 @@ fn row(item: &Item) -> anyhow::Result<Row> {
         leaf: item.leaf.commit().to_string(),
         block: item.leaf.block_header().commit().to_string(),
         payload: item.leaf.payload_commitment().to_string(),
+        time: item.leaf.block_header().timestamp(),
         item: encode(item)?,
     })
 }
@@ -884,6 +948,34 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    /// Heights whose blocks are older than the retention go, but never the newest `keep`.
+    #[tokio::test]
+    async fn prunes_old_heights_but_keeps_the_newest() {
+        use crate::{mem::MemBackend, testing::row};
+
+        let backend = Arc::new(MemBackend::default());
+        let store = ChainStore::shared(backend.clone());
+        // Their blocks are from the first seconds after the epoch.
+        for height in 0..6 {
+            backend.put(row(height, "p"), Vec::new()).await.unwrap();
+        }
+        let retention = Duration::from_secs(60);
+        store.prune(retention, 2).await.unwrap();
+        assert_eq!(store.floor().await.unwrap(), 4);
+        assert_eq!(store.item(3).await.unwrap(), None);
+
+        store.prune(retention, 0).await.unwrap();
+        assert_eq!(store.floor().await.unwrap(), 6);
+        assert_eq!(store.newest().await.unwrap(), None);
+
+        // A block from now is kept.
+        let mut recent = row(6, "p");
+        recent.time = unix_time();
+        backend.put(recent, Vec::new()).await.unwrap();
+        store.prune(retention, 0).await.unwrap();
+        assert_eq!(store.newest().await.unwrap(), Some(6));
+    }
+
     use espresso_types::{NodeState, ValidatedState};
     use hotshot_types::simple_certificate::QuorumCertificate2;
     use versions::{NEW_PROTOCOL_VERSION, Upgrade};

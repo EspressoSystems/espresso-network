@@ -8,6 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 
 use crate::{AppWrite, Backend, Column, KeyBounds, Part, PayloadIndex, Row, TableName, Totals};
 
@@ -18,6 +19,7 @@ pub fn row(height: u64, payload: &str) -> Row {
         leaf: format!("leaf-{height}"),
         block: format!("block-{height}"),
         payload: payload.into(),
+        time: height,
         item: Bytes::from(format!("item-{height}")),
     }
 }
@@ -293,8 +295,124 @@ pub async fn conformance(backend: &dyn Backend) {
     backend.put(row(7, "p"), Vec::new()).await.unwrap();
     assert_eq!(backend.newest_gap().await.unwrap(), None);
 
+    // The rows of heights 7 and 8 are from times 7 and 8.
+    assert_eq!(backend.oldest_time().await.unwrap(), Some(7));
+    assert_eq!(backend.height_before(7).await.unwrap(), None);
+    assert_eq!(backend.height_before(8).await.unwrap(), Some(7));
+    assert_eq!(backend.height_before(100).await.unwrap(), Some(8));
+
+    payload_uses(backend).await;
     index(backend).await;
     writes_with_item(backend).await;
+}
+
+/// A payload last in use before a time expires at that time: its deletion runs and the writes
+/// that come with it land. One in use since does not expire, nor does one whose deletion fails.
+async fn payload_uses(backend: &dyn Backend) {
+    let later = crate::unix_time() + 3600;
+    assert!(backend.unused_payloads(later, 10).await.unwrap().is_empty());
+    backend.use_payload("a").await.unwrap();
+    backend.use_payload("b").await.unwrap();
+    backend.use_payload("a").await.unwrap();
+    assert!(backend.unused_payloads(0, 10).await.unwrap().is_empty());
+    let mut unused = backend.unused_payloads(later, 10).await.unwrap();
+    unused.sort();
+    assert_eq!(unused, vec!["a", "b"]);
+    assert_eq!(backend.unused_payloads(later, 1).await.unwrap().len(), 1);
+
+    let records = TableName::of("payload-uses");
+    backend
+        .app_write(vec![AppWrite::Put {
+            table: records.clone(),
+            key: bytes("a"),
+            value: bytes("record"),
+        }])
+        .await
+        .unwrap();
+    let forget = || {
+        vec![AppWrite::Delete {
+            table: records.clone(),
+            key: bytes("a"),
+        }]
+    };
+    let deleted = std::sync::atomic::AtomicBool::new(false);
+    assert!(
+        !backend
+            .expire_payload("a", 0, forget(), deleting(&deleted))
+            .await
+            .unwrap(),
+        "in use since"
+    );
+    assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(backend.app_get(&records, b"a").await.unwrap().is_some());
+
+    assert!(
+        backend
+            .expire_payload("a", later, forget(), deleting(&deleted))
+            .await
+            .unwrap()
+    );
+    assert!(deleted.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(backend.app_get(&records, b"a").await.unwrap(), None);
+    assert_eq!(backend.unused_payloads(later, 10).await.unwrap(), vec!["b"]);
+    deleted.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !backend
+            .expire_payload("a", later, forget(), deleting(&deleted))
+            .await
+            .unwrap(),
+        "expired already"
+    );
+    assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst));
+
+    let failing = Box::pin(async { anyhow::bail!("the object store failed") });
+    assert!(
+        backend
+            .expire_payload("b", later, Vec::new(), failing)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.unused_payloads(later, 10).await.unwrap(), vec!["b"]);
+
+    // In use again after it expired.
+    backend.use_payload("a").await.unwrap();
+    assert_eq!(backend.unused_payloads(later, 10).await.unwrap().len(), 2);
+
+    // A use waits for an expiry under way, and counts after it.
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let delete = Box::pin(async move {
+        let _ = started.send(());
+        let _ = released.await;
+        Ok(())
+    });
+    let expiry = backend.expire_payload("a", later, Vec::new(), delete);
+    let using = async {
+        has_started.await.unwrap();
+        let used = backend.use_payload("a");
+        tokio::pin!(used);
+        let wait = Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(wait, &mut used).await.is_err(),
+            "waits for the expiry"
+        );
+        release.send(()).unwrap();
+        used.await.unwrap();
+    };
+    let (expired, ()) = tokio::join!(expiry, using);
+    assert!(expired.unwrap());
+    let mut unused = backend.unused_payloads(later, 10).await.unwrap();
+    unused.sort();
+    assert_eq!(unused, vec!["a", "b"], "in use again");
+    assert!(backend.unused_payloads(0, 10).await.unwrap().is_empty());
+}
+
+/// A deletion that marks `deleted`.
+fn deleting(deleted: &std::sync::atomic::AtomicBool) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })
 }
 
 /// Application writes made with an item land with it, and not at all for a height before the

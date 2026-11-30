@@ -62,6 +62,9 @@ pub enum AppWrite {
         value: Bytes,
     },
 
+    /// Deletes `key`.
+    Delete { table: TableName, key: Bytes },
+
     /// Deletes the keys before `key`.
     DeleteBefore { table: TableName, key: Bytes },
 

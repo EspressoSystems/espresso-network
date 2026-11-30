@@ -10,9 +10,9 @@
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow};
 use api_service::{ApiService, Store, catchup::Catchup, compat::Compat, repair::Repair};
-use chain_store::{Backend, ChainStore, payloads::PayloadStore, postgres::PostgresBackend};
+use chain_store::{ChainStore, payloads::PayloadStore, postgres::PostgresBackend};
 use clap::Parser;
 use consensus::storage::DEFAULT_DECIDE_LOG_LIMIT;
 use consensus_node::node::{Config, Local, run_with};
@@ -21,7 +21,7 @@ use espresso_keyset::{KeySet, KeySetOptions};
 use espresso_types::SeqTypes;
 use hotshot_types::{addr::NetAddr, traits::metrics::NoMetrics};
 use store_api::LocalStore;
-use store_service::{MIN_KEEP_HEIGHTS, ingest};
+use store_service::ingest;
 use tokio::{net::TcpListener, runtime::Handle, task::JoinSet};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use url::Url;
@@ -90,10 +90,14 @@ struct Options {
     #[arg(long, env = "ESPRESSO_DEPLOYMENT_DATABASE")]
     database: String,
 
-    /// How many of the newest heights to keep; older ones are pruned. Keeps everything if unset.
-    /// At least [`MIN_KEEP_HEIGHTS`].
-    #[arg(long, env = "ESPRESSO_DEPLOYMENT_KEEP_HEIGHTS")]
-    keep_heights: Option<u64>,
+    /// How long to keep heights and payloads, such as `30d` or `12h`; older ones are deleted, but
+    /// never the newest 1024 heights. Keeps everything if unset.
+    #[arg(
+        long,
+        env = "ESPRESSO_DEPLOYMENT_RETENTION",
+        value_parser = store_service::parse_retention
+    )]
+    retention: Option<Duration>,
 
     /// The object store payloads live in, as a URL such as `file:///var/payloads` or
     /// `s3://bucket/prefix`.
@@ -126,12 +130,6 @@ struct Options {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
     init_logging();
-    if let Some(keep) = options.keep_heights {
-        ensure!(
-            keep >= MIN_KEEP_HEIGHTS,
-            "--keep-heights must be at least {MIN_KEEP_HEIGHTS}, not {keep}"
-        );
-    }
     let KeySet {
         staking,
         state,
@@ -159,14 +157,12 @@ async fn main() -> anyhow::Result<()> {
         options.api_port,
     );
     let opened = handle.spawn(async move {
-        let backend: Arc<dyn Backend> = Arc::new(
-            PostgresBackend::connect(&database)
-                .await
-                .context("connecting to the database")?,
-        );
+        let backend = PostgresBackend::connect(&database)
+            .await
+            .context("connecting to the database")?;
         let payloads = PayloadStore::from_url(&payload_store, payload_url)
             .context("opening the payload store")?;
-        let (store, uploader) = ChainStore::shared(backend.clone())
+        let (store, uploader) = ChainStore::new(backend)
             .with_recent_payloads(recent)
             .with_staged_payloads(payloads, payload_dir)
             .await
@@ -174,9 +170,9 @@ async fn main() -> anyhow::Result<()> {
         let listener = TcpListener::bind(("0.0.0.0", api_port))
             .await
             .with_context(|| format!("binding port {api_port}"))?;
-        anyhow::Ok((backend, store, uploader, listener))
+        anyhow::Ok((store, uploader, listener))
     });
-    let (backend, store, uploader, listener) = opened.await??;
+    let (store, uploader, listener) = opened.await??;
 
     let repair = Repair {
         l1: options.l1_provider.clone(),
@@ -199,15 +195,16 @@ async fn main() -> anyhow::Result<()> {
         decide_log_limit: options.decide_log_limit,
         empty_block_delay: options.empty_block_delay,
     };
-    let keep_heights = options.keep_heights;
+    let retention = options.retention;
     let ran = run_with(config, Box::new(NoMetrics), move |local, tasks| {
         tasks.spawn(on(handle.clone(), async move {
             uploader.run().await;
             anyhow!("the payload uploader stopped")
         }));
-        if let Some(keep) = keep_heights {
+        if let Some(retention) = retention {
+            let store = store.clone();
             tasks.spawn(on(handle.clone(), async move {
-                store_service::prune(backend, keep).await;
+                store_service::prune(store, retention).await;
                 anyhow!("pruning stopped")
             }));
         }

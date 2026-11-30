@@ -736,6 +736,9 @@ pub(crate) fn put_app(batch: &mut Batch, writes: &[AppWrite]) {
             AppWrite::Put { table, key, value } => {
                 batch.put(&app_table(table), key.clone(), value.clone());
             },
+            AppWrite::Delete { table, key } => {
+                batch.delete(&app_table(table), key.clone());
+            },
             AppWrite::DeleteBefore { table, key } => {
                 batch.delete_range(&app_table(table), KeyRange::before(key.clone()));
             },

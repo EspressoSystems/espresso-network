@@ -416,6 +416,34 @@ mod tests {
             self.inner.prune_below(height).await
         }
 
+        async fn height_before(&self, time: u64) -> anyhow::Result<Option<u64>> {
+            self.inner.height_before(time).await
+        }
+
+        async fn oldest_time(&self) -> anyhow::Result<Option<u64>> {
+            self.inner.oldest_time().await
+        }
+
+        async fn use_payload(&self, commitment: &str) -> anyhow::Result<()> {
+            self.inner.use_payload(commitment).await
+        }
+
+        async fn unused_payloads(&self, time: u64, limit: usize) -> anyhow::Result<Vec<String>> {
+            self.inner.unused_payloads(time, limit).await
+        }
+
+        async fn expire_payload(
+            &self,
+            commitment: &str,
+            time: u64,
+            writes: Vec<AppWrite>,
+            delete: futures::future::BoxFuture<'_, anyhow::Result<()>>,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .expire_payload(commitment, time, writes, delete)
+                .await
+        }
+
         async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
             self.inner.lease(name, holder, ttl).await
         }

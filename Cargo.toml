@@ -257,6 +257,7 @@ include_dir = "0.7"
 indexmap = { version = "2", features = ["serde"] }
 insta = { version = "1.43", features = ["yaml"] }
 itertools = "0.14"
+jiff = { version = "1", default-features = false, features = ["std"] }
 jf-advz = { git = "https://github.com/EspressoSystems/jellyfish-compat", tag = "jf-advz-v0.2.4", features = [
     "std",
     "parallel",

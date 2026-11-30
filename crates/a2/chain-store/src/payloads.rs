@@ -35,10 +35,49 @@ use crate::{Backend, PayloadIndex, PayloadInfo};
 static RECORDS: std::sync::LazyLock<TableName> =
     std::sync::LazyLock::new(|| TableName::of("payload-records"));
 
+/// How many payloads [`expire`] asks the backend for at a time.
+const EXPIRE_PAGE: usize = 256;
+
 /// The table of payload indexes, by VID commitment. Apart from the records, since a payload is
 /// indexed after it is reported durable, while the uploader may update its record.
 static INDEXES: std::sync::LazyLock<TableName> =
     std::sync::LazyLock::new(|| TableName::of("payload-indexes"));
+
+/// Deletes the payloads last in use before `time`, in seconds since the epoch, with their records
+/// and indexes, and returns their commitments. A payload that fails to expire is left for the
+/// next run; the run ends once a page of payloads yields none expired.
+pub(crate) async fn expire(
+    backend: &dyn Backend,
+    payloads: &PayloadStore,
+    time: u64,
+) -> anyhow::Result<Vec<String>> {
+    let mut expired = Vec::new();
+    loop {
+        let unused = backend.unused_payloads(time, EXPIRE_PAGE).await?;
+        let before = expired.len();
+        for commitment in unused.iter() {
+            let key = Bytes::copy_from_slice(commitment.as_bytes());
+            let writes = [&*RECORDS, &*INDEXES]
+                .map(|table| AppWrite::Delete {
+                    table: table.clone(),
+                    key: key.clone(),
+                })
+                .into();
+            let delete = Box::pin(payloads.delete(commitment));
+            match backend
+                .expire_payload(commitment, time, writes, delete)
+                .await
+            {
+                Ok(true) => expired.push(commitment.clone()),
+                Ok(false) => {},
+                Err(err) => tracing::warn!(%commitment, "expiring a payload failed: {err:#}"),
+            }
+        }
+        if unused.len() < EXPIRE_PAGE || expired.len() == before {
+            return Ok(expired);
+        }
+    }
+}
 
 /// What the store knows of a payload it keeps by commitment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +231,14 @@ impl PayloadStore {
         }
     }
 
+    /// Deletes the payload whose VID commitment is `commitment`, if it is uploaded.
+    pub async fn delete(&self, commitment: &str) -> anyhow::Result<()> {
+        match self.objects.delete(&self.key(commitment)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Uploads `payload`, whose VID commitment is `commitment`. Uploading it again does no harm.
     pub async fn put(&self, commitment: &str, payload: Bytes) -> anyhow::Result<()> {
         self.objects
@@ -291,16 +338,21 @@ impl Uploader {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err.into()),
         };
-        self.payloads.put(commitment, payload.clone()).await?;
-        let info = match record(self.backend.as_ref(), commitment).await? {
-            Some(record) => record.info,
-            None => PayloadInfo::of(&payload, None),
+        // Before the record is read, so that an expiry under way ends first, and none starts
+        // during the upload.
+        self.backend.use_payload(commitment).await?;
+        let Some(stored) = record(self.backend.as_ref(), commitment).await? else {
+            // The payload expired, or the write that staged it stopped before recording it, and
+            // so before reporting it durable.
+            fs::remove_file(path).await?;
+            return Ok(());
         };
+        self.payloads.put(commitment, payload).await?;
         put_record(
             self.backend.as_ref(),
             commitment,
             &PayloadRecord {
-                info,
+                info: stored.info,
                 uploaded: true,
             },
         )
@@ -437,17 +489,17 @@ mod tests {
     async fn uploads_staged_payloads_and_leftovers() {
         let dir = std::env::temp_dir().join(format!("staging-{:016x}", rand_suffix()));
         let payloads = objects();
-        let backend = MemBackend::default();
+        let backend: Arc<dyn Backend> = Arc::new(MemBackend::default());
         let item = genesis().await;
         {
-            let (store, _uploader) = ChainStore::new(MemBackend::default())
+            let (store, _uploader) = ChainStore::shared(backend.clone())
                 .with_staged_payloads(payloads.clone(), dir.clone())
                 .await
                 .unwrap();
             store.put(&item, &with_payload(b"left")).await.unwrap();
             // The uploader never ran.
         }
-        let (store, uploader) = ChainStore::new(backend)
+        let (store, uploader) = ChainStore::shared(backend)
             .with_staged_payloads(payloads.clone(), dir.clone())
             .await
             .unwrap();
@@ -478,6 +530,94 @@ mod tests {
         );
         let staged = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(staged, 0, "the staged copy is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A payload last in use before the time expires: its object, record, index and cached copy
+    /// go. Written again, it is in use again.
+    #[tokio::test]
+    async fn expires_payloads_last_in_use_before_the_time() {
+        let payloads = objects();
+        let backend: Arc<dyn Backend> = Arc::new(MemBackend::default());
+        let store = ChainStore::shared(backend.clone())
+            .with_payloads(payloads.clone())
+            .with_recent_payloads(1 << 20);
+        let item = genesis().await;
+        store.put(&item, &with_payload(b"payload")).await.unwrap();
+        let commitment = item.leaf.block_header().payload_commitment().to_string();
+        let later = crate::unix_time() + 1;
+
+        assert_eq!(store.expire_payloads(&payloads, 0).await.unwrap(), 0);
+        assert!(payloads.has(&commitment).await.unwrap());
+
+        assert_eq!(store.expire_payloads(&payloads, later).await.unwrap(), 1);
+        assert!(!payloads.has(&commitment).await.unwrap());
+        assert!(!store.has_payload(&commitment).await.unwrap(), "nor cached");
+        assert!(!store.holds_payload(&commitment).await.unwrap());
+        assert_eq!(record(backend.as_ref(), &commitment).await.unwrap(), None);
+        assert_eq!(index(backend.as_ref(), &commitment).await.unwrap(), None);
+        assert_eq!(store.expire_payloads(&payloads, later).await.unwrap(), 0);
+
+        store
+            .put_payload(&commitment, Bytes::from_static(b"payload"), None)
+            .await
+            .unwrap();
+        assert!(payloads.has(&commitment).await.unwrap());
+        let unused = backend
+            .unused_payloads(crate::unix_time() + 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(unused, vec![commitment], "in use again");
+    }
+
+    /// A block written without its payload keeps the stored payload in use.
+    #[tokio::test]
+    async fn a_block_keeps_its_payload_in_use() {
+        let payloads = objects();
+        let backend: Arc<dyn Backend> = Arc::new(MemBackend::default());
+        let store = ChainStore::shared(backend.clone()).with_payloads(payloads.clone());
+        let item = genesis().await;
+        let commitment = item.leaf.block_header().payload_commitment().to_string();
+        store
+            .put_payload(&commitment, Bytes::from_static(b"payload"), None)
+            .await
+            .unwrap();
+        let used = crate::unix_time();
+        // Until the next second, so that a use after it is after `used`.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        store.put(&item, &Parts::default()).await.unwrap();
+
+        assert_eq!(store.expire_payloads(&payloads, used + 1).await.unwrap(), 0);
+        assert!(payloads.has(&commitment).await.unwrap());
+    }
+
+    /// A payload that expired before it was uploaded is not uploaded; its staged copy goes.
+    #[tokio::test]
+    async fn an_expired_payload_is_not_uploaded() {
+        let dir = std::env::temp_dir().join(format!("staging-{:016x}", rand_suffix()));
+        let payloads = objects();
+        let backend: Arc<dyn Backend> = Arc::new(MemBackend::default());
+        let (store, uploader) = ChainStore::shared(backend.clone())
+            .with_staged_payloads(payloads.clone(), dir.clone())
+            .await
+            .unwrap();
+        let item = genesis().await;
+        let commitment = item.leaf.block_header().payload_commitment().to_string();
+        store.put(&item, &with_payload(b"staged")).await.unwrap();
+        let later = crate::unix_time() + 1;
+        assert_eq!(store.expire_payloads(&payloads, later).await.unwrap(), 1);
+
+        let uploading = tokio::spawn(uploader.run());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::read_dir(&dir).unwrap().count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the staged copy is deleted");
+        uploading.abort();
+        assert!(!payloads.has(&commitment).await.unwrap());
+        assert_eq!(record(backend.as_ref(), &commitment).await.unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -584,14 +724,20 @@ mod tests {
     }
 
     /// Two writes of one payload stage two files, and uploading one does not take the other's;
-    /// a payload a previous run staged under its commitment alone is uploaded too.
+    /// a payload a previous run staged and recorded under its commitment alone is uploaded too.
     #[tokio::test]
     async fn each_write_stages_its_own_file() {
         let dir = std::env::temp_dir().join(format!("staging-{:016x}", rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("C~old"), b"old").unwrap();
+        let backend = MemBackend::default();
+        let old = PayloadRecord {
+            info: PayloadInfo::of(b"old", None),
+            uploaded: false,
+        };
+        put_record(&backend, "C~old", &old).await.unwrap();
         let payloads = objects();
-        let (store, uploader) = ChainStore::new(MemBackend::default())
+        let (store, uploader) = ChainStore::new(backend)
             .with_staged_payloads(payloads.clone(), dir.clone())
             .await
             .unwrap();

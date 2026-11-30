@@ -9,6 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use tokio::sync::watch;
 
 use crate::{AppWrite, Backend, Column, KeyBounds, Part, PayloadIndex, Row, TableName, Totals};
@@ -17,6 +18,10 @@ use crate::{AppWrite, Backend, Column, KeyBounds, Part, PayloadIndex, Row, Table
 pub struct MemBackend {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+
+    /// Held while a payload's use is recorded or the payload expires, so that neither runs
+    /// during the other.
+    payload_uses: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -25,6 +30,9 @@ struct State {
     parts: BTreeMap<(u64, Part), Bytes>,
     app: BTreeMap<(TableName, Bytes), Bytes>,
     floor: u64,
+
+    /// When each payload was last in use, by VID commitment, in seconds since the epoch.
+    payload_uses: BTreeMap<String, u64>,
 
     /// Lease name to its holder and when its time runs out.
     leases: BTreeMap<String, (String, Instant)>,
@@ -35,6 +43,7 @@ impl Default for MemBackend {
         Self {
             state: Mutex::default(),
             changes: watch::channel(0).0,
+            payload_uses: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -68,6 +77,9 @@ fn apply(state: &mut State, writes: Vec<AppWrite>) {
         match write {
             AppWrite::Put { table, key, value } => {
                 state.app.insert((table, key), value);
+            },
+            AppWrite::Delete { table, key } => {
+                state.app.remove(&(table, key));
             },
             AppWrite::DeleteBefore { table, key } => {
                 state.app.retain(|(t, k), _| *t != table || *k >= key);
@@ -272,6 +284,73 @@ impl Backend for MemBackend {
             state.parts = state.parts.split_off(&(floor, Part::Payload));
         });
         Ok(())
+    }
+
+    async fn height_before(&self, time: u64) -> anyhow::Result<Option<u64>> {
+        Ok(self.read(|state| {
+            state
+                .rows
+                .values()
+                .rev()
+                .find(|row| row.time < time)
+                .map(|row| row.height)
+        }))
+    }
+
+    async fn oldest_time(&self) -> anyhow::Result<Option<u64>> {
+        Ok(self.read(|state| state.rows.values().next().map(|row| row.time)))
+    }
+
+    async fn use_payload(&self, commitment: &str) -> anyhow::Result<()> {
+        let _uses = self.payload_uses.lock().await;
+        let now = crate::unix_time();
+        let mut state = self.state.lock().unwrap();
+        let used = state
+            .payload_uses
+            .entry(commitment.to_string())
+            .or_default();
+        *used = (*used).max(now);
+        Ok(())
+    }
+
+    async fn unused_payloads(&self, time: u64, limit: usize) -> anyhow::Result<Vec<String>> {
+        Ok(self.read(|state| {
+            let mut unused: Vec<_> = state
+                .payload_uses
+                .iter()
+                .filter(|(_, used)| **used < time)
+                .collect();
+            unused.sort_by_key(|(_, used)| **used);
+            unused
+                .into_iter()
+                .take(limit)
+                .map(|(commitment, _)| commitment.clone())
+                .collect()
+        }))
+    }
+
+    async fn expire_payload(
+        &self,
+        commitment: &str,
+        time: u64,
+        writes: Vec<AppWrite>,
+        delete: BoxFuture<'_, anyhow::Result<()>>,
+    ) -> anyhow::Result<bool> {
+        let _uses = self.payload_uses.lock().await;
+        let unused = self.read(|state| {
+            state
+                .payload_uses
+                .get(commitment)
+                .is_some_and(|used| *used < time)
+        });
+        if !unused {
+            return Ok(false);
+        }
+        delete.await?;
+        let mut state = self.state.lock().unwrap();
+        state.payload_uses.remove(commitment);
+        apply(&mut state, writes);
+        Ok(true)
     }
 
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {

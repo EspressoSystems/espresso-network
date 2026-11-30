@@ -62,6 +62,15 @@ impl RecentPayloads {
         }
     }
 
+    /// Forgets the payload kept under `commitment`, if any.
+    pub(crate) fn remove(&self, commitment: &str) {
+        let mut inner = self.inner.lock().expect("the cache is not poisoned");
+        if let Some(forgotten) = inner.by_commitment.remove(commitment) {
+            inner.bytes -= forgotten.len();
+            inner.order.retain(|kept| kept != commitment);
+        }
+    }
+
     /// The payload kept under `commitment`, sharing its buffer.
     pub(crate) fn get(&self, commitment: &str) -> Option<Bytes> {
         let inner = self.inner.lock().expect("the cache is not poisoned");

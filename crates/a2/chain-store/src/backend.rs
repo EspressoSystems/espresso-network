@@ -6,6 +6,7 @@ use std::{
 use app_tables::{AppWrite, TableName};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use tokio::sync::watch;
 
 /// Where a [`ChainStore`](crate::ChainStore) keeps its data: bytes by height, with the
@@ -90,6 +91,34 @@ pub trait Backend: Send + Sync + 'static {
     /// Deletes rows and parts before `height`, and raises the floor to it.
     async fn prune_below(&self, height: u64) -> anyhow::Result<()>;
 
+    /// The newest stored height whose block is from before `time`, in seconds since the epoch.
+    async fn height_before(&self, time: u64) -> anyhow::Result<Option<u64>>;
+
+    /// The time of the block of the earliest stored height, in seconds since the epoch.
+    async fn oldest_time(&self) -> anyhow::Result<Option<u64>>;
+
+    /// Records that the payload whose VID commitment is `commitment` is in use now, by the
+    /// backend's clock. A writer records it before it writes the payload, or a block that names
+    /// it, so that [`Self::expire_payload`] does not delete the payload under the writer.
+    async fn use_payload(&self, commitment: &str) -> anyhow::Result<()>;
+
+    /// Up to `limit` commitments of payloads last in use before `time`, in seconds since the
+    /// epoch, least recently used first.
+    async fn unused_payloads(&self, time: u64, limit: usize) -> anyhow::Result<Vec<String>>;
+
+    /// Forgets the payload whose VID commitment is `commitment`, if it was last in use before
+    /// `time`: runs `delete`, which deletes the payload itself, then applies `writes` in the
+    /// same commit as forgetting its use. Until then [`Self::use_payload`] of the commitment
+    /// waits, so a writer never writes a payload that is being deleted. Says whether the payload
+    /// was forgotten; `delete` does not run if not.
+    async fn expire_payload(
+        &self,
+        commitment: &str,
+        time: u64,
+        writes: Vec<AppWrite>,
+        delete: BoxFuture<'_, anyhow::Result<()>>,
+    ) -> anyhow::Result<bool>;
+
     /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
     /// it now: it does unless another holder took it and its time has not run out. Leases tell
     /// processes sharing the store which of them does a piece of work; they are not part of the
@@ -110,6 +139,9 @@ pub struct Row {
     pub leaf: String,
     pub block: String,
     pub payload: String,
+
+    /// The time of the block, in seconds since the epoch.
+    pub time: u64,
 
     /// The encoded item.
     pub item: Bytes,

@@ -15,6 +15,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use sqlx::{
     PgPool, Postgres, Row as _, Transaction,
     postgres::{PgListener, PgPoolOptions},
@@ -45,8 +46,10 @@ CREATE TABLE IF NOT EXISTS chain_items (
     leaf    TEXT NOT NULL,
     block   TEXT NOT NULL,
     payload TEXT NOT NULL,
+    time    BIGINT NOT NULL,
     item    BYTEA NOT NULL
 );
+CREATE INDEX IF NOT EXISTS chain_items_time ON chain_items (time);
 CREATE INDEX IF NOT EXISTS chain_items_leaf ON chain_items (leaf);
 CREATE INDEX IF NOT EXISTS chain_items_block ON chain_items (block);
 CREATE INDEX IF NOT EXISTS chain_items_payload ON chain_items (payload, height);
@@ -82,6 +85,11 @@ CREATE TABLE IF NOT EXISTS chain_app (
     value BYTEA NOT NULL,
     PRIMARY KEY (tbl, key)
 );
+CREATE TABLE IF NOT EXISTS chain_payloads (
+    commitment TEXT PRIMARY KEY,
+    used       BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chain_payloads_used ON chain_payloads (used);
 CREATE TABLE IF NOT EXISTS chain_leases (
     name    TEXT PRIMARY KEY,
     holder  TEXT NOT NULL,
@@ -200,6 +208,13 @@ async fn apply(tx: &mut Transaction<'_, Postgres>, writes: Vec<AppWrite>) -> any
                 .execute(&mut **tx)
                 .await?;
             },
+            AppWrite::Delete { table, key } => {
+                sqlx::query("DELETE FROM chain_app WHERE tbl = $1 AND key = $2")
+                    .bind(table.as_str())
+                    .bind(&key[..])
+                    .execute(&mut **tx)
+                    .await?;
+            },
             AppWrite::DeleteBefore { table, key } => {
                 sqlx::query("DELETE FROM chain_app WHERE tbl = $1 AND key < $2")
                     .bind(table.as_str())
@@ -314,13 +329,14 @@ impl Backend for PostgresBackend {
             return Ok(());
         }
         sqlx::query(
-            "INSERT INTO chain_items (height, leaf, block, payload, item) VALUES ($1, $2, $3, $4, \
-             $5) ON CONFLICT DO NOTHING",
+            "INSERT INTO chain_items (height, leaf, block, payload, time, item) VALUES ($1, $2, \
+             $3, $4, $5, $6) ON CONFLICT DO NOTHING",
         )
         .bind(row.height as i64)
         .bind(&row.leaf)
         .bind(&row.block)
         .bind(&row.payload)
+        .bind(row.time as i64)
         .bind(&row.item[..])
         .execute(&mut *tx)
         .await?;
@@ -583,6 +599,75 @@ impl Backend for PostgresBackend {
                 .await?;
         }
         self.commit(tx).await
+    }
+
+    async fn height_before(&self, time: u64) -> anyhow::Result<Option<u64>> {
+        let height: Option<i64> =
+            sqlx::query_scalar("SELECT max(height) FROM chain_items WHERE time < $1")
+                .bind(time as i64)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(height.map(|h| h as u64))
+    }
+
+    async fn oldest_time(&self) -> anyhow::Result<Option<u64>> {
+        let time: Option<i64> =
+            sqlx::query_scalar("SELECT time FROM chain_items ORDER BY height LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(time.map(|t| t as u64))
+    }
+
+    async fn use_payload(&self, commitment: &str) -> anyhow::Result<()> {
+        // Waits for the row lock of an expiry under way, then writes the use anew.
+        sqlx::query(
+            "INSERT INTO chain_payloads (commitment, used) VALUES ($1, extract(epoch FROM \
+             now())::BIGINT) ON CONFLICT (commitment) DO UPDATE SET used = \
+             GREATEST(chain_payloads.used, EXCLUDED.used)",
+        )
+        .bind(commitment)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn unused_payloads(&self, time: u64, limit: usize) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT commitment FROM chain_payloads WHERE used < $1 ORDER BY used LIMIT $2",
+        )
+        .bind(time as i64)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn expire_payload(
+        &self,
+        commitment: &str,
+        time: u64,
+        writes: Vec<AppWrite>,
+        delete: BoxFuture<'_, anyhow::Result<()>>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let unused: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM chain_payloads WHERE commitment = $1 AND used < $2 FOR UPDATE",
+        )
+        .bind(commitment)
+        .bind(time as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if unused.is_none() {
+            return Ok(false);
+        }
+        delete.await?;
+        sqlx::query("DELETE FROM chain_payloads WHERE commitment = $1")
+            .bind(commitment)
+            .execute(&mut *tx)
+            .await?;
+        apply(&mut tx, writes).await?;
+        // Not a write to the chain, so not announced.
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
