@@ -12,7 +12,8 @@
 //!   moved by a delta, a [`Histogram`] records points, and a text metric records a constant string.
 //!   Each kind also comes as a family ([`MetricsFamily`]), partitioned by label values.
 //! - [`Metrics::subgroup`] returns a child group. The same name returns the same group.
-//! - Handles are `Send + Sync` and can be cloned.
+//! - Handles are `Send + Sync`. Boxed [`Metrics`], [`Counter`], [`Gauge`] and [`Histogram`]
+//!   handles implement `Clone`; a family handle is cloned with `dyn_clone::clone_box`.
 //!
 //! ## Names
 //!
@@ -33,8 +34,9 @@
 //! - [`NoMetrics`]: every call does nothing and [`Metrics::is_recording`] returns `false`.
 //! - `PrometheusMetrics`: the unit label becomes the help text (the name if there is none),
 //!   gauges hold unsigned values, histograms use the Prometheus default buckets, and a text
-//!   metric is a gauge set to 1. It also reads metrics back by name within a group and exports
-//!   the Prometheus text format.
+//!   metric is a gauge set to 1. A gauge moved below zero wraps around, so callers must keep
+//!   it at zero or above. It also reads metrics back by name within a group and exports the
+//!   Prometheus text format.
 //! - The `prometheus` feature is off by default, so the core depends only on `dyn-clone` and
 //!   crates in the SP1 zkVM build can use it.
 //!
