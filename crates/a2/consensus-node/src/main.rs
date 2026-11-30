@@ -5,10 +5,17 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::Context;
 use clap::Parser;
 use consensus::storage::DEFAULT_DECIDE_LOG_LIMIT;
-use consensus_node::node::{Config, run};
+use consensus_node::{
+    metrics,
+    node::{Config, run},
+};
 use espresso_genesis::{Genesis, GenesisSource};
 use espresso_keyset::{KeySet, KeySetOptions};
-use hotshot_types::{addr::NetAddr, traits::metrics::NoMetrics};
+use hotshot_metrics::prometheus::PrometheusMetrics;
+use hotshot_types::{
+    addr::NetAddr,
+    traits::metrics::{Metrics, NoMetrics},
+};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use url::Url;
 
@@ -69,6 +76,11 @@ struct Options {
         value_parser = humantime::parse_duration
     )]
     empty_block_delay: Duration,
+
+    /// Where to serve the node's metrics, in the Prometheus text format at `/metrics`. None
+    /// are kept if unset.
+    #[arg(long, env = "ESPRESSO_CONSENSUS_METRICS_ADDRESS")]
+    metrics_address: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -99,7 +111,16 @@ async fn main() -> anyhow::Result<()> {
         decide_log_limit: options.decide_log_limit,
         empty_block_delay: options.empty_block_delay,
     };
-    run(config, Box::new(NoMetrics)).await
+    let Some(address) = options.metrics_address else {
+        return run(config, Box::new(NoMetrics)).await;
+    };
+    let registry = PrometheusMetrics::default();
+    // Under `consensus`, as espresso-node exports the same metrics.
+    let node_metrics = registry.subgroup("consensus".into());
+    tokio::select! {
+        ran = run(config, node_metrics) => ran,
+        served = metrics::serve(address, registry) => served,
+    }
 }
 
 /// Logs to stdout, at the level `RUST_LOG` sets or INFO, as JSON when `RUST_LOG_FORMAT=json`.
