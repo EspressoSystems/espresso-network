@@ -562,8 +562,8 @@ pub type StakeTuple = (
     Option<StakeTableHash>,
 );
 
-#[async_trait]
 /// Trait used by `Memberships` implementations to interact with persistence layer.
+#[async_trait]
 pub trait MembershipPersistence: Send + Sync + 'static {
     /// Load stake table for epoch from storage
     async fn load_stake(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTuple>>;

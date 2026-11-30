@@ -16,9 +16,7 @@ use futures::StreamExt;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
     data::{EpochNumber, Leaf2},
-    signature_key::BLSPubKey,
     simple_certificate::Certificate1,
-    traits::signature_key::SignatureKey,
 };
 use tokio::time::timeout;
 use tonic::transport::Server;
@@ -47,16 +45,9 @@ impl StakeTables for NoStakeTables {
 async fn decided_entries_reach_the_subscriber() {
     let data = TestData::new(3).await;
     let [v0, v1, v2] = [&data.views[0], &data.views[1], &data.views[2]];
-    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let store = ConsensusStore::<TestTypes, MemStore>::new(Arc::new(MemStore::new()));
     let (queue, acks) = consensus_api::payloads::PayloadQueue::new();
-    let mut storage = Storage::new(
-        store.clone(),
-        &private_key,
-        &store.load().unwrap(),
-        queue,
-        acks,
-    );
+    let mut storage = Storage::new(store.clone(), &store.load().unwrap(), queue, acks);
     let mut client = serve(IngestSource::new(
         store.clone(),
         EPOCH_HEIGHT,

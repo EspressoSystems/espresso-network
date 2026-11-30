@@ -7,7 +7,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    marker::PhantomData,
     mem,
     sync::Arc,
     time::Duration,
@@ -28,7 +27,6 @@ use hotshot_types::{
         BlockPayload, EncodeBytes,
         metrics::{Gauge, Histogram, Metrics},
         node_implementation::NodeType,
-        signature_key::SignatureKey,
     },
     vid::avidm_gf2::AvidmGf2Common,
     vote::HasViewNumber,
@@ -193,10 +191,6 @@ impl StorageMetrics {
 
 pub struct Storage<T: NodeType, S> {
     store: ConsensusStore<T, S>,
-
-    /// Signature stored with proposals. It signs no data; restarted nodes serve the proposals to
-    /// peers in the signed form messages use.
-    signature: <T::SignatureKey as SignatureKey>::PureAssembledSignatureType,
 
     /// Writes not yet handed to the store.
     pending: Pending<T>,
@@ -412,20 +406,16 @@ impl<T: NodeType, S: Store> Storage<T, S> {
     /// only rise, starting from those in `restored`.
     pub fn new(
         store: ConsensusStore<T, S>,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
         restored: &Restored<T>,
         queue: PayloadQueue,
         acks: Acks,
     ) -> Self {
         let marks = Marks::of(restored);
-        let signature =
-            T::SignatureKey::sign(private_key, &[]).expect("signing empty data cannot fail");
         let decide_log_bytes = store.decide_log_bytes();
         let (writer, foreign) = mpsc::unbounded_channel();
         store.attach_writer(writer);
         Self {
             store,
-            signature,
             pending: Pending::default(),
             applying: None,
             failed: None,
@@ -576,15 +566,10 @@ impl<T: NodeType, S: Store> Storage<T, S> {
     /// only gated at write time by `state_cert_matches_parent` (received proposals) and
     /// `maybe_propose` (self-proposed ones). A restart reads the stored proposals back without
     /// re-checking, so that write-time gate is the only thing enforcing this.
-    pub fn append_proposal(&mut self, proposal: Proposal<T>) {
-        let view = proposal.view_number;
-        let commitment = proposal_commitment(&proposal);
-        let signed = SignedProposal {
-            data: proposal,
-            signature: self.signature.clone(),
-            _pd: PhantomData,
-        };
-        let written = store::put_proposal(&mut self.pending.batch, &signed);
+    pub fn append_proposal(&mut self, proposal: SignedProposal<T, Proposal<T>>) {
+        let view = proposal.data.view_number;
+        let commitment = proposal_commitment(&proposal.data);
+        let written = store::put_proposal(&mut self.pending.batch, &proposal);
         self.queued(written, StorageOutput::Proposal(view, commitment), |m| {
             &m.append_proposal
         });

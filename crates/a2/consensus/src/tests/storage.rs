@@ -23,8 +23,9 @@ use hotshot_types::{
 };
 use tokio::time::timeout;
 
-use super::common::utils::{build_cert1, mock_membership};
+use super::common::utils::{TestData, build_cert1, mock_membership};
 use crate::{
+    helpers::proposal_commitment,
     state::StateEntry,
     storage::{ActionKind, DecidedState, DecidedWrites, Storage, StorageOutput},
     store::{ConsensusStore, Import, StateChange},
@@ -54,15 +55,8 @@ fn test_storage_with_payloads() -> (
 fn writer<S: consensus_store::Store>(
     store: &ConsensusStore<TestTypes, S>,
 ) -> (Storage<TestTypes, S>, PayloadQueue) {
-    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let (queue, acks) = PayloadQueue::new();
-    let storage = Storage::new(
-        store.clone(),
-        &private_key,
-        &store.load().unwrap(),
-        queue.clone(),
-        acks,
-    );
+    let storage = Storage::new(store.clone(), &store.load().unwrap(), queue.clone(), acks);
     (storage, queue)
 }
 
@@ -80,6 +74,26 @@ async fn test_record_action_completion() {
     assert_eq!(restored.acted_view, Some(view));
     assert_eq!(restored.restart_view, Some(view + 1));
     assert_nothing_more(&mut storage).await;
+}
+
+/// A proposal is stored with the signature it arrived with, so that a restarted node serves it
+/// to peers as its leader signed it.
+#[tokio::test]
+async fn test_proposal_keeps_the_leaders_signature() {
+    let (mut storage, store) = test_storage();
+    let data = TestData::new(2).await;
+    let proposal = data.views[1].proposal.clone();
+    let view = proposal.data.view_number;
+
+    storage.append_proposal(proposal.clone());
+
+    let stored = storage.next().await.expect("completion");
+    let commitment = proposal_commitment(&proposal.data);
+    assert_eq!(stored, StorageOutput::Proposal(view, commitment));
+    let restored = store.load().unwrap();
+    let restored = &restored.proposals[&view];
+    assert_eq!(restored.data, proposal.data);
+    assert_eq!(restored.signature, proposal.signature);
 }
 
 /// A failing batch is retried until it succeeds, and only then completes.

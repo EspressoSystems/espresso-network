@@ -218,7 +218,7 @@ impl TestHarness {
                 let store = crate::store::ConsensusStore::new(Arc::new(MemStore::new()));
                 let restored = store.load().expect("a new store loads");
                 let (queue, acks) = super::utils::acking_payload_sink();
-                crate::storage::Storage::new(store, &private_key, &restored, queue, acks)
+                crate::storage::Storage::new(store, &restored, queue, acks)
             })
             .client(client)
             .membership_coordinator(membership)

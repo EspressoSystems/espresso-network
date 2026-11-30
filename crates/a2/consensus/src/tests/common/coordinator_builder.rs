@@ -296,7 +296,7 @@ pub async fn build_test_coordinator(
         .storage({
             let restored = store.load().expect("a new store loads");
             let (queue, acks) = payload_store.sink();
-            crate::storage::Storage::new(store, &private_key, &restored, queue, acks)
+            crate::storage::Storage::new(store, &restored, queue, acks)
         })
         .fetcher(fetcher)
         .client(client)
