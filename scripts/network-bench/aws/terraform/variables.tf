@@ -98,3 +98,11 @@ variable "rds_password" {
   default     = null
   description = "Master password of the rds instance; kept out of `rds` so the count expressions stay plannable."
 }
+
+variable "a2" {
+  description = "`--a2`: the payload bucket, its instance profile and, unless the default VPC has one (`s3_endpoint`), an S3 gateway endpoint; null for none."
+  type = object({
+    s3_endpoint = optional(string)
+  })
+  default = null
+}

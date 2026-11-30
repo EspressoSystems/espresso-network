@@ -658,6 +658,7 @@ def test_the_sweep_deletes_in_dependency_order_and_waits_for_the_instance():
         ("iam", "list-roles"),
         ("iam", "list-role-policies"),
         ("iam", "delete-role-policy"),
+        ("iam", "list-instance-profiles-for-role"),
         ("iam", "delete-role"),
     ]
 

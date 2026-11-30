@@ -2392,7 +2392,7 @@ def run_counters(
     cluster = fakes.FakeCluster(clock, ["node0", "node1", "node2", "node3"], {"node3"})
     holder.append(cluster)
     counters: list[dict[str, Any]] = []
-    urls = [cluster.urls[n] for n in ("node0", "node1", "node2")]
+    urls = [cluster.urls[n] + netbench.V1_METRICS for n in ("node0", "node1", "node2")]
     tx = json.dumps({"namespace": 1, "payload": base64.b64encode(b"x" * 100).decode()})
 
     async def main() -> None:
@@ -2478,7 +2478,7 @@ def test_drive_load_splits_validators_from_query_nodes(
     )
     seen: list[Any] = []
 
-    async def spy(*args: Any) -> tuple[float, float]:
+    async def spy(*args: Any, **kwargs: Any) -> tuple[float, float]:
         seen.extend(args[1:4])
         return 0.0, 1.0
 
@@ -2503,7 +2503,7 @@ def test_drive_load_polls_consensus_on_every_node_when_all_are_query_nodes(
     cluster = fakes.FakeCluster(clock, names, set(names))
     seen: list[Any] = []
 
-    async def spy(*args: Any) -> tuple[float, float]:
+    async def spy(*args: Any, **kwargs: Any) -> tuple[float, float]:
         seen.extend(args[1:4])
         return 0.0, 1.0
 
@@ -2522,7 +2522,7 @@ def test_a_node_down_at_the_end_has_no_final_metrics(
     cluster = fakes.FakeCluster(clock, ["node0", "node1", "node2"], {"node0"})
     cluster.kill("node2")
 
-    async def done(*_: Any) -> tuple[float, float]:
+    async def done(*_: Any, **__: Any) -> tuple[float, float]:
         return 0.0, 1.0
 
     monkeypatch.setattr(netbench, "generate_load", done)

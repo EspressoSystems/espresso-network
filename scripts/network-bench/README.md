@@ -1057,6 +1057,32 @@ runs/01-run/             one measurement
 - `publish`: a run dir without `index-row.json` takes its row from `bench-state/aws/INDEX.md`; none there is an error.
   Unchanged content commits nothing. Every dir is tried; exit non-zero if any failed.
 
+### a2
+
+`--a2` runs the a2 architecture of `crates/a2` instead of espresso-node, as `crates/a2/scripts/local-network` does on
+one machine. It is a fleet flag: `up --a2` provisions an a2 fleet, and its runs stay a2.
+
+```
+just bench aws run --a2 --tag bench-x --steps 20,40,80 --max-usd 30
+```
+
+- Each node runs a consensus node, a storage instance and an API instance, from the `consensus-node`, `store-service`
+  and `api-service` images CI pushes for `--tag`, and Postgres in a container on the root volume. CI builds them for
+  `main`, `release-*` and `bench-*` branches; to measure a change, push it as a `bench-*` branch and pass its name.
+- Payloads live in an S3 bucket per fleet, one prefix per node, written with the hosts' instance profile. API instances
+  fetch large payloads by URL through the default VPC's S3 gateway endpoint, which the bucket policy allows reads
+  through. A default VPC that has such an endpoint keeps it; otherwise the fleet creates one, so only one `--a2` fleet
+  runs per region at a time. Objects expire after a
+  day; `down`, `destroy` and the orphan sweep empty and delete the bucket.
+- ctl runs anvil and `deploy` from the `--tag` images, and `stake-for-demo` with `--epoch-height`. There is no
+  orchestrator: the genesis file lists the demo nodes of `data/genesis/demo-ff.toml` at the nodes' addresses, and the
+  nodes run with the demo keys of `.env`. So at most 5 nodes.
+- netbench talks the a2 API: submits to `/v2/submit/transaction`, reads heights from `/v2/status/block-height` and
+  payloads from `/v2/availability/payload`, and scrapes the consensus nodes' Prometheus metrics on port 9090. There is
+  no stake table file.
+- Refused with `--a2`: `--chaos`, `--prover`, `--allocator`, `--leader-trace`, `--slow-nodes`, `--prune`, `--clients`,
+  `--query-engine sqlite` and any `--query-db` but `colocated`.
+
 ### 100 nodes
 
 - `--nodes 100` grows: host map, orchestrator node count, genesis capacity, peer lists (3 per node).

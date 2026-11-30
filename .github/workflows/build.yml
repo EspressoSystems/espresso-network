@@ -254,7 +254,9 @@ jobs:
       fail-fast: false
       matrix:
         service:
+          - api-service
           - bridge
+          - consensus-node
           - deploy
           - espresso-dev-node
           - light-client-query-service
@@ -267,6 +269,7 @@ jobs:
           - espresso-node
           - staking-cli
           - state-relay-server
+          - store-service
           - submit-transactions
 
     steps:
@@ -383,7 +386,9 @@ jobs:
       fail-fast: false
       matrix:
         service:
+          - api-service
           - bridge
+          - consensus-node
           - deploy
           - espresso-dev-node
           - light-client-query-service
@@ -396,6 +401,7 @@ jobs:
           - espresso-node
           - staking-cli
           - state-relay-server
+          - store-service
           - submit-transactions
 
     steps:
@@ -481,7 +487,9 @@ jobs:
       fail-fast: false
       matrix:
         service:
+          - api-service
           - bridge
+          - consensus-node
           - deploy
           - espresso-dev-node
           - light-client-query-service
@@ -494,6 +502,7 @@ jobs:
           - espresso-node
           - staking-cli
           - state-relay-server
+          - store-service
           - submit-transactions
 
     steps:

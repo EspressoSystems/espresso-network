@@ -134,11 +134,81 @@ CALIBRATION_MATCH_PCT = 10.0
 
 class Topology(TypedDict):
     """Node name -> base URL, its role for reporting, and which node runs the query API.
-    `roles` has the same keys as `nodes`; `query_node` is one of those keys."""
+    `roles` has the same keys as `nodes`; `query_node` is one of those keys. `api` names the
+    nodes' API in `APIS`, `v1` if absent; `metrics` maps a node to the URL of its Prometheus
+    metrics, by default its API's `/v1/status/metrics`."""
 
     nodes: dict[str, str]
     roles: dict[str, str]
     query_node: str
+    api: NotRequired[str]
+    metrics: NotRequired[dict[str, str]]
+
+
+HeightSource = Literal["query", "validator"]
+
+
+@dataclass(frozen=True)
+class Api:
+    """What the bench asks of a node's API: espresso-node's v1 API, or the v2 API of an a2 API
+    service."""
+
+    # Where transactions are submitted, as `{"namespace": N, "payload": "<base64>"}`.
+    submit: str
+    # Per height source, the path of the block height and what to add to it for a count.
+    heights: dict[HeightSource, tuple[str, int]]
+    # The path of the payload of block `{height}`.
+    payload: str
+    # Whether heights and payloads come as protobuf JSON: a height as `{"height": "N"}`, the
+    # payload's bytes as `data.rawPayload`.
+    proto_json: bool
+    # The stake table saved before the load, if the API serves it.
+    stake_table: str | None
+    # Whether the API serves what the readers of `--clients` fetch.
+    light_client: bool
+
+
+V1 = Api(
+    submit="/v1/submit/submit",
+    heights={
+        "query": ("/v1/node/block-height", 0),
+        "validator": ("/v1/status/block-height", 1),
+    },
+    payload="/v1/availability/payload/{height}",
+    proto_json=False,
+    stake_table="/v1/node/stake-table/current",
+    light_client=True,
+)
+# The count of heights the API service's store holds, from every node.
+A2 = Api(
+    submit="/v2/submit/transaction",
+    heights={
+        "query": ("/v2/status/block-height", 0),
+        "validator": ("/v2/status/block-height", 0),
+    },
+    payload="/v2/availability/payload?height={height}",
+    proto_json=True,
+    stake_table=None,
+    light_client=False,
+)
+APIS = {"v1": V1, "a2": A2}
+V1_METRICS = "/v1/status/metrics"
+
+
+def topology_api(topo: Topology) -> Api:
+    return APIS[topo.get("api", "v1")]
+
+
+def metrics_urls(topo: Topology) -> dict[str, str]:
+    """Node name -> the URL of its Prometheus metrics."""
+    return topo.get("metrics") or {
+        node: url + V1_METRICS for node, url in topo["nodes"].items()
+    }
+
+
+def parse_height(api: Api, body: bytes) -> int:
+    """Protobuf JSON leaves a height of 0 out."""
+    return int(json.loads(body).get("height", 0)) if api.proto_json else int(body)
 
 
 def query_nodes(topo: Topology) -> list[str]:
@@ -729,12 +799,18 @@ def drive_load(
     NetworkError if the network died since or the load generator hits an unrecoverable error."""
     if not alive():
         raise NetworkError("network process exited before load")
+    api = topology_api(topo)
+    if cfg.clients and not api.light_client:
+        raise ValueError(
+            "--clients needs the light-client API, which the nodes do not serve"
+        )
     pool = http(clock)
     try:
         queries = query_nodes(topo)
         query_urls = [topo["nodes"][node] for node in queries]
-        stake_table = get_ok(pool, query_urls[0] + "/v1/node/stake-table/current")
-        (out / "stake-table.json").write_bytes(stake_table)
+        if api.stake_table is not None:
+            stake_table = get_ok(pool, query_urls[0] + api.stake_table)
+            (out / "stake-table.json").write_bytes(stake_table)
         if search:
             log.info(
                 "load: warmup %d s, then search from %s MB/s in probes of %d s",
@@ -753,6 +829,7 @@ def drive_load(
         submit_urls = [*validators, *query_urls]
         # Every node votes, query nodes included.
         consensus_urls = list(topo["nodes"].values())
+        metrics = metrics_urls(topo)
         t0, t1 = clock.run(
             generate_load(
                 cfg,
@@ -764,13 +841,13 @@ def drive_load(
                 http,
                 scan_processes,
                 search,
+                api=api,
+                counter_urls=list(metrics.values()),
             )
         )
-        for node, url in topo["nodes"].items():
+        for node, url in metrics.items():
             try:
-                status, prom = pool.request(
-                    "GET", url + "/v1/status/metrics", timeout=5
-                )
+                status, prom = pool.request("GET", url, timeout=5)
             except OSError as err:
                 log.warning("no final metrics of %s: %s", node, err)
                 continue
@@ -790,10 +867,11 @@ def wait_ready(
     timeout_s: float,
     alive: Callable[[], bool],
     clock: Clock = SYSTEM_CLOCK,
+    api: Api = V1,
 ) -> float:
     start = clock.time()
     while True:
-        heights = {node: block_height(pool, url) for node, url in urls.items()}
+        heights = {node: block_height(pool, url, api) for node, url in urls.items()}
         elapsed = clock.time() - start
         if all(h is not None and h >= min_height for h in heights.values()):
             return elapsed
@@ -806,13 +884,13 @@ def wait_ready(
         clock.sleep(2)
 
 
-def block_height(pool: Http, url: str) -> int | None:
+def block_height(pool: Http, url: str, api: Api = V1) -> int | None:
     """None until the node's API answers."""
     try:
-        status, body = pool.request("GET", url + "/v1/status/block-height", timeout=2)
+        status, body = pool.request("GET", url + api.heights["validator"][0], timeout=2)
     except OSError:
         return None
-    return int(body) if status == 200 else None
+    return parse_height(api, body) if status == 200 else None
 
 
 def get_ok(pool: Http, url: str) -> bytes:
@@ -849,11 +927,11 @@ def read(pool: Http, url: str) -> tuple[int, bytes]:
     raise AssertionError("unreachable")
 
 
-def block_count(pool: Http, url: str, source: "HeightSource") -> int:
+def block_count(pool: Http, url: str, source: HeightSource, api: Api = V1) -> int:
     """Blocks decided as `source` sees them. A validator's status API reports the newest
     decided height, one less than the count."""
-    path, extra = HEIGHT_API[source]
-    return int(get_ok(pool, url + path)) + extra
+    path, extra = api.heights[source]
+    return parse_height(api, get_ok(pool, url + path)) + extra
 
 
 def get_first(pool: Http, query_urls: Sequence[str], path: str) -> bytes | None:
@@ -878,15 +956,18 @@ def get_first(pool: Http, query_urls: Sequence[str], path: str) -> bytes | None:
     return None
 
 
-def block_payload(pool: Http, query_urls: Sequence[str], height: int) -> bytes | None:
+def block_payload(
+    pool: Http, query_urls: Sequence[str], height: int, api: Api = V1
+) -> bytes | None:
     """Raw payload bytes of block `height` from the first query node that has it; None if
     none has it yet."""
-    body = get_first(pool, query_urls, f"/v1/availability/payload/{height}")
-    return (
-        None
-        if body is None
-        else base64.b64decode(json.loads(body)["data"]["raw_payload"])
-    )
+    body = get_first(pool, query_urls, api.payload.format(height=height))
+    if body is None:
+        return None
+    if not api.proto_json:
+        return base64.b64decode(json.loads(body)["data"]["raw_payload"])
+    # Protobuf JSON leaves an empty payload out.
+    return base64.b64decode(json.loads(body).get("data", {}).get("rawPayload", ""))
 
 
 def find_tx_ids(raw: bytes, marker: bytes) -> list[int]:
@@ -895,11 +976,11 @@ def find_tx_ids(raw: bytes, marker: bytes) -> list[int]:
 
 
 def scan_block(
-    pool: Http, query_urls: Sequence[str], marker: bytes, height: int
+    pool: Http, query_urls: Sequence[str], marker: bytes, height: int, api: Api = V1
 ) -> list[int] | None:
     """Ids of our transactions in block `height`, None if no query node has it yet. Pure of
     the load's state, so it can run in another process."""
-    raw = block_payload(pool, query_urls, height)
+    raw = block_payload(pool, query_urls, height, api)
     return None if raw is None else find_tx_ids(raw, marker)
 
 
@@ -918,9 +999,9 @@ def configure_scan_logging(level: int) -> None:
 
 
 def scan_block_remote(
-    query_urls: Sequence[str], marker: bytes, height: int
+    query_urls: Sequence[str], marker: bytes, height: int, api: Api = V1
 ) -> list[int] | None:
-    return scan_block(scan_http(), query_urls, marker, height)
+    return scan_block(scan_http(), query_urls, marker, height, api)
 
 
 # Fetches and scans one block: `Scan(height)`.
@@ -928,10 +1009,14 @@ Scan = Callable[[int], Awaitable[list[int] | None]]
 
 
 async def scan_in_processes(
-    procs: ProcessPoolExecutor, query_urls: Sequence[str], marker: bytes, height: int
+    procs: ProcessPoolExecutor,
+    query_urls: Sequence[str],
+    marker: bytes,
+    height: int,
+    api: Api = V1,
 ) -> list[int] | None:
     return await asyncio.get_running_loop().run_in_executor(
-        procs, scan_block_remote, query_urls, marker, height
+        procs, scan_block_remote, query_urls, marker, height, api
     )
 
 
@@ -1270,8 +1355,11 @@ async def generate_load(
     http: HttpFactory,
     scan_processes: int = 0,
     search: SearchConfig | None = None,
+    api: Api = V1,
+    counter_urls: list[str] | None = None,
 ) -> tuple[float, float]:
-    """The load staircase, then up to `tx_timeout_s` for the stragglers. Returns when the
+    """The load staircase, then up to `tx_timeout_s` for the stragglers. `counter_urls` are the
+    metrics the consensus counters come from, by default each validator's v1 metrics. Returns when the
     steps started and ended. Writes one line per transaction to load.jsonl, per block height
     to heights.jsonl, per consensus counter sample (the highest over the validators) to
     consensus.jsonl, per step to steps.json, and the counters to load-meta.json. Payload scans
@@ -1293,10 +1381,16 @@ async def generate_load(
         else None
     )
     scan: Scan = (
-        functools.partial(tracking.call, scan_block, query_urls, marker)
+        functools.partial(
+            tracking.call, functools.partial(scan_block, api=api), query_urls, marker
+        )
         if scan_procs is None
-        else functools.partial(scan_in_processes, scan_procs, query_urls, marker)
+        else functools.partial(
+            scan_in_processes, scan_procs, query_urls, marker, api=api
+        )
     )
+    if counter_urls is None:
+        counter_urls = [url + V1_METRICS for url in validator_urls]
     readers = start_readers(cfg, query_urls, out) if cfg.clients else None
     # A height poller waiting out a downed node holds its thread; the counters sweep needs
     # a thread per validator besides.
@@ -1314,23 +1408,23 @@ async def generate_load(
         "stop_reason": "interrupted",
     }
     try:
-        heights = Heights(await tracking.call(block_count, query_urls[0], "query"))
+        heights = Heights(await tracking.call(block_count, query_urls[0], "query", api))
         async with asyncio.TaskGroup() as group:
             pollers = [
                 *(
                     group.create_task(
-                        poll_heights(polling, url, heights, "query", clock)
+                        poll_heights(polling, url, heights, "query", clock, api)
                     )
                     for url in query_urls
                 ),
                 *(
                     group.create_task(
-                        poll_heights(polling, url, heights, "validator", clock)
+                        poll_heights(polling, url, heights, "validator", clock, api)
                     )
                     for url in validator_urls
                 ),
                 group.create_task(
-                    poll_counters(polling, validator_urls, counters, clock)
+                    poll_counters(polling, counter_urls, counters, clock)
                 ),
                 *(
                     [group.create_task(watch_readers(readers, clock))]
@@ -1356,6 +1450,7 @@ async def generate_load(
                 submit_urls[: cfg.submit_nodes],
                 bodies,
                 clock,
+                api=api,
             )
             beat = (
                 group.create_task(
@@ -1365,6 +1460,7 @@ async def generate_load(
                         cfg.namespaces[0],
                         cfg.heartbeat_tx_s,
                         beat_stop,
+                        api.submit,
                     )
                 )
                 if cfg.heartbeat_tx_s
@@ -1499,6 +1595,7 @@ class Load:
     bodies: TxBodies
     clock: Clock
     ids: Iterator[int] = dataclasses.field(default_factory=itertools.count)
+    api: Api = V1
 
 
 async def run_staircase(
@@ -2015,7 +2112,9 @@ async def submit_tx(load: Load, tx: Tx) -> None:
     arrives."""
     lo, hi = load.cfg.namespaces
     request = functools.partial(load.bodies.request, tx.id, lo + tx.id % (hi - lo + 1))
-    status = await load.client.call(post_tx, load.state, tx, load.urls, request)
+    status = await load.client.call(
+        post_tx, load.state, tx, load.urls, request, load.api.submit
+    )
     # A lost response stays pending: the scan or `tx_timeout_s` resolves it.
     if status is not None and status not in (200, LOST):
         load.state.failed(tx)
@@ -2027,6 +2126,7 @@ def heartbeat(
     namespace: int,
     rate_tx_s: float,
     stop: threading.Event,
+    submit: str = V1.submit,
 ) -> int:
     """Until `stop`: an 8-byte transaction every 1 / `rate_tx_s` s, round robin over `urls`.
     A counter keeps them distinct, so mempool deduplication keeps every one; without the bench
@@ -2040,7 +2140,7 @@ def heartbeat(
     while not clock.wait(stop, max(0.0, due - clock.time())):
         payload = base64.b64encode(n.to_bytes(8, "big"))
         body = b'{"namespace":%d,"payload":"%s"}' % (namespace, payload)
-        status, _, reply = post_failover(pool, urls, n % len(urls), body)
+        status, _, reply = post_failover(pool, urls, n % len(urls), body, submit)
         if status not in (200, LOST):
             if not failed:
                 log.warning("heartbeat submit failed: %d %s", status, reply[:200])
@@ -2055,7 +2155,7 @@ LOST = -1
 
 
 def post_failover(
-    pool: Http, urls: Sequence[str], start: int, body: bytes
+    pool: Http, urls: Sequence[str], start: int, body: bytes, submit: str = V1.submit
 ) -> tuple[int, int, str]:
     """POSTs `body` to the submit API of `urls[start]`, then of the following urls cyclically
     until one answers 200, at most once each. Only a connection error before the request was
@@ -2066,9 +2166,7 @@ def post_failover(
     for attempt in range(len(urls)):
         index = (start + attempt) % len(urls)
         try:
-            status, reply = pool.request(
-                "POST", urls[index] + "/v1/submit/submit", body
-            )
+            status, reply = pool.request("POST", urls[index] + submit, body)
             detail = reply.decode(errors="replace")
         except ResponseLost as err:
             return LOST, index, str(err)
@@ -2085,6 +2183,7 @@ def post_tx(
     tx: Tx,
     urls: Sequence[str],
     build: Callable[[], bytes],
+    submit: str = V1.submit,
 ) -> int | None:
     """Status of the last attempt (see `post_failover`), None if `drop_unsent` dropped the tx
     first. `tx.node` ends as the url that took it. Builds the body on this thread, so only as
@@ -2096,7 +2195,7 @@ def post_tx(
             return None
         tx.t_submit = pool.clock.time()
     try:
-        status, index, _ = post_failover(pool, urls, tx.node, body)
+        status, index, _ = post_failover(pool, urls, tx.node, body, submit)
     finally:
         tx.t_done = pool.clock.time()
     if 0 < status < 500 or status == LOST:
@@ -2106,11 +2205,7 @@ def post_tx(
     return status
 
 
-HeightSource = Literal["query", "validator"]
-HEIGHT_API: dict[HeightSource, tuple[str, int]] = {
-    "query": ("/v1/node/block-height", 0),
-    "validator": ("/v1/status/block-height", 1),
-}
+HEIGHT_API = V1.heights
 
 
 class Heights:
@@ -2149,12 +2244,13 @@ async def poll_heights(
     heights: Heights,
     source: HeightSource,
     clock: Clock,
+    api: Api = V1,
 ) -> None:
     """On its own thread, so block times never wait for payload scans. A node that stays down
     past `read`'s deadline is polled again until it returns."""
     while True:
         try:
-            count = await client.call(block_count, url, source)
+            count = await client.call(block_count, url, source, api)
         except NetworkError as err:
             log.debug("height poll of %s: %s", url, err)
         else:
@@ -2186,9 +2282,9 @@ async def poll_counters(
 
 
 def try_counters(pool: Http, url: str) -> dict[str, float] | None:
-    """One request; None if the node does not answer 200."""
+    """One request of the metrics at `url`; None if the node does not answer 200."""
     try:
-        status, body = pool.request("GET", url + "/v1/status/metrics", timeout=2)
+        status, body = pool.request("GET", url, timeout=2)
     except OSError:
         return None
     if status != 200:
@@ -2720,8 +2816,9 @@ def sample_metrics(
     stop: threading.Event,
     clock: Clock = SYSTEM_CLOCK,
 ) -> None:
-    """Every METRICS_EVERY_S, one JSON line per node: {ts, node, ok, m}; `m` keeps the
-    families in METRIC_PREFIXES. Often enough for rates over a step's measured half."""
+    """Every METRICS_EVERY_S, one JSON line per node of `urls`, node name to its metrics URL
+    (`metrics_urls`): {ts, node, ok, m}; `m` keeps the families in METRIC_PREFIXES. Often
+    enough for rates over a step's measured half."""
     pool = HttpPool(clock)
     with open(out, "a", buffering=1) as f:
         while not stop.is_set():
@@ -2729,9 +2826,7 @@ def sample_metrics(
             for node, url in urls.items():
                 rec: dict[str, Any] = {"ts": clock.time(), "node": node, "ok": False}
                 try:
-                    status, body = pool.request(
-                        "GET", url + "/v1/status/metrics", timeout=4
-                    )
+                    status, body = pool.request("GET", url, timeout=4)
                     if status == 200:
                         rec["ok"] = True
                         rec["m"] = {
@@ -3331,6 +3426,9 @@ def quantiles(values: list[float]) -> Quantiles | None:
 
 
 def stake_amounts(path: Path) -> list[str]:
+    """Empty without the file, which an API without a stake table route leaves out."""
+    if not path.exists():
+        return []
     table = read_json(path)["stake_table"]
     return [entry["stake_table_entry"]["stake_amount"] for entry in table]
 
