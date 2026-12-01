@@ -12,6 +12,7 @@ use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch_membership::EpochMembership,
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::TimeoutCertificate3,
     simple_vote::{LockView, SimpleVote, TimeoutData3},
     stake_table::StakeTableEntries,
@@ -20,7 +21,10 @@ use hotshot_types::{
 };
 
 use super::common::utils::{build_cert1, mock_membership};
-use crate::{helpers::test_timeout_epoch_lock, message::Certificate1};
+use crate::{
+    helpers::test_timeout_epoch_lock, message::Certificate1,
+    tests::common::signing::signing_membership,
+};
 
 const VIEW: u64 = 10;
 
@@ -207,7 +211,8 @@ impl Setup {
                     data.clone(),
                     ViewNumber::new(VIEW),
                     &key,
-                    &private_key,
+                    &Signer::new(private_key.clone()),
+                    &signing_membership(),
                     &upgrade_lock,
                 )
                 .expect("sign timeout vote");

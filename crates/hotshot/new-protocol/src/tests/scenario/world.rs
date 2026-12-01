@@ -34,6 +34,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
     signature_key::{BLSPrivKey, BLSPubKey},
+    signer::Signer,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data, Voteable,
@@ -54,6 +55,7 @@ use crate::{
     message::{Certificate1, Certificate2, Proposal},
     tests::common::{
         coordinator_builder::build_genesis_cert1,
+        signing::signing_membership,
         utils::{
             MockBlock, STAKE_TABLE_CAPACITY, StakeTableSchedule, StateCert,
             build_state_cert_for_test, epoch_length, extract_vid_shares,
@@ -457,9 +459,16 @@ impl World {
         upgrade_lock: &UpgradeLock<TestTypes>,
     ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
         let private_key = self.keys.get(key).expect("every member is a test key");
-        SimpleVote::create_signed_vote(data, view, key, private_key, upgrade_lock)
-            .expect("sign vote")
-            .signature()
+        SimpleVote::create_signed_vote(
+            data,
+            view,
+            key,
+            &Signer::new(private_key.clone()),
+            &signing_membership(),
+            upgrade_lock,
+        )
+        .expect("sign vote")
+        .signature()
     }
 
     fn committee(&self, epoch: u64) -> hotshot_types::epoch_membership::EpochMembership<TestTypes> {

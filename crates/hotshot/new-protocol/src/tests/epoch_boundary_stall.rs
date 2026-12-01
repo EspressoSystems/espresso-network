@@ -15,6 +15,7 @@ use hotshot_types::{
     data::{EpochNumber, Leaf2, ViewNumber},
     message::UpgradeLock,
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::TimeoutEvidence,
     simple_vote::LockView,
     traits::{block_contents::BlockHeader, signature_key::SignatureKey},
@@ -38,6 +39,7 @@ use crate::{
     },
     outbox::Outbox,
     storage::{ActionKind, StorageOutput},
+    tests::common::signing::signing_membership,
 };
 
 const EPOCH_HEIGHT: u64 = 10;
@@ -206,7 +208,8 @@ async fn late_certificate1_at_the_boundary_is_committed_by_a_revote() {
             cert1: boundary.cert1.clone(),
             timeout: Some(timeout),
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;
@@ -352,7 +355,14 @@ fn revote_from_leader(
 ) -> ConsensusInput<TestTypes> {
     let leader = leader_index(harness, revote.view, epoch(1));
     let (_, leader_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], leader);
-    ConsensusInput::ReVote(ReVoteMessage::new(revote, &leader_key).unwrap())
+    ConsensusInput::ReVote(
+        ReVoteMessage::new(
+            revote,
+            &Signer::new(leader_key.clone()),
+            &signing_membership(),
+        )
+        .unwrap(),
+    )
 }
 
 /// A timeout certificate a re-vote request carries is taken as one received on
@@ -1060,7 +1070,8 @@ async fn node_votes_on_a_revote_naming_a_revotes_certificate() {
             cert1: cert1_12,
             timeout: None,
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;
@@ -1293,7 +1304,8 @@ async fn revote_and_first_block_share_a_view() {
             cert1: boundary.cert1.clone(),
             timeout: None,
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;
@@ -1413,7 +1425,8 @@ async fn no_revote_once_in_the_next_epoch() {
             cert1: boundary.cert1.clone(),
             timeout: Some(timeout),
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;
@@ -1804,7 +1817,8 @@ async fn revote_fetches_the_block_and_then_its_payload() {
             cert1: boundary.cert1.clone(),
             timeout: Some(timeout),
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;
@@ -1848,7 +1862,8 @@ async fn revote_certificate_moves_a_node_without_the_block() {
             cert1: boundary.cert1.clone(),
             timeout: None,
         },
-        &leader_key,
+        &Signer::new(leader_key.clone()),
+        &signing_membership(),
     )
     .unwrap();
     harness.apply(ConsensusInput::ReVote(revote)).await;

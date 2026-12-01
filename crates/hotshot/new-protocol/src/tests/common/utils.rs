@@ -31,6 +31,7 @@ use hotshot_types::{
     light_client::{StakeTableState, StateKeyPair},
     message::{Proposal as SignedProposal, UpgradeLock},
     signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signer::Signer,
     simple_certificate::{
         TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2,
@@ -71,6 +72,7 @@ use crate::{
     outbox::Outbox,
     state::StateResponse,
     storage::{ActionKind, StorageOutput},
+    tests::common::signing::signing_membership,
     trace,
     upgrade::expected_upgrade_data,
 };
@@ -246,7 +248,8 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &Signer::new(priv_key.clone()),
+            &signing_membership(),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign QuorumVote2");
@@ -302,7 +305,8 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &Signer::new(priv_key.clone()),
+            &signing_membership(),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign Vote2");
@@ -356,7 +360,8 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &Signer::new(priv_key.clone()),
+            &signing_membership(),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign TimeoutVote2");
@@ -405,7 +410,8 @@ impl TestView {
             epoch,
             None,
             &pub_key,
-            &priv_key,
+            &Signer::new(priv_key.clone()),
+            &signing_membership(),
             &test_timeout_epoch_lock(),
         )
         .expect("Failed to sign TimeoutVote3");
@@ -432,7 +438,8 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &Signer::new(priv_key.clone()),
+            &signing_membership(),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign UpgradeVote2");
@@ -1990,7 +1997,8 @@ where
         data,
         view_number,
         &public_key,
-        &private_key,
+        &Signer::new(private_key.clone()),
+        &signing_membership(),
         &test_upgrade_lock::<TestTypes>(),
     )
     .expect("sign vote");
@@ -2214,7 +2222,8 @@ pub(crate) fn build_timeout_cert3_signed_by(
             data.clone(),
             view_number,
             &key,
-            &private_key,
+            &Signer::new(private_key.clone()),
+            &signing_membership(),
             &upgrade_lock,
         )
         .expect("sign timeout vote");

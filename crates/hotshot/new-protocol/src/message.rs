@@ -10,8 +10,10 @@ use hotshot_types::{
         vid_disperse::AvidmGf2DisperseShareFragment,
     },
     epoch::EpochLength,
+    epoch_membership::EpochMembership,
     message::{Proposal as SignedProposal, UpgradeLock},
     request_response::ProposalRequestPayload,
+    signer::{SignError, Signer},
     simple_certificate::{TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
@@ -29,7 +31,7 @@ pub use hotshot_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    helpers::proposal_commitment,
+    helpers::{proposal_commitment, sign_for},
     message::payload::PayloadFetchMessage,
     proposal::{
         MalformedProposal, epoch_matches_height, justify_qc_matches_parent,
@@ -59,14 +61,15 @@ pub struct TimeoutBallot<T: NodeType> {
 }
 
 impl<T: NodeType> TimeoutBallot<T> {
-    /// Sign a timeout vote for `view` in `epoch` naming the lock `lock`
-    /// certifies.
+    /// Sign a timeout vote for `view` in `epoch`, whose membership is
+    /// `membership`, naming the lock `lock` certifies.
     pub fn sign(
         view: ViewNumber,
         epoch: EpochNumber,
         lock: Option<Certificate1<T>>,
         public_key: &T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<T>,
+        membership: &EpochMembership<T>,
         upgrade_lock: &UpgradeLock<T>,
     ) -> anyhow::Result<Self> {
         let data = TimeoutData3 {
@@ -74,9 +77,15 @@ impl<T: NodeType> TimeoutBallot<T> {
             epoch,
             lock: lock.as_ref().map(LockView::of),
         };
-        let vote =
-            SimpleVote::create_signed_vote(data, view, public_key, private_key, upgrade_lock)
-                .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
+        let vote = SimpleVote::create_signed_vote(
+            data,
+            view,
+            public_key,
+            signer,
+            membership,
+            upgrade_lock,
+        )
+        .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
         Ok(Self { vote, lock })
     }
 
@@ -581,12 +590,13 @@ pub struct ReVoteMessage<T: NodeType, S> {
 }
 
 impl<T: NodeType> ReVoteMessage<T, Validated> {
-    /// Sign a re-vote request.
+    /// Sign a re-vote request for the epoch of `membership`.
     pub fn new(
         revote: ReVote<T>,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let signature = T::SignatureKey::sign(private_key, revote.commit().as_ref())?;
+        signer: &Signer<T>,
+        membership: &EpochMembership<T>,
+    ) -> Result<Self, SignError<T>> {
+        let signature = signer.sign(membership, revote.commit().as_ref())?;
         Ok(Self {
             revote,
             signature,
@@ -641,13 +651,17 @@ pub struct ProposalFetchRequest<T: NodeType> {
 }
 
 impl<T: NodeType> ProposalFetchRequest<T> {
+    /// Sign a request for the proposal of `view_number`. A request names no
+    /// epoch, so it is signed for the requester's current epoch, whose
+    /// membership is `membership` when its stake table is loaded.
     pub fn new(
         view_number: ViewNumber,
         key: T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
+        signer: &Signer<T>,
+        membership: Option<&EpochMembership<T>>,
+    ) -> Result<Self, SignError<T>> {
         let payload = ProposalRequestPayload { view_number, key };
-        let signature = T::SignatureKey::sign(private_key, payload.commit().as_ref())?;
+        let signature = sign_for(signer, membership, payload.commit().as_ref())?;
         Ok(Self { payload, signature })
     }
 

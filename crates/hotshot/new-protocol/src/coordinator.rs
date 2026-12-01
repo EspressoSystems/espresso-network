@@ -458,7 +458,11 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, private_key).with_metrics(metrics))
+            .storage(
+                Storage::new(storage, private_key)
+                    .with_metrics(metrics)
+                    .with_membership_coordinator(membership_coordinator.clone()),
+            )
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .public_key(public_key)
@@ -1268,8 +1272,11 @@ where
                     self.epoch_manager.request_drb_result(next_epoch);
                 }
 
-                if self.leader(view, epoch).as_ref() == Some(&self.public_key)
-                    && let Some(upgrade_proposal) = self.upgrade_protocol.maybe_propose(view, epoch)
+                if let Ok(membership) = self.membership_coordinator.membership_for_epoch(epoch)
+                    && membership.leader(view).ok().as_ref() == Some(&self.public_key)
+                    && let Some(upgrade_proposal) =
+                        self.upgrade_protocol
+                            .maybe_propose(view, epoch, &membership)
                 {
                     self.broadcast_in(
                         self.slot_for(view),
@@ -1725,13 +1732,21 @@ where
                     }
                     let current_view = self.consensus.current_view();
                     let current_epoch = self.consensus.current_epoch();
-                    let leader = self.leader(view, current_epoch);
+                    let Ok(membership) = self
+                        .membership_coordinator
+                        .membership_for_epoch(current_epoch)
+                    else {
+                        warn!(%node, %view, %current_epoch, "no membership for the current epoch, not voting on the upgrade");
+                        return None;
+                    };
+                    let leader = membership.leader(view).ok();
                     if let Some(vote) = self.upgrade_protocol.maybe_vote(
                         &upgrade_proposal,
                         &message.sender,
                         leader.as_ref(),
                         current_view,
                         current_epoch,
+                        &membership,
                     ) && let Err(err) = self.broadcast_in(
                         self.slot_for(view),
                         ConsensusMessage::UpgradeVote(vote),

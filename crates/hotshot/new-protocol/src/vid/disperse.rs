@@ -16,8 +16,9 @@ use hotshot_types::{
             AvidmGf2DisperseParams, AvidmGf2DisperseShareFragment, AvidmGf2NamespacePiece,
         },
     },
-    epoch_membership::EpochMembershipCoordinator,
+    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
     message::Proposal as SignedProposal,
+    signer::Signer,
     traits::{
         BlockPayload, metrics::Histogram, node_implementation::NodeType,
         signature_key::SignatureKey,
@@ -31,6 +32,7 @@ use tracing::{debug_span, error, warn};
 
 use crate::{
     coordinator::metrics::{Measurement, finish_measurement},
+    helpers::sign_for,
     leader_trace::{LeaderEvent, LeaderTracerHandle, now_ns},
     message::{ConsensusMessage, Message, MessageType, Validated},
     network::{NetworkError, Sender},
@@ -104,7 +106,7 @@ pub struct VidDisperser<T: NodeType> {
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     network: Sender<T>,
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     tasks: JoinSet<Result<VidDisperseOutput, VidDisperseError>>,
     duration_metric: Option<Arc<dyn Histogram>>,
     tracer: Option<LeaderTracerHandle>,
@@ -122,7 +124,7 @@ impl<T: NodeType> VidDisperser<T> {
             epoch_membership_coordinator,
             network,
             public_key,
-            private_key,
+            signer: Signer::new(private_key),
             tasks: JoinSet::new(),
             duration_metric: None,
             tracer: None,
@@ -158,7 +160,7 @@ impl<T: NodeType> VidDisperser<T> {
         let membership = self.epoch_membership_coordinator.clone();
         let network = self.network.clone();
         let public_key = self.public_key.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let duration_metric = self.duration_metric.clone();
         let tracer = self.tracer.clone();
         let view = vid_disperse_request.view;
@@ -168,7 +170,7 @@ impl<T: NodeType> VidDisperser<T> {
                 membership,
                 move |recipient, message| network.unicast(view, recipient, message),
                 public_key,
-                private_key,
+                signer,
                 vid_disperse_request,
                 tracer,
                 built,
@@ -211,7 +213,7 @@ fn handle_vid_disperse_request<T, S>(
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     send: S,
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     vid_disperse_request: VidDisperseRequest<T>,
     tracer: Option<LeaderTracerHandle>,
     built: Option<BuiltDispersal<T>>,
@@ -223,6 +225,9 @@ where
     let view = vid_disperse_request.view;
     let epoch = vid_disperse_request.epoch;
     let payload_commitment = vid_disperse_request.payload_commitment;
+    // A dispersal the block builder computed needs no stake table to be sent,
+    // so a missing one must not stop it.
+    let membership = epoch_membership_coordinator.epoch_membership(epoch);
 
     let dispersal = match built {
         Some(built) => {
@@ -249,7 +254,8 @@ where
         epoch,
         payload_commitment,
         &public_key,
-        &private_key,
+        &signer,
+        membership.as_ref(),
         tracer.as_ref(),
         send,
     )?;
@@ -262,7 +268,8 @@ where
     })
 }
 
-/// Signs a block's dispersal and hands every recipient's fragment of each bucket of namespaces to
+/// Signs a block's dispersal for the epoch of `membership`, or without one when that epoch's stake
+/// table is not loaded, and hands every recipient's fragment of each bucket of namespaces to
 /// `send`, which the disperser points at the network. A [`Dispersal::Encode`] is erasure-coded
 /// bucket by bucket first. The `block_build` bench in espresso-types passes a `send` that only
 /// serializes; the spans time each step.
@@ -273,7 +280,8 @@ pub fn disperse_payload<T, S>(
     epoch: EpochNumber,
     payload_commitment: VidCommitment2,
     public_key: &T::SignatureKey,
-    private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: &Signer<T>,
+    membership: Option<&EpochMembership<T>>,
     tracer: Option<&LeaderTracerHandle>,
     send: S,
 ) -> Result<(), VidDisperseError>
@@ -289,7 +297,7 @@ where
     };
 
     let signature = debug_span!("sign")
-        .in_scope(|| T::SignatureKey::sign(private_key, payload_commitment.as_ref()))
+        .in_scope(|| sign_for(signer, membership, payload_commitment.as_ref()))
         .map_err(|err| VidDisperseError::Sign(err.into()))?;
 
     // Coalesce namespaces into size-balanced buckets, roughly one per core,
@@ -562,6 +570,7 @@ mod tests {
             },
         },
         signature_key::BLSPubKey,
+        signer::Signer,
         traits::signature_key::{SignatureKey, StakeTableEntryType},
     };
     use quickcheck::{TestResult, quickcheck};
@@ -769,7 +778,8 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &private_key,
+            &Signer::new(private_key.clone()),
+            None,
             None,
             send,
         );
@@ -908,7 +918,7 @@ mod tests {
                 mock_membership(),
                 send.clone(),
                 leader,
-                private_key.clone(),
+                Signer::new(private_key.clone().clone()),
                 request.clone(),
                 None,
                 built,
@@ -940,7 +950,8 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &private_key,
+            &Signer::new(private_key.clone()),
+            None,
             Some(&tracer.handle()),
             |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
         )
@@ -1027,7 +1038,7 @@ mod tests {
                 mock_membership(),
                 |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
                 leader,
-                private_key.clone(),
+                Signer::new(private_key.clone()),
                 request.clone(),
                 Some(tracer.handle()),
                 built,

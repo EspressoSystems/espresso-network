@@ -16,6 +16,8 @@ mod random;
 mod restarts;
 mod safety;
 mod scenario;
+mod sign_sites;
+mod signer;
 mod stake_table_changes;
 mod state;
 mod storage;

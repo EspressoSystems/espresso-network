@@ -10,6 +10,7 @@ use hotshot_types::{
     data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, ViewNumber},
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::{LightClientStateUpdateCertificateV2, TimeoutEvidence},
     simple_vote::{HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData2, Vote2Data},
     traits::{ValidatedState, block_contents::BlockHeader, signature_key::SignatureKey},
@@ -43,6 +44,7 @@ use crate::{
             is_send_timeout_vote, is_view_changed, is_vote1, is_vote1_for_view, is_vote2,
             is_vote2_for_view, node_index_for_key,
         },
+        signing::signing_membership,
         utils::{
             ConsensusHarness, MockBlock, RecordingTracer, payload_requests, state_verified_input,
             timeout_cert_input, timeout_cert_of,
@@ -1112,7 +1114,8 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
                 },
                 view,
                 &public_key,
-                &private_key,
+                &Signer::new(private_key.clone()),
+                &signing_membership(),
                 &test_upgrade_lock::<TestTypes>(),
             )
             .expect("signs"),
@@ -1126,7 +1129,8 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
             epoch,
             None,
             &public_key,
-            &private_key,
+            &Signer::new(private_key.clone()),
+            &signing_membership(),
             &test_timeout_epoch_lock::<TestTypes>(),
         )
         .expect("signs"),

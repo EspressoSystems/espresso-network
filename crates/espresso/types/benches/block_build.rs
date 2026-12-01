@@ -46,6 +46,7 @@ use hotshot_types::{
     consensus::PayloadWithMetadata,
     data::{EpochNumber, VidCommitment2, ViewNumber},
     message::UpgradeLock,
+    signer::Signer,
 };
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -150,7 +151,8 @@ fn disperse(
         EpochNumber::genesis(),
         payload_commitment,
         &committee.leader.public_key,
-        &committee.leader.private_key,
+        &Signer::new(committee.leader.private_key.clone()),
+        None,
         None,
         |_, message| {
             let bytes = tracing::debug_span!("serialize")

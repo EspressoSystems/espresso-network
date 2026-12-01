@@ -473,8 +473,9 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
         Ok(start)
     }
 
-    /// The membership for `epoch`, if its stake table is in memory.
-    fn epoch_membership(&self, epoch: EpochNumber) -> Option<EpochMembership<TYPES>> {
+    /// The membership for `epoch`, if its stake table is in memory. Unlike
+    /// [`Self::stake_table_for_epoch`], it never starts a catchup.
+    pub fn epoch_membership(&self, epoch: EpochNumber) -> Option<EpochMembership<TYPES>> {
         Some(self.membership_of(epoch, self.membership.snapshot(epoch)?))
     }
 

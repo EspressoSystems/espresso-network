@@ -7,6 +7,7 @@ use hotshot_types::{
     data::ViewNumber,
     epoch_membership::EpochMembership,
     message::UpgradeLock,
+    signer::Signer,
     simple_vote::{SimpleVote, VersionedVoteData, Voteable},
     stake_table::StakeTableEntries,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
@@ -44,7 +45,8 @@ pub fn build_cert<
         data,
         view,
         public_key,
-        private_key,
+        &Signer::new(private_key.clone()),
+        epoch_membership,
         upgrade_lock,
     )
     .expect("Failed to sign data!");
@@ -93,7 +95,8 @@ fn build_assembled_sig<
             data.clone(),
             view,
             &public_key_i,
-            &private_key_i,
+            &Signer::new(private_key_i.clone()),
+            epoch_membership,
             upgrade_lock,
         )
         .expect("Failed to sign data!");
