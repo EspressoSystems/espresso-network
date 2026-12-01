@@ -1,5 +1,7 @@
 //! This module implements encoding proofs for the Avid-M Scheme.
 
+use std::ops::Range;
+
 use jf_merkle_tree::MerkleTreeScheme;
 use serde::{Deserialize, Serialize};
 
@@ -26,12 +28,8 @@ pub struct NsProof {
 }
 
 impl NsAvidmGf2Scheme {
-    /// Generate a proof of inclusion for a namespace payload.
-    pub fn namespace_proof(
-        common: &NsAvidmGf2Common,
-        payload: &[u8],
-        ns_index: usize,
-    ) -> VidResult<NsProof> {
+    /// The byte range of the payload that the namespace at `ns_index` takes up.
+    pub fn namespace_range(common: &NsAvidmGf2Common, ns_index: usize) -> VidResult<Range<usize>> {
         if common.ns_commits.len() != common.ns_lens.len() {
             return Err(VidError::Internal(anyhow::anyhow!(
                 "Inconsistent common data"
@@ -40,18 +38,46 @@ impl NsAvidmGf2Scheme {
         if ns_index >= common.ns_lens.len() {
             return Err(VidError::IndexOutOfBound);
         }
-        let ns_payload_range_start = common.ns_lens[..ns_index].iter().sum::<usize>();
-        let ns_payload_range_end = ns_payload_range_start + common.ns_lens[ns_index];
-        if ns_payload_range_end > payload.len() {
+        let overflow = || VidError::Internal(anyhow::anyhow!("Namespace lengths overflow"));
+        let start = common.ns_lens[..ns_index]
+            .iter()
+            .try_fold(0usize, |sum, &len| sum.checked_add(len))
+            .ok_or_else(overflow)?;
+        let end = start
+            .checked_add(common.ns_lens[ns_index])
+            .ok_or_else(overflow)?;
+        Ok(start..end)
+    }
+
+    /// Generate a proof of inclusion for a namespace payload.
+    pub fn namespace_proof(
+        common: &NsAvidmGf2Common,
+        payload: &[u8],
+        ns_index: usize,
+    ) -> VidResult<NsProof> {
+        let range = Self::namespace_range(common, ns_index)?;
+        let Some(ns_payload) = payload.get(range) else {
             return Err(VidError::Internal(anyhow::anyhow!(
                 "Payload length is inconsistent with namespace lengths"
             )));
-        }
+        };
+        Self::namespace_proof_of(common, ns_payload.to_vec(), ns_index)
+    }
 
+    /// The proof of inclusion of `ns_payload`, the bytes of the namespace at `ns_index`, for a
+    /// prover that read only those bytes of the payload.
+    pub fn namespace_proof_of(
+        common: &NsAvidmGf2Common,
+        ns_payload: Vec<u8>,
+        ns_index: usize,
+    ) -> VidResult<NsProof> {
+        if ns_index >= common.ns_commits.len() {
+            return Err(VidError::IndexOutOfBound);
+        }
         let mt = MerkleTree::from_elems(None, common.ns_commits.iter().map(|c| c.commit))?;
         Ok(NsProof {
             ns_index,
-            ns_payload: payload[ns_payload_range_start..ns_payload_range_end].to_vec(),
+            ns_payload,
             ns_proof: mt
                 .lookup(ns_index as u64)
                 .expect_ok()
@@ -116,5 +142,58 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    /// A proof built from only a namespace's bytes, read by its range, is the proof built from
+    /// the whole payload.
+    #[test]
+    fn test_ns_proof_of_range() {
+        let param = AvidmGf2Scheme::setup(5usize, 10usize).unwrap();
+        let payload: Vec<u8> = (0..100).collect();
+        let ns_table = vec![(0..10), (10..21), (21..33), (33..48), (48..100)];
+        let (commit, common) =
+            NsAvidmGf2Scheme::commit(&param, &payload, ns_table.clone()).unwrap();
+
+        for (i, expected) in ns_table.iter().enumerate() {
+            let range = NsAvidmGf2Scheme::namespace_range(&common, i).unwrap();
+            assert_eq!(&range, expected);
+            let proof =
+                NsAvidmGf2Scheme::namespace_proof_of(&common, payload[range].to_vec(), i).unwrap();
+            assert_eq!(
+                proof,
+                NsAvidmGf2Scheme::namespace_proof(&common, &payload, i).unwrap()
+            );
+            assert!(
+                NsAvidmGf2Scheme::verify_namespace_proof(&commit, &common, &proof)
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+        assert!(NsAvidmGf2Scheme::namespace_range(&common, ns_table.len()).is_err());
+        assert!(NsAvidmGf2Scheme::namespace_proof_of(&common, vec![], ns_table.len()).is_err());
+        assert!(NsAvidmGf2Scheme::namespace_proof(&common, &payload[..99], 4).is_err());
+    }
+
+    /// The commitment does not bind the namespace lengths, so a common may carry any. Lengths
+    /// whose sum overflows give an error, not a wrapped range, and no proof.
+    #[test]
+    fn test_ns_lens_overflow() {
+        let param = AvidmGf2Scheme::setup(5usize, 10usize).unwrap();
+        let payload = vec![1u8; 100];
+        let (commit, mut common) =
+            NsAvidmGf2Scheme::commit(&param, &payload, vec![(0..10), (10..100)]).unwrap();
+        common.ns_lens = vec![usize::MAX, 2];
+        assert!(NsAvidmGf2Scheme::is_consistent(&commit, &common));
+
+        assert_eq!(
+            NsAvidmGf2Scheme::namespace_range(&common, 0).unwrap(),
+            0..usize::MAX
+        );
+        assert!(NsAvidmGf2Scheme::namespace_range(&common, 1).is_err());
+        assert!(NsAvidmGf2Scheme::namespace_proof(&common, &payload, 1).is_err());
+
+        common.ns_lens = vec![10, usize::MAX];
+        assert!(NsAvidmGf2Scheme::namespace_range(&common, 1).is_err());
+        assert!(NsAvidmGf2Scheme::namespace_proof(&common, &payload, 1).is_err());
     }
 }
