@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
 };
 
-use bincode::Options;
 use committable::{Commitment, CommitmentBoundsArkless, Committable, RawCommitmentBuilder};
 use hotshot_utils::anytrace::*;
 use jf_advz::VidScheme;
@@ -47,10 +46,7 @@ use crate::{
         signature_key::SignatureKey,
         states::TestableState,
     },
-    utils::{
-        EpochTransitionIndicator, bincode_opts, genesis_epoch_from_version,
-        option_epoch_from_block_number,
-    },
+    utils::{EpochTransitionIndicator, genesis_epoch_from_version, option_epoch_from_block_number},
     vid::{
         advz::{ADVZScheme, advz_scheme},
         avidm::{AvidMScheme, init_avidm_param},
@@ -1843,29 +1839,6 @@ pub fn random_commitment<S: Committable>(rng: &mut dyn rand::RngCore) -> Commitm
         .constant_str("Random Field")
         .var_size_bytes(&random_array)
         .finalize()
-}
-
-/// Serialization for the QC assembled signature
-/// # Panics
-/// if serialization fails
-pub fn serialize_signature2<TYPES: NodeType>(
-    signatures: &<TYPES::SignatureKey as SignatureKey>::QcType,
-) -> Vec<u8> {
-    let mut signatures_bytes = vec![];
-    signatures_bytes.extend("Yes".as_bytes());
-
-    let (sig, proof) = TYPES::SignatureKey::sig_proof(signatures);
-    let proof_bytes = bincode_opts()
-        .serialize(&proof.as_bitslice())
-        .expect("This serialization shouldn't be able to fail");
-    signatures_bytes.extend("bitvec proof".as_bytes());
-    signatures_bytes.extend(proof_bytes.as_slice());
-    let sig_bytes = bincode_opts()
-        .serialize(&sig)
-        .expect("This serialization shouldn't be able to fail");
-    signatures_bytes.extend("aggregated signature".as_bytes());
-    signatures_bytes.extend(sig_bytes.as_slice());
-    signatures_bytes
 }
 
 impl<TYPES: NodeType> Committable for Leaf<TYPES> {
