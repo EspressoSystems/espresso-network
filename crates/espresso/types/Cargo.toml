@@ -115,6 +115,7 @@ sha2 = { workspace = true, features = ["asm"] }
 # Tests depend on our own testing feature.
 espresso-types = { path = ".", features = ["testing"] }
 
+bitvec = { workspace = true }
 criterion = "0.5"
 espresso-contract-deployer = { workspace = true }
 fluent-asserter = { workspace = true }
