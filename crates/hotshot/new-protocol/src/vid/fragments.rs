@@ -35,6 +35,9 @@ pub enum VidFragmentError {
     #[error("fragment names no epoch")]
     MissingEpoch,
 
+    #[error("fragments make no valid VID common: {0}")]
+    InvalidCommon(#[source] ::vid::VidError),
+
     #[error("fragment target epoch {target_epoch:?} does not match its epoch {epoch:?}")]
     TargetEpochMismatch {
         epoch: Option<EpochNumber>,
@@ -92,7 +95,7 @@ impl<T: NodeType> VidFragmentAccumulator<T> {
             .entry((view, epoch))
             .or_default()
             .insert(disperser.clone());
-        Ok(Some(pending.into_share(view)))
+        pending.into_share(view).map(Some)
     }
 
     pub fn gc(&mut self, view_number: ViewNumber) {
@@ -237,7 +240,7 @@ impl<T: NodeType> PendingShare<T> {
     /// Every namespace is present and indices are distinct and in range, so
     /// they cover `0..num_namespaces` exactly; the `BTreeMap` yields them in
     /// that order.
-    fn into_share(self, view: ViewNumber) -> VidDisperseShare2<T> {
+    fn into_share(self, view: ViewNumber) -> Result<VidDisperseShare2<T>, VidFragmentError> {
         let mut ns_commits = Vec::with_capacity(self.num_namespaces);
         let mut ns_lens = Vec::with_capacity(self.num_namespaces);
         let mut ns_shares = Vec::with_capacity(self.num_namespaces);
@@ -246,7 +249,9 @@ impl<T: NodeType> PendingShare<T> {
             ns_lens.push(piece.ns_payload_byte_len);
             ns_shares.push(piece.ns_share);
         }
-        VidDisperseShare2 {
+        let common = AvidmGf2Common::new(self.param, ns_commits, ns_lens)
+            .map_err(VidFragmentError::InvalidCommon)?;
+        Ok(VidDisperseShare2 {
             view_number: view,
             epoch: Some(self.epoch),
             // Equal to `epoch` by `well_formed`; reusing it is what keeps the
@@ -255,11 +260,7 @@ impl<T: NodeType> PendingShare<T> {
             payload_commitment: self.payload_commitment,
             share: ns_shares.into(),
             recipient_key: self.recipient_key,
-            common: AvidmGf2Common {
-                param: self.param,
-                ns_commits,
-                ns_lens,
-            },
-        }
+            common,
+        })
     }
 }

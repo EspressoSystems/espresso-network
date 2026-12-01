@@ -43,6 +43,16 @@ pub enum VidError {
     InvalidShare,
 }
 
+impl std::error::Error for VidError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Internal(err) = self {
+            Some(err.as_ref())
+        } else {
+            None
+        }
+    }
+}
+
 impl From<Poseidon2Error> for VidError {
     fn from(err: Poseidon2Error) -> Self {
         VidError::Internal(err.into())

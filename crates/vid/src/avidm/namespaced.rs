@@ -3,12 +3,13 @@
 use std::ops::Range;
 
 use jf_merkle_tree::MerkleTreeScheme;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use super::{AvidMCommit, AvidMShare, RawAvidMShare};
 use crate::{
     VidError, VidResult, VidScheme,
     avidm::{AvidMScheme, MerkleTree},
+    utils::checked_sum,
 };
 
 /// Dummy struct for namespaced AvidM scheme
@@ -20,7 +21,7 @@ pub type NsAvidMCommit = super::AvidMCommit;
 pub type NsAvidMParam = super::AvidMParam;
 
 /// Namespaced share for each storage node
-#[derive(Clone, Debug, Hash, Serialize, Deserialize, Eq, PartialEq, Default)]
+#[derive(Clone, Debug, Hash, Serialize, Eq, PartialEq, Default)]
 pub struct NsAvidMShare {
     /// Index number of the given share.
     pub(crate) index: u32,
@@ -30,6 +31,37 @@ pub struct NsAvidMShare {
     pub(crate) ns_lens: Vec<usize>,
     /// Actual share content
     pub(crate) content: Vec<RawAvidMShare>,
+    /// The sum of `ns_lens`, derived from them rather than sent.
+    #[serde(skip_serializing)]
+    payload_byte_len: usize,
+}
+
+impl<'de> Deserialize<'de> for NsAvidMShare {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The fields of NsAvidMShare, except its total length.
+        #[derive(Deserialize)]
+        #[serde(rename = "NsAvidMShare")]
+        struct Fields {
+            index: u32,
+            ns_commits: Vec<AvidMCommit>,
+            ns_lens: Vec<usize>,
+            content: Vec<RawAvidMShare>,
+        }
+        let Fields {
+            index,
+            ns_commits,
+            ns_lens,
+            content,
+        } = Fields::deserialize(deserializer)?;
+        let payload_byte_len = checked_sum(&ns_lens).map_err(D::Error::custom)?;
+        Ok(Self {
+            index,
+            ns_commits,
+            ns_lens,
+            content,
+            payload_byte_len,
+        })
+    }
 }
 
 impl NsAvidMShare {
@@ -53,7 +85,7 @@ impl NsAvidMShare {
 
     /// Return the length of underlying payload in bytes
     pub fn payload_byte_len(&self) -> usize {
-        self.ns_lens.iter().sum()
+        self.payload_byte_len
     }
 
     /// Peek if the share contains a given namespace.
@@ -141,11 +173,13 @@ impl NsAvidMScheme {
             .into_iter()
             .map(|comm| AvidMCommit { commit: comm })
             .collect();
+        let payload_byte_len = checked_sum(&ns_lens)?;
         let mut shares = vec![NsAvidMShare::default(); disperses[0].len()];
         shares.iter_mut().for_each(|share| {
             share.index = disperses[0][0].index;
             share.ns_commits = ns_commits.clone();
             share.ns_lens = ns_lens.clone();
+            share.payload_byte_len = payload_byte_len;
         });
         disperses.into_iter().for_each(|ns_disperse| {
             shares
@@ -232,7 +266,33 @@ impl NsAvidMScheme {
 pub mod tests {
     use rand::{RngCore, seq::SliceRandom};
 
-    use crate::avidm::namespaced::NsAvidMScheme;
+    use crate::avidm::namespaced::{NsAvidMScheme, NsAvidMShare};
+
+    /// A share's namespace lengths are not bound by anything, so lengths whose sum overflows
+    /// make no share, and the serialized form leaves out the derived total.
+    #[test]
+    fn share_rejects_overflowing_ns_lens() {
+        let param = NsAvidMScheme::setup(2, 4).unwrap();
+        let payload = [7u8; 48];
+        let (_commit, shares) =
+            NsAvidMScheme::ns_disperse(&param, &[1; 4], &payload, [0..15, 15..48]).unwrap();
+        let share = &shares[0];
+        assert_eq!(share.payload_byte_len(), 48);
+
+        let decoded: NsAvidMShare =
+            bincode::deserialize(&bincode::serialize(share).unwrap()).unwrap();
+        assert_eq!(&decoded, share);
+        let json = serde_json::to_value(share).unwrap();
+        assert!(json.get("payload_byte_len").is_none());
+        assert_eq!(
+            &serde_json::from_value::<NsAvidMShare>(json.clone()).unwrap(),
+            share
+        );
+
+        let mut overflowing = json;
+        overflowing["ns_lens"] = serde_json::json!([usize::MAX, 1]);
+        assert!(serde_json::from_value::<NsAvidMShare>(overflowing).is_err());
+    }
 
     #[test]
     fn round_trip() {
