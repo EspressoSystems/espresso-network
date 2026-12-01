@@ -71,6 +71,13 @@ async fn decided_leaves_carry_this_nodes_vid_share() {
         ?without_share,
         "checked the VID shares of decided leaves"
     );
+    // A leaf adopted on its certificates before this node's share paired has
+    // none, so a few are fine; a systematic loss is not.
+    assert!(
+        without_share.len() <= with_share,
+        "more than half of the decided leaves carried no VID share: {with_share} with one, none \
+         at heights {without_share:?}"
+    );
 }
 
 /// `share` is `node_key`'s share of `leaf`'s block, and it verifies against the block's
