@@ -1082,7 +1082,10 @@ pub(crate) mod tests {
             epoch_start_block: Some(10960201),
             stake_table_capacity: Some(200),
             chain_config,
-            stake_table: StakeTableConfig { capacity: 200 },
+            stake_table: StakeTableConfig {
+                capacity: 200,
+                genesis: Vec::new(),
+            },
             accounts: Default::default(),
             l1_finalized: L1Finalized::Block(L1BlockInfo {
                 number: 21116303,
