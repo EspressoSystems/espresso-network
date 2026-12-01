@@ -38,7 +38,6 @@ versions = { workspace = true }
 
 [dev-dependencies]
 async-broadcast = { workspace = true }
-bitvec = { workspace = true }
 # Enable our own `testing` feature when building tests.
 hotshot-new-protocol = { path = ".", features = ["testing"] }
 quickcheck = { workspace = true }

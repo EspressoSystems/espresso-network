@@ -10,6 +10,7 @@
 #![forbid(clippy::little_endian_bytes)]
 
 use std::{
+    collections::BTreeMap,
     fmt::{Debug, Display},
     hash::Hash,
 };
@@ -190,21 +191,26 @@ pub trait SignatureKey:
     ///
     /// They reach every leaf commitment, so they are a consensus rule and must not change for a
     /// certificate that already exists.
+    ///
+    /// Each commitment of a certificate copies and hashes them. A scheme whose certificate is
+    /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
-    /// Assemble a certificate from the signatures of the stake table entries set in `signers`.
+    /// Assemble a certificate from `signatures`, each under its signer's index in the stake
+    /// table of `real_qc_pp`.
     ///
-    /// `sigs` holds one signature for each set bit, in ascending stake table index. A verifier
-    /// pairs the n-th signature with the n-th set bit, so any other order gives a certificate
-    /// that fails for a scheme that does not aggregate.
+    /// A scheme that does not aggregate lists its signatures in index order, and a verifier
+    /// pairs each one with the key at its index. Taking them by index leaves no order for a
+    /// caller to get wrong.
     ///
     /// # Errors
-    /// Returns an error if the number of signatures differs from the number of set bits, or if
-    /// `signers` does not fit `real_qc_pp`.
+    /// Every implementation returns an error if an index is outside the stake table, or if the
+    /// stake of the signers is below the threshold of `real_qc_pp`. Signers that are not a
+    /// quorum on their own, as one group of a `TimeoutCertificate3` is, are assembled with
+    /// parameters built for a zero threshold.
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
-        signers: &BitSlice,
-        sigs: &[Self::PureAssembledSignatureType],
+        signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
     ) -> Result<Self::QcType, SignatureError>;
 
     /// generates the genesis public key. Meant to be dummy/filler

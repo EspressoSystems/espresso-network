@@ -20,13 +20,7 @@ client = [
     "hotshot-query-service-types/web",
 ]
 rlp = ["alloy-rlp", "espresso-types/rlp", "hotshot-types/rlp"]
-testing = [
-    "bitvec",
-    "client",
-    "espresso-types/testing",
-    "hotshot-contract-adapter",
-    "rand",
-]
+testing = ["client", "espresso-types/testing", "hotshot-contract-adapter", "rand"]
 
 [dependencies]
 # Direct declaration: default-features = false is ignored on workspace-inherited deps.
@@ -64,7 +58,6 @@ versions = { workspace = true }
 alloy-rlp = { workspace = true, optional = true }
 
 # Testing dependencies
-bitvec = { workspace = true, optional = true }
 hotshot-contract-adapter = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 

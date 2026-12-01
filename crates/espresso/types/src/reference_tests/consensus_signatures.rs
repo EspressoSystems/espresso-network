@@ -7,8 +7,9 @@
 //! Every value is built through [`SignatureKey`] and never from the concrete types, so these tests
 //! guard the same bytes when `SeqTypes::SignatureKey` or its associated types are rebound.
 
+use std::collections::BTreeMap;
+
 use alloy::primitives::{U256, hex};
-use bitvec::prelude::*;
 use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{EpochNumber, Leaf2, ViewNumber},
@@ -210,20 +211,16 @@ where
     SimpleCertificate::new(data, commitment, view, Some(signatures), Default::default())
 }
 
-/// Sign `data` as the members at `signers`, given in ascending order, and assemble the
-/// certificate the way the vote accumulator does.
+/// Sign `data` as the members at `signers` and assemble the certificate the way the vote
+/// accumulator does.
 fn certificate(signers: &[u64], data: &[u8]) -> Qc {
     let stake_table = stake_table();
     let params = Key::public_parameter(&stake_table, U256::from(1));
-    let mut bits = bitvec![0; stake_table.len()];
-    let signatures: Vec<Signature> = signers
+    let signatures: BTreeMap<usize, Signature> = signers
         .iter()
-        .map(|&index| {
-            bits.set(index as usize, true);
-            Key::sign(&member(index).1, data).unwrap()
-        })
+        .map(|&index| (index as usize, Key::sign(&member(index).1, data).unwrap()))
         .collect();
-    Key::assemble(&params, &bits, &signatures).unwrap()
+    Key::assemble(&params, &signatures).unwrap()
 }
 
 /// Member `index` holds stake `index + 1`, so an entry's stake names its member.

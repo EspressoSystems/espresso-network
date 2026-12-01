@@ -219,7 +219,7 @@ mod tests {
         }
 
         let table = Certificate2::stake_table(&membership()).0;
-        let (commitment, (_, signatures)) = accumulator.accumulator.signers.iter().next().unwrap();
+        let (commitment, signatures) = accumulator.accumulator.signers.iter().next().unwrap();
         assert_eq!(signatures.len(), SIGNERS as usize);
         for (index, signature) in signatures {
             let signer = table[*index].stake_table_entry.public_key();
