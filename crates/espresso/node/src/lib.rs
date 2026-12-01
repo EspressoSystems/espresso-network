@@ -1937,7 +1937,10 @@ mod test {
         let version = Version { major: 0, minor: 1 };
         let mut genesis = Genesis {
             chain_config: Default::default(),
-            stake_table: StakeTableConfig { capacity: 10 },
+            stake_table: StakeTableConfig {
+                capacity: 10,
+                genesis: Vec::new(),
+            },
             accounts: Default::default(),
             l1_finalized: L1Finalized::Number { number: 0 },
             header: Default::default(),

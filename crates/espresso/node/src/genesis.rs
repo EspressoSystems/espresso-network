@@ -13,7 +13,8 @@ use espresso_types::{
     v0_3::ChainConfig,
 };
 use hotshot_types::{
-    VersionedDaCommittee, data::EpochNumber, utils::epoch_from_block_number, version_ser,
+    VersionedDaCommittee, data::EpochNumber, network::PeerConfigKeys,
+    utils::epoch_from_block_number, version_ser,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use url::Url;
@@ -59,9 +60,16 @@ impl Serialize for GenesisSource {
 }
 
 /// Initial configuration of an Espresso stake table.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct StakeTableConfig {
     pub capacity: usize,
+
+    /// The stake table the chain starts with, in order, with the DA committee marked in it.
+    ///
+    /// It governs the blocks before epochs and the first two epochs; later stake tables come
+    /// from L1. Its order matters, since certificates of those blocks are verified against it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genesis: Vec<PeerConfigKeys<SeqTypes>>,
 }
 
 /// An L1 block from which an Espresso chain should start syncing.
@@ -581,6 +589,73 @@ mod test {
         }
     }
 
+    /// The genesis stake table of a live network is the one its light client contract committed
+    /// to at launch: the keys, state keys and stakes, in order. The DA flags are not committed
+    /// to. The values are `genesisStakeTableState()` of the light client proxy in
+    /// `contracts/rust/deployment-info/addresses/`.
+    #[rstest::rstest]
+    #[case::mainnet(
+        "mainnet.toml",
+        [
+            "34",
+            "1561632536195555148145050274009949812309785157828896392838981322602622136791",
+            "20147560324529416943341534119711171689827441694011856532375917186049770295574",
+            "349594070000690608819508126396071528924936277306125447047023081215269308099",
+        ]
+    )]
+    #[case::decaf(
+        "decaf.toml",
+        [
+            "34",
+            "15537449421586883550836501187501341069881361744652692224778742334033434168971",
+            "12120651819981047606962049705781322035296824536283399178128761314374270129498",
+            "349594070000690608819508126396071528924936277306125447047023081215269308099",
+        ]
+    )]
+    fn test_live_genesis_stake_table_matches_light_client(
+        #[case] file: &str,
+        #[case] light_client: [&str; 4],
+    ) {
+        let [threshold, bls_key_comm, schnorr_key_comm, amount_comm] = light_client;
+        use std::str::FromStr;
+
+        use hotshot_types::{
+            PeerConfig,
+            light_client::{CircuitField, StakeTableState},
+            stake_table::HSStakeTable,
+            traits::signature_key::SignatureKey,
+        };
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../data/genesis")
+            .join(file);
+        let genesis = Genesis::from_file(&path).unwrap();
+        let table: HSStakeTable<SeqTypes> = genesis
+            .stake_table
+            .genesis
+            .iter()
+            .map(|keys| PeerConfig {
+                stake_table_entry: keys
+                    .stake_table_key
+                    .stake_table_entry(U256::from(keys.stake)),
+                state_ver_key: keys.state_ver_key.clone(),
+                connect_info: keys.connect_info.clone(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let field = |value: &str| CircuitField::from_str(value).unwrap();
+        assert_eq!(
+            table.commitment(genesis.stake_table.capacity).unwrap(),
+            StakeTableState {
+                threshold: field(threshold),
+                bls_key_comm: field(bls_key_comm),
+                schnorr_key_comm: field(schnorr_key_comm),
+                amount_comm: field(amount_comm),
+            },
+            "{file}"
+        );
+    }
+
     #[test]
     fn test_genesis_from_toml_with_optional_fields() {
         let toml = toml! {
@@ -620,7 +695,13 @@ mod test {
 
         let genesis: Genesis = toml::from_str(&toml).unwrap_or_else(|err| panic!("{err:#}"));
         assert_eq!(genesis.genesis_version, Version { major: 0, minor: 1 });
-        assert_eq!(genesis.stake_table, StakeTableConfig { capacity: 10 });
+        assert_eq!(
+            genesis.stake_table,
+            StakeTableConfig {
+                capacity: 10,
+                genesis: Vec::new(),
+            }
+        );
         assert_eq!(
             genesis.chain_config,
             ChainConfig {
@@ -700,7 +781,13 @@ mod test {
 
         let genesis: Genesis = toml::from_str(&toml).unwrap_or_else(|err| panic!("{err:#}"));
 
-        assert_eq!(genesis.stake_table, StakeTableConfig { capacity: 10 });
+        assert_eq!(
+            genesis.stake_table,
+            StakeTableConfig {
+                capacity: 10,
+                genesis: Vec::new(),
+            }
+        );
         assert_eq!(
             genesis.chain_config,
             ChainConfig {
@@ -1169,7 +1256,13 @@ mod test {
         .to_string();
 
         let genesis: Genesis = toml::from_str(&toml).unwrap_or_else(|err| panic!("{err:#}"));
-        assert_eq!(genesis.stake_table, StakeTableConfig { capacity: 10 });
+        assert_eq!(
+            genesis.stake_table,
+            StakeTableConfig {
+                capacity: 10,
+                genesis: Vec::new(),
+            }
+        );
         assert_eq!(*genesis.chain_config.max_block_size, 30000000);
         assert_eq!(genesis.chain_config.base_fee, 1_000_000_000.into());
         assert_eq!(

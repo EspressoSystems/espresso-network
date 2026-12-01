@@ -482,7 +482,10 @@ mod test {
         let genesis_file = tmp.path().join("genesis.toml");
         let genesis = Genesis {
             chain_config: Default::default(),
-            stake_table: StakeTableConfig { capacity: 10 },
+            stake_table: StakeTableConfig {
+                capacity: 10,
+                genesis: Vec::new(),
+            },
             accounts: Default::default(),
             l1_finalized: L1Finalized::Number { number: 0 },
             header: Default::default(),

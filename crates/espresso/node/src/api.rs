@@ -6323,6 +6323,7 @@ mod test {
             chain_config,
             stake_table: StakeTableConfig {
                 capacity: hotshot.stake_table_capacity,
+                genesis: Vec::new(),
             },
             accounts: [(
                 TestConfig::<N>::builder_key().fee_account(),
