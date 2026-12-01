@@ -411,7 +411,8 @@ impl World {
             &params,
             bitvec![1; entries.len()].as_bitslice(),
             &signatures,
-        );
+        )
+        .unwrap();
         let commitment = VersionedVoteData::new(data.clone(), view, &upgrade_lock)
             .expect("versioned vote data")
             .commit();

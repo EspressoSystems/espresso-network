@@ -107,6 +107,7 @@ fn build_assembled_sig<
         signers.as_bitslice(),
         &sig_lists[..],
     )
+    .unwrap()
 }
 
 fn key_pair_for_id<TYPES: NodeType>(

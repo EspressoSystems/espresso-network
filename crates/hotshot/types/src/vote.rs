@@ -118,12 +118,13 @@ pub trait Certificate<TYPES: NodeType, T>: HasViewNumber {
         upgrade_lock: &UpgradeLock<TYPES>,
     ) -> Result<Commitment<VersionedVoteData<TYPES, Self::Voteable>>>;
 }
-/// Mapping of vote commitment to signatures and bitvec
+/// Mapping of vote commitment to the signer bit vector and the signatures, each under its
+/// signer's stake table index.
 type SignersMap<COMMITMENT, KEY> = HashMap<
     COMMITMENT,
     (
         BitVec,
-        Vec<<KEY as SignatureKey>::PureAssembledSignatureType>,
+        BTreeMap<usize, <KEY as SignatureKey>::PureAssembledSignatureType>,
     ),
 >;
 
@@ -141,7 +142,8 @@ pub struct VoteAccumulator<
         <TYPES::SignatureKey as SignatureKey>::PureAssembledSignatureType,
     >,
     /// A bitvec to indicate which node is active and send out a valid signature for certificate aggregation, this automatically do uniqueness check
-    /// And a list of valid signatures for certificate aggregation
+    /// And the signatures for certificate aggregation, which `assemble` takes in the order of
+    /// their signers' stake table indices, not the order the votes arrived in
     pub signers: SignersMap<
         Commitment<VersionedVoteData<TYPES, <VOTE as Vote<TYPES>>::Commitment>>,
         TYPES::SignatureKey,
@@ -218,16 +220,16 @@ impl<
         if total_vote_map.contains_key(&key) {
             return None;
         }
-        let (signers, sig_list) = self
+        let (signers, signatures) = self
             .signers
             .entry(vote_commitment)
-            .or_insert((bitvec![0; total_nodes], Vec::new()));
+            .or_insert((bitvec![0; total_nodes], BTreeMap::new()));
         if signers.get(vote_node_id).as_deref() == Some(&true) {
             error!("Node id is already in signers list");
             return None;
         }
         signers.set(vote_node_id, true);
-        sig_list.push(original_signature);
+        signatures.insert(vote_node_id, original_signature);
 
         *total_stake_casted += stake_table_entry.stake_table_entry.stake();
         total_vote_map.insert(key, (vote.signature(), vote_commitment));
@@ -241,11 +243,18 @@ impl<
                     threshold,
                 );
 
-            let real_qc_sig = <TYPES::SignatureKey as SignatureKey>::assemble(
+            let sig_list: Vec<_> = signatures.values().cloned().collect();
+            let real_qc_sig = match <TYPES::SignatureKey as SignatureKey>::assemble(
                 &real_qc_pp,
                 signers.as_bitslice(),
-                &sig_list[..],
-            );
+                &sig_list,
+            ) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    error!("Failed to assemble certificate: {e}");
+                    return None;
+                },
+            };
 
             let cert = CERT::create_signed_certificate(
                 vote_commitment,

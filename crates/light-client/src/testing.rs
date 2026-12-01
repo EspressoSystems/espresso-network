@@ -685,7 +685,8 @@ impl InnerTestClient {
                     &next_pp,
                     &std::iter::repeat_n(true, next_keys.len()).collect::<BitVec>(),
                     &next_sigs,
-                );
+                )
+                .unwrap();
 
                 Some(NextEpochQuorumCertificate2::new(
                     data,
@@ -730,7 +731,8 @@ impl InnerTestClient {
                 &pp,
                 &std::iter::repeat_n(true, quorum.len()).collect::<BitVec>(),
                 &signatures,
-            );
+            )
+            .unwrap();
             let qc = QuorumCertificate2::create_signed_certificate(
                 quorum_data_comm,
                 quorum_data,
@@ -760,7 +762,8 @@ impl InnerTestClient {
                     &pp,
                     &std::iter::repeat_n(true, quorum.len()).collect::<BitVec>(),
                     &cert2_sigs,
-                );
+                )
+                .unwrap();
                 let cert2 = Certificate2::<SeqTypes>::create_signed_certificate(
                     vote2_data_comm,
                     vote2_data,

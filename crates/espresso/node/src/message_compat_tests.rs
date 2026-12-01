@@ -415,7 +415,7 @@ fn assemble_qc_signature(
     let stake_entries = vec![signer.stake_table_entry(U256::from(1))];
     let params = <PubKey as SignatureKey>::public_parameter(&stake_entries, U256::from(1));
     let signers = bitvec![1; stake_entries.len()];
-    <PubKey as SignatureKey>::assemble(&params, signers.as_bitslice(), &[partial])
+    <PubKey as SignatureKey>::assemble(&params, signers.as_bitslice(), &[partial]).unwrap()
 }
 
 /// One instance of every new protocol message variant.

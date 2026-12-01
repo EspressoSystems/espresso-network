@@ -712,6 +712,7 @@ mod test {
             &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
             &sigs,
         )
+        .unwrap()
     }
 
     fn boundary_signed_qc(

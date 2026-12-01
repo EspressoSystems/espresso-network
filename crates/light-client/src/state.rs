@@ -2788,7 +2788,7 @@ mod test {
             .filter(signed)
             .map(|e| PubKey::sign(&keys[&e.stake_key], commit.as_ref()).unwrap())
             .collect();
-        let signature = PubKey::assemble(&pp, &bits, &signatures);
+        let signature = PubKey::assemble(&pp, &bits, &signatures).unwrap();
         QuorumCertificate2::create_signed_certificate(commit, data, signature, view)
     }
 

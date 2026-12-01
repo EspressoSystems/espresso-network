@@ -113,20 +113,24 @@ impl<T: NodeType> TimeoutCertificate3<T> {
             }
             let signatures: Vec<_> = signers.into_values().collect();
             T::SignatureKey::assemble(&params, &bits, &signatures)
+                .wrap()
+                .context(|e| warn!("failed to assemble timeout signatures: {e}"))
         };
         let earlier = by_lock
             .into_iter()
-            .map(|(lock, signers)| TimeoutSignatures {
-                lock,
-                signatures: aggregate(signers),
+            .map(|(lock, signers)| {
+                Ok(TimeoutSignatures {
+                    lock,
+                    signatures: aggregate(signers)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             view_number: view,
             epoch,
             latest: LatestTimeoutSignatures {
                 lock_cert,
-                signatures: aggregate(latest),
+                signatures: aggregate(latest)?,
             },
             earlier,
         })

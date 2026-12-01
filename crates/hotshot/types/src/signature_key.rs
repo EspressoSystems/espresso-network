@@ -177,9 +177,8 @@ impl SignatureKey for BLSPubKey {
         real_qc_pp: &Self::QcParams<'_>,
         signers: &BitSlice,
         sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType {
+    ) -> Result<Self::QcType, SignatureError> {
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, signers, sigs)
-            .expect("this assembling shouldn't fail")
     }
 
     fn genesis_proposer_pk() -> Self {
@@ -400,6 +399,29 @@ mod tests {
         .unwrap();
         let result = BLSPubKey::signers(&qc_pp, &qc).unwrap();
         assert_eq!(result, vec![kp1.ver_key(), kp2.ver_key()]);
+    }
+
+    #[test]
+    fn test_assemble_rejects_a_signature_count_that_differs_from_the_signers() {
+        let keys: Vec<_> = (0..3)
+            .map(|index| BLSPubKey::generated_from_seed_indexed([0; 32], index))
+            .collect();
+        let entries: Vec<_> = keys
+            .iter()
+            .map(|(key, _)| key.stake_table_entry(U256::from(1u8)))
+            .collect();
+        let qc_pp = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+        let msg = [55u8; 32];
+        let sigs: Vec<_> = keys
+            .iter()
+            .map(|(_, private_key)| BLSPubKey::sign(private_key, &msg).unwrap())
+            .collect();
+        // nodes 0 and 1 sign
+        let signers = bitvec![1, 1, 0];
+
+        assert!(BLSPubKey::assemble(&qc_pp, &signers, &sigs[..2]).is_ok());
+        assert!(BLSPubKey::assemble(&qc_pp, &signers, &sigs[..1]).is_err());
+        assert!(BLSPubKey::assemble(&qc_pp, &signers, &sigs).is_err());
     }
 
     #[test]

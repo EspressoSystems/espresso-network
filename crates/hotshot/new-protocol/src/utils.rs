@@ -220,6 +220,7 @@ mod test {
             &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
             &sigs,
         )
+        .unwrap()
     }
 
     fn signed_qc(

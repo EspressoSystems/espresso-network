@@ -192,12 +192,20 @@ pub trait SignatureKey:
     /// certificate that already exists.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
-    /// assemble the signature from the partial signature and the indication of signers in `BitVec`
+    /// Assemble a certificate from the signatures of the stake table entries set in `signers`.
+    ///
+    /// `sigs` holds one signature for each set bit, in ascending stake table index. A verifier
+    /// pairs the n-th signature with the n-th set bit, so any other order gives a certificate
+    /// that fails for a scheme that does not aggregate.
+    ///
+    /// # Errors
+    /// Returns an error if the number of signatures differs from the number of set bits, or if
+    /// `signers` does not fit `real_qc_pp`.
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
         signers: &BitSlice,
         sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType;
+    ) -> Result<Self::QcType, SignatureError>;
 
     /// generates the genesis public key. Meant to be dummy/filler
     #[must_use]

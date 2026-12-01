@@ -223,7 +223,7 @@ fn certificate(signers: &[u64], data: &[u8]) -> Qc {
             Key::sign(&member(index).1, data).unwrap()
         })
         .collect();
-    Key::assemble(&params, &bits, &signatures)
+    Key::assemble(&params, &bits, &signatures).unwrap()
 }
 
 /// Member `index` holds stake `index + 1`, so an entry's stake names its member.

@@ -175,3 +175,81 @@ where
         valid
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hotshot_example_types::node_types::TestTypes;
+    use hotshot_types::{
+        data::{EpochNumber, ViewNumber},
+        epoch_membership::EpochMembership,
+        signature_key::BLSPubKey,
+        simple_certificate::SuccessThreshold,
+        simple_vote::{SimpleVote, Vote2Data},
+        traits::signature_key::{SignatureKey, StakeTableEntryType},
+        vote::Certificate,
+    };
+
+    use super::{Cert, CheckedAccumulator};
+    use crate::{
+        helpers::test_upgrade_lock, message::Vote2, tests::common::utils::mock_membership,
+    };
+
+    type Accumulator = CheckedAccumulator<TestTypes, Vote2<TestTypes>, SuccessThreshold>;
+    type Certificate2 = Cert<TestTypes, Vote2<TestTypes>, SuccessThreshold>;
+
+    /// The success threshold of the ten members of [`mock_membership`], so the last of this many
+    /// votes forms the certificate.
+    const SIGNERS: u64 = 7;
+
+    /// A scheme that does not aggregate pairs the n-th signature of a certificate with its n-th
+    /// signer, so the order has to come from the stake table and not from the network.
+    #[tokio::test]
+    async fn votes_form_the_same_certificate_in_any_arrival_order() {
+        let in_order = certify((0..SIGNERS).map(vote));
+        let reversed = certify((0..SIGNERS).rev().map(vote));
+
+        assert_eq!(in_order, reversed);
+    }
+
+    #[tokio::test]
+    async fn each_signature_is_kept_under_the_index_of_its_signer() {
+        let mut accumulator = Accumulator::new(membership(), test_upgrade_lock());
+        for node in (0..SIGNERS).rev() {
+            accumulator.add(vote(node));
+        }
+
+        let table = Certificate2::stake_table(&membership()).0;
+        let (commitment, (_, signatures)) = accumulator.accumulator.signers.iter().next().unwrap();
+        assert_eq!(signatures.len(), SIGNERS as usize);
+        for (index, signature) in signatures {
+            let signer = table[*index].stake_table_entry.public_key();
+            assert!(signer.validate(signature, commitment.as_ref()));
+        }
+    }
+
+    fn certify(votes: impl Iterator<Item = Vote2<TestTypes>>) -> Certificate2 {
+        let mut accumulator = Accumulator::new(membership(), test_upgrade_lock());
+        votes
+            .filter_map(|vote| accumulator.add(vote))
+            .next()
+            .expect("the votes reach the threshold")
+    }
+
+    fn vote(node: u64) -> Vote2<TestTypes> {
+        let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node);
+        let data = Vote2Data {
+            leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf").finalize(),
+            epoch: EpochNumber::genesis(),
+            block_number: 1,
+        };
+        let view = ViewNumber::new(1);
+        SimpleVote::create_signed_vote(data, view, &key, &private_key, &test_upgrade_lock())
+            .unwrap()
+    }
+
+    fn membership() -> EpochMembership<TestTypes> {
+        mock_membership()
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap()
+    }
+}

@@ -1962,14 +1962,16 @@ where
     let qc_pp = <BLSPubKey as SignatureKey>::public_parameter(&entries, threshold);
 
     let mut signer_bits = bitvec![0; stake_table.len()];
-    let mut signatures = Vec::new();
+    let mut by_signer = BTreeMap::new();
     for (node, signature) in shares {
         signer_bits.set(*node as usize, true);
-        signatures.push(signature.clone());
+        by_signer.insert(*node, signature.clone());
     }
+    let signatures: Vec<_> = by_signer.into_values().collect();
 
     let assembled =
-        <BLSPubKey as SignatureKey>::assemble(&qc_pp, signer_bits.as_bitslice(), &signatures[..]);
+        <BLSPubKey as SignatureKey>::assemble(&qc_pp, signer_bits.as_bitslice(), &signatures)
+            .expect("one signature for each signer");
     let vote_commitment = VersionedVoteData::new(data.clone(), view_number, &upgrade_lock)
         .expect("versioned vote data")
         .commit();
