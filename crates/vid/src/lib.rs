@@ -43,15 +43,8 @@ pub enum VidError {
     InvalidShare,
 }
 
-impl std::error::Error for VidError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Self::Internal(err) = self {
-            Some(err.as_ref())
-        } else {
-            None
-        }
-    }
-}
+/// Its `Display` includes any inner error, so it has no `source`, which would print it twice.
+impl std::error::Error for VidError {}
 
 impl From<Poseidon2Error> for VidError {
     fn from(err: Poseidon2Error) -> Self {

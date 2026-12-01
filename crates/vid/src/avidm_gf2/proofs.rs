@@ -67,10 +67,15 @@ impl NsAvidmGf2Scheme {
         ns_payload: Vec<u8>,
         ns_index: usize,
     ) -> VidResult<NsProof> {
+        if common.ns_commits.len() != common.ns_lens().len() {
+            return Err(VidError::Internal(anyhow::anyhow!(
+                "Inconsistent common data"
+            )));
+        }
         if ns_index >= common.ns_commits.len() {
             return Err(VidError::IndexOutOfBound);
         }
-        if common.ns_lens().get(ns_index) != Some(&ns_payload.len()) {
+        if common.ns_lens()[ns_index] != ns_payload.len() {
             return Err(VidError::Internal(anyhow::anyhow!(
                 "Namespace payload length is inconsistent with the namespace length"
             )));
@@ -184,6 +189,15 @@ mod tests {
             "a long read"
         );
         assert!(NsAvidmGf2Scheme::namespace_proof(&common, &payload[..99], 4).is_err());
+
+        // More namespace lengths than commitments: both entry points refuse it.
+        let mut inconsistent = common.clone();
+        inconsistent.ns_commits.pop();
+        assert!(NsAvidmGf2Scheme::namespace_proof(&inconsistent, &payload, 0).is_err());
+        assert!(
+            NsAvidmGf2Scheme::namespace_proof_of(&inconsistent, payload[0..10].to_vec(), 0)
+                .is_err()
+        );
     }
 
     /// The commitment does not bind the namespace lengths, so a common may carry any that do

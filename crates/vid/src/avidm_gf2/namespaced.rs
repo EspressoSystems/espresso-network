@@ -568,7 +568,7 @@ pub mod tests {
                 );
             }
         }
-        for ns_len in [0, window.start - 1, window.end, 100] {
+        for ns_len in [0, window.start - 1, window.end, 100, usize::MAX - 70] {
             let tampered = with_ns_lens(&common, vec![ns_len, 70]);
             for share in &shares {
                 assert_eq!(

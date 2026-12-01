@@ -28,7 +28,7 @@ pub struct NsAvidMShare {
     /// The list of all namespace commitments
     pub(crate) ns_commits: Vec<AvidMCommit>,
     /// The size of each namespace
-    pub(crate) ns_lens: Vec<usize>,
+    ns_lens: Vec<usize>,
     /// Actual share content
     pub(crate) content: Vec<RawAvidMShare>,
     /// The sum of `ns_lens`, derived from them rather than sent.
@@ -53,7 +53,19 @@ impl<'de> Deserialize<'de> for NsAvidMShare {
             ns_lens,
             content,
         } = Fields::deserialize(deserializer)?;
-        let payload_byte_len = checked_sum(&ns_lens).map_err(D::Error::custom)?;
+        Self::new(index, ns_commits, ns_lens, content).map_err(D::Error::custom)
+    }
+}
+
+impl NsAvidMShare {
+    /// A share with the namespace lengths `ns_lens`, which must not overflow when summed.
+    pub(crate) fn new(
+        index: u32,
+        ns_commits: Vec<AvidMCommit>,
+        ns_lens: Vec<usize>,
+        content: Vec<RawAvidMShare>,
+    ) -> VidResult<Self> {
+        let payload_byte_len = checked_sum(&ns_lens)?;
         Ok(Self {
             index,
             ns_commits,
@@ -62,9 +74,7 @@ impl<'de> Deserialize<'de> for NsAvidMShare {
             payload_byte_len,
         })
     }
-}
 
-impl NsAvidMShare {
     /// Return the number of namespaces.
     /// WARN: it assume that the share is well formed, i.e. `ns_commits`, `ns_lens`, and `content` have the same length.
     pub fn num_nss(&self) -> usize {
@@ -173,21 +183,27 @@ impl NsAvidMScheme {
             .into_iter()
             .map(|comm| AvidMCommit { commit: comm })
             .collect();
-        let payload_byte_len = checked_sum(&ns_lens)?;
-        let mut shares = vec![NsAvidMShare::default(); disperses[0].len()];
-        shares.iter_mut().for_each(|share| {
-            share.index = disperses[0][0].index;
-            share.ns_commits = ns_commits.clone();
-            share.ns_lens = ns_lens.clone();
-            share.payload_byte_len = payload_byte_len;
-        });
-        disperses.into_iter().for_each(|ns_disperse| {
-            shares
-                .iter_mut()
-                .zip(ns_disperse)
-                .for_each(|(share, ns_share)| share.content.push(ns_share.content))
-        });
+        let shares = Self::assemble_shares(ns_commits, ns_lens, disperses)?;
         Ok((commit, shares))
+    }
+
+    /// The shares of each storage node, from the per-namespace dispersals `disperses`.
+    pub(crate) fn assemble_shares(
+        ns_commits: Vec<AvidMCommit>,
+        ns_lens: Vec<usize>,
+        disperses: Vec<Vec<AvidMShare>>,
+    ) -> VidResult<Vec<NsAvidMShare>> {
+        let index = disperses[0][0].index;
+        let mut contents = vec![Vec::new(); disperses[0].len()];
+        for ns_disperse in disperses {
+            for (content, ns_share) in contents.iter_mut().zip(ns_disperse) {
+                content.push(ns_share.content);
+            }
+        }
+        contents
+            .into_iter()
+            .map(|content| NsAvidMShare::new(index, ns_commits.clone(), ns_lens.clone(), content))
+            .collect()
     }
 
     /// Verify a namespaced share

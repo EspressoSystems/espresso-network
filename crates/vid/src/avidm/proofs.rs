@@ -305,7 +305,7 @@ mod tests {
         avidm::{
             AvidMCommit, AvidMParam, AvidMScheme, AvidMShare, Config, F, MerkleTree, RawAvidMShare,
             config::AvidMConfig,
-            namespaced::{NsAvidMCommit, NsAvidMScheme, NsAvidMShare},
+            namespaced::{NsAvidMCommit, NsAvidMScheme},
             proofs::AvidMBadEncodingProof,
             radix2_domain,
         },
@@ -479,18 +479,7 @@ mod tests {
             .into_iter()
             .map(|comm| AvidMCommit { commit: comm })
             .collect();
-        let mut shares = vec![NsAvidMShare::default(); disperses[0].len()];
-        shares.iter_mut().for_each(|share| {
-            share.index = disperses[0][0].index;
-            share.ns_commits = ns_commits.clone();
-            share.ns_lens = ns_lens.clone();
-        });
-        disperses.into_iter().for_each(|ns_disperse| {
-            shares
-                .iter_mut()
-                .zip(ns_disperse)
-                .for_each(|(share, ns_share)| share.content.push(ns_share.content))
-        });
+        let shares = NsAvidMScheme::assemble_shares(ns_commits, ns_lens, disperses).unwrap();
 
         // generate bad encoding proof for the second namespace
         let proof =

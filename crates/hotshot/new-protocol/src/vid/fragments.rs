@@ -36,7 +36,7 @@ pub enum VidFragmentError {
     MissingEpoch,
 
     #[error("fragments make no valid VID common: {0}")]
-    InvalidCommon(#[source] ::vid::VidError),
+    InvalidCommon(::vid::VidError),
 
     #[error("fragment target epoch {target_epoch:?} does not match its epoch {epoch:?}")]
     TargetEpochMismatch {
@@ -91,6 +91,8 @@ impl<T: NodeType> VidFragmentAccumulator<T> {
             return Ok(None);
         }
         let pending = self.take_pending(view, epoch, disperser);
+        // Retired even if the share turns out invalid: the same fragments give the same common,
+        // so a disperser gets one attempt per view, and its resends are ignored.
         self.completed
             .entry((view, epoch))
             .or_default()
