@@ -190,6 +190,9 @@ pub trait SignatureKey:
     ///
     /// They reach every leaf commitment, so they are a consensus rule and must not change for a
     /// certificate that already exists.
+    ///
+    /// Each commitment of a certificate copies and hashes them. A scheme whose certificate is
+    /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
     /// assemble the signature from the partial signature and the indication of signers in `BitVec`
