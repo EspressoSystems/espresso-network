@@ -1,3 +1,4 @@
+mod decide_vid_share_tests;
 mod external_event_handler;
 mod lc_contract_headers;
 mod lc_contract_seed;

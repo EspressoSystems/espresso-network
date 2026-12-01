@@ -570,7 +570,7 @@ where
                     };
                     let vid_share = vid_share
                         .as_ref()
-                        .map(|share| VidDisperseShare::V2(share.data.clone()));
+                        .map(|share| VidDisperseShare::V2(share.clone()));
                     LeafInfo::new(leaf.clone(), state, delta, vid_share, None)
                 })
                 .collect();
