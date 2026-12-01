@@ -35,7 +35,7 @@
 <a href=#35 id=35 data-nosnippet>35</a>};
 <a href=#36 id=36 data-nosnippet>36</a><span class="attr">#[cfg(feature = <span class="string">"node"</span>)]
 <a href=#37 id=37 data-nosnippet>37</a></span><span class="kw">use </span>hotshot_contract_adapter::sol_types::FeeContract;
-<a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span>hotshot_types::traits::metrics::Metrics;
+<a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span>hotshot_metrics::Metrics;
 <a href=#39 id=39 data-nosnippet>39</a><span class="attr">#[cfg(feature = <span class="string">"node"</span>)]
 <a href=#40 id=40 data-nosnippet>40</a></span><span class="kw">use </span>lru::LruCache;
 <a href=#41 id=41 data-nosnippet>41</a><span class="attr">#[cfg(feature = <span class="string">"node"</span>)]
@@ -1588,7 +1588,7 @@
 <a href=#1588 id=1588 data-nosnippet>1588</a>        providers::{ext::AnvilApi, layers::AnvilProvider},
 <a href=#1589 id=1589 data-nosnippet>1589</a>    };
 <a href=#1590 id=1590 data-nosnippet>1590</a>    <span class="kw">use </span>espresso_contract_deployer::{Contracts, deploy_fee_contract_proxy};
-<a href=#1591 id=1591 data-nosnippet>1591</a>    <span class="kw">use </span>hotshot_types::traits::metrics::NoMetrics;
+<a href=#1591 id=1591 data-nosnippet>1591</a>    <span class="kw">use </span>hotshot_metrics::NoMetrics;
 <a href=#1592 id=1592 data-nosnippet>1592</a>    <span class="kw">use </span>serde_json::{Value, json};
 <a href=#1593 id=1593 data-nosnippet>1593</a>    <span class="kw">use </span>time::OffsetDateTime;
 <a href=#1594 id=1594 data-nosnippet>1594</a>    <span class="kw">use </span>warp::Filter;

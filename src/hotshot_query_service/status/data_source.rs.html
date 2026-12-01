@@ -12,12 +12,12 @@
 <a href=#12 id=12 data-nosnippet>12</a>
 <a href=#13 id=13 data-nosnippet>13</a></span><span class="kw">use </span>async_trait::async_trait;
 <a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>chrono::Utc;
-<a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span>hotshot_types::traits::metrics::Metrics;
-<a href=#16 id=16 data-nosnippet>16</a>
-<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use crate</span>::{
-<a href=#18 id=18 data-nosnippet>18</a>    QueryError, QueryResult,
-<a href=#19 id=19 data-nosnippet>19</a>    metrics::{MetricsError, PrometheusMetrics},
-<a href=#20 id=20 data-nosnippet>20</a>};
+<a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span>hotshot_metrics::{
+<a href=#16 id=16 data-nosnippet>16</a>    Metrics,
+<a href=#17 id=17 data-nosnippet>17</a>    prometheus::{MetricsError, PrometheusMetrics},
+<a href=#18 id=18 data-nosnippet>18</a>};
+<a href=#19 id=19 data-nosnippet>19</a>
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use crate</span>::{QueryError, QueryResult};
 <a href=#21 id=21 data-nosnippet>21</a>
 <a href=#22 id=22 data-nosnippet>22</a><span class="kw">pub trait </span>HasMetrics {
 <a href=#23 id=23 data-nosnippet>23</a>    <span class="kw">fn </span>metrics(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>PrometheusMetrics;

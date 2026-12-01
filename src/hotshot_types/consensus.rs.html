@@ -10,20 +10,20 @@
 <a href=#10 id=10 data-nosnippet>10</a>
 <a href=#11 id=11 data-nosnippet>11</a><span class="kw">use </span>alloy_primitives::U256;
 <a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>committable::Commitment;
-<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>hotshot_utils::anytrace::<span class="kw-2">*</span>;
-<a href=#14 id=14 data-nosnippet>14</a>
-<a href=#15 id=15 data-nosnippet>15</a><span class="kw">pub use </span><span class="kw">crate</span>::utils::{View, ViewInner};
-<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use crate</span>::{
-<a href=#17 id=17 data-nosnippet>17</a>    constants::EPOCH_PARTICIPATION_HISTORY,
-<a href=#18 id=18 data-nosnippet>18</a>    data::{EpochNumber, Leaf2, VidDisperseShare, ViewNumber},
-<a href=#19 id=19 data-nosnippet>19</a>    epoch_membership::EpochMembershipCoordinator,
-<a href=#20 id=20 data-nosnippet>20</a>    message::Proposal,
-<a href=#21 id=21 data-nosnippet>21</a>    simple_certificate::QuorumCertificate2,
-<a href=#22 id=22 data-nosnippet>22</a>    simple_vote::HasEpoch,
-<a href=#23 id=23 data-nosnippet>23</a>    stake_table::{HSStakeTable, StakeTableEntries},
-<a href=#24 id=24 data-nosnippet>24</a>    traits::{
-<a href=#25 id=25 data-nosnippet>25</a>        BlockPayload,
-<a href=#26 id=26 data-nosnippet>26</a>        metrics::{Counter, Gauge, Histogram, Metrics, NoMetrics},
+<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>hotshot_metrics::{Counter, Gauge, Histogram, Metrics, NoMetrics};
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>hotshot_utils::anytrace::<span class="kw-2">*</span>;
+<a href=#15 id=15 data-nosnippet>15</a>
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">pub use </span><span class="kw">crate</span>::utils::{View, ViewInner};
+<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use crate</span>::{
+<a href=#18 id=18 data-nosnippet>18</a>    constants::EPOCH_PARTICIPATION_HISTORY,
+<a href=#19 id=19 data-nosnippet>19</a>    data::{EpochNumber, Leaf2, VidDisperseShare, ViewNumber},
+<a href=#20 id=20 data-nosnippet>20</a>    epoch_membership::EpochMembershipCoordinator,
+<a href=#21 id=21 data-nosnippet>21</a>    message::Proposal,
+<a href=#22 id=22 data-nosnippet>22</a>    simple_certificate::QuorumCertificate2,
+<a href=#23 id=23 data-nosnippet>23</a>    simple_vote::HasEpoch,
+<a href=#24 id=24 data-nosnippet>24</a>    stake_table::{HSStakeTable, StakeTableEntries},
+<a href=#25 id=25 data-nosnippet>25</a>    traits::{
+<a href=#26 id=26 data-nosnippet>26</a>        BlockPayload,
 <a href=#27 id=27 data-nosnippet>27</a>        node_implementation::NodeType,
 <a href=#28 id=28 data-nosnippet>28</a>        signature_key::{SignatureKey, StakeTableEntryType},
 <a href=#29 id=29 data-nosnippet>29</a>    },
