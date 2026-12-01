@@ -679,6 +679,7 @@ impl TestNetwork {
             // TODO we apparently have two `capacity` configurations
             stake_table: StakeTableConfig {
                 capacity: STAKE_TABLE_CAPACITY_FOR_TEST,
+                genesis: Vec::new(),
             },
             l1_finalized: L1Finalized::Number { number: 20 },
             header: Default::default(),
