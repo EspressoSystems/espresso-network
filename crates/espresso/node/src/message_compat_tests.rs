@@ -582,10 +582,7 @@ async fn reference_new_protocol_messages(
                     cert1: cert1.clone(),
                     timeout: Some(timeout_cert3.clone()),
                 },
-                &Signer::new(priv_key.clone()),
-                &membership
-                    .stake_table_for_epoch(epoch)
-                    .expect("the epoch has a stake table"),
+                &Signer::new(priv_key.clone(), membership.clone()),
             )
             .unwrap(),
         )
@@ -764,8 +761,13 @@ async fn reference_new_protocol_messages(
                 hashes: vec![transaction.commit()],
             })),
             MessageType::ProposalFetch(ProposalFetchMessage::Request(
-                ProposalFetchRequest::new(view, sender, &Signer::new(priv_key.clone()), None)
-                    .unwrap(),
+                ProposalFetchRequest::new(
+                    view,
+                    sender,
+                    &Signer::new(priv_key.clone(), membership.clone()),
+                    epoch,
+                )
+                .unwrap(),
             )),
             MessageType::ProposalFetch(ProposalFetchMessage::Response(Box::new(signed_proposal))),
             MessageType::PayloadFetch(PayloadFetchMessage::Req(Request::new(

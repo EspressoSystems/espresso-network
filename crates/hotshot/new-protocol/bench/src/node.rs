@@ -31,6 +31,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     signature_key::BLSPubKey,
+    signer::Signer,
     traits::{
         BlockPayload, metrics::NoMetrics, node_implementation::NodeType,
         signature_key::SignatureKey,
@@ -150,11 +151,12 @@ async fn build_coordinator(
         cfg.node_id,
     );
     let state_private_key = state_key_pair.sign_key_ref().clone();
+    let signer = Signer::new(private_key, membership.clone());
 
     let mut consensus = Consensus::new(
         membership.clone(),
         public_key,
-        private_key.clone(),
+        signer.clone(),
         state_private_key,
         cfg.total_nodes,
         upgrade_lock.clone(),
@@ -178,7 +180,7 @@ async fn build_coordinator(
         membership.clone(),
         network.sender().clone(),
         public_key,
-        private_key.clone(),
+        signer.clone(),
     );
     vid_disperser.set_tracer(tracer.clone());
 
@@ -245,7 +247,7 @@ async fn build_coordinator(
             UpgradeConfig::default(),
             upgrade_lock.clone(),
             public_key,
-            private_key.clone(),
+            signer.clone(),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
         .vid_disperser(vid_disperser)
@@ -256,7 +258,7 @@ async fn build_coordinator(
         .share_validator(share_validator)
         .storage(hotshot_new_protocol::storage::Storage::new(
             TestStorage::default(),
-            private_key,
+            signer,
         ))
         .client(client)
         .membership_coordinator(membership)

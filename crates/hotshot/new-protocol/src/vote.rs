@@ -777,7 +777,6 @@ mod tests {
         epoch_membership::EpochMembership,
         message::UpgradeLock,
         signature_key::BLSPubKey,
-        signer::Signer,
         simple_certificate::{
             Certificate1, SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3,
             TimeoutEvidence, UpgradeCertificate,
@@ -799,7 +798,7 @@ mod tests {
         helpers::{test_timeout_epoch_lock, test_upgrade_lock},
         message::{CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote2},
         tests::common::{
-            signing::signing_membership,
+            signing::test_signer,
             utils::{
                 TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
                 mock_membership,
@@ -838,8 +837,7 @@ mod tests {
             data,
             view,
             &pub_key,
-            &Signer::new(priv_key.clone()),
-            &signing_membership(),
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign vote")
@@ -863,8 +861,7 @@ mod tests {
             data,
             view,
             &pub_key,
-            &Signer::new(priv_key.clone()),
-            &signing_membership(),
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign vote")
@@ -1319,8 +1316,7 @@ mod tests {
                 epoch,
                 cert.clone(),
                 &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
+                &test_signer(&priv_key),
                 &lock,
             )
             .unwrap()
@@ -1379,8 +1375,7 @@ mod tests {
                 epoch,
                 cert.clone(),
                 &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
+                &test_signer(&priv_key),
                 &lock,
             )
             .unwrap();
@@ -1430,8 +1425,7 @@ mod tests {
                 epoch,
                 Some(cert.clone()),
                 &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
+                &test_signer(&priv_key),
                 &lock,
             )
             .unwrap()
@@ -1465,8 +1459,7 @@ mod tests {
             epoch,
             Some(later.clone()),
             &pub_key,
-            &Signer::new(priv_key.clone()),
-            &signing_membership(),
+            &test_signer(&priv_key),
             &lock,
         )
         .unwrap();
@@ -1534,8 +1527,7 @@ mod tests {
             epoch,
             Some(own.clone()),
             &pub_key,
-            &Signer::new(priv_key.clone()),
-            &signing_membership(),
+            &test_signer(&priv_key),
             &lock,
         )
         .unwrap();
@@ -1591,15 +1583,9 @@ mod tests {
                 epoch: Some(epoch),
                 block_number: Some(*view),
             };
-            let vote = SimpleVote::create_signed_vote(
-                data,
-                view,
-                &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
-                lock,
-            )
-            .expect("failed to sign quorum vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign quorum vote");
             if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
@@ -1690,8 +1676,7 @@ mod tests {
                 data,
                 view,
                 &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
+                &test_signer(&priv_key),
                 &test_upgrade_lock(),
             )
             .expect("Failed to sign vote");
@@ -2008,15 +1993,9 @@ mod tests {
                 view,
                 epoch: Some(epoch),
             };
-            let vote = SimpleVote::create_signed_vote(
-                data,
-                view,
-                &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
-                lock,
-            )
-            .expect("failed to sign timeout vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign timeout vote");
             if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
@@ -2040,15 +2019,9 @@ mod tests {
                 epoch,
                 lock: None,
             };
-            let vote = SimpleVote::create_signed_vote(
-                data,
-                view,
-                &pub_key,
-                &Signer::new(priv_key.clone()),
-                &signing_membership(),
-                lock,
-            )
-            .expect("failed to sign timeout vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign timeout vote");
             (None, pub_key, vote.signature())
         });
         TimeoutCertificate3::assemble(view, epoch, &entries, votes.collect::<Vec<_>>(), None)
@@ -2223,8 +2196,7 @@ mod tests {
             upgrade_data(view),
             view,
             &pub_key,
-            &Signer::new(priv_key.clone()),
-            &signing_membership(),
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign vote")

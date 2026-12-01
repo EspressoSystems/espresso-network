@@ -65,6 +65,7 @@ use crate::{
     },
     network::Cliquenet,
     storage::{NewProtocolStorage, Storage, StorageOutput},
+    tests::common::signing::test_signer,
 };
 
 type Signature = <BLSPubKey as SignatureKey>::PureAssembledSignatureType;
@@ -524,7 +525,7 @@ async fn stored_vid_share_is_signed_with_the_node_key() {
     let share = test_data.views[0].vid_share_for(&node_key);
     let view = share.view_number;
     let inner = TestStorage::<TestTypes>::default();
-    let mut storage = Storage::new(inner.clone(), node_private_key.clone());
+    let mut storage = Storage::new(inner.clone(), test_signer(&node_private_key));
 
     storage.append_vid(share.clone());
 
@@ -548,7 +549,7 @@ async fn stored_vid_share_is_signed_with_the_node_key() {
 async fn stored_da_proposal_is_signed_with_the_node_key() {
     let (_, node_private_key) = key_pair(0);
     let recorder = DaRecorder::default();
-    let mut storage = Storage::new(recorder.clone(), node_private_key.clone());
+    let mut storage = Storage::new(recorder.clone(), test_signer(&node_private_key));
     let block = MockBlock::new();
     let view = ViewNumber::new(4);
     let epoch = EpochNumber::genesis();

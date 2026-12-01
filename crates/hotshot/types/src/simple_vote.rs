@@ -24,7 +24,6 @@ use vbs::version::Version;
 use crate::{
     data::{EpochNumber, Leaf, Leaf2, VidCommitment, ViewNumber},
     epoch::EpochLength,
-    epoch_membership::EpochMembership,
     light_client::{CircuitField, LightClientState, StakeTableState},
     message::UpgradeLock,
     signer::Signer,
@@ -437,7 +436,7 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> Vote<TYPES> for SimpleVot
 }
 
 impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
-    /// Creates a simple vote, signed by `signer` for the epoch of `membership`
+    /// Creates a simple vote, signed by `signer` for the epoch of `data`
     /// # Errors
     /// If we are unable to sign the data
     pub fn create_signed_vote(
@@ -445,15 +444,17 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
         view: ViewNumber,
         pub_key: &TYPES::SignatureKey,
         signer: &Signer<TYPES>,
-        membership: &EpochMembership<TYPES>,
         upgrade_lock: &UpgradeLock<TYPES>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        DATA: HasEpoch,
+    {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
         let signature = (
             pub_key.clone(),
             signer
-                .sign(membership, commit.as_ref())
+                .sign(data.epoch(), commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );

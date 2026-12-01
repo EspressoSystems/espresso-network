@@ -9,7 +9,6 @@ use hotshot_types::{
         DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidDisperseShare,
         VidDisperseShare2, ViewNumber,
     },
-    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
     event::HotShotAction,
     message::Proposal as SignedProposal,
     signer::Signer,
@@ -19,7 +18,6 @@ use hotshot_types::{
         BlockPayload, EncodeBytes,
         metrics::{Histogram, Metrics},
         node_implementation::NodeType,
-        signature_key::SignatureKey,
         storage::Storage as StorageTrait,
     },
     utils::EpochTransitionIndicator,
@@ -33,7 +31,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     coordinator::metrics::{Measurement, finish_measurement},
-    helpers::{proposal_commitment, sign_for},
+    helpers::proposal_commitment,
     message::{Certificate1, Proposal},
 };
 
@@ -136,20 +134,16 @@ impl StorageMetrics {
 pub struct Storage<T: NodeType, S> {
     storage: S,
     signer: Signer<T>,
-    /// Finds the membership of a record's epoch. Without it, or for an epoch
-    /// whose stake table is not loaded, a record is signed without one.
-    membership_coordinator: Option<EpochMembershipCoordinator<T>>,
     tasks: JoinSet<Option<StorageOutput<T>>>,
     handles: BTreeMap<ViewNumber, Vec<AbortHandle>>,
     metrics: Option<StorageMetrics>,
 }
 
 impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
-    pub fn new(storage: S, private_key: <T::SignatureKey as SignatureKey>::PrivateKey) -> Self {
+    pub fn new(storage: S, signer: Signer<T>) -> Self {
         Self {
             storage,
-            signer: Signer::new(private_key),
-            membership_coordinator: None,
+            signer,
             tasks: JoinSet::new(),
             handles: BTreeMap::new(),
             metrics: None,
@@ -163,28 +157,17 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
         self
     }
 
-    /// Sign each record for the membership of its epoch, when that epoch's
-    /// stake table is loaded.
-    pub fn with_membership_coordinator(mut self, c: EpochMembershipCoordinator<T>) -> Self {
-        self.membership_coordinator = Some(c);
-        self
-    }
-
     pub fn append_vid(&mut self, vid_share: VidDisperseShare2<T>) {
         let view = vid_share.view_number;
         let storage = self.storage.clone();
         let signer = self.signer.clone();
-        let membership = self.record_membership(vid_share.epoch);
         let timer = self
             .metrics
             .as_ref()
             .map(|m| Measurement::start(m.append_vid.clone()));
         let handle = self.tasks.spawn(async move {
-            let Ok(signature) = sign_for(
-                &signer,
-                membership.as_ref(),
-                vid_share.payload_commitment.as_ref(),
-            ) else {
+            let Ok(signature) = signer.sign(vid_share.epoch, vid_share.payload_commitment.as_ref())
+            else {
                 error!("failed to sign VID share for storage");
                 return None;
             };
@@ -219,7 +202,6 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
     ) {
         let storage = self.storage.clone();
         let signer = self.signer.clone();
-        let membership = self.record_membership(Some(epoch));
         let timer = self
             .metrics
             .as_ref()
@@ -232,7 +214,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 epoch: Some(epoch),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             };
-            let Ok(signature) = sign_for(&signer, membership.as_ref(), &[]) else {
+            let Ok(signature) = signer.sign(Some(epoch), &[]) else {
                 error!("failed to sign DA proposal for storage");
                 return None;
             };
@@ -448,14 +430,6 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
             }
         }
         info!("storage flush complete");
-    }
-
-    /// The membership of a record of `epoch`, if that epoch's stake table is
-    /// loaded. It never starts a catchup: a record is signed either way.
-    fn record_membership(&self, epoch: Option<EpochNumber>) -> Option<EpochMembership<T>> {
-        self.membership_coordinator
-            .as_ref()?
-            .epoch_membership(epoch?)
     }
 }
 

@@ -16,13 +16,10 @@ use hotshot_types::{
             AvidmGf2DisperseParams, AvidmGf2DisperseShareFragment, AvidmGf2NamespacePiece,
         },
     },
-    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
+    epoch_membership::EpochMembershipCoordinator,
     message::Proposal as SignedProposal,
     signer::Signer,
-    traits::{
-        BlockPayload, metrics::Histogram, node_implementation::NodeType,
-        signature_key::SignatureKey,
-    },
+    traits::{BlockPayload, metrics::Histogram, node_implementation::NodeType},
     vid::avidm_gf2::{AvidmGf2NsDispersal, AvidmGf2Scheme},
 };
 use hotshot_utils::anytrace::{self, Wrap};
@@ -32,7 +29,6 @@ use tracing::{debug_span, error, warn};
 
 use crate::{
     coordinator::metrics::{Measurement, finish_measurement},
-    helpers::sign_for,
     leader_trace::{LeaderEvent, LeaderTracerHandle, now_ns},
     message::{ConsensusMessage, Message, MessageType, Validated},
     network::{NetworkError, Sender},
@@ -117,14 +113,14 @@ impl<T: NodeType> VidDisperser<T> {
         epoch_membership_coordinator: EpochMembershipCoordinator<T>,
         network: Sender<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
     ) -> Self {
         Self {
             calculations: BTreeMap::new(),
             epoch_membership_coordinator,
             network,
             public_key,
-            signer: Signer::new(private_key),
+            signer,
             tasks: JoinSet::new(),
             duration_metric: None,
             tracer: None,
@@ -225,9 +221,6 @@ where
     let view = vid_disperse_request.view;
     let epoch = vid_disperse_request.epoch;
     let payload_commitment = vid_disperse_request.payload_commitment;
-    // A dispersal the block builder computed needs no stake table to be sent,
-    // so a missing one must not stop it.
-    let membership = epoch_membership_coordinator.epoch_membership(epoch);
 
     let dispersal = match built {
         Some(built) => {
@@ -255,7 +248,6 @@ where
         payload_commitment,
         &public_key,
         &signer,
-        membership.as_ref(),
         tracer.as_ref(),
         send,
     )?;
@@ -268,8 +260,7 @@ where
     })
 }
 
-/// Signs a block's dispersal for the epoch of `membership`, or without one when that epoch's stake
-/// table is not loaded, and hands every recipient's fragment of each bucket of namespaces to
+/// Signs a block's dispersal and hands every recipient's fragment of each bucket of namespaces to
 /// `send`, which the disperser points at the network. A [`Dispersal::Encode`] is erasure-coded
 /// bucket by bucket first. The `block_build` bench in espresso-types passes a `send` that only
 /// serializes; the spans time each step.
@@ -281,7 +272,6 @@ pub fn disperse_payload<T, S>(
     payload_commitment: VidCommitment2,
     public_key: &T::SignatureKey,
     signer: &Signer<T>,
-    membership: Option<&EpochMembership<T>>,
     tracer: Option<&LeaderTracerHandle>,
     send: S,
 ) -> Result<(), VidDisperseError>
@@ -297,7 +287,7 @@ where
     };
 
     let signature = debug_span!("sign")
-        .in_scope(|| sign_for(signer, membership, payload_commitment.as_ref()))
+        .in_scope(|| signer.sign(Some(epoch), payload_commitment.as_ref()))
         .map_err(|err| VidDisperseError::Sign(err.into()))?;
 
     // Coalesce namespaces into size-balanced buckets, roughly one per core,
@@ -570,7 +560,6 @@ mod tests {
             },
         },
         signature_key::BLSPubKey,
-        signer::Signer,
         traits::signature_key::{SignatureKey, StakeTableEntryType},
     };
     use quickcheck::{TestResult, quickcheck};
@@ -584,7 +573,10 @@ mod tests {
         leader_trace::LeaderEvent,
         message::{ConsensusMessage, Message, MessageType, Validated},
         network::NetworkError,
-        tests::common::utils::{RecordingTracer, mock_membership, ns_table},
+        tests::common::{
+            signing::test_signer,
+            utils::{RecordingTracer, mock_membership, ns_table},
+        },
     };
 
     /// Build a contiguous namespace table from per-namespace byte lengths.
@@ -778,8 +770,7 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &Signer::new(private_key.clone()),
-            None,
+            &test_signer(&private_key),
             None,
             send,
         );
@@ -918,7 +909,7 @@ mod tests {
                 mock_membership(),
                 send.clone(),
                 leader,
-                Signer::new(private_key.clone().clone()),
+                test_signer(&private_key),
                 request.clone(),
                 None,
                 built,
@@ -950,8 +941,7 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &Signer::new(private_key.clone()),
-            None,
+            &test_signer(&private_key),
             Some(&tracer.handle()),
             |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
         )
@@ -1038,7 +1028,7 @@ mod tests {
                 mock_membership(),
                 |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
                 leader,
-                Signer::new(private_key.clone()),
+                test_signer(&private_key),
                 request.clone(),
                 Some(tracer.handle()),
                 built,

@@ -7,7 +7,6 @@
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     signature_key::BLSPubKey,
-    signer::Signer,
     simple_certificate::TimeoutEvidence,
     traits::signature_key::SignatureKey,
 };
@@ -23,7 +22,7 @@ use crate::{
     helpers::pin_test_version,
     message::{ReVote, ReVoteMessage},
     storage::ActionKind,
-    tests::common::signing::signing_membership,
+    tests::common::signing::test_signer,
     trace::BEFORE_CERTIFICATE_RULE,
 };
 
@@ -115,7 +114,7 @@ async fn trace_of_a_revote(epoch: EpochNumber) -> String {
     let (_, key) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
     harness
         .apply(ConsensusInput::ReVote(
-            ReVoteMessage::new(revote, &Signer::new(key.clone()), &signing_membership()).unwrap(),
+            ReVoteMessage::new(revote, &test_signer(&key)).unwrap(),
         ))
         .await;
     let taken = epoch == EpochNumber::new(1);

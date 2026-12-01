@@ -17,9 +17,9 @@ use hotshot_types::{
     data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, VidDisperseShare2, ViewNumber},
     drb::DrbResult,
     epoch::EpochLength,
-    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
+    epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
-    signer::{SignError, Signer},
+    signer::Signer,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -415,7 +415,7 @@ impl<T: NodeType> Consensus<T> {
     pub fn new(
         membership_coordinator: EpochMembershipCoordinator<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         upgrade_lock: UpgradeLock<T>,
@@ -471,7 +471,7 @@ impl<T: NodeType> Consensus<T> {
             boundary_qc_requested: None,
             formed_upgrade_certificate: None,
             decided_upgrade_carrier: None,
-            signer: Signer::new(private_key),
+            signer,
             state_private_key,
             stake_table_capacity,
             state_certs: BTreeMap::new(),
@@ -836,15 +836,12 @@ impl<T: NodeType> Consensus<T> {
     pub fn signed_proposal_fetch_request(
         &self,
         view: ViewNumber,
-    ) -> Result<ProposalFetchRequest<T>, SignError<T>> {
-        let membership = self
-            .stake_table_coordinator
-            .epoch_membership(self.current_epoch);
+    ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
         ProposalFetchRequest::new(
             view,
             self.public_key.clone(),
             &self.signer,
-            membership.as_ref(),
+            self.current_epoch,
         )
     }
 
@@ -1423,19 +1420,9 @@ impl<T: NodeType> Consensus<T> {
     }
 
     pub fn leader_of(&self, view: ViewNumber, epoch: EpochNumber) -> Option<T::SignatureKey> {
-        self.leader_with_membership(view, epoch)
-            .map(|(leader, _)| leader)
-    }
-
-    /// The leader of `view` in `epoch`, and the membership it was read from.
-    fn leader_with_membership(
-        &self,
-        view: ViewNumber,
-        epoch: EpochNumber,
-    ) -> Option<(T::SignatureKey, EpochMembership<T>)> {
         match self.stake_table_coordinator.membership_for_epoch(epoch) {
             Ok(stake_table) => match stake_table.leader(view) {
-                Ok(leader) => Some((leader, stake_table)),
+                Ok(leader) => Some(leader),
                 Err(err) => {
                     warn!(%view, %epoch, %err, "failed to get leader from stake table");
                     None
@@ -2450,12 +2437,12 @@ impl<T: NodeType> Consensus<T> {
         self.timeout_view = max(self.timeout_view, view);
         self.request_missing_payloads(outbox);
 
-        let Some(membership) = self.staked_membership(epoch) else {
+        if !self.staked_in_epoch(epoch) {
             return Protocol::Abort;
-        };
+        }
 
         if self.upgrade_lock.timeout_epoch_bound(view) {
-            self.send_timeout_vote3(view, epoch, &membership, outbox);
+            self.send_timeout_vote3(view, epoch, outbox);
             return Protocol::Abort;
         }
 
@@ -2467,7 +2454,6 @@ impl<T: NodeType> Consensus<T> {
             view,
             &self.public_key,
             &self.signer,
-            &membership,
             &self.upgrade_lock,
         )
         .map(TimeoutVote::V2);
@@ -2493,7 +2479,6 @@ impl<T: NodeType> Consensus<T> {
         &mut self,
         view: ViewNumber,
         epoch: EpochNumber,
-        membership: &EpochMembership<T>,
         outbox: &mut Outbox<ConsensusOutput<T>>,
     ) {
         self.timeout_vote_bar = max(self.timeout_vote_bar, Some(view));
@@ -2508,7 +2493,6 @@ impl<T: NodeType> Consensus<T> {
             lock,
             &self.public_key,
             &self.signer,
-            membership,
             &self.upgrade_lock,
         ) {
             Ok(ballot) => TimeoutVote::V3(ballot),
@@ -2983,10 +2967,10 @@ impl<T: NodeType> Consensus<T> {
             return;
         };
 
-        let Some(membership) = self.leading_membership(view, proposal_epoch) else {
+        if !self.is_leader(view, proposal_epoch) {
             warn!(epoch = %proposal_epoch, "not the leader for this view, we should not have a header");
             return;
-        };
+        }
 
         // Epoch 1 is the genesis epoch and has no successor that needs a
         // DRB from a transition leaf — the membership seeds DRBs for
@@ -3060,7 +3044,7 @@ impl<T: NodeType> Consensus<T> {
         );
         let signature = match self
             .signer
-            .sign(&membership, proposed_leaf.commit().as_ref())
+            .sign(Some(proposal_epoch), proposed_leaf.commit().as_ref())
         {
             Ok(sig) => sig,
             Err(err) => {
@@ -3186,12 +3170,12 @@ impl<T: NodeType> Consensus<T> {
         outbox: &mut Outbox<ConsensusOutput<T>>,
     ) {
         let epoch = block.epoch;
-        if self.proposed_at(view, epoch) || epoch < self.current_epoch {
+        if self.proposed_at(view, epoch)
+            || epoch < self.current_epoch
+            || !self.is_leader(view, epoch)
+        {
             return;
         }
-        let Some(membership) = self.leading_membership(view, epoch) else {
-            return;
-        };
         let timeout = match tc {
             None if cert1.view_number() + 1 == view => None,
             Some(TimeoutEvidence::V3(timeout)) if timeout.epoch == epoch => Some(timeout.clone()),
@@ -3227,7 +3211,7 @@ impl<T: NodeType> Consensus<T> {
             cert1,
             timeout,
         };
-        let message = match ReVoteMessage::new(revote, &self.signer, &membership) {
+        let message = match ReVoteMessage::new(revote, &self.signer) {
             Ok(message) => message,
             Err(err) => {
                 warn!(%view, %err, "failed to sign re-vote request");
@@ -3740,9 +3724,9 @@ impl<T: NodeType> Consensus<T> {
             }
         }
 
-        let Some(membership) = self.staked_membership(proposal.epoch) else {
+        if !self.staked_in_epoch(proposal.epoch) {
             return;
-        };
+        }
 
         // Verify parent chain unless justify_qc is the genesis QC
         let parent_view = proposal.justify_qc.view_number();
@@ -3799,7 +3783,6 @@ impl<T: NodeType> Consensus<T> {
             view,
             &self.public_key,
             &self.signer,
-            &membership,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -3984,9 +3967,9 @@ impl<T: NodeType> Consensus<T> {
             return;
         }
 
-        let Some(membership) = self.staked_membership(proposal_epoch) else {
+        if !self.staked_in_epoch(proposal_epoch) {
             return;
-        };
+        }
 
         let vote = match SimpleVote::create_signed_vote(
             Vote2Data {
@@ -3997,7 +3980,6 @@ impl<T: NodeType> Consensus<T> {
             view,
             &self.public_key,
             &self.signer,
-            &membership,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -4151,15 +4133,14 @@ impl<T: NodeType> Consensus<T> {
             }
             return;
         }
-        let Some(membership) = self.staked_membership(epoch) else {
+        if !self.staked_in_epoch(epoch) {
             return;
-        };
+        }
         let vote = match SimpleVote::create_signed_vote(
             data,
             view,
             &self.public_key,
             &self.signer,
-            &membership,
             &self.upgrade_lock,
         ) {
             Ok(vote) => Vote1 {
@@ -4314,28 +4295,15 @@ impl<T: NodeType> Consensus<T> {
 
     #[instrument(level = "trace", skip_all)]
     fn is_leader(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
-        self.leading_membership(view, epoch).is_some()
+        self.leader_of(view, epoch).as_ref() == Some(&self.public_key)
     }
 
-    /// The membership of `epoch`, if this node leads `view` in it.
-    fn leading_membership(
-        &self,
-        view: ViewNumber,
-        epoch: EpochNumber,
-    ) -> Option<EpochMembership<T>> {
-        self.leader_with_membership(view, epoch)
-            .and_then(|(leader, membership)| (leader == self.public_key).then_some(membership))
-    }
-
-    /// The membership of `epoch`, if this node has stake in it.
-    fn staked_membership(&self, epoch: EpochNumber) -> Option<EpochMembership<T>> {
+    fn staked_in_epoch(&self, epoch: EpochNumber) -> bool {
         match self.stake_table_coordinator.membership_for_epoch(epoch) {
-            Ok(stake_table) => stake_table
-                .has_stake(&self.public_key)
-                .then_some(stake_table),
+            Ok(stake_table) => stake_table.has_stake(&self.public_key),
             Err(err) => {
                 warn!(%epoch, %err, "failed to get stake table");
-                None
+                false
             },
         }
     }

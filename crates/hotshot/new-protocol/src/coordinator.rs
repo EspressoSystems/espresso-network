@@ -20,6 +20,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         OneHonestThreshold, SuccessThreshold, TimeoutCertificate2, TimeoutCertificate3,
         TimeoutEvidence, UpgradeCertificate2,
@@ -212,10 +213,11 @@ where
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
     ) -> Self {
+        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
             public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
             state_private_key,
             stake_table_capacity,
             upgrade_lock.clone(),
@@ -363,7 +365,7 @@ where
             membership_coordinator.clone(),
             network.sender().clone(),
             public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
         )
         .with_metrics(
             coordinator_metrics
@@ -419,7 +421,7 @@ where
                 upgrade_config,
                 lock.clone(),
                 public_key.clone(),
-                private_key.clone(),
+                signer.clone(),
             ))
             .cert_verifiers(CertVerifiers::new(
                 membership_coordinator.clone(),
@@ -458,11 +460,7 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(
-                Storage::new(storage, private_key)
-                    .with_metrics(metrics)
-                    .with_membership_coordinator(membership_coordinator.clone()),
-            )
+            .storage(Storage::new(storage, signer).with_metrics(metrics))
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .public_key(public_key)
@@ -1272,11 +1270,8 @@ where
                     self.epoch_manager.request_drb_result(next_epoch);
                 }
 
-                if let Ok(membership) = self.membership_coordinator.membership_for_epoch(epoch)
-                    && membership.leader(view).ok().as_ref() == Some(&self.public_key)
-                    && let Some(upgrade_proposal) =
-                        self.upgrade_protocol
-                            .maybe_propose(view, epoch, &membership)
+                if self.leader(view, epoch).as_ref() == Some(&self.public_key)
+                    && let Some(upgrade_proposal) = self.upgrade_protocol.maybe_propose(view, epoch)
                 {
                     self.broadcast_in(
                         self.slot_for(view),
@@ -1732,21 +1727,13 @@ where
                     }
                     let current_view = self.consensus.current_view();
                     let current_epoch = self.consensus.current_epoch();
-                    let Ok(membership) = self
-                        .membership_coordinator
-                        .membership_for_epoch(current_epoch)
-                    else {
-                        warn!(%node, %view, %current_epoch, "no membership for the current epoch, not voting on the upgrade");
-                        return None;
-                    };
-                    let leader = membership.leader(view).ok();
+                    let leader = self.leader(view, current_epoch);
                     if let Some(vote) = self.upgrade_protocol.maybe_vote(
                         &upgrade_proposal,
                         &message.sender,
                         leader.as_ref(),
                         current_view,
                         current_epoch,
-                        &membership,
                     ) && let Err(err) = self.broadcast_in(
                         self.slot_for(view),
                         ConsensusMessage::UpgradeVote(vote),

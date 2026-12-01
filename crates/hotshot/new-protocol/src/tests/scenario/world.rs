@@ -34,10 +34,10 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
     signature_key::{BLSPrivKey, BLSPubKey},
-    signer::Signer,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
-        LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data, Voteable,
+        HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data,
+        Voteable,
     },
     stake_table::{HSStakeTable, StakeTableEntries},
     traits::{
@@ -55,7 +55,7 @@ use crate::{
     message::{Certificate1, Certificate2, Proposal},
     tests::common::{
         coordinator_builder::build_genesis_cert1,
-        signing::signing_membership,
+        signing::test_signer,
         utils::{
             MockBlock, STAKE_TABLE_CAPACITY, StakeTableSchedule, StateCert,
             build_state_cert_for_test, epoch_length, extract_vid_shares,
@@ -397,7 +397,7 @@ impl World {
     /// committee.
     fn certify<D, C>(&self, data: D, epoch: u64, view: u64) -> C
     where
-        D: Voteable<TestTypes> + 'static,
+        D: Voteable<TestTypes> + HasEpoch + 'static,
         C: Certificate<TestTypes, D, Voteable = D>,
     {
         let membership = self.committee(epoch);
@@ -451,7 +451,7 @@ impl World {
     }
 
     /// The signature of `key`'s vote for `data` at `view`.
-    fn vote<D: Voteable<TestTypes> + 'static>(
+    fn vote<D: Voteable<TestTypes> + HasEpoch + 'static>(
         &self,
         data: D,
         view: ViewNumber,
@@ -459,16 +459,9 @@ impl World {
         upgrade_lock: &UpgradeLock<TestTypes>,
     ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
         let private_key = self.keys.get(key).expect("every member is a test key");
-        SimpleVote::create_signed_vote(
-            data,
-            view,
-            key,
-            &Signer::new(private_key.clone()),
-            &signing_membership(),
-            upgrade_lock,
-        )
-        .expect("sign vote")
-        .signature()
+        SimpleVote::create_signed_vote(data, view, key, &test_signer(private_key), upgrade_lock)
+            .expect("sign vote")
+            .signature()
     }
 
     fn committee(&self, epoch: u64) -> hotshot_types::epoch_membership::EpochMembership<TestTypes> {

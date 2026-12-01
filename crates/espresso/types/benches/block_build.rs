@@ -36,7 +36,11 @@ use std::{
 use alloy::primitives::U256;
 use committable::{Commitment, Committable};
 use criterion::{BenchmarkId, Criterion, SamplingMode};
-use espresso_types::{ChainConfig, NamespaceId, NsTable, Payload, SeqTypes, Transaction};
+use espresso_types::{
+    ChainConfig, EpochCommittees, NamespaceId, NsTable, Payload, SeqTypes, Transaction,
+    v0_3::Fetcher,
+};
+use hotshot_example_types::storage_types::TestStorage;
 use hotshot_new_protocol::{
     block::{BlockCommitments, block_commitments},
     vid::{BuiltDispersal, Dispersal, disperse_payload},
@@ -45,6 +49,7 @@ use hotshot_types::{
     PeerConfig, ValidatorConfig,
     consensus::PayloadWithMetadata,
     data::{EpochNumber, VidCommitment2, ViewNumber},
+    epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     signer::Signer,
 };
@@ -151,8 +156,10 @@ fn disperse(
         EpochNumber::genesis(),
         payload_commitment,
         &committee.leader.public_key,
-        &Signer::new(committee.leader.private_key.clone()),
-        None,
+        &Signer::new(
+            committee.leader.private_key.clone(),
+            committee.memberships.clone(),
+        ),
         None,
         |_, message| {
             let bytes = tracing::debug_span!("serialize")
@@ -170,6 +177,8 @@ fn disperse(
 struct Committee {
     stake_table: Vec<PeerConfig<SeqTypes>>,
     leader: ValidatorConfig<SeqTypes>,
+    /// The memberships of the network, which the leader signs the dispersal with.
+    memberships: EpochMembershipCoordinator<SeqTypes>,
     upgrade_lock: UpgradeLock<SeqTypes>,
 }
 
@@ -187,12 +196,33 @@ impl Committee {
         let stake_table: Vec<_> = iter::once(leader.public_config())
             .chain((1..NODES as u64).map(|i| node(i).public_config()))
             .collect();
+        let memberships = memberships(&stake_table);
         Self {
             stake_table,
             leader,
+            memberships,
             upgrade_lock: UpgradeLock::new(Upgrade::trivial(NEW_PROTOCOL_VERSION)),
         }
     }
+}
+
+/// The memberships of a network whose stake table is `stake_table` from its first epoch.
+fn memberships(stake_table: &[PeerConfig<SeqTypes>]) -> EpochMembershipCoordinator<SeqTypes> {
+    const EPOCH_HEIGHT: u64 = 10;
+    let committees = EpochCommittees::new(
+        stake_table.to_vec(),
+        stake_table.to_vec(),
+        None,
+        Fetcher::mock(),
+        EPOCH_HEIGHT,
+        EpochNumber::genesis(),
+    )
+    .expect("genesis without duplicate keys");
+    EpochMembershipCoordinator::new(
+        committees,
+        std::num::NonZeroU64::new(EPOCH_HEIGHT).expect("non-zero epoch height"),
+        &TestStorage::<SeqTypes>::default(),
+    )
 }
 
 fn transactions(block_mib: usize) -> Vec<Transaction> {

@@ -8,7 +8,6 @@ use hotshot_types::{
     data::{EpochNumber, VidCommitment2, ViewNumber},
     epoch_membership::EpochMembership,
     signature_key::{BLSPrivKey, BLSPubKey},
-    signer::Signer,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
@@ -49,7 +48,7 @@ use crate::{
             is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed,
             is_vote1, is_vote2, node_index_for_key,
         },
-        signing::signing_membership,
+        signing::test_signer,
     },
 };
 
@@ -1848,8 +1847,7 @@ async fn test_timeout_vote_lock_serves_as_catchup_evidence() {
         timed_out.epoch_number,
         Some(test_data.views[0].cert1.clone()),
         &pub_key,
-        &Signer::new(priv_key.clone()),
-        &signing_membership(),
+        &test_signer(&priv_key),
         &test_timeout_epoch_lock(),
     )
     .expect("sign the timeout vote");
@@ -2633,8 +2631,8 @@ async fn test_proposal_fetch_response_survives_view_change() {
     let request = ProposalFetchRequest::new(
         view,
         requester,
-        &Signer::new(requester_private_key.clone()),
-        None,
+        &test_signer(&requester_private_key),
+        EpochNumber::genesis(),
     )
     .unwrap();
     harness.message(Message::<TestTypes, Validated> {

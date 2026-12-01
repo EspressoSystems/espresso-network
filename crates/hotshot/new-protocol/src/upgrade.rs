@@ -10,7 +10,6 @@ use std::{
 use committable::Committable;
 use hotshot_types::{
     data::{EpochNumber, UpgradeProposal2, ViewNumber},
-    epoch_membership::EpochMembership,
     message::UpgradeLock,
     signer::Signer,
     simple_vote::{UpgradeProposalData2, UpgradeVote2},
@@ -73,31 +72,29 @@ impl<T: NodeType> UpgradeProtocol<T> {
         config: UpgradeConfig,
         upgrade_lock: UpgradeLock<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
     ) -> Self {
         Self {
             config,
             upgrade_lock,
             public_key,
-            signer: Signer::new(private_key),
+            signer,
             proposed_views: BTreeSet::new(),
             voted_views: BTreeSet::new(),
         }
     }
 
-    /// An upgrade proposal for `view` in `epoch`, whose membership is
-    /// `membership`, which this node must lead.
+    /// An upgrade proposal for `view` in `epoch`, which this node must lead.
     pub fn maybe_propose(
         &mut self,
         view: ViewNumber,
         epoch: EpochNumber,
-        membership: &EpochMembership<T>,
     ) -> Option<UpgradeProposalMessage<T>> {
         if !self.active() || self.proposed_views.contains(&view) || !self.proposing_open(view) {
             return None;
         }
         let data = expected_upgrade_data(&self.upgrade_lock.upgrade(), view, epoch)?;
-        let signature = match self.signer.sign(membership, data.commit().as_ref()) {
+        let signature = match self.signer.sign(Some(epoch), data.commit().as_ref()) {
             Ok(signature) => signature,
             Err(err) => {
                 warn!(%view, %err, "failed to sign upgrade proposal");
@@ -123,8 +120,7 @@ impl<T: NodeType> UpgradeProtocol<T> {
     }
 
     /// A vote for a received upgrade proposal, when it is exactly the one
-    /// this node expects from the view's leader for its own `current_epoch`,
-    /// whose membership is `membership`.
+    /// this node expects from the view's leader for its own `current_epoch`.
     pub fn maybe_vote(
         &mut self,
         message: &UpgradeProposalMessage<T>,
@@ -132,7 +128,6 @@ impl<T: NodeType> UpgradeProtocol<T> {
         leader: Option<&T::SignatureKey>,
         current_view: ViewNumber,
         current_epoch: EpochNumber,
-        membership: &EpochMembership<T>,
     ) -> Option<UpgradeVoteMessage<T>> {
         let view = message.data.view_number;
         if !self.active() || self.voted_views.contains(&view) {
@@ -165,7 +160,6 @@ impl<T: NodeType> UpgradeProtocol<T> {
             view,
             &self.public_key,
             &self.signer,
-            membership,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -225,14 +219,14 @@ mod tests {
     use versions::{Upgrade, version};
 
     use super::*;
-    use crate::tests::common::signing::signing_membership;
+    use crate::tests::common::signing::test_signer;
 
     type Key = <TestTypes as NodeType>::SignatureKey;
 
     fn upgrade_protocol(config: UpgradeConfig) -> UpgradeProtocol<TestTypes> {
         let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::new(Upgrade::new(version(0, 6), version(0, 7)));
-        UpgradeProtocol::new(config, lock, public_key, private_key)
+        UpgradeProtocol::new(config, lock, public_key, test_signer(&private_key))
     }
 
     fn open_view_windows() -> UpgradeConfig {
@@ -277,25 +271,11 @@ mod tests {
     fn proposes_only_inside_window_and_once() {
         let mut protocol = upgrade_protocol(open_view_windows());
         let epoch = EpochNumber::genesis();
-        assert!(
-            protocol
-                .maybe_propose(ViewNumber::new(4), epoch, &signing_membership())
-                .is_none()
-        );
-        assert!(
-            protocol
-                .maybe_propose(ViewNumber::new(15), epoch, &signing_membership())
-                .is_none()
-        );
-        let proposal = protocol
-            .maybe_propose(ViewNumber::new(7), epoch, &signing_membership())
-            .unwrap();
+        assert!(protocol.maybe_propose(ViewNumber::new(4), epoch).is_none());
+        assert!(protocol.maybe_propose(ViewNumber::new(15), epoch).is_none());
+        let proposal = protocol.maybe_propose(ViewNumber::new(7), epoch).unwrap();
         assert_eq!(proposal.data.view_number, ViewNumber::new(7));
-        assert!(
-            protocol
-                .maybe_propose(ViewNumber::new(7), epoch, &signing_membership())
-                .is_none()
-        );
+        assert!(protocol.maybe_propose(ViewNumber::new(7), epoch).is_none());
     }
 
     #[test]
@@ -303,11 +283,7 @@ mod tests {
         let mut protocol = upgrade_protocol(UpgradeConfig::default());
         assert!(
             protocol
-                .maybe_propose(
-                    ViewNumber::new(7),
-                    EpochNumber::genesis(),
-                    &signing_membership()
-                )
+                .maybe_propose(ViewNumber::new(7), EpochNumber::genesis())
                 .is_none()
         );
     }
@@ -316,14 +292,15 @@ mod tests {
     fn trivial_upgrade_never_proposes() {
         let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(version(0, 6)));
-        let mut protocol = UpgradeProtocol::new(open_view_windows(), lock, public_key, private_key);
+        let mut protocol = UpgradeProtocol::new(
+            open_view_windows(),
+            lock,
+            public_key,
+            test_signer(&private_key),
+        );
         assert!(
             protocol
-                .maybe_propose(
-                    ViewNumber::new(7),
-                    EpochNumber::genesis(),
-                    &signing_membership()
-                )
+                .maybe_propose(ViewNumber::new(7), EpochNumber::genesis())
                 .is_none()
         );
     }
@@ -336,21 +313,12 @@ mod tests {
         let view = ViewNumber::new(7);
         let epoch = EpochNumber::new(1);
 
-        let proposal = leader
-            .maybe_propose(view, epoch, &signing_membership())
-            .unwrap();
+        let proposal = leader.maybe_propose(view, epoch).unwrap();
 
         let (other_key, _) = Key::generated_from_seed_indexed([0; 32], 1);
         assert!(
             voter
-                .maybe_vote(
-                    &proposal,
-                    &leader_key,
-                    Some(&other_key),
-                    view,
-                    epoch,
-                    &signing_membership()
-                )
+                .maybe_vote(&proposal, &leader_key, Some(&other_key), view, epoch)
                 .is_none()
         );
 
@@ -358,27 +326,13 @@ mod tests {
         tampered.data.upgrade_proposal.new_version_first_view = view + 1;
         assert!(
             voter
-                .maybe_vote(
-                    &tampered,
-                    &leader_key,
-                    Some(&leader_key),
-                    view,
-                    epoch,
-                    &signing_membership()
-                )
+                .maybe_vote(&tampered, &leader_key, Some(&leader_key), view, epoch)
                 .is_none()
         );
 
         assert!(
             voter
-                .maybe_vote(
-                    &proposal,
-                    &leader_key,
-                    Some(&leader_key),
-                    view + 2,
-                    epoch,
-                    &signing_membership()
-                )
+                .maybe_vote(&proposal, &leader_key, Some(&leader_key), view + 2, epoch)
                 .is_none()
         );
 
@@ -387,26 +341,12 @@ mod tests {
         other_epoch.data.upgrade_proposal.epoch = epoch + 1;
         assert!(
             voter
-                .maybe_vote(
-                    &other_epoch,
-                    &leader_key,
-                    Some(&leader_key),
-                    view,
-                    epoch,
-                    &signing_membership()
-                )
+                .maybe_vote(&other_epoch, &leader_key, Some(&leader_key), view, epoch)
                 .is_none()
         );
 
         let vote = voter
-            .maybe_vote(
-                &proposal,
-                &leader_key,
-                Some(&leader_key),
-                view,
-                epoch,
-                &signing_membership(),
-            )
+            .maybe_vote(&proposal, &leader_key, Some(&leader_key), view, epoch)
             .unwrap();
         assert_eq!(vote.data.epoch, epoch);
         assert_eq!(
@@ -416,14 +356,7 @@ mod tests {
 
         assert!(
             voter
-                .maybe_vote(
-                    &proposal,
-                    &leader_key,
-                    Some(&leader_key),
-                    view,
-                    epoch,
-                    &signing_membership()
-                )
+                .maybe_vote(&proposal, &leader_key, Some(&leader_key), view, epoch)
                 .is_none()
         );
     }

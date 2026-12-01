@@ -33,7 +33,6 @@ use std::path::{Path, PathBuf};
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
-    signer::Signer,
     simple_certificate::TimeoutEvidence,
 };
 
@@ -49,7 +48,7 @@ use crate::{
     proposal::ProposalValidator,
     tests::common::{
         coordinator_builder::{build_genesis_cert1, build_genesis_proposal},
-        signing::signing_membership,
+        signing::test_signer,
         utils::{ConsensusHarness, STAKE_TABLE_CAPACITY},
     },
 };
@@ -326,7 +325,7 @@ async fn consensus_input(
             };
             let key = world.key(sender).1;
             vec![ConsensusInput::ReVote(
-                ReVoteMessage::new(revote, &Signer::new(key.clone()), &signing_membership())
+                ReVoteMessage::new(revote, &test_signer(&key))
                     .expect("the leader signs the request"),
             )]
         },

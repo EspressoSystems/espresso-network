@@ -3,7 +3,8 @@
 use std::fmt;
 
 use crate::{
-    epoch_membership::EpochMembership,
+    data::EpochNumber,
+    epoch_membership::EpochMembershipCoordinator,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
 };
 
@@ -20,35 +21,36 @@ pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignErr
 #[derive(Clone)]
 pub struct Signer<T: NodeType> {
     private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    /// Where the stake table of a message's epoch is found. Nothing reads it
+    /// until the scheme follows that stake table.
+    #[allow(dead_code)]
+    memberships: EpochMembershipCoordinator<T>,
 }
 
 impl<T: NodeType> Signer<T> {
-    pub fn new(private_key: <T::SignatureKey as SignatureKey>::PrivateKey) -> Self {
-        Self { private_key }
+    pub fn new(
+        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        memberships: EpochMembershipCoordinator<T>,
+    ) -> Self {
+        Self {
+            private_key,
+            memberships,
+        }
     }
 
-    /// Signs `data` for a message of the epoch that `membership` belongs to.
+    /// Signs `data` for a message of `epoch`, or of no epoch (`None`) for a
+    /// message from before epochs existed.
     ///
     /// # Errors
     /// If the key cannot sign `data`.
     pub fn sign(
         &self,
-        membership: &EpochMembership<T>,
+        epoch: Option<EpochNumber>,
         data: &[u8],
     ) -> Result<Signature<T>, SignError<T>> {
-        // Every epoch signs with the one scheme there is, so the membership
-        // does not change the signature yet.
-        let _ = membership;
-        T::SignatureKey::sign(&self.private_key, data)
-    }
-
-    /// Signs `data` for a record or request that no epoch membership covers: a
-    /// record made before the first epoch, or a request sent while the node has
-    /// no stake table for its current epoch.
-    ///
-    /// # Errors
-    /// If the key cannot sign `data`.
-    pub fn sign_without_membership(&self, data: &[u8]) -> Result<Signature<T>, SignError<T>> {
+        // Every epoch signs with the one scheme there is, so the epoch does not
+        // change the signature yet.
+        let _ = epoch;
         T::SignatureKey::sign(&self.private_key, data)
     }
 }

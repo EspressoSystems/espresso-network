@@ -4,8 +4,6 @@ use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{EpochNumber, Leaf2, ViewNumber},
     epoch::EpochLength,
-    epoch_membership::EpochMembership,
-    signer::{SignError, Signature, Signer},
     simple_certificate::{LightClientStateUpdateCertificateV2, check_qc_state_cert_correspondence},
     traits::node_implementation::NodeType,
 };
@@ -36,20 +34,6 @@ impl ViewEpoch {
 impl Display for ViewEpoch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}@{}", self.1, self.0)
-    }
-}
-
-/// Sign `data` for `membership`, or without one where today's behaviour does not
-/// need a stake table: a record or request whose epoch's stake table is not
-/// loaded, or that comes before the first epoch.
-pub(crate) fn sign_for<T: NodeType>(
-    signer: &Signer<T>,
-    membership: Option<&EpochMembership<T>>,
-    data: &[u8],
-) -> Result<Signature<T>, SignError<T>> {
-    match membership {
-        Some(membership) => signer.sign(membership, data),
-        None => signer.sign_without_membership(data),
     }
 }
 
