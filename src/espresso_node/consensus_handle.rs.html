@@ -566,7 +566,7 @@
 <a href=#566 id=566 data-nosnippet>566</a>                    };
 <a href=#567 id=567 data-nosnippet>567</a>                    <span class="kw">let </span>vid_share = vid_share
 <a href=#568 id=568 data-nosnippet>568</a>                        .as_ref()
-<a href=#569 id=569 data-nosnippet>569</a>                        .map(|share| VidDisperseShare::V2(share.data.clone()));
+<a href=#569 id=569 data-nosnippet>569</a>                        .map(|share| VidDisperseShare::V2(share.clone()));
 <a href=#570 id=570 data-nosnippet>570</a>                    LeafInfo::new(leaf.clone(), state, delta, vid_share, <span class="prelude-val">None</span>)
 <a href=#571 id=571 data-nosnippet>571</a>                })
 <a href=#572 id=572 data-nosnippet>572</a>                .collect();
