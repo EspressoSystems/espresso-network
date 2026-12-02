@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::QuorumCertificate2;
 use crate::{
-    data::{EpochNumber, ViewNumber, serialize_signature2},
+    data::{EpochNumber, ViewNumber},
     message::UpgradeLock,
     simple_vote::{HasEpoch, LockView, TimeoutData3, TimeoutLock, VersionedVoteData},
     traits::{
@@ -219,7 +219,7 @@ impl<T: NodeType> TimeoutCertificate3<T> {
         let mut seen = bitvec![0; stake_table.len()];
         let mut weight = U256::ZERO;
         for (_, signatures) in self.groups() {
-            let (_, signers) = T::SignatureKey::sig_proof(signatures);
+            let signers = T::SignatureKey::signer_bits(signatures);
             ensure!(
                 signers.len() == stake_table.len(),
                 "signer bit vector does not match the stake table"
@@ -285,7 +285,7 @@ impl<T: NodeType> Committable for TimeoutCertificate3<T> {
         for (lock, signatures) in self.groups() {
             builder = builder
                 .field("data", self.data(lock).commit())
-                .var_size_field("signatures", &serialize_signature2::<T>(signatures));
+                .var_size_field("signatures", &T::SignatureKey::commitment_bytes(signatures));
         }
         builder
             .optional("lock certificate", &self.latest.lock_cert)
