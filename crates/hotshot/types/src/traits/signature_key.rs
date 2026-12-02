@@ -183,8 +183,17 @@ pub trait SignatureKey:
         qc: &Self::QcType,
     ) -> Result<Vec<Self::VerificationKeyType>, SignatureError>;
 
-    /// get the assembled signature and the `BitVec` separately from the assembled signature
-    fn sig_proof(signature: &Self::QcType) -> (Self::PureAssembledSignatureType, BitVec);
+    /// Which stake table entries signed `qc`, one bit per entry.
+    fn signer_bits(qc: &Self::QcType) -> &BitSlice;
+
+    /// The bytes a certificate commitment covers for `qc`.
+    ///
+    /// They reach every leaf commitment, so they are a consensus rule and must not change for a
+    /// certificate that already exists.
+    ///
+    /// Each commitment of a certificate copies and hashes them. A scheme whose certificate is
+    /// large returns a digest of its signatures here, not the signatures.
+    fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
     /// assemble the signature from the partial signature and the indication of signers in `BitVec`
     fn assemble(

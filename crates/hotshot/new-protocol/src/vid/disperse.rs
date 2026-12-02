@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use hotshot_metrics::Histogram;
 use hotshot_types::{
     PeerConfig,
     data::{
@@ -19,7 +20,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     message::Proposal as SignedProposal,
     signer::Signer,
-    traits::{BlockPayload, metrics::Histogram, node_implementation::NodeType},
+    traits::{BlockPayload, node_implementation::NodeType},
     vid::avidm_gf2::{AvidmGf2NsDispersal, AvidmGf2Scheme},
 };
 use hotshot_utils::anytrace::{self, Wrap};

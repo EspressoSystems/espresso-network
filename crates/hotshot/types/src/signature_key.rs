@@ -8,6 +8,7 @@
 
 use alloy_primitives::U256;
 use ark_serialize::SerializationError;
+use bincode::Options;
 use bitvec::{slice::BitSlice, vec::BitVec};
 use generic_array::GenericArray;
 use jf_signature::{
@@ -29,6 +30,7 @@ use crate::{
             LCV3StateSignatureKey, PrivateSignatureKey, SignatureKey, StateSignatureKey,
         },
     },
+    utils::bincode_opts,
 };
 
 /// BLS private key used to sign a consensus message
@@ -150,8 +152,25 @@ impl SignatureKey for BLSPubKey {
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::signers(real_qc_pp, qc)
     }
 
-    fn sig_proof(signature: &Self::QcType) -> (Self::PureAssembledSignatureType, BitVec) {
-        signature.clone()
+    fn signer_bits((_, signers): &Self::QcType) -> &BitSlice {
+        signers
+    }
+
+    fn commitment_bytes((signature, signers): &Self::QcType) -> Vec<u8> {
+        let mut bytes = vec![];
+        bytes.extend("Yes".as_bytes());
+
+        let signers_bytes = bincode_opts()
+            .serialize(&signers.as_bitslice())
+            .expect("This serialization shouldn't be able to fail");
+        bytes.extend("bitvec proof".as_bytes());
+        bytes.extend(signers_bytes.as_slice());
+        let signature_bytes = bincode_opts()
+            .serialize(signature)
+            .expect("This serialization shouldn't be able to fail");
+        bytes.extend("aggregated signature".as_bytes());
+        bytes.extend(signature_bytes.as_slice());
+        bytes
     }
 
     fn assemble(
