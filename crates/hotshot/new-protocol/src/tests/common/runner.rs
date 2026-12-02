@@ -15,9 +15,16 @@ use hotshot_example_types::{
 };
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
-    PeerConnectInfo, addr::NetAddr, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
-    message::UpgradeLock, signature_key::BLSPubKey, simple_certificate::TimeoutEvidence,
-    simple_vote::HasEpoch, traits::signature_key::SignatureKey, vote::HasViewNumber,
+    PeerConnectInfo,
+    addr::NetAddr,
+    data::{EpochNumber, ViewNumber},
+    epoch_membership::EpochMembershipCoordinator,
+    message::UpgradeLock,
+    signature_key::BLSPubKey,
+    simple_certificate::TimeoutEvidence,
+    simple_vote::HasEpoch,
+    traits::signature_key::SignatureKey,
+    vote::HasViewNumber,
     x25519::Keypair,
 };
 use tokio::{
@@ -206,6 +213,10 @@ pub struct TestRunner {
     /// Extra inbound-message drop predicate installed on every node's
     /// network, combined with `starved_of_shares`.
     drop_inbound: Option<DropInbound>,
+
+    /// The first epoch whose certificates no node relays. Every epoch's are
+    /// relayed by default.
+    withhold_certificates_from: Option<EpochNumber>,
 
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
@@ -540,6 +551,7 @@ impl TestRunner {
                     lock: upgrade_lock,
                     config: self.upgrade_config.clone(),
                 },
+                self.withhold_certificates_from,
                 external_tx,
             )
             .await;
@@ -679,6 +691,7 @@ impl TestRunner {
                                         lock: upgrade_lock,
                                         config: self.upgrade_config.clone(),
                                     },
+                                    self.withhold_certificates_from,
                                     external_tx,
                                 )
                                 .await;

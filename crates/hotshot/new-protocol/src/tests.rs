@@ -1,6 +1,7 @@
 pub(crate) mod common;
 
 mod block;
+mod certificate_relay;
 mod cliquenet;
 mod consensus;
 mod epoch_boundary_stall;
