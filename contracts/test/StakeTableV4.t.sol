@@ -18,8 +18,7 @@ import {
 } from "openzeppelin-contracts-upgradeable/contracts/utils/PausableUpgradeable.sol";
 
 /// @dev The setUp upgrades V1 -> V2 -> V3, registers `legacyValidator` with V3 and delegates to
-/// it, then upgrades to V4 at block `V4_UPGRADE_BLOCK`. So every test runs on V4 with one
-/// validator from before the upgrade.
+/// it, then upgrades to V4. So every test runs on V4 with one validator from before the upgrade.
 ///
 /// `genClientWallet` takes a seed in 0..255 and its keys depend only on the seed, so each
 /// registration or key rotation in a test uses its own seed. `legacyValidator` uses seed "100".
@@ -40,7 +39,6 @@ contract StakeTableV4Test is Test {
     RegV3 internal legacyReg;
 
     uint256 public constant DELEGATE_AMOUNT = 2 ether;
-    uint256 internal constant V4_UPGRADE_BLOCK = 23_456_789;
     uint256 internal constant SLH_DSA_KEY_LENGTH = 32;
     uint256 internal constant SLH_DSA_SIG_LENGTH = 7856;
 
@@ -108,7 +106,6 @@ contract StakeTableV4Test is Test {
         fundAndDelegate(delegator, legacyValidator, DELEGATE_AMOUNT);
 
         // Upgrade to V4
-        vm.roll(V4_UPGRADE_BLOCK);
         vm.startPrank(adminAddr);
         bytes memory v4InitData = abi.encodeWithSelector(StakeTableV4.initializeV4.selector);
         proxyV3.upgradeToAndCall(address(new StakeTableV4()), v4InitData);
@@ -147,12 +144,6 @@ contract StakeTableV4Test is Test {
         assertEq(major, 4);
         assertEq(minor, 0);
         assertEq(patch, 0);
-    }
-
-    /// Later blocks do not change the recorded value.
-    function test_InitializeV4_RecordsUpgradeBlock() public {
-        vm.roll(V4_UPGRADE_BLOCK + 1000);
-        assertEq(proxyV4.initializedAtBlockV4(), V4_UPGRADE_BLOCK);
     }
 
     // ========== registerValidatorV4 ==========

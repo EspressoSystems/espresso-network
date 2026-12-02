@@ -14,7 +14,6 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 ///    key and its proof of possession instead, and emits `ValidatorRegisteredV4`.
 /// 2. `updateNextKey`, which sets or replaces the SLH-DSA key of an active validator.
 /// 3. `updateStateKey`, which rotates the Schnorr key alone.
-/// 4. `initializedAtBlockV4`, the L1 block of the upgrade. Nodes scan for V4 events from there.
 ///
 /// @dev The contract checks only the lengths of the SLH-DSA key and its proof. Nodes verify the
 /// proof, because SLH-DSA verification costs too much gas on L1. Nodes also keep SLH-DSA keys
@@ -22,11 +21,6 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 /// `registerValidatorV3` stays open, so validators can still join while the network signs with
 /// BLS.
 contract StakeTableV4 is StakeTableV3 {
-    // === Storage ===
-
-    /// @notice The L1 block at which the contract was upgraded to V4
-    uint256 public initializedAtBlockV4;
-
     // === Constants ===
 
     /// @notice Length of an SLH-DSA-SHA2-128s public key in bytes
@@ -83,9 +77,7 @@ contract StakeTableV4 is StakeTableV3 {
     // === Initializer ===
 
     /// @notice Reinitialize the contract for V4
-    function initializeV4() public virtual onlyOwner reinitializer(4) {
-        initializedAtBlockV4 = block.number;
-    }
+    function initializeV4() public virtual onlyOwner reinitializer(4) { }
 
     // === Version ===
 
