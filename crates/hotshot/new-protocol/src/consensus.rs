@@ -1328,7 +1328,10 @@ impl<T: NodeType> Consensus<T> {
     /// The decide inputs (`proposals`, `certs`, `certs2`, deferred certs,
     /// `decided_views`) survive down to [`Self::decide_floor`] so a late
     /// Cert2 can still decide a gap view. Parked proposal halves survive as
-    /// long, so such a Cert2 can adopt one instead of fetching.
+    /// long, so such a Cert2 can adopt one instead of fetching. So does what a
+    /// vote2 reads and waits on (`blocks_reconstructed`, the stored and
+    /// requested writes, `pending_vote2`): a vote2 is owed down to the floor,
+    /// also for a view this node has decided or decided past.
     pub fn gc(&mut self, scope: GcScope) {
         match scope {
             GcScope::Local(view) => {
@@ -1353,8 +1356,8 @@ impl<T: NodeType> Consensus<T> {
             GcScope::Decided(view) => {
                 let vc = VidCommitment2::default();
                 self.blocks = self.blocks.split_off(&(view, vc));
-                self.blocks_reconstructed = self.blocks_reconstructed.split_off(&(view, vc));
                 let keep_from = self.decide_floor();
+                self.blocks_reconstructed = self.blocks_reconstructed.split_off(&(keep_from, vc));
                 self.certs1 = self.certs1.split_off(&ViewEpoch::start(keep_from));
                 self.certs2 = self.certs2.split_off(&ViewEpoch::start(keep_from));
                 self.decided_views = self.decided_views.split_off(&keep_from);
@@ -1368,12 +1371,15 @@ impl<T: NodeType> Consensus<T> {
                 self.signed_proposals = self.signed_proposals.split_off(&(view, c));
                 self.vid_shares = self.vid_shares.split_off(&view);
                 self.stored_proposals = self.stored_proposals.split_off(&view);
-                self.stored_vids = self.stored_vids.split_off(&view);
-                self.stored_actions = self.stored_actions.split_off(&(view, ActionKind::Vote));
-                self.requested_actions =
-                    self.requested_actions.split_off(&(view, ActionKind::Vote));
+                self.stored_vids = self.stored_vids.split_off(&keep_from);
+                self.stored_actions = self
+                    .stored_actions
+                    .split_off(&(keep_from, ActionKind::Vote));
+                self.requested_actions = self
+                    .requested_actions
+                    .split_off(&(keep_from, ActionKind::Vote));
                 self.pending_vote1 = self.pending_vote1.split_off(&ViewEpoch::start(view));
-                self.pending_vote2 = self.pending_vote2.split_off(&ViewEpoch::start(view));
+                self.pending_vote2 = self.pending_vote2.split_off(&ViewEpoch::start(keep_from));
                 self.pending_proposal = self.pending_proposal.split_off(&ViewEpoch::start(view));
                 self.pending_revote = self.pending_revote.split_off(&ViewEpoch::start(view));
                 self.pending_timeout_vote =
