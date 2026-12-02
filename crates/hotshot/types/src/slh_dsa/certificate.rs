@@ -1,0 +1,638 @@
+//! A certificate of SLH-DSA signatures.
+//!
+//! SLH-DSA signatures do not aggregate, so a certificate lists one signature for each signer.
+
+use alloy_primitives::U256;
+use bincode::Options;
+use bitvec::prelude::*;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use sha2::{Digest, Sha256};
+use tagged_base64::TaggedBase64;
+
+use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
+use crate::utils::bincode_opts;
+
+/// Signatures of one message by members of a stake table.
+///
+/// It holds one bit for each stake table entry, set if that entry signed, and one signature for
+/// each set bit, in the order of the bits.
+///
+/// It serializes as the pair of a [`TaggedBase64`] and the signer bits, which is the shape of a
+/// BLS certificate, so a reader can tell the two schemes apart by the tag. The value under the
+/// tag is the signatures joined end to end.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Certificate<P: ParameterSet> {
+    signers: BitVec,
+    signatures: Vec<Signature<P>>,
+}
+
+/// The stake table a certificate is assembled for and checked against.
+#[derive(Clone, Copy, Debug)]
+pub struct CertificateParams<'a, P: ParameterSet> {
+    /// The stake table, in the order of the certificate's signer bits.
+    pub entries: &'a [StakeEntry<P>],
+    /// The stake that the signers must hold together.
+    pub threshold: U256,
+}
+
+/// A member of a stake table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StakeEntry<P: ParameterSet> {
+    pub key: PublicKey<P>,
+    pub stake: U256,
+}
+
+/// Why a certificate could not be assembled, or does not hold.
+#[derive(Debug, thiserror::Error)]
+pub enum CertificateError {
+    #[error("{signatures} signatures for {signers} signers")]
+    SignatureCount { signatures: usize, signers: usize },
+    #[error(transparent)]
+    Tag(Error),
+    #[error("{bytes} bytes are not a whole number of signatures of {signature_len} bytes")]
+    SignaturesLength { bytes: usize, signature_len: usize },
+    #[error("{bits} signer bits for a stake table of {entries} entries")]
+    SignerBits { bits: usize, entries: usize },
+    #[error("the signers hold {stake} stake, below the threshold {threshold}")]
+    BelowThreshold { stake: U256, threshold: U256 },
+    #[error("the signature of stake table entry {entry} does not verify")]
+    Signature {
+        entry: usize,
+        #[source]
+        source: Error,
+    },
+}
+
+impl<P: ParameterSet> Certificate<P> {
+    /// The tag of a certificate's signatures in their [`TaggedBase64`] form.
+    pub const TAG: &'static str = "SLH_DSA_QC";
+
+    /// Builds the certificate of `signers` from their signatures.
+    ///
+    /// `signatures` holds one signature for each set bit, in ascending order of the bits. A
+    /// verifier pairs them up by position, so a certificate assembled in any other order does not
+    /// verify. The signatures themselves are not checked here.
+    pub fn assemble(
+        params: &CertificateParams<'_, P>,
+        signers: &BitSlice,
+        signatures: Vec<Signature<P>>,
+    ) -> Result<Self, CertificateError> {
+        let certificate = Self::new(signers.into(), signatures)?;
+        certificate.stake(params)?;
+        Ok(certificate)
+    }
+
+    /// Checks that the signers hold the threshold stake and that each of them signed `message`.
+    ///
+    /// Returns the stake of the signers.
+    pub fn check(
+        &self,
+        params: &CertificateParams<'_, P>,
+        message: &[u8],
+    ) -> Result<U256, CertificateError> {
+        // The stake comes first: it is cheap, and it rejects a certificate before any signature
+        // is checked.
+        let stake = self.stake(params)?;
+        let signers = self
+            .signers
+            .iter_ones()
+            .map(|entry| (entry, &params.entries[entry]));
+        for ((entry, member), signature) in signers.zip(&self.signatures) {
+            member
+                .key
+                .verify(message, signature)
+                .map_err(|source| CertificateError::Signature { entry, source })?;
+        }
+        Ok(stake)
+    }
+
+    /// Which stake table entries signed, one bit per entry.
+    pub fn signers(&self) -> &BitSlice {
+        &self.signers
+    }
+
+    /// The signatures, in the order of the set signer bits.
+    pub fn signatures(&self) -> &[Signature<P>] {
+        &self.signatures
+    }
+
+    /// The bytes a certificate commitment covers: the signer bits and a SHA-256 digest of the
+    /// signatures.
+    ///
+    /// They reach every leaf commitment, so they are a consensus rule. Every commitment copies
+    /// and hashes them, which is why a digest stands in for the signatures: the result has one
+    /// small size for any parameter set. The layout is the BLS certificate's up to the last
+    /// label, which differs so that the two schemes never give the same bytes.
+    pub fn commitment_bytes(&self) -> Vec<u8> {
+        let signers = bincode_opts()
+            .serialize(&self.signers.as_bitslice())
+            .expect("signer bits serialize into a vector");
+        // The signatures of one parameter set have one length, so joining them end to end is
+        // unambiguous.
+        let mut signatures = Sha256::new();
+        for signature in &self.signatures {
+            signatures.update(signature.as_bytes());
+        }
+        [
+            b"Yes".as_slice(),
+            b"bitvec proof",
+            &signers,
+            b"slh-dsa signatures digest",
+            &signatures.finalize(),
+        ]
+        .concat()
+    }
+
+    /// The only way to build a certificate, so every certificate has one signature for each
+    /// signer.
+    fn new(signers: BitVec, signatures: Vec<Signature<P>>) -> Result<Self, CertificateError> {
+        let count = signers.count_ones();
+        if signatures.len() != count {
+            return Err(CertificateError::SignatureCount {
+                signatures: signatures.len(),
+                signers: count,
+            });
+        }
+        Ok(Self {
+            signers,
+            signatures,
+        })
+    }
+
+    /// The stake of the signers, if the certificate fits the stake table and meets its threshold.
+    fn stake(&self, params: &CertificateParams<'_, P>) -> Result<U256, CertificateError> {
+        if self.signers.len() != params.entries.len() {
+            return Err(CertificateError::SignerBits {
+                bits: self.signers.len(),
+                entries: params.entries.len(),
+            });
+        }
+        let stake = self.signers.iter_ones().fold(U256::ZERO, |stake, entry| {
+            stake + params.entries[entry].stake
+        });
+        if stake < params.threshold {
+            return Err(CertificateError::BelowThreshold {
+                stake,
+                threshold: params.threshold,
+            });
+        }
+        Ok(stake)
+    }
+}
+
+impl<P: ParameterSet> From<&Certificate<P>> for (TaggedBase64, BitVec) {
+    fn from(certificate: &Certificate<P>) -> Self {
+        let signatures: Vec<u8> = certificate
+            .signatures
+            .iter()
+            .flat_map(|signature| signature.as_bytes())
+            .copied()
+            .collect();
+        (
+            tagged(Certificate::<P>::TAG, &signatures),
+            certificate.signers.clone(),
+        )
+    }
+}
+
+impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
+    type Error = CertificateError;
+
+    fn try_from((signatures, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
+        let bytes = untagged(Self::TAG, &signatures).map_err(CertificateError::Tag)?;
+        // A chunk fails to parse only if it is short, and only the last one of a value whose
+        // length is not a multiple of a signature's is short.
+        let signatures = bytes
+            .chunks(P::SIGNATURE_LEN)
+            .map(Signature::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(|_| CertificateError::SignaturesLength {
+                bytes: bytes.len(),
+                signature_len: P::SIGNATURE_LEN,
+            })?;
+        Self::new(signers, signatures)
+    }
+}
+
+impl<P: ParameterSet> Serialize for Certificate<P> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        <(TaggedBase64, BitVec)>::from(self).serialize(serializer)
+    }
+}
+
+impl<'de, P: ParameterSet> Deserialize<'de> for Certificate<P> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let pair = <(TaggedBase64, BitVec)>::deserialize(deserializer)?;
+        Self::try_from(pair).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::hex;
+    use tagged_base64::Tb64Error;
+
+    use super::*;
+    use crate::{
+        signature_key::{BLSPubKey, BLSSignature},
+        slh_dsa::{SecretKey, Sha2_128f, Sha2_256f},
+        traits::signature_key::SignatureKey,
+    };
+
+    /// A fast parameter set: the certificate logic does not depend on the set.
+    type P = Sha2_128f;
+
+    const MESSAGE: &[u8] = b"slh-dsa certificate test message";
+    const STAKES: [u8; 4] = [3, 5, 7, 2];
+
+    #[test]
+    fn check_accepts_signers_at_the_threshold() {
+        let table = Table::new();
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
+                .unwrap();
+
+        assert_eq!(certificate.signers(), bits![0, 1, 1, 0]);
+        assert_eq!(certificate.signatures().len(), 2);
+        let stake = certificate.check(&table.params(12), MESSAGE).unwrap();
+        assert_eq!(stake, U256::from(12));
+    }
+
+    #[test]
+    fn check_rejects_another_message() {
+        let table = Table::new();
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
+                .unwrap();
+
+        let result = certificate.check(&table.params(12), b"another message");
+        assert!(
+            matches!(result, Err(CertificateError::Signature { entry: 1, .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A verifier pairs the n-th signature with the n-th set bit, so signatures in the order the
+    /// votes arrived do not verify.
+    #[test]
+    fn check_rejects_signatures_out_of_signer_order() {
+        let table = Table::new();
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[2, 1]))
+                .unwrap();
+
+        let result = certificate.check(&table.params(12), MESSAGE);
+        assert!(
+            matches!(result, Err(CertificateError::Signature { entry: 1, .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A signature by a key outside the stake table does not count for the entry it claims.
+    #[test]
+    fn check_rejects_a_signature_by_another_key() {
+        let table = Table::new();
+        let outsider = SecretKey::<P>::generate().unwrap().sign(MESSAGE).unwrap();
+        let mut signatures = table.sign(&[1, 2]);
+        signatures[1] = outsider;
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], signatures).unwrap();
+
+        let result = certificate.check(&table.params(12), MESSAGE);
+        assert!(
+            matches!(result, Err(CertificateError::Signature { entry: 2, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn stake_below_the_threshold_is_rejected() {
+        let table = Table::new();
+
+        let result =
+            Certificate::assemble(&table.params(13), bits![0, 1, 1, 0], table.sign(&[1, 2]));
+        assert!(
+            matches!(&result, Err(CertificateError::BelowThreshold { stake, threshold })
+                if *stake == U256::from(12) && *threshold == U256::from(13)),
+            "{result:?}"
+        );
+
+        // A certificate that met one threshold is checked against another.
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
+                .unwrap();
+        let result = certificate.check(&table.params(13), MESSAGE);
+        assert!(
+            matches!(result, Err(CertificateError::BelowThreshold { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn signature_count_must_match_the_signers() {
+        let table = Table::new();
+
+        for signed in [&[1][..], &[1, 2, 3]] {
+            let result =
+                Certificate::assemble(&table.params(0), bits![0, 1, 1, 0], table.sign(signed));
+            assert!(
+                matches!(result, Err(CertificateError::SignatureCount { signatures, signers: 2 })
+                    if signatures == signed.len()),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signer_bits_must_match_the_stake_table() {
+        let table = Table::new();
+
+        for signers in [bits![0, 1, 1], bits![0, 1, 1, 0, 0]] {
+            let result = Certificate::assemble(&table.params(0), signers, table.sign(&[1, 2]));
+            assert!(
+                matches!(result, Err(CertificateError::SignerBits { bits, entries: 4 })
+                    if bits == signers.len()),
+                "{result:?}"
+            );
+        }
+
+        // A certificate of one stake table is checked against a shorter one.
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
+                .unwrap();
+        let shorter = CertificateParams {
+            entries: &table.entries[..3],
+            threshold: U256::from(12),
+        };
+        let result = certificate.check(&shorter, MESSAGE);
+        assert!(
+            matches!(
+                result,
+                Err(CertificateError::SignerBits {
+                    bits: 4,
+                    entries: 3
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn serde_round_trips() {
+        let table = Table::new();
+        let certificate =
+            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
+                .unwrap();
+
+        let bytes = bincode::serialize(&certificate).unwrap();
+        let decoded: Certificate<P> = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, certificate);
+        decoded.check(&table.params(12), MESSAGE).unwrap();
+
+        let json = serde_json::to_string(&certificate).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Certificate<P>>(&json).unwrap(),
+            certificate
+        );
+    }
+
+    /// The encoding the consensus certificate enum reads: it takes the pair apart and picks the
+    /// scheme by the tag.
+    #[test]
+    fn serializes_as_a_tagged_pair_of_signatures_and_signers() {
+        let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+
+        assert_eq!(Certificate::<P>::TAG, "SLH_DSA_QC");
+        assert_eq!(<(TaggedBase64, BitVec)>::from(&certificate), pair);
+        assert_eq!(Certificate::try_from(pair.clone()).unwrap(), certificate);
+        assert_eq!(
+            bincode::serialize(&certificate).unwrap(),
+            bincode::serialize(&pair).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&certificate).unwrap(),
+            serde_json::to_string(&pair).unwrap()
+        );
+    }
+
+    #[test]
+    fn deserialize_rejects_another_tag() {
+        let error = rejection(pair(
+            "SLH_DSA_SIG",
+            &filler_bytes(&[1, 2]),
+            bits![0, 1, 1, 0],
+        ));
+        assert!(
+            matches!(
+                &error,
+                CertificateError::Tag(Error::Tag { expected: "SLH_DSA_QC", actual })
+                    if actual == "SLH_DSA_SIG"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn deserialize_rejects_a_partial_signature() {
+        let whole = filler_bytes(&[1, 2]);
+
+        for len in [whole.len() - 1, whole.len() + 1, 1] {
+            let bytes: Vec<u8> = whole.iter().copied().cycle().take(len).collect();
+            let error = rejection(pair("SLH_DSA_QC", &bytes, bits![0, 1, 1, 0]));
+            assert!(
+                matches!(error, CertificateError::SignaturesLength { bytes, signature_len }
+                    if bytes == len && signature_len == P::SIGNATURE_LEN),
+                "length {len}: {error:?}"
+            );
+        }
+    }
+
+    /// A certificate off the wire keeps the rule that `assemble` enforces.
+    #[test]
+    fn deserialize_rejects_a_wrong_signature_count() {
+        for fills in [&[][..], &[1], &[1, 2, 3]] {
+            let error = rejection(pair("SLH_DSA_QC", &filler_bytes(fills), bits![0, 1, 1, 0]));
+            assert!(
+                matches!(error, CertificateError::SignatureCount { signatures, signers: 2 }
+                    if signatures == fills.len()),
+                "{error:?}"
+            );
+        }
+
+        // The same encoding with the right count decodes, so the count is what is rejected.
+        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+        let bytes = bincode::serialize(&pair).unwrap();
+        assert!(bincode::deserialize::<Certificate<P>>(&bytes).is_ok());
+    }
+
+    /// A reader of one scheme fails on a certificate of the other by its tag, and does not
+    /// misread it. A binary from before SLH-DSA is such a reader.
+    #[test]
+    fn bls_and_slh_dsa_certificates_do_not_decode_as_each_other() {
+        let signers: BitVec = bits![0, 1, 1, 0].into();
+        let (_, bls_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+        let bls = (BLSPubKey::sign(&bls_key, MESSAGE).unwrap(), signers.clone());
+        let slh_dsa = filler_certificate(&signers, &[1, 2]);
+
+        let bytes = bincode::serialize(&bls).unwrap();
+        assert_eq!(
+            bincode::deserialize::<(BLSSignature, BitVec)>(&bytes).unwrap(),
+            bls
+        );
+        let error = bincode::deserialize::<Certificate<P>>(&bytes).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected the tag SLH_DSA_QC, got BLS_SIG"
+        );
+
+        let bytes = bincode::serialize(&slh_dsa).unwrap();
+        let error = bincode::deserialize::<(BLSSignature, BitVec)>(&bytes).unwrap_err();
+        assert_eq!(error.to_string(), Tb64Error::InvalidTag.to_string());
+    }
+
+    /// The commitment bytes are a consensus rule, so they are pinned for a fixed certificate.
+    #[test]
+    fn commitment_bytes_are_pinned() {
+        let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+        let signers = bincode_opts().serialize(bits![0, 1, 1, 0]).unwrap();
+        let digest = Sha256::digest(filler_bytes(&[1, 2]));
+        let expected = [
+            b"Yes".as_slice(),
+            b"bitvec proof",
+            &signers,
+            b"slh-dsa signatures digest",
+            &digest,
+        ]
+        .concat();
+
+        let bytes = certificate.commitment_bytes();
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.len(), 125);
+        // The same bytes from outside this crate: the signer bits as bincode lays them out, and
+        // the digest from `sha256sum`.
+        assert_eq!(
+            hex::encode(&bytes),
+            concat!(
+                "596573",
+                "6269747665632070726f6f66",
+                "1300000000000000",
+                "6269747665633a3a6f726465723a3a4c736230",
+                "4000",
+                "0400000000000000",
+                "0100000000000000",
+                "0600000000000000",
+                "736c682d647361207369676e61747572657320646967657374",
+                "91379c0f6f7750d09bf4eeec2a56cbf4fef7c266f1f6c1087e0b0dec8b8b81e0",
+            )
+        );
+    }
+
+    /// Every certificate commitment copies and hashes these bytes, so they stay small whatever
+    /// the length of a signature. The largest parameter set has signatures of 49856 bytes.
+    #[test]
+    fn commitment_bytes_do_not_grow_with_the_signatures() {
+        let signatures =
+            [1, 2].map(|fill| vec![fill; Sha2_256f::SIGNATURE_LEN].try_into().unwrap());
+        let largest =
+            Certificate::<Sha2_256f>::new(bits![0, 1, 1, 0].into(), signatures.into()).unwrap();
+        let smaller = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+
+        assert_eq!(
+            largest.commitment_bytes().len(),
+            smaller.commitment_bytes().len()
+        );
+    }
+
+    #[test]
+    fn commitment_bytes_cover_the_signatures_their_order_and_the_signers() {
+        let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+        let bytes = certificate.commitment_bytes();
+        assert_eq!(bytes, certificate.clone().commitment_bytes());
+
+        let mut signatures = filler_bytes(&[1, 2]);
+        *signatures.last_mut().unwrap() ^= 0x01;
+        let one_byte_off =
+            Certificate::<P>::try_from(pair("SLH_DSA_QC", &signatures, bits![0, 1, 1, 0])).unwrap();
+        assert_ne!(one_byte_off.commitment_bytes(), bytes);
+
+        let swapped = filler_certificate(bits![0, 1, 1, 0], &[2, 1]);
+        assert_ne!(swapped.commitment_bytes(), bytes);
+
+        for signers in [bits![1, 0, 1, 0], bits![0, 1, 1, 0, 0]] {
+            let other_signers = filler_certificate(signers, &[1, 2]);
+            assert_ne!(other_signers.commitment_bytes(), bytes, "{signers}");
+        }
+    }
+
+    /// A certificate of signatures of filler bytes, one for each of `fills`. Nothing but `check`
+    /// looks into a signature.
+    fn filler_certificate(signers: &BitSlice, fills: &[u8]) -> Certificate<P> {
+        let signatures = fills
+            .iter()
+            .map(|&fill| vec![fill; P::SIGNATURE_LEN].try_into().unwrap())
+            .collect();
+        Certificate::new(signers.into(), signatures).unwrap()
+    }
+
+    /// The signatures of [`filler_certificate`], joined end to end.
+    fn filler_bytes(fills: &[u8]) -> Vec<u8> {
+        fills
+            .iter()
+            .flat_map(|&fill| vec![fill; P::SIGNATURE_LEN])
+            .collect()
+    }
+
+    /// The encoding of a certificate, built by hand.
+    fn pair(tag: &str, signatures: &[u8], signers: &BitSlice) -> (TaggedBase64, BitVec) {
+        (TaggedBase64::new(tag, signatures).unwrap(), signers.into())
+    }
+
+    /// Why `pair` does not parse. Bincode rejects it with the same error.
+    fn rejection(pair: (TaggedBase64, BitVec)) -> CertificateError {
+        let bytes = bincode::serialize(&pair).unwrap();
+        let decoded = bincode::deserialize::<Certificate<P>>(&bytes).unwrap_err();
+        let error = Certificate::<P>::try_from(pair).unwrap_err();
+        assert_eq!(decoded.to_string(), error.to_string());
+        error
+    }
+
+    /// A stake table of four members, with their secret keys.
+    struct Table {
+        keys: Vec<SecretKey<P>>,
+        entries: Vec<StakeEntry<P>>,
+    }
+
+    impl Table {
+        fn new() -> Self {
+            let keys: Vec<_> = STAKES
+                .iter()
+                .map(|_| SecretKey::<P>::generate().unwrap())
+                .collect();
+            let entries = keys
+                .iter()
+                .zip(STAKES)
+                .map(|(key, stake)| StakeEntry {
+                    key: key.public_key(),
+                    stake: U256::from(stake),
+                })
+                .collect();
+            Self { keys, entries }
+        }
+
+        fn params(&self, threshold: u8) -> CertificateParams<'_, P> {
+            CertificateParams {
+                entries: &self.entries,
+                threshold: U256::from(threshold),
+            }
+        }
+
+        /// Signatures of `MESSAGE` by the members at `entries`, in that order.
+        fn sign(&self, entries: &[usize]) -> Vec<Signature<P>> {
+            entries
+                .iter()
+                .map(|&entry| self.keys[entry].sign(MESSAGE).unwrap())
+                .collect()
+        }
+    }
+}
