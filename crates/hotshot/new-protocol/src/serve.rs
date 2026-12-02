@@ -218,9 +218,12 @@ mod tests {
     };
 
     use super::{RETAINED_BLOCKS, Server};
+    use crate::tests::common::signing::test_signer;
 
     fn server() -> Server<TestTypes> {
-        Server::new(BLSPubKey::generated_from_seed_indexed([0; 32], 0).0)
+        Server::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ))
     }
 
     fn payload() -> TestBlockPayload {

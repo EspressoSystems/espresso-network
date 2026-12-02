@@ -291,7 +291,10 @@ mod tests {
             fetch::Response,
             payload::{PayloadFetchResponse, PayloadResponseBody},
         },
-        tests::common::utils::{ConsensusHarness, TestData},
+        tests::common::{
+            signing::test_signer,
+            utils::{ConsensusHarness, TestData},
+        },
         vid::expected_vid_param,
     };
 
@@ -346,7 +349,9 @@ mod tests {
     }
 
     fn fetcher_expecting(peer: BLSPubKey, commitment: VidCommitment2) -> Fetcher<TestTypes> {
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         fetcher.requested.insert(
             (view(), commitment),
             Fetch {
@@ -508,7 +513,9 @@ mod tests {
     #[tokio::test]
     async fn the_draw_excludes_this_node_and_the_peers_already_asked() {
         let (_, commitment, harness) = payload_and_consensus().await;
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         let mut drawn = HashSet::new();
 
         // Ten committee members, one of them us.
@@ -541,7 +548,9 @@ mod tests {
     #[tokio::test]
     async fn only_a_new_round_starts_the_draw_over() {
         let (_, commitment, harness) = payload_and_consensus().await;
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         let everyone: HashSet<BLSPubKey> = (1..10).map(key).collect();
         fetcher.requested.insert(
             (view(), commitment),

@@ -770,7 +770,6 @@ mod tests {
             ViewNumber::new(7),
             EpochNumber::new(3),
             commitment,
-            &leader,
             &test_signer(&private_key),
             None,
             send,
@@ -884,7 +883,7 @@ mod tests {
     /// payload fails, so only sending the built dispersal can succeed.
     #[tokio::test]
     async fn a_disperse_request_sends_its_built_dispersal() {
-        let (leader, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
         let (built, commitment) = built_dispersal(payload());
         let request = VidDisperseRequest {
             view: ViewNumber::new(7),
@@ -909,7 +908,6 @@ mod tests {
             handle_vid_disperse_request(
                 mock_membership(),
                 send.clone(),
-                leader,
                 test_signer(&private_key),
                 request.clone(),
                 None,
@@ -934,14 +932,13 @@ mod tests {
         dispersal: Dispersal<TestTypes>,
         commitment: VidCommitment2,
     ) -> Vec<LeaderEvent> {
-        let (leader, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
         let tracer = Arc::new(RecordingTracer::default());
         disperse_payload(
             dispersal,
             ViewNumber::new(7),
             EpochNumber::new(3),
             commitment,
-            &leader,
             &test_signer(&private_key),
             Some(&tracer.handle()),
             |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
@@ -1010,7 +1007,7 @@ mod tests {
     /// encode of an epoch without a stake table both start a span.
     #[tokio::test]
     async fn handle_disperse_request_records_each_paths_start() {
-        let (leader, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
         let (built, commitment) = built_dispersal(payload());
         let request = VidDisperseRequest {
             view: ViewNumber::new(7),
@@ -1028,7 +1025,6 @@ mod tests {
             let result = handle_vid_disperse_request(
                 mock_membership(),
                 |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
-                leader,
                 test_signer(&private_key),
                 request.clone(),
                 Some(tracer.handle()),

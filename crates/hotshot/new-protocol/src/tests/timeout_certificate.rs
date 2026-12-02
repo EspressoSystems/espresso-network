@@ -170,7 +170,7 @@ impl Setup {
 
     /// A `Certificate1` at `view` over a block of its own.
     fn cert1(&self, view: u64) -> Certificate1<TestTypes> {
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let leaf = RawCommitmentBuilder::new("leaf").u64(view).finalize();
         build_cert1(
             leaf,
@@ -178,7 +178,6 @@ impl Setup {
             view,
             &self.membership,
             ViewNumber::new(view),
-            &public_key,
             &private_key,
         )
     }
@@ -208,7 +207,6 @@ impl Setup {
                 let vote = SimpleVote::create_signed_vote(
                     data.clone(),
                     ViewNumber::new(VIEW),
-                    &key,
                     &test_signer(&private_key),
                     &upgrade_lock,
                 )

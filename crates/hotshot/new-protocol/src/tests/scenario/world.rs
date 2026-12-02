@@ -459,7 +459,7 @@ impl World {
         upgrade_lock: &UpgradeLock<TestTypes>,
     ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
         let private_key = self.keys.get(key).expect("every member is a test key");
-        SimpleVote::create_signed_vote(data, view, key, &test_signer(private_key), upgrade_lock)
+        SimpleVote::create_signed_vote(data, view, &test_signer(private_key), upgrade_lock)
             .expect("sign vote")
             .signature()
     }

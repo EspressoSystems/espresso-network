@@ -610,7 +610,6 @@ async fn genesis_da_proposal_is_stored_signed_with_the_node_key() {
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .public_key(public_key)
         .private_key(private_key.clone())
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
