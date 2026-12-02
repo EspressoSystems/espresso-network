@@ -1171,6 +1171,7 @@ impl Recorder {
             ConsensusInput::UpgradeCertificateFormed(..) => {
                 return Err(other_json("UpgradeCertificateFormed"));
             },
+            ConsensusInput::ViewOverdue(..) => return Err(other_json("ViewOverdue")),
         })
     }
 

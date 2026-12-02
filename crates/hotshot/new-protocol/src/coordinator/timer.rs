@@ -24,6 +24,12 @@ impl Timer {
         }
     }
 
+    /// A timer for the same view that fires after one `divisor`th of this
+    /// timer's duration.
+    pub fn fraction(&self, divisor: u32) -> Self {
+        Self::new(self.duration / divisor, self.view)
+    }
+
     pub fn view(&self) -> ViewNumber {
         self.view
     }
