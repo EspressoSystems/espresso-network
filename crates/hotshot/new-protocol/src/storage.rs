@@ -169,11 +169,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 error!("failed to sign VID share for storage");
                 return None;
             };
-            let proposal = SignedProposal {
-                data: VidDisperseShare::V2(vid_share),
-                signature,
-                _pd: PhantomData,
-            };
+            let proposal = SignedProposal::new(VidDisperseShare::V2(vid_share), signature);
             loop {
                 match storage.append_vid(&proposal).await {
                     Ok(()) => {
@@ -216,11 +212,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 error!("failed to sign DA proposal for storage");
                 return None;
             };
-            let proposal = SignedProposal {
-                data,
-                signature,
-                _pd: PhantomData,
-            };
+            let proposal = SignedProposal::new(data, signature);
             loop {
                 match storage.append_da2(&proposal, vid_commit).await {
                     Ok(()) => {
