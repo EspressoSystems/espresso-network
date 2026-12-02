@@ -12,7 +12,9 @@ use std::{
     marker::PhantomData,
 };
 
+use alloy_primitives::U256;
 use ark_ff::{PrimeField, Zero};
+use bitvec::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
@@ -25,7 +27,10 @@ pub use self::{
         Shake128s, Shake192f, Shake192s, Shake256f, Shake256s,
     },
 };
-use crate::light_client::{CircuitField, ToFieldsLightClientCompat};
+use crate::{
+    light_client::{CircuitField, ToFieldsLightClientCompat},
+    traits::scheme::{Scheme, StakeTable},
+};
 
 mod certificate;
 #[cfg(feature = "openssl")]
@@ -49,6 +54,11 @@ pub type SlhDsaSignature = Signature<ConsensusParameterSet>;
 
 /// Certificate of SLH-DSA signatures of one consensus message.
 pub type SlhDsaQc = Certificate<ConsensusParameterSet>;
+
+/// SLH-DSA with the parameter set `P` as a [`Scheme`].
+///
+/// An aggregate is a [`Certificate`]: SLH-DSA signatures do not combine, so it lists them.
+pub struct SlhDsa<P: ParameterSet>(PhantomData<P>);
 
 /// An SLH-DSA public key: `PK.seed` and `PK.root`.
 ///
@@ -187,6 +197,61 @@ impl<P: ParameterSet> Signature<P> {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+impl<P: ParameterSet> Scheme for SlhDsa<P> {
+    type Aggregate = Certificate<P>;
+    type AggregateError = CertificateError;
+    type Error = Error;
+    type PublicKey = PublicKey<P>;
+    type SecretKey = SecretKey<P>;
+    type Signature = Signature<P>;
+    type StakeEntry = StakeEntry<P>;
+
+    fn sign(key: &SecretKey<P>, message: &[u8]) -> Result<Signature<P>, Error> {
+        key.sign(message)
+    }
+
+    fn verify(key: &PublicKey<P>, message: &[u8], signature: &Signature<P>) -> Result<(), Error> {
+        key.verify(message, signature)
+    }
+
+    fn stake_entry(key: PublicKey<P>, stake: U256) -> StakeEntry<P> {
+        StakeEntry { key, stake }
+    }
+
+    fn aggregate(
+        table: &StakeTable<'_, Self>,
+        signers: &BitSlice,
+        signatures: Vec<Signature<P>>,
+    ) -> Result<Certificate<P>, CertificateError> {
+        Certificate::assemble(&certificate_params(table), signers, signatures)
+    }
+
+    fn verify_aggregate(
+        table: &StakeTable<'_, Self>,
+        message: &[u8],
+        aggregate: &Certificate<P>,
+    ) -> Result<U256, CertificateError> {
+        aggregate.check(&certificate_params(table), message)
+    }
+
+    fn signer_bits(aggregate: &Certificate<P>) -> &BitSlice {
+        aggregate.signers()
+    }
+
+    fn commitment_bytes(aggregate: &Certificate<P>) -> Vec<u8> {
+        aggregate.commitment_bytes()
+    }
+}
+
+fn certificate_params<'a, P: ParameterSet>(
+    table: &StakeTable<'a, SlhDsa<P>>,
+) -> CertificateParams<'a, P> {
+    CertificateParams {
+        entries: table.entries,
+        threshold: table.threshold,
     }
 }
 

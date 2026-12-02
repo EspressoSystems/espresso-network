@@ -25,6 +25,7 @@ use crate::{
     stake_table::StakeTableEntry,
     traits::{
         qc::QuorumCertificateScheme,
+        scheme::{Scheme, StakeTable},
         signature_key::{
             BuilderSignatureKey, LCV1StateSignatureKey, LCV2StateSignatureKey,
             LCV3StateSignatureKey, PrivateSignatureKey, SignatureKey, StateSignatureKey,
@@ -43,6 +44,12 @@ pub type BLSKeyPair = KeyPair;
 pub type BLSPublicParam = ();
 /// BLS signature type for consensus votes
 pub type BLSSignature = jf_signature::bls_over_bn254::Signature;
+
+/// BLS over BN254 as a [`Scheme`].
+///
+/// An aggregate is one curve point and the signer bits, checked by [`BitVectorQc`].
+#[derive(Clone, Copy, Debug)]
+pub struct Bls;
 
 impl PrivateSignatureKey for BLSPrivKey {
     fn to_bytes(&self) -> Vec<u8> {
@@ -192,6 +199,87 @@ impl SignatureKey for BLSPubKey {
     }
 }
 
+impl Scheme for Bls {
+    type Aggregate = (BLSSignature, BitVec);
+    type AggregateError = SignatureError;
+    type Error = SignatureError;
+    type PublicKey = BLSPubKey;
+    type SecretKey = BLSPrivKey;
+    type Signature = BLSSignature;
+    type StakeEntry = StakeTableEntry<BLSPubKey>;
+
+    fn sign(key: &BLSPrivKey, message: &[u8]) -> Result<BLSSignature, SignatureError> {
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
+            &(),
+            key,
+            message,
+            &mut rand::thread_rng(),
+        )
+    }
+
+    fn verify(
+        key: &BLSPubKey,
+        message: &[u8],
+        signature: &BLSSignature,
+    ) -> Result<(), SignatureError> {
+        BLSOverBN254CurveSignatureScheme::verify(&(), key, message, signature)
+    }
+
+    fn stake_entry(key: BLSPubKey, stake: U256) -> StakeTableEntry<BLSPubKey> {
+        StakeTableEntry {
+            stake_key: key,
+            stake_amount: stake,
+        }
+    }
+
+    fn aggregate(
+        table: &StakeTable<'_, Self>,
+        signers: &BitSlice,
+        signatures: Vec<BLSSignature>,
+    ) -> Result<Self::Aggregate, SignatureError> {
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(
+            &qc_params(table),
+            signers,
+            &signatures,
+        )
+    }
+
+    /// The message must be 32 bytes, which is what [`BitVectorQc`] checks a certificate over.
+    fn verify_aggregate(
+        table: &StakeTable<'_, Self>,
+        message: &[u8],
+        aggregate: &Self::Aggregate,
+    ) -> Result<U256, SignatureError> {
+        let message = GenericArray::try_from_slice(message).map_err(|_| {
+            SignatureError::ParameterError(format!(
+                "a BLS certificate signs a message of 32 bytes, got {}",
+                message.len()
+            ))
+        })?;
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(
+            &qc_params(table),
+            message,
+            aggregate,
+        )
+    }
+
+    fn signer_bits(aggregate: &Self::Aggregate) -> &BitSlice {
+        <BLSPubKey as SignatureKey>::signer_bits(aggregate)
+    }
+
+    fn commitment_bytes(aggregate: &Self::Aggregate) -> Vec<u8> {
+        <BLSPubKey as SignatureKey>::commitment_bytes(aggregate)
+    }
+}
+
+fn qc_params<'a>(table: &StakeTable<'a, Bls>) -> QcParams<'a, BLSPubKey, BLSPublicParam> {
+    QcParams {
+        stake_entries: table.entries,
+        threshold: table.threshold,
+        agg_sig_pp: (),
+    }
+}
+
 // Currently implement builder signature key for BLS
 // So copy pasta here, but actually Sequencer will implement the same trait for ethereum types
 /// Builder signature key
@@ -335,13 +423,20 @@ impl LCV3StateSignatureKey for SchnorrPubKey {
 mod tests {
     use alloy_primitives::U256;
     use bitvec::prelude::*;
-    use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
+    use jf_signature::{
+        SignatureError,
+        bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair},
+    };
 
-    use super::BLSPubKey;
+    use super::{BLSPubKey, Bls};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
-        traits::{qc::QuorumCertificateScheme, signature_key::SignatureKey},
+        traits::{
+            qc::QuorumCertificateScheme,
+            scheme::{Scheme, StakeTable},
+            signature_key::SignatureKey,
+        },
     };
 
     #[test]
@@ -436,5 +531,81 @@ mod tests {
         let qc_bad = (sig, wrong_bv);
         let result = BLSPubKey::signers(&qc_pp, &qc_bad);
         assert!(result.is_err());
+    }
+
+    /// The `Scheme` impl is another way into the same BLS code: it gives the signature, the
+    /// certificate, its signer bits and its commitment bytes that the `SignatureKey` impl gives,
+    /// and each side accepts the other's.
+    #[test]
+    fn scheme_matches_the_signature_key_impl() {
+        let message = [7u8; 32];
+        let (keys, secrets): (Vec<_>, Vec<_>) = (0..3)
+            .map(|i| BLSPubKey::generated_from_seed_indexed([0u8; 32], i))
+            .unzip();
+        let entries: Vec<_> = keys
+            .iter()
+            .map(|key| key.stake_table_entry(U256::from(1u8)))
+            .collect();
+        let table = StakeTable::<Bls> {
+            entries: &entries,
+            threshold: U256::from(2u8),
+        };
+        let qc_pp = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+        let signers = bitvec![1, 0, 1];
+
+        let signatures: Vec<_> = [0, 2]
+            .map(|i| <Bls as Scheme>::sign(&secrets[i], &message).unwrap())
+            .into();
+        for (signature, i) in signatures.iter().zip([0, 2]) {
+            assert_eq!(signature, &BLSPubKey::sign(&secrets[i], &message).unwrap());
+            assert!(keys[i].validate(signature, &message));
+        }
+        assert_eq!(
+            entries[0],
+            <Bls as Scheme>::stake_entry(keys[0], U256::from(1u8))
+        );
+
+        let aggregate = <Bls as Scheme>::aggregate(&table, &signers, signatures.clone()).unwrap();
+        assert_eq!(
+            aggregate,
+            BLSPubKey::assemble(&qc_pp, &signers, &signatures)
+        );
+        BLSPubKey::check(&qc_pp, &message, &aggregate).unwrap();
+        let stake = <Bls as Scheme>::verify_aggregate(&table, &message, &aggregate).unwrap();
+        assert_eq!(stake, U256::from(2u8));
+
+        assert_eq!(<Bls as Scheme>::signer_bits(&aggregate), signers);
+        assert_eq!(
+            <Bls as Scheme>::signer_bits(&aggregate),
+            BLSPubKey::signer_bits(&aggregate)
+        );
+        assert_eq!(
+            <Bls as Scheme>::commitment_bytes(&aggregate),
+            BLSPubKey::commitment_bytes(&aggregate)
+        );
+    }
+
+    /// `BitVectorQc` checks a certificate over 32 bytes and panics on a slice of another length,
+    /// so the `Scheme` impl turns that into an error first.
+    #[test]
+    fn scheme_rejects_an_aggregate_message_of_another_length() {
+        let message = [7u8; 32];
+        let (key, secret) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let entries = [key.stake_table_entry(U256::from(1u8))];
+        let table = StakeTable::<Bls> {
+            entries: &entries,
+            threshold: U256::from(1u8),
+        };
+        let signature = <Bls as Scheme>::sign(&secret, &message).unwrap();
+        let aggregate = <Bls as Scheme>::aggregate(&table, bits![1], vec![signature]).unwrap();
+        <Bls as Scheme>::verify_aggregate(&table, &message, &aggregate).unwrap();
+
+        for len in [0, 31, 33] {
+            let result = <Bls as Scheme>::verify_aggregate(&table, &vec![7u8; len], &aggregate);
+            assert!(
+                matches!(result, Err(SignatureError::ParameterError(_))),
+                "length {len}: {result:?}"
+            );
+        }
     }
 }

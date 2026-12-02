@@ -42,5 +42,6 @@ cluster): calling them without `node` is a compile error, not a panic.
 ## Footguns: SLH-DSA without `openssl`
 
 `PublicKey::verify` and `SecretKey::sign` in `hotshot_types::slh_dsa` keep their signatures without the feature and
-return `Error::Unsupported`, so every SLH-DSA signature and certificate fails to verify in a zkVM build. Key generation
-is compiled out. `hotshot-types` turns the feature on for its own tests through a dev-dependency on itself.
+return `Error::Unsupported`, as do the `Scheme` methods built on them. Every SLH-DSA signature and certificate therefore
+fails to verify in a zkVM build. Key generation is compiled out. `hotshot-types` turns the feature on for its own tests
+through a dev-dependency on itself.

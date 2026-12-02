@@ -11,6 +11,7 @@ pub mod leaf_fetcher_network;
 pub mod network;
 pub mod node_implementation;
 pub mod qc;
+pub mod scheme;
 pub mod signature_key;
 pub mod states;
 pub mod storage;
