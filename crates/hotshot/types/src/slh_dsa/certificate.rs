@@ -2,6 +2,8 @@
 //!
 //! SLH-DSA signatures do not aggregate, so a certificate lists one signature for each signer.
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::U256;
 use bincode::Options;
 use bitvec::prelude::*;
@@ -51,6 +53,8 @@ pub enum CertificateError {
     Tag(Error),
     #[error("{bytes} bytes are not a whole number of signatures of {signature_len} bytes")]
     SignaturesLength { bytes: usize, signature_len: usize },
+    #[error("signer index {index} is outside the stake table of {entries} entries")]
+    SignerIndex { index: usize, entries: usize },
     #[error("{bits} signer bits for a stake table of {entries} entries")]
     SignerBits { bits: usize, entries: usize },
     #[error("the signers hold {stake} stake, below the threshold {threshold}")]
@@ -67,17 +71,30 @@ impl<P: ParameterSet> Certificate<P> {
     /// The tag of a certificate's signatures in their [`TaggedBase64`] form.
     pub const TAG: &'static str = "SLH_DSA_QC";
 
-    /// Builds the certificate of `signers` from their signatures.
+    /// Builds a certificate from `signatures`, each under its signer's index in the stake table
+    /// of `params`.
     ///
-    /// `signatures` holds one signature for each set bit, in ascending order of the bits. A
-    /// verifier pairs them up by position, so a certificate assembled in any other order does not
-    /// verify. The signatures themselves are not checked here.
+    /// The certificate lists them in index order, and a verifier pairs each one with the key at
+    /// its index. Taking them by index leaves no order for a caller to get wrong. The map is
+    /// taken by value because a signature is 8 to 50 KB, and a borrowed map would have every one
+    /// copied. The signatures themselves are not checked here.
+    ///
+    /// # Errors
+    /// Fails if an index is outside the stake table, or if the signers hold less than the
+    /// threshold.
     pub fn assemble(
         params: &CertificateParams<'_, P>,
-        signers: &BitSlice,
-        signatures: Vec<Signature<P>>,
+        signatures: BTreeMap<usize, Signature<P>>,
     ) -> Result<Self, CertificateError> {
-        let certificate = Self::new(signers.into(), signatures)?;
+        let entries = params.entries.len();
+        let mut signers = bitvec![0; entries];
+        for &index in signatures.keys() {
+            if index >= entries {
+                return Err(CertificateError::SignerIndex { index, entries });
+            }
+            signers.set(index, true);
+        }
+        let certificate = Self::new(signers, signatures.into_values().collect())?;
         certificate.stake(params)?;
         Ok(certificate)
     }
@@ -248,9 +265,7 @@ mod tests {
     #[test]
     fn check_accepts_signers_at_the_threshold() {
         let table = Table::new();
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
-                .unwrap();
+        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
 
         assert_eq!(certificate.signers(), bits![0, 1, 1, 0]);
         assert_eq!(certificate.signatures().len(), 2);
@@ -261,9 +276,7 @@ mod tests {
     #[test]
     fn check_rejects_another_message() {
         let table = Table::new();
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
-                .unwrap();
+        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
 
         let result = certificate.check(&table.params(12), b"another message");
         assert!(
@@ -272,20 +285,49 @@ mod tests {
         );
     }
 
-    /// A verifier pairs the n-th signature with the n-th set bit, so signatures in the order the
-    /// votes arrived do not verify.
+    /// A verifier pairs the n-th signature with the n-th set bit. `assemble` cannot put them out
+    /// of order, so the swapped certificate comes off the wire.
     #[test]
     fn check_rejects_signatures_out_of_signer_order() {
         let table = Table::new();
+        let signatures = table.sign(&[1, 2]);
+        let swapped = [signatures[&2].as_bytes(), signatures[&1].as_bytes()].concat();
         let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[2, 1]))
-                .unwrap();
+            Certificate::<P>::try_from(pair("SLH_DSA_QC", &swapped, bits![0, 1, 1, 0])).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
             matches!(result, Err(CertificateError::Signature { entry: 1, .. })),
             "{result:?}"
         );
+
+        // The same signatures in signer order verify, so the order is what is rejected.
+        let in_order = Certificate::assemble(&table.params(12), signatures).unwrap();
+        in_order.check(&table.params(12), MESSAGE).unwrap();
+    }
+
+    /// The votes arrive in any order, and the order they enter the map in does not reach the
+    /// certificate.
+    #[test]
+    fn assemble_orders_signatures_by_signer_index() {
+        let table = Table::new();
+        let ascending = table.sign(&[1, 2, 3]);
+        let mut descending = BTreeMap::new();
+        for index in [3, 2, 1] {
+            descending.insert(index, ascending[&index].clone());
+        }
+        let in_order: Vec<_> = [1, 2, 3].map(|index| ascending[&index].clone()).into();
+
+        let certificate = Certificate::assemble(&table.params(14), descending).unwrap();
+
+        assert_eq!(certificate.signers(), bits![0, 1, 1, 1]);
+        assert_eq!(certificate.signatures(), in_order);
+        assert_eq!(
+            certificate,
+            Certificate::assemble(&table.params(14), ascending).unwrap()
+        );
+        let stake = certificate.check(&table.params(14), MESSAGE).unwrap();
+        assert_eq!(stake, U256::from(14));
     }
 
     /// A signature by a key outside the stake table does not count for the entry it claims.
@@ -294,9 +336,8 @@ mod tests {
         let table = Table::new();
         let outsider = SecretKey::<P>::generate().unwrap().sign(MESSAGE).unwrap();
         let mut signatures = table.sign(&[1, 2]);
-        signatures[1] = outsider;
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], signatures).unwrap();
+        signatures.insert(2, outsider);
+        let certificate = Certificate::assemble(&table.params(12), signatures).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
@@ -309,8 +350,7 @@ mod tests {
     fn stake_below_the_threshold_is_rejected() {
         let table = Table::new();
 
-        let result =
-            Certificate::assemble(&table.params(13), bits![0, 1, 1, 0], table.sign(&[1, 2]));
+        let result = Certificate::assemble(&table.params(13), table.sign(&[1, 2]));
         assert!(
             matches!(&result, Err(CertificateError::BelowThreshold { stake, threshold })
                 if *stake == U256::from(12) && *threshold == U256::from(13)),
@@ -318,9 +358,7 @@ mod tests {
         );
 
         // A certificate that met one threshold is checked against another.
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
-                .unwrap();
+        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
         let result = certificate.check(&table.params(13), MESSAGE);
         assert!(
             matches!(result, Err(CertificateError::BelowThreshold { .. })),
@@ -329,37 +367,28 @@ mod tests {
     }
 
     #[test]
-    fn signature_count_must_match_the_signers() {
+    fn assemble_rejects_a_signer_index_outside_the_stake_table() {
         let table = Table::new();
 
-        for signed in [&[1][..], &[1, 2, 3]] {
-            let result =
-                Certificate::assemble(&table.params(0), bits![0, 1, 1, 0], table.sign(signed));
+        for outside in [4, 5, usize::MAX] {
+            let mut signatures = table.sign(&[1, 2]);
+            let signature = signatures.remove(&2).unwrap();
+            signatures.insert(outside, signature);
+
+            let result = Certificate::assemble(&table.params(0), signatures);
             assert!(
-                matches!(result, Err(CertificateError::SignatureCount { signatures, signers: 2 })
-                    if signatures == signed.len()),
+                matches!(result, Err(CertificateError::SignerIndex { index, entries: 4 })
+                    if index == outside),
                 "{result:?}"
             );
         }
     }
 
+    /// A certificate of one stake table is checked against a shorter one.
     #[test]
-    fn signer_bits_must_match_the_stake_table() {
+    fn check_rejects_a_shorter_stake_table() {
         let table = Table::new();
-
-        for signers in [bits![0, 1, 1], bits![0, 1, 1, 0, 0]] {
-            let result = Certificate::assemble(&table.params(0), signers, table.sign(&[1, 2]));
-            assert!(
-                matches!(result, Err(CertificateError::SignerBits { bits, entries: 4 })
-                    if bits == signers.len()),
-                "{result:?}"
-            );
-        }
-
-        // A certificate of one stake table is checked against a shorter one.
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
-                .unwrap();
+        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
         let shorter = CertificateParams {
             entries: &table.entries[..3],
             threshold: U256::from(12),
@@ -380,9 +409,7 @@ mod tests {
     #[test]
     fn serde_round_trips() {
         let table = Table::new();
-        let certificate =
-            Certificate::assemble(&table.params(12), bits![0, 1, 1, 0], table.sign(&[1, 2]))
-                .unwrap();
+        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
 
         let bytes = bincode::serialize(&certificate).unwrap();
         let decoded: Certificate<P> = bincode::deserialize(&bytes).unwrap();
@@ -448,7 +475,8 @@ mod tests {
         }
     }
 
-    /// A certificate off the wire keeps the rule that `assemble` enforces.
+    /// A certificate off the wire has one signature for each signer, as an assembled one has by
+    /// construction.
     #[test]
     fn deserialize_rejects_a_wrong_signature_count() {
         for fills in [&[][..], &[1], &[1, 2, 3]] {
@@ -627,11 +655,11 @@ mod tests {
             }
         }
 
-        /// Signatures of `MESSAGE` by the members at `entries`, in that order.
-        fn sign(&self, entries: &[usize]) -> Vec<Signature<P>> {
+        /// Signatures of `MESSAGE` by the members at `entries`, each under its member's index.
+        fn sign(&self, entries: &[usize]) -> BTreeMap<usize, Signature<P>> {
             entries
                 .iter()
-                .map(|&entry| self.keys[entry].sign(MESSAGE).unwrap())
+                .map(|&entry| (entry, self.keys[entry].sign(MESSAGE).unwrap()))
                 .collect()
         }
     }
