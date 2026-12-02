@@ -467,6 +467,21 @@ impl<T: NodeType, C: Verifiable<T> + Send + 'static> CertVerifier<T, C> {
         self.tasks.abort(&key);
     }
 
+    /// Whether an item with `key` is being checked, or waits for a check or
+    /// for its epoch's stake table.
+    pub fn holds(&self, key: C::Key) -> bool {
+        let waiting = |items: &BTreeMap<C::Key, HashMap<T::SignatureKey, C>>| {
+            items.get(&key).is_some_and(|senders| !senders.is_empty())
+        };
+        // An aborted task keeps its key in `tasks` until it is joined, so a
+        // completed or stale key is ruled out first.
+        !self.is_stale(key)
+            && !self.completed.contains(&key)
+            && (self.tasks.contains_key(&key)
+                || waiting(&self.pending_task)
+                || waiting(&self.pending_membership))
+    }
+
     /// Re-attempt any items deferred because their epoch stake table wasn't
     /// available. Called when new epoch data arrives. Returns the epochs
     /// whose stake table is still missing so the caller can keep driving their

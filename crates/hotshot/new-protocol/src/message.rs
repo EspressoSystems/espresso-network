@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{
-        EpochNumber, UpgradeProposal2, VidDisperseShare2, ViewNumber,
+        EpochNumber, Leaf2, UpgradeProposal2, VidDisperseShare2, ViewNumber,
         vid_disperse::AvidmGf2DisperseShareFragment,
     },
     epoch::EpochLength,
@@ -690,6 +690,14 @@ pub enum ConsensusMessage<T: NodeType, S> {
     UpgradeProposal(UpgradeProposalMessage<T>),
     UpgradeVote(UpgradeVoteMessage<T>),
     ReVote(ReVoteMessage<T, S>),
+    /// The sender holds the certificate this names. Sent in place of the
+    /// certificate in an epoch whose certificates are withheld.
+    CertificateNotice(CertificateId<T>),
+    /// Asks the sender of a [`ConsensusMessage::CertificateNotice`] for the
+    /// certificate it named.
+    CertificateRequest(CertificateId<T>),
+    /// Answers a [`ConsensusMessage::CertificateRequest`].
+    CertificateResponse(RequestedCertificate<T>),
 }
 
 impl<T: NodeType, S> ConsensusMessage<T, S> {
@@ -712,6 +720,9 @@ impl<T: NodeType, S> ConsensusMessage<T, S> {
             Self::UpgradeProposal(p) => ConsensusMessage::UpgradeProposal(p),
             Self::UpgradeVote(v) => ConsensusMessage::UpgradeVote(v),
             Self::ReVote(r) => ConsensusMessage::ReVote(r.into_unchecked()),
+            Self::CertificateNotice(id) => ConsensusMessage::CertificateNotice(id),
+            Self::CertificateRequest(id) => ConsensusMessage::CertificateRequest(id),
+            Self::CertificateResponse(c) => ConsensusMessage::CertificateResponse(c),
         }
     }
 }
@@ -735,6 +746,89 @@ impl<T: NodeType, S> HasViewNumber for ConsensusMessage<T, S> {
             Self::UpgradeProposal(proposal) => proposal.data.view_number(),
             Self::UpgradeVote(vote) => vote.view_number(),
             Self::ReVote(revote) => revote.view_number(),
+            Self::CertificateNotice(id) | Self::CertificateRequest(id) => id.view,
+            Self::CertificateResponse(RequestedCertificate::Certificate1(certificate)) => {
+                certificate.view_number()
+            },
+            Self::CertificateResponse(RequestedCertificate::Certificate2(certificate)) => {
+                certificate.view_number()
+            },
+        }
+    }
+}
+
+/// Which of a view's two certificates a [`CertificateId`] names.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CertificateKind {
+    Certificate1,
+    Certificate2,
+}
+
+/// Names one certificate, for a notice that a node holds it or a request for it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(bound(deserialize = ""))]
+pub struct CertificateId<T: NodeType> {
+    pub kind: CertificateKind,
+    pub view: ViewNumber,
+    pub epoch: EpochNumber,
+    pub leaf_commit: Commitment<Leaf2<T>>,
+}
+
+impl<T: NodeType> CertificateId<T> {
+    /// The id of `cert`. A certificate from before epochs names the genesis
+    /// epoch, as its lock does.
+    pub fn of_cert1(cert: &Certificate1<T>) -> Self {
+        Self {
+            kind: CertificateKind::Certificate1,
+            view: cert.view_number(),
+            epoch: LockView::of(cert).epoch,
+            leaf_commit: cert.data.leaf_commit,
+        }
+    }
+
+    /// The id of `cert`.
+    pub fn of_cert2(cert: &Certificate2<T>) -> Self {
+        Self {
+            kind: CertificateKind::Certificate2,
+            view: cert.view_number(),
+            epoch: cert.data.epoch,
+            leaf_commit: cert.data.leaf_commit,
+        }
+    }
+}
+
+// By hand: a derive would require `T: Ord`, which `NodeType` does not.
+impl<T: NodeType> Ord for CertificateId<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.view, self.kind, self.epoch, self.leaf_commit).cmp(&(
+            other.view,
+            other.kind,
+            other.epoch,
+            other.leaf_commit,
+        ))
+    }
+}
+
+impl<T: NodeType> PartialOrd for CertificateId<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A certificate sent to the node that asked for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(bound(deserialize = ""))]
+pub enum RequestedCertificate<T: NodeType> {
+    Certificate1(Certificate1<T>),
+    Certificate2(Certificate2<T>),
+}
+
+impl<T: NodeType> RequestedCertificate<T> {
+    /// The id of the certificate this holds.
+    pub fn id(&self) -> CertificateId<T> {
+        match self {
+            Self::Certificate1(cert) => CertificateId::of_cert1(cert),
+            Self::Certificate2(cert) => CertificateId::of_cert2(cert),
         }
     }
 }
