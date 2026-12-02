@@ -31,6 +31,7 @@ use hotshot_types::{
     light_client::{StakeTableState, StateKeyPair},
     message::{Proposal as SignedProposal, UpgradeLock},
     signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signer::Signer,
     simple_certificate::{
         TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2,
@@ -71,6 +72,7 @@ use crate::{
     outbox::Outbox,
     state::StateResponse,
     storage::{ActionKind, StorageOutput},
+    tests::common::signing::test_signer,
     trace,
     upgrade::expected_upgrade_data,
 };
@@ -246,7 +248,7 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign QuorumVote2");
@@ -302,7 +304,7 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign Vote2");
@@ -356,7 +358,7 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign TimeoutVote2");
@@ -405,7 +407,7 @@ impl TestView {
             epoch,
             None,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_timeout_epoch_lock(),
         )
         .expect("Failed to sign TimeoutVote3");
@@ -432,7 +434,7 @@ impl TestView {
             data,
             self.view_number,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign UpgradeVote2");
@@ -1323,7 +1325,7 @@ impl ConsensusHarness {
         let consensus = Consensus::new(
             membership.clone(),
             public_key,
-            private_key,
+            Signer::new(private_key, membership.clone()),
             state_private_key,
             STAKE_TABLE_CAPACITY,
             lock,
@@ -1372,7 +1374,7 @@ impl ConsensusHarness {
         let mut consensus = Consensus::new(
             membership.clone(),
             public_key,
-            private_key,
+            Signer::new(private_key, membership.clone()),
             state_private_key,
             10,
             test_upgrade_lock(),
@@ -1981,7 +1983,9 @@ where
 /// For votes a test must fabricate — an adversary's, or a node it does not run.
 pub(crate) fn sign_vote_as<DATA>(node: u64, data: DATA, view_number: ViewNumber) -> SignerShare
 where
-    DATA: hotshot_types::simple_vote::Voteable<TestTypes> + 'static,
+    DATA: hotshot_types::simple_vote::Voteable<TestTypes>
+        + hotshot_types::simple_vote::HasEpoch
+        + 'static,
 {
     use hotshot_types::{simple_vote::SimpleVote, vote::Vote};
 
@@ -1990,7 +1994,7 @@ where
         data,
         view_number,
         &public_key,
-        &private_key,
+        &test_signer(&private_key),
         &test_upgrade_lock::<TestTypes>(),
     )
     .expect("sign vote");
@@ -2214,7 +2218,7 @@ pub(crate) fn build_timeout_cert3_signed_by(
             data.clone(),
             view_number,
             &key,
-            &private_key,
+            &test_signer(&private_key),
             &upgrade_lock,
         )
         .expect("sign timeout vote");

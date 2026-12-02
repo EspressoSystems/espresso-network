@@ -19,6 +19,7 @@ use hotshot_types::{
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -344,7 +345,7 @@ pub struct Consensus<T: NodeType> {
     stake_table_coordinator: EpochMembershipCoordinator<T>,
 
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
     state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
@@ -414,7 +415,7 @@ impl<T: NodeType> Consensus<T> {
     pub fn new(
         membership_coordinator: EpochMembershipCoordinator<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         upgrade_lock: UpgradeLock<T>,
@@ -470,7 +471,7 @@ impl<T: NodeType> Consensus<T> {
             boundary_qc_requested: None,
             formed_upgrade_certificate: None,
             decided_upgrade_carrier: None,
-            private_key,
+            signer,
             state_private_key,
             stake_table_capacity,
             state_certs: BTreeMap::new(),
@@ -836,7 +837,12 @@ impl<T: NodeType> Consensus<T> {
         &self,
         view: ViewNumber,
     ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
-        ProposalFetchRequest::new(view, self.public_key.clone(), &self.private_key)
+        ProposalFetchRequest::new(
+            view,
+            self.public_key.clone(),
+            &self.signer,
+            self.current_epoch,
+        )
     }
 
     /// Return the timeout certificate that advanced consensus to `view`, if
@@ -2447,7 +2453,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         )
         .map(TimeoutVote::V2);
@@ -2486,7 +2492,7 @@ impl<T: NodeType> Consensus<T> {
             epoch,
             lock,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(ballot) => TimeoutVote::V3(ballot),
@@ -3036,14 +3042,16 @@ impl<T: NodeType> Consensus<T> {
             view,
             crate::leader_trace::LeaderEvent::ProposalAssembled
         );
-        let signature =
-            match T::SignatureKey::sign(&self.private_key, proposed_leaf.commit().as_ref()) {
-                Ok(sig) => sig,
-                Err(err) => {
-                    warn!(%view, %err, "failed to sign proposal");
-                    return;
-                },
-            };
+        let signature = match self
+            .signer
+            .sign(Some(proposal_epoch), proposed_leaf.commit().as_ref())
+        {
+            Ok(sig) => sig,
+            Err(err) => {
+                warn!(%view, %err, "failed to sign proposal");
+                return;
+            },
+        };
 
         let message = SignedProposal {
             data: proposal,
@@ -3203,7 +3211,7 @@ impl<T: NodeType> Consensus<T> {
             cert1,
             timeout,
         };
-        let message = match ReVoteMessage::new(revote, &self.private_key) {
+        let message = match ReVoteMessage::new(revote, &self.signer) {
             Ok(message) => message,
             Err(err) => {
                 warn!(%view, %err, "failed to sign re-vote request");
@@ -3774,7 +3782,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -3971,7 +3979,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -4132,7 +4140,7 @@ impl<T: NodeType> Consensus<T> {
             data,
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => Vote1 {

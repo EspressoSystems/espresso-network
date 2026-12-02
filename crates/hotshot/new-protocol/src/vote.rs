@@ -812,9 +812,12 @@ mod tests {
         message::{
             CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote1, Vote2,
         },
-        tests::common::utils::{
-            TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
-            mock_membership,
+        tests::common::{
+            signing::test_signer,
+            utils::{
+                TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
+                mock_membership,
+            },
         },
     };
 
@@ -992,8 +995,14 @@ mod tests {
             epoch: Some(epoch),
             block_number: Some(1),
         };
-        SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, &test_upgrade_lock())
-            .expect("Failed to sign vote")
+        SimpleVote::create_signed_vote(
+            data,
+            view,
+            &pub_key,
+            &test_signer(&priv_key),
+            &test_upgrade_lock(),
+        )
+        .expect("Failed to sign vote")
     }
 
     fn vote_2_data() -> Vote2Data<TestTypes> {
@@ -1010,8 +1019,14 @@ mod tests {
     fn make_vote2(node_index: u64, view: ViewNumber) -> Vote2<TestTypes> {
         let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
         let data = vote_2_data();
-        SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, &test_upgrade_lock())
-            .expect("Failed to sign vote")
+        SimpleVote::create_signed_vote(
+            data,
+            view,
+            &pub_key,
+            &test_signer(&priv_key),
+            &test_upgrade_lock(),
+        )
+        .expect("Failed to sign vote")
     }
 
     /// Create a Vote2 with an invalid signature (signed by a different key than claimed).
@@ -1458,7 +1473,15 @@ mod tests {
         let newer = lock_cert(ViewNumber::new(3), epoch, &membership, &lock);
         let ballot = |node_index, cert: &Option<Certificate1<TestTypes>>| {
             let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
-            TimeoutBallot::sign(view, epoch, cert.clone(), &pub_key, &priv_key, &lock).unwrap()
+            TimeoutBallot::sign(
+                view,
+                epoch,
+                cert.clone(),
+                &pub_key,
+                &test_signer(&priv_key),
+                &lock,
+            )
+            .unwrap()
         };
         for i in 0..3 {
             task.accumulate_vote(ballot(i, &None));
@@ -1509,8 +1532,15 @@ mod tests {
         let view = ViewNumber::new(31);
         for i in 0..NUM_NODES {
             let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
-            let ballot =
-                TimeoutBallot::sign(view, epoch, cert.clone(), &pub_key, &priv_key, &lock).unwrap();
+            let ballot = TimeoutBallot::sign(
+                view,
+                epoch,
+                cert.clone(),
+                &pub_key,
+                &test_signer(&priv_key),
+                &lock,
+            )
+            .unwrap();
             assert_eq!(task.accumulate_vote(ballot), Some(lock_epoch));
         }
         assert!(
@@ -1552,8 +1582,15 @@ mod tests {
         forged.signatures = None;
         let ballot = |node_index, cert: &Certificate1<TestTypes>| {
             let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
-            TimeoutBallot::sign(view, epoch, Some(cert.clone()), &pub_key, &priv_key, &lock)
-                .unwrap()
+            TimeoutBallot::sign(
+                view,
+                epoch,
+                Some(cert.clone()),
+                &pub_key,
+                &test_signer(&priv_key),
+                &lock,
+            )
+            .unwrap()
         };
         task.accumulate_vote(ballot(0, &forged));
         for i in 1..8 {
@@ -1579,9 +1616,15 @@ mod tests {
         let later = lock_cert(ViewNumber::new(2), epoch + 1, &membership, &lock);
 
         let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
-        let ballot =
-            TimeoutBallot::sign(view, epoch, Some(later.clone()), &pub_key, &priv_key, &lock)
-                .unwrap();
+        let ballot = TimeoutBallot::sign(
+            view,
+            epoch,
+            Some(later.clone()),
+            &pub_key,
+            &test_signer(&priv_key),
+            &lock,
+        )
+        .unwrap();
         assert!(
             TimeoutVoteMessage3::new(ballot.clone(), None)
                 .ballot()
@@ -1646,7 +1689,7 @@ mod tests {
             epoch,
             Some(own.clone()),
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &lock,
         )
         .unwrap();
@@ -1702,8 +1745,9 @@ mod tests {
                 epoch: Some(epoch),
                 block_number: Some(*view),
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
-                .expect("failed to sign quorum vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign quorum vote");
             if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
@@ -1794,7 +1838,7 @@ mod tests {
                 data,
                 view,
                 &pub_key,
-                &priv_key,
+                &test_signer(&priv_key),
                 &test_upgrade_lock(),
             )
             .expect("Failed to sign vote");
@@ -2111,8 +2155,9 @@ mod tests {
                 view,
                 epoch: Some(epoch),
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
-                .expect("failed to sign timeout vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign timeout vote");
             if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
@@ -2136,8 +2181,9 @@ mod tests {
                 epoch,
                 lock: None,
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
-                .expect("failed to sign timeout vote");
+            let vote =
+                SimpleVote::create_signed_vote(data, view, &pub_key, &test_signer(&priv_key), lock)
+                    .expect("failed to sign timeout vote");
             (None, pub_key, vote.signature())
         });
         TimeoutCertificate3::assemble(view, epoch, &entries, votes.collect::<Vec<_>>(), None)
@@ -2312,7 +2358,7 @@ mod tests {
             upgrade_data(view),
             view,
             &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign vote")

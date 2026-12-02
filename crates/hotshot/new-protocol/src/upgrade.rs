@@ -11,6 +11,7 @@ use committable::Committable;
 use hotshot_types::{
     data::{EpochNumber, UpgradeProposal2, ViewNumber},
     message::UpgradeLock,
+    signer::Signer,
     simple_vote::{UpgradeProposalData2, UpgradeVote2},
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
     upgrade_config::UpgradeConfig,
@@ -61,7 +62,7 @@ pub struct UpgradeProtocol<T: NodeType> {
     config: UpgradeConfig,
     upgrade_lock: UpgradeLock<T>,
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     proposed_views: BTreeSet<ViewNumber>,
     voted_views: BTreeSet<ViewNumber>,
 }
@@ -71,13 +72,13 @@ impl<T: NodeType> UpgradeProtocol<T> {
         config: UpgradeConfig,
         upgrade_lock: UpgradeLock<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
     ) -> Self {
         Self {
             config,
             upgrade_lock,
             public_key,
-            private_key,
+            signer,
             proposed_views: BTreeSet::new(),
             voted_views: BTreeSet::new(),
         }
@@ -93,7 +94,7 @@ impl<T: NodeType> UpgradeProtocol<T> {
             return None;
         }
         let data = expected_upgrade_data(&self.upgrade_lock.upgrade(), view, epoch)?;
-        let signature = match T::SignatureKey::sign(&self.private_key, data.commit().as_ref()) {
+        let signature = match self.signer.sign(Some(epoch), data.commit().as_ref()) {
             Ok(signature) => signature,
             Err(err) => {
                 warn!(%view, %err, "failed to sign upgrade proposal");
@@ -158,7 +159,7 @@ impl<T: NodeType> UpgradeProtocol<T> {
             data.clone(),
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -218,13 +219,14 @@ mod tests {
     use versions::{Upgrade, version};
 
     use super::*;
+    use crate::tests::common::signing::test_signer;
 
     type Key = <TestTypes as NodeType>::SignatureKey;
 
     fn upgrade_protocol(config: UpgradeConfig) -> UpgradeProtocol<TestTypes> {
         let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::new(Upgrade::new(version(0, 6), version(0, 7)));
-        UpgradeProtocol::new(config, lock, public_key, private_key)
+        UpgradeProtocol::new(config, lock, public_key, test_signer(&private_key))
     }
 
     fn open_view_windows() -> UpgradeConfig {
@@ -290,7 +292,12 @@ mod tests {
     fn trivial_upgrade_never_proposes() {
         let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(version(0, 6)));
-        let mut protocol = UpgradeProtocol::new(open_view_windows(), lock, public_key, private_key);
+        let mut protocol = UpgradeProtocol::new(
+            open_view_windows(),
+            lock,
+            public_key,
+            test_signer(&private_key),
+        );
         assert!(
             protocol
                 .maybe_propose(ViewNumber::new(7), EpochNumber::genesis())
