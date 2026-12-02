@@ -3874,6 +3874,7 @@ dependencies = [
  "futures",
  "hotshot-contract-adapter",
  "hotshot-example-types",
+ "hotshot-metrics",
  "hotshot-new-protocol",
  "hotshot-orchestrator",
  "hotshot-query-service",
@@ -4019,6 +4020,7 @@ dependencies = [
  "futures",
  "hotshot-contract-adapter",
  "hotshot-example-types",
+ "hotshot-metrics",
  "hotshot-new-protocol",
  "hotshot-query-service",
  "hotshot-query-service-types",
@@ -4927,6 +4929,7 @@ dependencies = [
  "futures",
  "hotshot-contract-adapter",
  "hotshot-example-types",
+ "hotshot-metrics",
  "hotshot-new-protocol",
  "hotshot-types",
  "hotshot-utils",
@@ -4963,6 +4966,7 @@ dependencies = [
  "committable",
  "csv",
  "hotshot-example-types",
+ "hotshot-metrics",
  "hotshot-new-protocol",
  "hotshot-types",
  "serde",
@@ -5743,8 +5747,8 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jf-advz"
-version = "0.2.4"
-source = "git+https://github.com/EspressoSystems/jellyfish-compat?tag=jf-advz-v0.2.4#4b935eeb59e404b38f823694eb488c1377468f36"
+version = "0.2.5"
+source = "git+https://github.com/EspressoSystems/jellyfish?tag=jf-advz-v0.2.5#60a739bf2d7b4b6f80765cd17f99bac78ed53349"
 dependencies = [
  "anyhow",
  "ark-ec 0.5.0",
@@ -5816,8 +5820,8 @@ dependencies = [
 
 [[package]]
 name = "jf-merkle-tree-compat"
-version = "0.3.1"
-source = "git+https://github.com/EspressoSystems/jellyfish-compat?tag=jf-merkle-tree-compat-v0.3.1#4b935eeb59e404b38f823694eb488c1377468f36"
+version = "0.3.2"
+source = "git+https://github.com/EspressoSystems/jellyfish?tag=jf-merkle-tree-compat-v0.3.2#d73542d25ed691d3d78e8334c5f3aed5d85d8fbe"
 dependencies = [
  "ark-bls12-377",
  "ark-bls12-381",
@@ -6372,6 +6376,7 @@ dependencies = [
  "espresso-types",
  "futures",
  "hotshot-contract-adapter",
+ "hotshot-metrics",
  "hotshot-query-service",
  "hotshot-query-service-types",
  "hotshot-types",
@@ -9253,6 +9258,7 @@ dependencies = [
  "espresso-types",
  "futures",
  "hotshot-contract-adapter",
+ "hotshot-metrics",
  "hotshot-orchestrator",
  "hotshot-query-service",
  "hotshot-types",
