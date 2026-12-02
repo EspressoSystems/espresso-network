@@ -81,6 +81,29 @@ change them. Formatting a test with `cargo fmt` or `forge fmt` does not count as
 - This includes regenerating `reference` files and commitment constants after a type change (see `doc/agents/rust.md`).
 - A subagent that needs an edit to an existing test reports it to the main agent. It does not edit the test.
 
+### Two stacked PRs: the tests, then the implementation
+
+A change with new tests goes up as two PRs. Reviewers read the tests and the implementation apart. CI shows that the
+implementation makes the tests pass.
+
+- The tests PR targets `main` and holds only the stubs and the new tests from step 1. It stays a draft until the
+  implementation PR merges into it.
+- The implementation PR targets the tests PR's branch and holds the code from step 2. Name the branches `<name>-tests`
+  and `<name>`.
+- In the tests PR, only the new tests may fail. Build, format, and lint pass. Prefix unused stub parameters with `_`, or
+  clippy fails on them.
+- The tests PR's title names the whole change (`fix(node): ...`), because the squash commit on `main` takes that title.
+  Its body lists the tests that fail until the implementation PR merges, and links that PR.
+- An approved edit to an existing test that states the new behavior, such as a new expected value, goes in the tests PR.
+  An edit that the implementation causes goes in the implementation PR: a new argument, regenerated `reference` vectors,
+  snapshots, `.gas-snapshot`, or commitment constants.
+- Merge the implementation PR into the tests branch. Then mark the tests PR ready, and squash-merge it into `main`. The
+  squash keeps out of `main` a commit where the new tests fail.
+- To update a branch, merge. Do not rebase or force-push. After a change to the tests branch, such as a test edit from
+  step 3 or a merge of `main`, merge the tests branch into the implementation branch.
+- Use one PR when the change adds no new tests: step 1 was skipped, or existing tests already cover a pure refactor.
+  Backports also stay one PR.
+
 ### Subagents and reports
 
 - When you brief a subagent that writes or changes code, include these rules in the brief.
