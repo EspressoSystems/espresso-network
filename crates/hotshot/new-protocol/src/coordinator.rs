@@ -45,9 +45,10 @@ use versions::Version;
 
 use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
+    cert_fetch::{CertificateFetcher, CertificateServer, Solicitation},
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
-    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
+    consensus::{CertificateRelay, Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
     coordinator::{
         error::{CoordinatorError, ErrorSource, Severity},
         timer::Timer,
@@ -58,8 +59,9 @@ use crate::{
     leader_trace::LeaderTracerHandle,
     logging::KeyPrefix,
     message::{
-        self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
-        MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
+        self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, CertificateId,
+        CertificateKind, ConsensusMessage, Message, MessageType, OpaqueMessage, Proposal,
+        ProposalFetchMessage, ProposalMessage, RequestedCertificate, TimeoutVote,
         TransactionMessage, Unchecked, Validated, Vote2, payload::PayloadFetchMessage,
     },
     network::Cliquenet,
@@ -153,6 +155,10 @@ pub struct Coordinator<T: NodeType, S> {
     fetcher: Fetcher<T>,
     #[builder(default = Server::new(public_key.clone()))]
     server: Server<T>,
+    #[builder(default = CertificateFetcher::new(public_key.clone()))]
+    cert_fetcher: CertificateFetcher<T>,
+    #[builder(default = CertificateServer::new(public_key.clone()))]
+    cert_server: CertificateServer<T>,
     #[builder(skip)]
     da_payloads: BTreeMap<(ViewNumber, VidCommitment2), PendingDa<T>>,
     /// Dispersals the block builder computed, until consensus asks to disperse their block.
@@ -767,6 +773,9 @@ where
                     self.vid_reconstructor.retire_view(out.view);
                     return Ok(self.on_payload_obtained(out))
                 },
+                Some(id) = self.cert_fetcher.next() => {
+                    self.ask_for_certificate(id);
+                },
                 Some(stored) = self.storage.next() => {
                     return Ok(ConsensusInput::Stored(stored))
                 },
@@ -1219,6 +1228,14 @@ where
                     crate::leader_trace::LeaderEvent::Cert1VMinus1BroadcastEnd
                 );
                 r?
+            },
+            ConsensusOutput::SendCertificateNotice(id) => {
+                debug!(%node, view = %id.view, kind = ?id.kind, "send certificate notice");
+                self.broadcast_in(
+                    self.slot_for(id.view),
+                    ConsensusMessage::CertificateNotice(id),
+                    "broadcast certificate notice",
+                )?
             },
             ConsensusOutput::SendCertificate2(cert2) => {
                 let view = cert2.view_number();
@@ -1696,6 +1713,17 @@ where
                         self.epoch_manager.request_drb_result(epoch);
                     }
                     None
+                },
+                ConsensusMessage::CertificateNotice(id) => {
+                    self.on_certificate_notice(message.sender, id);
+                    None
+                },
+                ConsensusMessage::CertificateRequest(id) => {
+                    self.on_certificate_request(message.sender, id);
+                    None
+                },
+                ConsensusMessage::CertificateResponse(certificate) => {
+                    self.on_certificate_response(message.sender, certificate)
                 },
                 ConsensusMessage::EpochChange(epoch_change) => {
                     let view = epoch_change.cert1.view_number();
@@ -2352,6 +2380,8 @@ where
                 self.requested_missing_proposals
                     .retain(|key, _| key.view > view);
                 self.fetcher.gc(view);
+                self.cert_fetcher.gc(view);
+                self.cert_server.gc(view);
                 self.state_manager.gc(view);
                 self.storage
                     .gc(view.saturating_sub(STORAGE_GC_MARGIN).into());
@@ -2392,6 +2422,123 @@ where
     /// We ignore votes more than `MAX_VIEWS_AHEAD` ahead of ours.
     fn is_view_too_far_ahead(&self, v: ViewNumber) -> bool {
         v > self.consensus.current_view() + *MAX_VIEWS_AHEAD
+    }
+
+    /// A peer holds the certificate `id` names. Fetch it if this node lacks it
+    /// and still needs it.
+    fn on_certificate_notice(&mut self, sender: T::SignatureKey, id: CertificateId<T>) {
+        let node = self.node_id;
+        if self.is_view_too_far_ahead(id.view)
+            || self.is_epoch_too_far_ahead(Some(id.epoch))
+            || self.is_epoch_too_far_behind(id.epoch)
+        {
+            debug!(%node, view = %id.view, epoch = %id.epoch, "certificate notice out of range");
+            return;
+        }
+        // A relayed certificate reaches every node without asking.
+        if self.consensus.certificate_relay(id.epoch) == CertificateRelay::Broadcast
+            || self.consensus.decided_or_past(id.view)
+            || self.consensus.certificate(&id).is_some()
+        {
+            return;
+        }
+        self.cert_fetcher.notice(id, sender);
+    }
+
+    /// Ask the next announcer of `id` for it, unless consensus holds it by now
+    /// or a copy of it is being checked.
+    fn ask_for_certificate(&mut self, id: CertificateId<T>) {
+        let node = self.node_id;
+        if self.consensus.certificate(&id).is_some() {
+            self.cert_fetcher.obtained(&id);
+            return;
+        }
+        // A copy can wait long for its epoch's stake table or DRB result, and
+        // every announcer asked meanwhile would send the whole certificate again.
+        if self.is_checking(&id) {
+            self.cert_fetcher.postpone(&id);
+            return;
+        }
+        let Some(peer) = self.cert_fetcher.ask(&id) else {
+            debug!(%node, view = %id.view, kind = ?id.kind, "no announcer left to ask for a certificate");
+            return;
+        };
+        debug!(
+            %node, view = %id.view, kind = ?id.kind, peer = %KeyPrefix::from(&peer),
+            "ask for a certificate"
+        );
+        if let Err(err) = self.unicast_in(
+            self.slot_for(id.view),
+            &peer,
+            ConsensusMessage::CertificateRequest(id),
+            "unicast certificate request",
+        ) {
+            warn!(%node, %err, "could not ask for a certificate");
+        }
+    }
+
+    fn on_certificate_request(&mut self, requester: T::SignatureKey, id: CertificateId<T>) {
+        let node = self.node_id;
+        let Some(certificate) = self
+            .cert_server
+            .serve(id, requester.clone(), &self.consensus)
+        else {
+            debug!(
+                %node, view = %id.view, kind = ?id.kind, requester = %KeyPrefix::from(&requester),
+                "certificate request not served"
+            );
+            return;
+        };
+        if let Err(err) = self.unicast_in(
+            self.slot_for(id.view),
+            &requester,
+            ConsensusMessage::CertificateResponse(certificate),
+            "unicast certificate response",
+        ) {
+            warn!(%node, %err, "could not answer a certificate request");
+        }
+    }
+
+    /// A certificate this node asked `sender` for is checked as a relayed one
+    /// is. A response nobody asked for is dropped, so pulls make a node check
+    /// only certificates it asked for. This does not stop a peer from sending
+    /// the same certificate as a plain `Certificate1` or `Certificate2`
+    /// message, which is checked as before.
+    fn on_certificate_response(
+        &mut self,
+        sender: T::SignatureKey,
+        certificate: RequestedCertificate<T>,
+    ) -> Option<ConsensusInput<T>> {
+        let id = certificate.id();
+        if self.cert_fetcher.response(&id, &sender) == Solicitation::Unasked {
+            debug!(
+                node = %self.node_id, view = %id.view, kind = ?id.kind,
+                sender = %KeyPrefix::from(&sender), "certificate response not asked for"
+            );
+            return None;
+        }
+        let relayed = match certificate {
+            RequestedCertificate::Certificate1(cert) => {
+                ConsensusMessage::Certificate1(cert, sender.clone())
+            },
+            RequestedCertificate::Certificate2(cert) => {
+                ConsensusMessage::Certificate2(cert, sender.clone())
+            },
+        };
+        self.on_network_message(Message {
+            sender,
+            message_type: MessageType::Consensus(relayed),
+        })
+    }
+
+    /// Whether a copy of the certificate `id` names is being checked, or waits
+    /// for a check or for its epoch's stake table.
+    fn is_checking(&self, id: &CertificateId<T>) -> bool {
+        let key = ViewEpoch(id.view, id.epoch);
+        match id.kind {
+            CertificateKind::Certificate1 => self.cert_verifiers.cert1.holds(key),
+            CertificateKind::Certificate2 => self.cert_verifiers.cert2.holds(key),
+        }
     }
 
     /// Is `epoch` close enough to the node's own to tally a vote naming it?
