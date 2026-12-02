@@ -481,9 +481,10 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
-    /// This node's key in its current epoch.
+    /// This node's key outside any epoch, which its log prefix `node_id` also
+    /// shows. The key it uses in an epoch is `signer().id(Some(epoch))`.
     pub fn public_key(&self) -> &T::SignatureKey {
-        self.signer.id(Some(self.current_epoch))
+        self.signer.id(None)
     }
 
     /// Signs this node's messages and names its key in each epoch.

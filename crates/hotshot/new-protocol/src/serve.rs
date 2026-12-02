@@ -119,14 +119,15 @@ impl<T: NodeType> Server<T> {
 
     /// Unicast the retained block to `sender` if that is what `request` asks for.
     ///
-    /// A response names no epoch, so it goes under this node's key in its
-    /// current epoch, `current_epoch`.
+    /// A response names no epoch, so it goes under this node's key in `epoch`,
+    /// the epoch of the requested view. The requester picked this node from
+    /// that epoch's stake table, so it expects the answer under that key.
     pub fn handle_request(
         &self,
         request: &PayloadFetchRequest,
         sender: &T::SignatureKey,
         slot: ViewNumber,
-        current_epoch: EpochNumber,
+        epoch: EpochNumber,
         network: &Sender<T>,
     ) -> Result<(), CoordinatorError> {
         let view = request.view_number();
@@ -146,7 +147,7 @@ impl<T: NodeType> Server<T> {
                 PayloadResponseBody::NotAvailable,
                 sender,
                 slot,
-                current_epoch,
+                epoch,
                 network,
             );
         };
@@ -164,13 +165,13 @@ impl<T: NodeType> Server<T> {
                 PayloadResponseBody::TooLarge,
                 sender,
                 slot,
-                current_epoch,
+                epoch,
                 network,
             );
         }
 
         let message = Message {
-            sender: self.signer.id(Some(current_epoch)).clone(),
+            sender: self.signer.id(Some(epoch)).clone(),
             message_type: {
                 let body = PayloadResponseBody::Payload {
                     commitment: block.payload_commitment,
@@ -190,7 +191,7 @@ impl<T: NodeType> Server<T> {
                     PayloadResponseBody::TooLarge,
                     sender,
                     slot,
-                    current_epoch,
+                    epoch,
                     network,
                 )
             },
@@ -204,11 +205,11 @@ impl<T: NodeType> Server<T> {
         body: PayloadResponseBody,
         sender: &T::SignatureKey,
         slot: ViewNumber,
-        current_epoch: EpochNumber,
+        epoch: EpochNumber,
         network: &Sender<T>,
     ) -> Result<(), CoordinatorError> {
         let message = Message {
-            sender: self.signer.id(Some(current_epoch)).clone(),
+            sender: self.signer.id(Some(epoch)).clone(),
             message_type: {
                 let res = PayloadFetchResponse::new(view, body);
                 MessageType::PayloadFetch(PayloadFetchMessage::Res(res))

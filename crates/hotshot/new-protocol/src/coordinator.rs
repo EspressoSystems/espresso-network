@@ -141,7 +141,7 @@ pub struct Coordinator<T: NodeType, S> {
     outbox: Outbox<ConsensusOutput<T>>,
     /// Forwards external messages on arrival, independent of consensus inputs.
     external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
-    #[builder(default = KeyPrefix::from(consensus.signer().id(None)))]
+    #[builder(default = KeyPrefix::from(consensus.public_key()))]
     node_id: KeyPrefix,
     timer: Timer,
     #[builder(skip)]
@@ -1843,11 +1843,15 @@ where
             MessageType::PayloadFetch(PayloadFetchMessage::Req(request)) => {
                 let view = request.view_number();
                 debug!(%node, %sender, %view, "received payload fetch request");
+                let epoch = self
+                    .consensus
+                    .proposal_at(view)
+                    .map_or_else(|| self.consensus.current_epoch(), |p| p.epoch);
                 if let Err(err) = self.server.handle_request(
                     &request,
                     &message.sender,
                     self.consensus.current_view(),
-                    self.consensus.current_epoch(),
+                    epoch,
                     self.network.sender(),
                 ) {
                     warn!(%node, %sender, %view, %err, "failed to send payload response");
