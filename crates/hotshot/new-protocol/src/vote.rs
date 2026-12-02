@@ -926,11 +926,16 @@ mod tests {
         );
         assert_eq!(cert.auth_root, state_vote.auth_root);
         assert_eq!(cert.signatures.len(), THRESHOLD as usize);
+        let signed_state_digest = derive_signed_state_digest(
+            &cert.light_client_state,
+            &cert.next_stake_table_state,
+            &cert.auth_root,
+        );
         for (key, v3, v2) in cert.signatures {
             assert!(<SchnorrPubKey as LCV3StateSignatureKey>::verify_state_sig(
                 &key,
                 &v3,
-                state_vote.signed_state_digest,
+                signed_state_digest,
             ));
             assert!(<SchnorrPubKey as LCV2StateSignatureKey>::verify_state_sig(
                 &key,
