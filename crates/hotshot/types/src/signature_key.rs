@@ -6,10 +6,12 @@
 
 //! Types and structs for the hotshot signature keys
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::U256;
 use ark_serialize::SerializationError;
 use bincode::Options;
-use bitvec::{slice::BitSlice, vec::BitVec};
+use bitvec::{bitvec, slice::BitSlice, vec::BitVec};
 use generic_array::GenericArray;
 use jf_signature::{
     SignatureError, SignatureScheme,
@@ -234,12 +236,22 @@ impl Scheme for Bls {
 
     fn aggregate(
         table: &StakeTable<'_, Self>,
-        signers: &BitSlice,
-        signatures: Vec<BLSSignature>,
+        signatures: BTreeMap<usize, BLSSignature>,
     ) -> Result<Self::Aggregate, SignatureError> {
+        let entries = table.entries.len();
+        let mut signers = bitvec![0; entries];
+        for &index in signatures.keys() {
+            if index >= entries {
+                return Err(SignatureError::ParameterError(format!(
+                    "signer index {index} is outside the stake table of {entries} entries"
+                )));
+            }
+            signers.set(index, true);
+        }
+        let signatures: Vec<_> = signatures.into_values().collect();
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(
             &qc_params(table),
-            signers,
+            &signers,
             &signatures,
         )
     }
@@ -421,6 +433,8 @@ impl LCV3StateSignatureKey for SchnorrPubKey {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use alloy_primitives::U256;
     use bitvec::prelude::*;
     use jf_signature::{
@@ -565,7 +579,8 @@ mod tests {
             <Bls as Scheme>::stake_entry(keys[0], U256::from(1u8))
         );
 
-        let aggregate = <Bls as Scheme>::aggregate(&table, &signers, signatures.clone()).unwrap();
+        let by_index: BTreeMap<_, _> = [0, 2].into_iter().zip(signatures.clone()).collect();
+        let aggregate = <Bls as Scheme>::aggregate(&table, by_index).unwrap();
         assert_eq!(
             aggregate,
             BLSPubKey::assemble(&qc_pp, &signers, &signatures)
@@ -597,7 +612,8 @@ mod tests {
             threshold: U256::from(1u8),
         };
         let signature = <Bls as Scheme>::sign(&secret, &message).unwrap();
-        let aggregate = <Bls as Scheme>::aggregate(&table, bits![1], vec![signature]).unwrap();
+        let aggregate =
+            <Bls as Scheme>::aggregate(&table, BTreeMap::from([(0, signature)])).unwrap();
         <Bls as Scheme>::verify_aggregate(&table, &message, &aggregate).unwrap();
 
         for len in [0, 31, 33] {

@@ -8,6 +8,7 @@
 //! Signatures are the pure, hedged variant of FIPS 205 with an empty context string.
 
 use std::{
+    collections::BTreeMap,
     fmt::{self, Debug, Display},
     marker::PhantomData,
 };
@@ -223,10 +224,9 @@ impl<P: ParameterSet> Scheme for SlhDsa<P> {
 
     fn aggregate(
         table: &StakeTable<'_, Self>,
-        signers: &BitSlice,
-        signatures: Vec<Signature<P>>,
+        signatures: BTreeMap<usize, Signature<P>>,
     ) -> Result<Certificate<P>, CertificateError> {
-        Certificate::assemble(&certificate_params(table), signers, signatures)
+        Certificate::assemble(&certificate_params(table), signatures)
     }
 
     fn verify_aggregate(
