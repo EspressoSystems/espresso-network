@@ -222,6 +222,12 @@ pub struct TestRunner {
     /// upgrades after a run.
     #[builder(skip)]
     node_locks: Vec<Option<UpgradeLock<TestTypes>>>,
+
+    /// The views each node timed out in, exposed so tests can assert that a
+    /// node kept up: a run passes with one node behind, as long as a quorum
+    /// decides every view.
+    #[builder(skip)]
+    node_timeouts: Vec<BTreeSet<ViewNumber>>,
 }
 
 #[derive(Debug)]
@@ -382,6 +388,10 @@ impl TestRunner {
 
     pub fn decided_transactions(&self) -> &BTreeMap<ViewNumber, Vec<Commitment<TestTransaction>>> {
         &self.decided_transactions
+    }
+
+    pub fn node_timeouts(&self) -> &[BTreeSet<ViewNumber>] {
+        &self.node_timeouts
     }
 
     pub fn node_locks(&self) -> &[Option<UpgradeLock<TestTypes>>] {
@@ -773,9 +783,10 @@ impl TestRunner {
             }
         }
 
+        self.node_timeouts = node_timeouts;
         Self::verify_correctness(
             &node_commits,
-            &node_timeouts,
+            &self.node_timeouts,
             &all_expected_failures,
             &self.tolerated_failed_views,
             self.target_decisions,

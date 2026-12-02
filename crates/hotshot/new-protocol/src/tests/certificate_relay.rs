@@ -6,8 +6,11 @@
 //! `Certificate1` arrives in the next proposal, and a block whose
 //! `Certificate2` the node never forms is decided with a later one.
 //!
-//! No test names a view that may time out, so a node that falls behind for a
-//! whole view fails its test.
+//! A run passes when every node decides the target and a quorum decides each
+//! view, which one node that fell behind does not prevent. Each test therefore
+//! also checks that no node timed out a view. The view timeout is several
+//! times the two block delays a node waits for the proposal after the one it
+//! missed the votes of.
 
 use std::{
     collections::BTreeSet,
@@ -24,6 +27,7 @@ use crate::{
 };
 
 const NUM_NODES: usize = 5;
+const VIEW_TIMEOUT: Duration = Duration::from_secs(6);
 /// A node that leads none of `BLIND_VIEWS` and not the view after them, so
 /// that what it misses never keeps it from proposing.
 const BLIND_NODE: usize = 4;
@@ -53,23 +57,28 @@ fn recording_relays(
     })
 }
 
+fn assert_no_timeouts(runner: &TestRunner) {
+    for (node, timed_out) in runner.node_timeouts().iter().enumerate() {
+        assert!(timed_out.is_empty(), "node {node} timed out {timed_out:?}");
+    }
+}
+
 /// Certificates are relayed up to the first withheld epoch and not from it on,
 /// and the epochs without a relay decide as the one with it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn certificates_are_relayed_until_the_withheld_epoch() {
     let relayed = RelayedEpochs::default();
 
-    TestRunner::builder()
+    let mut runner = TestRunner::builder()
         .num_nodes(NUM_NODES)
         .epoch_height(10)
         .target_decisions(25)
-        .view_timeout(Duration::from_secs(2))
+        .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::new(2))
         .drop_inbound(recording_relays(relayed.clone(), |_, _| false))
-        .build()
-        .run()
-        .await
-        .unwrap();
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
 
     assert_eq!(
         *relayed.lock().unwrap(),
@@ -90,16 +99,15 @@ async fn node_without_vote1s_follows_by_the_next_proposal() {
             )
     };
 
-    TestRunner::builder()
+    let mut runner = TestRunner::builder()
         .num_nodes(NUM_NODES)
         .target_decisions(12)
-        .view_timeout(Duration::from_secs(2))
+        .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::genesis())
         .drop_inbound(recording_relays(relayed.clone(), blind))
-        .build()
-        .run()
-        .await
-        .unwrap();
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
 
     assert!(relayed.lock().unwrap().is_empty());
 }
@@ -117,16 +125,15 @@ async fn node_without_vote2s_decides_with_a_later_block() {
             )
     };
 
-    TestRunner::builder()
+    let mut runner = TestRunner::builder()
         .num_nodes(NUM_NODES)
         .target_decisions(12)
-        .view_timeout(Duration::from_secs(2))
+        .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::genesis())
         .drop_inbound(recording_relays(relayed.clone(), blind))
-        .build()
-        .run()
-        .await
-        .unwrap();
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
 
     assert!(relayed.lock().unwrap().is_empty());
 }
