@@ -1528,17 +1528,13 @@ theorem votes2 (k : PubKey) (u : Nat) : ∃ j, j ≤ sAt u + lkOff k
         rw [cert_epoch, show sAt u + lkOff k + 1 = sAt u + (lkOff k + 1) by omega,
           eAt_view u (lkOff k + 1) (by omega)]
         exact Nat.le_refl _),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_,
-      by rw [cert_view]; show 0 < vOf u; unfold vOf; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by rw [cert_view]; show 0 < vOf u; unfold vOf; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', rfl, -⟩ := sent_vote2 hv hjv
     rw [cert_view] at hvv
     obtain rfl : u' = u := vOf_inj (view_inj hvv)
     exact hneg ⟨j, by omega, hjv⟩
-  · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
-    rw [cert_view] at hv2
-    obtain rfl : x = u := vOf_inj (view_inj hv2)
-    omega
   · rw [cert_view]
     rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · exact not_timedOut ht (by omega)
@@ -1755,11 +1751,15 @@ theorem d_late (hB : B = true) (n : Nat) (hn : 25 ≤ n) (o : Obligation)
     rintro ⟨⟨s, hr, -⟩, -⟩
     exact no_revote ((he.received _).mp hr)
   | vote2 c =>
-    rintro ⟨⟨x, hc, -⟩, -, -, hc2, -, hgen, -⟩
+    rintro ⟨⟨x, hc, -⟩, -, hnv, -, hgen, -⟩
     rcases hasCert1 ((he.hasCert1 _).mp hc) with rfl | ⟨u, rfl, -⟩
     · exact absurd hgen (Nat.lt_irrefl 0)
-    · have hu := hfirst u (by rw [← cert_epoch]; exact hf)
-      exact hc2 (C2 u) ((he.hasCert2 _).mpr (hasCert2_of u (by unfold sAt; omega))) rfl (by rw [cert_view]; rfl)
+    · -- `d` voted2 for the first epoch's blocks before step 25, and those votes are its own.
+      have hu := hfirst u (by rw [← cert_epoch]; exact hf)
+      obtain ⟨j, hj, hjv⟩ := votes2 hv d u
+      have := (lkOff_facts d).2.2
+      exact hnv _ (restrict_sent.mpr ⟨sent_iff.mpr ⟨j, by unfold sAt at hj; omega, hjv⟩, hf⟩) rfl
+        (cert_view u).symm
   | decide c =>
     rintro ⟨x, c1, hc, hb, hcm, -, -, hdec, -⟩
     obtain ⟨u, rfl, -⟩ := hasCert2 ((he.hasCert2 _).mp hc)
@@ -2231,11 +2231,27 @@ theorem sync : Synchrony (net hv B) 0 4 33 where
     have := tm_mono hx
     rcases (lkOff_facts k0).2.2 with h | h <;> rw [h, tm_view x _ (by omega)] at this <;>
       exact by_step hv (sAt x + 6) (by rw [tm_view x 6 (by omega)]; omega) (recv_view x 6 (by omega) (by omega))
-  cert2Spread c' k hk n hc k' hk' _ := by
-    simp only [net_time hv]
-    obtain ⟨x, rfl, hx⟩ := hasCert2 hc
-    have hmax := Nat.le_max_left (tm n) 0
-    exact by_at hv (m := n + 1) (fun _ => by simp only [Nat.add_sub_cancel]; omega) (hasCert2_of x hx)
+  vote2BeforeFloor c' k hk n hfresh _ hhon hlock _ := by
+    have hpos : (cfg).anchorCert.view + 1 < c'.view :=
+      hfresh k hk 0 (fun i hi => absurd hi (Nat.not_lt_zero _)) _ (Or.inl ⟨_, Or.inl rfl, rfl⟩)
+    rcases lockable_iff.mp ((sameInputs_restrict.lockable _).mp hlock) with rfl | ⟨u, rfl, -⟩
+    · exact absurd hpos (by cases B <;> decide)
+    have hH := Kit.beforeFloor_of (k := k) (n := n) (c := certOf (blk u))
+      (by rw [cert_view]; show 0 < vOf u; unfold vOf; omega) fun c2 hc2 hle => by
+        obtain ⟨x', rfl, hx'⟩ := hasCert2 hc2
+        obtain ⟨j, hj, hjv⟩ := votes2 hv k u
+        have hle : vOf u + 20 ≤ vOf x' := by rw [cert_view] at hle; exact hle
+        have hux : u ≤ x' := Nat.le_of_not_lt fun h => by have := vOf_mono (Nat.le_of_lt h); omega
+        have := sAt_mono hux
+        have := (lkOff_facts k).2.2
+        exact ⟨_, sent_iff.mpr ⟨j, by omega, hjv⟩, rfl, (cert_view u).symm⟩
+    -- What `k` decided and sent for the epochs it is honest in, it decided and sent.
+    rcases hH with hH | ⟨vote, hs, he, hvw⟩
+    · refine Or.inl fun w hw => hH w ?_
+      obtain ⟨st, hst, blocks, c1, c2, b, hm, -, hb, hbv⟩ := restrict_decidedView.mp hw
+      exact ⟨st, hst, blocks, c1, c2, b, hm, hb, hbv⟩
+    · exact Or.inr ⟨vote, restrict_sent.mpr ⟨hs, by show (C' B).honest vote.data.epoch k; rw [he]; exact hhon⟩,
+        he, hvw⟩
   certSpread c' k hk n hc k' hk' _ := by
     simp only [net_time hv]
     have hmax := Nat.le_max_left (tm n) 0

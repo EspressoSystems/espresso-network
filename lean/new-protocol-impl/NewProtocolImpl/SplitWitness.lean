@@ -1464,18 +1464,13 @@ theorem votes2 (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ at0 4 10
         · rw [show at0 4 10 u + 1 = 8 * u + 5 + 6 by omega]
           have := eAt_later (k := k) u 5 (by omega) (by omega)
           omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_,
-      by rw [cert_view]; show 0 < bv u; have := bv_facts u; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by rw [cert_view]; show 0 < bv u; have := bv_facts u; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', rfl, -, -⟩ := sent_vote2 hv hjv
     rw [cert_view] at hvv
     obtain rfl : u' = u := bv_inj (view_inj hvv)
     exact hneg ⟨j, by omega, hjv⟩
-  · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
-    rw [cert_view] at hv2
-    obtain rfl : x = u := bv_inj (view_inj hv2)
-    have := at0_facts (c2At k) 11 x
-    omega
   · rw [cert_view]
     rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · refine not_timedOut ht (fun h => ?_)
@@ -1881,17 +1876,28 @@ theorem sync : Synchrony (net hv) 36 4 33 where
       have := Nat.le_max_left t 36
       exact by_step hv (8 * (x + 1) + 11) (by omega)
         (recv_c2 (x + 1) (by rw [(at0_facts _ _ _).2 (by omega)]; omega))
-  cert2Spread c k hk n hc k' hk' _ := by
-    simp only [net_time hv]
-    obtain ⟨x, rfl, hx⟩ := hasCert2 hc
-    have := classes k'
-    cases x with
-    | zero =>
-      exact by_same hv _ (fun m hm => hasCert2_of 0 hm) (Or.inr (by rw [(at0_facts _ _ _).1 rfl]; omega))
-    | succ x =>
-      rw [(at0_facts _ _ _).2 (by omega)] at hx
-      exact by_same hv _ (fun m hm => hasCert2_of (x + 1) hm)
-        (Or.inl (by rw [(at0_facts _ _ _).2 (by omega)]; omega))
+  vote2BeforeFloor c k hk n hfresh hmem _ hlock _ := by
+    rw [restrict_all (Kit.steady_of_uniform (fun _ _ _ h => h) hk)] at hlock ⊢
+    have hpos : cfg.anchorCert.view + 1 < c.view :=
+      hfresh k hk 0 (fun i hi => absurd hi (Nat.not_lt_zero _)) _ (Or.inl ⟨_, Or.inl rfl, rfl⟩)
+    rcases lockable_iff.mp hlock with rfl | ⟨u, rfl, -⟩
+    · exact absurd hpos (by decide)
+    -- The first block is at view one, which every node is in from the start.
+    have hu : 1 ≤ u := by
+      rcases u with _ | u
+      · exact absurd hpos (by decide)
+      · omega
+    rw [cert_epoch] at hmem
+    refine Kit.beforeFloor_of (by rw [cert_view]; show 0 < bv u; have := bv_facts u; omega)
+      fun c2 hc2 hle => ?_
+    obtain ⟨x', rfl, hx'⟩ := hasCert2 hc2
+    obtain ⟨j, hj, hjv⟩ := votes2 hv k u (lag_member hmem)
+    have hle : bv u + 20 ≤ bv x' := by rw [cert_view] at hle; exact hle
+    have := at0_facts (c2At k) 11 x'
+    have := at0_facts 4 10 u
+    have := bv_facts x'
+    have := bv_facts u
+    exact ⟨_, sent_iff.mpr ⟨j, by omega, hjv⟩, rfl, (cert_view u).symm⟩
   certSpread c k hk n hc k' hk' _ := by
     simp only [net_time hv]
     rcases hasCert1 hc with rfl | ⟨x, rfl, hx⟩

@@ -2429,10 +2429,10 @@ async fn test_vote1_waiting_on_storage_is_not_sent_after_a_timeout() {
 }
 
 /// A vote2 that waits for its lock to be stored, when the view's `Certificate2`
-/// arrives meanwhile: the block is decided, and the vote2 is not sent. The
-/// specification permits it, but no longer owes it.
+/// arrives meanwhile: the block is decided, and the vote2 is still sent. The
+/// certificate may have formed here alone, and the other nodes may need the vote.
 #[tokio::test]
-async fn test_cert2_while_vote2_waits_on_storage_decides_without_it() {
+async fn test_cert2_while_vote2_waits_on_storage_does_not_drop_it() {
     let test_data = TestData::new(3).await;
     let mut harness = node_at_view_one(&test_data, |h| h.defer_lock(ViewNumber::new(1))).await;
     harness.apply(test_data.views[0].cert1_input()).await;
@@ -2441,10 +2441,99 @@ async fn test_cert2_while_vote2_waits_on_storage_decides_without_it() {
         any(harness.outputs(), |o| decides_view(o, 1)),
         "the Certificate2 decides the block while the vote2 waits"
     );
-    harness.release_lock(ViewNumber::new(1)).await;
     assert!(
         !any(harness.outputs(), |o| is_vote2_for_view(o, 1)),
-        "no vote2 once the view is committed"
+        "setup: the vote2 still waits for its lock to be stored"
+    );
+    harness.release_lock(ViewNumber::new(1)).await;
+    assert!(
+        any(harness.outputs(), |o| is_vote2_for_view(o, 1)),
+        "the vote2 is sent although the view is committed"
+    );
+}
+
+/// A node that holds a view's `Certificate2`, and has decided the view, before
+/// it can vote2 there still casts the vote2 once the payload arrives.
+#[tokio::test]
+async fn test_vote2_is_cast_for_a_view_already_decided() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    harness
+        .apply_pair(test_data.views[0].proposal_input_consensus(&node_key))
+        .await;
+    harness
+        .apply(test_data.views[0].block_reconstructed_input())
+        .await;
+    harness
+        .apply_pair(test_data.views[1].proposal_input_consensus(&node_key))
+        .await;
+    harness.apply(test_data.views[1].cert1_input()).await;
+    harness.apply(test_data.views[1].cert2_input()).await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 2)),
+        "setup: the Certificate2 decides view 2"
+    );
+    assert!(
+        !any(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        "setup: no vote2 without the payload"
+    );
+
+    harness
+        .apply(test_data.views[1].block_reconstructed_input())
+        .await;
+    assert_eq!(
+        count_matching(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        1,
+        "the vote2 is cast although the view is decided"
+    );
+}
+
+/// A node that decided a later view before it could vote2 at an earlier one
+/// still casts that vote2: what a vote2 reads is kept down to the decide floor.
+#[tokio::test]
+async fn test_vote2_is_cast_behind_a_decided_view() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(4).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    harness
+        .apply_pair(test_data.views[0].proposal_input_consensus(&node_key))
+        .await;
+    harness
+        .apply(test_data.views[0].block_reconstructed_input())
+        .await;
+    // View 2 gets its proposal and `Certificate1`, but not yet its payload.
+    harness
+        .apply_pair(test_data.views[1].proposal_input_consensus(&node_key))
+        .await;
+    harness.apply(test_data.views[1].cert1_input()).await;
+    // View 3 is decided, and view 2 with it.
+    harness
+        .apply_pair(test_data.views[2].proposal_input_consensus(&node_key))
+        .await;
+    harness
+        .apply(test_data.views[2].block_reconstructed_input())
+        .await;
+    harness.apply(test_data.views[2].cert1_input()).await;
+    harness.apply(test_data.views[2].cert2_input()).await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 3)),
+        "setup: the Certificate2 decides view 3"
+    );
+    assert!(
+        !any(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        "setup: no vote2 at view 2 without its payload"
+    );
+
+    harness
+        .apply(test_data.views[1].block_reconstructed_input())
+        .await;
+    assert_eq!(
+        count_matching(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        1,
+        "the vote2 at view 2 is cast although view 3 is decided"
     );
 }
 

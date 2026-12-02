@@ -509,8 +509,11 @@ inductive Obligation where
 /--
 The node owes a vote2 on the block `c` is over: it holds `c`, the block's proposal
 and payload, has not left `c`'s epoch, has not yet voted2 for the epoch and view,
-holds no `Cert2` there, has not given the view up, and has decided nothing at the
-view or a later one.
+has not given the view up, and the view is after its decide floor.
+
+Holding a `Cert2` for the view, or having decided it, does not excuse the vote. A
+`Cert2` can reach one node from votes the others never see, and nodes need not
+forward one, so the others may be waiting on this node's vote2 for their own.
 -/
 structure OwedVote2 (h : History) (c : Cert1) : Prop where
   /-- The node holds `c`, the block it is over, and the block's payload. -/
@@ -528,22 +531,11 @@ structure OwedVote2 (h : History) (c : Cert1) : Prop where
   /-- The node has not voted2 for the epoch and view. -/
   notVoted : ∀ vote : Vote2, h.Sent (.vote2 vote) → vote.data.epoch = c.data.epoch → vote.view ≠ c.view
 
-  /-- The node holds no `Cert2` for the epoch and view. -/
-  notCommitted : ∀ c2, h.HasCert2 c2 → c2.data.epoch = c.data.epoch → c2.view ≠ c.view
-
   /-- The node has not given the view up. -/
   notPast : ¬ h.PastView cfg c.view
 
-  /-- The view is after the anchor's. -/
-  afterAnchor : cfg.anchorView < c.view
-
-  /--
-  The node has decided no view at `c`'s or a later one.
-
-  Its chain is decided at the view or a later one, so the vote2 can no longer help
-  it, and a decide comes with a `Cert2` the other nodes receive as well.
-  -/
-  notDecidedPast : ∀ u, h.DecidedView u → u < c.view
+  /-- The view is after the node's decide floor, so after the anchor's. -/
+  afterFloor : h.AfterFloor cfg c.view
 
 /--
 The node owes a decide of the block `c` commits: it holds `c`, the block's

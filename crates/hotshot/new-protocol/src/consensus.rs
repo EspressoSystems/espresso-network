@@ -3500,10 +3500,6 @@ impl<T: NodeType> Consensus<T> {
         let Some(pending) = self.pending_vote2.get(&key) else {
             return;
         };
-        if self.certs2.contains_key(&key) {
-            self.pending_vote2.remove(&key);
-            return;
-        }
         if !self.vote2_persisted(view, pending.block_view) || !self.high_qc_persisted(pending.lock)
         {
             return;
@@ -3948,11 +3944,10 @@ impl<T: NodeType> Consensus<T> {
             self.persist_boundary_qc(&cert1, outbox);
         }
 
-        if self.voted_2_at(view, epoch)
-            || self.certs2.contains_key(&key)
-            || self.decided_views.contains(&view)
-            || view <= self.decide_floor()
-        {
+        // A `Certificate2` this node holds, or a decide of the view, does not
+        // excuse the vote: the certificate may have formed here from votes the
+        // other nodes never saw, and they may be waiting on this one.
+        if self.voted_2_at(view, epoch) || view <= self.decide_floor() {
             return;
         }
 

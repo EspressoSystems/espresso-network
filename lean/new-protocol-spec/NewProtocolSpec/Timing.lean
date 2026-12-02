@@ -171,9 +171,10 @@ message of epoch `e` reaches the nodes honest in `e` or later
 fields are of these kinds:
 
 * what the network delivers within `Δ`: `proposal`, `revote`, `cert1`, `cert2`,
-  `cert2Spread`, `certSpread`, `lockSpread`, `blockSpread`, `timeoutCert`,
-  `timeoutOneHonest`, `timeoutCertForward`, `timeoutLockSpread` and `epochChange`,
-  and eventually, `timeoutCatchUp`;
+  `certSpread`, `lockSpread`, `blockSpread`, `timeoutCert`, `timeoutOneHonest`,
+  `timeoutCertForward`, `timeoutLockSpread` and `epochChange`, and eventually,
+  `timeoutCatchUp`;
+* how far a node's decides run ahead of what it can vote on: `vote2BeforeFloor`;
 * what a node's own modules deliver: the builder's blocks and headers, and the
   validity reports (`proposalValid`, `validatedSound`, `validated`, `header`). The same bound `Δ`
   covers the delays of these modules, so `Δ` is the larger of the network's bound
@@ -215,8 +216,30 @@ structure Synchrony (N : TimedNetwork cfg leader C) (GST : Time) (Δ τ : Durati
     (∀ k, q k → ∃ hk : C.honest d.epoch k, N.SentByTime k (.of hk) t (.vote2 ⟨d, v, k⟩)) →
     ∀ k hk, C.HonestFrom d.epoch k → N.By k hk (max t GST + Δ) fun hist => hist.Received (.certificate2 ⟨d, v⟩)
 
-  /-- A `Cert2` one honest node holds, every node honest in its epoch or later holds. -/
-  cert2Spread : ∀ c, N.Spreads GST Δ c.data.epoch fun hist => hist.HasCert2 c
+  /--
+  A member can vote2 on a block before it decides `Config.decideBuffer` views past it.
+
+  Take a `Cert1` at a view no honest node had reached by GST, and a member of its
+  epoch, honest in it, that can lock on it and has not given its view up. The node
+  has decided no view `Config.decideBuffer` or more past the certificate's, or it
+  has voted2 for the certificate's epoch and view.
+
+  No rule and no other assumption brings in the vote2 of a node at or before its
+  decide floor (`OwedVote2.afterFloor`), and a `Cert2` is not assumed to spread: a
+  node need not forward one. So this is what makes the vote2s of an epoch's honest
+  members enough for a `Cert2` at every node (`cert2`). A member can lock on a
+  certificate within `Δ` of an honest node holding it (`lockSpread`), so the
+  premise asks that no node decides `Config.decideBuffer` views ahead in that time.
+  -/
+  vote2BeforeFloor : ∀ (c : Cert1) k hk n,
+    (∀ j hj m, (∀ i, i < m → N.time j hj i ≤ GST) →
+      ∀ v, ((N.trace j hj).history m).ViewGround cfg v → v < c.view) →
+    C.members c.data.epoch k → C.honest c.data.epoch k →
+    (((N.trace k hk).history n).restrict (C.honest · k)).Lockable cfg c →
+    ¬ (((N.trace k hk).history n).restrict (C.honest · k)).PastView cfg c.view →
+    (∀ u, (((N.trace k hk).history n).restrict (C.honest · k)).DecidedView u → u - cfg.decideBuffer < c.view)
+      ∨ ∃ vote : Vote2, (((N.trace k hk).history n).restrict (C.honest · k)).Sent (.vote2 vote)
+        ∧ vote.data.epoch = c.data.epoch ∧ vote.view = c.view
 
   /--
   A `Cert1` one honest node holds, every node honest in its epoch or later holds.
