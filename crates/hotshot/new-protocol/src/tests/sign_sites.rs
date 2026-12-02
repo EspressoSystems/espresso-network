@@ -18,6 +18,7 @@ use committable::{Commitment, Committable};
 use hotshot_example_types::{
     node_types::TestTypes, state_types::TestInstanceState, storage_types::TestStorage,
 };
+use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
@@ -35,7 +36,7 @@ use hotshot_types::{
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     simple_vote::{LockView, VersionedVoteData, Voteable},
     traits::{
-        metrics::NoMetrics, node_implementation::NodeType, signature_key::SignatureKey,
+        node_implementation::NodeType, signature_key::SignatureKey,
         storage::Storage as StorageTrait,
     },
     upgrade_config::UpgradeConfig,
