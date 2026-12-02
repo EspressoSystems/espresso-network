@@ -46,6 +46,7 @@ use espresso_types::{
 };
 use futures::future::{BoxFuture, Future, FutureExt};
 use hotshot_contract_adapter::sol_types::EspToken;
+use hotshot_metrics::Metrics;
 use hotshot_query_service::{
     availability::VidCommonQueryData,
     data_source::ExtensibleDataSource,
@@ -58,15 +59,10 @@ use hotshot_types::{
     network::NetworkConfig,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
-    traits::{
-        election::{Membership, MembershipSnapshot},
-        metrics::Metrics,
-    },
+    traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
     utils::epoch_from_block_number,
     vid::avidm::{AvidMScheme, init_avidm_param},
-    vote::HasViewNumber,
 };
-use itertools::Itertools;
 use jf_merkle_tree_compat::MerkleTreeScheme;
 use moka::future::Cache;
 use rand::Rng;
@@ -93,6 +89,7 @@ use crate::{
         data_source::{retain_v1_reward_accounts, retain_v2_reward_accounts},
         request::{Request, Response},
     },
+    state::reward_proof_boundary,
     state_cert::{StateCertFetchError, ensure_cert_can_exist, validate_state_cert},
 };
 #[cfg(any(test, feature = "testing"))]
@@ -163,6 +160,16 @@ impl ApiState {
     async fn network_config(&self) -> NetworkConfig<SeqTypes> {
         self.context().await.network_config()
     }
+
+    /// The stake tables of the views before the first epoch.
+    async fn genesis_stake_tables(&self) -> GenesisStakeTables<SeqTypes> {
+        self.consensus()
+            .await
+            .membership_coordinator()
+            .await
+            .membership()
+            .genesis_stake_tables()
+    }
 }
 
 type StorageState<D> = ExtensibleDataSource<D, ApiState>;
@@ -191,7 +198,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
     /// Get the stake table for a given epoch
     async fn get_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         self.as_ref().get_stake_table(epoch).await
     }
@@ -204,7 +211,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
     /// Get the DA stake table for a given epoch
     async fn get_da_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         self.as_ref().get_da_stake_table(epoch).await
     }
@@ -312,26 +319,23 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the stake table for a given epoch
     async fn get_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         let handle = self.consensus().await;
-        if let Some(requested) = epoch {
-            let first_epoch = handle
-                .membership_coordinator()
-                .await
-                .membership()
-                .first_epoch();
-            if requested < first_epoch {
-                return Err(anyhow::anyhow!(
-                    "requested stake table for epoch {requested:?} is below the first epoch \
-                     {first_epoch}"
-                ));
-            }
+        let first_epoch = handle
+            .membership_coordinator()
+            .await
+            .membership()
+            .first_epoch();
+        if epoch < first_epoch {
+            return Err(anyhow::anyhow!(
+                "requested stake table for epoch {epoch} is below the first epoch {first_epoch}"
+            ));
         }
         let highest_epoch = handle.current_epoch().await.map(|e| e + 1);
-        if epoch > highest_epoch {
+        if Some(epoch) > highest_epoch {
             return Err(anyhow::anyhow!(
-                "requested stake table for epoch {epoch:?} is beyond the current epoch + 1 \
+                "requested stake table for epoch {epoch} is beyond the current epoch + 1 \
                  {highest_epoch:?}"
             ));
         }
@@ -346,32 +350,30 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the stake table for the current epoch and return it along with the epoch number
     async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
         let epoch = self.consensus().await.current_epoch().await;
+        let stake_table = match epoch {
+            Some(epoch) => self.get_stake_table(epoch).await?,
+            None => self
+                .genesis_stake_tables()
+                .await
+                .stake_table()
+                .cloned()
+                .collect(),
+        };
 
-        Ok(StakeTableWithEpochNumber {
-            epoch,
-            stake_table: self.get_stake_table(epoch).await?,
-        })
+        Ok(StakeTableWithEpochNumber { epoch, stake_table })
     }
 
     /// Get the DA stake table for a given epoch
     async fn get_da_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         let coordinator = self.consensus().await.membership_coordinator().await;
-        Ok(match epoch {
-            Some(e) => coordinator
-                .membership()
-                .snapshot(e)
-                .map(|s| s.da_stake_table().cloned().collect())
-                .unwrap_or_default(),
-            None => coordinator
-                .membership()
-                .genesis_stake_tables()
-                .da_stake_table()
-                .cloned()
-                .collect(),
-        })
+        Ok(coordinator
+            .membership()
+            .snapshot(epoch)
+            .map(|s| s.da_stake_table().cloned().collect())
+            .unwrap_or_default())
     }
 
     /// Get the DA stake table for the current epoch and return it along with the epoch number
@@ -379,11 +381,17 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         &self,
     ) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
         let epoch = self.consensus().await.current_epoch().await;
+        let stake_table = match epoch {
+            Some(epoch) => self.get_da_stake_table(epoch).await?,
+            None => self
+                .genesis_stake_tables()
+                .await
+                .da_stake_table()
+                .cloned()
+                .collect(),
+        };
 
-        Ok(StakeTableWithEpochNumber {
-            epoch,
-            stake_table: self.get_da_stake_table(epoch).await?,
-        })
+        Ok(StakeTableWithEpochNumber { epoch, stake_table })
     }
 
     async fn get_block_reward(
@@ -408,10 +416,9 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .await
             .membership_coordinator()
             .await
-            .membership_for_epoch(Some(e))
+            .membership_for_epoch(e)
             .context("membership not found")?
             .snapshot()
-            .with_context(|| format!("no committee for epoch={e}"))?
             .validators()
             .clone())
     }
@@ -602,7 +609,7 @@ impl StateCertFetchingDataSource<SeqTypes> for ApiState {
         )?;
 
         tracing::info!("fetching state certificate for epoch={epoch}");
-        if let Err(err) = coordinator.stake_table_for_epoch(Some(EpochNumber::new(epoch))) {
+        if let Err(err) = coordinator.stake_table_for_epoch(EpochNumber::new(epoch)) {
             tracing::warn!(
                 "Failed to get membership for epoch {epoch}: {err:#}. Waiting for catchup"
             );
@@ -619,7 +626,7 @@ impl StateCertFetchingDataSource<SeqTypes> for ApiState {
         }
 
         let membership = coordinator
-            .stake_table_for_epoch(Some(EpochNumber::new(epoch)))
+            .stake_table_for_epoch(EpochNumber::new(epoch))
             .map_err(|e| {
                 StateCertFetchError::Other(
                     anyhow::Error::new(e)
@@ -850,15 +857,6 @@ impl<D: CatchupStorage + Send + Sync> CatchupDataSource for StorageState<D> {
         self.inner().get_chain_config(commitment).await
     }
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        // Check if we have the desired state in memory.
-        match self.as_ref().get_leaf_chain(height).await {
-            Ok(cf) => return Ok(cf),
-            Err(err) => {
-                tracing::info!("leaf chain is not in memory, trying storage: {err:#}");
-            },
-        }
-
-        // Try storage.
         self.inner().get_leaf_chain(height).await
     }
 
@@ -1032,42 +1030,6 @@ impl CatchupDataSource for ApiState {
         } else {
             bail!("chain config not found")
         }
-    }
-
-    async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        // Builds a legacy 3-chain from undecided leaves in memory. New-protocol heights fall
-        // through to the storage path.
-        let mut leaves = self.consensus().await.undecided_leaves().await;
-        leaves.sort_by_key(|l| l.view_number());
-        let (position, mut last_leaf) = leaves
-            .iter()
-            .find_position(|l| l.height() == height)
-            .context(format!("leaf chain not available for {height}"))?;
-        let mut chain = vec![last_leaf.clone()];
-        for leaf in leaves.iter().skip(position + 1) {
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-            } else {
-                continue;
-            }
-            if leaf.view_number() == last_leaf.view_number() + 1 {
-                // one away from decide
-                last_leaf = leaf;
-                break;
-            }
-            last_leaf = leaf;
-        }
-        // Make sure we got one more leaf to confirm the decide
-        for leaf in leaves
-            .iter()
-            .skip_while(|l| l.view_number() <= last_leaf.view_number())
-        {
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-                return Ok(chain);
-            }
-        }
-        bail!(format!("leaf chain not available for {height}"))
     }
 
     #[tracing::instrument(skip(self, _instance))]
@@ -1246,38 +1208,11 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
                 },
             };
 
-            // trees at heights strictly less than the gc height are deleted
-            //
-            // keep recent epochs reward trees
-            //   - staking-api-service at startup calls `reward-amounts` at
-            //     `epoch_start - 1`, which needs the previous epoch's last-block
-            //     tree on disk.
-            //   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
-            //     reads the previous epoch's last block tree to compute the next
-            //     epoch's rewards.
-            //
-            // `finalized_hotshot_height`:  Reward claims
-            //   (`reward-claim-input`) target the LightClient L1 finalization
-            //   exactly.
-
             let epoch_height = node_state
                 .epoch_height
                 .context("reward tree gc requires an epoch height")?;
-            // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
-            // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
-            // every block, so 1 epoch is already epoch_height trees; keeping more
-            // would be expensive. We only need 1 epoch for both, but the extra
-            // trees are cheap for V5+ so it doesn't make much of a difference.
-            let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
-                5
-            } else {
-                1
-            };
-            let current_epoch = epoch_from_block_number(height, epoch_height);
-            // First block of the oldest epoch we still want to retain.
-            let epoch_start_block = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
-
-            let gc_height = epoch_start_block.min(finalized_hotshot_height);
+            let gc_height =
+                reward_tree_gc_height(height, finalized_hotshot_height, epoch_height, version);
 
             if let Err(err) = self.garbage_collect(gc_height).await {
                 tracing::info!(gc_height, "failed to garbage collect: {err:#}");
@@ -1416,6 +1351,47 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
 
     /// garbage collects merkle tree data for blocks strictly older than `height`
     fn garbage_collect(&self, height: u64) -> impl Send + Future<Output = anyhow::Result<()>>;
+}
+
+/// The height below which reward tree GC deletes trees and proofs, after the state loop stored the
+/// tree at `height` of protocol `version`, while the L1 light client has finalized `finalized`.
+///
+/// keep recent epochs reward trees
+///   - staking-api-service at startup calls `reward-amounts` at
+///     `epoch_start - 1`, which needs the previous epoch's last-block
+///     tree on disk.
+///   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
+///     reads the previous epoch's last block tree to compute the next
+///     epoch's rewards.
+///
+/// keep the tree that reward claims (`reward-claim-input`) at `finalized` read
+///   - EPOCH_REWARD_VERSION+: the epoch boundary at or below `finalized`, as in
+///     `persist_reward_proofs`. It lies below `finalized`, so GC must keep it
+///     however far the light client lags behind `height`.
+///   - Earlier versions: the tree at `finalized` itself.
+fn reward_tree_gc_height(height: u64, finalized: u64, epoch_height: u64, version: Version) -> u64 {
+    // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
+    // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
+    // every block, so 1 epoch is already epoch_height trees; keeping more
+    // would be expensive. We only need 1 epoch for both, but the extra
+    // trees are cheap for V5+ so it doesn't make much of a difference.
+    let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
+        5
+    } else {
+        1
+    };
+    let current_epoch = epoch_from_block_number(height, epoch_height);
+    // The last block of epoch `current_epoch - epochs_to_retain`.
+    let oldest_retained_boundary = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
+
+    let claim_tree = if version >= versions::EPOCH_REWARD_VERSION {
+        // Before the first boundary no proofs exist yet; keeping every tree from `finalized` up
+        // keeps the first boundary, which a later claim reads.
+        reward_proof_boundary(finalized, epoch_height).unwrap_or(finalized)
+    } else {
+        finalized
+    };
+    oldest_retained_boundary.min(claim_tree)
 }
 
 impl RewardMerkleTreeDataSource for hotshot_query_service::data_source::MetricsDataSource {
@@ -1855,9 +1831,10 @@ pub mod test_helpers {
         stream::{Stream, StreamExt},
     };
     use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
-        new_protocol::CoordinatorEvent, traits::metrics::NoMetrics,
+        new_protocol::CoordinatorEvent,
     };
     use http_client::{Client, error::ClientErr};
     use itertools::izip;
@@ -3597,9 +3574,10 @@ mod test {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        FeeAmount, Header, L1ClientOptions, NamespaceId, NamespaceProofQueryData, NsProof,
-        RegisteredValidatorMap, RewardDistributor, StakeTableState, StateCertQueryDataV1,
-        StateCertQueryDataV2, TEST_UPGRADE, ValidatedState, ValidatorLeaderCounts,
+        BackoffParams, FeeAmount, Header, L1ClientOptions, LcContractFinalizedState, NamespaceId,
+        NamespaceProofQueryData, NsProof, RegisteredValidatorMap, RewardDistributor,
+        StakeTableState, StateCertQueryDataV1, StateCertQueryDataV2, TEST_UPGRADE, ValidatedState,
+        ValidatorLeaderCounts,
         config::PublicHotShotConfig,
         traits::{NullEventConsumer, PersistenceOptions},
         v0_3::{AuthenticatedValidator, COMMISSION_BASIS_POINTS, Fetcher, RewardAmount},
@@ -3616,6 +3594,7 @@ mod test {
         sol_types::{EspToken, StakeTableV3},
         stake_table::StakeTableContractVersion,
     };
+    use hotshot_metrics::{NoMetrics, prometheus::PrometheusMetrics};
     use hotshot_query_service::{
         availability::{
             BlockQueryData, BlockSummaryQueryData, LeafQueryData, TransactionQueryData,
@@ -3638,7 +3617,7 @@ mod test {
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
-        traits::{block_contents::BlockHeader, election::Membership, metrics::NoMetrics},
+        traits::{block_contents::BlockHeader, election::Membership},
         utils::epoch_from_block_number,
         x25519,
     };
@@ -3671,7 +3650,7 @@ mod test {
     use vbs::version::StaticVersion;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, LARGE_BLOCK_VERSION,
-        NEW_PROTOCOL_VERSION, Upgrade,
+        MAX_SUPPORTED_VERSION, NEW_PROTOCOL_VERSION, Upgrade,
     };
 
     use self::data_source::{
@@ -4170,6 +4149,167 @@ mod test {
         .await;
     }
 
+    /// A five-node network with node 0's SQL API on `port`, and the databases that stop with it.
+    struct SqlNetwork<D: TestableSqlDataSource> {
+        network: TestNetwork<D::Options, 5>,
+        port: u16,
+        client: Client<ClientErr, SequencerApiVersion>,
+        _dbs: Vec<<D as TestableSequencerDataSource>::Storage>,
+    }
+
+    impl<D: TestableSqlDataSource> SqlNetwork<D> {
+        /// Starts the network and waits until it has decided past block `root + 1`.
+        async fn decided_past(root: u64) -> Self {
+            let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+            let dbs = join_all((0..5).map(|_| D::create_storage())).await;
+            let persistence: [_; 5] = dbs
+                .iter()
+                .map(<D as TestableSequencerDataSource>::persistence_options)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let config = TestNetworkConfigBuilder::<5, _, _>::with_num_nodes()
+                .api_config(D::options(&dbs[0], Options::with_port(port)))
+                .persistences(persistence)
+                .network_config(TestConfigBuilder::default().build())
+                .build();
+            let network = TestNetwork::new(config, TEST_UPGRADE).await;
+
+            let mut decided = network.server.event_stream().filter_map(|event| {
+                future::ready(match event {
+                    CoordinatorEvent::NewDecide { leaf_infos, .. } => {
+                        Some(leaf_infos[0].leaf.clone())
+                    },
+                    _ => None,
+                })
+            });
+            tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    let leaf = decided.next().await.unwrap();
+                    if leaf.height() >= root + 2 {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("network did not decide enough blocks");
+            drop(decided);
+            let client = Client::new(format!("http://localhost:{port}").parse().unwrap());
+            Self {
+                network,
+                port,
+                client,
+                _dbs: dbs,
+            }
+        }
+
+        /// The header at `height` from node 0's availability API.
+        async fn header(&self, height: u64) -> Header {
+            self.client
+                .get(&format!("availability/header/{height}"))
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+
+    /// The SQL node answers `Request::HeaderProof` over request-response with a proof that
+    /// verifies against the block Merkle root of the requested snapshot.
+    #[apply(sql_data_sources)]
+    async fn test_header_proof_over_request_response<D>(_d: PhantomData<D>)
+    where
+        D: TestableSqlDataSource,
+    {
+        const ROOT: u64 = 5;
+        const HEIGHT: u64 = 3;
+        let sql = SqlNetwork::<D>::decided_past(ROOT).await;
+        let root_header = sql.header(ROOT).await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(60),
+            sql.network.peers[0]
+                .request_response_protocol
+                .request_indefinitely(
+                    Request::HeaderProof {
+                        root: ROOT,
+                        height: HEIGHT,
+                    },
+                    |_request, response| async move { Ok(response) },
+                ),
+        )
+        .await
+        .expect("no peer answered")
+        .unwrap();
+        let Response::HeaderProof(proof) = response else {
+            panic!("expected a header proof, got {response:?}");
+        };
+        let header = proof
+            .verify_at_height(root_header.block_merkle_tree_root(), HEIGHT)
+            .unwrap();
+        assert_eq!(header.height(), HEIGHT);
+    }
+
+    /// State peers answer the two LC contract seed requests over HTTP, move on from an
+    /// unreachable first peer, and reject a root the contract does not commit to.
+    #[apply(sql_data_sources)]
+    async fn test_state_peers_serve_lc_contract_seed_requests<D>(_d: PhantomData<D>)
+    where
+        D: TestableSqlDataSource,
+    {
+        const ROOT: u64 = 5;
+        const HEIGHT: u64 = 3;
+        let sql = SqlNetwork::<D>::decided_past(ROOT).await;
+        let root_header = sql.header(ROOT).await;
+        let other_header = sql.header(HEIGHT).await;
+        let lc_contract_state = |header: &Header| LcContractFinalizedState {
+            height: ROOT,
+            block_comm_root: header
+                .get_light_client_state(ViewNumber::new(0))
+                .unwrap()
+                .block_comm_root,
+        };
+
+        let dead_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let dead_url: Url = format!("http://127.0.0.1:{dead_port}").parse().unwrap();
+        let metrics = PrometheusMetrics::default();
+        let peers = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![
+                dead_url.clone(),
+                format!("http://localhost:{}", sql.port).parse().unwrap(),
+            ],
+            BackoffParams::default(),
+            Duration::from_secs(5),
+            &metrics,
+        );
+
+        let root = peers
+            .try_fetch_lc_contract_block_merkle_root(0, &lc_contract_state(&root_header))
+            .await
+            .unwrap();
+        assert_eq!(root, root_header.block_merkle_tree_root());
+        let header = peers
+            .try_fetch_proven_header(0, ROOT, root, HEIGHT)
+            .await
+            .unwrap();
+        assert_eq!(header, other_header);
+        let export = metrics.export().unwrap();
+        let failures = format!("catchup_request_failures{{peer=\"{dead_url}\"}}");
+        assert_eq!(
+            metric_value(&export, &failures),
+            Some(1.0),
+            "the unreachable peer was not tried first:\n{export}"
+        );
+
+        peers
+            .try_fetch_lc_contract_block_merkle_root(0, &lc_contract_state(&other_header))
+            .await
+            .unwrap_err();
+        peers
+            .try_fetch_proven_header(0, ROOT, other_header.block_merkle_tree_root(), HEIGHT)
+            .await
+            .unwrap_err();
+    }
+
     /// A query node with a gap must fill it from a peer over the path production runs: the
     /// proactive scanner, `LightClientProvider`, the light-client HTTP client and the peer's
     /// endpoints. One node takes part in consensus while the chain is built, then is shut down and
@@ -4536,6 +4676,48 @@ mod test {
             read.is_err_and(|err| err.is_panic()),
             "a dead coordinator was served from the resting state"
         );
+    }
+
+    /// While the current epoch is unknown, the `current` stake table endpoints serve the genesis
+    /// tables with no epoch. A dead coordinator is one way a node loses its current epoch.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_current_stake_tables_serve_genesis_without_current_epoch() {
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let (storage, persistence) = node_storage::<Sqlite, 2>().await;
+        let config = TestNetworkConfigBuilder::with_num_nodes()
+            .api_config(Sqlite::options(&storage[0], Options::with_port(port)))
+            .network_config(TestConfigBuilder::default().build())
+            .persistences(persistence)
+            .build();
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
+        // The kill does nothing until the coordinator runs, which a decided leaf proves.
+        while network.server.decided_leaf().await.height() < 1 {
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        let handle = network.server.consensus_handle();
+        handle.kill_coordinator();
+        timeout(Duration::from_secs(10), handle.stopped())
+            .await
+            .expect("the coordinator did not stop after it was killed");
+        assert_eq!(handle.current_epoch().await, None, "current epoch");
+
+        let client: Client<ClientErr, StaticVersion<0, 1>> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        // Every genesis member has stake, so the genesis tables are the configured ones.
+        let genesis = network.cfg.hotshot_config();
+        for (route, expected) in [
+            ("node/stake-table/current", &genesis.known_nodes_with_stake),
+            ("node/da-stake-table/current", &genesis.known_da_nodes),
+        ] {
+            let current: StakeTableWithEpochNumber<SeqTypes> = client
+                .get(route)
+                .send()
+                .await
+                .unwrap_or_else(|err| panic!("{route}: {err}"));
+            assert_eq!(current.epoch, None, "{route}: epoch");
+            assert_eq!(&current.stake_table, expected, "{route}: stake table");
+        }
     }
 
     /// After shutdown the readers serve the coordinator's last decide, not the anchor the node
@@ -5857,7 +6039,12 @@ mod test {
     ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 5;
         const EPOCH_HEIGHT: u64 = 10;
-        const EPOCHS_TO_FOLLOW: u64 = 4;
+        const EPOCHS_TO_FOLLOW: u64 = 12;
+        /// Inside epoch 10, which starts at height 91. The seed installs epochs 7 to 11.
+        const LC_CONTRACT_HEIGHT: u64 = 92;
+        const EPOCHS_BEFORE_START: u64 = 10;
+        /// The backfilled epoch whose block reward reads the root below its own.
+        const BACKFILLED_EPOCH_WITH_PRECEDING_ROOT: u64 = 6;
         const NEW_PROTOCOL: Upgrade = Upgrade::trivial(NEW_PROTOCOL_VERSION);
 
         let network_config = TestConfigBuilder::default()
@@ -5911,9 +6098,24 @@ mod test {
             "node 0 query API did not come up"
         );
 
-        // Let the validators decide the first epoch before the follower bootstraps from them.
+        // The mock LC contract is finalized in epoch 10 while the follower holds only the genesis pair.
         let mut events = network.server.event_stream();
-        wait_for_epochs(&mut events, EPOCH_HEIGHT, 1).await;
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, EPOCHS_BEFORE_START).await;
+        let lc_contract_header: Header = api_client
+            .get(&format!("availability/header/{LC_CONTRACT_HEIGHT}"))
+            .send()
+            .await?;
+        network
+            .cfg
+            .set_lc_contract_finalized_state(
+                network
+                    .contracts
+                    .as_ref()
+                    .expect("the network deploys contracts"),
+                &lc_contract_header,
+                &lc_contract_header,
+            )
+            .await?;
 
         let genesis = follower_genesis(&network.cfg, &genesis_state, NEW_PROTOCOL);
         let params = FollowerParams {
@@ -5949,6 +6151,18 @@ mod test {
         )
         .await?;
 
+        let init_export = reqwest::get(format!(
+            "http://localhost:{follower_port}/v1/status/metrics"
+        ))
+        .await?
+        .text()
+        .await?;
+        // `start_follower` returns after init, so the seed ran at init, not in a later poll.
+        assert!(
+            metric_value(&init_export, "consensus_catchup_lc_contract_seeds") >= Some(1.0),
+            "{init_export}"
+        );
+
         wait_for_epochs(&mut events, EPOCH_HEIGHT, EPOCHS_TO_FOLLOW).await;
         let tip = network.server.decided_leaf().await.height();
         assert_follows_to(&follower, &follower_client, tip).await?;
@@ -5973,6 +6187,36 @@ mod test {
             Some(0.0),
             "{export}"
         );
+
+        // The seed skipped the epochs below its window; the backfill stores them.
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let export = reqwest::get(format!(
+                    "http://localhost:{follower_port}/v1/status/metrics"
+                ))
+                .await?
+                .text()
+                .await?;
+                if metric_value(&export, "consensus_catchup_stake_table_backfill_stored")
+                    >= Some(4.0)
+                    && metric_value(
+                        &export,
+                        "consensus_catchup_stake_table_backfill_missing_epochs",
+                    ) == Some(0.0)
+                {
+                    return anyhow::Ok(());
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .context("the stake table backfill did not store the skipped epochs")??;
+        assert_same_stored_stake(
+            &*network.server.persistence(),
+            &*follower.handle().membership(),
+            EpochNumber::new(BACKFILLED_EPOCH_WITH_PRECEDING_ROOT),
+        )
+        .await?;
 
         let finalized_height = latest_cert2_height(&api_client, tip)
             .await
@@ -6227,6 +6471,32 @@ mod test {
                 assert_same_response(api_client, follower_client, &state_cert).await?;
             }
         }
+        Ok(())
+    }
+
+    /// The stored stake table of `epoch`, with its block reward and hash, is the same in both
+    /// storages.
+    async fn assert_same_stored_stake(
+        validator: &dyn MembershipPersistence,
+        follower: &dyn MembershipPersistence,
+        epoch: EpochNumber,
+    ) -> anyhow::Result<()> {
+        let expected = validator
+            .load_stake(epoch)
+            .await?
+            .with_context(|| format!("node 0 stores no stake table for epoch {epoch}"))?;
+        let actual = follower
+            .load_stake(epoch)
+            .await?
+            .with_context(|| format!("follower stores no stake table for epoch {epoch}"))?;
+        ensure!(
+            expected.1.is_some(),
+            "node 0 stores no block reward for epoch {epoch}"
+        );
+        ensure!(
+            actual == expected,
+            "epoch {epoch}: follower stored {actual:?}, node 0 stored {expected:?}"
+        );
         Ok(())
     }
 
@@ -6608,18 +6878,20 @@ mod test {
                     if leaf.height() <= height_before_restart {
                         continue;
                     }
-                    let membership =
-                        match coordinator.membership_for_epoch(leaf.epoch(EPOCH_HEIGHT)) {
-                            Ok(membership) => membership,
-                            Err(err) => {
-                                tracing::warn!(
-                                    height = leaf.height(),
-                                    %err,
-                                    "no membership for epoch",
-                                );
-                                continue;
-                            },
-                        };
+                    let membership = match coordinator.membership_for_epoch(
+                        leaf.epoch(EPOCH_HEIGHT)
+                            .expect("new-protocol leaves have an epoch"),
+                    ) {
+                        Ok(membership) => membership,
+                        Err(err) => {
+                            tracing::warn!(
+                                height = leaf.height(),
+                                %err,
+                                "no membership for epoch",
+                            );
+                            continue;
+                        },
+                    };
                     match membership.leader(leaf.view_number()) {
                         Ok(leader) if leader == node_1_key => return Some(leaf.height()),
                         Ok(_) => {},
@@ -6997,6 +7269,307 @@ mod test {
             .expect("failed to get stake table");
     }
 
+    /// Where the mock LC contract is finalized when the validator starts.
+    enum LcContractAt {
+        /// A fixed block height, with the network run to `network_epoch`.
+        Height { height: u64, network_epoch: u64 },
+        /// The newest block the network decided.
+        NetworkTip,
+        /// Finalized at `height` with the commitment of the header at `height - 1`, which no
+        /// header at `height` matches: every seed attempt fails and the validator walks.
+        MismatchedCommitment { height: u64, network_epoch: u64 },
+    }
+
+    /// A validator that starts with the LC contract finalized at `lc_contract_height` while the
+    /// network is at the network epoch (`TIP_NETWORK_EPOCH` for `NetworkTip`), is seeded by its
+    /// post-start catchup and votes.
+    ///
+    /// Six validators run to `STOPPED_AT_EPOCH`, node 1 is stopped, the network runs on to
+    /// the network epoch, the mock LC contract is set to the header at `lc_contract_height`, and
+    /// node 1 starts again from `storage`: empty, or its own stale storage. It has no HTTP state
+    /// peers.
+    async fn validator_joins_over_cliquenet<D: TestableSqlDataSource>(
+        lc_contract: LcContractAt,
+        fresh_storage: bool,
+    ) {
+        const EPOCH_HEIGHT: u64 = 10;
+        const NUM_NODES: usize = 6;
+        const STOPPED_AT_EPOCH: u64 = 2;
+        // One more epoch below the tip, so that epochs lie between the genesis pair and the window.
+        const TIP_NETWORK_EPOCH: u64 = 8;
+        const JOIN_TIMEOUT: Duration = Duration::from_secs(240);
+
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let network_config = TestConfigBuilder::default()
+            .epoch_height(EPOCH_HEIGHT)
+            .build();
+        let (storage, persistence_options) = node_storage::<D, NUM_NODES>().await;
+        let catchup_peers = std::array::from_fn(|_| {
+            StatePeers::<StaticVersion<0, 1>>::from_urls(
+                vec![format!("http://localhost:{port}").parse().unwrap()],
+                Default::default(),
+                Duration::from_secs(2),
+                &NoMetrics,
+            )
+        });
+        let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
+            .api_config(D::options(&storage[0], Options::with_port(port)))
+            .network_config(network_config)
+            .persistences(persistence_options.clone())
+            .catchups(catchup_peers)
+            .build();
+        let mut network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let state = network.genesis_state(0);
+
+        let mut events = network.peers[0].event_stream();
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, STOPPED_AT_EPOCH).await;
+        network.peers.remove(0);
+
+        let mut events = network.server.event_stream();
+        let network_epoch = match lc_contract {
+            LcContractAt::Height { network_epoch, .. }
+            | LcContractAt::MismatchedCommitment { network_epoch, .. } => network_epoch,
+            LcContractAt::NetworkTip => TIP_NETWORK_EPOCH,
+        };
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, network_epoch).await;
+
+        let client: Client<ClientErr, SequencerApiVersion> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        let header: Header = match lc_contract {
+            LcContractAt::Height { height, .. }
+            | LcContractAt::MismatchedCommitment { height, .. } => client
+                .get(&format!("availability/header/{height}"))
+                .send()
+                .await
+                .unwrap(),
+            LcContractAt::NetworkTip => network.server.decided_leaf().await.block_header().clone(),
+        };
+        let commitment_header: Header = match lc_contract {
+            LcContractAt::MismatchedCommitment { height, .. } => client
+                .get(&format!("availability/header/{}", height - 1))
+                .send()
+                .await
+                .unwrap(),
+            LcContractAt::Height { .. } | LcContractAt::NetworkTip => header.clone(),
+        };
+        let lc_contract_height = header.height();
+        network
+            .cfg
+            .set_lc_contract_finalized_state(
+                network
+                    .contracts
+                    .as_ref()
+                    .expect("the network deploys contracts"),
+                &header,
+                &commitment_header,
+            )
+            .await
+            .unwrap();
+
+        let metrics = PrometheusMetrics::default();
+        // Dropping it stops the temporary database, so it lives to the end of the test.
+        let fresh_db = if fresh_storage {
+            Some(D::create_storage().await)
+        } else {
+            None
+        };
+        let options = match &fresh_db {
+            Some(storage) => <D as TestableSequencerDataSource>::persistence_options(storage),
+            None => persistence_options[1].clone(),
+        };
+        let node = network
+            .cfg
+            .init_node(
+                1,
+                state,
+                options,
+                None::<NullStateCatchup>,
+                None,
+                &metrics,
+                test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST,
+                NullEventConsumer,
+                TEST_UPGRADE,
+                Default::default(),
+            )
+            .await;
+
+        // The post-start catchup seeds the window from the LC contract.
+        let mut events = node.event_stream();
+        node.start_consensus().await;
+        let seed_epoch = epoch_from_block_number(lc_contract_height, EPOCH_HEIGHT);
+        // Past the end of the seed epoch and of the next one, where block rewards are read.
+        let height = network
+            .server
+            .decided_leaf()
+            .await
+            .height()
+            .max((seed_epoch + 1) * EPOCH_HEIGHT);
+        timeout(JOIN_TIMEOUT, async {
+            while let Some(event) = events.next().await {
+                if let CoordinatorEvent::NewDecide { leaf_infos, .. } = event
+                    && leaf_infos[0].leaf.height() > height
+                {
+                    return;
+                }
+            }
+            panic!("event stream ended before the node decided past height {height}");
+        })
+        .await
+        .expect("the joined node did not decide with the network");
+
+        let export = metrics.export().unwrap();
+        let seeds = metric_value(&export, "catchup_lc_contract_seeds");
+        match lc_contract {
+            LcContractAt::MismatchedCommitment { .. } => {
+                assert_eq!(seeds, Some(0.0), "a seed succeeded:\n{export}")
+            },
+            LcContractAt::Height { .. } | LcContractAt::NetworkTip => {
+                assert!(seeds >= Some(1.0), "no seed ran:\n{export}")
+            },
+        }
+
+        // A fresh node holds only the seeded window; the backfill stores the epochs below it.
+        if fresh_storage && seeds >= Some(1.0) && seed_epoch > 7 {
+            timeout(Duration::from_secs(60), async {
+                loop {
+                    let export = metrics.export().unwrap();
+                    if metric_value(&export, "catchup_stake_table_backfill_stored") >= Some(1.0)
+                        && metric_value(&export, "catchup_stake_table_backfill_missing_epochs")
+                            == Some(0.0)
+                    {
+                        return;
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("the stake table backfill did not store the skipped epochs");
+        }
+
+        let coordinator = node.node_state().coordinator;
+        // A fresh node's whole window has rewards; a stale one holds older epochs it already had.
+        let first_rewarded = if fresh_storage {
+            seed_epoch.saturating_sub(3).max(3)
+        } else {
+            seed_epoch - 1
+        };
+        for epoch in first_rewarded..=seed_epoch + 1 {
+            assert!(
+                coordinator
+                    .membership()
+                    .snapshot(EpochNumber::new(epoch))
+                    .and_then(|snapshot| snapshot.epoch_block_reward())
+                    .is_some(),
+                "no block reward for epoch {epoch}"
+            );
+        }
+
+        // A fresh node holds the seeded window only, which starts at most 4 epochs below its top:
+        // the epochs below it stay empty until something asks for one, which is a second seed that
+        // follows its target and leaves the window held.
+        let skipped = EpochNumber::new(seed_epoch.saturating_sub(5));
+        if fresh_storage && *skipped > 2 {
+            assert!(
+                coordinator.membership().snapshot(skipped).is_none(),
+                "epoch {skipped} below the seeded window was walked"
+            );
+            assert!(
+                coordinator.membership_for_epoch(skipped).is_err(),
+                "epoch {skipped} below the seeded window is held"
+            );
+            coordinator
+                .wait_for_catchup(skipped)
+                .await
+                .expect("catchup below the seeded window");
+            for epoch in (seed_epoch - 3..=seed_epoch + 1).chain([*skipped]) {
+                assert!(
+                    coordinator
+                        .membership()
+                        .snapshot(EpochNumber::new(epoch))
+                        .is_some(),
+                    "epoch {epoch} is not held after catching up to epoch {skipped}"
+                );
+            }
+        }
+    }
+
+    /// Covers `TEST:fresh-validator-joins-over-cliquenet-ok`: fresh storage, LC contract at height
+    /// 82 in epoch 9 while the network is past it, in epoch 10. The window is epochs 6 to 10, so
+    /// the block reward of epoch 6 reads the preceding root, the root of epoch 3.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_over_cliquenet<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 82,
+                network_epoch: 10,
+            },
+            true,
+        )
+        .await;
+    }
+
+    /// The LC contract is in the network's current epoch: the node crosses the end of that epoch
+    /// and of the next one, where it reads block rewards.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_at_epoch_boundary<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(LcContractAt::NetworkTip, true).await;
+    }
+
+    /// Prover lag: the LC contract is at height 35 (the root of epoch 4) while the network is at
+    /// epoch 7, so the seed at epoch 4 is followed by the walk.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_with_prover_lag<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 35,
+                network_epoch: 7,
+            },
+            true,
+        )
+        .await;
+    }
+
+    /// `TEST:restart-more-than-lookahead-behind-reaches-current-ok`: stored anchor in epoch 2, the
+    /// network in epoch 7: the restart is seeded and reaches the current epoch.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_restart_more_than_lookahead_behind_reaches_current<
+        D: TestableSqlDataSource,
+    >(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 62,
+                network_epoch: 7,
+            },
+            false,
+        )
+        .await;
+    }
+
+    /// The LC contract commits to another header than the one at its height, so every seed attempt
+    /// fails. Stored anchor in epoch 2, the network in epoch 7: the restart walks to the current
+    /// epoch, 5 epochs, above the 2 that trigger a seed.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_validator_walks_when_the_seed_fails<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::MismatchedCommitment {
+                height: 62,
+                network_epoch: 7,
+            },
+            false,
+        )
+        .await;
+    }
+
     #[apply(sql_data_sources)]
     async fn test_epoch_stake_table_catchup<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const EPOCH_HEIGHT: u64 = 10;
@@ -7095,11 +7668,11 @@ mod test {
         // Verify that the restarted node catches up for each epoch
         for epoch_num in 1..=7 {
             let epoch = EpochNumber::new(epoch_num);
-            let node_em = match coordinator.membership_for_epoch(Some(epoch)) {
+            let node_em = match coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
-            let server_em = match server_coordinator.membership_for_epoch(Some(epoch)) {
+            let server_em = match server_coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => server_coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
@@ -7223,7 +7796,7 @@ mod test {
         println!("trigger catchup in this order: {rand_epochs:?}");
         for epoch_num in rand_epochs {
             let epoch = EpochNumber::new(epoch_num);
-            let _ = coordinator.membership_for_epoch(Some(epoch));
+            let _ = coordinator.membership_for_epoch(epoch);
         }
 
         // Verify that the restarted node catches up for each epoch
@@ -7231,7 +7804,7 @@ mod test {
             println!("getting stake table for epoch = {epoch_num}");
             let epoch = EpochNumber::new(epoch_num);
             let node_em = coordinator.wait_for_catchup(epoch).await.unwrap();
-            let server_em = match server_coordinator.membership_for_epoch(Some(epoch)) {
+            let server_em = match server_coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => server_coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
@@ -7887,6 +8460,26 @@ mod test {
             .send()
             .await?
             - 1;
+        // The node reads the L1-finalized height when its state starts, so set it first.
+        if expected == EmptyStateStart::RecentBoundary {
+            let header: Header = network
+                .api_client
+                .get(&format!(
+                    "availability/header/{PRUNED_START_L1_FINALIZED_HEIGHT}"
+                ))
+                .send()
+                .await?;
+            let contracts = network
+                .network
+                .contracts
+                .as_ref()
+                .context("the network deploys contracts")?;
+            network
+                .network
+                .cfg
+                .set_lc_contract_finalized_state(contracts, &header, &header)
+                .await?;
+        }
         let (_query_node, query_client) = network.start_query_node(db_opt).await;
 
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -7920,11 +8513,119 @@ mod test {
                 assert_same_response(&network.api_client, &query_client, &fee_state).await?;
             },
         }
+        if expected == EmptyStateStart::RecentBoundary {
+            check_reward_trees_below_start(&network.api_client, &query_client, start).await?;
+        }
         Ok(())
     }
 
     /// The epoch height of the network in [`test_state_loop_starts_on_pruned_data`].
     const PRUNED_START_EPOCH_HEIGHT: u64 = 10;
+
+    /// The HotShot height the L1 light client has finalized when the query node of
+    /// [`test_state_loop_starts_on_pruned_data`] starts from a boundary: in the second epoch, so
+    /// reward proofs go at the first boundary, which lies below the start, and more than 5 epochs
+    /// below it when the start is above 60.
+    const PRUNED_START_L1_FINALIZED_HEIGHT: u64 =
+        PRUNED_START_EPOCH_HEIGHT + PRUNED_START_EPOCH_HEIGHT / 2;
+
+    /// Check that a query node whose state started from the boundary `start` serves, through
+    /// `actual`, the reward trees it needs to store reward proofs for the L1-finalized height
+    /// [`PRUNED_START_L1_FINALIZED_HEIGHT`]: the same as node 0 (`expected`) serves at each
+    /// boundary from the finalized one up to `start`, and none below.
+    async fn check_reward_trees_below_start(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        start: u64,
+    ) -> anyhow::Result<()> {
+        let epoch = PRUNED_START_EPOCH_HEIGHT;
+        let proof_boundary = l1_finalized_proof_boundary(PRUNED_START_L1_FINALIZED_HEIGHT, epoch);
+        let context = || {
+            format!(
+                "L1-finalized height {PRUNED_START_L1_FINALIZED_HEIGHT}, its boundary \
+                 {proof_boundary}, state start {start}"
+            )
+        };
+        // The tree at `start` is the snapshot's, fetched from node 0, so the trees of the two
+        // nodes compare equal byte for byte.
+        check_same_reward_tree(expected, actual, start)
+            .await
+            .with_context(|| format!("setup: the snapshot's reward tree, {}", context()))?;
+        let needed = (proof_boundary..start)
+            .step_by(epoch as usize)
+            .collect::<Vec<_>>();
+        for &height in &needed {
+            check_same_reward_tree(expected, actual, height)
+                .await
+                .with_context(context)?;
+        }
+        for height in (epoch..proof_boundary).step_by(epoch as usize) {
+            check_no_reward_tree(actual, height)
+                .await
+                .with_context(context)?;
+        }
+        Ok(())
+    }
+
+    /// The boundary whose reward tree a node needs to store reward proofs when the L1 light client
+    /// has finalized `finalized`: the newest epoch boundary at or below it.
+    fn l1_finalized_proof_boundary(finalized: u64, epoch_height: u64) -> u64 {
+        if hotshot_types::utils::is_last_block(finalized, epoch_height) {
+            finalized
+        } else {
+            (epoch_from_block_number(finalized, epoch_height) - 1) * epoch_height
+        }
+    }
+
+    /// The route that serves a node's reward tree at `height` from its own storage.
+    fn reward_tree_path(height: u64) -> String {
+        espresso_api::routes::v1::reward_merkle_tree_v2(height)
+    }
+
+    /// Check that `actual` serves the same reward tree at `height` as `expected`, node 0.
+    async fn check_same_reward_tree(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let expected = expected
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .with_context(|| format!("setup: node 0 has no reward tree at {height}"))?;
+        match actual.get::<Vec<u8>>(&path).send().await {
+            Ok(actual) => ensure!(
+                actual == expected,
+                "the query node's reward tree at {height} differs from node 0's"
+            ),
+            Err(err) => bail!(
+                "the query node has no reward tree at {height}: {path} answered {}",
+                err.status
+            ),
+        }
+        Ok(())
+    }
+
+    /// Check that `client` has no reward tree at `height`.
+    async fn check_no_reward_tree(
+        client: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let answer = client
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|err| err.status);
+        ensure!(
+            answer == Err(StatusCode::NOT_FOUND),
+            "the query node has a reward tree at {height}, which it should not: {path} answered \
+             {answer:?}"
+        );
+        Ok(())
+    }
 
     /// The network of [`test_state_loop_starts_on_pruned_data`]. Node 0 is the API node, the only
     /// peer the query node fetches the snapshot, leaves and accounts from. Node 1 is shut down, to
@@ -8864,7 +9565,7 @@ mod test {
         let l1_client = L1ClientOptions {
             stake_table_update_interval: Duration::from_secs(7),
             l1_retry_delay: Duration::from_millis(10),
-            l1_events_max_block_range: 10000,
+            l1_events_max_block_range: std::num::NonZeroU64::new(10000).unwrap(),
             ..Default::default()
         }
         .connect(vec![l1_url])
@@ -12585,6 +13286,8 @@ mod test {
     ) -> anyhow::Result<()> {
         // Peers switch to a validator's new key and address as soon as the update lands, and none
         // can reach the updated one at its made-up address, so the others must keep a quorum.
+        // The updated validator is cut off from then on, so it is the last node: the test reads
+        // the API of node 0 and the events of node 1.
         const NUM_NODES: usize = 4;
         const EPOCH_HEIGHT: u64 = 10;
 
@@ -12616,7 +13319,7 @@ mod test {
         let (validator, validator_provider) = network_config
             .validator_providers()
             .into_iter()
-            .next()
+            .next_back()
             .unwrap();
         let x25519_key = x25519::Keypair::generate().unwrap().public_key();
         let p2p_addr: NetAddr = "127.0.0.1:9000".parse().unwrap();
@@ -14748,6 +15451,158 @@ mod test {
                          the epoch boundary (target height was {target_height})."
                     );
                 }
+            }
+        }
+    }
+
+    /// The L1 light client lags behind the stored tree, with its finalized height inside an epoch
+    /// (the decaf incident of 2026-11-17). Claims at that height read the tree at the epoch
+    /// boundary below it, so GC must keep that tree.
+    #[rstest]
+    #[case::decaf_incident(23_715_000, 23_699_812, 3000, 23_697_000)]
+    #[case::finalized_one_past_boundary(23_715_000, 23_697_001, 3000, 23_697_000)]
+    #[case::finalized_one_below_boundary(23_715_000, 23_699_999, 3000, 23_697_000)]
+    #[case::finalized_past_first_boundary(200, 11, 10, 10)]
+    #[case::water_devnet_lag(1_554_000, 1_537_500, 3000, 1_536_000)]
+    #[case::mainnet_lag_five_epochs(31_920_000, 31_700_000, 40_000, 31_680_000)]
+    #[case::mainnet_lag_many_epochs(32_400_000, 31_700_000, 40_000, 31_680_000)]
+    fn reward_tree_gc_height_keeps_claim_boundary_of_lagging_light_client(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}: claims read the tree at {expected}"
+        );
+    }
+
+    /// Reward trees only at epoch boundaries, in cases without the claim bug: GC keeps the five
+    /// newest boundary trees and the boundary tree claims read, and deletes all trees below both.
+    #[rstest]
+    #[case::decaf_one_epoch_earlier(23_712_000, 23_699_812, 3000, 23_697_000)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_700_000)]
+    #[case::light_client_at_tip(23_715_000, 23_715_000, 3000, 23_700_000)]
+    #[case::finalized_at_boundary_large_lag(23_715_000, 23_697_000, 3000, 23_697_000)]
+    #[case::finalized_at_first_boundary(23_715_000, 3000, 3000, 3000)]
+    #[case::state_loop_behind_light_client(23_715_000, 23_800_000, 3000, 23_700_000)]
+    #[case::mainnet_light_client_current(31_920_000, 31_910_000, 40_000, 31_720_000)]
+    #[case::first_epoch_past_retention(18_000, 17_000, 3000, 3000)]
+    #[case::early_chain_fifth_epoch(15_000, 14_500, 3000, 0)]
+    #[case::early_chain_second_epoch(4_000, 3_500, 3000, 0)]
+    #[case::genesis(0, 0, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    // No claims in the first epoch: GC keeps everything from the finalized height up.
+    #[case::finalized_in_first_epoch(23_715_000, 2_999, 3000, 2_999)]
+    #[case::epoch_height_one_lag(100, 50, 1, 50)]
+    #[case::epoch_height_one_current(100, 99, 1, 95)]
+    fn reward_tree_gc_height_epoch_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}"
+        );
+    }
+
+    /// A reward tree at every block (V4), where claims read the tree at the finalized height
+    /// itself: GC keeps the current epoch and the finalized height. The epoch boundary rule must
+    /// not apply, as it would keep up to a whole epoch of extra trees.
+    #[rstest]
+    #[case::large_lag(23_715_000, 23_699_812, 3000, 23_699_812)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_712_000)]
+    #[case::height_inside_epoch(23_713_000, 23_712_500, 3000, 23_712_000)]
+    #[case::mainnet_lag(31_920_000, 31_700_000, 40_000, 31_700_000)]
+    #[case::first_epoch(2_000, 1_500, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    fn reward_tree_gc_height_per_block_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(
+                height,
+                finalized,
+                epoch_height,
+                DRB_AND_HEADER_UPGRADE_VERSION
+            ),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height {epoch_height}"
+        );
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[rstest]
+    #[case::epoch_reward(EPOCH_REWARD_VERSION)]
+    #[case::new_protocol(NEW_PROTOCOL_VERSION)]
+    #[case::max_supported(MAX_SUPPORTED_VERSION)]
+    fn reward_tree_gc_height_sweep_epoch_reward_trees(#[case] version: Version) {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let five_newest_boundaries =
+                epoch_from_block_number(height, epoch_height).saturating_sub(5) * epoch_height;
+            for finalized in 0..=height {
+                let gc_height = reward_tree_gc_height(height, finalized, epoch_height, version);
+                // The tree the claims path reads.
+                let claim_boundary = reward_proof_boundary(finalized, epoch_height);
+                let context = format!(
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}, version {version}"
+                );
+                if let Some(boundary) = claim_boundary {
+                    assert!(
+                        gc_height <= boundary,
+                        "{context}: GC height {gc_height} deletes the tree at {boundary} that \
+                         claims read"
+                    );
+                }
+                assert!(
+                    gc_height <= five_newest_boundaries,
+                    "{context}: GC height {gc_height} deletes one of the five newest boundary \
+                     trees, which start at {five_newest_boundaries}"
+                );
+                assert_eq!(
+                    gc_height,
+                    five_newest_boundaries.min(claim_boundary.unwrap_or(finalized)),
+                    "{context}: GC keeps more than it must"
+                );
+            }
+        }
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[test]
+    fn reward_tree_gc_height_sweep_per_block_reward_trees() {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let current_epoch_start =
+                epoch_from_block_number(height, epoch_height).saturating_sub(1) * epoch_height;
+            for finalized in 0..=height {
+                assert_eq!(
+                    reward_tree_gc_height(
+                        height,
+                        finalized,
+                        epoch_height,
+                        DRB_AND_HEADER_UPGRADE_VERSION
+                    ),
+                    current_epoch_start.min(finalized),
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}"
+                );
             }
         }
     }

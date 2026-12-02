@@ -17,7 +17,7 @@ use hotshot_query_service::{
 use hotshot_types::{
     PeerConfig,
     signature_key::BLSPubKey,
-    traits::{BlockPayload, EncodeBytes, block_contents::BlockHeader},
+    traits::{BlockPayload, EncodeBytes, block_contents::BlockHeader, signature_key::SignatureKey},
     utils::epoch_from_block_number,
 };
 use indexmap::IndexMap;
@@ -455,7 +455,9 @@ where
 
     // We shouldn't ever have a BitVec that is empty, with the possible
     // exception of the genesis block.
-    let stake_table_voters_bit_vec = signatures.map_or(Default::default(), |sig| sig.1.clone());
+    let stake_table_voters_bit_vec = signatures.map_or(Default::default(), |signatures| {
+        BLSPubKey::signer_bits(signatures).to_bitvec()
+    });
 
     // This BitVec should be in the same order as the Stake Table.
     // The StakeTable will be able to change its order between epochs,
