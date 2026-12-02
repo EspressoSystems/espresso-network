@@ -146,7 +146,7 @@ pub enum ConsensusOutput<T: NodeType> {
         /// Each older leaf's cert1 is available as the next leaf's `justify_qc`.
         cert1: Certificate1<T>,
         cert2: Option<Certificate2<T>>,
-        vid_shares: Vec<Option<SignedProposal<T, VidDisperseShare2<T>>>>,
+        vid_shares: Vec<Option<VidDisperseShare2<T>>>,
     },
     LockUpdated(ViewNumber),
     ViewChanged(ViewNumber, EpochNumber),
@@ -882,18 +882,17 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
-    /// This node's signed VID share of `proposal`'s payload, if it holds one.
+    /// This node's VID share of `proposal`'s payload, if it holds one.
     ///
     /// The share held for a view is the one of the proposal the node paired it
     /// with, which need not be `proposal` when the leader equivocated.
-    fn signed_vid_share(&self, p: &Proposal<T>) -> Option<SignedProposal<T, VidDisperseShare2<T>>> {
+    fn vid_share_of(&self, p: &Proposal<T>) -> Option<VidDisperseShare2<T>> {
         self.vid_shares
             .get(&p.view_number)
             .filter(|share| {
                 VidCommitment::V2(share.payload_commitment) == p.block_header.payload_commitment()
-            })?
-            .clone()
-            .to_proposal(&self.private_key)
+            })
+            .cloned()
     }
 
     pub fn signed_proposal_fetch_request(
@@ -3358,7 +3357,7 @@ impl<T: NodeType> Consensus<T> {
             leaf.fill_block_payload_unchecked(payload.clone());
         }
         let mut decided = vec![leaf];
-        let mut vid_shares = vec![self.signed_vid_share(proposal)];
+        let mut vid_shares = vec![self.vid_share_of(proposal)];
 
         let mut parent_view = proposal.justify_qc.view_number();
         let mut parent_commit = proposal.justify_qc.data.leaf_commit;
@@ -3374,7 +3373,7 @@ impl<T: NodeType> Consensus<T> {
             {
                 leaf.fill_block_payload_unchecked(payload.clone());
             }
-            vid_shares.push(self.signed_vid_share(proposal));
+            vid_shares.push(self.vid_share_of(proposal));
             decided.push(leaf);
             parent_view = proposal.justify_qc.view_number();
             parent_commit = proposal.justify_qc.data.leaf_commit;

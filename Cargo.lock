@@ -4003,6 +4003,7 @@ dependencies = [
  "base64-bytes",
  "bigdecimal",
  "bincode",
+ "bitvec 1.1.0",
  "blake3",
  "bytesize",
  "clap",
