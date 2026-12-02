@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use hotshot_types::{
-    data::{VidCommitment2, ViewNumber},
+    data::{EpochNumber, VidCommitment2, ViewNumber},
+    signer::Signer,
     traits::{block_contents::EncodeBytes, node_implementation::NodeType},
     vote::HasViewNumber,
 };
@@ -35,7 +36,7 @@ struct RetainedBlock {
 /// stall later views keep reconstructing while every lock stays put, so a few
 /// of the most recent are held as candidates until one of them is locked.
 pub struct Server<T: NodeType> {
-    public_key: T::SignatureKey,
+    signer: Signer<T>,
     /// The blocks we can serve, newest last.
     blocks: BTreeMap<ViewNumber, RetainedBlock>,
     /// The view we are locked at, whose block is never evicted.
@@ -62,9 +63,9 @@ const SERVE_AFTER_TIMEOUT: u64 = 3;
 const RETAINED_BLOCKS: usize = 4;
 
 impl<T: NodeType> Server<T> {
-    pub fn new(public_key: T::SignatureKey) -> Self {
+    pub fn new(signer: Signer<T>) -> Self {
         Self {
-            public_key,
+            signer,
             blocks: BTreeMap::new(),
             locked: None,
             timed_out: None,
@@ -117,11 +118,15 @@ impl<T: NodeType> Server<T> {
     }
 
     /// Unicast the retained block to `sender` if that is what `request` asks for.
+    ///
+    /// A response names no epoch, so it goes under this node's key in its
+    /// current epoch, `current_epoch`.
     pub fn handle_request(
         &self,
         request: &PayloadFetchRequest,
         sender: &T::SignatureKey,
         slot: ViewNumber,
+        current_epoch: EpochNumber,
         network: &Sender<T>,
     ) -> Result<(), CoordinatorError> {
         let view = request.view_number();
@@ -141,6 +146,7 @@ impl<T: NodeType> Server<T> {
                 PayloadResponseBody::NotAvailable,
                 sender,
                 slot,
+                current_epoch,
                 network,
             );
         };
@@ -153,11 +159,18 @@ impl<T: NodeType> Server<T> {
                 limit = %network.max_message_size(),
                 "retained payload does not fit a message"
             );
-            return self.respond(view, PayloadResponseBody::TooLarge, sender, slot, network);
+            return self.respond(
+                view,
+                PayloadResponseBody::TooLarge,
+                sender,
+                slot,
+                current_epoch,
+                network,
+            );
         }
 
         let message = Message {
-            sender: self.public_key.clone(),
+            sender: self.signer.id(Some(current_epoch)).clone(),
             message_type: {
                 let body = PayloadResponseBody::Payload {
                     commitment: block.payload_commitment,
@@ -172,7 +185,14 @@ impl<T: NodeType> Server<T> {
             Ok(()) => Ok(()),
             Err(NetworkError::Cliquenet(cliquenet::NetworkError::MessageTooLarge)) => {
                 warn!(%view, %sender, "payload response rejected as too large");
-                self.respond(view, PayloadResponseBody::TooLarge, sender, slot, network)
+                self.respond(
+                    view,
+                    PayloadResponseBody::TooLarge,
+                    sender,
+                    slot,
+                    current_epoch,
+                    network,
+                )
             },
             Err(err) => Err(CoordinatorError::from(err).context("payload response")),
         }
@@ -184,10 +204,11 @@ impl<T: NodeType> Server<T> {
         body: PayloadResponseBody,
         sender: &T::SignatureKey,
         slot: ViewNumber,
+        current_epoch: EpochNumber,
         network: &Sender<T>,
     ) -> Result<(), CoordinatorError> {
         let message = Message {
-            sender: self.public_key.clone(),
+            sender: self.signer.id(Some(current_epoch)).clone(),
             message_type: {
                 let res = PayloadFetchResponse::new(view, body);
                 MessageType::PayloadFetch(PayloadFetchMessage::Res(res))

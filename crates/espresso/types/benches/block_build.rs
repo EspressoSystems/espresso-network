@@ -155,7 +155,6 @@ fn disperse(
         ViewNumber::new(1),
         EpochNumber::genesis(),
         payload_commitment,
-        &committee.leader.public_key,
         &Signer::new(
             committee.leader.private_key.clone(),
             committee.memberships.clone(),

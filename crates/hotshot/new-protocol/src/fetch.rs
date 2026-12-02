@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use hotshot_types::{
     data::{VidCommitment2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
+    signer::Signer,
     traits::{
         BlockPayload,
         block_contents::{BlockHeader, EncodeBytes},
@@ -28,7 +29,7 @@ use crate::{
 
 /// The requesting half of payload recovery.
 pub struct Fetcher<T: NodeType> {
-    public_key: T::SignatureKey,
+    signer: Signer<T>,
 
     /// Outstanding fetches.
     requested: HashMap<(ViewNumber, VidCommitment2), Fetch<T::SignatureKey>>,
@@ -62,9 +63,9 @@ impl<K> Default for Fetch<K> {
 }
 
 impl<T: NodeType> Fetcher<T> {
-    pub fn new(public_key: T::SignatureKey) -> Self {
+    pub fn new(signer: Signer<T>) -> Self {
         Self {
-            public_key,
+            signer,
             requested: HashMap::new(),
             tasks: JoinSet::new(),
         }
@@ -102,8 +103,10 @@ impl<T: NodeType> Fetcher<T> {
         fetch.asked.insert(target.clone());
         fetch.pending.insert(target.clone());
 
+        // A payload request names no epoch, so it goes under the key of the
+        // current epoch.
         let message = Message {
-            sender: self.public_key.clone(),
+            sender: self.signer.id(Some(consensus.current_epoch())).clone(),
             message_type: {
                 let request = Request::new(view, PayloadRequestBody);
                 MessageType::PayloadFetch(PayloadFetchMessage::Req(request))
@@ -245,7 +248,7 @@ impl<T: NodeType> Fetcher<T> {
 
         let mut rng = rand::thread_rng();
         let mut fetch = self.requested.get_mut(&(view, payload_commitment));
-        let me = &self.public_key;
+        let me = self.signer.id(Some(epoch));
 
         let draw = |fetch: Option<&Fetch<T::SignatureKey>>, rng: &mut _| {
             membership

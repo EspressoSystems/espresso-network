@@ -61,23 +61,16 @@ pub(crate) fn expected_upgrade_data(
 pub struct UpgradeProtocol<T: NodeType> {
     config: UpgradeConfig,
     upgrade_lock: UpgradeLock<T>,
-    public_key: T::SignatureKey,
     signer: Signer<T>,
     proposed_views: BTreeSet<ViewNumber>,
     voted_views: BTreeSet<ViewNumber>,
 }
 
 impl<T: NodeType> UpgradeProtocol<T> {
-    pub fn new(
-        config: UpgradeConfig,
-        upgrade_lock: UpgradeLock<T>,
-        public_key: T::SignatureKey,
-        signer: Signer<T>,
-    ) -> Self {
+    pub fn new(config: UpgradeConfig, upgrade_lock: UpgradeLock<T>, signer: Signer<T>) -> Self {
         Self {
             config,
             upgrade_lock,
-            public_key,
             signer,
             proposed_views: BTreeSet::new(),
             voted_views: BTreeSet::new(),
@@ -158,7 +151,6 @@ impl<T: NodeType> UpgradeProtocol<T> {
         let vote = match UpgradeVote2::<T>::create_signed_vote(
             data.clone(),
             view,
-            &self.public_key,
             &self.signer,
             &self.upgrade_lock,
         ) {

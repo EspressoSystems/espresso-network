@@ -436,13 +436,13 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> Vote<TYPES> for SimpleVot
 }
 
 impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
-    /// Creates a simple vote, signed by `signer` for the epoch of `data`
+    /// Creates a simple vote, signed by `signer` for the epoch of `data` and
+    /// naming the signer's key for that epoch
     /// # Errors
     /// If we are unable to sign the data
     pub fn create_signed_vote(
         data: DATA,
         view: ViewNumber,
-        pub_key: &TYPES::SignatureKey,
         signer: &Signer<TYPES>,
         upgrade_lock: &UpgradeLock<TYPES>,
     ) -> Result<Self>
@@ -451,10 +451,11 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
     {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
+        let epoch = data.epoch();
         let signature = (
-            pub_key.clone(),
+            signer.id(epoch).clone(),
             signer
-                .sign(data.epoch(), commit.as_ref())
+                .sign(epoch, commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );
