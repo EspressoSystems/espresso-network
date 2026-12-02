@@ -12,7 +12,7 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 /// @notice V4 adds:
 /// 1. `registerValidatorV4`, which registers a validator without a BLS key. It takes an SLH-DSA
 ///    key and its proof of possession instead, and emits `ValidatorRegisteredV4`.
-/// 2. `updateNextKey`, which sets or replaces the SLH-DSA key of an active validator.
+/// 2. `updateSlhDsaKey`, which sets or replaces the SLH-DSA key of an active validator.
 /// 3. `updateStateKey`, which rotates the Schnorr key alone.
 ///
 /// @dev The contract checks only the lengths of the SLH-DSA key and its proof. Nodes verify the
@@ -48,7 +48,7 @@ contract StakeTableV4 is StakeTableV3 {
     /// @param validator The address of the validator
     /// @param slhDsaVK The SLH-DSA public key
     /// @param slhDsaSig The SLH-DSA signature over the validator address (proof of possession)
-    event NextKeyUpdated(address indexed validator, bytes slhDsaVK, bytes slhDsaSig);
+    event SlhDsaKeyUpdated(address indexed validator, bytes slhDsaVK, bytes slhDsaSig);
 
     /// @notice A validator rotated its Schnorr key alone
     /// @param validator The address of the validator
@@ -152,7 +152,7 @@ contract StakeTableV4 is StakeTableV3 {
     /// @notice Set or replace the SLH-DSA key of an active validator
     /// @param slhDsaVK The SLH-DSA public key
     /// @param slhDsaSig The SLH-DSA signature over the validator address, checked by nodes
-    function updateNextKey(bytes memory slhDsaVK, bytes memory slhDsaSig)
+    function updateSlhDsaKey(bytes memory slhDsaVK, bytes memory slhDsaSig)
         external
         virtual
         whenNotPaused
@@ -160,7 +160,7 @@ contract StakeTableV4 is StakeTableV3 {
         ensureValidatorActive(msg.sender);
         ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
 
-        emit NextKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
+        emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
     }
 
     /// @notice Rotate the Schnorr key of an active validator alone. The key must be new.

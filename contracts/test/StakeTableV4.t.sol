@@ -210,9 +210,9 @@ contract StakeTableV4Test is Test {
         registerV4(val2, r2);
     }
 
-    function test_RegisterValidatorV4_SlhDsaKeyFromUpdateNextKey_Success() public {
+    function test_RegisterValidatorV4_SlhDsaKeyFromUpdateSlhDsaKey_Success() public {
         bytes memory key = slhDsaKey("legacy-next");
-        updateNextKeyAs(legacyValidator, key, slhDsaSig(0x01));
+        updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
@@ -483,47 +483,47 @@ contract StakeTableV4Test is Test {
         registerV3(val2, r2);
     }
 
-    // ========== updateNextKey ==========
+    // ========== updateSlhDsaKey ==========
 
-    function test_UpdateNextKey_LegacyValidator_Success() public {
+    function test_UpdateSlhDsaKey_LegacyValidator_Success() public {
         bytes memory key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0xff);
 
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(legacyValidator, key, sig);
-        updateNextKeyAs(legacyValidator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
-    function test_UpdateNextKey_V4Validator_Success() public {
+    function test_UpdateSlhDsaKey_V4Validator_Success() public {
         address validator = makeAddr("validator");
         registerV4(validator, defaultRegV4(validator, "1"));
 
         bytes memory key = slhDsaKey("rotated");
         bytes memory sig = slhDsaSig(0x02);
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(validator, key, sig);
-        updateNextKeyAs(validator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(validator, key, sig);
+        updateSlhDsaKeyAs(validator, key, sig);
     }
 
-    function test_UpdateNextKey_EmitsOnlyNextKeyUpdated() public {
+    function test_UpdateSlhDsaKey_EmitsOnlySlhDsaKeyUpdated() public {
         bytes memory key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x03);
 
         vm.recordLogs();
-        updateNextKeyAs(legacyValidator, key, sig);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
         assertEq(logs.length, 1);
         assertEq(logs[0].emitter, address(proxyV4));
-        assertEq(logs[0].topics[0], StakeTableV4.NextKeyUpdated.selector);
+        assertEq(logs[0].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
         assertEq(logs[0].topics[1], addressTopic(legacyValidator));
         (bytes memory loggedKey, bytes memory loggedSig) = abi.decode(logs[0].data, (bytes, bytes));
         assertEq(loggedKey, key);
         assertEq(loggedSig, sig);
     }
 
-    function test_UpdateNextKey_KeepsValidatorState() public {
-        updateNextKeyAs(legacyValidator, slhDsaKey("legacy-next"), slhDsaSig(0x01));
+    function test_UpdateSlhDsaKey_KeepsValidatorState() public {
+        updateSlhDsaKeyAs(legacyValidator, slhDsaKey("legacy-next"), slhDsaSig(0x01));
 
         (uint256 delegatedAmount, S.ValidatorStatus status) = proxyV4.validators(legacyValidator);
         assertEq(uint8(status), uint8(S.ValidatorStatus.Active));
@@ -533,89 +533,89 @@ contract StakeTableV4Test is Test {
         assertEq(commission, legacyReg.commission);
     }
 
-    function test_UpdateNextKey_SameKeyAgain_Success() public {
+    function test_UpdateSlhDsaKey_SameKeyAgain_Success() public {
         bytes memory key = slhDsaKey("legacy-next");
-        updateNextKeyAs(legacyValidator, key, slhDsaSig(0x01));
+        updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(legacyValidator, key, slhDsaSig(0x02));
-        updateNextKeyAs(legacyValidator, key, slhDsaSig(0x02));
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, slhDsaSig(0x02));
+        updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x02));
     }
 
-    function test_UpdateNextKey_KeyOfOtherValidator_Success() public {
+    function test_UpdateSlhDsaKey_KeyOfOtherValidator_Success() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         registerV4(validator, r);
 
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
-        updateNextKeyAs(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
+        updateSlhDsaKeyAs(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
     }
 
-    function test_UpdateNextKey_EarlierKeyAfterRotation_Success() public {
+    function test_UpdateSlhDsaKey_EarlierKeyAfterRotation_Success() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         registerV4(validator, r);
-        updateNextKeyAs(validator, slhDsaKey("rotated"), slhDsaSig(0x01));
+        updateSlhDsaKeyAs(validator, slhDsaKey("rotated"), slhDsaSig(0x01));
 
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(validator, r.slhDsaVK, slhDsaSig(0x02));
-        updateNextKeyAs(validator, r.slhDsaVK, slhDsaSig(0x02));
+        emit StakeTableV4.SlhDsaKeyUpdated(validator, r.slhDsaVK, slhDsaSig(0x02));
+        updateSlhDsaKeyAs(validator, r.slhDsaVK, slhDsaSig(0x02));
     }
 
-    function test_UpdateNextKey_KeyWrongLength_Reverts() public {
+    function test_UpdateSlhDsaKey_KeyWrongLength_Reverts() public {
         bytes memory sig = slhDsaSig(0x01);
 
         uint256[5] memory lengths = [uint256(0), 31, 33, 64, SLH_DSA_SIG_LENGTH];
         for (uint256 i = 0; i < lengths.length; i++) {
             vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-            updateNextKeyAs(legacyValidator, new bytes(lengths[i]), sig);
+            updateSlhDsaKeyAs(legacyValidator, new bytes(lengths[i]), sig);
         }
     }
 
-    function test_UpdateNextKey_SigWrongLength_Reverts() public {
+    function test_UpdateSlhDsaKey_SigWrongLength_Reverts() public {
         bytes memory key = slhDsaKey("legacy-next");
 
         uint256[5] memory lengths =
             [uint256(0), 64, SLH_DSA_KEY_LENGTH, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
         for (uint256 i = 0; i < lengths.length; i++) {
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
-            updateNextKeyAs(legacyValidator, key, new bytes(lengths[i]));
+            updateSlhDsaKeyAs(legacyValidator, key, new bytes(lengths[i]));
         }
     }
 
-    function test_UpdateNextKey_Unregistered_Reverts() public {
+    function test_UpdateSlhDsaKey_Unregistered_Reverts() public {
         address nobody = makeAddr("nobody");
         bytes memory key = slhDsaKey("nobody");
         bytes memory sig = slhDsaSig(0x01);
 
         vm.expectRevert(S.ValidatorInactive.selector);
-        updateNextKeyAs(nobody, key, sig);
+        updateSlhDsaKeyAs(nobody, key, sig);
     }
 
-    function test_UpdateNextKey_Exited_Reverts() public {
+    function test_UpdateSlhDsaKey_Exited_Reverts() public {
         vm.prank(legacyValidator);
         proxyV4.deregisterValidator();
         bytes memory key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x01);
 
         vm.expectRevert(S.ValidatorAlreadyExited.selector);
-        updateNextKeyAs(legacyValidator, key, sig);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
-    function test_UpdateNextKey_Paused_Reverts() public {
+    function test_UpdateSlhDsaKey_Paused_Reverts() public {
         bytes memory key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x01);
         pause();
 
         vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
-        updateNextKeyAs(legacyValidator, key, sig);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
 
         // The pause is the only reason for the revert: the same call works after unpause.
         unpause();
         vm.expectEmit();
-        emit StakeTableV4.NextKeyUpdated(legacyValidator, key, sig);
-        updateNextKeyAs(legacyValidator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
     // ========== updateStateKey ==========
@@ -886,9 +886,9 @@ contract StakeTableV4Test is Test {
         );
     }
 
-    function updateNextKeyAs(address validator, bytes memory vk, bytes memory sig) internal {
+    function updateSlhDsaKeyAs(address validator, bytes memory vk, bytes memory sig) internal {
         vm.prank(validator);
-        proxyV4.updateNextKey(vk, sig);
+        proxyV4.updateSlhDsaKey(vk, sig);
     }
 
     function updateStateKeyAs(
