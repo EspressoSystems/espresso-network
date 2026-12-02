@@ -24,7 +24,7 @@ use serde::{
 
 use crate::{
     PeerConfig,
-    data::{EpochNumber, Leaf2, ViewNumber, serialize_signature2},
+    data::{EpochNumber, Leaf2, ViewNumber},
     epoch::EpochLength,
     epoch_membership::EpochMembership,
     light_client::{LightClientState, StakeTableState},
@@ -156,7 +156,7 @@ impl<TYPES: NodeType, VOTEABLE: Voteable<TYPES> + Committable, THRESHOLD: Thresh
 {
     fn commit(&self) -> Commitment<Self> {
         let signature_bytes = match self.signatures.as_ref() {
-            Some(sigs) => serialize_signature2::<TYPES>(sigs),
+            Some(sigs) => TYPES::SignatureKey::commitment_bytes(sigs),
             None => vec![],
         };
         committable::RawCommitmentBuilder::new("Certificate")
