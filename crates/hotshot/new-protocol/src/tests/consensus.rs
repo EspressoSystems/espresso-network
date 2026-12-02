@@ -1914,6 +1914,146 @@ async fn test_certificates_before_the_withheld_epoch_are_relayed() {
     assert_eq!(relays(&harness), relays(&relaying));
 }
 
+/// The view the nodes of the tests below enter on the Cert1 of the view before.
+const ENTERED_VIEW: ViewNumber = ViewNumber::new(3);
+
+/// Enter `ENTERED_VIEW` on the Cert1 of the view before, without its Cert2.
+async fn enter_view_without_cert2(harness: &mut ConsensusHarness, test_data: &TestData) {
+    let node_key = *harness.consensus.public_key();
+    for view in &test_data.views[0..2] {
+        harness
+            .apply_pair(view.proposal_input_consensus(&node_key))
+            .await;
+        harness.apply(view.block_reconstructed_input()).await;
+    }
+    harness.apply(test_data.views[1].cert1_input()).await;
+    assert_eq!(harness.consensus.current_view(), ENTERED_VIEW);
+}
+
+/// Receive the proposal of `ENTERED_VIEW`, without the VID share that pairs
+/// with it: a leader that proposed held the Cert1 either way.
+async fn apply_entered_view_proposal(harness: &mut ConsensusHarness, test_data: &TestData) {
+    let node_key = *harness.consensus.public_key();
+    let (proposal, _vid_share) = test_data.views[2].proposal_input_consensus(&node_key);
+    harness.apply(proposal).await;
+}
+
+/// Every Cert1 the node broadcast.
+fn cert1s_broadcast(harness: &ConsensusHarness) -> Vec<Certificate1<TestTypes>> {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|output| match output {
+            ConsensusOutput::SendCertificate1(cert1) => Some(cert1.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A node that withholds its certificates broadcasts the Cert1 it entered a
+/// view on once the Cert2 that should follow it is overdue, with the view's
+/// proposal in hand.
+#[tokio::test]
+async fn test_withheld_cert1_is_broadcast_without_a_cert2() {
+    let test_data = TestData::new(3).await;
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+    enter_view_without_cert2(&mut harness, &test_data).await;
+    apply_entered_view_proposal(&mut harness, &test_data).await;
+    assert_eq!(cert1s_broadcast(&harness), vec![]);
+
+    harness
+        .apply(ConsensusInput::ViewOverdue(ENTERED_VIEW))
+        .await;
+
+    assert_eq!(
+        cert1s_broadcast(&harness),
+        vec![test_data.views[1].cert1.clone()]
+    );
+}
+
+/// The same with the Cert2 in hand and the view's proposal overdue: the
+/// view's leader may be the one node without the Cert1.
+#[tokio::test]
+async fn test_withheld_cert1_is_broadcast_without_a_proposal() {
+    let test_data = TestData::new(3).await;
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+    enter_view_without_cert2(&mut harness, &test_data).await;
+    harness.apply(test_data.views[1].cert2_input()).await;
+    assert_eq!(cert1s_broadcast(&harness), vec![]);
+
+    harness
+        .apply(ConsensusInput::ViewOverdue(ENTERED_VIEW))
+        .await;
+
+    assert_eq!(
+        cert1s_broadcast(&harness),
+        vec![test_data.views[1].cert1.clone()]
+    );
+}
+
+/// With the Cert2 and the proposal a quorum locked on the Cert1 and the
+/// view's leader proposed on it.
+#[tokio::test]
+async fn test_withheld_cert1_is_not_broadcast_with_its_cert2_and_a_proposal() {
+    let test_data = TestData::new(3).await;
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+    enter_view_without_cert2(&mut harness, &test_data).await;
+    harness.apply(test_data.views[1].cert2_input()).await;
+    apply_entered_view_proposal(&mut harness, &test_data).await;
+
+    harness
+        .apply(ConsensusInput::ViewOverdue(ENTERED_VIEW))
+        .await;
+
+    assert_eq!(harness.consensus.current_view(), ENTERED_VIEW);
+    assert_eq!(cert1s_broadcast(&harness), vec![]);
+}
+
+/// A Cert1 the node broadcast when it locked on it is not broadcast again.
+#[tokio::test]
+async fn test_relayed_cert1_is_not_broadcast_again() {
+    let test_data = TestData::new(3).await;
+    let mut harness = ConsensusHarness::new(0).await;
+    enter_view_without_cert2(&mut harness, &test_data).await;
+    let relayed = cert1s_broadcast(&harness);
+    assert!(relayed.contains(&test_data.views[1].cert1));
+
+    harness
+        .apply(ConsensusInput::ViewOverdue(ENTERED_VIEW))
+        .await;
+
+    assert_eq!(cert1s_broadcast(&harness), relayed);
+}
+
+/// A view the node left is overdue for no one: its timer fired too late, and
+/// the node entered the next view on something later.
+#[tokio::test]
+async fn test_cert1_is_not_broadcast_for_a_view_the_node_left() {
+    let test_data = TestData::new(3).await;
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+    enter_view_without_cert2(&mut harness, &test_data).await;
+    harness.apply(test_data.views[2].timeout_cert_input()).await;
+    assert_eq!(harness.consensus.current_view(), ENTERED_VIEW + 1);
+
+    harness
+        .apply(ConsensusInput::ViewOverdue(ENTERED_VIEW))
+        .await;
+
+    assert_eq!(cert1s_broadcast(&harness), vec![]);
+}
+
 /// A Cert2 arriving long after the node advanced past its view must still
 /// decide: view-change GC must not drop the decide inputs of undecided views.
 #[tokio::test]

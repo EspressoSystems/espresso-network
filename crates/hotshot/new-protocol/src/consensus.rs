@@ -105,6 +105,10 @@ pub enum ConsensusInput<T: NodeType> {
     Timeout(ViewNumber),
     TimeoutCertificate(ValidCert<TimeoutEvidence<T>>),
     TimeoutOneHonest(ViewNumber),
+    /// Part of the view timeout has passed in this view. By now the node
+    /// should hold the `Certificate2` of the view before and this view's
+    /// proposal.
+    ViewOverdue(ViewNumber),
     VidDisperseCreated(ViewNumber, VidCommitment2),
     DrbResult(EpochNumber, DrbResult),
     /// An `UpgradeCertificate2` assembled from broadcast upgrade votes.
@@ -720,10 +724,8 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
             },
-            // TODO: once part of the timeout has passed without a proposal,
-            // send the certificate to the leader of the view after it. Until
-            // then a leader that could not form it proposes only after its own
-            // timeout, when a peer answers its timeout vote with the certificate.
+            // Broadcast later if the view after it stalls
+            // (`relay_cert1_of_overdue_view`).
             CertificateRelay::Withheld => {},
         }
     }
@@ -737,6 +739,43 @@ impl<T: NodeType> Consensus<T> {
             // TODO: let a node fetch a `Certificate2` it is missing. Until then
             // it decides the block only with a later one (`maybe_decide_at`).
             CertificateRelay::Withheld => {},
+        }
+    }
+
+    /// Broadcast the withheld `Certificate1` this node entered `view` on, if
+    /// the `Certificate2` that follows it or the proposal of `view` is missing.
+    ///
+    /// Either can mean that the leader of `view` could not assemble the
+    /// `Certificate1`, and it then proposes only after its own timeout:
+    /// - a `Certificate2` shows that a quorum locked on the `Certificate1`.
+    ///   Without one, the nodes whose vote2s are missing may lack it, and the
+    ///   leader may be one of them;
+    /// - with one, the leader may still be the one node that lacks it.
+    fn relay_cert1_of_overdue_view(
+        &self,
+        view: ViewNumber,
+        outbox: &mut Outbox<ConsensusOutput<T>>,
+    ) {
+        if view != self.current_view {
+            return;
+        }
+        let previous = view.checked_sub(1).map(ViewNumber::new);
+        let Some(cert1) = previous.and_then(|previous| self.cert1_at(previous)) else {
+            return;
+        };
+        let certified = self.certs2.contains_key(&cert1_key(cert1))
+            || self.decided_or_past(cert1.view_number());
+        let proposed = self.proposals.at(view).next().is_some()
+            || self.unpaired_proposals.keys().any(|(at, ..)| *at == view);
+        if certified && proposed {
+            return;
+        }
+        match self.certificate_relay(LockView::of(cert1).epoch) {
+            // Sent when the node locked on it.
+            CertificateRelay::Broadcast => {},
+            CertificateRelay::Withheld => {
+                outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
+            },
         }
     }
 
@@ -1082,6 +1121,11 @@ impl<T: NodeType> Consensus<T> {
                 let leader = self.leader_label(view, epoch);
                 warn!(%view, %epoch, %leader, "apply: timeout (one honest)");
                 self.handle_timeout(view, outbox)
+            },
+            ConsensusInput::ViewOverdue(view) => {
+                debug!(%view, "apply: view overdue");
+                self.relay_cert1_of_overdue_view(view, outbox);
+                return;
             },
             ConsensusInput::BlockBuilt {
                 view,
@@ -4552,7 +4596,9 @@ impl<T: NodeType> ConsensusInput<T> {
             ConsensusInput::TimeoutCertificate(cert) => Some(cert.epoch()),
             ConsensusInput::Proposal(_, proposal) => Some(proposal.proposal.data.epoch),
             ConsensusInput::FetchedProposal(proposal) => Some(proposal.proposal.data.epoch),
-            ConsensusInput::Timeout(..) | ConsensusInput::TimeoutOneHonest(..) => None,
+            ConsensusInput::Timeout(..)
+            | ConsensusInput::TimeoutOneHonest(..)
+            | ConsensusInput::ViewOverdue(..) => None,
             ConsensusInput::DrbResult(epoch, _) => Some(*epoch),
             ConsensusInput::EpochChange(message) => message.cert1.epoch(),
             ConsensusInput::UpgradeCertificateFormed(cert) => Some(cert.epoch()),
@@ -4585,6 +4631,7 @@ impl<T: NodeType> ConsensusInput<T> {
             ConsensusInput::Stored(stored) => stored.view_number(),
             ConsensusInput::Timeout(view) => *view,
             ConsensusInput::TimeoutOneHonest(view) => *view,
+            ConsensusInput::ViewOverdue(view) => *view,
             ConsensusInput::TimeoutCertificate(cert) => {
                 // Add one because we are moving to the next view so all event
                 // processing is for the next view
