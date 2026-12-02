@@ -2620,6 +2620,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "consensus-api"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "bytes",
+ "hotshot-example-types",
+ "hotshot-types",
+ "prost",
+ "thiserror 2.0.18",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "url",
+]
+
+[[package]]
 name = "consensus-store"
 version = "0.1.0"
 dependencies = [

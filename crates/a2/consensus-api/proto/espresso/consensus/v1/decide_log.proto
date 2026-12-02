@@ -1,0 +1,206 @@
+syntax = "proto3";
+
+package espresso.consensus.v1;
+
+// The chain as a consensus node decides it.
+//
+// Entries carry the fields a storage instance acts on as protobuf fields, and the consensus objects
+// themselves in `Body`, in the encoding consensus nodes exchange.
+service DecideLog {
+  // The decided entries the node keeps, and those it decides from now on, shared out among the
+  // open subscriptions: each entry goes to one of them, whichever asks for the next. An entry
+  // sent to a subscription that ends before the entry is acknowledged goes to another one, and
+  // one can reach a second subscription even after the first stored it, if its `Ack` had not
+  // arrived yet: storing an entry must be idempotent. The entries carry no payloads; those come
+  // through `TakePayloads`.
+  //
+  // The stream starts with `Start`, naming the earliest entry the node still keeps, the newest
+  // decide's view, the format of the bodies it sends and its finality distance; entries before
+  // the earliest must come from elsewhere.
+  //
+  // Entries come mostly in height order, but a height that was missing can be decided later. The
+  // views of a missing height lie between those of the decided heights around it, so a missing
+  // height is final, and must come from elsewhere, once the view of the next decided height
+  // after it is the finality distance or more behind the newest decide's view. Every
+  // subscription gets `Progress`, the newest decide's view, whenever it advances.
+  //
+  // Each subscription also gets, between its entries: the stake table of each epoch from that of
+  // the first entry it was sent on, once the node has built it, and the service records of the
+  // epoch of the newest entry it was sent, again whenever the node holds more of them.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+
+  // Frees the entries of the heights in the given ranges. The caller has made them durable.
+  rpc Ack(AckRequest) returns (AckResponse);
+
+  // The payloads of blocks the node has, before they are decided, shared out among the open
+  // subscriptions as entries are: each goes to one of them, as a `PayloadHead` followed by its
+  // chunks. The node votes on a block only once a subscriber has acknowledged its payload, with
+  // `AckPayload`, as durable. A payload sent to a subscription that ends before it is
+  // acknowledged goes to another one, and can reach a second one as entries can.
+  //
+  // A decided block whose payload this node never had, because it was decided without the node,
+  // has no payload here; it must come from elsewhere. A payload whose block is never decided is
+  // not needed.
+  rpc TakePayloads(TakePayloadsRequest) returns (stream PayloadOffer);
+
+  // Reports a payload durable.
+  rpc AckPayload(AckPayloadRequest) returns (AckResponse);
+}
+
+message TakePayloadsRequest {}
+
+message PayloadOffer {
+  oneof event {
+    PayloadHead head = 1;
+    PayloadChunk chunk = 2;
+  }
+}
+
+// A payload, followed by its chunks.
+message PayloadHead {
+  // The view the block was proposed in.
+  uint64 view = 1;
+
+  // The block's payload commitment, bincode-encoded as consensus nodes exchange it: the same
+  // bytes as `Decided.payload_commitment` once the block is decided.
+  bytes payload_commitment = 2;
+
+  // The block's namespace table, as the header encodes it, to count the payload's transactions.
+  bytes ns_table = 3;
+
+  // The payload's size, which its chunks add up to.
+  uint64 size = 4;
+}
+
+// Names a payload as its `PayloadHead` did.
+message AckPayloadRequest {
+  uint64 view = 1;
+  bytes payload_commitment = 2;
+}
+
+message SubscribeRequest {}
+
+message SubscribeResponse {
+  oneof event {
+    Start start = 1;
+    Decided decided = 2;
+    StakeTable stake_table = 3;
+    ServiceRecords service_records = 4;
+    Progress progress = 5;
+  }
+}
+
+// The view of the newest decide.
+message Progress {
+  uint64 newest_view = 1;
+}
+
+// The stake table of an epoch.
+message StakeTable {
+  uint64 epoch = 1;
+
+  // The table's entries, bincode-encoded as consensus nodes exchange them.
+  bytes table = 2;
+}
+
+// The records the validators signed about their API services for an epoch, newest per
+// validator, as the node holds them. A record of another epoch than `epoch` is not valid here.
+message ServiceRecords {
+  uint64 epoch = 1;
+
+  // Each an encoded `SignedServiceRecord`.
+  repeated bytes records = 2;
+}
+
+message Start {
+  // The earliest entry the node keeps; absent if it keeps none.
+  optional uint64 earliest_height = 1;
+
+  // The format of every `Body` on this stream. A subscriber that cannot read it should stop.
+  uint32 body_format = 2;
+
+  // How many views behind the newest decide an entry is final: the node decides no height
+  // whose view is this far behind the newest decide's view.
+  uint64 finality_views = 3;
+
+  // The newest decide's view, as `Progress` reports it later.
+  uint64 newest_view = 4;
+}
+
+// A decided block.
+//
+// The fields besides `body` repeat what the body holds, so that a storage instance can act on an
+// entry without decoding consensus objects. The node fills them from the body, which is what a
+// storage instance stores and serves.
+message Decided {
+  uint64 height = 1;
+  uint64 view = 2;
+  uint64 epoch = 3;
+
+  // The block's hash, which its certificates sign, and the hash of the block before it, each
+  // bincode-encoded as consensus nodes exchange it.
+  bytes block_hash = 4;
+  bytes parent_hash = 5;
+
+  // The block's payload commitment, bincode-encoded as consensus nodes exchange it.
+  bytes payload_commitment = 6;
+
+  Body body = 7;
+}
+
+// Consensus objects, each bincode-encoded as consensus nodes exchange them.
+message Body {
+  // The version of the encoding, as `Start.body_format` announces it.
+  uint32 format = 1;
+
+  // The proposal of the block: its header, view, epoch, parent certificate and timeout evidence,
+  // without the payload.
+  bytes proposal = 2;
+
+  // The `Certificate1` that certifies the block, always present.
+  bytes cert1 = 3;
+
+  // The `Certificate2` that decided the block, for the newest block of a decide; empty otherwise.
+  bytes cert2 = 4;
+
+  // The VID common data of the block; empty if this node did not have its share.
+  bytes vid_common = 5;
+
+  // The light client state update certificate of the epoch this block is the root of; empty if
+  // it is no epoch root or this node did not have the certificate.
+  bytes state_cert = 6;
+
+  // The state after the block, as far as its header does not commit to it; absent if this node
+  // did not validate the block.
+  State state = 7;
+}
+
+// The parts of the state after a block that state catchup serves and its header only commits
+// to, each bincode-encoded as consensus nodes exchange them.
+message State {
+  // The frontier of the block Merkle tree; empty if the tree is empty.
+  bytes frontier = 1;
+
+  // The chain config.
+  bytes chain_config = 2;
+
+  // The reward balances that differ from those of the parent block's state.
+  bytes reward_changes = 3;
+}
+
+message AckRequest {
+  repeated HeightRange ranges = 1;
+}
+
+// The heights from `start` up to, not including, `end`.
+message HeightRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message AckResponse {}
+
+// A part of the payload announced by the `PayloadHead` before it.
+message PayloadChunk {
+  bytes data = 1;
+}

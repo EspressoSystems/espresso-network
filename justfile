@@ -90,22 +90,31 @@ compile-metrics *args:
 lint *args:
     just clippy {{args}} -- -D warnings
 
-# Check the v2 protos' formatting and, if they changed since `base`, that they stay wire and JSON compatible
+# Check the protos' formatting and, if they changed since `base`, that they stay wire and JSON compatible
 proto-check $base="origin/main":
     #!/usr/bin/env bash
     set -euo pipefail
-    buf format --diff --exit-code crates/espresso/api/proto
     merge_base=$(git merge-base "$base" HEAD)
-    # `buf.yaml` too, so a PR that only loosens the rules is still checked under them.
-    if git diff --quiet "$merge_base" -- 'crates/espresso/api/proto/*.proto' crates/espresso/api/proto/buf.yaml; then
-        echo "No proto changes since $base"
-        exit 0
-    fi
     # buf's own `.git#ref=` input cannot read a git worktree, so compare against an export.
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    git archive "$merge_base" crates/espresso/api/proto | tar -x -C "$dir"
-    buf breaking crates/espresso/api/proto --against "$dir/crates/espresso/api/proto"
+    for root in crates/espresso/api/proto crates/a2/consensus-api/proto; do
+        buf format --diff --exit-code "$root"
+        # `buf.yaml` too, so a PR that only loosens the rules is still checked under them.
+        if git diff --quiet "$merge_base" -- "$root/*.proto" "$root/buf.yaml"; then
+            echo "No proto changes in $root since $base"
+            continue
+        fi
+        # New only without protos: a `buf.yaml` added next to existing protos still checks them.
+        # `grep -c` reads all input: `-q` could stop early and fail the pipeline with SIGPIPE.
+        old_protos=$(git ls-tree -r --name-only "$merge_base" -- "$root" | grep -c '\.proto$' || true)
+        if [ "$old_protos" -eq 0 ]; then
+            echo "$root is new since $base"
+            continue
+        fi
+        git archive "$merge_base" "$root" | tar -x -C "$dir"
+        buf breaking "$root" --against "$dir/$root"
+    done
 
 # Needs `gh extension install github/gh-actions-lock --pin v0.4.0`. `--no-narrow` keeps
 # `@v4` as written instead of rewriting it to `@v4.2.1`. `--relock` advances refs such as
