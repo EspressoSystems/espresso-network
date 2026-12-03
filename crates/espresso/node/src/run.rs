@@ -449,6 +449,7 @@ mod test {
     use std::time::Duration;
 
     use clap::Parser;
+    use espresso_genesis::{L1Finalized, StakeTableConfig};
     use espresso_types::{
         PubKey, Upgrade, UpgradeType,
         v0_1::{UpgradeMode, ViewBasedUpgrade},
@@ -462,12 +463,7 @@ mod test {
     use versions::{LARGE_BLOCK_VERSION, NEW_PROTOCOL_VERSION};
 
     use super::*;
-    use crate::{
-        SequencerApiVersion,
-        api::options::Http,
-        genesis::{L1Finalized, StakeTableConfig},
-        persistence::fs,
-    };
+    use crate::{SequencerApiVersion, api::options::Http, persistence::fs};
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_startup_before_orchestrator() {

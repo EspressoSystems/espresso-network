@@ -3697,6 +3697,7 @@ mod test {
             sleep(Duration::from_secs(3)).await;
         }
     }
+    use espresso_genesis::{Genesis as NodeGenesis, L1Finalized, StakeTableConfig};
     use espresso_types::{Certificate2, GenesisHeader};
 
     use crate::{
@@ -3704,7 +3705,6 @@ mod test {
         api::{options::Query, test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST},
         catchup::{NullStateCatchup, StatePeers},
         follower::{FollowerContext, FollowerOptions, FollowerParams, init_follower_node},
-        genesis::{Genesis as NodeGenesis, L1Finalized, StakeTableConfig},
         legacy_chain::LegacyChain,
         persistence,
         persistence::no_storage,
