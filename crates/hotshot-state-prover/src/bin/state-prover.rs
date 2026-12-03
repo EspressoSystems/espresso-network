@@ -9,6 +9,7 @@ use alloy::{
         local::{MnemonicBuilder, coins_bip39::English},
     },
 };
+use anyhow::{Context, ensure};
 use clap::Parser;
 use espresso_contract_deployer::network_config::fetch_epoch_config_from_sequencer;
 use espresso_types::{L1ClientOptions, parse_duration, v0_1::SwitchingTransport};
@@ -102,14 +103,14 @@ struct Args {
     logging: logging::Config,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     let migrated_envs = espresso_utils::env_compat::migrate_legacy_env_vars();
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(async_main(migrated_envs))
 }
 
-async fn async_main(migrated_envs: Vec<(&str, &str)>) {
+async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     let args = Args::parse();
     args.logging.init();
     espresso_utils::env_compat::log_migrated_env_vars(&migrated_envs);
@@ -187,46 +188,31 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) {
 
     // validate that the light client contract is a proxy, panics otherwise
     config.validate_light_client_contract().await.unwrap();
-    let contract_version =
-        match sol_types::LightClient::new(args.light_client_address, &l1_provider)
-            .getVersion()
-            .call()
-            .await
-        {
-            Ok(version) => version.majorVersion,
-            Err(err) => {
-                tracing::error!("Error checking the contract version: {err}");
-                return;
-            },
-        };
+    let contract_version = sol_types::LightClient::new(args.light_client_address, &l1_provider)
+        .getVersion()
+        .call()
+        .await
+        .context("checking the contract version")?
+        .majorVersion;
     tracing::info!("Detected contract version v{contract_version}");
+    ensure!(
+        contract_version == 3,
+        "Unsupported contract version: {contract_version}"
+    );
 
     // This bind version doesn't represent anything now, but it's required by the service trait
     let bind_version = StaticVersion::<0, 1> {};
 
     if args.daemon {
-        // Launching the prover service daemon
-        let result = match contract_version {
-            3 => hotshot_state_prover::v3::service::run_prover_service(config, bind_version).await,
-            _ => {
-                tracing::error!("Unsupported contract version: {contract_version}");
-                return;
-            },
-        };
-        if let Err(err) = result {
+        if let Err(err) =
+            hotshot_state_prover::v3::service::run_prover_service(config, bind_version).await
+        {
             tracing::error!("Error running prover service: {err}");
-        };
-    } else {
-        // Run light client state update once
-        let result = match contract_version {
-            3 => hotshot_state_prover::v3::service::run_prover_once(config, bind_version).await,
-            _ => {
-                tracing::error!("Unsupported contract version: {contract_version}");
-                return;
-            },
-        };
-        if let Err(err) = result {
-            tracing::error!("Error running prover once: {err}");
-        };
+        }
+    } else if let Err(err) =
+        hotshot_state_prover::v3::service::run_prover_once(config, bind_version).await
+    {
+        tracing::error!("Error running prover once: {err}");
     }
+    Ok(())
 }
