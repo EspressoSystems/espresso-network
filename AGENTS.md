@@ -33,8 +33,8 @@ change them. Formatting a test with `cargo fmt` or `forge fmt` does not count as
 ### 1. A subagent writes the tests first
 
 - When the change adds public items, the main agent first adds them as local stubs: the planned signatures, with
-  `todo!()` bodies. Then each new test compiles and fails on its own. The stubs never go in the tests PR (see "Two
-  stacked PRs").
+  `todo!()` bodies. Then each new test compiles and fails on its own. The stubs never go on the tests branch (see "One
+  PR").
 - Then the main agent spawns a subagent to write the tests. No other implementation code exists yet.
 - Brief it with the planned behavior: the public signatures, inputs, expected results, edge cases, and error cases. Do
   not give it the planned implementation, so the tests check what the change must do, not how it does it.
@@ -82,32 +82,29 @@ change them. Formatting a test with `cargo fmt` or `forge fmt` does not count as
 - This includes regenerating `reference` files and commitment constants after a type change (see `doc/agents/rust.md`).
 - A subagent that needs an edit to an existing test reports it to the main agent. It does not edit the test.
 
-### Two stacked PRs: the tests, then the implementation
+### One PR: the tests commits, then the implementation commits
 
-A change with new tests goes up as two PRs. Reviewers read the tests and the implementation apart. CI shows that the
-implementation makes the tests pass.
+A change with new tests goes up as one PR, built from two local branches. Reviewers read the tests and the
+implementation apart, commit by commit. CI shows that the implementation makes the tests pass.
 
-- The tests PR targets `main` and holds only test code: test files and modules, their `mod` lines, test helpers and
-  fixtures, and dev-dependencies. No production code, not even stubs. It stays a draft until the implementation PR
-  merges into it.
-- The implementation PR targets the tests PR's branch and holds every production change, including new types and
-  signatures. A reviewer sees the whole implementation in it, and only the implementation. Name the branches
-  `<name>-tests` and `<name>`.
+- The tests branch `<name>-tests` starts from `main` and holds only test code: test files and modules, their `mod`
+  lines, test helpers and fixtures, and dev-dependencies. No production code, not even stubs. It stays local.
+- The implementation branch `<name>` starts from the tests branch and holds every production change, including new types
+  and signatures. Its own commits change no test. Push only this branch, and open the PR from it to `main`.
 - Commit only the tests on the tests branch. Then create the implementation branch from it, and turn the local stubs
   into the implementation there.
-- The tests PR may fail to build, because its tests use items that only the implementation PR adds. The local stub run
-  from step 1 shows that the tests fail without the implementation.
-- The tests PR's title names the whole change (`fix(node): ...`), because the squash commit on `main` takes that title.
-  Its body lists the new tests and links the implementation PR.
-- Every test change goes in the tests PR, including approved edits to existing tests. The implementation PR changes no
-  test. When an edit needs the implementation, such as a regenerated `reference` file or snapshot, generate it on the
-  implementation branch and commit it on the tests branch.
-- Merge the implementation PR into the tests branch. Then mark the tests PR ready, and squash-merge it into `main`. The
-  squash keeps commits that do not build, or that fail the new tests, out of `main`.
-- To update a branch, merge. Do not rebase or force-push. After a change to the tests branch, such as a test edit from
-  step 3 or a merge of `main`, merge the tests branch into the implementation branch.
-- Use one PR when the change adds no new tests: step 1 was skipped, or existing tests already cover a pure refactor.
-  Backports also stay one PR.
+- Tests commits use the `test` type (`test(node): ...`). Then a reviewer can pick them out in the PR's commit list, and
+  read the other commits as the whole implementation.
+- The tests commits may not build alone, because the tests use items that only the implementation adds. The local stub
+  run from step 1 shows that the tests fail without the implementation.
+- Every test change goes on the tests branch, including approved edits to existing tests. When an edit needs the
+  implementation, such as a regenerated `reference` file or snapshot, generate it on the implementation branch and
+  commit it on the tests branch.
+- To update the PR, merge. Do not rebase or force-push. After a new commit on the tests branch, such as a test edit from
+  step 3, merge the tests branch into the implementation branch.
+- Squash-merge the PR into `main`, so the commits that do not build stay out of `main`.
+- Skip the tests branch when the change adds no new tests: step 1 was skipped, or existing tests already cover a pure
+  refactor.
 
 ### Subagents and reports
 
@@ -121,8 +118,8 @@ Reviewing is the bottleneck. Default to changes that minimize reviewer time.
 ### Diff shape
 
 - Each PR is one self-contained change. Split larger work into a stack.
-- Separate refactors and renames from behavior changes. Every commit compiles and passes tests, except in a tests PR
-  (see "Two stacked PRs").
+- Separate refactors and renames from behavior changes. Every commit compiles and passes tests, except tests commits
+  (see "One PR" in the test-first workflow).
 - Delete code in its own commit.
 - Don't spread small edits across many files when one file would do.
 
