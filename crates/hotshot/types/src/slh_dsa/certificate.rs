@@ -199,12 +199,10 @@ impl<P: ParameterSet> Certificate<P> {
 
 impl<P: ParameterSet> From<&Certificate<P>> for (TaggedBase64, BitVec) {
     fn from(certificate: &Certificate<P>) -> Self {
-        let signatures: Vec<u8> = certificate
-            .signatures
-            .iter()
-            .flat_map(|signature| signature.as_bytes())
-            .copied()
-            .collect();
+        let mut signatures = Vec::with_capacity(certificate.signatures.len() * P::SIGNATURE_LEN);
+        for signature in &certificate.signatures {
+            signatures.extend_from_slice(signature.as_bytes());
+        }
         (
             tagged(Certificate::<P>::TAG, &signatures),
             certificate.signers.clone(),
