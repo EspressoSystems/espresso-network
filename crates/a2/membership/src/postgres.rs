@@ -1,0 +1,498 @@
+//! Membership in Postgres, in tables of its own.
+//!
+//! The per-epoch parts share a table with a row per part and epoch, the events are a table with a
+//! row per event, and how far the events go a row of the table of single values. Several processes may share the
+//! tables: every write, and the creation of the tables, holds a transaction-level advisory lock,
+//! so that what a write reads stays as it read it until the write commits.
+
+use std::collections::BTreeMap;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use bytes::Bytes;
+use consensus_store::key;
+use espresso_types::v0_3::EventKey;
+use hotshot_types::data::EpochNumber;
+use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction};
+
+use crate::store::{Backend, Part, Write};
+
+/// The key of how far the events go in `membership_meta`.
+const EVENTS_UNTIL: &str = "events_until";
+
+/// How many events one statement inserts.
+const EVENTS_PER_INSERT: usize = 1000;
+
+/// The advisory lock membership writes hold, in the space of 64-bit keys: `membership` in ASCII.
+const LOCK: i64 = 0x6d65_6d62_6572_7368;
+
+pub(crate) struct Postgres {
+    pool: PgPool,
+}
+
+impl Postgres {
+    /// Membership in the database of `pool`, whose tables this creates if they do not exist.
+    pub(crate) async fn new(pool: PgPool) -> anyhow::Result<Self> {
+        // Concurrent `CREATE TABLE IF NOT EXISTS` of the same table can fail; the lock orders them.
+        let mut txn = locked(&pool).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS membership_epochs (
+                 part SMALLINT NOT NULL,
+                 epoch BIGINT NOT NULL,
+                 value BYTEA NOT NULL,
+                 PRIMARY KEY (part, epoch)
+             )",
+        )
+        .execute(&mut *txn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS membership_events (
+                 l1_block BIGINT NOT NULL,
+                 log_index BIGINT NOT NULL,
+                 event BYTEA NOT NULL,
+                 PRIMARY KEY (l1_block, log_index)
+             )",
+        )
+        .execute(&mut *txn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS membership_meta (
+                 key TEXT PRIMARY KEY,
+                 value BYTEA NOT NULL
+             )",
+        )
+        .execute(&mut *txn)
+        .await?;
+        txn.commit().await?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl Backend for Postgres {
+    async fn get(&self, part: Part, epoch: EpochNumber) -> anyhow::Result<Option<Bytes>> {
+        let mut conn = self.pool.acquire().await?;
+        get(&mut conn, part, epoch).await
+    }
+
+    async fn epochs(
+        &self,
+        part: Part,
+        before: Option<EpochNumber>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<EpochNumber>> {
+        let Some(last) = last_before(before) else {
+            return Ok(Vec::new());
+        };
+        sqlx::query(
+            "SELECT epoch FROM membership_epochs WHERE part = $1 AND epoch <= $2
+             ORDER BY epoch DESC LIMIT $3",
+        )
+        .bind(code(part))
+        .bind(last)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| Ok(EpochNumber::new(uint(row.get(0))?)))
+        .collect()
+    }
+
+    async fn values(
+        &self,
+        part: Part,
+        before: Option<EpochNumber>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(EpochNumber, Bytes)>> {
+        let Some(last) = last_before(before) else {
+            return Ok(Vec::new());
+        };
+        sqlx::query(
+            "SELECT epoch, value FROM membership_epochs WHERE part = $1 AND epoch <= $2
+             ORDER BY epoch DESC LIMIT $3",
+        )
+        .bind(code(part))
+        .bind(last)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let epoch = EpochNumber::new(uint(row.get(0))?);
+            Ok((epoch, Bytes::from(row.get::<Vec<u8>, _>(1))))
+        })
+        .collect()
+    }
+
+    async fn events(
+        &self,
+        from: EventKey,
+        to: u64,
+        limit: usize,
+    ) -> anyhow::Result<(Option<u64>, Vec<(EventKey, Bytes)>)> {
+        // Both reads see the database as of the first.
+        let mut txn = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *txn)
+            .await?;
+        let Some(until) = events_until(&mut txn).await? else {
+            return Ok((None, Vec::new()));
+        };
+        let Some((block, index)) = start(from) else {
+            return Ok((Some(until), Vec::new()));
+        };
+        let events = sqlx::query(
+            "SELECT l1_block, log_index, event FROM membership_events
+             WHERE (l1_block, log_index) >= ($1, $2) AND l1_block <= $3
+             ORDER BY l1_block, log_index LIMIT $4",
+        )
+        .bind(block)
+        .bind(index)
+        // Every stored block fits a `BIGINT`.
+        .bind(i64::try_from(until.min(to)).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *txn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let key = (uint(row.get(0))?, uint(row.get(1))?);
+            Ok((key, Bytes::from(row.get::<Vec<u8>, _>(2))))
+        })
+        .collect::<anyhow::Result<_>>()?;
+        txn.commit().await?;
+        Ok((Some(until), events))
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> anyhow::Result<()> {
+        let mut txn = locked(&self.pool).await?;
+        for write in writes {
+            match write {
+                Write::Put(part, epoch, value) => put(&mut txn, part, epoch, &value).await?,
+                Write::Stake(epoch, stake) => {
+                    let stored = get(&mut txn, Part::Stake, epoch).await?;
+                    let value = Write::stake_value(epoch, stored.as_deref(), stake)?;
+                    put(&mut txn, Part::Stake, epoch, &value).await?;
+                },
+                Write::DrbInput(input) => {
+                    let epoch = EpochNumber::new(input.epoch);
+                    let stored = get(&mut txn, Part::DrbInput, epoch).await?;
+                    let value = Write::drb_input_value(stored.as_deref(), &input)?;
+                    put(&mut txn, Part::DrbInput, epoch, &value).await?;
+                },
+                Write::ForgetBefore(epoch) => {
+                    sqlx::query("DELETE FROM membership_epochs WHERE epoch < $1")
+                        .bind(int(*epoch)?)
+                        .execute(&mut *txn)
+                        .await?;
+                },
+                Write::Clear(part) => {
+                    sqlx::query("DELETE FROM membership_epochs WHERE part = $1")
+                        .bind(code(part))
+                        .execute(&mut *txn)
+                        .await?;
+                },
+                Write::Events { events, until } => {
+                    if events_until(&mut txn).await? > Some(until) {
+                        continue;
+                    }
+                    // One row per key: a statement may not update a row twice.
+                    let events: BTreeMap<_, _> = events.into_iter().collect();
+                    let events: Vec<_> = events.into_iter().collect();
+                    for chunk in events.chunks(EVENTS_PER_INSERT) {
+                        let mut blocks = Vec::with_capacity(chunk.len());
+                        let mut indices = Vec::with_capacity(chunk.len());
+                        let mut values = Vec::with_capacity(chunk.len());
+                        for ((block, index), event) in chunk {
+                            blocks.push(int(*block)?);
+                            indices.push(int(*index)?);
+                            values.push(event.as_ref());
+                        }
+                        sqlx::query(
+                            "INSERT INTO membership_events (l1_block, log_index, event)
+                             SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BYTEA[])
+                             ON CONFLICT (l1_block, log_index) DO UPDATE SET event = \
+                             excluded.event",
+                        )
+                        .bind(blocks)
+                        .bind(indices)
+                        .bind(values)
+                        .execute(&mut *txn)
+                        .await?;
+                    }
+                    sqlx::query(
+                        "INSERT INTO membership_meta (key, value) VALUES ($1, $2)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    )
+                    .bind(EVENTS_UNTIL)
+                    .bind(key::u64(until).as_slice())
+                    .execute(&mut *txn)
+                    .await?;
+                },
+                Write::ClearEvents => {
+                    sqlx::query("DELETE FROM membership_events")
+                        .execute(&mut *txn)
+                        .await?;
+                    sqlx::query("DELETE FROM membership_meta WHERE key = $1")
+                        .bind(EVENTS_UNTIL)
+                        .execute(&mut *txn)
+                        .await?;
+                },
+            }
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+}
+
+/// A transaction holding [`LOCK`] until it ends.
+async fn locked(pool: &PgPool) -> anyhow::Result<Transaction<'static, Pg>> {
+    let mut txn = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK)
+        .execute(&mut *txn)
+        .await?;
+    Ok(txn)
+}
+
+async fn get(
+    conn: &mut sqlx::PgConnection,
+    part: Part,
+    epoch: EpochNumber,
+) -> anyhow::Result<Option<Bytes>> {
+    // Every stored epoch fits a `BIGINT`.
+    let Ok(epoch) = i64::try_from(*epoch) else {
+        return Ok(None);
+    };
+    let row = sqlx::query("SELECT value FROM membership_epochs WHERE part = $1 AND epoch = $2")
+        .bind(code(part))
+        .bind(epoch)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.map(|row| Bytes::from(row.get::<Vec<u8>, _>(0))))
+}
+
+async fn put(
+    conn: &mut sqlx::PgConnection,
+    part: Part,
+    epoch: EpochNumber,
+    value: &[u8],
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO membership_epochs (part, epoch, value) VALUES ($1, $2, $3)
+         ON CONFLICT (part, epoch) DO UPDATE SET value = excluded.value",
+    )
+    .bind(code(part))
+    .bind(int(*epoch)?)
+    .bind(value)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The L1 block up to which every event is stored.
+async fn events_until(conn: &mut sqlx::PgConnection) -> anyhow::Result<Option<u64>> {
+    let row = sqlx::query("SELECT value FROM membership_meta WHERE key = $1")
+        .bind(EVENTS_UNTIL)
+        .fetch_optional(conn)
+        .await?;
+    row.map(|row| key::decode_u64(&row.get::<Vec<u8>, _>(0)).context("malformed event mark"))
+        .transpose()
+}
+
+/// The number that stands for `part` in `membership_epochs`. Stored: never change one.
+fn code(part: Part) -> i16 {
+    match part {
+        Part::Stake => 0,
+        Part::Validators => 1,
+        Part::DrbResult => 2,
+        Part::DrbInput => 3,
+        Part::Root => 4,
+    }
+}
+
+/// The latest epoch before `before` as a `BIGINT`, the latest of all without `before`; none
+/// before epoch 0. Every stored epoch fits a `BIGINT`, so a later one stands for all.
+fn last_before(before: Option<EpochNumber>) -> Option<i64> {
+    match before {
+        None => Some(i64::MAX),
+        Some(epoch) => epoch
+            .u64()
+            .checked_sub(1)
+            .map(|last| i64::try_from(last).unwrap_or(i64::MAX)),
+    }
+}
+
+/// The first event key that can be stored, as `BIGINT`s, at or after `from`; none if no stored
+/// key comes at or after it.
+fn start(from: EventKey) -> Option<(i64, i64)> {
+    let block = i64::try_from(from.0).ok()?;
+    match i64::try_from(from.1) {
+        Ok(index) => Some((block, index)),
+        Err(_) => Some((block.checked_add(1)?, 0)),
+    }
+}
+
+/// `n` as a `BIGINT`.
+fn int(n: u64) -> anyhow::Result<i64> {
+    i64::try_from(n).with_context(|| format!("{n} does not fit a BIGINT"))
+}
+
+/// A `BIGINT` this crate wrote from a `u64`.
+fn uint(n: i64) -> anyhow::Result<u64> {
+    u64::try_from(n).with_context(|| format!("negative value {n} in a membership table"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::MembershipStore;
+
+    /// A Postgres server of its own in a temporary directory, removed on drop.
+    struct TmpPostgres {
+        port: u16,
+        data_dir: PathBuf,
+        server: Child,
+    }
+
+    impl TmpPostgres {
+        async fn init() -> Self {
+            let port = test_utils::reserve_tcp_port().expect("a free port");
+            let data_dir = env::temp_dir().join(format!("membership-postgres-{port}"));
+            let _ = std::fs::remove_dir_all(&data_dir);
+            let initdb = Command::new("initdb")
+                .arg("-D")
+                .arg(&data_dir)
+                .args(["-U", "postgres", "--auth=trust"])
+                .output()
+                .expect("initdb runs; is Postgres installed?");
+            assert!(
+                initdb.status.success(),
+                "initdb: {}",
+                String::from_utf8_lossy(&initdb.stderr)
+            );
+            let server = Command::new("postgres")
+                .arg("-D")
+                .arg(&data_dir)
+                .args(["-p", &port.to_string(), "-h", "127.0.0.1", "-k"])
+                .arg(&data_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("postgres starts");
+            let db = Self {
+                port,
+                data_dir,
+                server,
+            };
+            for _ in 0..300 {
+                if PgPool::connect(&db.url()).await.is_ok() {
+                    return db;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("postgres did not start");
+        }
+
+        fn url(&self) -> String {
+            format!("postgres://postgres@127.0.0.1:{}/postgres", self.port)
+        }
+    }
+
+    impl Drop for TmpPostgres {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    /// A store in a new database `membership_{n}` of the server at `port`.
+    async fn fresh(port: u16, n: u32) -> MembershipStore {
+        let admin = PgPool::connect(&format!("postgres://postgres@127.0.0.1:{port}/postgres"))
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE DATABASE membership_{n}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let url = format!("postgres://postgres@127.0.0.1:{port}/membership_{n}");
+        MembershipStore::postgres(PgPool::connect(&url).await.unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn conforms() {
+        let db = TmpPostgres::init().await;
+        let mut n = 0;
+        crate::store::tests::conformance(|| {
+            n += 1;
+            fresh(db.port, n)
+        })
+        .await;
+    }
+
+    /// Opening the store again keeps what it holds, and events found up to an earlier block do
+    /// not move the mark of how far the events go back, though several processes write them.
+    #[tokio::test]
+    async fn reopening_keeps_the_tables() {
+        use espresso_types::traits::MembershipPersistence;
+
+        let db = TmpPostgres::init().await;
+        let first = MembershipStore::postgres(PgPool::connect(&db.url()).await.unwrap())
+            .await
+            .unwrap();
+        first
+            .store_stake(EpochNumber::new(3), Default::default(), None, None)
+            .await
+            .unwrap();
+        first.store_events(10, Vec::new()).await.unwrap();
+
+        let pool = PgPool::connect(&db.url()).await.unwrap();
+        let second = MembershipStore::postgres(pool.clone()).await.unwrap();
+        assert!(
+            second
+                .load_stake(EpochNumber::new(3))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        second.store_events(5, Vec::new()).await.unwrap();
+        assert_eq!(second.events((0, 0), 20, 10).await.unwrap().until, Some(10));
+    }
+
+    /// Postgres keeps every epoch: the API services hold the history.
+    #[tokio::test]
+    async fn keeps_every_epoch() {
+        let db = TmpPostgres::init().await;
+        let store = MembershipStore::postgres(PgPool::connect(&db.url()).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(store.retained, None);
+    }
+
+    /// Processes that start together on an empty database all create the tables, or find them.
+    #[tokio::test]
+    async fn processes_start_together() {
+        let db = TmpPostgres::init().await;
+        let mut started = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let url = db.url();
+            started.spawn(async move {
+                let pool = PgPool::connect(&url).await.unwrap();
+                Postgres::new(pool).await.map(|_| ())
+            });
+        }
+        while let Some(result) = started.join_next().await {
+            result.unwrap().unwrap();
+        }
+    }
+}
