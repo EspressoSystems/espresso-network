@@ -73,7 +73,7 @@ fn ops_apply_in_order<S: Store>(store: &S) {
 
 fn range_bounds<S: Store>(store: &S) {
     let t = table("t");
-    let keys: Vec<Bytes> = ["", "a", "a\0", "a\0\0", "b", "ba", "c"]
+    let keys: Vec<Bytes> = ["", "a", "a\0", "a\0\0", "b", "bz", "c"]
         .into_iter()
         .map(bytes)
         .collect();
@@ -216,7 +216,7 @@ fn sample_ranges() -> Vec<KeyRange> {
         KeyRange::all(),
         KeyRange::starting_at(k("a\0")),
         KeyRange::before(k("b")),
-        KeyRange::between(k("a"), k("ba")),
+        KeyRange::between(k("a"), k("bz")),
         KeyRange::new(Bound::Excluded(k("a")), Bound::Included(k("b"))),
         KeyRange::new(Bound::Excluded(k("a")), Bound::Excluded(k("a\0"))),
         KeyRange::between(k("c"), k("a")),
