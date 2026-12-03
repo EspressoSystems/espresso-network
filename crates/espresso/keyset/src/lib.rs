@@ -138,7 +138,12 @@ impl TryFrom<KeySetOptions> for KeySet {
             let index = opt.index.unwrap_or_default();
             if staking.is_none() {
                 let seed = blake3::derive_key("espresso staking key", &entropy);
-                staking = Some(BLSPubKey::generated_from_seed_indexed(seed, index).1);
+                staking = Some(
+                    BLSPubKey::generated_from_seed_indexed(seed, index)
+                        .1
+                        .bls()
+                        .clone(),
+                );
             }
             if state.is_none() {
                 let seed = blake3::derive_key("espresso state key", &entropy);

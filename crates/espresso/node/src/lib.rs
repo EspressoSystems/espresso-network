@@ -287,7 +287,7 @@ where
         ]);
 
     // Stick our public key in `metrics` so it is easily accessible via the status API.
-    let pub_key = BLSPubKey::from_private(&network_params.private_staking_key);
+    let pub_key = BLSPubKey::from(&network_params.private_staking_key);
     metrics
         .text_family("node".into(), vec!["key".into()])
         .create(vec![pub_key.to_string()]);
@@ -466,8 +466,8 @@ fn local_validator_config(
 ) -> ValidatorConfig<SeqTypes> {
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
-        public_key: BLSPubKey::from_private(&staking_key),
-        private_key: staking_key,
+        public_key: BLSPubKey::from(&staking_key),
+        private_key: staking_key.into(),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
