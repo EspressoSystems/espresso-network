@@ -207,8 +207,6 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) {
     if args.daemon {
         // Launching the prover service daemon
         let result = match contract_version {
-            1 => hotshot_state_prover::v1::service::run_prover_service(config, bind_version).await,
-            2 => hotshot_state_prover::v2::service::run_prover_service(config, bind_version).await,
             3 => hotshot_state_prover::v3::service::run_prover_service(config, bind_version).await,
             _ => {
                 tracing::error!("Unsupported contract version: {contract_version}");
@@ -221,8 +219,6 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) {
     } else {
         // Run light client state update once
         let result = match contract_version {
-            1 => hotshot_state_prover::v1::service::run_prover_once(config, bind_version).await,
-            2 => hotshot_state_prover::v2::service::run_prover_once(config, bind_version).await,
             3 => hotshot_state_prover::v3::service::run_prover_once(config, bind_version).await,
             _ => {
                 tracing::error!("Unsupported contract version: {contract_version}");
