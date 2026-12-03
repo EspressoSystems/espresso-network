@@ -108,6 +108,8 @@ pub enum Error {
         expected: &'static str,
         actual: String,
     },
+    #[error("the public half of an SLH-DSA secret key is not the one its secret half derives")]
+    PublicKeyMismatch,
     #[error("invalid SLH-DSA signature")]
     InvalidSignature,
     #[error("this build has no SLH-DSA implementation; it needs the `openssl` feature")]
@@ -225,6 +227,21 @@ impl<P: ParameterSet> SecretKey<P> {
         self.public
     }
 
+    /// Splits the FIPS 205 encoding of a key, trusting that its public half is its own.
+    fn from_bytes_unchecked(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != P::SECRET_KEY_LEN {
+            return Err(Error::SecretKeyLength {
+                expected: P::SECRET_KEY_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let (secret, public) = bytes.split_at(P::SECRET_KEY_LEN - P::PUBLIC_KEY_LEN);
+        Ok(Self {
+            secret: secret.into(),
+            public: public.try_into()?,
+        })
+    }
+
     /// The key as FIPS 205 encodes it.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::new([&*self.secret, self.public.as_bytes()].concat())
@@ -281,20 +298,20 @@ impl<P: ParameterSet> TryFrom<&[u8]> for SecretKey<P> {
 
     /// Parses a key as FIPS 205 encodes it.
     ///
-    /// The public half is not checked against the secret half. A key whose halves do not belong
-    /// together signs, but its signatures do not verify.
+    /// The encoding repeats the public key, which the first three parts already determine. A key
+    /// whose public half is another key's signs, but its signatures verify under neither, and
+    /// [`SecretKey::public_key`] names a key the node cannot sign for. The public half is
+    /// therefore derived again and compared, which costs one key generation.
+    ///
+    /// Without the `openssl` feature nothing can derive it, and the halves are not compared. Such
+    /// a build cannot sign either.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        if bytes.len() != P::SECRET_KEY_LEN {
-            return Err(Error::SecretKeyLength {
-                expected: P::SECRET_KEY_LEN,
-                actual: bytes.len(),
-            });
+        let key = Self::from_bytes_unchecked(bytes)?;
+        #[cfg(feature = "openssl")]
+        if Self::from_seed(&bytes[..P::SEED_LEN])?.public != key.public {
+            return Err(Error::PublicKeyMismatch);
         }
-        let (secret, public) = bytes.split_at(P::SECRET_KEY_LEN - P::PUBLIC_KEY_LEN);
-        Ok(Self {
-            secret: secret.into(),
-            public: public.try_into()?,
-        })
+        Ok(key)
     }
 }
 
@@ -460,6 +477,7 @@ mod tests {
         verify_rejects_other_key_message_or_signature,
         seed_determines_the_key,
         bytes_round_trip,
+        secret_key_with_another_public_half_is_rejected,
         wrong_lengths_are_rejected,
         serde_round_trips_under_tags,
         light_client_fields_are_a_key_digest_and_two_zeros,
@@ -579,6 +597,30 @@ mod tests {
         let parsed_signature = Signature::<P>::try_from(signature.as_bytes()).unwrap();
         assert_eq!(parsed_signature, signature);
         public_key.verify(MESSAGE, &parsed_signature).unwrap();
+    }
+
+    /// A secret key encodes `SK.seed`, `SK.prf`, `PK.seed` and `PK.root`. The root follows from
+    /// the other three, so a key with any other root is not a key.
+    fn secret_key_with_another_public_half_is_rejected<P: ParameterSet>() {
+        let key = seeded::<P>(1);
+        let other = seeded::<P>(2);
+
+        let mut another_root = key.to_bytes().to_vec();
+        another_root[3 * P::N..].copy_from_slice(&other.to_bytes()[3 * P::N..]);
+        let mut another_public_key = key.to_bytes().to_vec();
+        another_public_key[2 * P::N..].copy_from_slice(other.public_key().as_bytes());
+        let mut another_secret = other.to_bytes().to_vec();
+        another_secret[2 * P::N..].copy_from_slice(key.public_key().as_bytes());
+
+        for bytes in [another_root, another_public_key, another_secret] {
+            let result = SecretKey::<P>::try_from(bytes.as_slice());
+            assert!(
+                matches!(result, Err(Error::PublicKeyMismatch)),
+                "{result:?}"
+            );
+            let tagged = TaggedBase64::new(P::SECRET_KEY_TAG, &bytes).unwrap();
+            assert!(SecretKey::<P>::try_from(&tagged).is_err());
+        }
     }
 
     fn wrong_lengths_are_rejected<P: ParameterSet>() {

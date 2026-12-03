@@ -46,7 +46,8 @@ pub(super) fn verify<P: ParameterSet>(
 
 fn secret_key<P: ParameterSet>(key: &PKey<Private>) -> Result<SecretKey<P>, Error> {
     let bytes = zeroize::Zeroizing::new(key.raw_private_key()?);
-    bytes.as_slice().try_into()
+    // OpenSSL has just derived the public half.
+    SecretKey::from_bytes_unchecked(&bytes)
 }
 
 /// The calls that the `openssl` crate has no safe form of for SLH-DSA.
