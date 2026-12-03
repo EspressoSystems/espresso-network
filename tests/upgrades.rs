@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use espresso_node::Genesis;
+use espresso_genesis::Genesis;
 use espresso_types::UpgradeMode;
 use futures::{StreamExt, future::join_all};
 use hotshot_types::{traits::block_contents::BlockHeader, utils::epoch_from_block_number};
