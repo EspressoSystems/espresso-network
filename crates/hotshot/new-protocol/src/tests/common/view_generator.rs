@@ -108,8 +108,7 @@ impl TestViewGenerator {
     async fn view_after(&self, last: &GeneratedView) -> GeneratedView {
         let view_number = last.view_number + 1;
         let membership = self.epoch_membership();
-        let (last_private_key, last_public_key) =
-            self.leader_key_pair(&membership, last.view_number);
+        let (last_private_key, _) = self.leader_key_pair(&membership, last.view_number);
         let justify_qc = build_cert::<
             TestTypes,
             QuorumData2<TestTypes>,
@@ -123,7 +122,6 @@ impl TestViewGenerator {
             },
             &membership,
             last.view_number,
-            &last_public_key,
             &last_private_key,
             &self.upgrade_lock,
         );

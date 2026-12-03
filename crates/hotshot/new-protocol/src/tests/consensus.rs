@@ -1101,7 +1101,7 @@ fn test_quorum_data_well_formedness() {
 /// of one view while its signers attested to another.
 #[test]
 fn test_timeout_vote_naming_another_view_is_not_well_formed() {
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let view = ViewNumber::new(3);
     let epoch = EpochNumber::genesis();
 
@@ -1113,7 +1113,6 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
                     epoch: Some(epoch),
                 },
                 view,
-                &public_key,
                 &test_signer(&private_key),
                 &test_upgrade_lock::<TestTypes>(),
             )
@@ -1127,7 +1126,6 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
             view,
             epoch,
             None,
-            &public_key,
             &test_signer(&private_key),
             &test_timeout_epoch_lock::<TestTypes>(),
         )
@@ -1529,14 +1527,13 @@ async fn test_two_epochs_at_one_view_draw_one_vote2() {
     let membership = mock_membership()
         .membership_for_epoch(later.epoch)
         .expect("the next epoch resolves");
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let later_cert1 = build_cert1(
         proposal_commitment(&later),
         later.epoch,
         BlockHeader::<TestTypes>::block_number(&later.block_header),
         &membership,
         at.view_number,
-        &public_key,
         &private_key,
     );
 
@@ -1746,14 +1743,13 @@ async fn test_cert2_of_another_block_number_decides_nothing() {
     let membership = mock_membership()
         .membership_for_epoch(view.epoch_number)
         .unwrap();
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let misnumbered = build_cert2(
         proposal_commitment(&view.proposal.data),
         view.epoch_number,
         block + 1,
         &membership,
         view.view_number,
-        &public_key,
         &private_key,
     );
     harness

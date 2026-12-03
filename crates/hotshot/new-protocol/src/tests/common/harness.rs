@@ -120,7 +120,6 @@ impl TestHarness {
 
         let consensus = Consensus::new(
             membership.clone(),
-            public_key,
             Signer::new(private_key.clone(), membership.clone()),
             state_private_key,
             10,
@@ -183,7 +182,6 @@ impl TestHarness {
         let vid_disperse_task = VidDisperser::new(
             membership.clone(),
             network.sender().clone(),
-            public_key,
             Signer::new(private_key.clone(), membership.clone()),
         );
 
@@ -207,7 +205,6 @@ impl TestHarness {
             .upgrade_protocol(UpgradeProtocol::new(
                 UpgradeConfig::default(),
                 upgrade_lock.clone(),
-                public_key,
                 Signer::new(private_key.clone(), membership.clone()),
             ))
             .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
@@ -226,7 +223,6 @@ impl TestHarness {
             .outbox(Outbox::new())
             .external_tx(mpsc::unbounded_channel().0)
             .timer(Timer::new(timer_duration, ViewNumber::genesis() + 1))
-            .public_key(public_key)
             .node_id(KeyPrefix::from(&public_key))
             .build();
         Self {
