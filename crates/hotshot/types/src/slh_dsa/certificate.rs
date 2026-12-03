@@ -405,6 +405,31 @@ mod tests {
         );
     }
 
+    /// A certificate with fewer signer bits than the stake table has entries. Its signers hold
+    /// the threshold in both tables, so the length is what is rejected.
+    #[test]
+    fn check_rejects_a_longer_stake_table() {
+        let table = Table::new();
+        let shorter = CertificateParams {
+            entries: &table.entries[..3],
+            threshold: U256::from(12),
+        };
+        let certificate = Certificate::assemble(&shorter, &table.sign(&[1, 2])).unwrap();
+        certificate.check(&shorter, MESSAGE).unwrap();
+
+        let result = certificate.check(&table.params(12), MESSAGE);
+        assert!(
+            matches!(
+                result,
+                Err(CertificateError::SignerBits {
+                    bits: 3,
+                    entries: 4
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn serde_round_trips() {
         let table = Table::new();

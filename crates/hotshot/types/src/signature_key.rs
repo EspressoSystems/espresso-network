@@ -452,6 +452,25 @@ mod tests {
         assert!(BLSPubKey::assemble(&no_threshold, &one_signer).is_ok());
     }
 
+    /// A certificate has one signer bit for each entry of its stake table. Its signers hold the
+    /// threshold in every table here, so the length is what is rejected.
+    #[test]
+    fn test_check_rejects_a_stake_table_of_another_length() {
+        let (keys, entries) = committee_of_three();
+        let qc_pp = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+        let qc = BLSPubKey::assemble(&qc_pp, &signatures(&keys, &[0, 1])).unwrap();
+        BLSPubKey::check(&qc_pp, &MSG, &qc).unwrap();
+
+        let shorter = BLSPubKey::public_parameter(&entries[..2], U256::from(2u8));
+        assert!(BLSPubKey::check(&shorter, &MSG, &qc).is_err());
+
+        let (fourth, _) = BLSPubKey::generated_from_seed_indexed([0; 32], 3);
+        let mut longer = entries.clone();
+        longer.push(fourth.stake_table_entry(U256::from(1u8)));
+        let longer = BLSPubKey::public_parameter(&longer, U256::from(2u8));
+        assert!(BLSPubKey::check(&longer, &MSG, &qc).is_err());
+    }
+
     const MSG: [u8; 32] = [55; 32];
 
     /// The private keys and unit-stake entries of three members, in stake table order.
