@@ -480,9 +480,8 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::marker::PhantomData;
+    use std::{collections::BTreeMap, marker::PhantomData};
 
-    use bitvec::vec::BitVec;
     use committable::Commitment;
     use espresso_types::PrivKey;
     use hotshot_query_service_types::availability::LeafQueryData;
@@ -706,12 +705,9 @@ mod test {
         let sigs = keys
             .iter()
             .map(|key| PubKey::sign(key, msg, SchemeId::Bls).unwrap())
-            .collect::<Vec<_>>();
-        PubKey::assemble(
-            &pp,
-            &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
-            &sigs,
-        )
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        PubKey::assemble(&pp, &sigs).unwrap()
     }
 
     fn boundary_signed_qc(

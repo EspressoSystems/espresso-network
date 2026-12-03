@@ -10,6 +10,7 @@
 #![forbid(clippy::little_endian_bytes)]
 
 use std::{
+    collections::BTreeMap,
     fmt::{Debug, Display},
     hash::Hash,
 };
@@ -215,12 +216,22 @@ pub trait SignatureKey:
     /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
-    /// assemble the signature from the partial signature and the indication of signers in `BitVec`
+    /// Assemble a certificate from `signatures`, each under its signer's index in the stake
+    /// table of `real_qc_pp`.
+    ///
+    /// A scheme that does not aggregate lists its signatures in index order, and a verifier
+    /// pairs each one with the key at its index. Taking them by index leaves no order for a
+    /// caller to get wrong.
+    ///
+    /// # Errors
+    /// Every implementation returns an error if an index is outside the stake table, or if the
+    /// stake of the signers is below the threshold of `real_qc_pp`. Signers that are not a
+    /// quorum on their own, as one group of a `TimeoutCertificate3` is, are assembled with
+    /// parameters built for a zero threshold.
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
-        signers: &BitSlice,
-        sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType;
+        signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
+    ) -> Result<Self::QcType, SignatureError>;
 
     /// generates the genesis public key. Meant to be dummy/filler
     #[must_use]
