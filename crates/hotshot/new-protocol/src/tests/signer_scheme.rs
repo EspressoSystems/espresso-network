@@ -226,6 +226,50 @@ async fn sign_for_no_epoch_uses_the_scheme_of_the_genesis_stake_table() {
     }
 }
 
+/// With a genesis stake table that holds no keys, a message of no epoch signs
+/// with BLS, and the id for no epoch is the BLS key of the private key.
+#[tokio::test]
+async fn sign_and_id_for_no_epoch_use_bls_when_the_genesis_stake_table_is_empty() {
+    for first_epoch in [EpochNumber::genesis(), EpochNumber::new(5)] {
+        let membership =
+            TestMembership::new(vec![], vec![], key_pair(0).0, EPOCH_HEIGHT, first_epoch);
+        let memberships = Memberships::new(membership);
+        let genesis = memberships.coordinator.membership().genesis_stake_tables();
+        assert_eq!(genesis.stake_table().len(), 0, "setup: no genesis keys");
+
+        for i in SIGNERS {
+            let (public_key, private_key) = key_pair(i);
+            let signer = Signer::new(private_key.clone(), memberships.coordinator.clone());
+
+            for data in [DATA, &[][..]] {
+                let signature = signer.sign(None, data).unwrap_or_else(|err| {
+                    panic!("first epoch {first_epoch}, key {i}: the signer signs: {err}")
+                });
+
+                assert_eq!(
+                    signature,
+                    BLSPubKey::sign(&private_key, data, SchemeId::Bls).expect("the key signs"),
+                    "first epoch {first_epoch}, key {i}, data {data:?}"
+                );
+                assert!(
+                    signer.id(None).validate(&signature, data),
+                    "first epoch {first_epoch}, key {i}, data {data:?}"
+                );
+            }
+            assert_eq!(
+                *signer.id(None),
+                BLSPubKey::from_private(&private_key),
+                "first epoch {first_epoch}, key {i}: the BLS key of the private key"
+            );
+            assert_eq!(
+                *signer.id(None),
+                public_key,
+                "first epoch {first_epoch}, key {i}"
+            );
+        }
+    }
+}
+
 /// The error of an epoch whose stake table is not in memory names the epoch,
 /// and it is a `std::error::Error` that can cross threads.
 #[tokio::test]
