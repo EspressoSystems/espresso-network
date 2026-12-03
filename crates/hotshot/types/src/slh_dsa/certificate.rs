@@ -69,7 +69,7 @@ pub enum CertificateError {
 
 impl<P: ParameterSet> Certificate<P> {
     /// The tag of a certificate's signatures in their [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_QC";
+    pub const TAG: &'static str = P::CERTIFICATE_TAG;
 
     /// Builds a certificate from `signatures`, each under its signer's index in the stake table
     /// of `params`.
@@ -252,13 +252,14 @@ mod tests {
     use super::*;
     use crate::{
         signature_key::{BLSPubKey, BLSSignature},
-        slh_dsa::{SecretKey, Sha2_128f, Sha2_256f},
+        slh_dsa::{SecretKey, Sha2_128f, Sha2_256f, Shake128f},
         traits::signature_key::SignatureKey,
     };
 
     /// A fast parameter set: the certificate logic does not depend on the set.
     type P = Sha2_128f;
 
+    const TAG: &str = Certificate::<P>::TAG;
     const MESSAGE: &[u8] = b"slh-dsa certificate test message";
     const STAKES: [u8; 4] = [3, 5, 7, 2];
 
@@ -293,7 +294,7 @@ mod tests {
         let signatures = table.sign(&[1, 2]);
         let swapped = [signatures[&2].as_bytes(), signatures[&1].as_bytes()].concat();
         let certificate =
-            Certificate::<P>::try_from(pair("SLH_DSA_QC", &swapped, bits![0, 1, 1, 0])).unwrap();
+            Certificate::<P>::try_from(pair(TAG, &swapped, bits![0, 1, 1, 0])).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
@@ -428,9 +429,9 @@ mod tests {
     #[test]
     fn serializes_as_a_tagged_pair_of_signatures_and_signers() {
         let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
-        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+        let pair = pair(TAG, &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
 
-        assert_eq!(Certificate::<P>::TAG, "SLH_DSA_QC");
+        assert_eq!(TAG, "SLH_DSA_SHA2_128F_QC");
         assert_eq!(<(TaggedBase64, BitVec)>::from(&certificate), pair);
         assert_eq!(Certificate::try_from(pair.clone()).unwrap(), certificate);
         assert_eq!(
@@ -446,17 +447,32 @@ mod tests {
     #[test]
     fn deserialize_rejects_another_tag() {
         let error = rejection(pair(
-            "SLH_DSA_SIG",
+            Signature::<P>::TAG,
             &filler_bytes(&[1, 2]),
             bits![0, 1, 1, 0],
         ));
         assert!(
             matches!(
                 &error,
-                CertificateError::Tag(Error::Tag { expected: "SLH_DSA_QC", actual })
-                    if actual == "SLH_DSA_SIG"
+                CertificateError::Tag(Error::Tag { expected: TAG, actual })
+                    if actual == Signature::<P>::TAG
             ),
             "{error:?}"
+        );
+    }
+
+    /// SHA2-128f and SHAKE-128f signatures have one length, so only the tag tells their
+    /// certificates apart.
+    #[test]
+    fn deserialize_rejects_a_certificate_of_another_parameter_set() {
+        let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+        assert_eq!(P::SIGNATURE_LEN, Shake128f::SIGNATURE_LEN);
+
+        let bytes = bincode::serialize(&certificate).unwrap();
+        let error = bincode::deserialize::<Certificate<Shake128f>>(&bytes).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected the tag SLH_DSA_SHAKE_128F_QC, got SLH_DSA_SHA2_128F_QC"
         );
     }
 
@@ -466,7 +482,7 @@ mod tests {
 
         for len in [whole.len() - 1, whole.len() + 1, 1] {
             let bytes: Vec<u8> = whole.iter().copied().cycle().take(len).collect();
-            let error = rejection(pair("SLH_DSA_QC", &bytes, bits![0, 1, 1, 0]));
+            let error = rejection(pair(TAG, &bytes, bits![0, 1, 1, 0]));
             assert!(
                 matches!(error, CertificateError::SignaturesLength { bytes, signature_len }
                     if bytes == len && signature_len == P::SIGNATURE_LEN),
@@ -480,7 +496,7 @@ mod tests {
     #[test]
     fn deserialize_rejects_a_wrong_signature_count() {
         for fills in [&[][..], &[1], &[1, 2, 3]] {
-            let error = rejection(pair("SLH_DSA_QC", &filler_bytes(fills), bits![0, 1, 1, 0]));
+            let error = rejection(pair(TAG, &filler_bytes(fills), bits![0, 1, 1, 0]));
             assert!(
                 matches!(error, CertificateError::SignatureCount { signatures, signers: 2 }
                     if signatures == fills.len()),
@@ -489,7 +505,7 @@ mod tests {
         }
 
         // The same encoding with the right count decodes, so the count is what is rejected.
-        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+        let pair = pair(TAG, &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
         let bytes = bincode::serialize(&pair).unwrap();
         assert!(bincode::deserialize::<Certificate<P>>(&bytes).is_ok());
     }
@@ -511,7 +527,7 @@ mod tests {
         let error = bincode::deserialize::<Certificate<P>>(&bytes).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "expected the tag SLH_DSA_QC, got BLS_SIG"
+            "expected the tag SLH_DSA_SHA2_128F_QC, got BLS_SIG"
         );
 
         let bytes = bincode::serialize(&slh_dsa).unwrap();
@@ -581,7 +597,7 @@ mod tests {
         let mut signatures = filler_bytes(&[1, 2]);
         *signatures.last_mut().unwrap() ^= 0x01;
         let one_byte_off =
-            Certificate::<P>::try_from(pair("SLH_DSA_QC", &signatures, bits![0, 1, 1, 0])).unwrap();
+            Certificate::<P>::try_from(pair(TAG, &signatures, bits![0, 1, 1, 0])).unwrap();
         assert_ne!(one_byte_off.commitment_bytes(), bytes);
 
         let swapped = filler_certificate(bits![0, 1, 1, 0], &[2, 1]);
