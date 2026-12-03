@@ -1718,7 +1718,7 @@
 <a href=#1718 id=1718 data-nosnippet>1718</a>            };
 <a href=#1719 id=1719 data-nosnippet>1719</a>            <span class="kw">let </span>vote = SimpleVote::create_signed_vote(data, view, <span class="kw-2">&amp;</span>test_signer(<span class="kw-2">&amp;</span>priv_key), lock)
 <a href=#1720 id=1720 data-nosnippet>1720</a>                .expect(<span class="string">"failed to sign quorum vote"</span>);
-<a href=#1721 id=1721 data-nosnippet>1721</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(cert) = accumulator.accumulate(<span class="kw-2">&amp;</span>vote, membership.clone()) {
+<a href=#1721 id=1721 data-nosnippet>1721</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="prelude-val">Ok</span>(cert)) = accumulator.accumulate(<span class="kw-2">&amp;</span>vote, membership.clone()) {
 <a href=#1722 id=1722 data-nosnippet>1722</a>                <span class="kw">return </span>cert;
 <a href=#1723 id=1723 data-nosnippet>1723</a>            }
 <a href=#1724 id=1724 data-nosnippet>1724</a>        }
@@ -2126,7 +2126,7 @@
 <a href=#2126 id=2126 data-nosnippet>2126</a>            };
 <a href=#2127 id=2127 data-nosnippet>2127</a>            <span class="kw">let </span>vote = SimpleVote::create_signed_vote(data, view, <span class="kw-2">&amp;</span>test_signer(<span class="kw-2">&amp;</span>priv_key), lock)
 <a href=#2128 id=2128 data-nosnippet>2128</a>                .expect(<span class="string">"failed to sign timeout vote"</span>);
-<a href=#2129 id=2129 data-nosnippet>2129</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(cert) = accumulator.accumulate(<span class="kw-2">&amp;</span>vote, membership.clone()) {
+<a href=#2129 id=2129 data-nosnippet>2129</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="prelude-val">Ok</span>(cert)) = accumulator.accumulate(<span class="kw-2">&amp;</span>vote, membership.clone()) {
 <a href=#2130 id=2130 data-nosnippet>2130</a>                <span class="kw">return </span>cert;
 <a href=#2131 id=2131 data-nosnippet>2131</a>            }
 <a href=#2132 id=2132 data-nosnippet>2132</a>        }
