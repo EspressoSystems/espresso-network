@@ -19,7 +19,6 @@ use std::{
     sync::Arc,
 };
 
-use bitvec::bitvec;
 use committable::{Commitment, Committable};
 use futures::future::BoxFuture;
 use hotshot_example_types::{
@@ -404,16 +403,13 @@ impl World {
         let view = ViewNumber::new(view);
         let upgrade_lock = test_upgrade_lock::<TestTypes>();
         let entries = StakeTableEntries::<TestTypes>::from(C::stake_table(&membership)).0;
-        let signatures: Vec<_> = entries
+        let signatures: BTreeMap<_, _> = entries
             .iter()
             .map(|e| self.vote(data.clone(), view, &e.public_key(), &upgrade_lock))
+            .enumerate()
             .collect();
         let params = BLSPubKey::public_parameter(&entries, C::threshold(&membership));
-        let signature = BLSPubKey::assemble(
-            &params,
-            bitvec![1; entries.len()].as_bitslice(),
-            &signatures,
-        );
+        let signature = BLSPubKey::assemble(&params, &signatures).unwrap();
         let commitment = VersionedVoteData::new(data.clone(), view, &upgrade_lock)
             .expect("versioned vote data")
             .commit();

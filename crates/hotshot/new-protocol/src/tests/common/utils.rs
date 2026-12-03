@@ -1933,7 +1933,6 @@ where
     DATA: hotshot_types::simple_vote::Voteable<TestTypes> + 'static,
     CERT: hotshot_types::vote::Certificate<TestTypes, DATA, Voteable = DATA>,
 {
-    use bitvec::bitvec;
     use hotshot_types::{simple_vote::VersionedVoteData, stake_table::StakeTableEntries};
 
     let upgrade_lock = test_upgrade_lock::<TestTypes>();
@@ -1947,15 +1946,13 @@ where
     );
     let qc_pp = <BLSPubKey as SignatureKey>::public_parameter(&entries, threshold);
 
-    let mut signer_bits = bitvec![0; stake_table.len()];
-    let mut signatures = Vec::new();
-    for (node, signature) in shares {
-        signer_bits.set(*node as usize, true);
-        signatures.push(signature.clone());
-    }
+    let signatures: BTreeMap<_, _> = shares
+        .iter()
+        .map(|(node, signature)| (*node as usize, signature.clone()))
+        .collect();
 
-    let assembled =
-        <BLSPubKey as SignatureKey>::assemble(&qc_pp, signer_bits.as_bitslice(), &signatures[..]);
+    let assembled = <BLSPubKey as SignatureKey>::assemble(&qc_pp, &signatures)
+        .expect("the signers are members and reach the threshold");
     let vote_commitment = VersionedVoteData::new(data.clone(), view_number, &upgrade_lock)
         .expect("versioned vote data")
         .commit();

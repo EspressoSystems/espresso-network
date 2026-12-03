@@ -1718,7 +1718,7 @@ mod tests {
             };
             let vote = SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), lock)
                 .expect("failed to sign quorum vote");
-            if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
+            if let Some(Ok(cert)) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
         }
@@ -2126,7 +2126,7 @@ mod tests {
             };
             let vote = SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), lock)
                 .expect("failed to sign timeout vote");
-            if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
+            if let Some(Ok(cert)) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
         }

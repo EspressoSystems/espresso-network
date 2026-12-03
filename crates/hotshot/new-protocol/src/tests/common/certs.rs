@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use bitvec::bitvec;
 use committable::Committable;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
@@ -82,11 +81,9 @@ fn build_assembled_sig<
             CERT::threshold(epoch_membership),
         );
 
-    let total_nodes = stake_table.len();
-    let signers = bitvec![1; total_nodes];
-    let mut sig_lists = Vec::new();
+    let mut signatures = BTreeMap::new();
 
-    for node_id in 0..total_nodes {
+    for node_id in 0..stake_table.len() {
         let (private_key_i, _) = key_pair_for_id::<TYPES>(node_id.try_into().unwrap());
         let vote: SimpleVote<TYPES, DATAType> = SimpleVote::<TYPES, DATAType>::create_signed_vote(
             data.clone(),
@@ -97,14 +94,10 @@ fn build_assembled_sig<
         .expect("Failed to sign data!");
         let original_signature: <TYPES::SignatureKey as SignatureKey>::PureAssembledSignatureType =
             vote.signature();
-        sig_lists.push(original_signature);
+        signatures.insert(node_id, original_signature);
     }
 
-    <TYPES::SignatureKey as SignatureKey>::assemble(
-        &real_qc_pp,
-        signers.as_bitslice(),
-        &sig_lists[..],
-    )
+    <TYPES::SignatureKey as SignatureKey>::assemble(&real_qc_pp, &signatures).unwrap()
 }
 
 fn key_pair_for_id<TYPES: NodeType>(

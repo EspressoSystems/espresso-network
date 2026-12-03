@@ -20,10 +20,9 @@
 //! If this test is failing and you did not intend to change the consensus API, figure out what
 //! code changed caused the serialization change and revert it.
 
-use std::{fmt::Debug, path::Path, slice};
+use std::{collections::BTreeMap, fmt::Debug, path::Path, slice};
 
 use alloy::primitives::U256;
-use bitvec::bitvec;
 use committable::Committable;
 use espresso_types::{
     EpochCommittees, Leaf, Leaf2, NewProposal, NodeState, Payload, PubKey, SeqTypes, Transaction,
@@ -415,8 +414,8 @@ fn assemble_qc_signature(
     let partial = PubKey::sign(priv_key, commitment).unwrap();
     let stake_entries = vec![signer.stake_table_entry(U256::from(1))];
     let params = <PubKey as SignatureKey>::public_parameter(&stake_entries, U256::from(1));
-    let signers = bitvec![1; stake_entries.len()];
-    <PubKey as SignatureKey>::assemble(&params, signers.as_bitslice(), &[partial])
+    let signatures = BTreeMap::from([(0, partial)]);
+    <PubKey as SignatureKey>::assemble(&params, &signatures).unwrap()
 }
 
 /// One instance of every new protocol message variant.
