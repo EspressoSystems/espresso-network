@@ -13,8 +13,7 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 /// 1. `registerValidatorV4`, which registers a validator without a BLS key. It takes an SLH-DSA
 ///    key and its proof of possession instead, and emits `ValidatorRegisteredV4`.
 /// 2. `updateSlhDsaKey`, which sets or replaces the SLH-DSA key of an active validator.
-/// 3. `updateStateKey`, which rotates the Schnorr key alone.
-/// 4. `updateConsensusKeysV4`, which rotates the Schnorr key and the SLH-DSA key in one call.
+/// 3. `updateConsensusKeysV4`, which rotates the Schnorr key and the SLH-DSA key in one call.
 ///
 /// @dev The contract checks only the lengths of the SLH-DSA key and its proof. Nodes verify the
 /// proof, because SLH-DSA verification costs too much gas on L1. SLH-DSA keys are unique, like
@@ -57,7 +56,7 @@ contract StakeTableV4 is StakeTableV3 {
     /// @param slhDsaSig The SLH-DSA signature over the validator address (proof of possession)
     event SlhDsaKeyUpdated(address indexed validator, bytes slhDsaVK, bytes slhDsaSig);
 
-    /// @notice A validator rotated its Schnorr key alone
+    /// @notice A validator rotated its Schnorr key, through `updateConsensusKeysV4`
     /// @param validator The address of the validator
     /// @param schnorrVK The new Schnorr verification key
     /// @param schnorrSig The Schnorr signature that authenticates the new key, checked by nodes
@@ -176,24 +175,6 @@ contract StakeTableV4 is StakeTableV3 {
         slhDsaKeys[keccak256(slhDsaVK)] = true;
 
         emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
-    }
-
-    /// @notice Rotate the Schnorr key of an active validator alone. The key must be new.
-    /// @param schnorrVK The new Schnorr verification key
-    /// @param schnorrSig The Schnorr signature that authenticates the new key, checked by nodes
-    function updateStateKey(EdOnBN254.EdOnBN254Point memory schnorrVK, bytes memory schnorrSig)
-        external
-        virtual
-        whenNotPaused
-    {
-        ensureValidatorActive(msg.sender);
-        ensureNonZeroSchnorrKey(schnorrVK);
-        ensureNewSchnorrKey(schnorrVK);
-        require(schnorrSig.length == 64, InvalidSchnorrSig());
-
-        schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
-
-        emit StateKeyUpdated(msg.sender, schnorrVK, schnorrSig);
     }
 
     /// @notice Rotate the Schnorr key and the SLH-DSA key of an active validator in one call
