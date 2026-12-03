@@ -23,6 +23,9 @@ pub const LARGE_BLOCK_VERSION: Version = TIMEOUT_EPOCH_VERSION;
 // The stake table's canonical order also ships in that upgrade: from it on, equal stakes are
 // ranked by account address and the active validators are listed by address.
 pub const CANONICAL_STAKE_TABLE_ORDER_VERSION: Version = TIMEOUT_EPOCH_VERSION;
+// The signing version: an epoch whose active set is selected at a root header of this version or
+// later signs with SLH-DSA. It stays above `MAX_SUPPORTED_VERSION` until the switch is complete.
+pub const SLH_DSA_VERSION: Version = version(0, 8);
 pub const MAX_SUPPORTED_VERSION: Version = TIMEOUT_EPOCH_VERSION;
 
 // Known upgrade hashes:
