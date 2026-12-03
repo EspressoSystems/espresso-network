@@ -85,17 +85,30 @@ impl SignatureKey for BLSPubKey {
     fn sign(
         sk: &Self::PrivateKey,
         data: &[u8],
+        scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
-            &(),
-            sk,
-            data,
-            &mut rand::thread_rng(),
-        )
+        match scheme {
+            SchemeId::Bls => BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
+                &(),
+                sk,
+                data,
+                &mut rand::thread_rng(),
+            ),
+            SchemeId::SlhDsa => Err(SignatureError::ParameterError(
+                "a BLS private key holds no SLH-DSA secret".to_string(),
+            )),
+        }
     }
 
     fn from_private(private_key: &Self::PrivateKey) -> Self {
         BLSPubKey::from(private_key)
+    }
+
+    fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self> {
+        match scheme {
+            SchemeId::Bls => Some(Self::from_private(private_key)),
+            SchemeId::SlhDsa => None,
+        }
     }
 
     fn to_bytes(&self) -> Vec<u8> {

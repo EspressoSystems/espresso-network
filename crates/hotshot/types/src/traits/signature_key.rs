@@ -146,16 +146,21 @@ pub trait SignatureKey:
     /// The signature scheme this key verifies.
     fn scheme(&self) -> SchemeId;
 
-    /// Produce a signature
+    /// Sign `data` with the secret of `scheme` in `private_key`.
     /// # Errors
-    /// If unable to sign the data with the key
+    /// If `private_key` holds no secret of `scheme`, or cannot sign the data.
     fn sign(
         private_key: &Self::PrivateKey,
         data: &[u8],
+        scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
     /// Produce a public key from a private key
     fn from_private(private_key: &Self::PrivateKey) -> Self;
+
+    /// The public key of `scheme` for `private_key`, or `None` if the private key
+    /// holds no secret of that scheme.
+    fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self>;
     /// Serialize a public key to bytes
     fn to_bytes(&self) -> Vec<u8>;
     /// Deserialize a public key from bytes

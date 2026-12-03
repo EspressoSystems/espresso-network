@@ -114,9 +114,10 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
         ]
         .concat();
 
-        // Sign the actual request content (+ a namespace) with the private key
-        let signature =
-            K::sign(private_key, &content_to_sign).with_context(|| "failed to sign message")?;
+        // Sign the actual request content (+ a namespace) with the private key, in
+        // the scheme of the public key that the responder checks it with
+        let signature = K::sign(private_key, &content_to_sign, public_key.scheme())
+            .with_context(|| "failed to sign message")?;
 
         // Return the newly signed request message
         Ok(RequestMessage {
