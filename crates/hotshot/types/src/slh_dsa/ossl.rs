@@ -5,7 +5,7 @@ use openssl::{
     pkey::{PKey, Private},
 };
 
-use super::{Error, ParameterSet, PublicKey, SecretKey, Signature};
+use super::{Context, Error, ParameterSet, PublicKey, SecretKey, Signature};
 
 /// A new key: random, or the one `seed` determines.
 pub(super) fn generate<P: ParameterSet>(seed: Option<&[u8]>) -> Result<SecretKey<P>, Error> {
@@ -15,12 +15,13 @@ pub(super) fn generate<P: ParameterSet>(seed: Option<&[u8]>) -> Result<SecretKey
 
 pub(super) fn sign<P: ParameterSet>(
     key: &SecretKey<P>,
+    context: Context<'_>,
     message: &[u8],
 ) -> Result<Signature<P>, Error> {
     let key = ffi::private_key(P::NAME, &key.to_bytes())?;
     let mut ctx = MdCtx::new()?;
     // SLH-DSA hashes the message itself, so no digest is named.
-    ctx.digest_sign_init(None, &key)?;
+    ffi::set_context_string(ctx.digest_sign_init(None, &key)?, context)?;
     let mut signature = vec![0; P::SIGNATURE_LEN];
     let len = ctx.digest_sign(message, Some(&mut signature))?;
     signature.truncate(len);
@@ -29,12 +30,13 @@ pub(super) fn sign<P: ParameterSet>(
 
 pub(super) fn verify<P: ParameterSet>(
     key: &PublicKey<P>,
+    context: Context<'_>,
     message: &[u8],
     signature: &Signature<P>,
 ) -> Result<(), Error> {
     let key = ffi::public_key(P::NAME, key.as_bytes())?;
     let mut ctx = MdCtx::new()?;
-    ctx.digest_verify_init(None, &key)?;
+    ffi::set_context_string(ctx.digest_verify_init(None, &key)?, context)?;
     // OpenSSL reports a signature that does not verify as an error, not as `false`.
     match ctx.digest_verify(message, signature.as_bytes()) {
         Ok(true) => Ok(()),
@@ -44,7 +46,8 @@ pub(super) fn verify<P: ParameterSet>(
 
 fn secret_key<P: ParameterSet>(key: &PKey<Private>) -> Result<SecretKey<P>, Error> {
     let bytes = zeroize::Zeroizing::new(key.raw_private_key()?);
-    bytes.as_slice().try_into()
+    // OpenSSL has just derived the public half.
+    SecretKey::from_bytes_unchecked(&bytes)
 }
 
 /// The calls that the `openssl` crate has no safe form of for SLH-DSA.
@@ -55,11 +58,11 @@ fn secret_key<P: ParameterSet>(key: &PKey<Private>) -> Result<SecretKey<P>, Erro
 mod ffi {
     use std::{ffi::CStr, ptr};
 
-    use foreign_types::ForeignType;
+    use foreign_types::{ForeignType, ForeignTypeRef};
     use openssl::{
         error::ErrorStack,
         pkey::{PKey, Private, Public},
-        pkey_ctx::PkeyCtx,
+        pkey_ctx::{PkeyCtx, PkeyCtxRef},
     };
     use openssl_sys::{
         EVP_PKEY, EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_set_params,
@@ -68,9 +71,15 @@ mod ffi {
     };
     use zeroize::Zeroizing;
 
+    use super::Context;
+
     /// The name of the key generation parameter that holds the seed
     /// (`OSSL_PKEY_PARAM_SLH_DSA_SEED`).
     const SEED: &CStr = c"seed";
+
+    /// The name of the signature parameter that holds the context string
+    /// (`OSSL_SIGNATURE_PARAM_CONTEXT_STRING`).
+    const CONTEXT_STRING: &CStr = c"context-string";
 
     pub(super) fn public_key(algorithm: &CStr, raw: &[u8]) -> Result<PKey<Public>, ErrorStack> {
         openssl::init();
@@ -109,9 +118,20 @@ mod ffi {
         let mut ctx = keygen_ctx(algorithm)?;
         ctx.keygen_init()?;
         if let Some(seed) = seed {
-            set_seed(&mut ctx, seed)?;
+            set_octet_string(&mut ctx, SEED, &mut Zeroizing::new(seed.to_vec()))?;
         }
         ctx.keygen()
+    }
+
+    /// Makes `ctx` sign or verify under `context`. A new signing context has the empty one.
+    pub(super) fn set_context_string<T>(
+        ctx: &mut PkeyCtxRef<T>,
+        context: Context<'_>,
+    ) -> Result<(), ErrorStack> {
+        if context == Context::EMPTY {
+            return Ok(());
+        }
+        set_octet_string(ctx, CONTEXT_STRING, &mut context.as_bytes().to_vec())
     }
 
     fn keygen_ctx(algorithm: &CStr) -> Result<PkeyCtx<()>, ErrorStack> {
@@ -127,18 +147,24 @@ mod ffi {
         Ok(unsafe { PkeyCtx::from_ptr(ctx) })
     }
 
-    fn set_seed(ctx: &mut PkeyCtx<()>, seed: &[u8]) -> Result<(), ErrorStack> {
-        // `OSSL_PARAM` takes a mutable pointer, though setting a parameter only reads it.
-        let mut seed = Zeroizing::new(seed.to_vec());
-        // SAFETY: `SEED` is NUL-terminated, and `seed` is valid for `seed.len()` bytes. Both
+    /// Sets the parameter `name` of `ctx` to `value`.
+    ///
+    /// `OSSL_PARAM` takes a mutable pointer, though setting a parameter only reads it, so the
+    /// caller passes a copy it owns.
+    fn set_octet_string<T>(
+        ctx: &mut PkeyCtxRef<T>,
+        name: &CStr,
+        value: &mut [u8],
+    ) -> Result<(), ErrorStack> {
+        // SAFETY: `name` is NUL-terminated, and `value` is valid for `value.len()` bytes. Both
         // outlive `params`, which ends with the end marker that OpenSSL reads up to. OpenSSL
-        // copies the seed before `EVP_PKEY_CTX_set_params` returns.
+        // copies the value before `EVP_PKEY_CTX_set_params` returns.
         let set = unsafe {
             let params = [
                 OSSL_PARAM_construct_octet_string(
-                    SEED.as_ptr(),
-                    seed.as_mut_ptr().cast(),
-                    seed.len(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
                 ),
                 OSSL_PARAM_construct_end(),
             ];

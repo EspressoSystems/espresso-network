@@ -42,6 +42,21 @@ cluster): calling them without `node` is a compile error, not a panic.
 ## Footguns: SLH-DSA without `openssl`
 
 `PublicKey::verify` and `SecretKey::sign` in `hotshot_types::slh_dsa` keep their signatures without the feature and
-return `Error::Unsupported`, as do the `Scheme` methods built on them. Every SLH-DSA signature and certificate therefore
-fails to verify in a zkVM build. Key generation is compiled out. `hotshot-types` turns the feature on for its own tests
-through a dev-dependency on itself.
+return `Error::Unsupported`, as do the `Scheme` methods built on them, so every SLH-DSA signature and certificate fails
+to verify in a zkVM build. Key generation is compiled out, and a parsed secret key's public half is not checked against
+its secret half.
+
+A caller that reduces verification to yes or no reads `Unsupported` as an invalid signature, so a node built without the
+feature rejects every SLH-DSA message and reports nothing else. Tests do not catch a crate that forgot the feature:
+`hotshot-types` turns it on for its own tests through a dev-dependency on itself, and Cargo unifies features across a
+workspace test build, while `cargo build -p <binary>` does not. `hotshot_types::slh_dsa::SUPPORTED` is the feature as a
+constant. A binary that verifies SLH-DSA asserts it at compile time:
+
+```rust
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
+```
+
+The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
+set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
+OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and
+`sqlx`.

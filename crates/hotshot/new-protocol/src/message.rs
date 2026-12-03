@@ -12,6 +12,7 @@ use hotshot_types::{
     epoch::EpochLength,
     message::{Proposal as SignedProposal, UpgradeLock},
     request_response::ProposalRequestPayload,
+    signer::{SignError, Signer},
     simple_certificate::{TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
@@ -65,8 +66,7 @@ impl<T: NodeType> TimeoutBallot<T> {
         view: ViewNumber,
         epoch: EpochNumber,
         lock: Option<Certificate1<T>>,
-        public_key: &T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<T>,
         upgrade_lock: &UpgradeLock<T>,
     ) -> anyhow::Result<Self> {
         let data = TimeoutData3 {
@@ -74,9 +74,8 @@ impl<T: NodeType> TimeoutBallot<T> {
             epoch,
             lock: lock.as_ref().map(LockView::of),
         };
-        let vote =
-            SimpleVote::create_signed_vote(data, view, public_key, private_key, upgrade_lock)
-                .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
+        let vote = SimpleVote::create_signed_vote(data, view, signer, upgrade_lock)
+            .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
         Ok(Self { vote, lock })
     }
 
@@ -582,11 +581,8 @@ pub struct ReVoteMessage<T: NodeType, S> {
 
 impl<T: NodeType> ReVoteMessage<T, Validated> {
     /// Sign a re-vote request.
-    pub fn new(
-        revote: ReVote<T>,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let signature = T::SignatureKey::sign(private_key, revote.commit().as_ref())?;
+    pub fn new(revote: ReVote<T>, signer: &Signer<T>) -> Result<Self, SignError<T>> {
+        let signature = signer.sign(Some(revote.epoch), revote.commit().as_ref())?;
         Ok(Self {
             revote,
             signature,
@@ -641,13 +637,20 @@ pub struct ProposalFetchRequest<T: NodeType> {
 }
 
 impl<T: NodeType> ProposalFetchRequest<T> {
+    /// Sign a request for the proposal of `view_number`. A request names no
+    /// epoch, so it names the requester's key in its current epoch, `epoch`,
+    /// and is signed for that epoch.
     pub fn new(
         view_number: ViewNumber,
-        key: T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let payload = ProposalRequestPayload { view_number, key };
-        let signature = T::SignatureKey::sign(private_key, payload.commit().as_ref())?;
+        signer: &Signer<T>,
+        epoch: EpochNumber,
+    ) -> Result<Self, SignError<T>> {
+        let epoch = Some(epoch);
+        let payload = ProposalRequestPayload {
+            view_number,
+            key: signer.id(epoch).clone(),
+        };
+        let signature = signer.sign(epoch, payload.commit().as_ref())?;
         Ok(Self { payload, signature })
     }
 
@@ -739,6 +742,31 @@ impl<T: NodeType, S> HasViewNumber for ConsensusMessage<T, S> {
     }
 }
 
+impl<T: NodeType, S> HasEpoch for ConsensusMessage<T, S> {
+    /// The epoch the message belongs to, or `None` for a message from before
+    /// epochs existed.
+    fn epoch(&self) -> Option<EpochNumber> {
+        match self {
+            Self::Proposal(proposal) => proposal.proposal.data.epoch(),
+            Self::Vote1(vote) => vote.vote.epoch(),
+            Self::Vote2(vote) => vote.epoch(),
+            Self::Certificate1(certificate, _) => certificate.epoch(),
+            Self::Certificate2(certificate, _) => certificate.epoch(),
+            Self::TimeoutVote(msg) => msg.vote.epoch(),
+            Self::TimeoutCertificate(certificate) => certificate.epoch(),
+            Self::EpochChange(epoch_change) => epoch_change.epoch(),
+            Self::VidShareFragment(fragment) => fragment.data.epoch,
+            Self::VidShareBroadcast(vid_share) => vid_share.epoch,
+            Self::HighQc(certificate) => certificate.epoch(),
+            Self::TimeoutVote3(msg) => Some(msg.epoch),
+            Self::TimeoutCertificate3(certificate) => certificate.epoch(),
+            Self::UpgradeProposal(proposal) => proposal.data.epoch(),
+            Self::UpgradeVote(vote) => vote.epoch(),
+            Self::ReVote(revote) => revote.epoch(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Hash, Eq)]
 #[serde(bound(deserialize = ""))]
 pub enum ProposalFetchMessage<T: NodeType> {
@@ -806,6 +834,23 @@ impl<T: NodeType, S> MessageType<T, S> {
             Self::ProposalFetch(r) => MessageType::ProposalFetch(r),
             Self::External(v) => MessageType::External(v),
             Self::PayloadFetch(r) => MessageType::PayloadFetch(r),
+        }
+    }
+}
+
+impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
+    /// The epoch the message names. `None` when it names none (transactions,
+    /// proposal fetch requests, payload fetch and external messages), or when it
+    /// is from before epochs existed.
+    fn epoch(&self) -> Option<EpochNumber> {
+        match self {
+            Self::Consensus(message) => message.epoch(),
+            Self::Block(BlockMessage::DedupManifest(manifest)) => Some(manifest.epoch),
+            Self::ProposalFetch(ProposalFetchMessage::Response(proposal)) => proposal.data.epoch(),
+            Self::Block(BlockMessage::Transactions(_))
+            | Self::ProposalFetch(ProposalFetchMessage::Request(_))
+            | Self::External(_)
+            | Self::PayloadFetch(_) => None,
         }
     }
 }

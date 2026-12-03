@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
 use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
-use crate::utils::bincode_opts;
+use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 
 /// Signatures of one message by members of a stake table.
 ///
@@ -26,22 +26,20 @@ use crate::utils::bincode_opts;
 pub struct Certificate<P: ParameterSet> {
     signers: BitVec,
     signatures: Vec<Signature<P>>,
+    /// SHA-256 of the signatures, joined end to end.
+    ///
+    /// Every commitment of the certificate reads it, and a leaf commits to its certificate each
+    /// time the leaf is committed to, so it is computed once, when the certificate is built.
+    signatures_digest: [u8; 32],
 }
 
 /// The stake table a certificate is assembled for and checked against.
 #[derive(Clone, Copy, Debug)]
 pub struct CertificateParams<'a, P: ParameterSet> {
     /// The stake table, in the order of the certificate's signer bits.
-    pub entries: &'a [StakeEntry<P>],
+    pub entries: &'a [StakeTableEntry<PublicKey<P>>],
     /// The stake that the signers must hold together.
     pub threshold: U256,
-}
-
-/// A member of a stake table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StakeEntry<P: ParameterSet> {
-    pub key: PublicKey<P>,
-    pub stake: U256,
 }
 
 /// Why a certificate could not be assembled, or does not hold.
@@ -69,22 +67,22 @@ pub enum CertificateError {
 
 impl<P: ParameterSet> Certificate<P> {
     /// The tag of a certificate's signatures in their [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_QC";
+    pub const TAG: &'static str = P::CERTIFICATE_TAG;
 
     /// Builds a certificate from `signatures`, each under its signer's index in the stake table
     /// of `params`.
     ///
     /// The certificate lists them in index order, and a verifier pairs each one with the key at
     /// its index. Taking them by index leaves no order for a caller to get wrong. The map is
-    /// taken by value because a signature is 8 to 50 KB, and a borrowed map would have every one
-    /// copied. The signatures themselves are not checked here.
+    /// borrowed, as `SignatureKey::assemble` borrows it: copying the signatures of a certificate
+    /// takes microseconds. The signatures themselves are not checked here.
     ///
     /// # Errors
     /// Fails if an index is outside the stake table, or if the signers hold less than the
     /// threshold.
     pub fn assemble(
         params: &CertificateParams<'_, P>,
-        signatures: BTreeMap<usize, Signature<P>>,
+        signatures: &BTreeMap<usize, Signature<P>>,
     ) -> Result<Self, CertificateError> {
         let entries = params.entries.len();
         let mut signers = bitvec![0; entries];
@@ -94,7 +92,7 @@ impl<P: ParameterSet> Certificate<P> {
             }
             signers.set(index, true);
         }
-        let certificate = Self::new(signers, signatures.into_values().collect())?;
+        let certificate = Self::new(signers, signatures.values().cloned().collect())?;
         certificate.stake(params)?;
         Ok(certificate)
     }
@@ -116,7 +114,7 @@ impl<P: ParameterSet> Certificate<P> {
             .map(|entry| (entry, &params.entries[entry]));
         for ((entry, member), signature) in signers.zip(&self.signatures) {
             member
-                .key
+                .stake_key
                 .verify(message, signature)
                 .map_err(|source| CertificateError::Signature { entry, source })?;
         }
@@ -138,24 +136,19 @@ impl<P: ParameterSet> Certificate<P> {
     ///
     /// They reach every leaf commitment, so they are a consensus rule. Every commitment copies
     /// and hashes them, which is why a digest stands in for the signatures: the result has one
-    /// small size for any parameter set. The layout is the BLS certificate's up to the last
-    /// label, which differs so that the two schemes never give the same bytes.
+    /// small size for any parameter set, and the signatures are hashed once for the certificate,
+    /// not once for each commitment. The layout is the BLS certificate's up to the last label,
+    /// which differs so that the two schemes never give the same bytes.
     pub fn commitment_bytes(&self) -> Vec<u8> {
         let signers = bincode_opts()
             .serialize(&self.signers.as_bitslice())
             .expect("signer bits serialize into a vector");
-        // The signatures of one parameter set have one length, so joining them end to end is
-        // unambiguous.
-        let mut signatures = Sha256::new();
-        for signature in &self.signatures {
-            signatures.update(signature.as_bytes());
-        }
         [
             b"Yes".as_slice(),
             b"bitvec proof",
             &signers,
             b"slh-dsa signatures digest",
-            &signatures.finalize(),
+            &self.signatures_digest,
         ]
         .concat()
     }
@@ -170,9 +163,16 @@ impl<P: ParameterSet> Certificate<P> {
                 signers: count,
             });
         }
+        // The signatures of one parameter set have one length, so joining them end to end is
+        // unambiguous.
+        let mut digest = Sha256::new();
+        for signature in &signatures {
+            digest.update(signature.as_bytes());
+        }
         Ok(Self {
             signers,
             signatures,
+            signatures_digest: digest.finalize().into(),
         })
     }
 
@@ -185,7 +185,7 @@ impl<P: ParameterSet> Certificate<P> {
             });
         }
         let stake = self.signers.iter_ones().fold(U256::ZERO, |stake, entry| {
-            stake + params.entries[entry].stake
+            stake + params.entries[entry].stake_amount
         });
         if stake < params.threshold {
             return Err(CertificateError::BelowThreshold {
@@ -199,12 +199,10 @@ impl<P: ParameterSet> Certificate<P> {
 
 impl<P: ParameterSet> From<&Certificate<P>> for (TaggedBase64, BitVec) {
     fn from(certificate: &Certificate<P>) -> Self {
-        let signatures: Vec<u8> = certificate
-            .signatures
-            .iter()
-            .flat_map(|signature| signature.as_bytes())
-            .copied()
-            .collect();
+        let mut signatures = Vec::with_capacity(certificate.signatures.len() * P::SIGNATURE_LEN);
+        for signature in &certificate.signatures {
+            signatures.extend_from_slice(signature.as_bytes());
+        }
         (
             tagged(Certificate::<P>::TAG, &signatures),
             certificate.signers.clone(),
@@ -252,20 +250,21 @@ mod tests {
     use super::*;
     use crate::{
         signature_key::{BLSPubKey, BLSSignature},
-        slh_dsa::{SecretKey, Sha2_128f, Sha2_256f},
+        slh_dsa::{SecretKey, Sha2_128f, Sha2_256f, Shake128f},
         traits::signature_key::SignatureKey,
     };
 
     /// A fast parameter set: the certificate logic does not depend on the set.
     type P = Sha2_128f;
 
+    const TAG: &str = Certificate::<P>::TAG;
     const MESSAGE: &[u8] = b"slh-dsa certificate test message";
     const STAKES: [u8; 4] = [3, 5, 7, 2];
 
     #[test]
     fn check_accepts_signers_at_the_threshold() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         assert_eq!(certificate.signers(), bits![0, 1, 1, 0]);
         assert_eq!(certificate.signatures().len(), 2);
@@ -276,7 +275,7 @@ mod tests {
     #[test]
     fn check_rejects_another_message() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         let result = certificate.check(&table.params(12), b"another message");
         assert!(
@@ -293,7 +292,7 @@ mod tests {
         let signatures = table.sign(&[1, 2]);
         let swapped = [signatures[&2].as_bytes(), signatures[&1].as_bytes()].concat();
         let certificate =
-            Certificate::<P>::try_from(pair("SLH_DSA_QC", &swapped, bits![0, 1, 1, 0])).unwrap();
+            Certificate::<P>::try_from(pair(TAG, &swapped, bits![0, 1, 1, 0])).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
@@ -302,7 +301,7 @@ mod tests {
         );
 
         // The same signatures in signer order verify, so the order is what is rejected.
-        let in_order = Certificate::assemble(&table.params(12), signatures).unwrap();
+        let in_order = Certificate::assemble(&table.params(12), &signatures).unwrap();
         in_order.check(&table.params(12), MESSAGE).unwrap();
     }
 
@@ -318,13 +317,13 @@ mod tests {
         }
         let in_order: Vec<_> = [1, 2, 3].map(|index| ascending[&index].clone()).into();
 
-        let certificate = Certificate::assemble(&table.params(14), descending).unwrap();
+        let certificate = Certificate::assemble(&table.params(14), &descending).unwrap();
 
         assert_eq!(certificate.signers(), bits![0, 1, 1, 1]);
         assert_eq!(certificate.signatures(), in_order);
         assert_eq!(
             certificate,
-            Certificate::assemble(&table.params(14), ascending).unwrap()
+            Certificate::assemble(&table.params(14), &ascending).unwrap()
         );
         let stake = certificate.check(&table.params(14), MESSAGE).unwrap();
         assert_eq!(stake, U256::from(14));
@@ -337,7 +336,7 @@ mod tests {
         let outsider = SecretKey::<P>::generate().unwrap().sign(MESSAGE).unwrap();
         let mut signatures = table.sign(&[1, 2]);
         signatures.insert(2, outsider);
-        let certificate = Certificate::assemble(&table.params(12), signatures).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &signatures).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
@@ -350,7 +349,7 @@ mod tests {
     fn stake_below_the_threshold_is_rejected() {
         let table = Table::new();
 
-        let result = Certificate::assemble(&table.params(13), table.sign(&[1, 2]));
+        let result = Certificate::assemble(&table.params(13), &table.sign(&[1, 2]));
         assert!(
             matches!(&result, Err(CertificateError::BelowThreshold { stake, threshold })
                 if *stake == U256::from(12) && *threshold == U256::from(13)),
@@ -358,7 +357,7 @@ mod tests {
         );
 
         // A certificate that met one threshold is checked against another.
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
         let result = certificate.check(&table.params(13), MESSAGE);
         assert!(
             matches!(result, Err(CertificateError::BelowThreshold { .. })),
@@ -375,7 +374,7 @@ mod tests {
             let signature = signatures.remove(&2).unwrap();
             signatures.insert(outside, signature);
 
-            let result = Certificate::assemble(&table.params(0), signatures);
+            let result = Certificate::assemble(&table.params(0), &signatures);
             assert!(
                 matches!(result, Err(CertificateError::SignerIndex { index, entries: 4 })
                     if index == outside),
@@ -388,7 +387,7 @@ mod tests {
     #[test]
     fn check_rejects_a_shorter_stake_table() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
         let shorter = CertificateParams {
             entries: &table.entries[..3],
             threshold: U256::from(12),
@@ -409,7 +408,7 @@ mod tests {
     #[test]
     fn serde_round_trips() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         let bytes = bincode::serialize(&certificate).unwrap();
         let decoded: Certificate<P> = bincode::deserialize(&bytes).unwrap();
@@ -428,9 +427,9 @@ mod tests {
     #[test]
     fn serializes_as_a_tagged_pair_of_signatures_and_signers() {
         let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
-        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+        let pair = pair(TAG, &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
 
-        assert_eq!(Certificate::<P>::TAG, "SLH_DSA_QC");
+        assert_eq!(TAG, "SLH_DSA_SHA2_128F_QC");
         assert_eq!(<(TaggedBase64, BitVec)>::from(&certificate), pair);
         assert_eq!(Certificate::try_from(pair.clone()).unwrap(), certificate);
         assert_eq!(
@@ -446,17 +445,32 @@ mod tests {
     #[test]
     fn deserialize_rejects_another_tag() {
         let error = rejection(pair(
-            "SLH_DSA_SIG",
+            Signature::<P>::TAG,
             &filler_bytes(&[1, 2]),
             bits![0, 1, 1, 0],
         ));
         assert!(
             matches!(
                 &error,
-                CertificateError::Tag(Error::Tag { expected: "SLH_DSA_QC", actual })
-                    if actual == "SLH_DSA_SIG"
+                CertificateError::Tag(Error::Tag { expected: TAG, actual })
+                    if actual == Signature::<P>::TAG
             ),
             "{error:?}"
+        );
+    }
+
+    /// SHA2-128f and SHAKE-128f signatures have one length, so only the tag tells their
+    /// certificates apart.
+    #[test]
+    fn deserialize_rejects_a_certificate_of_another_parameter_set() {
+        let certificate = filler_certificate(bits![0, 1, 1, 0], &[1, 2]);
+        assert_eq!(P::SIGNATURE_LEN, Shake128f::SIGNATURE_LEN);
+
+        let bytes = bincode::serialize(&certificate).unwrap();
+        let error = bincode::deserialize::<Certificate<Shake128f>>(&bytes).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected the tag SLH_DSA_SHAKE_128F_QC, got SLH_DSA_SHA2_128F_QC"
         );
     }
 
@@ -466,7 +480,7 @@ mod tests {
 
         for len in [whole.len() - 1, whole.len() + 1, 1] {
             let bytes: Vec<u8> = whole.iter().copied().cycle().take(len).collect();
-            let error = rejection(pair("SLH_DSA_QC", &bytes, bits![0, 1, 1, 0]));
+            let error = rejection(pair(TAG, &bytes, bits![0, 1, 1, 0]));
             assert!(
                 matches!(error, CertificateError::SignaturesLength { bytes, signature_len }
                     if bytes == len && signature_len == P::SIGNATURE_LEN),
@@ -480,7 +494,7 @@ mod tests {
     #[test]
     fn deserialize_rejects_a_wrong_signature_count() {
         for fills in [&[][..], &[1], &[1, 2, 3]] {
-            let error = rejection(pair("SLH_DSA_QC", &filler_bytes(fills), bits![0, 1, 1, 0]));
+            let error = rejection(pair(TAG, &filler_bytes(fills), bits![0, 1, 1, 0]));
             assert!(
                 matches!(error, CertificateError::SignatureCount { signatures, signers: 2 }
                     if signatures == fills.len()),
@@ -489,7 +503,7 @@ mod tests {
         }
 
         // The same encoding with the right count decodes, so the count is what is rejected.
-        let pair = pair("SLH_DSA_QC", &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
+        let pair = pair(TAG, &filler_bytes(&[1, 2]), bits![0, 1, 1, 0]);
         let bytes = bincode::serialize(&pair).unwrap();
         assert!(bincode::deserialize::<Certificate<P>>(&bytes).is_ok());
     }
@@ -511,7 +525,7 @@ mod tests {
         let error = bincode::deserialize::<Certificate<P>>(&bytes).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "expected the tag SLH_DSA_QC, got BLS_SIG"
+            "expected the tag SLH_DSA_SHA2_128F_QC, got BLS_SIG"
         );
 
         let bytes = bincode::serialize(&slh_dsa).unwrap();
@@ -581,7 +595,7 @@ mod tests {
         let mut signatures = filler_bytes(&[1, 2]);
         *signatures.last_mut().unwrap() ^= 0x01;
         let one_byte_off =
-            Certificate::<P>::try_from(pair("SLH_DSA_QC", &signatures, bits![0, 1, 1, 0])).unwrap();
+            Certificate::<P>::try_from(pair(TAG, &signatures, bits![0, 1, 1, 0])).unwrap();
         assert_ne!(one_byte_off.commitment_bytes(), bytes);
 
         let swapped = filler_certificate(bits![0, 1, 1, 0], &[2, 1]);
@@ -628,7 +642,7 @@ mod tests {
     /// A stake table of four members, with their secret keys.
     struct Table {
         keys: Vec<SecretKey<P>>,
-        entries: Vec<StakeEntry<P>>,
+        entries: Vec<StakeTableEntry<PublicKey<P>>>,
     }
 
     impl Table {
@@ -640,9 +654,9 @@ mod tests {
             let entries = keys
                 .iter()
                 .zip(STAKES)
-                .map(|(key, stake)| StakeEntry {
-                    key: key.public_key(),
-                    stake: U256::from(stake),
+                .map(|(key, stake)| StakeTableEntry {
+                    stake_key: key.public_key(),
+                    stake_amount: U256::from(stake),
                 })
                 .collect();
             Self { keys, entries }

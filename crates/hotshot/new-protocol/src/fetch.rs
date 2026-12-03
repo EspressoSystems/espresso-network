@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use hotshot_types::{
     data::{VidCommitment2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
+    signer::Signer,
     traits::{
         BlockPayload,
         block_contents::{BlockHeader, EncodeBytes},
@@ -17,7 +18,7 @@ use tracing::{debug, error, warn};
 use crate::{
     consensus::Consensus,
     message::{
-        Message, MessageType, Validated,
+        MessageType, Validated,
         fetch::Request,
         payload::{
             PayloadFetchMessage, PayloadFetchResponse, PayloadRequestBody, PayloadResponseBody,
@@ -28,7 +29,7 @@ use crate::{
 
 /// The requesting half of payload recovery.
 pub struct Fetcher<T: NodeType> {
-    public_key: T::SignatureKey,
+    signer: Signer<T>,
 
     /// Outstanding fetches.
     requested: HashMap<(ViewNumber, VidCommitment2), Fetch<T::SignatureKey>>,
@@ -62,9 +63,9 @@ impl<K> Default for Fetch<K> {
 }
 
 impl<T: NodeType> Fetcher<T> {
-    pub fn new(public_key: T::SignatureKey) -> Self {
+    pub fn new(signer: Signer<T>) -> Self {
         Self {
-            public_key,
+            signer,
             requested: HashMap::new(),
             tasks: JoinSet::new(),
         }
@@ -91,7 +92,7 @@ impl<T: NodeType> Fetcher<T> {
         retry: Retry,
         consensus: &Consensus<T>,
         membership: &EpochMembershipCoordinator<T>,
-    ) -> Option<(T::SignatureKey, Message<T, Validated>)> {
+    ) -> Option<(T::SignatureKey, MessageType<T, Validated>)> {
         let Some(target) = self.select_peer(view, commitment, retry, consensus, membership) else {
             warn!(%view, "no peer to fetch the payload from");
             return None;
@@ -102,15 +103,11 @@ impl<T: NodeType> Fetcher<T> {
         fetch.asked.insert(target.clone());
         fetch.pending.insert(target.clone());
 
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: {
-                let request = Request::new(view, PayloadRequestBody);
-                MessageType::PayloadFetch(PayloadFetchMessage::Req(request))
-            },
-        };
-
-        Some((target, message))
+        let request = Request::new(view, PayloadRequestBody);
+        Some((
+            target,
+            MessageType::PayloadFetch(PayloadFetchMessage::Req(request)),
+        ))
     }
 
     pub fn response(
@@ -245,7 +242,7 @@ impl<T: NodeType> Fetcher<T> {
 
         let mut rng = rand::thread_rng();
         let mut fetch = self.requested.get_mut(&(view, payload_commitment));
-        let me = &self.public_key;
+        let me = self.signer.id(Some(epoch));
 
         let draw = |fetch: Option<&Fetch<T::SignatureKey>>, rng: &mut _| {
             membership
@@ -291,7 +288,10 @@ mod tests {
             fetch::Response,
             payload::{PayloadFetchResponse, PayloadResponseBody},
         },
-        tests::common::utils::{ConsensusHarness, TestData},
+        tests::common::{
+            signing::test_signer,
+            utils::{ConsensusHarness, TestData},
+        },
         vid::expected_vid_param,
     };
 
@@ -346,7 +346,9 @@ mod tests {
     }
 
     fn fetcher_expecting(peer: BLSPubKey, commitment: VidCommitment2) -> Fetcher<TestTypes> {
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         fetcher.requested.insert(
             (view(), commitment),
             Fetch {
@@ -508,7 +510,9 @@ mod tests {
     #[tokio::test]
     async fn the_draw_excludes_this_node_and_the_peers_already_asked() {
         let (_, commitment, harness) = payload_and_consensus().await;
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         let mut drawn = HashSet::new();
 
         // Ten committee members, one of them us.
@@ -541,7 +545,9 @@ mod tests {
     #[tokio::test]
     async fn only_a_new_round_starts_the_draw_over() {
         let (_, commitment, harness) = payload_and_consensus().await;
-        let mut fetcher = Fetcher::new(key(0));
+        let mut fetcher = Fetcher::new(test_signer(
+            &BLSPubKey::generated_from_seed_indexed([0; 32], 0).1,
+        ));
         let everyone: HashSet<BLSPubKey> = (1..10).map(key).collect();
         fetcher.requested.insert(
             (view(), commitment),
