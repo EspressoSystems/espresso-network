@@ -21,6 +21,8 @@ pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignErr
 #[derive(Clone)]
 pub struct Signer<T: NodeType> {
     private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    /// The public key of `private_key`.
+    public_key: T::SignatureKey,
     /// Where the stake table of a message's epoch is found. Nothing reads it
     /// until the scheme follows that stake table.
     #[allow(dead_code)]
@@ -33,6 +35,7 @@ impl<T: NodeType> Signer<T> {
         memberships: EpochMembershipCoordinator<T>,
     ) -> Self {
         Self {
+            public_key: T::SignatureKey::from_private(&private_key),
             private_key,
             memberships,
         }
@@ -52,6 +55,16 @@ impl<T: NodeType> Signer<T> {
         // change the signature yet.
         let _ = epoch;
         T::SignatureKey::sign(&self.private_key, data)
+    }
+
+    /// This node's public key for a message of `epoch`, or of no epoch (`None`).
+    ///
+    /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
+    pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
+        // Every epoch uses the one scheme there is, so the epoch does not change
+        // the key yet.
+        let _ = epoch;
+        &self.public_key
     }
 }
 

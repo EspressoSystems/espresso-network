@@ -102,7 +102,6 @@ pub struct VidDisperser<T: NodeType> {
     calculations: BTreeMap<(ViewNumber, EpochNumber, VidCommitment2), AbortHandle>,
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     network: Sender<T>,
-    public_key: T::SignatureKey,
     signer: Signer<T>,
     tasks: JoinSet<Result<VidDisperseOutput, VidDisperseError>>,
     duration_metric: Option<Arc<dyn Histogram>>,
@@ -113,14 +112,12 @@ impl<T: NodeType> VidDisperser<T> {
     pub fn new(
         epoch_membership_coordinator: EpochMembershipCoordinator<T>,
         network: Sender<T>,
-        public_key: T::SignatureKey,
         signer: Signer<T>,
     ) -> Self {
         Self {
             calculations: BTreeMap::new(),
             epoch_membership_coordinator,
             network,
-            public_key,
             signer,
             tasks: JoinSet::new(),
             duration_metric: None,
@@ -156,7 +153,6 @@ impl<T: NodeType> VidDisperser<T> {
         }
         let membership = self.epoch_membership_coordinator.clone();
         let network = self.network.clone();
-        let public_key = self.public_key.clone();
         let signer = self.signer.clone();
         let duration_metric = self.duration_metric.clone();
         let tracer = self.tracer.clone();
@@ -166,7 +162,6 @@ impl<T: NodeType> VidDisperser<T> {
             let result = handle_vid_disperse_request(
                 membership,
                 move |recipient, message| network.unicast(view, recipient, message),
-                public_key,
                 signer,
                 vid_disperse_request,
                 tracer,
@@ -209,7 +204,6 @@ impl<T: NodeType> VidDisperser<T> {
 fn handle_vid_disperse_request<T, S>(
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     send: S,
-    public_key: T::SignatureKey,
     signer: Signer<T>,
     vid_disperse_request: VidDisperseRequest<T>,
     tracer: Option<LeaderTracerHandle>,
@@ -247,7 +241,6 @@ where
         view,
         epoch,
         payload_commitment,
-        &public_key,
         &signer,
         tracer.as_ref(),
         send,
@@ -271,7 +264,6 @@ pub fn disperse_payload<T, S>(
     view: ViewNumber,
     epoch: EpochNumber,
     payload_commitment: VidCommitment2,
-    public_key: &T::SignatureKey,
     signer: &Signer<T>,
     tracer: Option<&LeaderTracerHandle>,
     send: S,
@@ -290,6 +282,7 @@ where
     let signature = debug_span!("sign")
         .in_scope(|| signer.sign(Some(epoch), payload_commitment.as_ref()))
         .map_err(|err| VidDisperseError::Sign(err.into()))?;
+    let sender = signer.id(Some(epoch));
 
     // Coalesce namespaces into size-balanced buckets, roughly one per core,
     // but never below the minimum size, so a block of many tiny namespaces
@@ -327,7 +320,7 @@ where
             for fragment in bucket_fragments {
                 let recipient = fragment.recipient_key.clone();
                 let message = Message {
-                    sender: public_key.clone(),
+                    sender: sender.clone(),
                     message_type: MessageType::Consensus(ConsensusMessage::VidShareFragment(
                         SignedProposal::new(fragment, signature.clone()),
                     )),
