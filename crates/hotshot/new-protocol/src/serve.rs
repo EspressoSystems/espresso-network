@@ -212,7 +212,7 @@ mod tests {
         node_types::TestTypes,
     };
     use hotshot_types::{
-        data::{VidCommitment2, ViewNumber},
+        data::{EpochNumber, VidCommitment2, ViewNumber},
         signature_key::BLSPubKey,
         traits::signature_key::SignatureKey,
     };
@@ -241,7 +241,12 @@ mod tests {
     #[test]
     fn retaining_a_block_does_not_move_the_lock() {
         let mut server = server();
-        server.retain(view(1), VidCommitment2::default(), &payload());
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
 
         assert!(server.locked.is_none());
         assert!(server.blocks.contains_key(&view(1)));
@@ -251,7 +256,12 @@ mod tests {
     #[test]
     fn locking_a_retained_view_keeps_its_block() {
         let mut server = server();
-        server.retain(view(1), VidCommitment2::default(), &payload());
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
         server.lock_moved(view(1));
 
         assert_eq!(server.locked, Some(view(1)));
@@ -263,9 +273,19 @@ mod tests {
     #[test]
     fn any_retained_block_serves_its_view() {
         let mut server = server();
-        server.retain(view(1), VidCommitment2::default(), &payload());
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
         server.lock_moved(view(1));
-        server.retain(view(2), VidCommitment2::default(), &payload());
+        server.retain(
+            view(2),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
 
         assert!(server.blocks.contains_key(&view(1)));
         assert!(server.blocks.contains_key(&view(2)));
@@ -277,9 +297,24 @@ mod tests {
     #[test]
     fn a_late_certificate_still_finds_its_block() {
         let mut server = server();
-        server.retain(view(1), VidCommitment2::default(), &payload());
-        server.retain(view(2), VidCommitment2::default(), &payload());
-        server.retain(view(3), VidCommitment2::default(), &payload());
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
+        server.retain(
+            view(2),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
+        server.retain(
+            view(3),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
         server.lock_moved(view(1));
 
         assert_eq!(server.locked, Some(view(1)));
@@ -290,8 +325,18 @@ mod tests {
     #[test]
     fn an_earlier_block_does_not_displace_a_later_one() {
         let mut server = server();
-        server.retain(view(2), VidCommitment2::default(), &payload());
-        server.retain(view(1), VidCommitment2::default(), &payload());
+        server.retain(
+            view(2),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
 
         assert!(server.blocks.contains_key(&view(1)));
         assert!(server.blocks.contains_key(&view(2)));
@@ -301,10 +346,20 @@ mod tests {
     #[test]
     fn eviction_spares_the_locked_block() {
         let mut server = server();
-        server.retain(view(1), VidCommitment2::default(), &payload());
+        server.retain(
+            view(1),
+            EpochNumber::genesis(),
+            VidCommitment2::default(),
+            &payload(),
+        );
         server.lock_moved(view(1));
         for v in 2..=(RETAINED_BLOCKS as u64 + 2) {
-            server.retain(view(v), VidCommitment2::default(), &payload());
+            server.retain(
+                view(v),
+                EpochNumber::genesis(),
+                VidCommitment2::default(),
+                &payload(),
+            );
         }
 
         assert_eq!(server.blocks.len(), RETAINED_BLOCKS);
