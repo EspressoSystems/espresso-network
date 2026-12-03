@@ -317,7 +317,7 @@ fn read_to_end<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::signature_key::BLSPubKey;
+    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SchemeId};
     use rand::Rng;
 
     use super::*;
@@ -482,7 +482,7 @@ mod tests {
         .concat();
         let message = RequestMessage {
             public_key,
-            signature: BLSPubKey::sign(&private_key, &signed_content).unwrap(),
+            signature: BLSPubKey::sign(&private_key, &signed_content, SchemeId::Bls).unwrap(),
             timestamp_unix_seconds,
             request,
         };

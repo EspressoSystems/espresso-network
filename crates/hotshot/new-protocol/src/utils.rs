@@ -153,7 +153,7 @@ mod test {
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData, Vote2Data},
         stake_table::{StakeTableEntry, supermajority_threshold},
-        traits::signature_key::SignatureKey,
+        traits::signature_key::{SchemeId, SignatureKey},
         utils::{BuilderCommitment, verify_leaf_chain},
     };
     use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, Upgrade};
@@ -213,7 +213,7 @@ mod test {
         let pp = BLSPubKey::public_parameter(&entries, supermajority_threshold(total));
         let sigs: Vec<_> = keys
             .iter()
-            .map(|key| BLSPubKey::sign(key, msg).unwrap())
+            .map(|key| BLSPubKey::sign(key, msg, SchemeId::Bls).unwrap())
             .collect();
         BLSPubKey::assemble(
             &pp,

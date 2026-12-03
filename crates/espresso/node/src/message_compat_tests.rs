@@ -72,7 +72,8 @@ use hotshot_types::{
         block_contents::BlockHeader,
         node_implementation::NodeType,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StakeTableEntryType,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
+            StakeTableEntryType,
         },
     },
     utils::EpochTransitionIndicator,
@@ -172,7 +173,7 @@ where
 #[cfg(any(test, feature = "testing"))]
 async fn test_message_compat<Ver: StaticVersionType>(_ver: Ver) {
     let (sender, priv_key) = PubKey::generated_from_seed_indexed(Default::default(), 0);
-    let signature = PubKey::sign(&priv_key, &[]).unwrap();
+    let signature = PubKey::sign(&priv_key, &[], SchemeId::Bls).unwrap();
     let upgrade_data = UpgradeProposalData {
         old_version: Version { major: 0, minor: 1 },
         new_version: Version { major: 1, minor: 0 },
@@ -412,7 +413,7 @@ fn assemble_qc_signature(
     priv_key: &<PubKey as SignatureKey>::PrivateKey,
     commitment: &[u8],
 ) -> <PubKey as SignatureKey>::QcType {
-    let partial = PubKey::sign(priv_key, commitment).unwrap();
+    let partial = PubKey::sign(priv_key, commitment, SchemeId::Bls).unwrap();
     let stake_entries = vec![signer.stake_table_entry(U256::from(1))];
     let params = <PubKey as SignatureKey>::public_parameter(&stake_entries, U256::from(1));
     let signers = bitvec![1; stake_entries.len()];
@@ -429,7 +430,7 @@ async fn reference_new_protocol_messages(
 ) -> Vec<NewProtocolMessage<SeqTypes, Validated>> {
     let bind_timeout_epoch = version >= TIMEOUT_EPOCH_VERSION;
     let (sender, priv_key) = PubKey::generated_from_seed_indexed(Default::default(), 0);
-    let signature = PubKey::sign(&priv_key, &[]).unwrap();
+    let signature = PubKey::sign(&priv_key, &[], SchemeId::Bls).unwrap();
     let view = ViewNumber::genesis();
     let epoch = EpochNumber::new(1);
     let epoch_height = 10;

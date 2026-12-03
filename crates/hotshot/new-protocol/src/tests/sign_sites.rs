@@ -36,7 +36,8 @@ use hotshot_types::{
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     simple_vote::{LockView, VersionedVoteData, Voteable},
     traits::{
-        node_implementation::NodeType, signature_key::SignatureKey,
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
         storage::Storage as StorageTrait,
     },
     upgrade_config::UpgradeConfig,
@@ -81,7 +82,7 @@ fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
 
 /// The signature `private_key` makes over `data`.
 fn signature(private_key: &BLSPrivKey, data: &[u8]) -> Signature {
-    BLSPubKey::sign(private_key, data).expect("the key signs")
+    BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the key signs")
 }
 
 /// The signature `private_key` makes over a vote for `data` at `view`.

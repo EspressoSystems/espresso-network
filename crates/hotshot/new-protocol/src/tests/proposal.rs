@@ -7,7 +7,7 @@ use hotshot_types::{
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
     simple_certificate::{TimeoutEvidence, UpgradeCertificate2},
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
 };
 
@@ -617,8 +617,12 @@ async fn evidence_on_a_proposal_that_follows_its_parent_is_checked() {
         let mut proposal = view.proposal.clone();
         proposal.data.view_change_evidence = Some(evidence);
         let leaf: Leaf2<TestTypes> = proposal.data.clone().into();
-        proposal.signature = BLSPubKey::sign(&view.leader_private_key, leaf.commit().as_ref())
-            .expect("sign the proposal");
+        proposal.signature = BLSPubKey::sign(
+            &view.leader_private_key,
+            leaf.commit().as_ref(),
+            SchemeId::Bls,
+        )
+        .expect("sign the proposal");
         proposal
     };
     // This view's certificate, claiming the view before: the right view, but
@@ -687,8 +691,12 @@ async fn evidence_with_a_lock_of_a_later_epoch_is_rejected_before_lookup() {
     let mut proposal = view.proposal.clone();
     proposal.data.view_change_evidence = Some(evidence);
     let leaf: Leaf2<TestTypes> = proposal.data.clone().into();
-    proposal.signature = BLSPubKey::sign(&view.leader_private_key, leaf.commit().as_ref())
-        .expect("sign the proposal");
+    proposal.signature = BLSPubKey::sign(
+        &view.leader_private_key,
+        leaf.commit().as_ref(),
+        SchemeId::Bls,
+    )
+    .expect("sign the proposal");
 
     let mut validator = ProposalValidator::new(
         membership,
@@ -722,7 +730,7 @@ async fn evidence_of_another_epoch_than_the_proposal_is_rejected_before_lookup()
     let committee = membership
         .membership_for_epoch(view.epoch_number)
         .expect("the proposal's committee");
-    let later = view.epoch_number + 1000;
+    let later = view.epoch_number + 5;
     let earlier = EpochNumber::new(view.epoch_number.saturating_sub(1));
     for tc_epoch in [later, earlier] {
         let evidence = TimeoutEvidence::V3(build_timeout_cert3_with_lock(
@@ -734,8 +742,12 @@ async fn evidence_of_another_epoch_than_the_proposal_is_rejected_before_lookup()
         let mut proposal = view.proposal.clone();
         proposal.data.view_change_evidence = Some(evidence);
         let leaf: Leaf2<TestTypes> = proposal.data.clone().into();
-        proposal.signature = BLSPubKey::sign(&view.leader_private_key, leaf.commit().as_ref())
-            .expect("sign the proposal");
+        proposal.signature = BLSPubKey::sign(
+            &view.leader_private_key,
+            leaf.commit().as_ref(),
+            SchemeId::Bls,
+        )
+        .expect("sign the proposal");
 
         let mut validator = ProposalValidator::new(
             membership.clone(),
@@ -857,8 +869,12 @@ async fn unsigned_genesis_upgrade_certificate_is_rejected() {
         PhantomData,
     ));
     let leaf: Leaf2<TestTypes> = proposal.data.clone().into();
-    proposal.signature = BLSPubKey::sign(&view.leader_private_key, leaf.commit().as_ref())
-        .expect("sign the proposal");
+    proposal.signature = BLSPubKey::sign(
+        &view.leader_private_key,
+        leaf.commit().as_ref(),
+        SchemeId::Bls,
+    )
+    .expect("sign the proposal");
 
     let result = validate_with_genesis_qc(proposal, Some(&genesis_qc)).await;
     assert!(
