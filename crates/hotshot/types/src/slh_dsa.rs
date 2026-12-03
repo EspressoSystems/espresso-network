@@ -3,7 +3,8 @@
 //! Keys and signatures hold raw bytes, so they compare, hash and serialize without a
 //! cryptographic library. Signing and verifying call OpenSSL and need the `openssl` feature.
 //! Builds for constrained targets leave it off: there every signing and every verification fails
-//! with [`Error::Unsupported`], and keys cannot be generated.
+//! with [`Error::Unsupported`], and keys cannot be generated. [`SUPPORTED`] tells the two builds
+//! apart at compile time.
 //!
 //! Signatures are the pure, hedged variant of FIPS 205. A signature is made under a [`Context`],
 //! which is empty unless the caller names one.
@@ -28,6 +29,22 @@ use crate::light_client::{CircuitField, ToFieldsLightClientCompat};
 #[cfg(feature = "openssl")]
 mod ossl;
 mod params;
+
+/// Whether this build signs and verifies: whether it has the `openssl` feature.
+///
+/// Without the feature every signature fails to verify. A caller that reduces verification to yes
+/// or no cannot tell that from a forged signature, so a node built that way rejects every SLH-DSA
+/// message and reports nothing else. The crate's own tests turn the feature on, and Cargo unifies
+/// features across a workspace test build, so tests pass for a binary that forgot it. A binary
+/// that verifies SLH-DSA therefore asserts this when it is compiled:
+///
+/// ```
+/// const _: () = assert!(
+///     hotshot_types::slh_dsa::SUPPORTED,
+///     "enable the `openssl` feature of hotshot-types"
+/// );
+/// ```
+pub const SUPPORTED: bool = cfg!(feature = "openssl");
 
 /// The parameter set consensus signs with.
 ///
