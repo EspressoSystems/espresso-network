@@ -26,6 +26,11 @@ use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 pub struct Certificate<P: ParameterSet> {
     signers: BitVec,
     signatures: Vec<Signature<P>>,
+    /// SHA-256 of the signatures, joined end to end.
+    ///
+    /// Every commitment of the certificate reads it, and a leaf commits to its certificate each
+    /// time the leaf is committed to, so it is computed once, when the certificate is built.
+    signatures_digest: [u8; 32],
 }
 
 /// The stake table a certificate is assembled for and checked against.
@@ -131,24 +136,19 @@ impl<P: ParameterSet> Certificate<P> {
     ///
     /// They reach every leaf commitment, so they are a consensus rule. Every commitment copies
     /// and hashes them, which is why a digest stands in for the signatures: the result has one
-    /// small size for any parameter set. The layout is the BLS certificate's up to the last
-    /// label, which differs so that the two schemes never give the same bytes.
+    /// small size for any parameter set, and the signatures are hashed once for the certificate,
+    /// not once for each commitment. The layout is the BLS certificate's up to the last label,
+    /// which differs so that the two schemes never give the same bytes.
     pub fn commitment_bytes(&self) -> Vec<u8> {
         let signers = bincode_opts()
             .serialize(&self.signers.as_bitslice())
             .expect("signer bits serialize into a vector");
-        // The signatures of one parameter set have one length, so joining them end to end is
-        // unambiguous.
-        let mut signatures = Sha256::new();
-        for signature in &self.signatures {
-            signatures.update(signature.as_bytes());
-        }
         [
             b"Yes".as_slice(),
             b"bitvec proof",
             &signers,
             b"slh-dsa signatures digest",
-            &signatures.finalize(),
+            &self.signatures_digest,
         ]
         .concat()
     }
@@ -163,9 +163,16 @@ impl<P: ParameterSet> Certificate<P> {
                 signers: count,
             });
         }
+        // The signatures of one parameter set have one length, so joining them end to end is
+        // unambiguous.
+        let mut digest = Sha256::new();
+        for signature in &signatures {
+            digest.update(signature.as_bytes());
+        }
         Ok(Self {
             signers,
             signatures,
+            signatures_digest: digest.finalize().into(),
         })
     }
 
