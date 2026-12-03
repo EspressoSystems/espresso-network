@@ -367,7 +367,7 @@ mod tests {
     use bitvec::prelude::*;
     use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
 
-    use super::{BLSPrivKey, BLSPubKey};
+    use super::{BLSPubKey, ConsensusPrivKey};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
@@ -431,7 +431,7 @@ mod tests {
             &[sig1, sig2],
         )
         .unwrap();
-        let result = BLSPubKey::signers(&qc_pp, &qc).unwrap();
+        let result = BLSPubKey::signers(&qc_pp, &qc.into()).unwrap();
         assert_eq!(result, vec![kp1.ver_key(), kp2.ver_key()]);
     }
 
@@ -493,7 +493,7 @@ mod tests {
     const MSG: [u8; 32] = [55; 32];
 
     /// The private keys and unit-stake entries of three members, in stake table order.
-    fn committee_of_three() -> (Vec<BLSPrivKey>, Vec<StakeTableEntry<BLSPubKey>>) {
+    fn committee_of_three() -> (Vec<ConsensusPrivKey>, Vec<StakeTableEntry<BLSPubKey>>) {
         (0..3)
             .map(|index| {
                 let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], index);
@@ -504,7 +504,7 @@ mod tests {
 
     /// The signatures over [`MSG`] of the members at `signers`, by stake table index.
     fn signatures(
-        keys: &[BLSPrivKey],
+        keys: &[ConsensusPrivKey],
         signers: &[usize],
     ) -> BTreeMap<usize, <BLSPubKey as SignatureKey>::PureAssembledSignatureType> {
         signers
@@ -550,7 +550,7 @@ mod tests {
         )
         .unwrap();
         let qc_bad = (sig, wrong_bv);
-        let result = BLSPubKey::signers(&qc_pp, &qc_bad);
+        let result = BLSPubKey::signers(&qc_pp, &qc_bad.into());
         assert!(result.is_err());
     }
 }

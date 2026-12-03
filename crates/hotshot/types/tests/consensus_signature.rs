@@ -130,10 +130,12 @@ fn bls_certificate_signer_bits_and_commitment_bytes_are_the_bare_pairs() {
     let qc = Qc::Bls(signature.clone(), signers.clone());
 
     assert_eq!(qc.signer_bits(), signers.as_bitslice());
-    assert_eq!(
-        qc.commitment_bytes(),
-        <BLSPubKey as SignatureKey>::commitment_bytes(&(signature, signers))
-    );
+    let mut bare_pair_bytes = b"Yes".to_vec();
+    bare_pair_bytes.extend(b"bitvec proof");
+    bare_pair_bytes.extend(bincode_opts().serialize(signers.as_bitslice()).unwrap());
+    bare_pair_bytes.extend(b"aggregated signature");
+    bare_pair_bytes.extend(bincode_opts().serialize(&signature).unwrap());
+    assert_eq!(qc.commitment_bytes(), bare_pair_bytes);
 }
 
 #[test]
@@ -378,7 +380,10 @@ fn v7_vector(name: &str) -> (Vec<u8>, Vec<u8>) {
 
 fn bls_signature() -> BLSSignature {
     let (_, key) = bls_members().swap_remove(0);
-    BLSPubKey::sign(&key, MESSAGE, SchemeId::Bls).unwrap()
+    let Sig::Bls(signature) = BLSPubKey::sign(&key.into(), MESSAGE, SchemeId::Bls).unwrap() else {
+        panic!("a BLS key signs in the BLS form");
+    };
+    signature
 }
 
 /// A BLS certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
@@ -394,12 +399,15 @@ fn bls_certificate() -> (BLSSignature, BitVec) {
         .map(|&index| {
             (
                 index,
-                BLSPubKey::sign(&members[index].1, MESSAGE, SchemeId::Bls).unwrap(),
+                BLSPubKey::sign(&members[index].1.clone().into(), MESSAGE, SchemeId::Bls).unwrap(),
             )
         })
         .collect();
     let params = BLSPubKey::public_parameter(&entries, U256::from(THRESHOLD));
-    BLSPubKey::assemble(&params, &signatures).unwrap()
+    let Qc::Bls(signature, signers) = BLSPubKey::assemble(&params, &signatures).unwrap() else {
+        panic!("a BLS key assembles the BLS form");
+    };
+    (signature, signers)
 }
 
 fn slh_dsa_signature() -> SlhDsaSignature {
@@ -431,7 +439,11 @@ fn slh_dsa_certificate() -> SlhDsaQc {
 
 fn bls_members() -> Vec<(BLSPubKey, BLSPrivKey)> {
     (0..STAKES.len() as u64)
-        .map(|index| <BLSPubKey as SignatureKey>::generated_from_seed_indexed([0; 32], index))
+        .map(|index| {
+            let (key, private_key) =
+                <BLSPubKey as SignatureKey>::generated_from_seed_indexed([0; 32], index);
+            (key, private_key.bls().clone())
+        })
         .collect()
 }
 

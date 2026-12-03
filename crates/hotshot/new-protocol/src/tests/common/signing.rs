@@ -11,10 +11,11 @@ use hotshot_example_types::{
     storage_types::TestStorage,
 };
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::EpochNumber,
     drb::INITIAL_DRB_RESULT,
     epoch_membership::EpochMembershipCoordinator,
-    signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signature_key::{BLSPubKey, SchnorrPubKey},
     signer::Signer,
     traits::signature_key::SignatureKey,
 };
@@ -56,6 +57,6 @@ pub(crate) fn test_memberships() -> EpochMembershipCoordinator<TestTypes> {
 ///
 /// It signs with the scheme of the message epoch's stake table. These stake
 /// tables hold BLS keys, so its signatures are BLS.
-pub(crate) fn test_signer(private_key: &BLSPrivKey) -> Signer<TestTypes> {
+pub(crate) fn test_signer(private_key: &ConsensusPrivKey) -> Signer<TestTypes> {
     Signer::new(private_key.clone(), test_memberships())
 }

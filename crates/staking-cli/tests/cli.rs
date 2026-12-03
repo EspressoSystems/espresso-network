@@ -17,10 +17,7 @@ use espresso_types::{
     v0_3::{Fetcher, RegisteredValidator},
 };
 use hotshot_contract_adapter::{sol_types::StakeTableV3, stake_table::StakeTableContractVersion};
-use hotshot_types::{
-    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey,
-    traits::signature_key::SignatureKey as _, x25519,
-};
+use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey, x25519};
 use predicates::{prelude::PredicateBooleanExt, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use serde::Deserialize;
@@ -3729,7 +3726,7 @@ async fn test_cli_register_validator_with_espresso_mnemonic() -> Result<()> {
     let validator = fetch_validator(&system).await?;
     assert_eq!(
         validator.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
     assert_eq!(
         validator.state_ver_key,
@@ -3760,7 +3757,7 @@ async fn test_cli_register_validator_with_espresso_mnemonic_env() -> Result<()> 
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
     assert_eq!(
         fetch_validator(&system).await?.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
 
     Ok(())
@@ -3781,7 +3778,7 @@ async fn test_cli_espresso_mnemonic_defaults_to_index_zero() -> Result<()> {
     let validator = fetch_validator(&system).await?;
     assert_eq!(
         validator.stake_table_key,
-        Some(BLSPubKey::from_private(&espresso_keys(0).staking))
+        Some(BLSPubKey::from(&espresso_keys(0).staking))
     );
     // V2 does not record an x25519 key, so the mnemonic must not supply one.
     assert_eq!(validator.x25519_key, None);
@@ -3807,7 +3804,7 @@ async fn test_cli_update_consensus_keys_with_espresso_mnemonic(
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
     assert_eq!(
         fetch_validator(&system).await?.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
 
     Ok(())

@@ -725,7 +725,7 @@ async fn rotate_validator(rotation: Rotation) -> anyhow::Result<()> {
                 stake_table: net.stake_table,
                 payload: NodeSignatures::create(
                     account,
-                    &BLSKeyPair::from(new_bls.clone()),
+                    &BLSKeyPair::from(new_bls.bls().clone()),
                     &new_state,
                 ),
                 version: StakeTableContractVersion::V3,

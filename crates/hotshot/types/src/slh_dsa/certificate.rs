@@ -249,6 +249,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        consensus_signature::ConsensusSignature,
         signature_key::{BLSPubKey, BLSSignature},
         slh_dsa::{SecretKey, Sha2_128f, Sha2_256f, Shake128f},
         traits::signature_key::{SchemeId, SignatureKey},
@@ -539,10 +540,12 @@ mod tests {
     fn bls_and_slh_dsa_certificates_do_not_decode_as_each_other() {
         let signers: BitVec = bits![0, 1, 1, 0].into();
         let (_, bls_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
-        let bls = (
-            BLSPubKey::sign(&bls_key, MESSAGE, SchemeId::Bls).unwrap(),
-            signers.clone(),
-        );
+        let ConsensusSignature::Bls(bls_signature) =
+            BLSPubKey::sign(&bls_key, MESSAGE, SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
+        let bls = (bls_signature, signers.clone());
         let slh_dsa = filler_certificate(&signers, &[1, 2]);
 
         let bytes = bincode::serialize(&bls).unwrap();
