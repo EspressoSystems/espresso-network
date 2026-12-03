@@ -98,7 +98,7 @@ pub enum Error {
 
 impl<P: ParameterSet> PublicKey<P> {
     /// The tag of a public key in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_VER_KEY";
+    pub const TAG: &'static str = P::PUBLIC_KEY_TAG;
 
     /// Checks that `signature` signs `message` under this key.
     ///
@@ -122,7 +122,7 @@ impl<P: ParameterSet> PublicKey<P> {
 
 impl<P: ParameterSet> SecretKey<P> {
     /// The tag of a secret key in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_SIGNING_KEY";
+    pub const TAG: &'static str = P::SECRET_KEY_TAG;
 
     /// A new random key.
     #[cfg(feature = "openssl")]
@@ -176,7 +176,7 @@ impl<P: ParameterSet> SecretKey<P> {
 
 impl<P: ParameterSet> Signature<P> {
     /// The tag of a signature in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_SIG";
+    pub const TAG: &'static str = P::SIGNATURE_TAG;
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -513,7 +513,10 @@ mod tests {
         let signature = key.sign(MESSAGE).unwrap();
 
         let json = serde_json::to_string(&public_key).unwrap();
-        assert!(json.starts_with("\"SLH_DSA_VER_KEY~"), "{json}");
+        assert!(
+            json.starts_with(&format!("\"{}~", P::PUBLIC_KEY_TAG)),
+            "{json}"
+        );
         assert_eq!(json, format!("\"{public_key}\""));
         assert_eq!(
             serde_json::from_str::<PublicKey<P>>(&json).unwrap(),
@@ -526,7 +529,10 @@ mod tests {
         );
 
         let json = serde_json::to_string(&signature).unwrap();
-        assert!(json.starts_with("\"SLH_DSA_SIG~"), "{json}");
+        assert!(
+            json.starts_with(&format!("\"{}~", P::SIGNATURE_TAG)),
+            "{json}"
+        );
         assert_eq!(
             serde_json::from_str::<Signature<P>>(&json).unwrap(),
             signature
@@ -538,7 +544,7 @@ mod tests {
         );
 
         let tagged = key.to_tagged_base64();
-        assert_eq!(tagged.tag(), "SLH_DSA_SIGNING_KEY");
+        assert_eq!(tagged.tag(), P::SECRET_KEY_TAG);
         assert_eq!(SecretKey::<P>::try_from(&tagged).unwrap(), key);
 
         // A value under another tag is rejected, in both formats.
@@ -547,7 +553,8 @@ mod tests {
         assert!(bincode::deserialize::<PublicKey<P>>(&bytes).is_err());
         assert!(matches!(
             PublicKey::<P>::try_from(&TaggedBase64::from(&signature)),
-            Err(Error::Tag { expected: "SLH_DSA_VER_KEY", actual }) if actual == "SLH_DSA_SIG"
+            Err(Error::Tag { expected, actual })
+                if expected == P::PUBLIC_KEY_TAG && actual == P::SIGNATURE_TAG
         ));
     }
 
@@ -579,6 +586,29 @@ mod tests {
             key.to_fields()[0].to_string(),
             "210078032503972291749094816107336942601597726403309966920291009030371228040"
         );
+    }
+
+    /// SHA2-128s and SHAKE-128s keys and signatures have the same lengths, as do the other
+    /// pairs, so a value of one set parses as the other's bytes. The tag is what rejects it.
+    #[test]
+    fn a_tag_names_its_parameter_set() {
+        assert_eq!(Sha2_128s::PUBLIC_KEY_TAG, "SLH_DSA_SHA2_128S_VER_KEY");
+        assert_eq!(Sha2_128s::SECRET_KEY_TAG, "SLH_DSA_SHA2_128S_SIGNING_KEY");
+        assert_eq!(Sha2_128s::SIGNATURE_TAG, "SLH_DSA_SHA2_128S_SIG");
+        assert_eq!(Shake256f::SIGNATURE_TAG, "SLH_DSA_SHAKE_256F_SIG");
+
+        let key = seeded::<Sha2_128s>(1);
+        let signature = key.sign(MESSAGE).unwrap();
+        assert_eq!(Sha2_128s::SIGNATURE_LEN, Shake128s::SIGNATURE_LEN);
+
+        let public_key = serde_json::to_string(&key.public_key()).unwrap();
+        assert!(serde_json::from_str::<PublicKey<Shake128s>>(&public_key).is_err());
+        assert!(serde_json::from_str::<PublicKey<Sha2_128f>>(&public_key).is_err());
+        let json = serde_json::to_string(&signature).unwrap();
+        assert!(serde_json::from_str::<Signature<Shake128s>>(&json).is_err());
+        let bytes = bincode::serialize(&signature).unwrap();
+        assert!(bincode::deserialize::<Signature<Shake128s>>(&bytes).is_err());
+        assert!(SecretKey::<Shake128s>::try_from(&key.to_tagged_base64()).is_err());
     }
 
     /// `Debug` must not print a secret key, and must not print a whole signature.
