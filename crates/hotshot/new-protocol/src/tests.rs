@@ -19,6 +19,7 @@ mod restarts;
 mod safety;
 mod scenario;
 mod sign_sites;
+mod signature_scheme;
 mod signer;
 mod signer_id;
 mod stake_table_changes;
