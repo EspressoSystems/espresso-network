@@ -137,11 +137,11 @@ impl TryFrom<KeySetOptions> for KeySet {
             let entropy = mnemonic.to_seed(None).context("invalid mnemonic")?;
             let index = opt.index.unwrap_or_default();
             if staking.is_none() {
-                let seed = blake3::derive_key("espresso staking key", &entropy);
+                let seed = blake3::derive_key("espresso staking key", &entropy[..]);
                 staking = Some(BLSPubKey::generated_from_seed_indexed(seed, index).1);
             }
             if state.is_none() {
-                let seed = blake3::derive_key("espresso state key", &entropy);
+                let seed = blake3::derive_key("espresso state key", &entropy[..]);
                 state = Some(
                     StateKeyPair::generate_from_seed_indexed(seed, index)
                         .0
@@ -149,7 +149,7 @@ impl TryFrom<KeySetOptions> for KeySet {
                 );
             }
             if x25519.is_none() {
-                let seed = blake3::derive_key("espresso x25519 key", &entropy);
+                let seed = blake3::derive_key("espresso x25519 key", &entropy[..]);
                 x25519 = Some(
                     x25519::Keypair::generated_from_seed_indexed(seed, index)
                         .context("generating x25519 key from mnemonic")?
@@ -245,8 +245,10 @@ mod tests {
 
     use super::*;
 
+    /// The keys of a fixed mnemonic, which every version of `coins_bip39` can read.
     fn generate_keys() -> KeySet {
-        KeySet::from_mnemonic(Mnemonic::new(&mut rand::rngs::OsRng), None).unwrap()
+        let phrase = "test test test test test test test test test test test junk";
+        KeySet::from_mnemonic(Mnemonic::new_from_phrase(phrase).unwrap(), None).unwrap()
     }
 
     fn staking_tb64(keys: &KeySet) -> TaggedBase64 {
