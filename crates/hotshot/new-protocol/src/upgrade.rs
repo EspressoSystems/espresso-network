@@ -61,23 +61,16 @@ pub(crate) fn expected_upgrade_data(
 pub struct UpgradeProtocol<T: NodeType> {
     config: UpgradeConfig,
     upgrade_lock: UpgradeLock<T>,
-    public_key: T::SignatureKey,
     signer: Signer<T>,
     proposed_views: BTreeSet<ViewNumber>,
     voted_views: BTreeSet<ViewNumber>,
 }
 
 impl<T: NodeType> UpgradeProtocol<T> {
-    pub fn new(
-        config: UpgradeConfig,
-        upgrade_lock: UpgradeLock<T>,
-        public_key: T::SignatureKey,
-        signer: Signer<T>,
-    ) -> Self {
+    pub fn new(config: UpgradeConfig, upgrade_lock: UpgradeLock<T>, signer: Signer<T>) -> Self {
         Self {
             config,
             upgrade_lock,
-            public_key,
             signer,
             proposed_views: BTreeSet::new(),
             voted_views: BTreeSet::new(),
@@ -158,7 +151,6 @@ impl<T: NodeType> UpgradeProtocol<T> {
         let vote = match UpgradeVote2::<T>::create_signed_vote(
             data.clone(),
             view,
-            &self.public_key,
             &self.signer,
             &self.upgrade_lock,
         ) {
@@ -224,9 +216,9 @@ mod tests {
     type Key = <TestTypes as NodeType>::SignatureKey;
 
     fn upgrade_protocol(config: UpgradeConfig) -> UpgradeProtocol<TestTypes> {
-        let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
+        let (_, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::new(Upgrade::new(version(0, 6), version(0, 7)));
-        UpgradeProtocol::new(config, lock, public_key, test_signer(&private_key))
+        UpgradeProtocol::new(config, lock, test_signer(&private_key))
     }
 
     fn open_view_windows() -> UpgradeConfig {
@@ -290,14 +282,10 @@ mod tests {
 
     #[test]
     fn trivial_upgrade_never_proposes() {
-        let (public_key, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
+        let (_, private_key) = Key::generated_from_seed_indexed([0; 32], 0);
         let lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(version(0, 6)));
-        let mut protocol = UpgradeProtocol::new(
-            open_view_windows(),
-            lock,
-            public_key,
-            test_signer(&private_key),
-        );
+        let mut protocol =
+            UpgradeProtocol::new(open_view_windows(), lock, test_signer(&private_key));
         assert!(
             protocol
                 .maybe_propose(ViewNumber::new(7), EpochNumber::genesis())
@@ -309,7 +297,7 @@ mod tests {
     fn votes_only_for_expected_data_from_leader() {
         let mut leader = upgrade_protocol(open_view_windows());
         let mut voter = upgrade_protocol(open_view_windows());
-        let leader_key = leader.public_key;
+        let (leader_key, _) = Key::generated_from_seed_indexed([0; 32], 0);
         let view = ViewNumber::new(7);
         let epoch = EpochNumber::new(1);
 

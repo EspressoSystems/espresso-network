@@ -223,9 +223,9 @@ async fn late_certificate1_at_the_boundary_is_committed_by_a_revote() {
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let block = BlockHeader::<TestTypes>::block_number(&boundary.proposal.data.block_header);
-    let cert1_12 = build_cert1(leaf, epoch(1), block, &membership, view(12), &pk, &sk);
+    let cert1_12 = build_cert1(leaf, epoch(1), block, &membership, view(12), &sk);
     harness
         .apply(ConsensusInput::Certificate1(ValidCert::new(
             cert1_12.clone(),
@@ -242,7 +242,7 @@ async fn late_certificate1_at_the_boundary_is_committed_by_a_revote() {
     );
 
     // Its Certificate2 commits the boundary block, and the epoch changes.
-    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &pk, &sk);
+    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &sk);
     harness
         .apply(ConsensusInput::Certificate2(ValidCert::new(
             cert2_12.clone(),
@@ -502,9 +502,9 @@ async fn revote_lock_over_a_decided_last_block_fetches_no_payload() {
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let block = BlockHeader::<TestTypes>::block_number(&boundary.proposal.data.block_header);
-    let cert1_12 = build_cert1(leaf, epoch(1), block, &membership, view(12), &pk, &sk);
+    let cert1_12 = build_cert1(leaf, epoch(1), block, &membership, view(12), &sk);
     // Of epoch 1, which the node is still in: a lock of an epoch it has left
     // fetches nothing whatever its block.
     assert_eq!(harness.consensus.current_epoch(), epoch(1));
@@ -697,9 +697,9 @@ async fn fetched_lock_block_decided_by_a_revote_fetches_no_payload() {
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let block = BlockHeader::<TestTypes>::block_number(&boundary.proposal.data.block_header);
-    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &pk, &sk);
+    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &sk);
     harness
         .apply(ConsensusInput::Certificate2(ValidCert::new(
             cert2_12,
@@ -777,9 +777,9 @@ async fn own_certificate1_advancing_the_view_decides_a_revoted_block() {
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let block = BlockHeader::<TestTypes>::block_number(&boundary.proposal.data.block_header);
-    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &pk, &sk);
+    let cert2_12 = build_cert2(leaf, epoch(1), block, &membership, view(12), &sk);
     harness
         .apply(ConsensusInput::Certificate2(ValidCert::new(
             cert2_12,
@@ -897,10 +897,10 @@ async fn revote_behind_its_timeout_certificates_lock_gets_no_vote1() {
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let block = BlockHeader::<TestTypes>::block_number(&boundary.proposal.data.block_header);
     let other = proposal_commitment(&test_data.views[BOUNDARY - 1].proposal.data);
-    let lock = build_cert1(other, epoch(1), block, &membership, view(11), &pk, &sk);
+    let lock = build_cert1(other, epoch(1), block, &membership, view(11), &sk);
     let TimeoutEvidence::V3(timeout) = timeout_cert(&harness, view(11), Some(lock)) else {
         unreachable!()
     };
@@ -1437,10 +1437,10 @@ fn revote_certs(
         .membership_coordinator
         .membership_for_epoch(epoch(1))
         .unwrap();
-    let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     (
-        build_cert1(leaf, epoch(1), block, &membership, v, &pk, &sk),
-        build_cert2(leaf, epoch(1), block, &membership, v, &pk, &sk),
+        build_cert1(leaf, epoch(1), block, &membership, v, &sk),
+        build_cert2(leaf, epoch(1), block, &membership, v, &sk),
     )
 }
 

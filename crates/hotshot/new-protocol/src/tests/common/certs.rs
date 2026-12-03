@@ -30,7 +30,6 @@ pub fn build_cert<
     data: DATAType,
     epoch_membership: &EpochMembership<TYPES>,
     view: ViewNumber,
-    public_key: &TYPES::SignatureKey,
     private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
     upgrade_lock: &UpgradeLock<TYPES>,
 ) -> CERT {
@@ -44,7 +43,6 @@ pub fn build_cert<
     let vote = SimpleVote::<TYPES, DATAType>::create_signed_vote(
         data,
         view,
-        public_key,
         &Signer::new(private_key.clone(), epoch_membership.coordinator.clone()),
         upgrade_lock,
     )
@@ -89,11 +87,10 @@ fn build_assembled_sig<
     let mut sig_lists = Vec::new();
 
     for node_id in 0..total_nodes {
-        let (private_key_i, public_key_i) = key_pair_for_id::<TYPES>(node_id.try_into().unwrap());
+        let (private_key_i, _) = key_pair_for_id::<TYPES>(node_id.try_into().unwrap());
         let vote: SimpleVote<TYPES, DATAType> = SimpleVote::<TYPES, DATAType>::create_signed_vote(
             data.clone(),
             view,
-            &public_key_i,
             &Signer::new(private_key_i.clone(), epoch_membership.coordinator.clone()),
             upgrade_lock,
         )
