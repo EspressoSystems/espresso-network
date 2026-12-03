@@ -6,7 +6,8 @@ use hotshot_types::{
     data::ViewNumber,
     epoch_membership::EpochMembership,
     message::UpgradeLock,
-    simple_vote::{SimpleVote, VersionedVoteData, Voteable},
+    signer::Signer,
+    simple_vote::{HasEpoch, SimpleVote, VersionedVoteData, Voteable},
     stake_table::StakeTableEntries,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
     vote::{Certificate, HasViewNumber, Vote},
@@ -21,14 +22,13 @@ pub type TestNodeKeyMap = BTreeMap<
 /// whose own vote is cast with `public_key` and `private_key`.
 pub fn build_cert<
     TYPES: NodeType,
-    DATAType: Voteable<TYPES> + 'static,
+    DATAType: Voteable<TYPES> + HasEpoch + 'static,
     VOTE: Vote<TYPES, Commitment = DATAType>,
     CERT: Certificate<TYPES, VOTE::Commitment, Voteable = VOTE::Commitment>,
 >(
     data: DATAType,
     epoch_membership: &EpochMembership<TYPES>,
     view: ViewNumber,
-    public_key: &TYPES::SignatureKey,
     private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
     upgrade_lock: &UpgradeLock<TYPES>,
 ) -> CERT {
@@ -42,8 +42,7 @@ pub fn build_cert<
     let vote = SimpleVote::<TYPES, DATAType>::create_signed_vote(
         data,
         view,
-        public_key,
-        private_key,
+        &Signer::new(private_key.clone(), epoch_membership.coordinator.clone()),
         upgrade_lock,
     )
     .expect("Failed to sign data!");
@@ -67,7 +66,7 @@ fn build_assembled_sig<
     TYPES: NodeType,
     VOTE: Vote<TYPES>,
     CERT: Certificate<TYPES, VOTE::Commitment, Voteable = VOTE::Commitment>,
-    DATAType: Voteable<TYPES> + 'static,
+    DATAType: Voteable<TYPES> + HasEpoch + 'static,
 >(
     data: &DATAType,
     epoch_membership: &EpochMembership<TYPES>,
@@ -85,12 +84,11 @@ fn build_assembled_sig<
     let mut signatures = BTreeMap::new();
 
     for node_id in 0..stake_table.len() {
-        let (private_key_i, public_key_i) = key_pair_for_id::<TYPES>(node_id.try_into().unwrap());
+        let (private_key_i, _) = key_pair_for_id::<TYPES>(node_id.try_into().unwrap());
         let vote: SimpleVote<TYPES, DATAType> = SimpleVote::<TYPES, DATAType>::create_signed_vote(
             data.clone(),
             view,
-            &public_key_i,
-            &private_key_i,
+            &Signer::new(private_key_i.clone(), epoch_membership.coordinator.clone()),
             upgrade_lock,
         )
         .expect("Failed to sign data!");

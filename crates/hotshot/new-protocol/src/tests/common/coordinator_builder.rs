@@ -14,6 +14,7 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::UpgradeCertificate2,
     simple_vote::QuorumData2,
     traits::{signature_key::SignatureKey, storage::Storage as _},
@@ -68,7 +69,7 @@ pub async fn build_test_coordinator(
     upgrade: UpgradeSetup,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
 ) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
     let state_private_key = state_key_pair.sign_key_ref().clone();
     let instance = Arc::new(TestInstanceState::default());
@@ -101,8 +102,7 @@ pub async fn build_test_coordinator(
 
     let mut consensus = Consensus::new(
         membership.clone(),
-        public_key,
-        private_key.clone(),
+        Signer::new(private_key.clone(), membership.clone()),
         state_private_key,
         10,
         upgrade_lock.clone(),
@@ -113,8 +113,7 @@ pub async fn build_test_coordinator(
     let vid_disperser = VidDisperser::new(
         membership.clone(),
         network.sender().clone(),
-        public_key,
-        private_key.clone(),
+        Signer::new(private_key.clone(), membership.clone()),
     );
     let vid_reconstructor = VidReconstructor::new();
 
@@ -275,8 +274,7 @@ pub async fn build_test_coordinator(
         .upgrade_protocol(UpgradeProtocol::new(
             upgrade_config,
             upgrade_lock.clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
         .vid_disperser(vid_disperser)
@@ -285,13 +283,15 @@ pub async fn build_test_coordinator(
         .block_builder(block_builder)
         .proposal_validator(proposal_validator)
         .share_validator(share_validator)
-        .storage(crate::storage::Storage::new(storage, private_key))
+        .storage(crate::storage::Storage::new(
+            storage,
+            Signer::new(private_key, membership.clone()),
+        ))
         .client(client)
         .membership_coordinator(membership)
         .outbox(Outbox::new())
         .external_tx(external_tx)
         .timer(Timer::new(view_timeout, ViewNumber::genesis()))
-        .public_key(public_key)
         .build();
 
     // Emit initial ViewChanged + RequestBlockAndHeader (if leader).

@@ -48,6 +48,7 @@ pub mod network;
 pub mod qc;
 pub mod request_response;
 pub mod signature_key;
+pub mod signer;
 pub mod simple_certificate;
 pub mod simple_vote;
 pub mod stake_table;

@@ -207,7 +207,9 @@ mod tests {
 
     use super::{Cert, CheckedAccumulator};
     use crate::{
-        helpers::test_upgrade_lock, message::Vote2, tests::common::utils::mock_membership,
+        helpers::test_upgrade_lock,
+        message::Vote2,
+        tests::common::{signing::test_signer, utils::mock_membership},
     };
 
     type Accumulator = CheckedAccumulator<TestTypes, Vote2<TestTypes>, SuccessThreshold>;
@@ -271,14 +273,14 @@ mod tests {
     }
 
     fn vote(node: u64) -> Vote2<TestTypes> {
-        let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node);
         let data = Vote2Data {
             leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf").finalize(),
             epoch: EpochNumber::genesis(),
             block_number: 1,
         };
         let view = ViewNumber::new(1);
-        SimpleVote::create_signed_vote(data, view, &key, &private_key, &test_upgrade_lock())
+        SimpleVote::create_signed_vote(data, view, &test_signer(&private_key), &test_upgrade_lock())
             .unwrap()
     }
 

@@ -10,7 +10,10 @@ use hotshot_types::{
 use tokio::time::timeout;
 
 use super::common::utils::{build_cert1, mock_membership};
-use crate::storage::{ActionKind, Storage, StorageOutput};
+use crate::{
+    storage::{ActionKind, Storage, StorageOutput},
+    tests::common::signing::test_signer,
+};
 
 fn test_storage() -> (
     Storage<TestTypes, TestStorage<TestTypes>>,
@@ -18,7 +21,10 @@ fn test_storage() -> (
 ) {
     let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let inner = TestStorage::<TestTypes>::default();
-    (Storage::new(inner.clone(), private_key), inner)
+    (
+        Storage::new(inner.clone(), test_signer(&private_key)),
+        inner,
+    )
 }
 
 /// A successful write surfaces exactly one completion through `next()`.
@@ -80,10 +86,10 @@ async fn test_gc_does_not_abort_the_boundary_certificate() {
     let (mut storage, inner) = test_storage();
     let epoch = EpochNumber::genesis();
     let membership = mock_membership().membership_for_epoch(epoch).unwrap();
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let leaf = RawCommitmentBuilder::new("leaf").u64(9).finalize();
     let view = ViewNumber::new(10);
-    let cert = build_cert1(leaf, epoch, 9, &membership, view, &public_key, &private_key);
+    let cert = build_cert1(leaf, epoch, 9, &membership, view, &private_key);
 
     inner.should_return_err.store(true, Ordering::Relaxed);
     storage.append_boundary_qc2(cert.clone());

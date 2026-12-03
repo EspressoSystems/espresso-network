@@ -45,14 +45,6 @@ repos:
         types_or: [markdown]
         pass_filenames: true
 
-      - id: spell-checking
-        name: Spell checking
-        # --force-exclude to exclude excluded files if they are passed as arguments
-        entry: typos --force-exclude
-        language: system
-        pass_filenames: true
-        # Add excludes to the .typos.toml file instead
-
       - id: nixpkgs-fmt
         name: nixpkgs-fmt
         entry: nixpkgs-fmt

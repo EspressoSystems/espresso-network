@@ -13,7 +13,7 @@ use espresso_dev_node::{AltChainInfo, DevInfo, SetHotshotDownReqBody, SetHotshot
 use espresso_node::SequencerApiVersion;
 use espresso_types::{BlockMerkleTree, Header, NamespaceProofQueryData, SeqTypes, Transaction};
 use futures::{StreamExt, TryStreamExt};
-use hotshot_contract_adapter::sol_types::LightClientV2Mock;
+use hotshot_contract_adapter::sol_types::LightClientV3Mock;
 use hotshot_query_service::{
     availability::{BlockQueryData, TransactionQueryData, VidCommonQueryData},
     explorer::TransactionDetailResponse,
@@ -277,7 +277,7 @@ async fn slow_dev_node_test(#[values("0.6", "0.7")] version: &str) {
             .wallet(EthereumWallet::from(signer))
             .connect_http(l1_url.clone());
 
-        let light_client = LightClientV2Mock::new(light_client_address, &provider);
+        let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
         while light_client
             .getHotShotCommitment(U256::from(1))
@@ -432,7 +432,7 @@ async fn slow_dev_node_multiple_lc_providers_test() {
             .wallet(EthereumWallet::from(signer))
             .connect_http(l1_url.clone());
 
-        let light_client = LightClientV2Mock::new(light_client_address, &provider);
+        let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
         while light_client
             .getHotShotCommitment(U256::from(1))
@@ -463,7 +463,7 @@ async fn slow_dev_node_multiple_lc_providers_test() {
                 .wallet(EthereumWallet::from(signer))
                 .connect_http(provider_url.clone());
 
-            let light_client = LightClientV2Mock::new(light_client_address, &provider);
+            let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
             while light_client
                 .getHotShotCommitment(U256::from(1))
