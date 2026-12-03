@@ -46,14 +46,14 @@ pub trait Scheme: Sized {
     ///
     /// A scheme that does not aggregate lists its signatures in index order, and a verifier
     /// pairs each one with the key at its index. Taking them by index leaves no order for a
-    /// caller to get wrong. The map is taken by value because an SLH-DSA signature is 8 to 50 KB,
-    /// and a borrowed map would have every one copied. The signatures themselves are not checked.
+    /// caller to get wrong. The map is borrowed, as `SignatureKey::assemble` borrows it. The
+    /// signatures themselves are not checked.
     ///
     /// # Errors
     /// Fails if an index is outside `table`, or if the signers hold less than the threshold.
     fn aggregate(
         table: &StakeTable<'_, Self>,
-        signatures: BTreeMap<usize, Self::Signature>,
+        signatures: &BTreeMap<usize, Self::Signature>,
     ) -> Result<Self::Aggregate, Self::AggregateError>;
 
     /// Checks that the signers of `aggregate` hold the threshold stake of `table` and that each
@@ -180,11 +180,11 @@ mod tests {
             descending.insert(index, ascending[&index].clone());
         }
 
-        let aggregate = S::aggregate(&members.table(14), descending).unwrap();
+        let aggregate = S::aggregate(&members.table(14), &descending).unwrap();
 
         assert_eq!(
             aggregate,
-            S::aggregate(&members.table(14), ascending).unwrap()
+            S::aggregate(&members.table(14), &ascending).unwrap()
         );
         let stake = S::verify_aggregate(&members.table(14), MESSAGE, &aggregate).unwrap();
         assert_eq!(stake, U256::from(14));
@@ -192,7 +192,7 @@ mod tests {
 
     fn verify_aggregate_rejects_another_message<S: Keygen>() {
         let members = Members::<S>::new();
-        let aggregate = S::aggregate(&members.table(12), members.sign(&[1, 2])).unwrap();
+        let aggregate = S::aggregate(&members.table(12), &members.sign(&[1, 2])).unwrap();
 
         assert!(S::verify_aggregate(&members.table(12), OTHER_MESSAGE, &aggregate).is_err());
     }
@@ -203,7 +203,7 @@ mod tests {
         let (outsider, _) = S::keypair();
         let mut signatures = members.sign(&[1, 2]);
         signatures.insert(2, S::sign(&outsider, MESSAGE).unwrap());
-        let aggregate = S::aggregate(&members.table(12), signatures).unwrap();
+        let aggregate = S::aggregate(&members.table(12), &signatures).unwrap();
 
         assert!(S::verify_aggregate(&members.table(12), MESSAGE, &aggregate).is_err());
     }
@@ -211,11 +211,11 @@ mod tests {
     fn stake_below_the_threshold_is_rejected<S: Keygen>() {
         let members = Members::<S>::new();
 
-        let built = S::aggregate(&members.table(13), members.sign(&[1, 2]));
+        let built = S::aggregate(&members.table(13), &members.sign(&[1, 2]));
         assert!(built.is_err());
 
         // An aggregate that met one threshold is verified against a higher one.
-        let aggregate = S::aggregate(&members.table(12), members.sign(&[1, 2])).unwrap();
+        let aggregate = S::aggregate(&members.table(12), &members.sign(&[1, 2])).unwrap();
         S::verify_aggregate(&members.table(12), MESSAGE, &aggregate).unwrap();
         assert!(S::verify_aggregate(&members.table(13), MESSAGE, &aggregate).is_err());
     }
@@ -223,14 +223,14 @@ mod tests {
     fn aggregate_rejects_an_index_outside_the_stake_table<S: Keygen>() {
         let members = Members::<S>::new();
         // The last index of the table is inside it.
-        S::aggregate(&members.table(0), members.sign(&[1, 3])).unwrap();
+        S::aggregate(&members.table(0), &members.sign(&[1, 3])).unwrap();
 
         for outside in [4, 5, usize::MAX] {
             let mut signatures = members.sign(&[1, 3]);
             let signature = signatures.remove(&3).unwrap();
             signatures.insert(outside, signature);
 
-            let built = S::aggregate(&members.table(0), signatures);
+            let built = S::aggregate(&members.table(0), &signatures);
             assert!(built.is_err(), "index {outside}");
         }
     }
@@ -238,7 +238,7 @@ mod tests {
     /// An aggregate of one stake table is verified against a shorter one.
     fn verify_aggregate_rejects_a_shorter_stake_table<S: Keygen>() {
         let members = Members::<S>::new();
-        let aggregate = S::aggregate(&members.table(12), members.sign(&[1, 2])).unwrap();
+        let aggregate = S::aggregate(&members.table(12), &members.sign(&[1, 2])).unwrap();
         let shorter = StakeTable::<S> {
             entries: &members.entries[..3],
             threshold: U256::from(12),
@@ -253,7 +253,7 @@ mod tests {
             (bits![0, 1, 1, 0], &[1, 2][..]),
             (bits![1, 1, 1, 1], &[0, 1, 2, 3]),
         ] {
-            let aggregate = S::aggregate(&members.table(12), members.sign(signed)).unwrap();
+            let aggregate = S::aggregate(&members.table(12), &members.sign(signed)).unwrap();
             assert_eq!(S::signer_bits(&aggregate), signers);
         }
     }
@@ -261,18 +261,18 @@ mod tests {
     fn commitment_bytes_cover_the_signers_and_signatures<S: Keygen>() {
         let members = Members::<S>::new();
         let signatures = members.sign(&[1, 2]);
-        let aggregate = S::aggregate(&members.table(0), signatures.clone()).unwrap();
+        let aggregate = S::aggregate(&members.table(0), &signatures).unwrap();
         let bytes = S::commitment_bytes(&aggregate);
         assert_eq!(bytes, S::commitment_bytes(&aggregate.clone()));
 
         // The same signatures under other indices.
         let moved = [0, 2].into_iter().zip(signatures.into_values()).collect();
-        let other_signers = S::aggregate(&members.table(0), moved).unwrap();
+        let other_signers = S::aggregate(&members.table(0), &moved).unwrap();
         assert_ne!(S::commitment_bytes(&other_signers), bytes);
 
         // Other signatures under the same indices.
         let replaced = [1, 2].into_iter().zip(members.sign(&[1, 3]).into_values());
-        let other_signatures = S::aggregate(&members.table(0), replaced.collect()).unwrap();
+        let other_signatures = S::aggregate(&members.table(0), &replaced.collect()).unwrap();
         assert_ne!(S::commitment_bytes(&other_signatures), bytes);
     }
 

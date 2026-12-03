@@ -316,9 +316,9 @@ impl<P: ParameterSet> Scheme for SlhDsa<P> {
 
     fn aggregate(
         table: &StakeTable<'_, Self>,
-        signatures: BTreeMap<usize, Signature<P>>,
+        signatures: &BTreeMap<usize, Signature<P>>,
     ) -> Result<Certificate<P>, CertificateError> {
-        Certificate::assemble(&certificate_params(table), &signatures)
+        Certificate::assemble(&certificate_params(table), signatures)
     }
 
     fn verify_aggregate(

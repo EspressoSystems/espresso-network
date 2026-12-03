@@ -241,24 +241,9 @@ impl Scheme for Bls {
 
     fn aggregate(
         table: &StakeTable<'_, Self>,
-        signatures: BTreeMap<usize, BLSSignature>,
+        signatures: &BTreeMap<usize, BLSSignature>,
     ) -> Result<Self::Aggregate, SignatureError> {
-        let entries = table.entries.len();
-        let mut signers = bitvec![0; entries];
-        for &index in signatures.keys() {
-            if index >= entries {
-                return Err(SignatureError::ParameterError(format!(
-                    "signer index {index} is outside the stake table of {entries} entries"
-                )));
-            }
-            signers.set(index, true);
-        }
-        let signatures: Vec<_> = signatures.into_values().collect();
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(
-            &qc_params(table),
-            &signers,
-            &signatures,
-        )
+        <BLSPubKey as SignatureKey>::assemble(&qc_params(table), signatures)
     }
 
     /// The message must be 32 bytes, which is what [`BitVectorQc`] checks a certificate over.
@@ -637,7 +622,7 @@ mod tests {
         }
 
         let by_index: BTreeMap<_, _> = [0, 2].into_iter().zip(signatures.clone()).collect();
-        let aggregate = <Bls as Scheme>::aggregate(&table, by_index.clone()).unwrap();
+        let aggregate = <Bls as Scheme>::aggregate(&table, &by_index).unwrap();
         assert_eq!(aggregate, BLSPubKey::assemble(&qc_pp, &by_index).unwrap());
         BLSPubKey::check(&qc_pp, &message, &aggregate).unwrap();
         let stake = <Bls as Scheme>::verify_aggregate(&table, &message, &aggregate).unwrap();
@@ -667,7 +652,7 @@ mod tests {
         };
         let signature = <Bls as Scheme>::sign(&secret, &message).unwrap();
         let aggregate =
-            <Bls as Scheme>::aggregate(&table, BTreeMap::from([(0, signature)])).unwrap();
+            <Bls as Scheme>::aggregate(&table, &BTreeMap::from([(0, signature)])).unwrap();
         <Bls as Scheme>::verify_aggregate(&table, &message, &aggregate).unwrap();
 
         for len in [0, 31, 33] {
