@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
 use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
-use crate::utils::bincode_opts;
+use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 
 /// Signatures of one message by members of a stake table.
 ///
@@ -32,16 +32,9 @@ pub struct Certificate<P: ParameterSet> {
 #[derive(Clone, Copy, Debug)]
 pub struct CertificateParams<'a, P: ParameterSet> {
     /// The stake table, in the order of the certificate's signer bits.
-    pub entries: &'a [StakeEntry<P>],
+    pub entries: &'a [StakeTableEntry<PublicKey<P>>],
     /// The stake that the signers must hold together.
     pub threshold: U256,
-}
-
-/// A member of a stake table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StakeEntry<P: ParameterSet> {
-    pub key: PublicKey<P>,
-    pub stake: U256,
 }
 
 /// Why a certificate could not be assembled, or does not hold.
@@ -116,7 +109,7 @@ impl<P: ParameterSet> Certificate<P> {
             .map(|entry| (entry, &params.entries[entry]));
         for ((entry, member), signature) in signers.zip(&self.signatures) {
             member
-                .key
+                .stake_key
                 .verify(message, signature)
                 .map_err(|source| CertificateError::Signature { entry, source })?;
         }
@@ -185,7 +178,7 @@ impl<P: ParameterSet> Certificate<P> {
             });
         }
         let stake = self.signers.iter_ones().fold(U256::ZERO, |stake, entry| {
-            stake + params.entries[entry].stake
+            stake + params.entries[entry].stake_amount
         });
         if stake < params.threshold {
             return Err(CertificateError::BelowThreshold {
@@ -644,7 +637,7 @@ mod tests {
     /// A stake table of four members, with their secret keys.
     struct Table {
         keys: Vec<SecretKey<P>>,
-        entries: Vec<StakeEntry<P>>,
+        entries: Vec<StakeTableEntry<PublicKey<P>>>,
     }
 
     impl Table {
@@ -656,9 +649,9 @@ mod tests {
             let entries = keys
                 .iter()
                 .zip(STAKES)
-                .map(|(key, stake)| StakeEntry {
-                    key: key.public_key(),
-                    stake: U256::from(stake),
+                .map(|(key, stake)| StakeTableEntry {
+                    stake_key: key.public_key(),
+                    stake_amount: U256::from(stake),
                 })
                 .collect();
             Self { keys, entries }
