@@ -27,7 +27,7 @@
 <a href=#27 id=27 data-nosnippet>27</a>        block_contents::BlockHeader,
 <a href=#28 id=28 data-nosnippet>28</a>        election::{Membership, MembershipSnapshot},
 <a href=#29 id=29 data-nosnippet>29</a>        node_implementation::NodeType,
-<a href=#30 id=30 data-nosnippet>30</a>        signature_key::StakeTableEntryType,
+<a href=#30 id=30 data-nosnippet>30</a>        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
 <a href=#31 id=31 data-nosnippet>31</a>        storage::{
 <a href=#32 id=32 data-nosnippet>32</a>            LoadDrbProgressFn, Storage, StoreDrbProgressFn, StoreDrbResultFn, load_drb_progress_fn,
 <a href=#33 id=33 data-nosnippet>33</a>            store_drb_progress_fn, store_drb_result_fn,
@@ -1066,5 +1066,26 @@
 <a href=#1066 id=1066 data-nosnippet>1066</a>    <span class="kw">pub fn </span>stake_table_hash(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Commitment&lt;SnapshotStakeTableHash&lt;TYPES&gt;&gt;&gt; {
 <a href=#1067 id=1067 data-nosnippet>1067</a>        <span class="self">self</span>.snapshot.stake_table_hash()
 <a href=#1068 id=1068 data-nosnippet>1068</a>    }
-<a href=#1069 id=1069 data-nosnippet>1069</a>}
+<a href=#1069 id=1069 data-nosnippet>1069</a>
+<a href=#1070 id=1070 data-nosnippet>1070</a>    <span class="doccomment">/// The signature scheme of the keys in this epoch's quorum stake table.
+<a href=#1071 id=1071 data-nosnippet>1071</a>    /// Every consensus message of the epoch is signed with it.
+<a href=#1072 id=1072 data-nosnippet>1072</a>    ///
+<a href=#1073 id=1073 data-nosnippet>1073</a>    /// The DA committee is not read. It can come from another source than the
+<a href=#1074 id=1074 data-nosnippet>1074</a>    /// stake table (in the node, from its config or from genesis), and it must
+<a href=#1075 id=1075 data-nosnippet>1075</a>    /// hold keys of the same scheme for DA votes to verify.
+<a href=#1076 id=1076 data-nosnippet>1076</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
+<a href=#1077 id=1077 data-nosnippet>1077</a>        <span class="comment">// A stake table without keys reports BLS rather than fail a signer.
+<a href=#1078 id=1078 data-nosnippet>1078</a>        </span><span class="kw">let </span><span class="prelude-val">Some</span>(first) = <span class="self">self</span>.stake_table().next() <span class="kw">else </span>{
+<a href=#1079 id=1079 data-nosnippet>1079</a>            <span class="kw">return </span>SchemeId::Bls;
+<a href=#1080 id=1080 data-nosnippet>1080</a>        };
+<a href=#1081 id=1081 data-nosnippet>1081</a>        <span class="kw">let </span>scheme = first.stake_table_entry.public_key().scheme();
+<a href=#1082 id=1082 data-nosnippet>1082</a>        <span class="macro">debug_assert!</span>(
+<a href=#1083 id=1083 data-nosnippet>1083</a>            <span class="self">self</span>.stake_table()
+<a href=#1084 id=1084 data-nosnippet>1084</a>                .all(|peer| peer.stake_table_entry.public_key().scheme() == scheme),
+<a href=#1085 id=1085 data-nosnippet>1085</a>            <span class="string">"the stake table of epoch {} mixes signature schemes"</span>,
+<a href=#1086 id=1086 data-nosnippet>1086</a>            <span class="self">self</span>.epoch
+<a href=#1087 id=1087 data-nosnippet>1087</a>        );
+<a href=#1088 id=1088 data-nosnippet>1088</a>        scheme
+<a href=#1089 id=1089 data-nosnippet>1089</a>    }
+<a href=#1090 id=1090 data-nosnippet>1090</a>}
 </code></pre></div></section></main></body></html>
