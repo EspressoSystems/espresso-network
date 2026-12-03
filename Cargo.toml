@@ -7,6 +7,8 @@ members = [
     "contracts/rust/diff-test",
     "contracts/rust/gen-vk-contract",
     "contracts/rust/safe-tx-builder",
+    "crates/a2/consensus-store",
+    "crates/a2/consensus-store-redb",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -60,6 +62,8 @@ default-members = [
     "contracts/rust/diff-test",
     "contracts/rust/gen-vk-contract",
     "contracts/rust/safe-tx-builder",
+    "crates/a2/consensus-store",
+    "crates/a2/consensus-store-redb",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -164,6 +168,7 @@ cliquenet-types = { path = "crates/cliquenet-types", features = ["serde"] }
 committable = { git = "https://github.com/EspressoSystems/commit.git", features = [
     "ark-serialize",
 ] }
+consensus-store = { path = "crates/a2/consensus-store" }
 criterion = "0.8.1"
 csv = "1"
 custom_debug = "0.6"
@@ -295,6 +300,7 @@ rand = { version = "0.8.5", features = ["small_rng"] }
 rand_chacha = "0.3"
 rand_distr = "0.4"
 rayon = "1.12.0"
+redb = "5.0"
 reed-solomon-simd = { git = "https://github.com/EspressoSystems/reed-solomon-simd", rev = "1c3020e8484915028306aa28a9b6fc2b1e789d96" }
 refinery = { version = "0.8", features = ["tokio-postgres"] }
 refinery-core = { version = "0.8" }
