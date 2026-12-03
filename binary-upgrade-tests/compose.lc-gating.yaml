@@ -4,9 +4,10 @@
 # epoch-root push and can leave the LightClient contract stuck at block 0,
 # causing the initial smoke test to fail with light_client_updated stuck at 0.
 #
-# Applied only when the extracted BASE_TAG compose does not already define
-# wait-for-lc-epoch; once we move to a BASE_TAG that ships the gating natively,
-# this overlay is dropped automatically.
+# Applied only when the extracted BASE_TAG compose defines deploy-lcv3-upgrade
+# but not wait-for-lc-epoch; once we move to a BASE_TAG that ships the gating
+# natively or deploys the LC contract V3 directly, this overlay is dropped
+# automatically.
 
 services:
   wait-for-lc-epoch-2:

@@ -943,14 +943,8 @@ mod tests {
     fn valid_tc(view: u64) -> TimeoutCertificate2<TestTypes> {
         let epoch = EpochNumber::genesis();
         let membership = mock_membership().membership_for_epoch(epoch).unwrap();
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
-        match build_timeout_cert(
-            ViewNumber::new(view),
-            epoch,
-            &membership,
-            &pub_key,
-            &priv_key,
-        ) {
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        match build_timeout_cert(ViewNumber::new(view), epoch, &membership, &priv_key) {
             TimeoutEvidence::V2(tc) => tc,
             TimeoutEvidence::V3(_) => unreachable!("build_timeout_cert forms the unbound form"),
         }
@@ -999,7 +993,7 @@ mod tests {
             let leaf = committable::RawCommitmentBuilder::new("leaf")
                 .u64(block)
                 .finalize();
-            build_cert1(leaf, epoch, block, &membership, view, &pk, &sk)
+            build_cert1(leaf, epoch, block, &membership, view, &sk)
         };
         let (older, newer) = (cert(1, 10), cert(2, 11));
         assert!(verifier.verify(pk, older.clone()).is_none());
@@ -1020,7 +1014,7 @@ mod tests {
         }
         let lock_membership = known.membership_for_epoch(lock_epoch).unwrap();
         let membership = known.membership_for_epoch(epoch).unwrap();
-        let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let leaf = committable::RawCommitmentBuilder::new("leaf")
             .u64(29)
             .finalize();
@@ -1030,7 +1024,6 @@ mod tests {
             29,
             &lock_membership,
             ViewNumber::new(30),
-            &pk,
             &sk,
         );
         let tc = build_timeout_cert3_with_lock(ViewNumber::new(31), epoch, Some(lock), &membership);

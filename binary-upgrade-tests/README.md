@@ -6,7 +6,8 @@ asserting the network keeps producing and serving blocks.
 ## What it does
 
 - Extracts `docker-compose.yaml` + `.env` from the `BASE_TAG` git revision into a temp dir.
-- Brings the stack up on `BASE_TAG`. Runs the demo smoke test.
+- Brings the stack up on `BASE_TAG`. Waits for the base compose's `deploy-lcv3-upgrade`, if present, to exit 0:
+  `UPGRADE_TAG` provers only support LC contract V3. Runs the demo smoke test.
 - Recreates each `espresso-node-N` one at a time on `UPGRADE_TAG`. After each roll, every node must catch up to a height
   sampled just before that roll.
 - Bulk-recreates the remaining long-running espresso services on `UPGRADE_TAG`.

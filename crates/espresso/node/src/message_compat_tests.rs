@@ -763,7 +763,6 @@ async fn reference_new_protocol_messages(
             MessageType::ProposalFetch(ProposalFetchMessage::Request(
                 ProposalFetchRequest::new(
                     view,
-                    sender,
                     &Signer::new(priv_key.clone(), membership.clone()),
                     epoch,
                 )

@@ -19,10 +19,6 @@ use http_client::error::ClientErr;
 use jf_plonk::PlonkError;
 use url::Url;
 
-/// The original prover for light client V1
-pub mod v1;
-/// Light client V2 prover, where we allow stake table update for proof of stake upgrade.
-pub mod v2;
 /// Light client V3 prover, where we introduce a new field `auth_root` for contract friendly state verification.
 pub mod v3;
 
@@ -140,10 +136,6 @@ pub enum ProverError {
     Internal(anyhow::Error),
     /// Gas price too high: current {0} gwei, max allowed: {1} gwei
     GasPriceTooHigh(String, String),
-    /// Epoch has already started on block {0}, please upgrade the contract to V2.
-    EpochAlreadyStarted(u64),
-    /// Internal error when generating the SNARK proof: {0}
-    DeprecatedPlonkError(jf_plonk_compat::errors::PlonkError),
     /// Local stake table doesn't match the stake table state on contract: expected {0}, got {1}
     StakeTableMismatch(Box<StakeTableState>, Box<StakeTableState>),
 }
@@ -155,9 +147,3 @@ impl From<PlonkError> for ProverError {
 }
 
 impl std::error::Error for ProverError {}
-
-impl From<jf_plonk_compat::errors::PlonkError> for ProverError {
-    fn from(err: jf_plonk_compat::errors::PlonkError) -> Self {
-        Self::DeprecatedPlonkError(err)
-    }
-}
