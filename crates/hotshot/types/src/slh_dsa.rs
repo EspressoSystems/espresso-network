@@ -5,7 +5,8 @@
 //! Builds for constrained targets leave it off: there every signing and every verification fails
 //! with [`Error::Unsupported`], and keys cannot be generated.
 //!
-//! Signatures are the pure, hedged variant of FIPS 205 with an empty context string.
+//! Signatures are the pure, hedged variant of FIPS 205. A signature is made under a [`Context`],
+//! which is empty unless the caller names one.
 
 use std::{
     fmt::{self, Debug, Display},
@@ -69,6 +70,24 @@ pub struct Signature<P: ParameterSet> {
     set: PhantomData<P>,
 }
 
+/// A FIPS 205 context string: up to 255 bytes that a signature is bound to.
+///
+/// A signature verifies only under the context it was made under. A key that signs for several
+/// purposes gives each one its own context, so that a signature made for one purpose is never
+/// accepted for another, whatever the messages are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Context<'a>(&'a [u8]);
+
+/// A context string is longer than FIPS 205 allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "an SLH-DSA context string is at most {} bytes, got {len}",
+    Context::MAX_LEN
+)]
+pub struct ContextTooLong {
+    pub len: usize,
+}
+
 /// Errors from parsing, signing and verifying.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -82,6 +101,8 @@ pub enum Error {
         "an SLH-DSA key generation seed of this parameter set is {expected} bytes, got {actual}"
     )]
     SeedLength { expected: usize, actual: usize },
+    #[error(transparent)]
+    Context(#[from] ContextTooLong),
     #[error("expected the tag {expected}, got {actual}")]
     Tag {
         expected: &'static str,
@@ -96,21 +117,51 @@ pub enum Error {
     OpenSsl(#[from] openssl::error::ErrorStack),
 }
 
+impl<'a> Context<'a> {
+    /// The empty context, which [`SecretKey::sign`] and [`PublicKey::verify`] use.
+    pub const EMPTY: Context<'static> = Context(&[]);
+    /// The length of the longest context.
+    pub const MAX_LEN: usize = 255;
+
+    /// A context is a fixed label in practice, so this is `const` and a caller can build its
+    /// context at compile time.
+    pub const fn new(bytes: &'a [u8]) -> Result<Self, ContextTooLong> {
+        if bytes.len() > Self::MAX_LEN {
+            return Err(ContextTooLong { len: bytes.len() });
+        }
+        Ok(Self(bytes))
+    }
+
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
 impl<P: ParameterSet> PublicKey<P> {
     /// The tag of a public key in its [`TaggedBase64`] form.
     pub const TAG: &'static str = P::PUBLIC_KEY_TAG;
 
-    /// Checks that `signature` signs `message` under this key.
+    /// Checks that `signature` signs `message` under this key and the empty context.
     ///
     /// A valid signature shows only that the holder of this key signed. The caller looks the key
     /// up in a stake table to learn whether that matters.
     pub fn verify(&self, message: &[u8], signature: &Signature<P>) -> Result<(), Error> {
+        self.verify_with_context(Context::EMPTY, message, signature)
+    }
+
+    /// Checks that `signature` signs `message` under this key and `context`.
+    pub fn verify_with_context(
+        &self,
+        context: Context<'_>,
+        message: &[u8],
+        signature: &Signature<P>,
+    ) -> Result<(), Error> {
         #[cfg(feature = "openssl")]
-        return ossl::verify(self, message, signature);
+        return ossl::verify(self, context, message, signature);
 
         #[cfg(not(feature = "openssl"))]
         {
-            let _ = (message, signature);
+            let _ = (context, message, signature);
             Err(Error::Unsupported)
         }
     }
@@ -145,17 +196,27 @@ impl<P: ParameterSet> SecretKey<P> {
         ossl::generate(Some(seed))
     }
 
-    /// Signs `message`.
+    /// Signs `message` under the empty context.
     ///
     /// Takes from milliseconds to hundreds of milliseconds, depending on the parameter set, so
     /// async callers run it on a blocking thread.
     pub fn sign(&self, message: &[u8]) -> Result<Signature<P>, Error> {
+        self.sign_with_context(Context::EMPTY, message)
+    }
+
+    /// Signs `message` under `context`. Only a verifier that names the same context accepts the
+    /// signature.
+    pub fn sign_with_context(
+        &self,
+        context: Context<'_>,
+        message: &[u8],
+    ) -> Result<Signature<P>, Error> {
         #[cfg(feature = "openssl")]
-        return ossl::sign(self, message);
+        return ossl::sign(self, context, message);
 
         #[cfg(not(feature = "openssl"))]
         {
-            let _ = message;
+            let _ = (context, message);
             Err(Error::Unsupported)
         }
     }
@@ -394,6 +455,7 @@ mod tests {
 
     for_each_parameter_set!(
         signature_verifies_under_its_key,
+        signature_verifies_only_under_its_context,
         signing_is_randomized,
         verify_rejects_other_key_message_or_signature,
         seed_determines_the_key,
@@ -411,6 +473,45 @@ mod tests {
         assert_eq!(key.to_bytes().len(), P::SECRET_KEY_LEN);
         assert_eq!(signature.as_bytes().len(), P::SIGNATURE_LEN);
         key.public_key().verify(MESSAGE, &signature).unwrap();
+    }
+
+    fn signature_verifies_only_under_its_context<P: ParameterSet>() {
+        const VOTE: Context = match Context::new(b"vote") {
+            Ok(context) => context,
+            Err(_) => panic!("the context is short"),
+        };
+        let other = Context::new(b"proof of possession").unwrap();
+        let key = seeded::<P>(1);
+        let public_key = key.public_key();
+
+        let signature = key.sign_with_context(VOTE, MESSAGE).unwrap();
+        public_key
+            .verify_with_context(VOTE, MESSAGE, &signature)
+            .unwrap();
+        assert_invalid(public_key.verify_with_context(other, MESSAGE, &signature));
+        assert_invalid(public_key.verify(MESSAGE, &signature));
+
+        // `sign` and `verify` name the empty context.
+        let plain = key.sign(MESSAGE).unwrap();
+        public_key
+            .verify_with_context(Context::EMPTY, MESSAGE, &plain)
+            .unwrap();
+        assert_invalid(public_key.verify_with_context(VOTE, MESSAGE, &plain));
+    }
+
+    #[test]
+    fn a_context_is_at_most_255_bytes() {
+        assert_eq!(Context::new(&[7; 255]).unwrap().as_bytes(), [7; 255]);
+        assert_eq!(Context::new(&[]), Ok(Context::EMPTY));
+        assert_eq!(Context::new(&[7; 256]), Err(ContextTooLong { len: 256 }));
+
+        // The longest context signs and verifies.
+        let longest = Context::new(&[7; 255]).unwrap();
+        let key = seeded::<Sha2_128f>(1);
+        let signature = key.sign_with_context(longest, MESSAGE).unwrap();
+        key.public_key()
+            .verify_with_context(longest, MESSAGE, &signature)
+            .unwrap();
     }
 
     fn signing_is_randomized<P: ParameterSet>() {
@@ -625,8 +726,9 @@ mod tests {
     }
 
     /// OpenSSL and the `fips205` crate derive the same key from a seed, and each verifies the
-    /// other's signatures. This pins the key layout, the seed order, the empty context string
-    /// and the pure (not pre-hashed) variant against an independent implementation.
+    /// other's signatures, under the empty context and under a named one. This pins the key
+    /// layout, the seed order, the context string and the pure (not pre-hashed) variant against
+    /// an independent implementation.
     macro_rules! agrees_with_fips205 {
         ($($name:ident: $set:ty, $reference:ident, n = $n:literal;)*) => {$(
             #[test]
@@ -647,6 +749,15 @@ mod tests {
                 let theirs = their_key.try_sign(MESSAGE, b"", true).unwrap();
                 let theirs = Signature::<$set>::try_from(theirs.as_slice()).unwrap();
                 key.public_key().verify(MESSAGE, &theirs).unwrap();
+
+                let context = Context::new(b"a context").unwrap();
+                let ours = key.sign_with_context(context, MESSAGE).unwrap();
+                let ours: &[u8; <$set>::SIGNATURE_LEN] = ours.as_bytes().try_into().unwrap();
+                assert!(their_public_key.verify(MESSAGE, ours, context.as_bytes()));
+                assert!(!their_public_key.verify(MESSAGE, ours, b""));
+                let theirs = their_key.try_sign(MESSAGE, context.as_bytes(), true).unwrap();
+                let theirs = Signature::<$set>::try_from(theirs.as_slice()).unwrap();
+                key.public_key().verify_with_context(context, MESSAGE, &theirs).unwrap();
 
                 assert_eq!(key.public_key().as_bytes(), their_public_key.into_bytes());
                 assert_eq!(key.to_bytes().as_slice(), their_key.into_bytes());
