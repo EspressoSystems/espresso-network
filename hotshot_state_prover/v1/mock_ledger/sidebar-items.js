@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"constant":["STAKE_TABLE_CAPACITY_FOR_TEST"],"fn":["gen_circuit_for_test","gen_plonk_proof_for_test"],"struct":["MockLedger","MockSystemParam"],"type":["F","SchnorrSignKey","SchnorrVerKey"]};
