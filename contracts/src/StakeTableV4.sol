@@ -14,13 +14,20 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 ///    key and its proof of possession instead, and emits `ValidatorRegisteredV4`.
 /// 2. `updateSlhDsaKey`, which sets or replaces the SLH-DSA key of an active validator.
 /// 3. `updateStateKey`, which rotates the Schnorr key alone.
+/// 4. `updateConsensusKeysV4`, which rotates the Schnorr key and the SLH-DSA key in one call.
 ///
 /// @dev The contract checks only the lengths of the SLH-DSA key and its proof. Nodes verify the
-/// proof, because SLH-DSA verification costs too much gas on L1. Nodes also keep SLH-DSA keys
-/// unique: without the proof, the contract cannot tell a key's owner from someone who copied it.
-/// `registerValidatorV3` stays open, so validators can still join while the network signs with
-/// BLS.
+/// proof, because SLH-DSA verification costs too much gas on L1. SLH-DSA keys are unique, like
+/// the other keys, and an old key is never freed. Without the proof, the contract cannot tell a
+/// key's owner from someone who copied it, so a copier can block a key; its owner then uses a new
+/// one. `registerValidatorV3` stays open, so validators can still join while the network signs
+/// with BLS.
 contract StakeTableV4 is StakeTableV3 {
+    // === Storage ===
+
+    /// @notice SLH-DSA keys that have been used, by keccak256 hash of the key bytes
+    mapping(bytes32 slhDsaKeyHash => bool used) public slhDsaKeys;
+
     // === Constants ===
 
     /// @notice Length of an SLH-DSA-SHA2-128s public key in bytes
@@ -65,6 +72,9 @@ contract StakeTableV4 is StakeTableV3 {
 
     /// The SLH-DSA signature does not have the expected length
     error InvalidSlhDsaSig();
+
+    /// The SLH-DSA key has been used before
+    error SlhDsaKeyAlreadyUsed();
 
     // === Constructor ===
 
@@ -127,12 +137,14 @@ contract StakeTableV4 is StakeTableV3 {
         require(!x25519Keys[x25519Key], X25519KeyAlreadyUsed());
         validateP2pAddr(p2pAddr);
         ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
+        ensureNewSlhDsaKey(slhDsaVK);
 
         schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
         validators[validator] = Validator({ status: ValidatorStatus.Active, delegatedAmount: 0 });
         commissionTracking[validator] =
             CommissionTracking({ commission: commission, lastIncreaseTime: 0 });
         x25519Keys[x25519Key] = true;
+        slhDsaKeys[keccak256(slhDsaVK)] = true;
 
         emit ValidatorRegisteredV4(
             validator,
@@ -159,6 +171,9 @@ contract StakeTableV4 is StakeTableV3 {
     {
         ensureValidatorActive(msg.sender);
         ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
+        ensureNewSlhDsaKey(slhDsaVK);
+
+        slhDsaKeys[keccak256(slhDsaVK)] = true;
 
         emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
     }
@@ -181,12 +196,43 @@ contract StakeTableV4 is StakeTableV3 {
         emit StateKeyUpdated(msg.sender, schnorrVK, schnorrSig);
     }
 
+    /// @notice Rotate the Schnorr key and the SLH-DSA key of an active validator in one call
+    /// @param schnorrVK The new Schnorr verification key
+    /// @param schnorrSig The Schnorr signature that authenticates the new key, checked by nodes
+    /// @param slhDsaVK The new SLH-DSA public key
+    /// @param slhDsaSig The SLH-DSA signature over the validator address, checked by nodes
+    function updateConsensusKeysV4(
+        EdOnBN254.EdOnBN254Point memory schnorrVK,
+        bytes memory schnorrSig,
+        bytes memory slhDsaVK,
+        bytes memory slhDsaSig
+    ) external virtual whenNotPaused {
+        ensureValidatorActive(msg.sender);
+        ensureNonZeroSchnorrKey(schnorrVK);
+        ensureNewSchnorrKey(schnorrVK);
+        require(schnorrSig.length == 64, InvalidSchnorrSig());
+        ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
+        ensureNewSlhDsaKey(slhDsaVK);
+
+        schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
+        slhDsaKeys[keccak256(slhDsaVK)] = true;
+
+        emit StateKeyUpdated(msg.sender, schnorrVK, schnorrSig);
+        emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
+    }
+
     // === Internal ===
 
     /// @dev `ensureNewKeys` checks the BLS key too, which V4 registration does not take.
     function ensureNewSchnorrKey(EdOnBN254.EdOnBN254Point memory schnorrVK) internal view {
         if (schnorrKeys[_hashSchnorrKey(schnorrVK)]) {
             revert SchnorrKeyAlreadyUsed();
+        }
+    }
+
+    function ensureNewSlhDsaKey(bytes memory slhDsaVK) internal view {
+        if (slhDsaKeys[keccak256(slhDsaVK)]) {
+            revert SlhDsaKeyAlreadyUsed();
         }
     }
 
