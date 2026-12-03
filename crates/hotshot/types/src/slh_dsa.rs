@@ -48,9 +48,11 @@ pub const SUPPORTED: bool = cfg!(feature = "openssl");
 
 /// The parameter set consensus signs with.
 ///
-/// The choice is open until the cost benchmark has run. Changing it changes the length of every
-/// signature, and with it the bytes on the wire.
-pub type ConsensusParameterSet = Sha2_128s;
+/// Provisional: the choice is open until the cost benchmark has run. It is an `f` set because a
+/// node signs at least twice in a view of about 550 ms, and an `s` set takes 176 ms or more for
+/// each signature. Changing it changes the length of every signature and the name in every tag,
+/// and with them the bytes on the wire.
+pub type ConsensusParameterSet = Sha2_128f;
 
 /// SLH-DSA public key used to verify a consensus signature.
 pub type SlhDsaPubKey = PublicKey<ConsensusParameterSet>;
@@ -838,10 +840,10 @@ mod tests {
     fn consensus_parameter_set_lengths() {
         assert_eq!(
             ConsensusParameterSet::NAME.to_str(),
-            Ok("SLH-DSA-SHA2-128s")
+            Ok("SLH-DSA-SHA2-128f")
         );
         assert_eq!(ConsensusParameterSet::PUBLIC_KEY_LEN, 32);
-        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 7856);
+        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 17088);
     }
 
     fn seed<P: ParameterSet>(fill: u8) -> Vec<u8> {
