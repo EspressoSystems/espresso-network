@@ -17,7 +17,7 @@ use crate::stake_table::StakeTableEntry;
 /// caller picks the scheme and the stake table.
 pub trait Scheme: Sized {
     type PublicKey: Clone + Debug + Display + Eq + Hash + Send + Sync;
-    type SecretKey: Send + Sync;
+    type SecretKey: Clone + Debug + Eq + Hash + Send + Sync;
     type Signature: Clone + Debug + Eq + Hash + Send + Sync;
 
     /// The signatures of several stake table entries over one message, with one bit for each
@@ -29,6 +29,9 @@ pub trait Scheme: Sized {
 
     /// Why an aggregate could not be built or does not verify.
     type AggregateError: std::error::Error + Send + Sync + 'static;
+
+    /// The public key that verifies what `key` signs.
+    fn public_key(key: &Self::SecretKey) -> Self::PublicKey;
 
     fn sign(key: &Self::SecretKey, message: &[u8]) -> Result<Self::Signature, Self::Error>;
 
@@ -140,6 +143,7 @@ mod tests {
     }
 
     for_each_scheme!(
+        public_key_is_that_of_the_secret_key,
         signature_verifies_under_its_key,
         verify_rejects_another_key_or_message,
         aggregate_does_not_depend_on_insertion_order,
@@ -152,16 +156,25 @@ mod tests {
         commitment_bytes_cover_the_signers_and_signatures,
     );
 
+    fn public_key_is_that_of_the_secret_key<S: Keygen>() {
+        let key = S::secret_key();
+        let other = S::secret_key();
+
+        assert_eq!(S::public_key(&key), S::public_key(&key.clone()));
+        assert_ne!(S::public_key(&key), S::public_key(&other));
+    }
+
     fn signature_verifies_under_its_key<S: Keygen>() {
-        let (key, public_key) = S::keypair();
+        let key = S::secret_key();
         let signature = S::sign(&key, MESSAGE).unwrap();
 
-        S::verify(&public_key, MESSAGE, &signature).unwrap();
+        S::verify(&S::public_key(&key), MESSAGE, &signature).unwrap();
     }
 
     fn verify_rejects_another_key_or_message<S: Keygen>() {
-        let (key, public_key) = S::keypair();
-        let (_, other_key) = S::keypair();
+        let key = S::secret_key();
+        let public_key = S::public_key(&key);
+        let other_key = S::public_key(&S::secret_key());
         let signature = S::sign(&key, MESSAGE).unwrap();
         S::verify(&public_key, MESSAGE, &signature).unwrap();
 
@@ -200,7 +213,7 @@ mod tests {
     /// A signature by a key outside the stake table does not count for the entry it stands for.
     fn verify_aggregate_rejects_a_signature_by_another_key<S: Keygen>() {
         let members = Members::<S>::new();
-        let (outsider, _) = S::keypair();
+        let outsider = S::secret_key();
         let mut signatures = members.sign(&[1, 2]);
         signatures.insert(2, S::sign(&outsider, MESSAGE).unwrap());
         let aggregate = S::aggregate(&members.table(12), &signatures).unwrap();
@@ -278,21 +291,20 @@ mod tests {
 
     /// Key generation is not part of [`Scheme`], so the tests bring their own.
     trait Keygen: Scheme {
-        fn keypair() -> (Self::SecretKey, Self::PublicKey);
+        fn secret_key() -> Self::SecretKey;
     }
 
     impl Keygen for Bls {
-        fn keypair() -> (Self::SecretKey, Self::PublicKey) {
-            let pair = KeyPair::generate(&mut rand::thread_rng());
-            (pair.sign_key_ref().clone(), pair.ver_key())
+        fn secret_key() -> Self::SecretKey {
+            KeyPair::generate(&mut rand::thread_rng())
+                .sign_key_ref()
+                .clone()
         }
     }
 
     impl Keygen for SlhDsa<Sha2_128f> {
-        fn keypair() -> (Self::SecretKey, Self::PublicKey) {
-            let key = SecretKey::generate().unwrap();
-            let public_key = key.public_key();
-            (key, public_key)
+        fn secret_key() -> Self::SecretKey {
+            SecretKey::generate().unwrap()
         }
     }
 
@@ -307,9 +319,9 @@ mod tests {
             let (keys, entries) = STAKES
                 .iter()
                 .map(|&stake| {
-                    let (key, public_key) = S::keypair();
+                    let key = S::secret_key();
                     let entry = StakeTableEntry {
-                        stake_key: public_key,
+                        stake_key: S::public_key(&key),
                         stake_amount: U256::from(stake),
                     };
                     (key, entry)

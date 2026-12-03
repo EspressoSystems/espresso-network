@@ -306,6 +306,10 @@ impl<P: ParameterSet> Scheme for SlhDsa<P> {
     type SecretKey = SecretKey<P>;
     type Signature = Signature<P>;
 
+    fn public_key(key: &SecretKey<P>) -> PublicKey<P> {
+        key.public_key()
+    }
+
     fn sign(key: &SecretKey<P>, message: &[u8]) -> Result<Signature<P>, Error> {
         key.sign(message)
     }

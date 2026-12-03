@@ -222,6 +222,10 @@ impl Scheme for Bls {
     type SecretKey = BLSPrivKey;
     type Signature = BLSSignature;
 
+    fn public_key(key: &BLSPrivKey) -> BLSPubKey {
+        <BLSPubKey as SignatureKey>::from_private(key)
+    }
+
     fn sign(key: &BLSPrivKey, message: &[u8]) -> Result<BLSSignature, SignatureError> {
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
             &(),
