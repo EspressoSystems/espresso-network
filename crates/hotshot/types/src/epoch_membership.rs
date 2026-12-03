@@ -1067,13 +1067,24 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
         self.snapshot.stake_table_hash()
     }
 
-    /// The signature scheme of the keys in this epoch's stake table. Every
-    /// consensus message of the epoch is signed with it.
+    /// The signature scheme of the keys in this epoch's quorum stake table.
+    /// Every consensus message of the epoch is signed with it.
+    ///
+    /// The DA committee is not read. It can come from another source than the
+    /// stake table (in the node, from its config or from genesis), and it must
+    /// hold keys of the same scheme for DA votes to verify.
     pub fn signature_scheme(&self) -> SchemeId {
-        // A stake table holds keys of one scheme, so its first key names it. A
-        // stake table without keys reports BLS rather than fail a signer.
-        self.stake_table().next().map_or(SchemeId::Bls, |peer| {
-            peer.stake_table_entry.public_key().scheme()
-        })
+        // A stake table without keys reports BLS rather than fail a signer.
+        let Some(first) = self.stake_table().next() else {
+            return SchemeId::Bls;
+        };
+        let scheme = first.stake_table_entry.public_key().scheme();
+        debug_assert!(
+            self.stake_table()
+                .all(|peer| peer.stake_table_entry.public_key().scheme() == scheme),
+            "the stake table of epoch {} mixes signature schemes",
+            self.epoch
+        );
+        scheme
     }
 }
