@@ -69,7 +69,7 @@ pub async fn build_test_coordinator(
     upgrade: UpgradeSetup,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
 ) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
     let state_private_key = state_key_pair.sign_key_ref().clone();
     let instance = Arc::new(TestInstanceState::default());
@@ -102,7 +102,6 @@ pub async fn build_test_coordinator(
 
     let mut consensus = Consensus::new(
         membership.clone(),
-        public_key,
         Signer::new(private_key.clone(), membership.clone()),
         state_private_key,
         10,
@@ -114,7 +113,6 @@ pub async fn build_test_coordinator(
     let vid_disperser = VidDisperser::new(
         membership.clone(),
         network.sender().clone(),
-        public_key,
         Signer::new(private_key.clone(), membership.clone()),
     );
     let vid_reconstructor = VidReconstructor::new();
@@ -276,7 +274,6 @@ pub async fn build_test_coordinator(
         .upgrade_protocol(UpgradeProtocol::new(
             upgrade_config,
             upgrade_lock.clone(),
-            public_key,
             Signer::new(private_key.clone(), membership.clone()),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
@@ -295,7 +292,6 @@ pub async fn build_test_coordinator(
         .outbox(Outbox::new())
         .external_tx(external_tx)
         .timer(Timer::new(view_timeout, ViewNumber::genesis()))
-        .public_key(public_key)
         .build();
 
     // Emit initial ViewChanged + RequestBlockAndHeader (if leader).
