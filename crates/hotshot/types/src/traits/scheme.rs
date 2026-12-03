@@ -152,6 +152,7 @@ mod tests {
         stake_below_the_threshold_is_rejected,
         aggregate_rejects_an_index_outside_the_stake_table,
         verify_aggregate_rejects_a_shorter_stake_table,
+        verify_aggregate_rejects_a_longer_stake_table,
         signer_bits_are_those_aggregated,
         commitment_bytes_cover_the_signers_and_signatures,
     );
@@ -257,6 +258,20 @@ mod tests {
             threshold: U256::from(12),
         };
         assert!(S::verify_aggregate(&shorter, MESSAGE, &aggregate).is_err());
+    }
+
+    /// An aggregate with fewer signer bits than the stake table has entries. Its signers hold
+    /// the threshold in both tables, so the length is what is rejected.
+    fn verify_aggregate_rejects_a_longer_stake_table<S: Keygen>() {
+        let members = Members::<S>::new();
+        let shorter = StakeTable::<S> {
+            entries: &members.entries[..3],
+            threshold: U256::from(12),
+        };
+        let aggregate = S::aggregate(&shorter, &members.sign(&[1, 2])).unwrap();
+        S::verify_aggregate(&shorter, MESSAGE, &aggregate).unwrap();
+
+        assert!(S::verify_aggregate(&members.table(12), MESSAGE, &aggregate).is_err());
     }
 
     fn signer_bits_are_those_aggregated<S: Keygen>() {
