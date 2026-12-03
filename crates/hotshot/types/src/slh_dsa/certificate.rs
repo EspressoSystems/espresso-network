@@ -74,15 +74,15 @@ impl<P: ParameterSet> Certificate<P> {
     ///
     /// The certificate lists them in index order, and a verifier pairs each one with the key at
     /// its index. Taking them by index leaves no order for a caller to get wrong. The map is
-    /// taken by value because a signature is 8 to 50 KB, and a borrowed map would have every one
-    /// copied. The signatures themselves are not checked here.
+    /// borrowed, as `SignatureKey::assemble` borrows it: copying the signatures of a certificate
+    /// takes microseconds. The signatures themselves are not checked here.
     ///
     /// # Errors
     /// Fails if an index is outside the stake table, or if the signers hold less than the
     /// threshold.
     pub fn assemble(
         params: &CertificateParams<'_, P>,
-        signatures: BTreeMap<usize, Signature<P>>,
+        signatures: &BTreeMap<usize, Signature<P>>,
     ) -> Result<Self, CertificateError> {
         let entries = params.entries.len();
         let mut signers = bitvec![0; entries];
@@ -92,7 +92,7 @@ impl<P: ParameterSet> Certificate<P> {
             }
             signers.set(index, true);
         }
-        let certificate = Self::new(signers, signatures.into_values().collect())?;
+        let certificate = Self::new(signers, signatures.values().cloned().collect())?;
         certificate.stake(params)?;
         Ok(certificate)
     }
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn check_accepts_signers_at_the_threshold() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         assert_eq!(certificate.signers(), bits![0, 1, 1, 0]);
         assert_eq!(certificate.signatures().len(), 2);
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn check_rejects_another_message() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         let result = certificate.check(&table.params(12), b"another message");
         assert!(
@@ -303,7 +303,7 @@ mod tests {
         );
 
         // The same signatures in signer order verify, so the order is what is rejected.
-        let in_order = Certificate::assemble(&table.params(12), signatures).unwrap();
+        let in_order = Certificate::assemble(&table.params(12), &signatures).unwrap();
         in_order.check(&table.params(12), MESSAGE).unwrap();
     }
 
@@ -319,13 +319,13 @@ mod tests {
         }
         let in_order: Vec<_> = [1, 2, 3].map(|index| ascending[&index].clone()).into();
 
-        let certificate = Certificate::assemble(&table.params(14), descending).unwrap();
+        let certificate = Certificate::assemble(&table.params(14), &descending).unwrap();
 
         assert_eq!(certificate.signers(), bits![0, 1, 1, 1]);
         assert_eq!(certificate.signatures(), in_order);
         assert_eq!(
             certificate,
-            Certificate::assemble(&table.params(14), ascending).unwrap()
+            Certificate::assemble(&table.params(14), &ascending).unwrap()
         );
         let stake = certificate.check(&table.params(14), MESSAGE).unwrap();
         assert_eq!(stake, U256::from(14));
@@ -338,7 +338,7 @@ mod tests {
         let outsider = SecretKey::<P>::generate().unwrap().sign(MESSAGE).unwrap();
         let mut signatures = table.sign(&[1, 2]);
         signatures.insert(2, outsider);
-        let certificate = Certificate::assemble(&table.params(12), signatures).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &signatures).unwrap();
 
         let result = certificate.check(&table.params(12), MESSAGE);
         assert!(
@@ -351,7 +351,7 @@ mod tests {
     fn stake_below_the_threshold_is_rejected() {
         let table = Table::new();
 
-        let result = Certificate::assemble(&table.params(13), table.sign(&[1, 2]));
+        let result = Certificate::assemble(&table.params(13), &table.sign(&[1, 2]));
         assert!(
             matches!(&result, Err(CertificateError::BelowThreshold { stake, threshold })
                 if *stake == U256::from(12) && *threshold == U256::from(13)),
@@ -359,7 +359,7 @@ mod tests {
         );
 
         // A certificate that met one threshold is checked against another.
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
         let result = certificate.check(&table.params(13), MESSAGE);
         assert!(
             matches!(result, Err(CertificateError::BelowThreshold { .. })),
@@ -376,7 +376,7 @@ mod tests {
             let signature = signatures.remove(&2).unwrap();
             signatures.insert(outside, signature);
 
-            let result = Certificate::assemble(&table.params(0), signatures);
+            let result = Certificate::assemble(&table.params(0), &signatures);
             assert!(
                 matches!(result, Err(CertificateError::SignerIndex { index, entries: 4 })
                     if index == outside),
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn check_rejects_a_shorter_stake_table() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
         let shorter = CertificateParams {
             entries: &table.entries[..3],
             threshold: U256::from(12),
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn serde_round_trips() {
         let table = Table::new();
-        let certificate = Certificate::assemble(&table.params(12), table.sign(&[1, 2])).unwrap();
+        let certificate = Certificate::assemble(&table.params(12), &table.sign(&[1, 2])).unwrap();
 
         let bytes = bincode::serialize(&certificate).unwrap();
         let decoded: Certificate<P> = bincode::deserialize(&bytes).unwrap();
