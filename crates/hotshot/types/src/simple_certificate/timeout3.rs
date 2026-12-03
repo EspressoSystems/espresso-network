@@ -106,27 +106,26 @@ impl<T: NodeType> TimeoutCertificate3<T> {
             "the lock certificate does not certify the latest lock of the votes"
         );
         let params = T::SignatureKey::public_parameter(stake_table, U256::ZERO);
-        let aggregate = |signers: BTreeMap<usize, _>| {
-            let mut bits = bitvec![0; stake_table.len()];
-            for index in signers.keys() {
-                bits.set(*index, true);
-            }
-            let signatures: Vec<_> = signers.into_values().collect();
-            T::SignatureKey::assemble(&params, &bits, &signatures)
+        let aggregate = |signatures: &BTreeMap<usize, _>| {
+            T::SignatureKey::assemble(&params, signatures)
+                .wrap()
+                .context(|e| warn!("failed to assemble timeout signatures: {e}"))
         };
         let earlier = by_lock
             .into_iter()
-            .map(|(lock, signers)| TimeoutSignatures {
-                lock,
-                signatures: aggregate(signers),
+            .map(|(lock, signers)| {
+                Ok(TimeoutSignatures {
+                    lock,
+                    signatures: aggregate(&signers)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             view_number: view,
             epoch,
             latest: LatestTimeoutSignatures {
                 lock_cert,
-                signatures: aggregate(latest),
+                signatures: aggregate(&latest)?,
             },
             earlier,
         })

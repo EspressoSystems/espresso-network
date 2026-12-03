@@ -6,10 +6,12 @@
 
 //! Types and structs for the hotshot signature keys
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::U256;
 use ark_serialize::SerializationError;
 use bincode::Options;
-use bitvec::{slice::BitSlice, vec::BitVec};
+use bitvec::{bitvec, slice::BitSlice, vec::BitVec};
 use generic_array::GenericArray;
 use jf_signature::{
     SignatureError, SignatureScheme,
@@ -27,7 +29,7 @@ use crate::{
         qc::QuorumCertificateScheme,
         signature_key::{
             BuilderSignatureKey, LCV1StateSignatureKey, LCV2StateSignatureKey,
-            LCV3StateSignatureKey, PrivateSignatureKey, SignatureKey, StateSignatureKey,
+            LCV3StateSignatureKey, PrivateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
     utils::bincode_opts,
@@ -76,6 +78,10 @@ impl SignatureKey for BLSPubKey {
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         // This is the validation for QC partial signature before append().
         BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
+    }
+
+    fn scheme(&self) -> SchemeId {
+        SchemeId::Bls
     }
 
     fn sign(
@@ -175,11 +181,20 @@ impl SignatureKey for BLSPubKey {
 
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
-        signers: &BitSlice,
-        sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType {
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, signers, sigs)
-            .expect("this assembling shouldn't fail")
+        signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
+    ) -> Result<Self::QcType, SignatureError> {
+        let total_nodes = real_qc_pp.stake_entries.len();
+        let mut signers = bitvec![0; total_nodes];
+        for &index in signatures.keys() {
+            if index >= total_nodes {
+                return Err(SignatureError::ParameterError(format!(
+                    "signer index {index} is outside the stake table of {total_nodes} entries"
+                )));
+            }
+            signers.set(index, true);
+        }
+        let sigs: Vec<_> = signatures.values().cloned().collect();
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
     }
 
     fn genesis_proposer_pk() -> Self {
@@ -333,11 +348,13 @@ impl LCV3StateSignatureKey for SchnorrPubKey {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use alloy_primitives::U256;
     use bitvec::prelude::*;
     use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
 
-    use super::BLSPubKey;
+    use super::{BLSPrivKey, BLSPubKey};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
@@ -400,6 +417,62 @@ mod tests {
         .unwrap();
         let result = BLSPubKey::signers(&qc_pp, &qc).unwrap();
         assert_eq!(result, vec![kp1.ver_key(), kp2.ver_key()]);
+    }
+
+    #[test]
+    fn test_assemble_sets_the_bit_of_each_signer() {
+        let (keys, entries) = committee_of_three();
+        let qc_pp = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+
+        let qc = BLSPubKey::assemble(&qc_pp, &signatures(&keys, &[0, 2])).unwrap();
+
+        assert_eq!(BLSPubKey::signer_bits(&qc), bits![1, 0, 1]);
+        BLSPubKey::check(&qc_pp, &MSG, &qc).unwrap();
+    }
+
+    #[test]
+    fn test_assemble_rejects_a_signer_outside_the_stake_table() {
+        let (keys, entries) = committee_of_three();
+        let qc_pp = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+        let mut outside = signatures(&keys, &[0, 1]);
+        outside.insert(entries.len(), BLSPubKey::sign(&keys[2], &MSG).unwrap());
+
+        assert!(BLSPubKey::assemble(&qc_pp, &outside).is_err());
+    }
+
+    #[test]
+    fn test_assemble_rejects_signers_below_the_threshold() {
+        let (keys, entries) = committee_of_three();
+        let one_signer = signatures(&keys, &[1]);
+
+        let quorum_of_two = BLSPubKey::public_parameter(&entries, U256::from(2u8));
+        assert!(BLSPubKey::assemble(&quorum_of_two, &one_signer).is_err());
+
+        let no_threshold = BLSPubKey::public_parameter(&entries, U256::ZERO);
+        assert!(BLSPubKey::assemble(&no_threshold, &one_signer).is_ok());
+    }
+
+    const MSG: [u8; 32] = [55; 32];
+
+    /// The private keys and unit-stake entries of three members, in stake table order.
+    fn committee_of_three() -> (Vec<BLSPrivKey>, Vec<StakeTableEntry<BLSPubKey>>) {
+        (0..3)
+            .map(|index| {
+                let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], index);
+                (private_key, key.stake_table_entry(U256::from(1u8)))
+            })
+            .unzip()
+    }
+
+    /// The signatures over [`MSG`] of the members at `signers`, by stake table index.
+    fn signatures(
+        keys: &[BLSPrivKey],
+        signers: &[usize],
+    ) -> BTreeMap<usize, <BLSPubKey as SignatureKey>::PureAssembledSignatureType> {
+        signers
+            .iter()
+            .map(|&index| (index, BLSPubKey::sign(&keys[index], &MSG).unwrap()))
+            .collect()
     }
 
     #[test]

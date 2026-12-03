@@ -48,6 +48,7 @@ use crate::{
     proposal::ProposalValidator,
     tests::common::{
         coordinator_builder::{build_genesis_cert1, build_genesis_proposal},
+        signing::test_signer,
         utils::{ConsensusHarness, STAKE_TABLE_CAPACITY},
     },
 };
@@ -324,7 +325,8 @@ async fn consensus_input(
             };
             let key = world.key(sender).1;
             vec![ConsensusInput::ReVote(
-                ReVoteMessage::new(revote, &key).expect("the leader signs the request"),
+                ReVoteMessage::new(revote, &test_signer(&key))
+                    .expect("the leader signs the request"),
             )]
         },
         Input::Timeout(v) => vec![ConsensusInput::Timeout(ViewNumber::new(v))],

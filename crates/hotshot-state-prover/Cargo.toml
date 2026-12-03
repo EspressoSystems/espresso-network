@@ -37,14 +37,9 @@ itertools = { workspace = true }
 jf-crhf = { workspace = true }
 jf-pcs = { workspace = true }
 jf-plonk = { workspace = true }
-# Dependencies below are for LCV1 backward compatibility
-jf-plonk-compat = { workspace = true }
 jf-relation = { workspace = true }
-jf-relation-compat = { workspace = true }
 jf-rescue = { workspace = true }
-jf-rescue-compat = { workspace = true }
 jf-signature = { workspace = true }
-jf-signature-compat = { workspace = true }
 jf-utils = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
