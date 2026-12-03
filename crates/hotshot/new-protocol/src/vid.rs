@@ -83,9 +83,9 @@ pub(crate) fn ns_lens_match_metadata(common: &AvidmGf2Common, ns_table: &[u8]) -
         return false;
     }
     let expected = parse_ns_table(total, ns_table);
-    common.ns_lens.len() == expected.len()
+    common.ns_lens().len() == expected.len()
         && common
-            .ns_lens
+            .ns_lens()
             .iter()
             .zip(&expected)
             .all(|(len, range)| *len == range.len())

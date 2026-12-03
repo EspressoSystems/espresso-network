@@ -1187,7 +1187,7 @@ pub(crate) fn vid_fragments(
         num_namespaces,
         namespaces: vec![AvidmGf2NamespacePiece {
             ns_index,
-            ns_payload_byte_len: share.common.ns_lens[ns_index],
+            ns_payload_byte_len: share.common.ns_lens()[ns_index],
             ns_commit: share.common.ns_commits[ns_index],
             ns_share: share
                 .share
