@@ -27,6 +27,18 @@ use crate::{
     light_client::{CircuitField, LightClientState, StakeTableState, ToFieldsLightClientCompat},
 };
 
+/// The signature scheme of a consensus key.
+///
+/// A stake table holds keys of one scheme, and an epoch signs with the scheme of
+/// its stake table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SchemeId {
+    /// BLS over BN254.
+    Bls,
+    /// SLH-DSA (FIPS 205).
+    SlhDsa,
+}
+
 /// Type representing stake table entries in a `StakeTable`
 pub trait StakeTableEntryType<K> {
     /// Get the stake value
@@ -130,6 +142,9 @@ pub trait SignatureKey:
     // of serialization, to avoid Cryptographic pitfalls
     /// Validate a signature
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool;
+
+    /// The signature scheme this key verifies.
+    fn scheme(&self) -> SchemeId;
 
     /// Produce a signature
     /// # Errors

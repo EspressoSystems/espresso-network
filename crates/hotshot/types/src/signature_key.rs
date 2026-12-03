@@ -27,7 +27,7 @@ use crate::{
         qc::QuorumCertificateScheme,
         signature_key::{
             BuilderSignatureKey, LCV1StateSignatureKey, LCV2StateSignatureKey,
-            LCV3StateSignatureKey, PrivateSignatureKey, SignatureKey, StateSignatureKey,
+            LCV3StateSignatureKey, PrivateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
     utils::bincode_opts,
@@ -76,6 +76,10 @@ impl SignatureKey for BLSPubKey {
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         // This is the validation for QC partial signature before append().
         BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
+    }
+
+    fn scheme(&self) -> SchemeId {
+        SchemeId::Bls
     }
 
     fn sign(

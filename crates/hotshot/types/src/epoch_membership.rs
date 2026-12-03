@@ -27,7 +27,7 @@ use crate::{
         block_contents::BlockHeader,
         election::{Membership, MembershipSnapshot},
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
         storage::{
             LoadDrbProgressFn, Storage, StoreDrbProgressFn, StoreDrbResultFn, load_drb_progress_fn,
             store_drb_progress_fn, store_drb_result_fn,
@@ -1065,5 +1065,15 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
 
     pub fn stake_table_hash(&self) -> Option<Commitment<SnapshotStakeTableHash<TYPES>>> {
         self.snapshot.stake_table_hash()
+    }
+
+    /// The signature scheme of the keys in this epoch's stake table. Every
+    /// consensus message of the epoch is signed with it.
+    pub fn signature_scheme(&self) -> SchemeId {
+        // A stake table holds keys of one scheme, so its first key names it. A
+        // stake table without keys reports BLS rather than fail a signer.
+        self.stake_table().next().map_or(SchemeId::Bls, |peer| {
+            peer.stake_table_entry.public_key().scheme()
+        })
     }
 }
