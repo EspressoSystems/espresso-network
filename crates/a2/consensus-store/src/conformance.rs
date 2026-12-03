@@ -18,6 +18,9 @@ pub fn run<S: Store>(mut fresh: impl FnMut() -> S) {
         drop_table,
         large_values,
         snapshot_isolation,
+        apply_with_reads_the_committed_state,
+        apply_with_failing_applies_nothing,
+        apply_with_orders_read_modify_writes,
     ];
     for check in checks {
         check(&fresh());
@@ -206,6 +209,77 @@ fn snapshot_isolation<S: Store>(store: &S) {
         vec![(bytes("a"), bytes("1")), (bytes("large"), large)]
     );
     assert!(entries(&after, &t, &KeyRange::all()).is_empty());
+}
+
+/// `f` reads what is committed, and its result comes back once its batch is applied.
+fn apply_with_reads_the_committed_state<S: Store>(store: &S) {
+    let t = table("t");
+    apply(store, Batch::new().put(&t, "a", "1"));
+    let read = store
+        .apply_with(|snap| {
+            let a = snap
+                .get(&t, b"a")?
+                .map(|v| Bytes::copy_from_slice(v.as_ref()));
+            let mut batch = Batch::new();
+            batch.put(&t, "b", a.clone().unwrap_or_default());
+            Ok::<_, S::Error>((batch, a))
+        })
+        .unwrap();
+    assert_eq!(read, Some(bytes("1")));
+    assert_eq!(get(&store.snapshot().unwrap(), &t, "b"), Some(bytes("1")));
+}
+
+/// An error from `f` applies nothing, and the store goes on.
+fn apply_with_failing_applies_nothing<S: Store>(store: &S) {
+    let t = table("t");
+    let refused =
+        store.apply_with(|_| -> Result<(Batch, ()), Refused<S::Error>> { Err(Refused::Build) });
+    assert!(matches!(refused, Err(Refused::Build)));
+    assert_eq!(get(&store.snapshot().unwrap(), &t, "a"), None);
+    apply(store, Batch::new().put(&t, "a", "1"));
+    assert_eq!(get(&store.snapshot().unwrap(), &t, "a"), Some(bytes("1")));
+}
+
+/// Read-modify-writes from several threads lose no update: no batch is applied between what
+/// `f` reads and its own batch.
+fn apply_with_orders_read_modify_writes<S: Store>(store: &S) {
+    let t = table("t");
+    let (threads, increments) = (4, 25);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                for _ in 0..increments {
+                    store
+                        .apply_with(|snap| {
+                            let n = snap
+                                .get(&t, b"n")?
+                                .and_then(|v| key::decode_u64(v.as_ref()))
+                                .unwrap_or(0);
+                            let mut batch = Batch::new();
+                            batch.put(&t, "n", key::u64(n + 1).to_vec());
+                            Ok::<_, S::Error>((batch, ()))
+                        })
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let n = get(&store.snapshot().unwrap(), &t, "n").and_then(|v| key::decode_u64(&v));
+    assert_eq!(n, Some(threads * increments));
+}
+
+/// An error of the store, or a refusal to build a batch.
+#[derive(Debug)]
+enum Refused<E> {
+    #[allow(dead_code)]
+    Store(E),
+    Build,
+}
+
+impl<E> From<E> for Refused<E> {
+    fn from(err: E) -> Self {
+        Self::Store(err)
+    }
 }
 
 /// Ranges over the keys used in [`range_bounds`] and [`delete_range`], including empty ones.

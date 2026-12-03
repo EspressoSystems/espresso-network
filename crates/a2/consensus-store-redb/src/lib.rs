@@ -41,37 +41,62 @@ impl Store for RedbStore {
     type Error = Error;
     type Snapshot<'a> = RedbSnapshot;
 
-    /// Applies `batch` in one redb transaction.
-    fn apply(&self, batch: &Batch) -> Result<(), Error> {
+    /// Applies the batch `f` builds in one redb transaction.
+    ///
+    /// redb runs one write transaction at a time, so a snapshot begun inside it shows exactly the
+    /// state the transaction builds on. Only [`Op::DropTable`] deletes a table; the other
+    /// operations create it if needed. Dropping the transaction uncommitted discards it.
+    fn apply_with<T, E>(
+        &self,
+        f: impl FnOnce(&RedbSnapshot) -> Result<(Batch, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<Error>,
+    {
+        let mut txn = self.db.begin_write().map_err(Error::from)?;
+        txn.set_durability(Durability::Immediate)
+            .map_err(Error::from)?;
+        let snapshot = RedbSnapshot {
+            txn: self.db.begin_read().map_err(Error::from)?,
+        };
+        let (batch, value) = f(&snapshot)?;
+        drop(snapshot);
         if batch.is_empty() {
-            return Ok(());
+            return Ok(value);
         }
-        let mut txn = self.db.begin_write()?;
-        txn.set_durability(Durability::Immediate)?;
         for op in batch.ops() {
             match op {
                 Op::Put { table, key, value } => {
                     let tdef = TableDefinition::<&[u8], &[u8]>::new(table.name());
-                    txn.open_table(tdef)?.insert(key.as_ref(), value.as_ref())?;
+                    txn.open_table(tdef)
+                        .map_err(Error::from)?
+                        .insert(key.as_ref(), value.as_ref())
+                        .map_err(Error::from)?;
                 },
                 Op::Delete { table, key } => {
                     let tdef = TableDefinition::<&[u8], &[u8]>::new(table.name());
-                    txn.open_table(tdef)?.remove(key.as_ref())?;
+                    txn.open_table(tdef)
+                        .map_err(Error::from)?
+                        .remove(key.as_ref())
+                        .map_err(Error::from)?;
                 },
                 Op::DeleteRange { table, keys } => {
                     let tdef = TableDefinition::<&[u8], &[u8]>::new(table.name());
                     if let Some(bounds) = keys.bounds() {
-                        txn.open_table(tdef)?.retain_in(bounds, |_, _| false)?;
+                        txn.open_table(tdef)
+                            .map_err(Error::from)?
+                            .retain_in(bounds, |_, _| false)
+                            .map_err(Error::from)?;
                     }
                 },
                 Op::DropTable { table } => {
                     let tdef = TableDefinition::<&[u8], &[u8]>::new(table.name());
-                    txn.delete_table(tdef)?;
+                    txn.delete_table(tdef).map_err(Error::from)?;
                 },
             }
         }
-        txn.commit()?;
-        Ok(())
+        txn.commit().map_err(Error::from)?;
+        Ok(value)
     }
 
     fn snapshot(&self) -> Result<RedbSnapshot, Error> {

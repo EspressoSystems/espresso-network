@@ -36,14 +36,21 @@ impl Store for MemStore {
     type Error = Infallible;
     type Snapshot<'a> = MemSnapshot;
 
-    fn apply(&self, batch: &Batch) -> Result<(), Infallible> {
+    fn apply_with<T, E>(
+        &self,
+        f: impl FnOnce(&MemSnapshot) -> Result<(Batch, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<Infallible>,
+    {
         let mut current = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (batch, value) = f(&MemSnapshot(current.clone()))?;
         let mut next = State::clone(&current);
         for op in batch.ops() {
             next.apply(op);
         }
         *current = Arc::new(next);
-        Ok(())
+        Ok(value)
     }
 
     fn snapshot(&self) -> Result<MemSnapshot, Infallible> {

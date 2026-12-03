@@ -34,7 +34,24 @@ pub trait Store: Send + Sync + 'static {
     /// was applied, entirely or not at all, is known only once the store is reopened, so the
     /// caller should stop and reopen it. The store never commits a later batch on top of a
     /// batch whose outcome is unknown.
-    fn apply(&self, batch: &Batch) -> Result<(), Self::Error>;
+    fn apply(&self, batch: &Batch) -> Result<(), Self::Error> {
+        self.apply_with(|_| Ok::<_, Self::Error>((batch.clone(), ())))
+    }
+
+    /// Applies the batch `f` builds.
+    ///
+    /// `f` can read the store as of this commit: no other batch is applied between what `f` reads
+    /// and its own batch.
+    ///
+    /// An error from `f` applies nothing and leaves the store as it was, and usable. An error of
+    /// the store itself is as after [`Self::apply`]. `f` reads what is committed, not its own
+    /// batch, and should be quick: other applies wait for it.
+    fn apply_with<T, E>(
+        &self,
+        f: impl FnOnce(&Self::Snapshot<'_>) -> Result<(Batch, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<Self::Error>;
 
     /// A consistent view of the store as of the latest completed `apply`.
     ///
