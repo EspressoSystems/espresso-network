@@ -19,7 +19,7 @@ use hotshot_types::{
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
-    signer::Signer,
+    signer::{SignError, Signer},
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -33,9 +33,7 @@ use hotshot_types::{
         BlockPayload,
         block_contents::{BlockHeader, EncodeBytes},
         node_implementation::NodeType,
-        signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StateSignatureKey,
-        },
+        signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, StateSignatureKey},
     },
     vote::{Certificate, HasViewNumber},
 };
@@ -840,7 +838,7 @@ impl<T: NodeType> Consensus<T> {
     pub fn signed_proposal_fetch_request(
         &self,
         view: ViewNumber,
-    ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
+    ) -> Result<ProposalFetchRequest<T>, SignError<T>> {
         ProposalFetchRequest::new(view, &self.signer, self.current_epoch)
     }
 

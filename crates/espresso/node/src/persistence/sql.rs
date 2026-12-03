@@ -2430,7 +2430,10 @@ mod test {
         },
         message::convert_proposal,
         simple_certificate::QuorumCertificate,
-        traits::{EncodeBytes, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::avidm::{AvidMScheme, init_avidm_param},
     };
@@ -2448,7 +2451,7 @@ mod test {
         )
         .await;
         let privkey = BLSPubKey::generated_from_seed_indexed([0; 32], 1).1;
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut quorum_proposal: Proposal<SeqTypes, QuorumProposal<SeqTypes>> = Proposal {
             data: QuorumProposal {
                 block_header: leaf.block_header().clone(),
@@ -2760,17 +2763,21 @@ mod test {
                 state_cert: None,
             },
         };
-        let quorum_proposal_signature =
-            BLSPubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                .expect("Failed to sign quorum proposal");
+        let quorum_proposal_signature = BLSPubKey::sign(
+            &privkey,
+            &bincode::serialize(&quorum_proposal).unwrap(),
+            SchemeId::Bls,
+        )
+        .expect("Failed to sign quorum proposal");
         let quorum_proposal = Proposal {
             data: quorum_proposal,
             signature: quorum_proposal_signature,
             _pd: Default::default(),
         };
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc,
@@ -2895,17 +2902,21 @@ mod test {
                 state_cert: None,
             },
         };
-        let quorum_proposal_signature =
-            BLSPubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                .expect("Failed to sign quorum proposal");
+        let quorum_proposal_signature = BLSPubKey::sign(
+            &privkey,
+            &bincode::serialize(&quorum_proposal).unwrap(),
+            SchemeId::Bls,
+        )
+        .expect("Failed to sign quorum proposal");
         let quorum_proposal = Proposal {
             data: quorum_proposal,
             signature: quorum_proposal_signature,
             _pd: Default::default(),
         };
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),

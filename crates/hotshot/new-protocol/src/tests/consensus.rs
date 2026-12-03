@@ -12,7 +12,11 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, TimeoutEvidence},
     simple_vote::{HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData2, Vote2Data},
-    traits::{ValidatedState, block_contents::BlockHeader, signature_key::SignatureKey},
+    traits::{
+        ValidatedState,
+        block_contents::BlockHeader,
+        signature_key::{SchemeId, SignatureKey},
+    },
     vote::HasViewNumber,
 };
 
@@ -3078,6 +3082,7 @@ async fn test_node_votes_once_in_a_view_it_has_left() {
     let signature = <BLSPubKey as SignatureKey>::sign(
         &view.leader_private_key,
         proposal_commitment(&rival).as_ref(),
+        SchemeId::Bls,
     )
     .expect("sign the rival proposal");
     let mut rival_share = view.vid_share_for(&node_key);
@@ -3838,6 +3843,7 @@ fn reparented_proposal(
     let signature = <BLSPubKey as SignatureKey>::sign(
         &template.leader_private_key,
         proposal_commitment(&proposal).as_ref(),
+        SchemeId::Bls,
     )
     .expect("sign re-parented proposal");
     SignedProposal::new(proposal, signature)

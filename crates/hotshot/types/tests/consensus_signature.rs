@@ -16,7 +16,7 @@ use hotshot_types::{
     signature_key::{BLSPrivKey, BLSPubKey, BLSSignature},
     slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature},
     stake_table::StakeTableEntry,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     utils::bincode_opts,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -378,7 +378,7 @@ fn v7_vector(name: &str) -> (Vec<u8>, Vec<u8>) {
 
 fn bls_signature() -> BLSSignature {
     let (_, key) = bls_members().swap_remove(0);
-    BLSPubKey::sign(&key, MESSAGE).unwrap()
+    BLSPubKey::sign(&key, MESSAGE, SchemeId::Bls).unwrap()
 }
 
 /// A BLS certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
@@ -391,7 +391,12 @@ fn bls_certificate() -> (BLSSignature, BitVec) {
         .collect();
     let signatures: BTreeMap<_, _> = SIGNERS
         .iter()
-        .map(|&index| (index, BLSPubKey::sign(&members[index].1, MESSAGE).unwrap()))
+        .map(|&index| {
+            (
+                index,
+                BLSPubKey::sign(&members[index].1, MESSAGE, SchemeId::Bls).unwrap(),
+            )
+        })
         .collect();
     let params = BLSPubKey::public_parameter(&entries, U256::from(THRESHOLD));
     BLSPubKey::assemble(&params, &signatures).unwrap()

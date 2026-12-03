@@ -43,7 +43,7 @@ use crate::{
         BlockPayload,
         block_contents::{BlockHeader, EncodeBytes, TestableBlock},
         node_implementation::NodeType,
-        signature_key::SignatureKey,
+        signature_key::{SchemeId, SignatureKey},
         states::TestableState,
     },
     utils::{EpochTransitionIndicator, genesis_epoch_from_version, option_epoch_from_block_number},
@@ -556,7 +556,9 @@ impl<TYPES: NodeType> From<VidDisperseShare2<TYPES>> for VidDisperseShare<TYPES>
 }
 
 impl<TYPES: NodeType> VidDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal`
+    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
+    /// epoch whose stake table holds keys of another scheme must be signed
+    /// through a [`Signer`](crate::signer::Signer) instead.
     pub fn to_proposal(
         self,
         private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
@@ -566,7 +568,9 @@ impl<TYPES: NodeType> VidDisperseShare<TYPES> {
             Self::V1(share) => share.payload_commitment.as_ref(),
             Self::V2(share) => share.payload_commitment.as_ref(),
         };
-        let Ok(signature) = TYPES::SignatureKey::sign(private_key, payload_commitment_ref) else {
+        let Ok(signature) =
+            TYPES::SignatureKey::sign(private_key, payload_commitment_ref, SchemeId::Bls)
+        else {
             tracing::error!("VID: failed to sign dispersal share payload");
             return None;
         };

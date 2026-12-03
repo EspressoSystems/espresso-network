@@ -3004,7 +3004,10 @@ mod api_tests {
         event::LeafInfo,
         message::Proposal,
         simple_certificate::{CertificatePair, QuorumCertificate2},
-        traits::{EncodeBytes, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
     };
@@ -3295,9 +3298,12 @@ mod api_tests {
             chain1.push((leaf.clone(), CertificatePair::non_epoch_change(qc.clone())));
 
             // Include a quorum proposal for each leaf.
-            let quorum_proposal_signature =
-                PubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                    .expect("Failed to sign quorum_proposal");
+            let quorum_proposal_signature = PubKey::sign(
+                &privkey,
+                &bincode::serialize(&quorum_proposal).unwrap(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign quorum_proposal");
             persistence
                 .append_quorum_proposal2(&Proposal {
                     data: quorum_proposal.clone(),
@@ -3325,8 +3331,8 @@ mod api_tests {
                 .unwrap();
 
             // Include payload information for each leaf.
-            let block_payload_signature =
-                PubKey::sign(&privkey, &payload_bytes_arc).expect("Failed to sign block payload");
+            let block_payload_signature = PubKey::sign(&privkey, &payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
             let da_proposal_inner = DaProposal2::<SeqTypes> {
                 encoded_transactions: payload_bytes_arc.clone(),
                 metadata: payload.ns_table().clone(),
