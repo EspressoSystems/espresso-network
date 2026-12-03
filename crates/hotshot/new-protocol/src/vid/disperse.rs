@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use hotshot_metrics::Histogram;
 use hotshot_types::{
     PeerConfig,
     data::{
@@ -18,10 +19,8 @@ use hotshot_types::{
     },
     epoch_membership::EpochMembershipCoordinator,
     message::Proposal as SignedProposal,
-    traits::{
-        BlockPayload, metrics::Histogram, node_implementation::NodeType,
-        signature_key::SignatureKey,
-    },
+    signer::Signer,
+    traits::{BlockPayload, node_implementation::NodeType},
     vid::avidm_gf2::{AvidmGf2NsDispersal, AvidmGf2Scheme},
 };
 use hotshot_utils::anytrace::{self, Wrap};
@@ -104,7 +103,7 @@ pub struct VidDisperser<T: NodeType> {
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     network: Sender<T>,
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     tasks: JoinSet<Result<VidDisperseOutput, VidDisperseError>>,
     duration_metric: Option<Arc<dyn Histogram>>,
     tracer: Option<LeaderTracerHandle>,
@@ -115,14 +114,14 @@ impl<T: NodeType> VidDisperser<T> {
         epoch_membership_coordinator: EpochMembershipCoordinator<T>,
         network: Sender<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
     ) -> Self {
         Self {
             calculations: BTreeMap::new(),
             epoch_membership_coordinator,
             network,
             public_key,
-            private_key,
+            signer,
             tasks: JoinSet::new(),
             duration_metric: None,
             tracer: None,
@@ -158,7 +157,7 @@ impl<T: NodeType> VidDisperser<T> {
         let membership = self.epoch_membership_coordinator.clone();
         let network = self.network.clone();
         let public_key = self.public_key.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let duration_metric = self.duration_metric.clone();
         let tracer = self.tracer.clone();
         let view = vid_disperse_request.view;
@@ -168,7 +167,7 @@ impl<T: NodeType> VidDisperser<T> {
                 membership,
                 move |recipient, message| network.unicast(view, recipient, message),
                 public_key,
-                private_key,
+                signer,
                 vid_disperse_request,
                 tracer,
                 built,
@@ -211,7 +210,7 @@ fn handle_vid_disperse_request<T, S>(
     epoch_membership_coordinator: EpochMembershipCoordinator<T>,
     send: S,
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     vid_disperse_request: VidDisperseRequest<T>,
     tracer: Option<LeaderTracerHandle>,
     built: Option<BuiltDispersal<T>>,
@@ -249,7 +248,7 @@ where
         epoch,
         payload_commitment,
         &public_key,
-        &private_key,
+        &signer,
         tracer.as_ref(),
         send,
     )?;
@@ -273,7 +272,7 @@ pub fn disperse_payload<T, S>(
     epoch: EpochNumber,
     payload_commitment: VidCommitment2,
     public_key: &T::SignatureKey,
-    private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: &Signer<T>,
     tracer: Option<&LeaderTracerHandle>,
     send: S,
 ) -> Result<(), VidDisperseError>
@@ -289,7 +288,7 @@ where
     };
 
     let signature = debug_span!("sign")
-        .in_scope(|| T::SignatureKey::sign(private_key, payload_commitment.as_ref()))
+        .in_scope(|| signer.sign(Some(epoch), payload_commitment.as_ref()))
         .map_err(|err| VidDisperseError::Sign(err.into()))?;
 
     // Coalesce namespaces into size-balanced buckets, roughly one per core,
@@ -575,7 +574,10 @@ mod tests {
         leader_trace::LeaderEvent,
         message::{ConsensusMessage, Message, MessageType, Validated},
         network::NetworkError,
-        tests::common::utils::{RecordingTracer, mock_membership, ns_table},
+        tests::common::{
+            signing::test_signer,
+            utils::{RecordingTracer, mock_membership, ns_table},
+        },
     };
 
     /// Build a contiguous namespace table from per-namespace byte lengths.
@@ -769,7 +771,7 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &private_key,
+            &test_signer(&private_key),
             None,
             send,
         );
@@ -908,7 +910,7 @@ mod tests {
                 mock_membership(),
                 send.clone(),
                 leader,
-                private_key.clone(),
+                test_signer(&private_key),
                 request.clone(),
                 None,
                 built,
@@ -940,7 +942,7 @@ mod tests {
             EpochNumber::new(3),
             commitment,
             &leader,
-            &private_key,
+            &test_signer(&private_key),
             Some(&tracer.handle()),
             |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
         )
@@ -1027,7 +1029,7 @@ mod tests {
                 mock_membership(),
                 |_: &BLSPubKey, _: &Message<TestTypes, Validated>| Ok(()),
                 leader,
-                private_key.clone(),
+                test_signer(&private_key),
                 request.clone(),
                 Some(tracer.handle()),
                 built,

@@ -849,13 +849,13 @@ where
 }
 
 /// An aggregate signature and who signed it.
-fn qc_signatures(
-    (signature, signers): &<PubKey as SignatureKey>::QcType,
-) -> proto::QuorumSignatures {
+fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatures {
+    // `SignatureKey` has no accessor for the aggregate, which only a scheme that aggregates has.
+    let (signature, _) = qc;
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
     proto::QuorumSignatures {
         signature: signature.to_string(),
-        signers: signers.iter().by_vals().collect(),
+        signers: PubKey::signer_bits(qc).iter().by_vals().collect(),
     }
 }
 

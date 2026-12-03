@@ -10,7 +10,10 @@ use hotshot_types::{
 use tokio::time::timeout;
 
 use super::common::utils::{build_cert1, mock_membership};
-use crate::storage::{ActionKind, Storage, StorageOutput};
+use crate::{
+    storage::{ActionKind, Storage, StorageOutput},
+    tests::common::signing::test_signer,
+};
 
 fn test_storage() -> (
     Storage<TestTypes, TestStorage<TestTypes>>,
@@ -18,7 +21,10 @@ fn test_storage() -> (
 ) {
     let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let inner = TestStorage::<TestTypes>::default();
-    (Storage::new(inner.clone(), private_key), inner)
+    (
+        Storage::new(inner.clone(), test_signer(&private_key)),
+        inner,
+    )
 }
 
 /// A successful write surfaces exactly one completion through `next()`.

@@ -52,6 +52,7 @@ use hotshot_types::{
         DaConsensusMessage, DataMessage, GeneralConsensusMessage, Message, MessageKind, Proposal,
         SequencingMessage,
     },
+    signer::Signer,
     simple_certificate::{
         DaCertificate, LatestTimeoutSignatures, LightClientStateUpdateCertificateV2,
         QuorumCertificate, SimpleCertificate, TimeoutCertificate, TimeoutCertificate2,
@@ -581,7 +582,7 @@ async fn reference_new_protocol_messages(
                     cert1: cert1.clone(),
                     timeout: Some(timeout_cert3.clone()),
                 },
-                &priv_key,
+                &Signer::new(priv_key.clone(), membership.clone()),
             )
             .unwrap(),
         )
@@ -760,7 +761,13 @@ async fn reference_new_protocol_messages(
                 hashes: vec![transaction.commit()],
             })),
             MessageType::ProposalFetch(ProposalFetchMessage::Request(
-                ProposalFetchRequest::new(view, sender, &priv_key).unwrap(),
+                ProposalFetchRequest::new(
+                    view,
+                    sender,
+                    &Signer::new(priv_key.clone(), membership.clone()),
+                    epoch,
+                )
+                .unwrap(),
             )),
             MessageType::ProposalFetch(ProposalFetchMessage::Response(Box::new(signed_proposal))),
             MessageType::PayloadFetch(PayloadFetchMessage::Req(Request::new(

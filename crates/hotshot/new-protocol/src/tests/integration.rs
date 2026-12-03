@@ -2,6 +2,7 @@ use std::{marker::PhantomData, net::Ipv4Addr, time::Duration};
 
 use committable::{Commitment, CommitmentBoundsArkless, Committable};
 use hotshot_example_types::{block_types::TestTransaction, node_types::TestTypes};
+use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
@@ -11,7 +12,7 @@ use hotshot_types::{
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
-    traits::{metrics::NoMetrics, signature_key::SignatureKey},
+    traits::signature_key::SignatureKey,
     vote::HasViewNumber,
     x25519::Keypair,
 };
@@ -38,14 +39,17 @@ use crate::{
     network::Cliquenet,
     outbox::Outbox,
     storage::ActionKind,
-    tests::common::assertions::{
-        any, count_matching, is_block_built, is_block_reconstructed, is_cert1, is_cert2,
-        is_drb_result, is_header_created, is_header_created_for_view, is_leaf_decided, is_proposal,
-        is_proposal_for_view, is_proposal_paired, is_request_block_and_header,
-        is_request_vid_disperse, is_send_cert1, is_send_epoch_change, is_send_timeout_cert,
-        is_send_timeout_vote, is_state_validated, is_timeout, is_timeout_cert,
-        is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed, is_vote1,
-        is_vote2, node_index_for_key,
+    tests::common::{
+        assertions::{
+            any, count_matching, is_block_built, is_block_reconstructed, is_cert1, is_cert2,
+            is_drb_result, is_header_created, is_header_created_for_view, is_leaf_decided,
+            is_proposal, is_proposal_for_view, is_proposal_paired, is_request_block_and_header,
+            is_request_vid_disperse, is_send_cert1, is_send_epoch_change, is_send_timeout_cert,
+            is_send_timeout_vote, is_state_validated, is_timeout, is_timeout_cert,
+            is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed,
+            is_vote1, is_vote2, node_index_for_key,
+        },
+        signing::test_signer,
     },
 };
 
@@ -1844,7 +1848,7 @@ async fn test_timeout_vote_lock_serves_as_catchup_evidence() {
         timed_out.epoch_number,
         Some(test_data.views[0].cert1.clone()),
         &pub_key,
-        &priv_key,
+        &test_signer(&priv_key),
         &test_timeout_epoch_lock(),
     )
     .expect("sign the timeout vote");
@@ -2625,7 +2629,13 @@ async fn test_proposal_fetch_response_survives_view_change() {
     let (requester, requester_private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
     let peer = late_member(&requester);
     harness.add_peer(peer.key, peer.info.clone());
-    let request = ProposalFetchRequest::new(view, requester, &requester_private_key).unwrap();
+    let request = ProposalFetchRequest::new(
+        view,
+        requester,
+        &test_signer(&requester_private_key),
+        EpochNumber::genesis(),
+    )
+    .unwrap();
     harness.message(Message::<TestTypes, Validated> {
         sender: requester,
         message_type: MessageType::ProposalFetch(ProposalFetchMessage::Request(request)),

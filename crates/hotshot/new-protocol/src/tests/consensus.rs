@@ -44,6 +44,7 @@ use crate::{
             is_send_timeout_vote, is_view_changed, is_vote1, is_vote1_for_view, is_vote2,
             is_vote2_for_view, node_index_for_key,
         },
+        signing::test_signer,
         utils::{
             ConsensusHarness, MockBlock, RecordingTracer, payload_requests, state_verified_input,
             timeout_cert_input, timeout_cert_of,
@@ -1113,7 +1114,7 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
                 },
                 view,
                 &public_key,
-                &private_key,
+                &test_signer(&private_key),
                 &test_upgrade_lock::<TestTypes>(),
             )
             .expect("signs"),
@@ -1127,7 +1128,7 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
             epoch,
             None,
             &public_key,
-            &private_key,
+            &test_signer(&private_key),
             &test_timeout_epoch_lock::<TestTypes>(),
         )
         .expect("signs"),

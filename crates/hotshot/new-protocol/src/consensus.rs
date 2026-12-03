@@ -19,6 +19,7 @@ use hotshot_types::{
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -146,7 +147,7 @@ pub enum ConsensusOutput<T: NodeType> {
         /// Each older leaf's cert1 is available as the next leaf's `justify_qc`.
         cert1: Certificate1<T>,
         cert2: Option<Certificate2<T>>,
-        vid_shares: Vec<Option<SignedProposal<T, VidDisperseShare2<T>>>>,
+        vid_shares: Vec<Option<VidDisperseShare2<T>>>,
     },
     LockUpdated(ViewNumber),
     ViewChanged(ViewNumber, EpochNumber),
@@ -344,7 +345,7 @@ pub struct Consensus<T: NodeType> {
     stake_table_coordinator: EpochMembershipCoordinator<T>,
 
     public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
     state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
@@ -414,7 +415,7 @@ impl<T: NodeType> Consensus<T> {
     pub fn new(
         membership_coordinator: EpochMembershipCoordinator<T>,
         public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         upgrade_lock: UpgradeLock<T>,
@@ -470,7 +471,7 @@ impl<T: NodeType> Consensus<T> {
             boundary_qc_requested: None,
             formed_upgrade_certificate: None,
             decided_upgrade_carrier: None,
-            private_key,
+            signer,
             state_private_key,
             stake_table_capacity,
             state_certs: BTreeMap::new(),
@@ -819,25 +820,29 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
-    /// This node's signed VID share of `proposal`'s payload, if it holds one.
+    /// This node's VID share of `proposal`'s payload, if it holds one.
     ///
     /// The share held for a view is the one of the proposal the node paired it
     /// with, which need not be `proposal` when the leader equivocated.
-    fn signed_vid_share(&self, p: &Proposal<T>) -> Option<SignedProposal<T, VidDisperseShare2<T>>> {
+    fn vid_share_of(&self, p: &Proposal<T>) -> Option<VidDisperseShare2<T>> {
         self.vid_shares
             .get(&p.view_number)
             .filter(|share| {
                 VidCommitment::V2(share.payload_commitment) == p.block_header.payload_commitment()
-            })?
-            .clone()
-            .to_proposal(&self.private_key)
+            })
+            .cloned()
     }
 
     pub fn signed_proposal_fetch_request(
         &self,
         view: ViewNumber,
     ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
-        ProposalFetchRequest::new(view, self.public_key.clone(), &self.private_key)
+        ProposalFetchRequest::new(
+            view,
+            self.public_key.clone(),
+            &self.signer,
+            self.current_epoch,
+        )
     }
 
     /// Return the timeout certificate that advanced consensus to `view`, if
@@ -2448,7 +2453,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         )
         .map(TimeoutVote::V2);
@@ -2487,7 +2492,7 @@ impl<T: NodeType> Consensus<T> {
             epoch,
             lock,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(ballot) => TimeoutVote::V3(ballot),
@@ -3037,14 +3042,16 @@ impl<T: NodeType> Consensus<T> {
             view,
             crate::leader_trace::LeaderEvent::ProposalAssembled
         );
-        let signature =
-            match T::SignatureKey::sign(&self.private_key, proposed_leaf.commit().as_ref()) {
-                Ok(sig) => sig,
-                Err(err) => {
-                    warn!(%view, %err, "failed to sign proposal");
-                    return;
-                },
-            };
+        let signature = match self
+            .signer
+            .sign(Some(proposal_epoch), proposed_leaf.commit().as_ref())
+        {
+            Ok(sig) => sig,
+            Err(err) => {
+                warn!(%view, %err, "failed to sign proposal");
+                return;
+            },
+        };
 
         let message = SignedProposal {
             data: proposal,
@@ -3204,7 +3211,7 @@ impl<T: NodeType> Consensus<T> {
             cert1,
             timeout,
         };
-        let message = match ReVoteMessage::new(revote, &self.private_key) {
+        let message = match ReVoteMessage::new(revote, &self.signer) {
             Ok(message) => message,
             Err(err) => {
                 warn!(%view, %err, "failed to sign re-vote request");
@@ -3297,7 +3304,7 @@ impl<T: NodeType> Consensus<T> {
             leaf.fill_block_payload_unchecked(payload.clone());
         }
         let mut decided = vec![leaf];
-        let mut vid_shares = vec![self.signed_vid_share(proposal)];
+        let mut vid_shares = vec![self.vid_share_of(proposal)];
 
         let mut parent_view = proposal.justify_qc.view_number();
         let mut parent_commit = proposal.justify_qc.data.leaf_commit;
@@ -3313,7 +3320,7 @@ impl<T: NodeType> Consensus<T> {
             {
                 leaf.fill_block_payload_unchecked(payload.clone());
             }
-            vid_shares.push(self.signed_vid_share(proposal));
+            vid_shares.push(self.vid_share_of(proposal));
             decided.push(leaf);
             parent_view = proposal.justify_qc.view_number();
             parent_commit = proposal.justify_qc.data.leaf_commit;
@@ -3775,7 +3782,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -3972,7 +3979,7 @@ impl<T: NodeType> Consensus<T> {
             },
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -4133,7 +4140,7 @@ impl<T: NodeType> Consensus<T> {
             data,
             view,
             &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => Vote1 {

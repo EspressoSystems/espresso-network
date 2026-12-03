@@ -448,6 +448,51 @@ mod tests {
         }
     }
 
+    /// Pins the bytes of a request. The framing is hand-written rather than serde: the key is its
+    /// untagged `to_bytes` and the signature its bincode, each behind a length prefix.
+    #[test]
+    fn test_request_message_reference_bytes() {
+        const REFERENCE_REQUEST_MESSAGE: &str = concat!(
+            // key length
+            "40000000",
+            // key, `to_bytes`
+            "614329eb6b1fb8763887b51cdcdba20fe88a6b969a27b5df6a87971568b8ae05",
+            "2c972e928bd51349adc64507d49043cbd3246eeccde68ccc0bf6058ab2ce95ad",
+            // signature length
+            "60000000",
+            // signature, bincode of its `TaggedBase64`: lengths and the `BLS_SIG` tag
+            "58000000000000000700000000000000424c535f5349474000000000000000",
+            "d626759a17b13c4de99339ab9ce67fed300ab36032f31ce1153918abb438b60c",
+            "58dc24939af61df5c7cfd7923ceb8de8ad1da557efe834f7084a6877e34bba98",
+            "39",
+            // timestamp
+            "00f1536500000000",
+            // request
+            "010203",
+        );
+
+        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
+        let request = vec![1, 2, 3];
+        let timestamp_unix_seconds = 1_700_000_000_u64;
+        let signed_content = [
+            request.as_slice(),
+            timestamp_unix_seconds.to_le_bytes().as_slice(),
+            b"espresso-request-response",
+        ]
+        .concat();
+        let message = RequestMessage {
+            public_key,
+            signature: BLSPubKey::sign(&private_key, &signed_content).unwrap(),
+            timestamp_unix_seconds,
+            request,
+        };
+
+        let bytes = message.to_bytes().unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, REFERENCE_REQUEST_MESSAGE);
+        assert_eq!(RequestMessage::from_bytes(&bytes).unwrap(), message);
+    }
+
     /// Tests that malformed framing is rejected before any body would be deserialized
     #[test]
     fn test_frame_rejects_malformed_messages() {

@@ -10,6 +10,7 @@ use std::{
 
 use bon::{Builder, bon};
 use committable::{Commitment, Committable};
+use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
     data::{
@@ -20,6 +21,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         OneHonestThreshold, SuccessThreshold, TimeoutCertificate2, TimeoutCertificate3,
         TimeoutEvidence, UpgradeCertificate2,
@@ -28,7 +30,6 @@ use hotshot_types::{
     traits::{
         BlockPayload,
         block_contents::BlockHeader,
-        metrics::Metrics,
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
     },
@@ -212,10 +213,11 @@ where
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
     ) -> Self {
+        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
             public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
             state_private_key,
             stake_table_capacity,
             upgrade_lock.clone(),
@@ -363,7 +365,7 @@ where
             membership_coordinator.clone(),
             network.sender().clone(),
             public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
         )
         .with_metrics(
             coordinator_metrics
@@ -419,7 +421,7 @@ where
                 upgrade_config,
                 lock.clone(),
                 public_key.clone(),
-                private_key.clone(),
+                signer.clone(),
             ))
             .cert_verifiers(CertVerifiers::new(
                 membership_coordinator.clone(),
@@ -458,7 +460,7 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, private_key).with_metrics(metrics))
+            .storage(Storage::new(storage, signer).with_metrics(metrics))
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .public_key(public_key)

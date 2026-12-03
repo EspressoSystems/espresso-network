@@ -7,7 +7,8 @@ use hotshot_types::{
     data::ViewNumber,
     epoch_membership::EpochMembership,
     message::UpgradeLock,
-    simple_vote::{SimpleVote, VersionedVoteData, Voteable},
+    signer::Signer,
+    simple_vote::{HasEpoch, SimpleVote, VersionedVoteData, Voteable},
     stake_table::StakeTableEntries,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
     vote::{Certificate, HasViewNumber, Vote},
@@ -22,7 +23,7 @@ pub type TestNodeKeyMap = BTreeMap<
 /// whose own vote is cast with `public_key` and `private_key`.
 pub fn build_cert<
     TYPES: NodeType,
-    DATAType: Voteable<TYPES> + 'static,
+    DATAType: Voteable<TYPES> + HasEpoch + 'static,
     VOTE: Vote<TYPES, Commitment = DATAType>,
     CERT: Certificate<TYPES, VOTE::Commitment, Voteable = VOTE::Commitment>,
 >(
@@ -44,7 +45,7 @@ pub fn build_cert<
         data,
         view,
         public_key,
-        private_key,
+        &Signer::new(private_key.clone(), epoch_membership.coordinator.clone()),
         upgrade_lock,
     )
     .expect("Failed to sign data!");
@@ -68,7 +69,7 @@ fn build_assembled_sig<
     TYPES: NodeType,
     VOTE: Vote<TYPES>,
     CERT: Certificate<TYPES, VOTE::Commitment, Voteable = VOTE::Commitment>,
-    DATAType: Voteable<TYPES> + 'static,
+    DATAType: Voteable<TYPES> + HasEpoch + 'static,
 >(
     data: &DATAType,
     epoch_membership: &EpochMembership<TYPES>,
@@ -93,7 +94,7 @@ fn build_assembled_sig<
             data.clone(),
             view,
             &public_key_i,
-            &private_key_i,
+            &Signer::new(private_key_i.clone(), epoch_membership.coordinator.clone()),
             upgrade_lock,
         )
         .expect("Failed to sign data!");

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use committable::Commitment;
 #[cfg(any(test, feature = "testing"))]
 use hotshot_example_types::storage_types::TestStorage;
+use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::{
     data::{
         DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidDisperseShare,
@@ -11,14 +12,11 @@ use hotshot_types::{
     },
     event::HotShotAction,
     message::Proposal as SignedProposal,
+    signer::Signer,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     simple_vote::LockView,
     traits::{
-        BlockPayload, EncodeBytes,
-        metrics::{Histogram, Metrics},
-        node_implementation::NodeType,
-        signature_key::SignatureKey,
-        storage::Storage as StorageTrait,
+        BlockPayload, EncodeBytes, node_implementation::NodeType, storage::Storage as StorageTrait,
     },
     utils::EpochTransitionIndicator,
     vote::HasViewNumber,
@@ -133,17 +131,17 @@ impl StorageMetrics {
 
 pub struct Storage<T: NodeType, S> {
     storage: S,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     tasks: JoinSet<Option<StorageOutput<T>>>,
     handles: BTreeMap<ViewNumber, Vec<AbortHandle>>,
     metrics: Option<StorageMetrics>,
 }
 
 impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
-    pub fn new(storage: S, private_key: <T::SignatureKey as SignatureKey>::PrivateKey) -> Self {
+    pub fn new(storage: S, signer: Signer<T>) -> Self {
         Self {
             storage,
-            private_key,
+            signer,
             tasks: JoinSet::new(),
             handles: BTreeMap::new(),
             metrics: None,
@@ -160,17 +158,18 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
     pub fn append_vid(&mut self, vid_share: VidDisperseShare2<T>) {
         let view = vid_share.view_number;
         let storage = self.storage.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let timer = self
             .metrics
             .as_ref()
             .map(|m| Measurement::start(m.append_vid.clone()));
         let handle = self.tasks.spawn(async move {
-            let share: VidDisperseShare<T> = VidDisperseShare::V2(vid_share);
-            let Some(proposal) = share.to_proposal(&private_key) else {
+            let Ok(signature) = signer.sign(vid_share.epoch, vid_share.payload_commitment.as_ref())
+            else {
                 error!("failed to sign VID share for storage");
                 return None;
             };
+            let proposal = SignedProposal::new(VidDisperseShare::V2(vid_share), signature);
             loop {
                 match storage.append_vid(&proposal).await {
                     Ok(()) => {
@@ -196,7 +195,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
         vid_commit: VidCommitment,
     ) {
         let storage = self.storage.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let timer = self
             .metrics
             .as_ref()
@@ -209,15 +208,11 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 epoch: Some(epoch),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             };
-            let Ok(signature) = T::SignatureKey::sign(&private_key, &[]) else {
+            let Ok(signature) = signer.sign(Some(epoch), &[]) else {
                 error!("failed to sign DA proposal for storage");
                 return None;
             };
-            let proposal = SignedProposal {
-                data,
-                signature,
-                _pd: PhantomData,
-            };
+            let proposal = SignedProposal::new(data, signature);
             loop {
                 match storage.append_da2(&proposal, vid_commit).await {
                     Ok(()) => {

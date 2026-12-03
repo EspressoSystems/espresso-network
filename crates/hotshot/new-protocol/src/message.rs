@@ -12,6 +12,7 @@ use hotshot_types::{
     epoch::EpochLength,
     message::{Proposal as SignedProposal, UpgradeLock},
     request_response::ProposalRequestPayload,
+    signer::{SignError, Signer},
     simple_certificate::{TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
@@ -66,7 +67,7 @@ impl<T: NodeType> TimeoutBallot<T> {
         epoch: EpochNumber,
         lock: Option<Certificate1<T>>,
         public_key: &T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<T>,
         upgrade_lock: &UpgradeLock<T>,
     ) -> anyhow::Result<Self> {
         let data = TimeoutData3 {
@@ -74,9 +75,8 @@ impl<T: NodeType> TimeoutBallot<T> {
             epoch,
             lock: lock.as_ref().map(LockView::of),
         };
-        let vote =
-            SimpleVote::create_signed_vote(data, view, public_key, private_key, upgrade_lock)
-                .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
+        let vote = SimpleVote::create_signed_vote(data, view, public_key, signer, upgrade_lock)
+            .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
         Ok(Self { vote, lock })
     }
 
@@ -582,11 +582,8 @@ pub struct ReVoteMessage<T: NodeType, S> {
 
 impl<T: NodeType> ReVoteMessage<T, Validated> {
     /// Sign a re-vote request.
-    pub fn new(
-        revote: ReVote<T>,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let signature = T::SignatureKey::sign(private_key, revote.commit().as_ref())?;
+    pub fn new(revote: ReVote<T>, signer: &Signer<T>) -> Result<Self, SignError<T>> {
+        let signature = signer.sign(Some(revote.epoch), revote.commit().as_ref())?;
         Ok(Self {
             revote,
             signature,
@@ -641,13 +638,16 @@ pub struct ProposalFetchRequest<T: NodeType> {
 }
 
 impl<T: NodeType> ProposalFetchRequest<T> {
+    /// Sign a request for the proposal of `view_number`. A request names no
+    /// epoch, so it is signed for the requester's current epoch, `epoch`.
     pub fn new(
         view_number: ViewNumber,
         key: T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
+        signer: &Signer<T>,
+        epoch: EpochNumber,
+    ) -> Result<Self, SignError<T>> {
         let payload = ProposalRequestPayload { view_number, key };
-        let signature = T::SignatureKey::sign(private_key, payload.commit().as_ref())?;
+        let signature = signer.sign(Some(epoch), payload.commit().as_ref())?;
         Ok(Self { payload, signature })
     }
 
