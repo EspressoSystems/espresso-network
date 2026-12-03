@@ -18,7 +18,7 @@ use tracing::{debug, error, warn};
 use crate::{
     consensus::Consensus,
     message::{
-        Message, MessageType, Validated,
+        MessageType, Validated,
         fetch::Request,
         payload::{
             PayloadFetchMessage, PayloadFetchResponse, PayloadRequestBody, PayloadResponseBody,
@@ -92,7 +92,7 @@ impl<T: NodeType> Fetcher<T> {
         retry: Retry,
         consensus: &Consensus<T>,
         membership: &EpochMembershipCoordinator<T>,
-    ) -> Option<(T::SignatureKey, Message<T, Validated>)> {
+    ) -> Option<(T::SignatureKey, MessageType<T, Validated>)> {
         let Some(target) = self.select_peer(view, commitment, retry, consensus, membership) else {
             warn!(%view, "no peer to fetch the payload from");
             return None;
@@ -103,17 +103,11 @@ impl<T: NodeType> Fetcher<T> {
         fetch.asked.insert(target.clone());
         fetch.pending.insert(target.clone());
 
-        // A payload request names no epoch, so it goes under the key of the
-        // current epoch.
-        let message = Message {
-            sender: self.signer.id(Some(consensus.current_epoch())).clone(),
-            message_type: {
-                let request = Request::new(view, PayloadRequestBody);
-                MessageType::PayloadFetch(PayloadFetchMessage::Req(request))
-            },
-        };
-
-        Some((target, message))
+        let request = Request::new(view, PayloadRequestBody);
+        Some((
+            target,
+            MessageType::PayloadFetch(PayloadFetchMessage::Req(request)),
+        ))
     }
 
     pub fn response(

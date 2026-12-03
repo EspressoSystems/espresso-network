@@ -932,19 +932,14 @@ where
                 payload_commitment,
             } => {
                 debug!(%node, %view, "request missing payload");
-                if let Some((peer, message)) = self.fetcher.request(
+                if let Some((peer, request)) = self.fetcher.request(
                     view,
                     payload_commitment,
                     Retry::NewRound,
                     &self.consensus,
                     &self.membership_coordinator,
                 ) {
-                    self.unicast_in(
-                        self.slot_for(view),
-                        &peer,
-                        message.message_type,
-                        "payload request",
-                    )?;
+                    self.unicast_in(self.slot_for(view), &peer, request, "payload request")?;
                 }
             },
             ConsensusOutput::RequestBlockAndHeader(request) => {
@@ -1869,19 +1864,15 @@ where
                 );
                 for commit in refused {
                     if !self.consensus.is_reconstructed(view, commit)
-                        && let Some((peer, message)) = self.fetcher.request(
+                        && let Some((peer, request)) = self.fetcher.request(
                             view,
                             commit,
                             Retry::SameRound,
                             &self.consensus,
                             &self.membership_coordinator,
                         )
-                        && let Err(err) = self.unicast_in(
-                            self.slot_for(view),
-                            &peer,
-                            message.message_type,
-                            "payload request",
-                        )
+                        && let Err(err) =
+                            self.unicast_in(self.slot_for(view), &peer, request, "payload request")
                     {
                         warn!(%node, %sender, %view, %err, "failed to send payload request");
                     }
