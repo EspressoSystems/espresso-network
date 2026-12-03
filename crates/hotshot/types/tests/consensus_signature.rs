@@ -1,24 +1,22 @@
-//! The consensus signature, certificate and private key types hold BLS or a second scheme.
+//! The consensus signature, certificate and private key types hold BLS or SLH-DSA.
 //!
 //! A BLS value must encode to exactly the bytes the bare BLS type encodes to, so binaries with and
-//! without these types read each other's BLS messages. The second scheme encodes under its own
+//! without these types read each other's BLS messages. An SLH-DSA value encodes under its own
 //! tags, which a binary from before it rejects.
 
-use std::{fmt::Debug, path::Path};
+use std::{collections::BTreeMap, fmt::Debug, path::Path};
 
 use alloy_primitives::U256;
 use bincode::Options;
 use bitvec::prelude::*;
 use hotshot_types::{
     consensus_signature::{
-        ConsensusDecodeError, ConsensusPrivKey, ConsensusQc, ConsensusSignature, TaggedScheme,
+        ConsensusDecodeError, ConsensusPrivKey, ConsensusQc, ConsensusSignature,
     },
-    signature_key::{BLSPrivKey, BLSPubKey, BLSSignature, Bls},
-    slh_dsa::{Certificate, PublicKey, SecretKey, Sha2_128f, Signature, SlhDsa, SlhDsaPrivKey},
-    traits::{
-        scheme::{Scheme, StakeTable},
-        signature_key::SignatureKey,
-    },
+    signature_key::{BLSPrivKey, BLSPubKey, BLSSignature},
+    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature},
+    stake_table::StakeTableEntry,
+    traits::signature_key::SignatureKey,
     utils::bincode_opts,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -26,12 +24,8 @@ use serde_json::Value;
 use tagged_base64::TaggedBase64;
 use vbs::{BinarySerializer, Serializer, version::StaticVersion};
 
-/// The types as consensus uses them: the second scheme is the default, `SlhDsaScheme`.
 type Sig = ConsensusSignature;
 type Qc = ConsensusQc;
-
-/// A fast parameter set, for the tests where the set does not matter.
-type Fast = SlhDsa<Sha2_128f>;
 
 /// The serializer that wrote the pinned vectors of protocol 0.7.
 type V7 = Serializer<StaticVersion<0, 7>>;
@@ -163,15 +157,12 @@ fn bls_pair_converts_into_the_bls_form() {
 fn slh_dsa_signature_encodes_like_the_bare_signature() {
     let signature = slh_dsa_signature();
 
-    assert_encodes_like(
-        &ConsensusSignature::<Fast>::SlhDsa(signature.clone()),
-        &signature,
-    );
+    assert_encodes_like(&ConsensusSignature::SlhDsa(signature.clone()), &signature);
 }
 
 #[test]
 fn slh_dsa_signature_round_trips() {
-    let signature = ConsensusSignature::<Fast>::SlhDsa(slh_dsa_signature());
+    let signature = ConsensusSignature::SlhDsa(slh_dsa_signature());
 
     assert_round_trips(&signature);
 }
@@ -179,65 +170,50 @@ fn slh_dsa_signature_round_trips() {
 #[test]
 fn slh_dsa_signature_tagged_base64_is_the_bare_signatures() {
     let signature = slh_dsa_signature();
-    let value = ConsensusSignature::<Fast>::SlhDsa(signature.clone());
+    let value = ConsensusSignature::SlhDsa(signature.clone());
 
     let tagged = TaggedBase64::from(&value);
-    assert_eq!(tagged.tag(), "SLH_DSA_SIG");
+    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_SIG");
     assert_eq!(tagged, TaggedBase64::from(&signature));
     assert_eq!(TaggedBase64::from(value.clone()), tagged);
-    assert_eq!(
-        ConsensusSignature::<Fast>::try_from(&tagged).unwrap(),
-        value
-    );
+    assert_eq!(ConsensusSignature::try_from(&tagged).unwrap(), value);
 }
 
 #[test]
 fn slh_dsa_certificate_encodes_like_the_bare_certificate() {
     let certificate = slh_dsa_certificate();
 
-    assert_encodes_like(
-        &ConsensusQc::<Fast>::SlhDsa(certificate.clone()),
-        &certificate,
-    );
+    assert_encodes_like(&ConsensusQc::SlhDsa(certificate.clone()), &certificate);
 }
 
 #[test]
 fn slh_dsa_certificate_round_trips() {
-    let certificate = ConsensusQc::<Fast>::SlhDsa(slh_dsa_certificate());
+    let certificate = ConsensusQc::SlhDsa(slh_dsa_certificate());
 
     assert_round_trips(&certificate);
 }
 
 #[test]
-fn slh_dsa_certificate_signer_bits_and_commitment_bytes_are_the_schemes() {
+fn slh_dsa_certificate_signer_bits_and_commitment_bytes_are_the_certificates() {
     let certificate = slh_dsa_certificate();
-    let qc = ConsensusQc::<Fast>::SlhDsa(certificate.clone());
+    let qc = ConsensusQc::SlhDsa(certificate.clone());
 
-    assert_eq!(qc.signer_bits(), Fast::signer_bits(&certificate));
-    assert_eq!(qc.commitment_bytes(), Fast::commitment_bytes(&certificate));
-}
-
-/// The parameter set consensus signs with, through the default type argument.
-#[test]
-fn production_slh_dsa_signature_round_trips() {
-    let key = SlhDsaPrivKey::generate().unwrap();
-    let signature = Sig::SlhDsa(key.sign(MESSAGE).unwrap());
-
-    assert_round_trips(&signature);
+    assert_eq!(qc.signer_bits(), certificate.signers());
+    assert_eq!(qc.commitment_bytes(), certificate.commitment_bytes());
 }
 
 /// A binary from before SLH-DSA reads a signature as a bare BLS signature. It must fail, and not
 /// misread it.
 #[test]
 fn slh_dsa_signature_does_not_decode_as_a_bare_bls_signature() {
-    let signature = ConsensusSignature::<Fast>::SlhDsa(slh_dsa_signature());
+    let signature = ConsensusSignature::SlhDsa(slh_dsa_signature());
 
     assert_does_not_decode_as::<BLSSignature, _>(&signature);
 }
 
 #[test]
 fn slh_dsa_certificate_does_not_decode_as_a_bare_bls_pair() {
-    let certificate = ConsensusQc::<Fast>::SlhDsa(slh_dsa_certificate());
+    let certificate = ConsensusQc::SlhDsa(slh_dsa_certificate());
 
     assert_does_not_decode_as::<(BLSSignature, BitVec), _>(&certificate);
 }
@@ -246,41 +222,41 @@ fn slh_dsa_certificate_does_not_decode_as_a_bare_bls_pair() {
 fn signature_with_an_unknown_tag_is_rejected() {
     let tagged = TaggedBase64::new("NOT_A_SIG", &[7; 64]).unwrap();
 
-    let result = ConsensusSignature::<Fast>::try_from(&tagged);
+    let result = ConsensusSignature::try_from(&tagged);
     assert!(
         matches!(&result, Err(ConsensusDecodeError::UnknownTag(tag)) if tag == "NOT_A_SIG"),
         "{result:?}"
     );
-    assert_does_not_decode_as::<ConsensusSignature<Fast>, _>(&tagged);
+    assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
 }
 
 /// The bytes of one valid signature, under the tag of a certificate.
 #[test]
 fn signature_with_a_certificate_tag_is_rejected() {
     let signature = slh_dsa_signature();
-    let tagged = TaggedBase64::new("SLH_DSA_QC", signature.as_bytes()).unwrap();
+    let tagged = TaggedBase64::new("SLH_DSA_SHA2_128F_QC", signature.as_bytes()).unwrap();
 
-    let result = ConsensusSignature::<Fast>::try_from(&tagged);
+    let result = ConsensusSignature::try_from(&tagged);
     assert!(
-        matches!(&result, Err(ConsensusDecodeError::UnknownTag(tag)) if tag == "SLH_DSA_QC"),
+        matches!(&result, Err(ConsensusDecodeError::UnknownTag(tag)) if tag == "SLH_DSA_SHA2_128F_QC"),
         "{result:?}"
     );
-    assert_does_not_decode_as::<ConsensusSignature<Fast>, _>(&tagged);
+    assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
 }
 
 /// A known tag over bytes that are not a value of its scheme.
 #[test]
 fn signature_with_a_known_tag_and_bad_bytes_is_rejected() {
-    for tag in ["BLS_SIG", "SLH_DSA_SIG"] {
+    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_SIG"] {
         let tagged = TaggedBase64::new(tag, &[7; 3]).unwrap();
 
-        let result = ConsensusSignature::<Fast>::try_from(&tagged);
+        let result = ConsensusSignature::try_from(&tagged);
         assert!(
             matches!(&result, Err(ConsensusDecodeError::Malformed { tag: actual, .. })
                 if actual == tag),
             "{tag}: {result:?}"
         );
-        assert_does_not_decode_as::<ConsensusSignature<Fast>, _>(&tagged);
+        assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
     }
 }
 
@@ -291,7 +267,7 @@ fn certificate_with_an_unknown_tag_is_rejected() {
         BitVec::from_bitslice(bits![0, 1, 1, 0]),
     );
 
-    assert_does_not_decode_as::<ConsensusQc<Fast>, _>(&pair);
+    assert_does_not_decode_as::<ConsensusQc, _>(&pair);
 }
 
 /// The bytes of a valid certificate of one signer, under the tag of a signature.
@@ -302,50 +278,14 @@ fn certificate_with_a_signature_tag_is_rejected() {
         BitVec::from_bitslice(bits![0, 1, 0, 0]),
     );
 
-    assert_does_not_decode_as::<ConsensusQc<Fast>, _>(&pair);
-}
-
-#[test]
-fn slh_dsa_signature_converts_to_tagged_and_back() {
-    let signature = slh_dsa_signature();
-
-    let tagged = Fast::signature_to_tagged(&signature);
-    assert_eq!(tagged.tag(), "SLH_DSA_SIG");
-    assert_eq!(tagged, TaggedBase64::from(&signature));
-    assert_eq!(Fast::signature_from_tagged(&tagged).unwrap(), signature);
-}
-
-#[test]
-fn slh_dsa_signature_from_tagged_rejects_a_bls_signature() {
-    let tagged = TaggedBase64::from(&bls_signature());
-
-    let result = Fast::signature_from_tagged(&tagged);
-    assert!(result.is_err(), "{result:?}");
-}
-
-#[test]
-fn slh_dsa_aggregate_converts_to_a_pair_and_back() {
-    let certificate = slh_dsa_certificate();
-
-    let pair = Fast::aggregate_to_pair(&certificate);
-    assert_eq!(pair.0.tag(), "SLH_DSA_QC");
-    assert_eq!(pair, <(TaggedBase64, BitVec)>::from(&certificate));
-    assert_eq!(Fast::aggregate_from_pair(pair).unwrap(), certificate);
-}
-
-#[test]
-fn slh_dsa_aggregate_from_pair_rejects_a_bls_pair() {
-    let (signature, signers) = bls_certificate();
-
-    let result = Fast::aggregate_from_pair((TaggedBase64::from(&signature), signers));
-    assert!(result.is_err(), "{result:?}");
+    assert_does_not_decode_as::<ConsensusQc, _>(&pair);
 }
 
 #[test]
 fn private_key_from_bls_has_no_slh_dsa_secret() {
     let (_, bls) = bls_members().swap_remove(0);
 
-    let key = ConsensusPrivKey::<Fast>::from(bls.clone());
+    let key = ConsensusPrivKey::from(bls.clone());
     assert_eq!(key.bls(), &bls);
     assert_eq!(key.slh_dsa(), None);
 }
@@ -353,9 +293,9 @@ fn private_key_from_bls_has_no_slh_dsa_secret() {
 #[test]
 fn private_key_holds_both_secrets() {
     let (_, bls) = bls_members().swap_remove(0);
-    let slh_dsa = SecretKey::<Sha2_128f>::generate().unwrap();
+    let slh_dsa = SlhDsaPrivKey::generate().unwrap();
 
-    let key = ConsensusPrivKey::<Fast>::new(bls.clone(), Some(slh_dsa.clone()));
+    let key = ConsensusPrivKey::new(bls.clone(), Some(slh_dsa.clone()));
     assert_eq!(key.bls(), &bls);
     assert_eq!(key.slh_dsa(), Some(&slh_dsa));
 }
@@ -438,38 +378,50 @@ fn v7_vector(name: &str) -> (Vec<u8>, Vec<u8>) {
 
 fn bls_signature() -> BLSSignature {
     let (_, key) = bls_members().swap_remove(0);
-    Bls::sign(&key, MESSAGE).unwrap()
+    BLSPubKey::sign(&key, MESSAGE).unwrap()
 }
 
+/// A BLS certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
 fn bls_certificate() -> (BLSSignature, BitVec) {
-    certificate::<Bls>(&bls_members())
-}
-
-fn slh_dsa_signature() -> Signature<Sha2_128f> {
-    let key = SecretKey::<Sha2_128f>::generate().unwrap();
-    key.sign(MESSAGE).unwrap()
-}
-
-fn slh_dsa_certificate() -> Certificate<Sha2_128f> {
-    certificate::<Fast>(&slh_dsa_members())
-}
-
-/// A certificate of `MESSAGE` by the `SIGNERS` of a stake table of `members` with `STAKES`.
-fn certificate<S: Scheme>(members: &[(S::PublicKey, S::SecretKey)]) -> S::Aggregate {
+    let members = bls_members();
     let entries: Vec<_> = members
         .iter()
         .zip(STAKES)
-        .map(|((key, _), stake)| S::stake_entry(key.clone(), U256::from(stake)))
+        .map(|((key, _), stake)| key.stake_table_entry(U256::from(stake)))
         .collect();
-    let signatures = SIGNERS
+    let signatures: BTreeMap<_, _> = SIGNERS
         .iter()
-        .map(|&index| (index, S::sign(&members[index].1, MESSAGE).unwrap()))
+        .map(|&index| (index, BLSPubKey::sign(&members[index].1, MESSAGE).unwrap()))
         .collect();
-    let table = StakeTable::<S> {
+    let params = BLSPubKey::public_parameter(&entries, U256::from(THRESHOLD));
+    BLSPubKey::assemble(&params, &signatures).unwrap()
+}
+
+fn slh_dsa_signature() -> SlhDsaSignature {
+    let key = SlhDsaPrivKey::generate().unwrap();
+    key.sign(MESSAGE).unwrap()
+}
+
+/// An SLH-DSA certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
+fn slh_dsa_certificate() -> SlhDsaQc {
+    let members = slh_dsa_members();
+    let entries: Vec<_> = members
+        .iter()
+        .zip(STAKES)
+        .map(|((key, _), stake)| StakeTableEntry {
+            stake_key: *key,
+            stake_amount: U256::from(stake),
+        })
+        .collect();
+    let signatures: BTreeMap<_, _> = SIGNERS
+        .iter()
+        .map(|&index| (index, members[index].1.sign(MESSAGE).unwrap()))
+        .collect();
+    let params = CertificateParams {
         entries: &entries,
         threshold: U256::from(THRESHOLD),
     };
-    S::aggregate(&table, signatures).unwrap()
+    SlhDsaQc::assemble(&params, &signatures).unwrap()
 }
 
 fn bls_members() -> Vec<(BLSPubKey, BLSPrivKey)> {
@@ -478,11 +430,11 @@ fn bls_members() -> Vec<(BLSPubKey, BLSPrivKey)> {
         .collect()
 }
 
-fn slh_dsa_members() -> Vec<(PublicKey<Sha2_128f>, SecretKey<Sha2_128f>)> {
+fn slh_dsa_members() -> Vec<(SlhDsaPubKey, SlhDsaPrivKey)> {
     STAKES
         .iter()
         .map(|_| {
-            let key = SecretKey::<Sha2_128f>::generate().unwrap();
+            let key = SlhDsaPrivKey::generate().unwrap();
             (key.public_key(), key)
         })
         .collect()
