@@ -19,6 +19,7 @@ use hotshot_types::{
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -343,8 +344,7 @@ pub struct Consensus<T: NodeType> {
     // And a way to set these stake tables, probably an event from coordinator
     stake_table_coordinator: EpochMembershipCoordinator<T>,
 
-    public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
     state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
@@ -413,8 +413,7 @@ impl<T: NodeType> Consensus<T> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         membership_coordinator: EpochMembershipCoordinator<T>,
-        public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         upgrade_lock: UpgradeLock<T>,
@@ -440,8 +439,7 @@ impl<T: NodeType> Consensus<T> {
             last_decided_leaf: genesis_leaf,
             headers: BTreeMap::new(),
             drb_results: BTreeMap::new(),
-            node_id: KeyPrefix::from(&public_key),
-            public_key,
+            node_id: KeyPrefix::from(signer.id(None)),
             timeout_view: ViewNumber::genesis(),
             restart_barred_view: ViewNumber::genesis(),
             current_view: ViewNumber::genesis(),
@@ -470,7 +468,7 @@ impl<T: NodeType> Consensus<T> {
             boundary_qc_requested: None,
             formed_upgrade_certificate: None,
             decided_upgrade_carrier: None,
-            private_key,
+            signer,
             state_private_key,
             stake_table_capacity,
             state_certs: BTreeMap::new(),
@@ -483,8 +481,15 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
+    /// This node's key outside any epoch, which its log prefix `node_id` also
+    /// shows. The key it uses in an epoch is `signer().id(Some(epoch))`.
     pub fn public_key(&self) -> &T::SignatureKey {
-        &self.public_key
+        self.signer.id(None)
+    }
+
+    /// Signs this node's messages and names its key in each epoch.
+    pub fn signer(&self) -> &Signer<T> {
+        &self.signer
     }
     pub fn set_tracer(&mut self, tracer: Option<crate::leader_trace::LeaderTracerHandle>) {
         self.tracer = tracer;
@@ -836,7 +841,7 @@ impl<T: NodeType> Consensus<T> {
         &self,
         view: ViewNumber,
     ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
-        ProposalFetchRequest::new(view, self.public_key.clone(), &self.private_key)
+        ProposalFetchRequest::new(view, &self.signer, self.current_epoch)
     }
 
     /// Return the timeout certificate that advanced consensus to `view`, if
@@ -2446,8 +2451,7 @@ impl<T: NodeType> Consensus<T> {
                 epoch: Some(epoch),
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         )
         .map(TimeoutVote::V2);
@@ -2481,14 +2485,7 @@ impl<T: NodeType> Consensus<T> {
             .locked_cert
             .clone()
             .filter(|cert| cert.view_number() != ViewNumber::genesis());
-        let vote = match TimeoutBallot::sign(
-            view,
-            epoch,
-            lock,
-            &self.public_key,
-            &self.private_key,
-            &self.upgrade_lock,
-        ) {
+        let vote = match TimeoutBallot::sign(view, epoch, lock, &self.signer, &self.upgrade_lock) {
             Ok(ballot) => TimeoutVote::V3(ballot),
             Err(err) => {
                 warn!(%view, %err, "failed to create timeout vote");
@@ -3036,14 +3033,16 @@ impl<T: NodeType> Consensus<T> {
             view,
             crate::leader_trace::LeaderEvent::ProposalAssembled
         );
-        let signature =
-            match T::SignatureKey::sign(&self.private_key, proposed_leaf.commit().as_ref()) {
-                Ok(sig) => sig,
-                Err(err) => {
-                    warn!(%view, %err, "failed to sign proposal");
-                    return;
-                },
-            };
+        let signature = match self
+            .signer
+            .sign(Some(proposal_epoch), proposed_leaf.commit().as_ref())
+        {
+            Ok(sig) => sig,
+            Err(err) => {
+                warn!(%view, %err, "failed to sign proposal");
+                return;
+            },
+        };
 
         let message = SignedProposal {
             data: proposal,
@@ -3203,7 +3202,7 @@ impl<T: NodeType> Consensus<T> {
             cert1,
             timeout,
         };
-        let message = match ReVoteMessage::new(revote, &self.private_key) {
+        let message = match ReVoteMessage::new(revote, &self.signer) {
             Ok(message) => message,
             Err(err) => {
                 warn!(%view, %err, "failed to sign re-vote request");
@@ -3773,8 +3772,7 @@ impl<T: NodeType> Consensus<T> {
                 block_number: Some(proposal.block_header.block_number()),
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -3970,8 +3968,7 @@ impl<T: NodeType> Consensus<T> {
                 block_number: block,
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -4128,22 +4125,17 @@ impl<T: NodeType> Consensus<T> {
         if !self.staked_in_epoch(epoch) {
             return;
         }
-        let vote = match SimpleVote::create_signed_vote(
-            data,
-            view,
-            &self.public_key,
-            &self.private_key,
-            &self.upgrade_lock,
-        ) {
-            Ok(vote) => Vote1 {
-                vote,
-                state_vote: None,
-            },
-            Err(err) => {
-                warn!(%view, %err, "failed to sign re-vote");
-                return;
-            },
-        };
+        let vote =
+            match SimpleVote::create_signed_vote(data, view, &self.signer, &self.upgrade_lock) {
+                Ok(vote) => Vote1 {
+                    vote,
+                    state_vote: None,
+                },
+                Err(err) => {
+                    warn!(%view, %err, "failed to sign re-vote");
+                    return;
+                },
+            };
         info!(%view, %epoch, %block_view, "re-vote on the last block of the epoch");
         self.voted_1_views.insert(ViewEpoch(view, epoch));
         self.vote1_parent.insert(view, block_view);
@@ -4287,12 +4279,12 @@ impl<T: NodeType> Consensus<T> {
 
     #[instrument(level = "trace", skip_all)]
     fn is_leader(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
-        self.leader_of(view, epoch).as_ref() == Some(&self.public_key)
+        self.leader_of(view, epoch).as_ref() == Some(self.signer.id(Some(epoch)))
     }
 
     fn staked_in_epoch(&self, epoch: EpochNumber) -> bool {
         match self.stake_table_coordinator.membership_for_epoch(epoch) {
-            Ok(stake_table) => stake_table.has_stake(&self.public_key),
+            Ok(stake_table) => stake_table.has_stake(self.signer.id(Some(epoch))),
             Err(err) => {
                 warn!(%epoch, %err, "failed to get stake table");
                 false

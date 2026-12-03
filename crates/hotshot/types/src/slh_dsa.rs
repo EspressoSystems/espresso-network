@@ -3,9 +3,11 @@
 //! Keys and signatures hold raw bytes, so they compare, hash and serialize without a
 //! cryptographic library. Signing and verifying call OpenSSL and need the `openssl` feature.
 //! Builds for constrained targets leave it off: there every signing and every verification fails
-//! with [`Error::Unsupported`], and keys cannot be generated.
+//! with [`Error::Unsupported`], and keys cannot be generated. [`SUPPORTED`] tells the two builds
+//! apart at compile time.
 //!
-//! Signatures are the pure, hedged variant of FIPS 205 with an empty context string.
+//! Signatures are the pure, hedged variant of FIPS 205. A signature is made under a [`Context`],
+//! which is empty unless the caller names one.
 
 use std::{
     fmt::{self, Debug, Display},
@@ -32,11 +34,29 @@ mod certificate;
 mod ossl;
 mod params;
 
+/// Whether this build signs and verifies: whether it has the `openssl` feature.
+///
+/// Without the feature every signature fails to verify. A caller that reduces verification to yes
+/// or no cannot tell that from a forged signature, so a node built that way rejects every SLH-DSA
+/// message and reports nothing else. The crate's own tests turn the feature on, and Cargo unifies
+/// features across a workspace test build, so tests pass for a binary that forgot it. A binary
+/// that verifies SLH-DSA therefore asserts this when it is compiled:
+///
+/// ```
+/// const _: () = assert!(
+///     hotshot_types::slh_dsa::SUPPORTED,
+///     "enable the `openssl` feature of hotshot-types"
+/// );
+/// ```
+pub const SUPPORTED: bool = cfg!(feature = "openssl");
+
 /// The parameter set consensus signs with.
 ///
-/// The choice is open until the cost benchmark has run. Changing it changes the length of every
-/// signature, and with it the bytes on the wire.
-pub type ConsensusParameterSet = Sha2_128s;
+/// Provisional: the choice is open until the cost benchmark has run. It is an `f` set because a
+/// node signs at least twice in a view of about 550 ms, and an `s` set takes 176 ms or more for
+/// each signature. Changing it changes the length of every signature and the name in every tag,
+/// and with them the bytes on the wire.
+pub type ConsensusParameterSet = Sha2_128f;
 
 /// SLH-DSA public key used to verify a consensus signature.
 pub type SlhDsaPubKey = PublicKey<ConsensusParameterSet>;
@@ -76,6 +96,24 @@ pub struct Signature<P: ParameterSet> {
     set: PhantomData<P>,
 }
 
+/// A FIPS 205 context string: up to 255 bytes that a signature is bound to.
+///
+/// A signature verifies only under the context it was made under. A key that signs for several
+/// purposes gives each one its own context, so that a signature made for one purpose is never
+/// accepted for another, whatever the messages are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Context<'a>(&'a [u8]);
+
+/// A context string is longer than FIPS 205 allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "an SLH-DSA context string is at most {} bytes, got {len}",
+    Context::MAX_LEN
+)]
+pub struct ContextTooLong {
+    pub len: usize,
+}
+
 /// Errors from parsing, signing and verifying.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -89,11 +127,15 @@ pub enum Error {
         "an SLH-DSA key generation seed of this parameter set is {expected} bytes, got {actual}"
     )]
     SeedLength { expected: usize, actual: usize },
+    #[error(transparent)]
+    Context(#[from] ContextTooLong),
     #[error("expected the tag {expected}, got {actual}")]
     Tag {
         expected: &'static str,
         actual: String,
     },
+    #[error("the public half of an SLH-DSA secret key is not the one its secret half derives")]
+    PublicKeyMismatch,
     #[error("invalid SLH-DSA signature")]
     InvalidSignature,
     #[error("this build has no SLH-DSA implementation; it needs the `openssl` feature")]
@@ -103,21 +145,51 @@ pub enum Error {
     OpenSsl(#[from] openssl::error::ErrorStack),
 }
 
+impl<'a> Context<'a> {
+    /// The empty context, which [`SecretKey::sign`] and [`PublicKey::verify`] use.
+    pub const EMPTY: Context<'static> = Context(&[]);
+    /// The length of the longest context.
+    pub const MAX_LEN: usize = 255;
+
+    /// A context is a fixed label in practice, so this is `const` and a caller can build its
+    /// context at compile time.
+    pub const fn new(bytes: &'a [u8]) -> Result<Self, ContextTooLong> {
+        if bytes.len() > Self::MAX_LEN {
+            return Err(ContextTooLong { len: bytes.len() });
+        }
+        Ok(Self(bytes))
+    }
+
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
 impl<P: ParameterSet> PublicKey<P> {
     /// The tag of a public key in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_VER_KEY";
+    pub const TAG: &'static str = P::PUBLIC_KEY_TAG;
 
-    /// Checks that `signature` signs `message` under this key.
+    /// Checks that `signature` signs `message` under this key and the empty context.
     ///
     /// A valid signature shows only that the holder of this key signed. The caller looks the key
     /// up in a stake table to learn whether that matters.
     pub fn verify(&self, message: &[u8], signature: &Signature<P>) -> Result<(), Error> {
+        self.verify_with_context(Context::EMPTY, message, signature)
+    }
+
+    /// Checks that `signature` signs `message` under this key and `context`.
+    pub fn verify_with_context(
+        &self,
+        context: Context<'_>,
+        message: &[u8],
+        signature: &Signature<P>,
+    ) -> Result<(), Error> {
         #[cfg(feature = "openssl")]
-        return ossl::verify(self, message, signature);
+        return ossl::verify(self, context, message, signature);
 
         #[cfg(not(feature = "openssl"))]
         {
-            let _ = (message, signature);
+            let _ = (context, message, signature);
             Err(Error::Unsupported)
         }
     }
@@ -129,7 +201,7 @@ impl<P: ParameterSet> PublicKey<P> {
 
 impl<P: ParameterSet> SecretKey<P> {
     /// The tag of a secret key in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_SIGNING_KEY";
+    pub const TAG: &'static str = P::SECRET_KEY_TAG;
 
     /// A new random key.
     #[cfg(feature = "openssl")]
@@ -152,23 +224,48 @@ impl<P: ParameterSet> SecretKey<P> {
         ossl::generate(Some(seed))
     }
 
-    /// Signs `message`.
+    /// Signs `message` under the empty context.
     ///
     /// Takes from milliseconds to hundreds of milliseconds, depending on the parameter set, so
     /// async callers run it on a blocking thread.
     pub fn sign(&self, message: &[u8]) -> Result<Signature<P>, Error> {
+        self.sign_with_context(Context::EMPTY, message)
+    }
+
+    /// Signs `message` under `context`. Only a verifier that names the same context accepts the
+    /// signature.
+    pub fn sign_with_context(
+        &self,
+        context: Context<'_>,
+        message: &[u8],
+    ) -> Result<Signature<P>, Error> {
         #[cfg(feature = "openssl")]
-        return ossl::sign(self, message);
+        return ossl::sign(self, context, message);
 
         #[cfg(not(feature = "openssl"))]
         {
-            let _ = message;
+            let _ = (context, message);
             Err(Error::Unsupported)
         }
     }
 
     pub fn public_key(&self) -> PublicKey<P> {
         self.public
+    }
+
+    /// Splits the FIPS 205 encoding of a key, trusting that its public half is its own.
+    fn from_bytes_unchecked(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != P::SECRET_KEY_LEN {
+            return Err(Error::SecretKeyLength {
+                expected: P::SECRET_KEY_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let (secret, public) = bytes.split_at(P::SECRET_KEY_LEN - P::PUBLIC_KEY_LEN);
+        Ok(Self {
+            secret: secret.into(),
+            public: public.try_into()?,
+        })
     }
 
     /// The key as FIPS 205 encodes it.
@@ -183,7 +280,7 @@ impl<P: ParameterSet> SecretKey<P> {
 
 impl<P: ParameterSet> Signature<P> {
     /// The tag of a signature in its [`TaggedBase64`] form.
-    pub const TAG: &'static str = "SLH_DSA_SIG";
+    pub const TAG: &'static str = P::SIGNATURE_TAG;
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -227,20 +324,20 @@ impl<P: ParameterSet> TryFrom<&[u8]> for SecretKey<P> {
 
     /// Parses a key as FIPS 205 encodes it.
     ///
-    /// The public half is not checked against the secret half. A key whose halves do not belong
-    /// together signs, but its signatures do not verify.
+    /// The encoding repeats the public key, which the first three parts already determine. A key
+    /// whose public half is another key's signs, but its signatures verify under neither, and
+    /// [`SecretKey::public_key`] names a key the node cannot sign for. The public half is
+    /// therefore derived again and compared, which costs one key generation.
+    ///
+    /// Without the `openssl` feature nothing can derive it, and the halves are not compared. Such
+    /// a build cannot sign either.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        if bytes.len() != P::SECRET_KEY_LEN {
-            return Err(Error::SecretKeyLength {
-                expected: P::SECRET_KEY_LEN,
-                actual: bytes.len(),
-            });
+        let key = Self::from_bytes_unchecked(bytes)?;
+        #[cfg(feature = "openssl")]
+        if Self::from_seed(&bytes[..P::SEED_LEN])?.public != key.public {
+            return Err(Error::PublicKeyMismatch);
         }
-        let (secret, public) = bytes.split_at(P::SECRET_KEY_LEN - P::PUBLIC_KEY_LEN);
-        Ok(Self {
-            secret: secret.into(),
-            public: public.try_into()?,
-        })
+        Ok(key)
     }
 }
 
@@ -401,10 +498,12 @@ mod tests {
 
     for_each_parameter_set!(
         signature_verifies_under_its_key,
+        signature_verifies_only_under_its_context,
         signing_is_randomized,
         verify_rejects_other_key_message_or_signature,
         seed_determines_the_key,
         bytes_round_trip,
+        secret_key_with_another_public_half_is_rejected,
         wrong_lengths_are_rejected,
         serde_round_trips_under_tags,
         light_client_fields_are_a_key_digest_and_two_zeros,
@@ -418,6 +517,45 @@ mod tests {
         assert_eq!(key.to_bytes().len(), P::SECRET_KEY_LEN);
         assert_eq!(signature.as_bytes().len(), P::SIGNATURE_LEN);
         key.public_key().verify(MESSAGE, &signature).unwrap();
+    }
+
+    fn signature_verifies_only_under_its_context<P: ParameterSet>() {
+        const VOTE: Context = match Context::new(b"vote") {
+            Ok(context) => context,
+            Err(_) => panic!("the context is short"),
+        };
+        let other = Context::new(b"proof of possession").unwrap();
+        let key = seeded::<P>(1);
+        let public_key = key.public_key();
+
+        let signature = key.sign_with_context(VOTE, MESSAGE).unwrap();
+        public_key
+            .verify_with_context(VOTE, MESSAGE, &signature)
+            .unwrap();
+        assert_invalid(public_key.verify_with_context(other, MESSAGE, &signature));
+        assert_invalid(public_key.verify(MESSAGE, &signature));
+
+        // `sign` and `verify` name the empty context.
+        let plain = key.sign(MESSAGE).unwrap();
+        public_key
+            .verify_with_context(Context::EMPTY, MESSAGE, &plain)
+            .unwrap();
+        assert_invalid(public_key.verify_with_context(VOTE, MESSAGE, &plain));
+    }
+
+    #[test]
+    fn a_context_is_at_most_255_bytes() {
+        assert_eq!(Context::new(&[7; 255]).unwrap().as_bytes(), [7; 255]);
+        assert_eq!(Context::new(&[]), Ok(Context::EMPTY));
+        assert_eq!(Context::new(&[7; 256]), Err(ContextTooLong { len: 256 }));
+
+        // The longest context signs and verifies.
+        let longest = Context::new(&[7; 255]).unwrap();
+        let key = seeded::<Sha2_128f>(1);
+        let signature = key.sign_with_context(longest, MESSAGE).unwrap();
+        key.public_key()
+            .verify_with_context(longest, MESSAGE, &signature)
+            .unwrap();
     }
 
     fn signing_is_randomized<P: ParameterSet>() {
@@ -487,6 +625,30 @@ mod tests {
         public_key.verify(MESSAGE, &parsed_signature).unwrap();
     }
 
+    /// A secret key encodes `SK.seed`, `SK.prf`, `PK.seed` and `PK.root`. The root follows from
+    /// the other three, so a key with any other root is not a key.
+    fn secret_key_with_another_public_half_is_rejected<P: ParameterSet>() {
+        let key = seeded::<P>(1);
+        let other = seeded::<P>(2);
+
+        let mut another_root = key.to_bytes().to_vec();
+        another_root[3 * P::N..].copy_from_slice(&other.to_bytes()[3 * P::N..]);
+        let mut another_public_key = key.to_bytes().to_vec();
+        another_public_key[2 * P::N..].copy_from_slice(other.public_key().as_bytes());
+        let mut another_secret = other.to_bytes().to_vec();
+        another_secret[2 * P::N..].copy_from_slice(key.public_key().as_bytes());
+
+        for bytes in [another_root, another_public_key, another_secret] {
+            let result = SecretKey::<P>::try_from(bytes.as_slice());
+            assert!(
+                matches!(result, Err(Error::PublicKeyMismatch)),
+                "{result:?}"
+            );
+            let tagged = TaggedBase64::new(P::SECRET_KEY_TAG, &bytes).unwrap();
+            assert!(SecretKey::<P>::try_from(&tagged).is_err());
+        }
+    }
+
     fn wrong_lengths_are_rejected<P: ParameterSet>() {
         for len in [0, P::PUBLIC_KEY_LEN - 1, P::PUBLIC_KEY_LEN + 1] {
             let result = PublicKey::<P>::try_from(vec![7; len].as_slice());
@@ -520,7 +682,10 @@ mod tests {
         let signature = key.sign(MESSAGE).unwrap();
 
         let json = serde_json::to_string(&public_key).unwrap();
-        assert!(json.starts_with("\"SLH_DSA_VER_KEY~"), "{json}");
+        assert!(
+            json.starts_with(&format!("\"{}~", P::PUBLIC_KEY_TAG)),
+            "{json}"
+        );
         assert_eq!(json, format!("\"{public_key}\""));
         assert_eq!(
             serde_json::from_str::<PublicKey<P>>(&json).unwrap(),
@@ -533,7 +698,10 @@ mod tests {
         );
 
         let json = serde_json::to_string(&signature).unwrap();
-        assert!(json.starts_with("\"SLH_DSA_SIG~"), "{json}");
+        assert!(
+            json.starts_with(&format!("\"{}~", P::SIGNATURE_TAG)),
+            "{json}"
+        );
         assert_eq!(
             serde_json::from_str::<Signature<P>>(&json).unwrap(),
             signature
@@ -545,7 +713,7 @@ mod tests {
         );
 
         let tagged = key.to_tagged_base64();
-        assert_eq!(tagged.tag(), "SLH_DSA_SIGNING_KEY");
+        assert_eq!(tagged.tag(), P::SECRET_KEY_TAG);
         assert_eq!(SecretKey::<P>::try_from(&tagged).unwrap(), key);
 
         // A value under another tag is rejected, in both formats.
@@ -554,7 +722,8 @@ mod tests {
         assert!(bincode::deserialize::<PublicKey<P>>(&bytes).is_err());
         assert!(matches!(
             PublicKey::<P>::try_from(&TaggedBase64::from(&signature)),
-            Err(Error::Tag { expected: "SLH_DSA_VER_KEY", actual }) if actual == "SLH_DSA_SIG"
+            Err(Error::Tag { expected, actual })
+                if expected == P::PUBLIC_KEY_TAG && actual == P::SIGNATURE_TAG
         ));
     }
 
@@ -588,6 +757,29 @@ mod tests {
         );
     }
 
+    /// SHA2-128s and SHAKE-128s keys and signatures have the same lengths, as do the other
+    /// pairs, so a value of one set parses as the other's bytes. The tag is what rejects it.
+    #[test]
+    fn a_tag_names_its_parameter_set() {
+        assert_eq!(Sha2_128s::PUBLIC_KEY_TAG, "SLH_DSA_SHA2_128S_VER_KEY");
+        assert_eq!(Sha2_128s::SECRET_KEY_TAG, "SLH_DSA_SHA2_128S_SIGNING_KEY");
+        assert_eq!(Sha2_128s::SIGNATURE_TAG, "SLH_DSA_SHA2_128S_SIG");
+        assert_eq!(Shake256f::SIGNATURE_TAG, "SLH_DSA_SHAKE_256F_SIG");
+
+        let key = seeded::<Sha2_128s>(1);
+        let signature = key.sign(MESSAGE).unwrap();
+        assert_eq!(Sha2_128s::SIGNATURE_LEN, Shake128s::SIGNATURE_LEN);
+
+        let public_key = serde_json::to_string(&key.public_key()).unwrap();
+        assert!(serde_json::from_str::<PublicKey<Shake128s>>(&public_key).is_err());
+        assert!(serde_json::from_str::<PublicKey<Sha2_128f>>(&public_key).is_err());
+        let json = serde_json::to_string(&signature).unwrap();
+        assert!(serde_json::from_str::<Signature<Shake128s>>(&json).is_err());
+        let bytes = bincode::serialize(&signature).unwrap();
+        assert!(bincode::deserialize::<Signature<Shake128s>>(&bytes).is_err());
+        assert!(SecretKey::<Shake128s>::try_from(&key.to_tagged_base64()).is_err());
+    }
+
     /// `Debug` must not print a secret key, and must not print a whole signature.
     #[test]
     fn debug_hides_secrets_and_shortens_signatures() {
@@ -602,8 +794,9 @@ mod tests {
     }
 
     /// OpenSSL and the `fips205` crate derive the same key from a seed, and each verifies the
-    /// other's signatures. This pins the key layout, the seed order, the empty context string
-    /// and the pure (not pre-hashed) variant against an independent implementation.
+    /// other's signatures, under the empty context and under a named one. This pins the key
+    /// layout, the seed order, the context string and the pure (not pre-hashed) variant against
+    /// an independent implementation.
     macro_rules! agrees_with_fips205 {
         ($($name:ident: $set:ty, $reference:ident, n = $n:literal;)*) => {$(
             #[test]
@@ -625,6 +818,15 @@ mod tests {
                 let theirs = Signature::<$set>::try_from(theirs.as_slice()).unwrap();
                 key.public_key().verify(MESSAGE, &theirs).unwrap();
 
+                let context = Context::new(b"a context").unwrap();
+                let ours = key.sign_with_context(context, MESSAGE).unwrap();
+                let ours: &[u8; <$set>::SIGNATURE_LEN] = ours.as_bytes().try_into().unwrap();
+                assert!(their_public_key.verify(MESSAGE, ours, context.as_bytes()));
+                assert!(!their_public_key.verify(MESSAGE, ours, b""));
+                let theirs = their_key.try_sign(MESSAGE, context.as_bytes(), true).unwrap();
+                let theirs = Signature::<$set>::try_from(theirs.as_slice()).unwrap();
+                key.public_key().verify_with_context(context, MESSAGE, &theirs).unwrap();
+
                 assert_eq!(key.public_key().as_bytes(), their_public_key.into_bytes());
                 assert_eq!(key.to_bytes().as_slice(), their_key.into_bytes());
             }
@@ -645,10 +847,10 @@ mod tests {
     fn consensus_parameter_set_lengths() {
         assert_eq!(
             ConsensusParameterSet::NAME.to_str(),
-            Ok("SLH-DSA-SHA2-128s")
+            Ok("SLH-DSA-SHA2-128f")
         );
         assert_eq!(ConsensusParameterSet::PUBLIC_KEY_LEN, 32);
-        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 7856);
+        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 17088);
     }
 
     fn seed<P: ParameterSet>(fill: u8) -> Vec<u8> {

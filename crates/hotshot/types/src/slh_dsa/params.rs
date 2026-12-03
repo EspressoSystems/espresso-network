@@ -17,6 +17,18 @@ pub trait ParameterSet:
     /// Length of a signature, in bytes.
     const SIGNATURE_LEN: usize;
 
+    /// The tag of a public key in its `TaggedBase64` form.
+    ///
+    /// Every tag names the parameter set. Sets share key and signature lengths, so the tag is
+    /// all that tells a value of one set from a value of another.
+    const PUBLIC_KEY_TAG: &'static str;
+
+    /// The tag of a secret key in its `TaggedBase64` form.
+    const SECRET_KEY_TAG: &'static str;
+
+    /// The tag of a signature in its `TaggedBase64` form.
+    const SIGNATURE_TAG: &'static str;
+
     /// Length of a public key, in bytes: `PK.seed` and `PK.root`.
     const PUBLIC_KEY_LEN: usize = 2 * Self::N;
 
@@ -41,7 +53,7 @@ pub trait ParameterSet:
 }
 
 macro_rules! parameter_sets {
-    ($($set:ident: $name:literal, n = $n:literal, signature = $signature:literal;)*) => {$(
+    ($($set:ident: $name:literal, $tag:literal, n = $n:literal, signature = $signature:literal;)*) => {$(
         #[doc = concat!("The parameter set ", $name, ".")]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $set;
@@ -53,24 +65,27 @@ macro_rules! parameter_sets {
 
             const N: usize = $n;
             const NAME: &'static CStr = nul_terminated(concat!($name, "\0"));
+            const PUBLIC_KEY_TAG: &'static str = concat!("SLH_DSA_", $tag, "_VER_KEY");
+            const SECRET_KEY_TAG: &'static str = concat!("SLH_DSA_", $tag, "_SIGNING_KEY");
             const SIGNATURE_LEN: usize = $signature;
+            const SIGNATURE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_SIG");
         }
     )*};
 }
 
 parameter_sets! {
-    Sha2_128s: "SLH-DSA-SHA2-128s", n = 16, signature = 7856;
-    Sha2_128f: "SLH-DSA-SHA2-128f", n = 16, signature = 17088;
-    Sha2_192s: "SLH-DSA-SHA2-192s", n = 24, signature = 16224;
-    Sha2_192f: "SLH-DSA-SHA2-192f", n = 24, signature = 35664;
-    Sha2_256s: "SLH-DSA-SHA2-256s", n = 32, signature = 29792;
-    Sha2_256f: "SLH-DSA-SHA2-256f", n = 32, signature = 49856;
-    Shake128s: "SLH-DSA-SHAKE-128s", n = 16, signature = 7856;
-    Shake128f: "SLH-DSA-SHAKE-128f", n = 16, signature = 17088;
-    Shake192s: "SLH-DSA-SHAKE-192s", n = 24, signature = 16224;
-    Shake192f: "SLH-DSA-SHAKE-192f", n = 24, signature = 35664;
-    Shake256s: "SLH-DSA-SHAKE-256s", n = 32, signature = 29792;
-    Shake256f: "SLH-DSA-SHAKE-256f", n = 32, signature = 49856;
+    Sha2_128s: "SLH-DSA-SHA2-128s", "SHA2_128S", n = 16, signature = 7856;
+    Sha2_128f: "SLH-DSA-SHA2-128f", "SHA2_128F", n = 16, signature = 17088;
+    Sha2_192s: "SLH-DSA-SHA2-192s", "SHA2_192S", n = 24, signature = 16224;
+    Sha2_192f: "SLH-DSA-SHA2-192f", "SHA2_192F", n = 24, signature = 35664;
+    Sha2_256s: "SLH-DSA-SHA2-256s", "SHA2_256S", n = 32, signature = 29792;
+    Sha2_256f: "SLH-DSA-SHA2-256f", "SHA2_256F", n = 32, signature = 49856;
+    Shake128s: "SLH-DSA-SHAKE-128s", "SHAKE_128S", n = 16, signature = 7856;
+    Shake128f: "SLH-DSA-SHAKE-128f", "SHAKE_128F", n = 16, signature = 17088;
+    Shake192s: "SLH-DSA-SHAKE-192s", "SHAKE_192S", n = 24, signature = 16224;
+    Shake192f: "SLH-DSA-SHAKE-192f", "SHAKE_192F", n = 24, signature = 35664;
+    Shake256s: "SLH-DSA-SHAKE-256s", "SHAKE_256S", n = 32, signature = 29792;
+    Shake256f: "SLH-DSA-SHAKE-256f", "SHAKE_256F", n = 32, signature = 49856;
 }
 
 /// A parameter set name as OpenSSL takes it. Evaluated at compile time only.

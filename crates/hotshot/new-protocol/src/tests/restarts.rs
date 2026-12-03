@@ -229,7 +229,6 @@ async fn view_divergence_between_cohorts_recovers() {
                 ViewNumber::new(view),
                 EpochNumber::genesis(),
                 &epoch_membership,
-                &public_key,
                 &private_key,
             )
         })
@@ -627,7 +626,6 @@ async fn restart_at(
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .public_key(public_key)
         .private_key(private_key)
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)

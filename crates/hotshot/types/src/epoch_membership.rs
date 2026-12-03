@@ -27,7 +27,7 @@ use crate::{
         block_contents::BlockHeader,
         election::{Membership, MembershipSnapshot},
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
         storage::{
             LoadDrbProgressFn, Storage, StoreDrbProgressFn, StoreDrbResultFn, load_drb_progress_fn,
             store_drb_progress_fn, store_drb_result_fn,
@@ -1065,5 +1065,26 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
 
     pub fn stake_table_hash(&self) -> Option<Commitment<SnapshotStakeTableHash<TYPES>>> {
         self.snapshot.stake_table_hash()
+    }
+
+    /// The signature scheme of the keys in this epoch's quorum stake table.
+    /// Every consensus message of the epoch is signed with it.
+    ///
+    /// The DA committee is not read. It can come from another source than the
+    /// stake table (in the node, from its config or from genesis), and it must
+    /// hold keys of the same scheme for DA votes to verify.
+    pub fn signature_scheme(&self) -> SchemeId {
+        // A stake table without keys reports BLS rather than fail a signer.
+        let Some(first) = self.stake_table().next() else {
+            return SchemeId::Bls;
+        };
+        let scheme = first.stake_table_entry.public_key().scheme();
+        debug_assert!(
+            self.stake_table()
+                .all(|peer| peer.stake_table_entry.public_key().scheme() == scheme),
+            "the stake table of epoch {} mixes signature schemes",
+            self.epoch
+        );
+        scheme
     }
 }
