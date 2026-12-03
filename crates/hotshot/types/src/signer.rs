@@ -3,13 +3,12 @@
 use std::fmt;
 
 use crate::{
-    PeerConfig,
     data::EpochNumber,
-    epoch_membership::EpochMembershipCoordinator,
+    epoch_membership::{EpochMembershipCoordinator, stake_table_scheme},
     traits::{
         election::Membership,
         node_implementation::NodeType,
-        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey},
     },
 };
 
@@ -89,7 +88,7 @@ impl<T: NodeType> Signer<T> {
     fn scheme(&self, epoch: Option<EpochNumber>) -> Result<SchemeId, SignError<T>> {
         let Some(epoch) = epoch else {
             let genesis = self.memberships.membership().genesis_stake_tables();
-            return Ok(scheme_of(genesis.stake_table()));
+            return Ok(stake_table_scheme(genesis.stake_table()));
         };
         self.memberships
             .epoch_membership(epoch)
@@ -102,15 +101,4 @@ impl<T: NodeType> fmt::Debug for Signer<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Signer").finish_non_exhaustive()
     }
-}
-
-/// The scheme of the keys in `stake_table`, by the rule of
-/// [`EpochMembership::signature_scheme`](crate::epoch_membership::EpochMembership::signature_scheme):
-/// that of its first key, and BLS for a stake table without keys.
-fn scheme_of<'a, T: NodeType>(
-    mut stake_table: impl Iterator<Item = &'a PeerConfig<T>>,
-) -> SchemeId {
-    stake_table.next().map_or(SchemeId::Bls, |peer| {
-        peer.stake_table_entry.public_key().scheme()
-    })
 }

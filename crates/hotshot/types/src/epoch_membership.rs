@@ -1074,17 +1074,23 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
     /// stake table (in the node, from its config or from genesis), and it must
     /// hold keys of the same scheme for DA votes to verify.
     pub fn signature_scheme(&self) -> SchemeId {
-        // A stake table without keys reports BLS rather than fail a signer.
-        let Some(first) = self.stake_table().next() else {
-            return SchemeId::Bls;
-        };
-        let scheme = first.stake_table_entry.public_key().scheme();
-        debug_assert!(
-            self.stake_table()
-                .all(|peer| peer.stake_table_entry.public_key().scheme() == scheme),
-            "the stake table of epoch {} mixes signature schemes",
-            self.epoch
-        );
-        scheme
+        stake_table_scheme(self.stake_table())
     }
+}
+
+/// The signature scheme of the keys in `stake_table`: that of its first key, as
+/// a stake table holds keys of one scheme. A stake table without keys reports
+/// BLS rather than fail a signer.
+pub(crate) fn stake_table_scheme<'a, TYPES: NodeType>(
+    stake_table: impl Iterator<Item = &'a PeerConfig<TYPES>>,
+) -> SchemeId {
+    let mut schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
+    let Some(first) = schemes.next() else {
+        return SchemeId::Bls;
+    };
+    debug_assert!(
+        schemes.all(|scheme| scheme == first),
+        "a stake table mixes signature schemes"
+    );
+    first
 }
