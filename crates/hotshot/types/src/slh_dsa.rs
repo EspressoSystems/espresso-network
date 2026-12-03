@@ -32,7 +32,6 @@ pub use self::{
 };
 use crate::{
     light_client::{CircuitField, ToFieldsLightClientCompat},
-    stake_table::StakeTableEntry,
     traits::scheme::{Scheme, StakeTable},
 };
 
@@ -306,7 +305,6 @@ impl<P: ParameterSet> Scheme for SlhDsa<P> {
     type PublicKey = PublicKey<P>;
     type SecretKey = SecretKey<P>;
     type Signature = Signature<P>;
-    type StakeEntry = StakeTableEntry<PublicKey<P>>;
 
     fn sign(key: &SecretKey<P>, message: &[u8]) -> Result<Signature<P>, Error> {
         key.sign(message)
@@ -314,13 +312,6 @@ impl<P: ParameterSet> Scheme for SlhDsa<P> {
 
     fn verify(key: &PublicKey<P>, message: &[u8], signature: &Signature<P>) -> Result<(), Error> {
         key.verify(message, signature)
-    }
-
-    fn stake_entry(key: PublicKey<P>, stake: U256) -> StakeTableEntry<PublicKey<P>> {
-        StakeTableEntry {
-            stake_key: key,
-            stake_amount: stake,
-        }
     }
 
     fn aggregate(

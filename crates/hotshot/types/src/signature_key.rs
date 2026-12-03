@@ -221,7 +221,6 @@ impl Scheme for Bls {
     type PublicKey = BLSPubKey;
     type SecretKey = BLSPrivKey;
     type Signature = BLSSignature;
-    type StakeEntry = StakeTableEntry<BLSPubKey>;
 
     fn sign(key: &BLSPrivKey, message: &[u8]) -> Result<BLSSignature, SignatureError> {
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
@@ -238,13 +237,6 @@ impl Scheme for Bls {
         signature: &BLSSignature,
     ) -> Result<(), SignatureError> {
         BLSOverBN254CurveSignatureScheme::verify(&(), key, message, signature)
-    }
-
-    fn stake_entry(key: BLSPubKey, stake: U256) -> StakeTableEntry<BLSPubKey> {
-        StakeTableEntry {
-            stake_key: key,
-            stake_amount: stake,
-        }
     }
 
     fn aggregate(
@@ -643,10 +635,6 @@ mod tests {
             assert_eq!(signature, &BLSPubKey::sign(&secrets[i], &message).unwrap());
             assert!(keys[i].validate(signature, &message));
         }
-        assert_eq!(
-            entries[0],
-            <Bls as Scheme>::stake_entry(keys[0], U256::from(1u8))
-        );
 
         let by_index: BTreeMap<_, _> = [0, 2].into_iter().zip(signatures.clone()).collect();
         let aggregate = <Bls as Scheme>::aggregate(&table, by_index.clone()).unwrap();

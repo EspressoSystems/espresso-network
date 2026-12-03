@@ -1,28 +1,28 @@
 //! A signature scheme with certificates, apart from the use consensus makes of it.
 
-use std::{collections::BTreeMap, fmt::Debug, hash::Hash};
+use std::{
+    collections::BTreeMap,
+    fmt::{Debug, Display},
+    hash::Hash,
+};
 
 use alloy_primitives::U256;
 use bitvec::prelude::*;
+
+use crate::stake_table::StakeTableEntry;
 
 /// A signature scheme whose signatures of one message combine into an aggregate.
 ///
 /// A scheme knows keys, signatures and stake. It knows no epoch, protocol version or node: the
 /// caller picks the scheme and the stake table.
 pub trait Scheme: Sized {
-    type PublicKey: Clone + Debug + Eq + Hash + Send + Sync;
+    type PublicKey: Clone + Debug + Display + Eq + Hash + Send + Sync;
     type SecretKey: Send + Sync;
     type Signature: Clone + Debug + Eq + Hash + Send + Sync;
 
     /// The signatures of several stake table entries over one message, with one bit for each
     /// entry that says whether it signed.
     type Aggregate: Clone + Debug + Eq + Hash + Send + Sync;
-
-    /// A public key with its stake, in the form the scheme's stake tables hold.
-    ///
-    /// Each scheme keeps the entry type it already checks certificates against, so a stake table
-    /// is borrowed and not rebuilt for a call.
-    type StakeEntry: Clone + Debug + Send + Sync;
 
     /// Why a signature could not be made or does not verify.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -41,8 +41,6 @@ pub trait Scheme: Sized {
         message: &[u8],
         signature: &Self::Signature,
     ) -> Result<(), Self::Error>;
-
-    fn stake_entry(key: Self::PublicKey, stake: U256) -> Self::StakeEntry;
 
     /// Combines `signatures`, each under its signer's index in `table`.
     ///
@@ -80,9 +78,12 @@ pub trait Scheme: Sized {
 }
 
 /// The stake table an aggregate is built for and verified against.
+///
+/// It holds the scheme's own keys. A stake table of consensus holds keys of either scheme, so
+/// its caller takes the keys of one scheme out of it first.
 pub struct StakeTable<'a, S: Scheme> {
     /// The entries, in the order of an aggregate's signer bits.
-    pub entries: &'a [S::StakeEntry],
+    pub entries: &'a [StakeTableEntry<S::PublicKey>],
     /// The stake that the signers must hold together.
     pub threshold: U256,
 }
@@ -298,7 +299,7 @@ mod tests {
     /// A stake table of four members, with their secret keys.
     struct Members<S: Scheme> {
         keys: Vec<S::SecretKey>,
-        entries: Vec<S::StakeEntry>,
+        entries: Vec<StakeTableEntry<S::PublicKey>>,
     }
 
     impl<S: Keygen> Members<S> {
@@ -307,7 +308,11 @@ mod tests {
                 .iter()
                 .map(|&stake| {
                     let (key, public_key) = S::keypair();
-                    (key, S::stake_entry(public_key, U256::from(stake)))
+                    let entry = StakeTableEntry {
+                        stake_key: public_key,
+                        stake_amount: U256::from(stake),
+                    };
+                    (key, entry)
                 })
                 .unzip();
             Self { keys, entries }
