@@ -21,7 +21,6 @@ jellyfish = [
     "dep:ark-std",
     "dep:jf-pcs",
     "dep:jf-plonk",
-    "dep:jf-plonk-compat",
     "dep:jf-utils",
     "dep:num-bigint",
     "dep:num-traits",
@@ -48,7 +47,6 @@ hotshot-types = { workspace = true }
 hotshot-utils = { workspace = true }
 jf-pcs = { workspace = true, optional = true }
 jf-plonk = { workspace = true, optional = true }
-jf-plonk-compat = { workspace = true, optional = true }
 jf-signature = { workspace = true }
 jf-utils = { workspace = true, optional = true }
 num-bigint = { workspace = true, optional = true }
