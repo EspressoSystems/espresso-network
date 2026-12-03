@@ -16,6 +16,10 @@ import { EdOnBN254 } from "../src/libraries/EdOnBn254.sol";
 import {
     PausableUpgradeable
 } from "openzeppelin-contracts-upgradeable/contracts/utils/PausableUpgradeable.sol";
+import { Initializable } from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {
+    OwnableUpgradeable
+} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 
 /// @dev The setUp upgrades V1 -> V2 -> V3, registers `legacyValidator` with V3 and delegates to
 /// it, then upgrades to V4. So every test runs on V4 with one validator from before the upgrade.
@@ -41,6 +45,7 @@ contract StakeTableV4Test is Test {
     uint256 public constant DELEGATE_AMOUNT = 2 ether;
     uint256 internal constant SLH_DSA_KEY_LENGTH = 32;
     uint256 internal constant SLH_DSA_SIG_LENGTH = 7856;
+    uint256 internal constant MAX_FUZZ_LENGTH = 20_000;
 
     struct RegV3 {
         BN254.G2Point blsVK;
@@ -60,6 +65,14 @@ contract StakeTableV4Test is Test {
         string metadataUri;
         bytes32 x25519Key;
         string p2pAddr;
+        bytes slhDsaVK;
+        bytes slhDsaSig;
+    }
+
+    /// @dev The arguments of `updateConsensusKeysV4`.
+    struct KeysV4 {
+        EdOnBN254.EdOnBN254Point schnorrVK;
+        bytes schnorrSig;
         bytes slhDsaVK;
         bytes slhDsaSig;
     }
@@ -146,6 +159,14 @@ contract StakeTableV4Test is Test {
         assertEq(patch, 0);
     }
 
+    /// The implementation contract cannot be initialized, even by its zero owner.
+    function test_Implementation_InitializersDisabled() public {
+        StakeTableV4 impl = new StakeTableV4();
+        vm.prank(address(0));
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        impl.initializeV4();
+    }
+
     // ========== registerValidatorV4 ==========
 
     function test_RegisterValidatorV4_Success() public {
@@ -197,8 +218,7 @@ contract StakeTableV4Test is Test {
         registerV4(validator, r);
     }
 
-    /// Nodes, not the contract, keep SLH-DSA keys unique.
-    function test_RegisterValidatorV4_SlhDsaKeyOfOtherValidator_Success() public {
+    function test_RegisterValidatorV4_SlhDsaKeyOfOtherValidator_Reverts() public {
         address val1 = makeAddr("val1");
         RegV4 memory r1 = defaultRegV4(val1, "1");
         registerV4(val1, r1);
@@ -206,19 +226,45 @@ contract StakeTableV4Test is Test {
         address val2 = makeAddr("val2");
         RegV4 memory r2 = defaultRegV4(val2, "2");
         r2.slhDsaVK = r1.slhDsaVK;
-        expectValidatorRegisteredV4(val2, r2);
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         registerV4(val2, r2);
     }
 
-    function test_RegisterValidatorV4_SlhDsaKeyFromUpdateSlhDsaKey_Success() public {
+    function test_RegisterValidatorV4_SlhDsaKeyFromUpdateSlhDsaKey_Reverts() public {
         bytes memory key = slhDsaKey("legacy-next");
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         r.slhDsaVK = key;
-        expectValidatorRegisteredV4(validator, r);
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         registerV4(validator, r);
+    }
+
+    function test_RegisterValidatorV4_SlhDsaKeyFromUpdateConsensusKeysV4_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, k);
+
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        r.slhDsaVK = k.slhDsaVK;
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        registerV4(validator, r);
+    }
+
+    /// An exit does not free the SLH-DSA key.
+    function test_RegisterValidatorV4_SlhDsaKeyOfExitedValidator_Reverts() public {
+        address val1 = makeAddr("val1");
+        RegV4 memory r1 = defaultRegV4(val1, "1");
+        registerV4(val1, r1);
+        vm.prank(val1);
+        proxyV4.deregisterValidator();
+
+        address val2 = makeAddr("val2");
+        RegV4 memory r2 = defaultRegV4(val2, "2");
+        r2.slhDsaVK = r1.slhDsaVK;
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        registerV4(val2, r2);
     }
 
     function test_RegisterValidatorV4_CanReceiveDelegation() public {
@@ -395,6 +441,18 @@ contract StakeTableV4Test is Test {
         registerV4(val2, r2);
     }
 
+    function test_RegisterValidatorV4_X25519KeyFromUpdateX25519Key_Reverts() public {
+        bytes32 key = canonicalX25519Key(keccak256("legacy-x25519-next"));
+        vm.prank(legacyValidator);
+        proxyV4.updateX25519Key(key);
+
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        r.x25519Key = key;
+        vm.expectRevert(StakeTableV3.X25519KeyAlreadyUsed.selector);
+        registerV4(validator, r);
+    }
+
     function test_RegisterValidatorV4_InvalidP2pAddr_Reverts() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
@@ -432,6 +490,24 @@ contract StakeTableV4Test is Test {
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
             registerV4(validator, r);
         }
+    }
+
+    function testFuzz_RegisterValidatorV4_SlhDsaKeyWrongLength_Reverts(uint256 seed) public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        r.slhDsaVK = new bytes(wrongLength(seed, SLH_DSA_KEY_LENGTH));
+
+        vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
+        registerV4(validator, r);
+    }
+
+    function testFuzz_RegisterValidatorV4_SlhDsaSigWrongLength_Reverts(uint256 seed) public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        r.slhDsaSig = new bytes(wrongLength(seed, SLH_DSA_SIG_LENGTH));
+
+        vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
+        registerV4(validator, r);
     }
 
     // ========== registerValidatorV3 on V4 ==========
@@ -533,34 +609,41 @@ contract StakeTableV4Test is Test {
         assertEq(commission, legacyReg.commission);
     }
 
-    function test_UpdateSlhDsaKey_SameKeyAgain_Success() public {
+    function test_UpdateSlhDsaKey_SameKeyAgain_Reverts() public {
         bytes memory key = slhDsaKey("legacy-next");
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
-        vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, slhDsaSig(0x02));
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x02));
     }
 
-    function test_UpdateSlhDsaKey_KeyOfOtherValidator_Success() public {
+    function test_UpdateSlhDsaKey_KeyOfOtherValidator_Reverts() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         registerV4(validator, r);
 
-        vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         updateSlhDsaKeyAs(legacyValidator, r.slhDsaVK, slhDsaSig(0x01));
     }
 
-    function test_UpdateSlhDsaKey_EarlierKeyAfterRotation_Success() public {
+    function test_UpdateSlhDsaKey_EarlierKeyAfterRotation_Reverts() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         registerV4(validator, r);
         updateSlhDsaKeyAs(validator, slhDsaKey("rotated"), slhDsaSig(0x01));
 
-        vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(validator, r.slhDsaVK, slhDsaSig(0x02));
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         updateSlhDsaKeyAs(validator, r.slhDsaVK, slhDsaSig(0x02));
+    }
+
+    function test_UpdateSlhDsaKey_KeyFromUpdateConsensusKeysV4_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, k);
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateSlhDsaKeyAs(validator, k.slhDsaVK, slhDsaSig(0x01));
     }
 
     function test_UpdateSlhDsaKey_KeyWrongLength_Reverts() public {
@@ -582,6 +665,22 @@ contract StakeTableV4Test is Test {
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
             updateSlhDsaKeyAs(legacyValidator, key, new bytes(lengths[i]));
         }
+    }
+
+    function testFuzz_UpdateSlhDsaKey_KeyWrongLength_Reverts(uint256 seed) public {
+        bytes memory key = new bytes(wrongLength(seed, SLH_DSA_KEY_LENGTH));
+        bytes memory sig = slhDsaSig(0x01);
+
+        vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
+    }
+
+    function testFuzz_UpdateSlhDsaKey_SigWrongLength_Reverts(uint256 seed) public {
+        bytes memory key = slhDsaKey("legacy-next");
+        bytes memory sig = new bytes(wrongLength(seed, SLH_DSA_SIG_LENGTH));
+
+        vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
+        updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
     function test_UpdateSlhDsaKey_Unregistered_Reverts() public {
@@ -821,6 +920,474 @@ contract StakeTableV4Test is Test {
         updateStateKeyAs(legacyValidator, key, sig);
     }
 
+    // ========== updateConsensusKeysV4 ==========
+
+    function test_UpdateConsensusKeysV4_LegacyValidator_Success() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        expectConsensusKeysV4Updated(legacyValidator, k);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_V4Validator_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        KeysV4 memory k = newKeysV4("70");
+
+        expectConsensusKeysV4Updated(validator, k);
+        updateConsensusKeysV4As(validator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_EmitsStateKeyUpdatedThenSlhDsaKeyUpdated() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        vm.recordLogs();
+        updateConsensusKeysV4As(legacyValidator, k);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        assertEq(logs.length, 2);
+        assertEq(logs[0].emitter, address(proxyV4));
+        assertEq(logs[0].topics[0], StakeTableV4.StateKeyUpdated.selector);
+        assertEq(logs[0].topics[1], addressTopic(legacyValidator));
+        (EdOnBN254.EdOnBN254Point memory loggedSchnorrVK, bytes memory loggedSchnorrSig) =
+            abi.decode(logs[0].data, (EdOnBN254.EdOnBN254Point, bytes));
+        assertEq(loggedSchnorrVK.x, k.schnorrVK.x);
+        assertEq(loggedSchnorrVK.y, k.schnorrVK.y);
+        assertEq(loggedSchnorrSig, k.schnorrSig);
+
+        assertEq(logs[1].emitter, address(proxyV4));
+        assertEq(logs[1].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
+        assertEq(logs[1].topics[1], addressTopic(legacyValidator));
+        (bytes memory loggedSlhDsaVK, bytes memory loggedSlhDsaSig) =
+            abi.decode(logs[1].data, (bytes, bytes));
+        assertEq(loggedSlhDsaVK, k.slhDsaVK);
+        assertEq(loggedSlhDsaSig, k.slhDsaSig);
+    }
+
+    function test_UpdateConsensusKeysV4_KeepsValidatorState() public {
+        updateConsensusKeysV4As(legacyValidator, newKeysV4("70"));
+
+        (uint256 delegatedAmount, S.ValidatorStatus status) = proxyV4.validators(legacyValidator);
+        assertEq(uint8(status), uint8(S.ValidatorStatus.Active));
+        assertEq(delegatedAmount, DELEGATE_AMOUNT);
+        assertEq(proxyV4.delegations(legacyValidator, delegator), DELEGATE_AMOUNT);
+        (uint16 commission,) = proxyV4.commissionTracking(legacyValidator);
+        assertEq(commission, legacyReg.commission);
+    }
+
+    function test_UpdateConsensusKeysV4_Paused_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        pause();
+
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+
+        // The pause is the only reason for the revert: the same call works after unpause.
+        unpause();
+        expectConsensusKeysV4Updated(legacyValidator, k);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_Unregistered_Reverts() public {
+        address nobody = makeAddr("nobody");
+        KeysV4 memory k = newKeysV4("70");
+
+        vm.expectRevert(S.ValidatorInactive.selector);
+        updateConsensusKeysV4As(nobody, k);
+    }
+
+    function test_UpdateConsensusKeysV4_Exited_Reverts() public {
+        vm.prank(legacyValidator);
+        proxyV4.deregisterValidator();
+        KeysV4 memory k = newKeysV4("70");
+
+        vm.expectRevert(S.ValidatorAlreadyExited.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_ZeroSchnorrVK_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        EdOnBN254.EdOnBN254Point[] memory keys = zeroSchnorrKeys();
+        for (uint256 i = 0; i < keys.length; i++) {
+            k.schnorrVK = keys[i];
+            vm.expectRevert(S.InvalidSchnorrVK.selector);
+            updateConsensusKeysV4As(legacyValidator, k);
+        }
+    }
+
+    function test_UpdateConsensusKeysV4_OutOfRangeSchnorrVK_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        EdOnBN254.EdOnBN254Point[] memory keys = outOfRangeSchnorrKeys();
+        for (uint256 i = 0; i < keys.length; i++) {
+            k.schnorrVK = keys[i];
+            vm.expectRevert(S.InvalidSchnorrVK.selector);
+            updateConsensusKeysV4As(legacyValidator, k);
+        }
+    }
+
+    function test_UpdateConsensusKeysV4_OwnCurrentSchnorrKey_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        k.schnorrVK = legacyReg.schnorrVK;
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_SchnorrKeyOfOtherValidator_Reverts() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        KeysV4 memory k = newKeysV4("70");
+        k.schnorrVK = r.schnorrVK;
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_SchnorrKeyFromUpdateStateKey_Reverts() public {
+        EdOnBN254.EdOnBN254Point memory used = newSchnorrKey("50");
+        updateStateKeyAs(legacyValidator, used, schnorrSig());
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        KeysV4 memory k = newKeysV4("70");
+        k.schnorrVK = used;
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(validator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_InvalidSchnorrSigLength_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        uint256[4] memory lengths = [uint256(0), 32, 63, 65];
+        for (uint256 i = 0; i < lengths.length; i++) {
+            k.schnorrSig = new bytes(lengths[i]);
+            vm.expectRevert(StakeTableV2.InvalidSchnorrSig.selector);
+            updateConsensusKeysV4As(legacyValidator, k);
+        }
+    }
+
+    /// Includes the signature length, so a swapped length check fails.
+    function test_UpdateConsensusKeysV4_SlhDsaKeyWrongLength_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        uint256[5] memory lengths = [uint256(0), 31, 33, 64, SLH_DSA_SIG_LENGTH];
+        for (uint256 i = 0; i < lengths.length; i++) {
+            k.slhDsaVK = new bytes(lengths[i]);
+            vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
+            updateConsensusKeysV4As(legacyValidator, k);
+        }
+    }
+
+    /// Includes the key length, so a swapped length check fails.
+    function test_UpdateConsensusKeysV4_SlhDsaSigWrongLength_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+
+        uint256[5] memory lengths =
+            [uint256(0), 64, SLH_DSA_KEY_LENGTH, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
+        for (uint256 i = 0; i < lengths.length; i++) {
+            k.slhDsaSig = new bytes(lengths[i]);
+            vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
+            updateConsensusKeysV4As(legacyValidator, k);
+        }
+    }
+
+    function test_UpdateConsensusKeysV4_OwnCurrentSlhDsaKey_Reverts() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        KeysV4 memory k = newKeysV4("70");
+        k.slhDsaVK = r.slhDsaVK;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(validator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_SlhDsaKeyFromRegisterV4_Reverts() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        KeysV4 memory k = newKeysV4("70");
+        k.slhDsaVK = r.slhDsaVK;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_SlhDsaKeyFromUpdateSlhDsaKey_Reverts() public {
+        bytes memory used = slhDsaKey("legacy-next");
+        updateSlhDsaKeyAs(legacyValidator, used, slhDsaSig(0x01));
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        KeysV4 memory k = newKeysV4("70");
+        k.slhDsaVK = used;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(validator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_SlhDsaKeyFromUpdateConsensusKeysV4_Reverts() public {
+        KeysV4 memory used = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, used);
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        KeysV4 memory k = newKeysV4("71");
+        k.slhDsaVK = used.slhDsaVK;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(validator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_EarlierSlhDsaKeyAfterRotation_Reverts() public {
+        KeysV4 memory first = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, first);
+        updateConsensusKeysV4As(legacyValidator, newKeysV4("71"));
+        KeysV4 memory k = newKeysV4("72");
+        k.slhDsaVK = first.slhDsaVK;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+    }
+
+    function test_UpdateConsensusKeysV4_NewSchnorrKeyBlocksUpdateStateKey_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, k);
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        bytes memory sig = schnorrSig();
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        updateStateKeyAs(validator, k.schnorrVK, sig);
+    }
+
+    function test_UpdateConsensusKeysV4_NewSchnorrKeyBlocksRegisterValidatorV4_Reverts() public {
+        KeysV4 memory k = newKeysV4("70");
+        updateConsensusKeysV4As(legacyValidator, k);
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        r.schnorrVK = k.schnorrVK;
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        registerV4(validator, r);
+    }
+
+    /// All or nothing: a call that fails on the SLH-DSA key does not use up the Schnorr key.
+    function test_UpdateConsensusKeysV4_SlhDsaKeyFails_SchnorrKeyStaysFree() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        KeysV4 memory k = newKeysV4("70");
+        k.slhDsaVK = r.slhDsaVK;
+
+        vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+
+        vm.expectEmit();
+        emit StakeTableV4.StateKeyUpdated(legacyValidator, k.schnorrVK, k.schnorrSig);
+        updateStateKeyAs(legacyValidator, k.schnorrVK, k.schnorrSig);
+    }
+
+    /// All or nothing: a call that fails on the Schnorr key does not use up the SLH-DSA key.
+    function test_UpdateConsensusKeysV4_SchnorrKeyFails_SlhDsaKeyStaysFree() public {
+        KeysV4 memory k = newKeysV4("70");
+        k.schnorrVK = legacyReg.schnorrVK;
+
+        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
+        updateConsensusKeysV4As(legacyValidator, k);
+        assertFalse(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+
+        vm.expectEmit();
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, k.slhDsaVK, k.slhDsaSig);
+        updateSlhDsaKeyAs(legacyValidator, k.slhDsaVK, k.slhDsaSig);
+    }
+
+    // ========== slhDsaKeys ==========
+
+    function test_SlhDsaKeys_NeverUsedKey_False() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        updateSlhDsaKeyAs(legacyValidator, slhDsaKey("legacy-next"), slhDsaSig(0x01));
+
+        assertFalse(proxyV4.slhDsaKeys(keccak256(slhDsaKey("never-used"))));
+        assertFalse(proxyV4.slhDsaKeys(keccak256(new bytes(SLH_DSA_KEY_LENGTH))));
+    }
+
+    function test_SlhDsaKeys_RegisterValidatorV4_MarksKeyUsed() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        assertFalse(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
+
+        registerV4(validator, r);
+
+        assertTrue(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
+    }
+
+    function test_SlhDsaKeys_UpdateSlhDsaKey_MarksKeyUsed() public {
+        bytes memory key = slhDsaKey("legacy-next");
+        assertFalse(proxyV4.slhDsaKeys(keccak256(key)));
+
+        updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
+
+        assertTrue(proxyV4.slhDsaKeys(keccak256(key)));
+    }
+
+    function test_SlhDsaKeys_UpdateConsensusKeysV4_MarksKeyUsed() public {
+        KeysV4 memory k = newKeysV4("70");
+        assertFalse(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+
+        updateConsensusKeysV4As(legacyValidator, k);
+
+        assertTrue(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+    }
+
+    /// Old keys are never freed: not by a rotation and not by an exit.
+    function test_SlhDsaKeys_KeysStayUsedAfterRotationAndExit() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        bytes memory rotated = slhDsaKey("rotated");
+        updateSlhDsaKeyAs(validator, rotated, slhDsaSig(0x01));
+        KeysV4 memory k = newKeysV4("70");
+        updateConsensusKeysV4As(validator, k);
+        vm.prank(validator);
+        proxyV4.deregisterValidator();
+
+        assertTrue(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
+        assertTrue(proxyV4.slhDsaKeys(keccak256(rotated)));
+        assertTrue(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+    }
+
+    // ========== initializeV4 ==========
+
+    function test_InitializeV4_NonOwner_Reverts() public {
+        address nobody = makeAddr("nobody");
+
+        vm.prank(nobody);
+        vm.expectRevert(
+            abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, nobody)
+        );
+        proxyV4.initializeV4();
+    }
+
+    /// The setUp upgrade already called `initializeV4`.
+    function test_InitializeV4_SecondCall_Reverts() public {
+        assertEq(proxyV4.owner(), adminAddr);
+
+        vm.prank(adminAddr);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        proxyV4.initializeV4();
+    }
+
+    // ========== inherited functions on a validator registered through V4 ==========
+
+    /// A validator without a BLS key can add one. The BLS key is then used.
+    function test_V4Validator_UpdateConsensusKeysV2_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
+            stakeTableUpgradeTest.genClientWallet(validator, "70");
+        EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey("71");
+        bytes memory sig = schnorrSig();
+
+        vm.expectEmit();
+        emit StakeTableV2.ConsensusKeysUpdatedV2(validator, blsVK, schnorrVK, blsSig, sig);
+        vm.prank(validator);
+        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, sig);
+
+        // Seed "70" gives the same BLS key for every address.
+        address other = makeAddr("other");
+        RegV3 memory r = defaultRegV3(other, "70");
+        vm.expectRevert(S.BlsKeyAlreadyUsed.selector);
+        registerV3(other, r);
+    }
+
+    function test_V4Validator_DeregisterAndClaimValidatorExit_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        address del = makeAddr("delegator2");
+        fundAndDelegate(del, validator, DELEGATE_AMOUNT);
+        uint256 unlocksAt = block.timestamp + proxyV4.exitEscrowPeriod();
+
+        vm.expectEmit();
+        emit StakeTableV2.ValidatorExitV2(validator, unlocksAt);
+        vm.prank(validator);
+        proxyV4.deregisterValidator();
+
+        vm.warp(unlocksAt);
+        vm.expectEmit();
+        emit StakeTableV2.ValidatorExitClaimed(del, validator, DELEGATE_AMOUNT);
+        vm.prank(del);
+        proxyV4.claimValidatorExit(validator);
+
+        assertEq(token.balanceOf(del), DELEGATE_AMOUNT);
+        assertEq(proxyV4.delegations(validator, del), 0);
+    }
+
+    function test_V4Validator_UpdateCommission_Success() public {
+        address validator = makeAddr("validator");
+        RegV4 memory r = defaultRegV4(validator, "1");
+        registerV4(validator, r);
+        uint16 newCommission = r.commission + 100;
+
+        vm.expectEmit();
+        emit StakeTableV2.CommissionUpdated(validator, block.timestamp, r.commission, newCommission);
+        vm.prank(validator);
+        proxyV4.updateCommission(newCommission);
+
+        (uint16 commission,) = proxyV4.commissionTracking(validator);
+        assertEq(commission, newCommission);
+    }
+
+    function test_V4Validator_UpdateMetadataUri_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+
+        vm.expectEmit();
+        emit StakeTableV2.MetadataUriUpdated(validator, "meta-v4-next");
+        vm.prank(validator);
+        proxyV4.updateMetadataUri("meta-v4-next");
+    }
+
+    function test_V4Validator_UpdateX25519Key_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        bytes32 key = canonicalX25519Key(keccak256("v4-x25519-next"));
+
+        vm.expectEmit();
+        emit StakeTableV3.X25519KeyUpdated(validator, key);
+        vm.prank(validator);
+        proxyV4.updateX25519Key(key);
+
+        assertTrue(proxyV4.x25519Keys(key));
+    }
+
+    function test_V4Validator_UpdateP2pAddr_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+
+        vm.expectEmit();
+        emit StakeTableV3.P2pAddrUpdated(validator, "newhost:7070");
+        vm.prank(validator);
+        proxyV4.updateP2pAddr("newhost:7070");
+    }
+
+    function test_V4Validator_UpdateNetworkConfig_Success() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        bytes32 key = canonicalX25519Key(keccak256("v4-x25519-next"));
+
+        vm.expectEmit();
+        emit StakeTableV3.X25519KeyUpdated(validator, key);
+        vm.expectEmit();
+        emit StakeTableV3.P2pAddrUpdated(validator, "newhost:7070");
+        vm.prank(validator);
+        proxyV4.updateNetworkConfig(key, "newhost:7070");
+
+        assertTrue(proxyV4.x25519Keys(key));
+    }
+
     // ========== helpers ==========
 
     function defaultRegV3(address validator, string memory seed) internal returns (RegV3 memory r) {
@@ -900,6 +1467,27 @@ contract StakeTableV4Test is Test {
         proxyV4.updateStateKey(vk, sig);
     }
 
+    /// @dev New keys for `updateConsensusKeysV4`: the Schnorr key from `seed`, and an SLH-DSA key
+    /// that no `defaultRegV4` uses.
+    function newKeysV4(string memory seed) internal returns (KeysV4 memory k) {
+        k.schnorrVK = newSchnorrKey(seed);
+        k.schnorrSig = schnorrSig();
+        k.slhDsaVK = slhDsaKey(string.concat("keys-v4-", seed));
+        k.slhDsaSig = slhDsaSig(0x4b);
+    }
+
+    function updateConsensusKeysV4As(address validator, KeysV4 memory k) internal {
+        vm.prank(validator);
+        proxyV4.updateConsensusKeysV4(k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig);
+    }
+
+    function expectConsensusKeysV4Updated(address validator, KeysV4 memory k) internal {
+        vm.expectEmit();
+        emit StakeTableV4.StateKeyUpdated(validator, k.schnorrVK, k.schnorrSig);
+        vm.expectEmit();
+        emit StakeTableV4.SlhDsaKeyUpdated(validator, k.slhDsaVK, k.slhDsaSig);
+    }
+
     /// @dev Rotate both consensus keys of `validator` through V2: a new BLS key from `blsSeed`
     /// and `schnorrVK`.
     function updateConsensusKeysV2As(
@@ -971,6 +1559,12 @@ contract StakeTableV4Test is Test {
     /// signature: the contract does not check it.
     function slhDsaSig(bytes1 fill) internal pure returns (bytes memory) {
         return filledBytes(SLH_DSA_SIG_LENGTH, fill);
+    }
+
+    /// @dev Map `seed` to a length in [0, MAX_FUZZ_LENGTH] other than `valid`.
+    function wrongLength(uint256 seed, uint256 valid) internal pure returns (uint256 length) {
+        length = bound(seed, 0, MAX_FUZZ_LENGTH - 1);
+        if (length >= valid) length++;
     }
 
     function filledBytes(uint256 length, bytes1 fill) internal pure returns (bytes memory b) {
