@@ -797,7 +797,7 @@ where
 
     fn on_payload_obtained(&mut self, out: ObtainedPayload<T>) -> ConsensusInput<T> {
         self.server
-            .retain(out.view, out.payload_commitment, &out.payload);
+            .retain(out.view, out.epoch, out.payload_commitment, &out.payload);
         self.payload_txn_bytes
             .insert(out.view, out.payload.txn_bytes());
         self.block_builder.on_block_reconstructed(

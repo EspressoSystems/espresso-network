@@ -24,6 +24,10 @@ use crate::{
 /// The bytes are encoded once, when the block is retained, so answering a
 /// request costs no more than a copy into the response.
 struct RetainedBlock {
+    /// The epoch of the block's proposal. A requester picks this node from
+    /// that epoch's stake table, so answers about the block go under this
+    /// node's key in it.
+    epoch: EpochNumber,
     payload_commitment: VidCommitment2,
     payload: Arc<[u8]>,
 }
@@ -82,12 +86,14 @@ impl<T: NodeType> Server<T> {
     pub fn retain(
         &mut self,
         view: ViewNumber,
+        epoch: EpochNumber,
         payload_commitment: VidCommitment2,
         payload: &T::BlockPayload,
     ) {
         self.blocks.insert(
             view,
             RetainedBlock {
+                epoch,
                 payload_commitment,
                 payload: payload.encode(),
             },
@@ -119,9 +125,10 @@ impl<T: NodeType> Server<T> {
 
     /// Unicast the retained block to `sender` if that is what `request` asks for.
     ///
-    /// A response names no epoch, so it goes under this node's key in `epoch`,
-    /// the epoch of the requested view. The requester picked this node from
-    /// that epoch's stake table, so it expects the answer under that key.
+    /// A response names no epoch. An answer about a retained block goes under
+    /// this node's key in the block's epoch, the stake table the requester
+    /// picked it from. A refusal for a view it holds no block of goes under its
+    /// key in `epoch`, the epoch of that view as far as this node knows it.
     pub fn handle_request(
         &self,
         request: &PayloadFetchRequest,
@@ -165,13 +172,13 @@ impl<T: NodeType> Server<T> {
                 PayloadResponseBody::TooLarge,
                 sender,
                 slot,
-                epoch,
+                block.epoch,
                 network,
             );
         }
 
         let message = Message {
-            sender: self.signer.id(Some(epoch)).clone(),
+            sender: self.signer.id(Some(block.epoch)).clone(),
             message_type: {
                 let body = PayloadResponseBody::Payload {
                     commitment: block.payload_commitment,
@@ -191,7 +198,7 @@ impl<T: NodeType> Server<T> {
                     PayloadResponseBody::TooLarge,
                     sender,
                     slot,
-                    epoch,
+                    block.epoch,
                     network,
                 )
             },
