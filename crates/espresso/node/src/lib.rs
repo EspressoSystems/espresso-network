@@ -12,7 +12,6 @@ pub mod catchup;
 pub mod consensus_handle;
 pub mod context;
 pub mod follower;
-pub mod genesis;
 #[cfg(any(test, feature = "testing"))]
 pub mod legacy_chain;
 pub use espresso_keyset as keyset;
@@ -57,9 +56,8 @@ pub(crate) fn default_telemetry_endpoint(chain_id: ChainId) -> Option<&'static s
     }
 }
 
+use espresso_genesis::{Genesis, L1Finalized};
 pub use espresso_types::RECENT_STAKE_TABLES_LIMIT;
-use genesis::L1Finalized;
-pub use genesis::{Genesis, GenesisSource};
 use hotshot_metrics::{Metrics, NoMetrics};
 use hotshot_new_protocol::network::{Cliquenet, message_limit};
 use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
@@ -1929,10 +1927,9 @@ mod test {
 
     #[test]
     fn apply_genesis_overrides_writes_genesis_values() {
+        use espresso_genesis::StakeTableConfig;
         use hotshot_types::light_client::DEFAULT_STAKE_TABLE_CAPACITY;
         use vbs::version::Version;
-
-        use crate::genesis::StakeTableConfig;
 
         let version = Version { major: 0, minor: 1 };
         let mut genesis = Genesis {
