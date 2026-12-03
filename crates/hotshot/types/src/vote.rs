@@ -14,6 +14,7 @@ use std::{
 use alloy_primitives::{FixedBytes, U256};
 use committable::{Commitment, Committable};
 use hotshot_utils::anytrace::*;
+use jf_signature::SignatureError;
 use tracing::error;
 use vbs::version::Version;
 
@@ -167,9 +168,19 @@ impl<
     }
 
     /// Add a vote to the total accumulated votes for the given epoch.
-    /// Returns the accumulator or the certificate if we
-    /// have accumulated enough votes to exceed the threshold for creating a certificate.
-    pub fn accumulate(&mut self, vote: &VOTE, membership: EpochMembership<TYPES>) -> Option<CERT> {
+    ///
+    /// Returns `None` until the votes for one commitment reach the threshold for creating a
+    /// certificate, and the certificate once they do.
+    ///
+    /// Returns `Some(Err(_))` if the votes reach the threshold and their signatures do not
+    /// assemble into a certificate. The vote stays counted, so every later vote for the
+    /// commitment fails the same way until the caller calls [`Self::clear`] and accumulates
+    /// again without the signature at fault.
+    pub fn accumulate(
+        &mut self,
+        vote: &VOTE,
+        membership: EpochMembership<TYPES>,
+    ) -> Option<std::result::Result<CERT, SignatureError>> {
         let key = vote.signing_key();
 
         let vote_commitment = match VersionedVoteData::new(
@@ -221,33 +232,29 @@ impl<
         *total_stake_casted += stake_table_entry.stake_table_entry.stake();
         total_vote_map.insert(key, (vote.signature(), vote_commitment));
 
-        if *total_stake_casted >= threshold {
-            // Assemble QC
-            let stake_table_entries = StakeTableEntries::<TYPES>::from(stake_table).0;
-            let real_qc_pp: <<TYPES as NodeType>::SignatureKey as SignatureKey>::QcParams<'_> =
-                <TYPES::SignatureKey as SignatureKey>::public_parameter(
-                    &stake_table_entries,
-                    threshold,
-                );
-
-            let real_qc_sig =
-                match <TYPES::SignatureKey as SignatureKey>::assemble(&real_qc_pp, signatures) {
-                    Ok(sig) => sig,
-                    Err(e) => {
-                        error!("Failed to assemble certificate: {e}");
-                        return None;
-                    },
-                };
-
-            let cert = CERT::create_signed_certificate(
-                vote_commitment,
-                vote.date().clone(),
-                real_qc_sig,
-                vote.view_number(),
-            );
-            return Some(cert);
+        if *total_stake_casted < threshold {
+            return None;
         }
-        None
+
+        // Assemble QC
+        let stake_table_entries = StakeTableEntries::<TYPES>::from(stake_table).0;
+        let real_qc_pp: <<TYPES as NodeType>::SignatureKey as SignatureKey>::QcParams<'_> =
+            <TYPES::SignatureKey as SignatureKey>::public_parameter(
+                &stake_table_entries,
+                threshold,
+            );
+
+        let cert = <TYPES::SignatureKey as SignatureKey>::assemble(&real_qc_pp, signatures).map(
+            |real_qc_sig| {
+                CERT::create_signed_certificate(
+                    vote_commitment,
+                    vote.date().clone(),
+                    real_qc_sig,
+                    vote.view_number(),
+                )
+            },
+        );
+        Some(cert)
     }
 }
 
