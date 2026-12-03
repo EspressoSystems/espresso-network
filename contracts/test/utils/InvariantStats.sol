@@ -113,7 +113,6 @@ contract InvariantStats {
         _logStat("undelegateOk", callStats.ok.undelegate);
         _logStat("updateConsensusKeysV4Ok", callStats.ok.updateConsensusKeysV4);
         _logStat("updateSlhDsaKeyOk", callStats.ok.updateSlhDsaKey);
-        _logStat("updateStateKeyOk", callStats.ok.updateStateKey);
         _logStat("updateX25519KeyOk", callStats.ok.updateX25519Key);
 
         console.log("-----------------------------------------------");
@@ -126,7 +125,6 @@ contract InvariantStats {
         _logStat("undelegateAny", callStats.any.undelegate);
         _logStat("updateConsensusKeysV4Any", callStats.any.updateConsensusKeysV4);
         _logStat("updateSlhDsaKeyAny", callStats.any.updateSlhDsaKey);
-        _logStat("updateStateKeyAny", callStats.any.updateStateKey);
         _logStat("updateX25519KeyAny", callStats.any.updateX25519Key);
 
         console.log("-----------------------------------------------");

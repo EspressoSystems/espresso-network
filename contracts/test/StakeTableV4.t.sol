@@ -717,209 +717,6 @@ contract StakeTableV4Test is Test {
         updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
-    // ========== updateStateKey ==========
-
-    function test_UpdateStateKey_LegacyValidator_Success() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-
-        vm.expectEmit();
-        emit StakeTableV4.StateKeyUpdated(legacyValidator, key, sig);
-        updateStateKeyAs(legacyValidator, key, sig);
-    }
-
-    function test_UpdateStateKey_V4Validator_Success() public {
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-
-        vm.expectEmit();
-        emit StakeTableV4.StateKeyUpdated(validator, key, sig);
-        updateStateKeyAs(validator, key, sig);
-    }
-
-    function test_UpdateStateKey_EmitsOnlyStateKeyUpdated() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-
-        vm.recordLogs();
-        updateStateKeyAs(legacyValidator, key, sig);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-
-        assertEq(logs.length, 1);
-        assertEq(logs[0].emitter, address(proxyV4));
-        assertEq(logs[0].topics[0], StakeTableV4.StateKeyUpdated.selector);
-        assertEq(logs[0].topics[1], addressTopic(legacyValidator));
-        (EdOnBN254.EdOnBN254Point memory loggedKey, bytes memory loggedSig) =
-            abi.decode(logs[0].data, (EdOnBN254.EdOnBN254Point, bytes));
-        assertEq(loggedKey.x, key.x);
-        assertEq(loggedKey.y, key.y);
-        assertEq(loggedSig, sig);
-    }
-
-    function test_UpdateStateKey_ZeroSchnorrVK_Reverts() public {
-        bytes memory sig = schnorrSig();
-
-        EdOnBN254.EdOnBN254Point[] memory keys = zeroSchnorrKeys();
-        for (uint256 i = 0; i < keys.length; i++) {
-            vm.expectRevert(S.InvalidSchnorrVK.selector);
-            updateStateKeyAs(legacyValidator, keys[i], sig);
-        }
-    }
-
-    function test_UpdateStateKey_OutOfRangeSchnorrVK_Reverts() public {
-        bytes memory sig = schnorrSig();
-
-        EdOnBN254.EdOnBN254Point[] memory keys = outOfRangeSchnorrKeys();
-        for (uint256 i = 0; i < keys.length; i++) {
-            vm.expectRevert(S.InvalidSchnorrVK.selector);
-            updateStateKeyAs(legacyValidator, keys[i], sig);
-        }
-    }
-
-    function test_UpdateStateKey_OwnCurrentKey_Reverts() public {
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(legacyValidator, legacyReg.schnorrVK, sig);
-    }
-
-    function test_UpdateStateKey_KeyFromRegisterV3_Reverts() public {
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(validator, legacyReg.schnorrVK, sig);
-    }
-
-    function test_UpdateStateKey_KeyFromRegisterV4_Reverts() public {
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-        registerV4(validator, r);
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(legacyValidator, r.schnorrVK, sig);
-    }
-
-    function test_UpdateStateKey_KeyFromUpdateConsensusKeysV2_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory used = newSchnorrKey("60");
-        updateConsensusKeysV2As(legacyValidator, "60", used);
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(validator, used, sig);
-    }
-
-    /// After a rotation the old key stays used: neither the same validator nor a new one can use
-    /// it again.
-    function test_UpdateStateKey_OldKeyStaysUsed_Reverts() public {
-        updateStateKeyAs(legacyValidator, newSchnorrKey("50"), schnorrSig());
-        bytes memory sig = schnorrSig();
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-        r.schnorrVK = legacyReg.schnorrVK;
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(legacyValidator, legacyReg.schnorrVK, sig);
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        registerV4(validator, r);
-    }
-
-    function test_UpdateStateKey_NewKeyBlocksUpdateStateKey_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        updateStateKeyAs(legacyValidator, key, schnorrSig());
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(validator, key, sig);
-    }
-
-    function test_UpdateStateKey_NewKeyBlocksUpdateConsensusKeysV2_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        updateStateKeyAs(legacyValidator, key, schnorrSig());
-        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
-            stakeTableUpgradeTest.genClientWallet(legacyValidator, "60");
-        bytes memory sig = schnorrSig();
-
-        vm.prank(legacyValidator);
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        proxyV4.updateConsensusKeysV2(blsVK, key, blsSig, sig);
-    }
-
-    function test_UpdateStateKey_NewKeyBlocksRegisterValidatorV3_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        updateStateKeyAs(legacyValidator, key, schnorrSig());
-        address validator = makeAddr("validator");
-        RegV3 memory r = defaultRegV3(validator, "3");
-        r.schnorrVK = key;
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        registerV3(validator, r);
-    }
-
-    function test_UpdateStateKey_NewKeyBlocksRegisterValidatorV4_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        updateStateKeyAs(legacyValidator, key, schnorrSig());
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-        r.schnorrVK = key;
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        registerV4(validator, r);
-    }
-
-    function test_UpdateStateKey_InvalidSchnorrSigLength_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-
-        uint256[4] memory lengths = [uint256(0), 32, 63, 65];
-        for (uint256 i = 0; i < lengths.length; i++) {
-            vm.expectRevert(StakeTableV2.InvalidSchnorrSig.selector);
-            updateStateKeyAs(legacyValidator, key, new bytes(lengths[i]));
-        }
-    }
-
-    function test_UpdateStateKey_Unregistered_Reverts() public {
-        address nobody = makeAddr("nobody");
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(S.ValidatorInactive.selector);
-        updateStateKeyAs(nobody, key, sig);
-    }
-
-    function test_UpdateStateKey_Exited_Reverts() public {
-        vm.prank(legacyValidator);
-        proxyV4.deregisterValidator();
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(S.ValidatorAlreadyExited.selector);
-        updateStateKeyAs(legacyValidator, key, sig);
-    }
-
-    function test_UpdateStateKey_Paused_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory key = newSchnorrKey("50");
-        bytes memory sig = schnorrSig();
-        pause();
-
-        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
-        updateStateKeyAs(legacyValidator, key, sig);
-
-        // The pause is the only reason for the revert: the same call works after unpause.
-        unpause();
-        vm.expectEmit();
-        emit StakeTableV4.StateKeyUpdated(legacyValidator, key, sig);
-        updateStateKeyAs(legacyValidator, key, sig);
-    }
-
     // ========== updateConsensusKeysV4 ==========
 
     function test_UpdateConsensusKeysV4_LegacyValidator_Success() public {
@@ -1046,18 +843,6 @@ contract StakeTableV4Test is Test {
         updateConsensusKeysV4As(legacyValidator, k);
     }
 
-    function test_UpdateConsensusKeysV4_SchnorrKeyFromUpdateStateKey_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory used = newSchnorrKey("50");
-        updateStateKeyAs(legacyValidator, used, schnorrSig());
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        KeysV4 memory k = newKeysV4("70");
-        k.schnorrVK = used;
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateConsensusKeysV4As(validator, k);
-    }
-
     function test_UpdateConsensusKeysV4_InvalidSchnorrSigLength_Reverts() public {
         KeysV4 memory k = newKeysV4("70");
 
@@ -1151,17 +936,6 @@ contract StakeTableV4Test is Test {
         updateConsensusKeysV4As(legacyValidator, k);
     }
 
-    function test_UpdateConsensusKeysV4_NewSchnorrKeyBlocksUpdateStateKey_Reverts() public {
-        KeysV4 memory k = newKeysV4("70");
-        updateConsensusKeysV4As(legacyValidator, k);
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        bytes memory sig = schnorrSig();
-
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        updateStateKeyAs(validator, k.schnorrVK, sig);
-    }
-
     function test_UpdateConsensusKeysV4_NewSchnorrKeyBlocksRegisterValidatorV4_Reverts() public {
         KeysV4 memory k = newKeysV4("70");
         updateConsensusKeysV4As(legacyValidator, k);
@@ -1184,9 +958,13 @@ contract StakeTableV4Test is Test {
         vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
         updateConsensusKeysV4As(legacyValidator, k);
 
+        // The same Schnorr key works with a new SLH-DSA key.
+        k.slhDsaVK = slhDsaKey("fresh");
         vm.expectEmit();
         emit StakeTableV4.StateKeyUpdated(legacyValidator, k.schnorrVK, k.schnorrSig);
-        updateStateKeyAs(legacyValidator, k.schnorrVK, k.schnorrSig);
+        vm.expectEmit();
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, k.slhDsaVK, k.slhDsaSig);
+        updateConsensusKeysV4As(legacyValidator, k);
     }
 
     /// All or nothing: a call that fails on the Schnorr key does not use up the SLH-DSA key.
@@ -1456,15 +1234,6 @@ contract StakeTableV4Test is Test {
     function updateSlhDsaKeyAs(address validator, bytes memory vk, bytes memory sig) internal {
         vm.prank(validator);
         proxyV4.updateSlhDsaKey(vk, sig);
-    }
-
-    function updateStateKeyAs(
-        address validator,
-        EdOnBN254.EdOnBN254Point memory vk,
-        bytes memory sig
-    ) internal {
-        vm.prank(validator);
-        proxyV4.updateStateKey(vk, sig);
     }
 
     /// @dev New keys for `updateConsensusKeysV4`: the Schnorr key from `seed`, and an SLH-DSA key

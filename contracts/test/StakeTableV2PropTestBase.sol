@@ -59,7 +59,6 @@ contract FunctionCallTracking {
         FuncStats updateX25519Key;
         FuncStats registerValidatorV4;
         FuncStats updateSlhDsaKey;
-        FuncStats updateStateKey;
         FuncStats updateConsensusKeysV4;
     }
 
@@ -72,7 +71,6 @@ contract FunctionCallTracking {
         FuncStats updateX25519Key;
         FuncStats registerValidatorV4;
         FuncStats updateSlhDsaKey;
-        FuncStats updateStateKey;
         FuncStats updateConsensusKeysV4;
     }
 
@@ -692,7 +690,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         total += stats.ok.updateX25519Key.ok;
         total += stats.ok.registerValidatorV4.ok;
         total += stats.ok.updateSlhDsaKey.ok;
-        total += stats.ok.updateStateKey.ok;
         total += stats.ok.updateConsensusKeysV4.ok;
         // Any functions
         total += stats.any.registerValidator.ok;
@@ -703,7 +700,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         total += stats.any.updateX25519Key.ok;
         total += stats.any.registerValidatorV4.ok;
         total += stats.any.updateSlhDsaKey.ok;
-        total += stats.any.updateStateKey.ok;
         total += stats.any.updateConsensusKeysV4.ok;
         return total;
     }
@@ -718,7 +714,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         total += stats.any.updateX25519Key.reverts;
         total += stats.any.registerValidatorV4.reverts;
         total += stats.any.updateSlhDsaKey.reverts;
-        total += stats.any.updateStateKey.reverts;
         total += stats.any.updateConsensusKeysV4.reverts;
         return total;
     }
@@ -882,29 +877,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
             stats.any.updateSlhDsaKey.ok++;
         } catch {
             stats.any.updateSlhDsaKey.reverts++;
-        }
-    }
-
-    function updateStateKeyOk(uint256 valIndex) public withActiveValidator(valIndex) {
-        EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey();
-
-        ivm.prank(validator);
-        stakeTable.updateStateKey(schnorrVK, schnorrSig64());
-        stats.ok.updateStateKey.ok++;
-    }
-
-    /// @dev Any validator, active or exited, with a key from the pool.
-    function updateStateKeyAny(uint256 valIndex, uint256 schnorrSeed)
-        public
-        withValidator(valIndex)
-    {
-        EdOnBN254.EdOnBN254Point memory schnorrVK = pooledSchnorrKey(schnorrSeed);
-
-        ivm.prank(validator);
-        try stakeTable.updateStateKey(schnorrVK, schnorrSig64()) {
-            stats.any.updateStateKey.ok++;
-        } catch {
-            stats.any.updateStateKey.reverts++;
         }
     }
 
