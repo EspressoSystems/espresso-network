@@ -12,7 +12,6 @@ use hotshot_example_types::{
 };
 use hotshot_types::{
     data::EpochNumber,
-    drb::INITIAL_DRB_RESULT,
     epoch_membership::EpochMembershipCoordinator,
     signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
     signer::Signer,
@@ -21,9 +20,8 @@ use hotshot_types::{
 
 use super::utils::epoch_length_or_single_epoch;
 
-/// The memberships of the ten test nodes, whose keys are BLS. They hold the
-/// stake tables of epochs 0 to 10, so a test signer signs for any of them.
-/// Building them needs no runtime, and it happens once.
+/// The memberships of the ten test nodes, whose keys are BLS. Building them
+/// needs no runtime, and it happens once.
 static MEMBERSHIPS: LazyLock<EpochMembershipCoordinator<TestTypes>> = LazyLock::new(|| {
     const NODES: u64 = 10;
     const EPOCH_HEIGHT: u64 = 10;
@@ -36,10 +34,6 @@ static MEMBERSHIPS: LazyLock<EpochMembershipCoordinator<TestTypes>> = LazyLock::
         EPOCH_HEIGHT,
         EpochNumber::genesis(),
     );
-    // The first epoch and the one after it hold their stake tables already.
-    for epoch in std::iter::once(0).chain(3..=10) {
-        membership.register_epoch(EpochNumber::new(epoch), INITIAL_DRB_RESULT);
-    }
     EpochMembershipCoordinator::new(
         membership,
         epoch_length_or_single_epoch(EPOCH_HEIGHT),
@@ -54,8 +48,9 @@ pub(crate) fn test_memberships() -> EpochMembershipCoordinator<TestTypes> {
 
 /// A signer for `private_key` over the memberships of the ten test nodes.
 ///
-/// It signs with the scheme of the message epoch's stake table. These stake
-/// tables hold BLS keys, so its signatures are BLS.
+/// It signs with the scheme of the message epoch's stake table, or with BLS
+/// for an epoch whose stake table is not loaded. Every key here is BLS, so its
+/// signatures are BLS.
 pub(crate) fn test_signer(private_key: &BLSPrivKey) -> Signer<TestTypes> {
     Signer::new(private_key.clone(), test_memberships())
 }

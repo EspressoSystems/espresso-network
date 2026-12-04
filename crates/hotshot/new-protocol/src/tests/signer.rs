@@ -36,16 +36,20 @@ fn key_signature(
     BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the key signs")
 }
 
-/// For a message of either genesis epoch, `sign` makes the key's own signature
-/// of the data, which verifies under the node's public key only, and over that
-/// data only.
+/// For a message of either genesis epoch, and of an epoch whose stake table is
+/// not loaded, `sign` makes the key's own signature of the data, which
+/// verifies under the node's public key only, and over that data only.
 #[tokio::test]
 async fn sign_makes_the_keys_signature_of_the_data() {
     let (public_key, private_key) = key_pair(3);
     let (other_key, _) = key_pair(4);
     let signer = signer(&private_key);
 
-    for epoch in [EpochNumber::genesis(), EpochNumber::genesis() + 1] {
+    for epoch in [
+        EpochNumber::genesis(),
+        EpochNumber::genesis() + 1,
+        EpochNumber::new(50),
+    ] {
         let signature = signer.sign(Some(epoch), DATA).expect("the signer signs");
 
         assert_eq!(
