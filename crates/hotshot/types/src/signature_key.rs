@@ -230,7 +230,7 @@ fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> 
 }
 
 fn not_bls(what: &str) -> SignatureError {
-    SignatureError::ParameterError(format!("a BLS key cannot verify {what}"))
+    SignatureError::ParameterError(format!("a BLS key cannot use {what}"))
 }
 
 // Currently implement builder signature key for BLS
