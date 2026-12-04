@@ -17,7 +17,10 @@ use hotshot_types::{
     signer::Signer,
     simple_certificate::UpgradeCertificate2,
     simple_vote::QuorumData2,
-    traits::{signature_key::SignatureKey, storage::Storage as _},
+    traits::{
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage as _,
+    },
     upgrade_config::UpgradeConfig,
 };
 use tokio::sync::mpsc;
@@ -239,7 +242,7 @@ pub async fn build_test_coordinator(
     };
     let genesis_signed = SignedProposal::<TestTypes, QuorumProposalWrapper<TestTypes>> {
         data: genesis_wrapper,
-        signature: BLSPubKey::sign(&private_key, &[]).expect("sign genesis"),
+        signature: BLSPubKey::sign(&private_key, &[], SchemeId::Bls).expect("sign genesis"),
         _pd: PhantomData,
     };
     storage
