@@ -4996,6 +4996,7 @@ dependencies = [
  "bincode",
  "committable",
  "derive_more 2.1.1",
+ "hotshot-example-types",
  "hotshot-types",
  "jf-advz",
  "parking_lot",
