@@ -27,6 +27,11 @@ pub const CANONICAL_STAKE_TABLE_ORDER_VERSION: Version = TIMEOUT_EPOCH_VERSION;
 // later signs with SLH-DSA. It stays above `MAX_SUPPORTED_VERSION` until the switch is complete.
 pub const SLH_DSA_VERSION: Version = version(0, 8);
 pub const MAX_SUPPORTED_VERSION: Version = TIMEOUT_EPOCH_VERSION;
+// A node must not accept an upgrade to the signing version before it can sign with SLH-DSA.
+const _: () = assert!(
+    MAX_SUPPORTED_VERSION.major == SLH_DSA_VERSION.major
+        && MAX_SUPPORTED_VERSION.minor < SLH_DSA_VERSION.minor
+);
 
 // Known upgrade hashes:
 
