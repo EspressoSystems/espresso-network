@@ -20,7 +20,7 @@ async-trait = { workspace = true }
 bincode = { workspace = true }
 committable = { workspace = true }
 derive_more = { workspace = true }
-hotshot-types = { workspace = true }
+hotshot-types = { workspace = true, features = ["openssl"] }
 jf-advz = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }

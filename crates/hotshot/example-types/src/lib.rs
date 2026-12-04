@@ -13,6 +13,9 @@ pub mod state_types;
 /// node types
 pub mod node_types;
 
+/// test validators with keys of both forms
+pub mod dual_key;
+
 /// stake and committee lists for test nodes
 pub mod node_stake;
 

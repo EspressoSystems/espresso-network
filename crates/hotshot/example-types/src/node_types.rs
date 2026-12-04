@@ -9,6 +9,7 @@ use std::{
 };
 
 use hotshot_types::{
+    consensus_pub_key::ConsensusPubKey,
     signature_key::{BLSPubKey, BuilderKey, SchnorrPubKey},
     traits::node_implementation::NodeType,
 };
@@ -242,6 +243,37 @@ impl NodeType for TestTwoStakeTablesTypes {
     type InstanceState = TestInstanceState;
     type Membership =
         StrictMembership<TestTwoStakeTablesTypes, TwoStakeTables<BLSPubKey, SchnorrPubKey>>;
+    type BuilderSignatureKey = BuilderKey;
+    type StateSignatureKey = SchnorrPubKey;
+}
+
+/// The node type of test networks whose keys have a BLS form and an SLH-DSA
+/// form. It is [`TestTypes`] with the consensus key of the sequencer, so a test
+/// can switch a network from BLS to SLH-DSA at an epoch: see
+/// [`crate::dual_key`].
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Hash,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct TestTypesDualKey;
+impl NodeType for TestTypesDualKey {
+    type BlockHeader = TestBlockHeader;
+    type BlockPayload = TestBlockPayload;
+    type SignatureKey = ConsensusPubKey;
+    type Transaction = TestTransaction;
+    type ValidatedState = TestValidatedState;
+    type InstanceState = TestInstanceState;
+    type Membership =
+        StrictMembership<TestTypesDualKey, StaticStakeTable<ConsensusPubKey, SchnorrPubKey>>;
     type BuilderSignatureKey = BuilderKey;
     type StateSignatureKey = SchnorrPubKey;
 }
