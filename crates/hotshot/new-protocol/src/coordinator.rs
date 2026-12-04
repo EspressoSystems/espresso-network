@@ -1799,9 +1799,13 @@ where
                 debug!(%node, %sender, %view, "recv proposal fetch request");
                 let requester = &request.payload.key;
                 if !source_keys.contains(requester) {
+                    let source: Vec<_> = source_keys
+                        .iter()
+                        .map(|k| KeyPrefix::from(k).to_string())
+                        .collect();
                     warn!(
                         %node,
-                        %sender,
+                        source = ?source,
                         requester = %KeyPrefix::from(requester),
                         %view,
                         "ignoring proposal fetch request for a key its sender does not hold"
@@ -1811,7 +1815,7 @@ where
                 if !request.validate_sender(requester) {
                     warn!(
                         %node,
-                        %sender,
+                        requester = %KeyPrefix::from(requester),
                         %view,
                         "ignoring invalid proposal fetch request signature"
                     );

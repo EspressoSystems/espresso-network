@@ -474,12 +474,18 @@ impl<
         match MessageFrame::parse(&message.bytes)? {
             MessageFrame::Request { body } => {
                 let request = RequestMessage::from_bytes(body)?;
-                // Before any permit or signature check, so that a request replayed under
-                // another node's key cannot use up that node's allowance
+                // Before any permit or signature check, so that a request counts only
+                // against the allowance of the sender the transport authenticated
                 ensure!(
                     message.source_keys.contains(&request.public_key),
-                    "request names key {}, which its sender does not hold",
-                    request.public_key
+                    "request names key {}, which its sender does not hold; the sender holds [{}]",
+                    request.public_key,
+                    message
+                        .source_keys
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
                 self.handle_request(request, incoming_requests);
             },
