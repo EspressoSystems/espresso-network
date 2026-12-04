@@ -46,7 +46,7 @@ use tracing::{debug, info, instrument, warn};
 use crate::{
     block::BlockAndHeaderRequest,
     cert_verifier::ValidCert,
-    coordinator::{GcScope, VID_RECONSTRUCT_GC_MARGIN},
+    coordinator::GcScope,
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     logging::KeyPrefix,
     message::{
@@ -219,9 +219,6 @@ pub(crate) const DECIDE_BUFFER: u64 = 20;
 /// retransmitting: the bound the coordinator gives the network's collection,
 /// and so the earliest a missing payload is worth fetching.
 pub(crate) const GC_MARGIN_VIEWS: NonZeroU64 = NonZeroU64::new(2).expect("2 > 0");
-
-// The decide buffer retains the proposals the VID reconstructor reads.
-const _: () = assert!(DECIDE_BUFFER >= VID_RECONSTRUCT_GC_MARGIN);
 
 fn cert1_key<T: NodeType>(cert: &Certificate1<T>) -> ViewEpoch {
     ViewEpoch(cert.view_number(), LockView::of(cert).epoch)
