@@ -172,7 +172,9 @@ service CatchupService {
     option (google.api.http) = {get: "/v2/catchup/chain-config"};
   }
 
-  // Get the leaves from the given height up to the next decide
+  // Get the leaves from the given height up to the next decide. A chain that does not fit in one
+  // message is cut: it still ends with the finalizing leaf, after a gap; ask again at the first
+  // missing height for the rest
   rpc GetCatchupLeafChain(GetCatchupLeafChainRequest) returns (CatchupLeafChainResponse) {
     option (google.api.http) = {get: "/v2/catchup/leaf-chain"};
   }
