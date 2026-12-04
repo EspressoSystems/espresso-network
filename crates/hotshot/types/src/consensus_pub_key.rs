@@ -6,6 +6,7 @@
 use std::{
     collections::BTreeMap,
     fmt::{self, Debug, Display},
+    hash::{Hash, Hasher},
     str::FromStr,
 };
 
@@ -35,7 +36,7 @@ use crate::{
 ///
 /// A key verifies only signatures and certificates of its own form. The forms are never equal,
 /// also when one validator holds both keys.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConsensusPubKey {
     Bls(BLSPubKey),
     SlhDsa(SlhDsaPubKey),
@@ -153,13 +154,17 @@ impl SignatureKey for ConsensusPubKey {
         data: &[u8],
         qc: &Self::QcType,
     ) -> Result<(), SignatureError> {
-        match (Table::of(real_qc_pp.stake_entries)?, qc) {
-            (Table::Bls(entries), ConsensusQc::Bls(..)) => BLSPubKey::check(
-                &BLSPubKey::public_parameter(&entries, real_qc_pp.threshold),
+        match (table_scheme(real_qc_pp.stake_entries)?, qc) {
+            (SchemeId::Bls, ConsensusQc::Bls(..)) => BLSPubKey::check(
+                &BLSPubKey::public_parameter(
+                    &bls_entries(real_qc_pp.stake_entries)?,
+                    real_qc_pp.threshold,
+                ),
                 data,
                 qc,
             ),
-            (Table::SlhDsa(entries), ConsensusQc::SlhDsa(certificate)) => {
+            (SchemeId::SlhDsa, ConsensusQc::SlhDsa(certificate)) => {
+                let entries = slh_dsa_entries(real_qc_pp.stake_entries)?;
                 let params = CertificateParams {
                     entries: &entries,
                     threshold: real_qc_pp.threshold,
@@ -177,8 +182,8 @@ impl SignatureKey for ConsensusPubKey {
         real_qc_pp: &Self::QcParams<'_>,
         qc: &Self::QcType,
     ) -> Result<Vec<Self>, SignatureError> {
-        match (Table::of(real_qc_pp.stake_entries)?, qc) {
-            (Table::Bls(_), ConsensusQc::Bls(..)) | (Table::SlhDsa(_), ConsensusQc::SlhDsa(_)) => {
+        match (table_scheme(real_qc_pp.stake_entries)?, qc) {
+            (SchemeId::Bls, ConsensusQc::Bls(..)) | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_)) => {
                 signers_by_bits(real_qc_pp.stake_entries, qc.signer_bits())
             },
             _ => Err(form_mismatch("certificate")),
@@ -197,12 +202,16 @@ impl SignatureKey for ConsensusPubKey {
         real_qc_pp: &Self::QcParams<'_>,
         signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
     ) -> Result<Self::QcType, SignatureError> {
-        match Table::of(real_qc_pp.stake_entries)? {
-            Table::Bls(entries) => BLSPubKey::assemble(
-                &BLSPubKey::public_parameter(&entries, real_qc_pp.threshold),
+        match table_scheme(real_qc_pp.stake_entries)? {
+            SchemeId::Bls => BLSPubKey::assemble(
+                &BLSPubKey::public_parameter(
+                    &bls_entries(real_qc_pp.stake_entries)?,
+                    real_qc_pp.threshold,
+                ),
                 signatures,
             ),
-            Table::SlhDsa(entries) => {
+            SchemeId::SlhDsa => {
+                let entries = slh_dsa_entries(real_qc_pp.stake_entries)?;
                 let params = CertificateParams {
                     entries: &entries,
                     threshold: real_qc_pp.threshold,
@@ -283,6 +292,18 @@ impl Debug for ConsensusPubKey {
     }
 }
 
+/// A key hashes as its bare key, so what is derived from a BLS key's hash stays the same: the
+/// mnemonic that names the sender of a message, for one. Keys of the two forms are never equal, so
+/// they may hash alike.
+impl Hash for ConsensusPubKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Bls(key) => key.hash(state),
+            Self::SlhDsa(key) => key.hash(state),
+        }
+    }
+}
+
 impl FromStr for ConsensusPubKey {
     type Err = ConsensusDecodeError;
 
@@ -317,44 +338,51 @@ impl ToFieldsLightClientCompat for ConsensusPubKey {
     }
 }
 
-/// A stake table whose entries are all of one form, as entries of that form's bare key.
+/// The scheme of a stake table: the form of all its keys.
 ///
 /// An empty table counts as BLS, so it behaves as a bare BLS table does.
-enum Table {
-    Bls(Vec<StakeTableEntry<BLSPubKey>>),
-    SlhDsa(Vec<StakeTableEntry<SlhDsaPubKey>>),
-}
-
-impl Table {
-    fn of(entries: &[StakeTableEntry<ConsensusPubKey>]) -> Result<Self, SignatureError> {
-        if let Some(entries) = bare_entries(entries, |key| match key {
-            ConsensusPubKey::Bls(key) => Some(key),
-            ConsensusPubKey::SlhDsa(_) => None,
-        }) {
-            Ok(Self::Bls(entries))
-        } else if let Some(entries) = bare_entries(entries, |key| match key {
-            ConsensusPubKey::SlhDsa(key) => Some(key),
-            ConsensusPubKey::Bls(_) => None,
-        }) {
-            Ok(Self::SlhDsa(entries))
-        } else {
-            Err(SignatureError::ParameterError(
-                "a stake table holds keys of both forms".to_string(),
-            ))
-        }
+fn table_scheme(entries: &[StakeTableEntry<ConsensusPubKey>]) -> Result<SchemeId, SignatureError> {
+    let mut schemes = entries.iter().map(|entry| entry.stake_key.scheme());
+    let scheme = schemes.next().unwrap_or(SchemeId::Bls);
+    if schemes.all(|other| other == scheme) {
+        Ok(scheme)
+    } else {
+        Err(SignatureError::ParameterError(
+            "a stake table holds keys of both forms".to_string(),
+        ))
     }
 }
 
-/// The entries with their bare keys, if `bare` gives one for every key.
+/// The entries of a BLS table with their bare keys, for the BLS quorum certificate scheme.
+fn bls_entries(
+    entries: &[StakeTableEntry<ConsensusPubKey>],
+) -> Result<Vec<StakeTableEntry<BLSPubKey>>, SignatureError> {
+    bare_entries(entries, |key| match key {
+        ConsensusPubKey::Bls(key) => Some(key),
+        ConsensusPubKey::SlhDsa(_) => None,
+    })
+}
+
+/// The entries of an SLH-DSA table with their bare keys, for the SLH-DSA certificate.
+fn slh_dsa_entries(
+    entries: &[StakeTableEntry<ConsensusPubKey>],
+) -> Result<Vec<StakeTableEntry<SlhDsaPubKey>>, SignatureError> {
+    bare_entries(entries, |key| match key {
+        ConsensusPubKey::SlhDsa(key) => Some(key),
+        ConsensusPubKey::Bls(_) => None,
+    })
+}
+
 fn bare_entries<K>(
     entries: &[StakeTableEntry<ConsensusPubKey>],
     bare: impl Fn(ConsensusPubKey) -> Option<K>,
-) -> Option<Vec<StakeTableEntry<K>>> {
+) -> Result<Vec<StakeTableEntry<K>>, SignatureError> {
     entries
         .iter()
         .map(|entry| {
-            Some(StakeTableEntry {
-                stake_key: bare(entry.stake_key)?,
+            Ok(StakeTableEntry {
+                stake_key: bare(entry.stake_key)
+                    .ok_or_else(|| form_mismatch("stake table entry"))?,
                 stake_amount: entry.stake_amount,
             })
         })
