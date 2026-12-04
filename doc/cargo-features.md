@@ -8,7 +8,7 @@ features they need explicitly in their manifests.
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | espresso-types              | `node`        | L1 client, persistence traits, Fetcher L1 methods, block proposal, full alloy                                                           |
 | hotshot-metrics             | `prometheus`  | the Prometheus backend (`PrometheusMetrics`); the `Metrics` traits and `NoMetrics` stay                                                 |
-| hotshot-types               | `openssl`     | SLH-DSA key generation, signing and verification through OpenSSL; the key and signature types in `slh_dsa` stay                         |
+| hotshot-types               | `openssl`     | SLH-DSA key generation, signing and verification through OpenSSL; the key, signature and certificate types in `slh_dsa` stay            |
 | hotshot-query-service-types | `sqlx`, `web` | sql storage types; events-service error conversion and `http_client::ClientError` impl (error types stay unconditional via disco-types) |
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
@@ -42,8 +42,8 @@ cluster): calling them without `node` is a compile error, not a panic.
 ## Footguns: SLH-DSA without `openssl`
 
 `PublicKey::verify` and `SecretKey::sign` in `hotshot_types::slh_dsa` keep their signatures without the feature and
-return `Error::Unsupported`, so every SLH-DSA signature fails to verify in a zkVM build. Key generation is compiled out,
-and a parsed secret key's public half is not checked against its secret half.
+return `Error::Unsupported`, so every SLH-DSA signature and certificate fails to verify in a zkVM build. Key generation
+is compiled out, and a parsed secret key's public half is not checked against its secret half.
 
 A caller that reduces verification to yes or no reads `Unsupported` as an invalid signature, so a node built without the
 feature rejects every SLH-DSA message and reports nothing else. Tests do not catch a crate that forgot the feature:
