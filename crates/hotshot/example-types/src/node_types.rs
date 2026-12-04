@@ -249,8 +249,8 @@ impl NodeType for TestTwoStakeTablesTypes {
 
 /// The node type of test networks whose keys have a BLS form and an SLH-DSA
 /// form. It is [`TestTypes`] with the consensus key of the sequencer, so a test
-/// can switch a network from BLS to SLH-DSA at an epoch: see
-/// [`crate::dual_key`].
+/// can switch a network from BLS to SLH-DSA at an epoch: see the `dual_key`
+/// module, behind this crate's `openssl` feature.
 #[derive(
     Copy,
     Clone,

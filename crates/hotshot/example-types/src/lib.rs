@@ -14,6 +14,7 @@ pub mod state_types;
 pub mod node_types;
 
 /// test validators with keys of both forms
+#[cfg(feature = "openssl")]
 pub mod dual_key;
 
 /// stake and committee lists for test nodes
