@@ -1,4 +1,4 @@
-use anyhow::{anyhow, ensure};
+use anyhow::{Context, anyhow, ensure};
 use committable::Committable;
 use hotshot_types::{
     data::{Leaf2, ViewNumber},
@@ -130,6 +130,91 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     Err(anyhow!(
         "expected height was not found in the cert2-finalized chain"
     ))
+}
+
+/// Verify a new-protocol leaf chain that may arrive in parts.
+///
+/// A responder whose chain does not fit in one message cuts it after its first leaves and
+/// still ends it with the leaf `cert2` finalizes: `[expected_height ..= e] ++ [final]`.
+/// `first_part` is such a response and `cert2` finalizes its last leaf. A whole chain is
+/// verified by [`verify_new_protocol_leaf_chain`] and `fetch_part` is not called. For a cut
+/// chain, `cert2` is first checked against the final leaf; then `fetch_part(h)` asks for the
+/// chain from each missing height `h`, and the leaves of each part that continue the chain
+/// below the final leaf are kept. The assembled chain is then verified as a whole.
+pub async fn verify_new_protocol_leaf_chain_parts<T, F, Fut>(
+    mut first_part: Vec<Leaf2<T>>,
+    coordinator: &EpochMembershipCoordinator<T>,
+    expected_height: u64,
+    upgrade_lock: &UpgradeLock<T>,
+    cert2: Certificate2<T>,
+    mut fetch_part: F,
+) -> anyhow::Result<Leaf2<T>>
+where
+    T: NodeType,
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
+{
+    let run = consecutive_run(&first_part);
+    if run == first_part.len() {
+        return verify_new_protocol_leaf_chain(
+            first_part,
+            coordinator,
+            expected_height,
+            upgrade_lock,
+            cert2,
+        )
+        .await;
+    }
+
+    let final_leaf = first_part
+        .pop()
+        .expect("a cut chain ends with its final leaf");
+    let final_height = final_leaf.height();
+    // The first responder picks the final leaf, so check it before asking for parts up to it.
+    verify_new_protocol_leaf_chain(
+        vec![final_leaf.clone()],
+        coordinator,
+        final_height,
+        upgrade_lock,
+        cert2.clone(),
+    )
+    .await
+    .context("cert2 does not finalize the last leaf of the cut leaf chain")?;
+
+    let mut chain = first_part;
+    chain.truncate(run);
+    while let Some(next) = chain
+        .last()
+        .and_then(|leaf| leaf.height().checked_add(1))
+        .filter(|&next| next < final_height)
+    {
+        let part = fetch_part(next)
+            .await
+            .with_context(|| format!("failed to fetch the leaf chain from height {next}"))?;
+        let len = chain.len();
+        chain.extend(
+            part.into_iter()
+                .zip(next..final_height)
+                .take_while(|(leaf, height)| leaf.height() == *height)
+                .map(|(leaf, _)| leaf),
+        );
+        ensure!(
+            chain.len() > len,
+            "the leaf chain from height {next} does not continue the chain"
+        );
+    }
+    chain.push(final_leaf);
+
+    verify_new_protocol_leaf_chain(chain, coordinator, expected_height, upgrade_lock, cert2).await
+}
+
+/// The number of leading leaves whose heights follow each other.
+fn consecutive_run<T: NodeType>(leaves: &[Leaf2<T>]) -> usize {
+    let steps = leaves
+        .windows(2)
+        .take_while(|pair| pair[0].height().checked_add(1) == Some(pair[1].height()))
+        .count();
+    leaves.len().min(steps + 1)
 }
 
 #[cfg(test)]

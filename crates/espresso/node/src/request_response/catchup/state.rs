@@ -13,7 +13,7 @@ use espresso_types::{
         forgotten_accounts_include,
     },
 };
-use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain;
+use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain_parts;
 use hotshot_types::{
     data::ViewNumber, epoch_membership::EpochMembershipCoordinator, message::UpgradeLock,
     simple_certificate::LightClientStateUpdateCertificateV2,
@@ -273,24 +273,9 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
         tracing::info!("Fetching leaf for height: {height}");
 
         // Fetch the leaf chain. For new-protocol heights the responder returns the leaf range
-        // `[height..=cert2_height]`; for legacy-protocol heights, it returns a 3-chain.
-        let leaf_chain = self
-            .request_indefinitely(
-                Request::Leaf(height),
-                move |_request: &Request, response: Response| async move {
-                    let Response::Leaf(leaves) = response else {
-                        return Err(anyhow::anyhow!("expected leaf response"));
-                    };
-                    if leaves.is_empty() {
-                        return Err(anyhow::anyhow!(
-                            "received empty leaf chain for height {height}"
-                        ));
-                    }
-                    Ok(leaves)
-                },
-            )
-            .await
-            .with_context(|| "failed to request leaf chain")?;
+        // `[height..=cert2_height]`, which it may cut to fit one message; for legacy-protocol
+        // heights, it returns a 3-chain.
+        let leaf_chain = self.request_leaf_chain(height).await?;
 
         let result = if leaf_chain[0].block_header().version() >= NEW_PROTOCOL_VERSION {
             // New protocol: pair the leaf range with its finalizing cert2 for verification.
@@ -321,9 +306,16 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 .await
                 .with_context(|| format!("failed to request cert2 at height {cert2_height}"))?;
 
-            verify_new_protocol_leaf_chain(leaf_chain, &coordinator, height, &upgrade_lock, cert2)
-                .await
-                .with_context(|| "leaf chain verification with cert2 failed")?
+            verify_new_protocol_leaf_chain_parts(
+                leaf_chain,
+                &coordinator,
+                height,
+                &upgrade_lock,
+                cert2,
+                |from| self.request_leaf_chain(from),
+            )
+            .await
+            .with_context(|| "leaf chain verification with cert2 failed")?
         } else {
             verify_legacy_leaf_chain(leaf_chain, &coordinator, height).await?
         };
@@ -547,6 +539,28 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
 
     fn is_local(&self) -> bool {
         false
+    }
+}
+
+impl<P: SequencerPersistence> RequestResponseProtocol<P> {
+    /// The leaf chain from `height`, from the first peer that answers with a non-empty one.
+    async fn request_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
+        self.request_indefinitely(
+            Request::Leaf(height),
+            move |_request: &Request, response: Response| async move {
+                let Response::Leaf(leaves) = response else {
+                    return Err(anyhow::anyhow!("expected leaf response"));
+                };
+                if leaves.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "received empty leaf chain for height {height}"
+                    ));
+                }
+                Ok(leaves)
+            },
+        )
+        .await
+        .with_context(|| "failed to request leaf chain")
     }
 }
 

@@ -32,7 +32,7 @@ use futures::{
     stream::FuturesUnordered,
 };
 use hotshot_metrics::{Counter, CounterFamily, Metrics};
-use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain;
+use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain_parts;
 use hotshot_types::{
     ValidatorConfig, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock, network::NetworkConfig,
@@ -271,6 +271,18 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
             })
             .await
     }
+
+    /// The leaf chain from `height`, from the most reliable peer that serves it.
+    async fn fetch_leaf_chain(&self, retry: usize, height: u64) -> anyhow::Result<Vec<Leaf2>> {
+        self.fetch(retry, |client| async move {
+            client
+                .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
+                .send()
+                .await
+        })
+        .await
+        .with_context(|| format!("failed to fetch leaf chain at height {height}"))
+    }
 }
 
 /// Verify a legacy (pre-V6) leaf chain
@@ -365,18 +377,9 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
         height: u64,
     ) -> anyhow::Result<Leaf2> {
         // Fetch the leaf chain. For new protocol heights this is a leaf range
-        // `[height..=cert2_height]`
+        // `[height..=cert2_height]`, which a peer may cut to fit one message;
         // for legacy-protocol heights it's a 3-chain.
-        let leaf_chain = self
-            .fetch(retry, |client| async move {
-                let chain = client
-                    .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
-                    .send()
-                    .await?;
-                anyhow::Ok(chain)
-            })
-            .await
-            .with_context(|| format!("failed to fetch leaf chain at height {height}"))?;
+        let leaf_chain = self.fetch_leaf_chain(retry, height).await?;
 
         let first = leaf_chain
             .first()
@@ -403,11 +406,16 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 .await
                 .with_context(|| format!("failed to fetch cert2 for height {cert2_height}"))?;
 
-            verify_new_protocol_leaf_chain(leaf_chain, &coordinator, height, &upgrade_lock, cert2)
-                .await
-                .with_context(|| {
-                    format!("failed to verify leaf chain with cert2 at height {height}")
-                })
+            verify_new_protocol_leaf_chain_parts(
+                leaf_chain,
+                &coordinator,
+                height,
+                &upgrade_lock,
+                cert2,
+                |from| self.fetch_leaf_chain(retry, from),
+            )
+            .await
+            .with_context(|| format!("failed to verify leaf chain with cert2 at height {height}"))
         } else {
             verify_legacy_leaf_chain(leaf_chain, &coordinator, height).await
         }

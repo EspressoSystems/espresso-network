@@ -20,6 +20,7 @@ use espresso_types::{
 };
 use futures::future::Future;
 use hotshot_metrics::Metrics;
+use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
     Resolvable,
     availability::LeafId,
@@ -843,6 +844,133 @@ where
     }
 }
 
+/// The most bytes of leaves in one leaf chain response: one network message, less room for the
+/// message envelope.
+pub(crate) const LEAF_CHAIN_RESPONSE_BYTES: usize = MIN_MESSAGE_LIMIT.get() - 64 * 1024;
+
+/// The leaf chain for `height` in `storage`, cut to fit in `max_bytes` of bincode-encoded leaves.
+///
+/// For a new-protocol leaf this is the leaves from `height` up to the leaf the earliest
+/// `Certificate2` at or above `height` finalizes. When they do not fit, the run is cut and the
+/// finalizing leaf still ends it. The leaf at `height` and the finalizing leaf are always
+/// returned. A legacy leaf gets the 3-chain that decides it.
+pub(crate) async fn leaf_chain_within(
+    storage: &SqlStorage,
+    height: u64,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let mut tx = storage
+        .read()
+        .await
+        .context(format!("opening transaction to fetch leaf at {height}"))?;
+    let leaf = load_leaf(&mut tx, height)
+        .await
+        .context(format!("leaf {height} not available"))?;
+    if leaf.block_header().version() >= NEW_PROTOCOL_VERSION {
+        new_protocol_leaf_chain(&mut tx, leaf, max_bytes).await
+    } else {
+        legacy_leaf_chain(&mut tx, leaf).await
+    }
+}
+
+/// The leaves from `leaf` up to the leaf the earliest `Certificate2` at or above it finalizes,
+/// cut to fit in `max_bytes`. A cut run still ends with the finalizing leaf, so the requester
+/// learns where the chain ends and asks again from the first missing height.
+async fn new_protocol_leaf_chain<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    leaf: Leaf2,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let height = leaf.height();
+    let cert2: espresso_types::Certificate2<SeqTypes> =
+        tx.load_earliest_cert2(height).await?.context(format!(
+            "no cert2 available for new-protocol leaf at {height}"
+        ))?;
+    let final_height = cert2.data.block_number;
+    if final_height <= height {
+        return Ok(vec![leaf]);
+    }
+    let final_leaf = load_leaf(tx, final_height)
+        .await
+        .context(format!("finalizing leaf {final_height} not available"))?;
+
+    let mut room = max_bytes
+        .saturating_sub(encoded_size(&leaf)?)
+        .saturating_sub(encoded_size(&final_leaf)?);
+    let mut leaves = vec![leaf];
+    for h in height + 1..final_height {
+        // A leaf this node lacks ends the run, and the requester asks for the rest from there.
+        let Ok(next) = load_leaf(tx, h).await else {
+            break;
+        };
+        let Some(left) = room.checked_sub(encoded_size(&next)?) else {
+            break;
+        };
+        room = left;
+        leaves.push(next);
+    }
+    leaves.push(final_leaf);
+    Ok(leaves)
+}
+
+/// The 3-chain that decides the legacy `leaf`.
+async fn legacy_leaf_chain<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    leaf: Leaf2,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let mut h = leaf.height() + 1;
+    let mut last_leaf = leaf;
+    let mut chain = vec![last_leaf.clone()];
+
+    loop {
+        let lqd = tx.get_leaf((h as usize).into()).await?;
+        let leaf = lqd.leaf();
+
+        if leaf.justify_qc().view_number() == last_leaf.view_number() {
+            chain.push(leaf.clone());
+        } else {
+            h += 1;
+            continue;
+        }
+
+        // just one away from deciding
+        if leaf.view_number() == last_leaf.view_number() + 1 {
+            last_leaf = leaf.clone();
+            h += 1;
+            break;
+        }
+        h += 1;
+        last_leaf = leaf.clone();
+    }
+
+    loop {
+        let lqd = tx.get_leaf((h as usize).into()).await?;
+        let leaf = lqd.leaf();
+        if leaf.justify_qc().view_number() == last_leaf.view_number() {
+            chain.push(leaf.clone());
+            break;
+        }
+        h += 1;
+    }
+
+    Ok(chain)
+}
+
+async fn load_leaf<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    height: u64,
+) -> anyhow::Result<Leaf2> {
+    let leaf = tx
+        .get_leaf(LeafId::<SeqTypes>::from(height as usize))
+        .await?;
+    Ok(leaf.leaf().clone())
+}
+
+/// The size of `leaf` in a request-response message, which encodes it with bincode.
+fn encoded_size(leaf: &Leaf2) -> anyhow::Result<usize> {
+    Ok(usize::try_from(bincode::serialized_size(leaf)?)?)
+}
+
 impl CatchupStorage for SqlStorage {
     async fn get_reward_accounts_v1(
         &self,
@@ -1045,72 +1173,7 @@ impl CatchupStorage for SqlStorage {
     }
 
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        let mut tx = self
-            .read()
-            .await
-            .context(format!("opening transaction to fetch leaf at {height}"))?;
-        let leaf: Leaf2 = tx
-            .get_leaf((height as usize).into())
-            .await
-            .context(format!("leaf {height} not available"))?
-            .leaf()
-            .clone();
-
-        // New protocol: cert2 alone proves finality. Return the leaf range up to the finalizing
-        // cert2's height.
-        if leaf.block_header().version() >= NEW_PROTOCOL_VERSION {
-            let cert2: espresso_types::Certificate2<SeqTypes> =
-                tx.load_earliest_cert2(height).await?.context(format!(
-                    "no cert2 available for new-protocol leaf at {height}"
-                ))?;
-            let cert2_height = cert2.data.block_number;
-            let mut leaves = vec![leaf];
-            if height < cert2_height {
-                let descendants = tx
-                    .get_leaf_range((height as usize + 1)..=cert2_height as usize)
-                    .await?;
-                leaves.extend(descendants.into_iter().flatten().map(|l| l.leaf().clone()));
-            }
-            return Ok(leaves);
-        }
-
-        // Legacy protocol: build a 3-chain that decides `height`.
-        let mut last_leaf = leaf;
-        let mut chain = vec![last_leaf.clone()];
-        let mut h = height + 1;
-
-        loop {
-            let lqd = tx.get_leaf((h as usize).into()).await?;
-            let leaf = lqd.leaf();
-
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-            } else {
-                h += 1;
-                continue;
-            }
-
-            // just one away from deciding
-            if leaf.view_number() == last_leaf.view_number() + 1 {
-                last_leaf = leaf.clone();
-                h += 1;
-                break;
-            }
-            h += 1;
-            last_leaf = leaf.clone();
-        }
-
-        loop {
-            let lqd = tx.get_leaf((h as usize).into()).await?;
-            let leaf = lqd.leaf();
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-                break;
-            }
-            h += 1;
-        }
-
-        Ok(chain)
+        leaf_chain_within(self, height, LEAF_CHAIN_RESPONSE_BYTES).await
     }
 
     async fn load_cert2(
