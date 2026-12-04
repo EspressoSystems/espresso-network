@@ -106,9 +106,7 @@ mod tests {
     use alloy::primitives::U256;
     use espresso_types::{EpochCommittees, v0_3::Fetcher};
     use hotshot_example_types::storage_types::TestStorage;
-    use hotshot_types::{
-        PeerConfig, ValidatorConfig, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-    };
+    use hotshot_types::{PeerConfig, ValidatorConfig, traits::signature_key::SignatureKey};
 
     use super::*;
 
@@ -120,7 +118,7 @@ mod tests {
     const STAKERS: u64 = 4;
 
     fn key(i: u64) -> PubKey {
-        BLSPubKey::generated_from_seed_indexed([0; 32], i).0
+        PubKey::generated_from_seed_indexed([0; 32], i).0
     }
 
     #[test]

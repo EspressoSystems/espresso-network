@@ -609,7 +609,7 @@ mod test {
 
         let keys = serde_json::to_value(NodePublicKeys {
             eth_account: Some(account),
-            consensus_key,
+            consensus_key: consensus_key.into(),
             state_ver_key,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr),

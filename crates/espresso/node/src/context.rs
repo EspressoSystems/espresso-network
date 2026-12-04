@@ -1056,13 +1056,13 @@ impl Drop for TaskList {
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+    use hotshot_types::traits::signature_key::SignatureKey;
     use rstest::rstest;
 
     use super::*;
 
     fn key(i: u64) -> PubKey {
-        BLSPubKey::generated_from_seed_indexed([0; 32], i).0
+        PubKey::generated_from_seed_indexed([0; 32], i).0
     }
 
     fn x25519_key() -> Option<x25519::PublicKey> {

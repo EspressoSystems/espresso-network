@@ -127,12 +127,13 @@ impl NodeIdentity {
 
 #[cfg(test)]
 pub mod tests {
-    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+    use espresso_types::PubKey;
+    use hotshot_types::traits::signature_key::SignatureKey;
 
     use super::{LocationDetails, NodeIdentity};
 
     pub fn create_test_node(index: u64) -> NodeIdentity {
-        let (pub_key, _) = BLSPubKey::generated_from_seed_indexed([0; 32], index);
+        let (pub_key, _) = PubKey::generated_from_seed_indexed([0; 32], index);
 
         NodeIdentity::new(
             pub_key,
@@ -188,7 +189,7 @@ pub mod tests {
 
         assert_eq!(
             public_key,
-            &BLSPubKey::generated_from_seed_indexed([0; 32], 1).0
+            &PubKey::generated_from_seed_indexed([0; 32], 1).0
         );
     }
 

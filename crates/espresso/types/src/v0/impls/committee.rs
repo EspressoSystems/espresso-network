@@ -1945,7 +1945,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             _epoch: EpochNumber,
-            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1955,7 +1955,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }
@@ -2996,7 +2996,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             _epoch: EpochNumber,
-            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -3006,7 +3006,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }
@@ -3024,7 +3024,7 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(*stored.stake_table_key());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
@@ -3104,7 +3104,7 @@ mod tests {
         let first_epoch = EpochNumber::new(5);
         let epoch = first_epoch + 2;
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(*stored.stake_table_key());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
@@ -3298,7 +3298,7 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(*stored.stake_table_key());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let fetcher = fetcher_with_latest_stake(vec![(later, (stored_table, None), None)]);
@@ -3954,7 +3954,7 @@ mod tests {
         EpochRoot(u64),
         AllValidators(
             u64,
-            IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ),
         Stake(u64, Option<RewardAmount>, Option<StakeTableHash>),
     }
@@ -4060,7 +4060,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             epoch: EpochNumber,
-            all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             self.writes
                 .lock()
@@ -4073,7 +4073,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }

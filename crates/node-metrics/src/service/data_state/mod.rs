@@ -834,7 +834,7 @@ mod tests {
 
     use async_lock::RwLock;
     use espresso_types::{
-        BlockMerkleTree, FeeMerkleTree, NodeState, ValidatedState,
+        BlockMerkleTree, FeeMerkleTree, NodeState, PubKey, ValidatedState,
         v0_3::{ChainConfig, RewardMerkleTreeV1},
         v0_4::RewardMerkleTreeV2,
     };
@@ -844,9 +844,7 @@ mod tests {
         availability::{BlockQueryData, Leaf1QueryData},
         testing::mocks::MOCK_UPGRADE,
     };
-    use hotshot_types::{
-        data::Leaf2, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-    };
+    use hotshot_types::{data::Leaf2, traits::signature_key::SignatureKey};
     use tokio::time::timeout;
     use url::Url;
 
@@ -994,7 +992,7 @@ mod tests {
         }
 
         // Send a node update to the Stream
-        let public_key_1 = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+        let public_key_1 = PubKey::generated_from_seed_indexed([0; 32], 0).0;
         let node_identity_1 = NodeIdentity::from_public_key(public_key_1);
 
         let mut node_identity_sender_1 = node_identity_sender_1;
@@ -1071,7 +1069,7 @@ mod tests {
         // If we send a new node identity, it should result in a new node
         // identity
 
-        let public_key_2 = BLSPubKey::generated_from_seed_indexed([0; 32], 1).0;
+        let public_key_2 = PubKey::generated_from_seed_indexed([0; 32], 1).0;
         let node_identity_2 = NodeIdentity::from_public_key(public_key_2);
 
         assert_eq!(

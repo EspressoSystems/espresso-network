@@ -5488,7 +5488,7 @@ mod test {
     /// `distributed_before` is the chain's total before this block, as the parent header has it.
     fn pay_block_reward(
         balances: &mut HashMap<Address, U256>,
-        leader: &AuthenticatedValidator<PubKey>,
+        leader: &AuthenticatedValidator<BLSPubKey>,
         block_reward: RewardAmount,
         distributed_before: RewardAmount,
     ) -> anyhow::Result<()> {
@@ -14657,7 +14657,7 @@ mod test {
             Client::new(format!("http://localhost:{api_port}").parse().unwrap());
 
         let err = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/1001")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/1001")
             .header("Accept", "application/json")
             .send()
             .await
@@ -14675,14 +14675,14 @@ mod test {
         // Verify that there are no validators for epoch # 1 and epoch # 2
         {
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/100")
                 .send()
                 .await
                 .unwrap()
                 .is_empty();
 
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/2/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/2/0/100")
                 .send()
                 .await
                 .unwrap()
@@ -14691,7 +14691,7 @@ mod test {
 
         // Get the epoch # 3 validators
         let validators = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/3/0/100")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/3/0/100")
             .send()
             .await
             .expect("validators");

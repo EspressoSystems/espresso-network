@@ -2734,7 +2734,7 @@ mod test {
         let (payload_commitment, shares) =
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -2869,7 +2869,7 @@ mod test {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: data_view,

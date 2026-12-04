@@ -1652,7 +1652,7 @@ mod test {
     /// Make a stake table state with all fields populated.
     fn random_stake_table() -> StakeTableState {
         let validator = random_validator();
-        let candidate: RegisteredValidator<PubKey> = validator.clone().into();
+        let candidate: RegisteredValidator<BLSPubKey> = validator.clone().into();
         let x25519_key =
             x25519::PublicKey::try_from(rand::random::<[u8; 32]>().as_slice()).unwrap();
         let candidate_bls = candidate
@@ -1676,7 +1676,7 @@ mod test {
     /// Create a new stake table state which is a possible successor to the given state.
     fn chain_stake_table(state: &StakeTableState) -> StakeTableState {
         let new_validator = random_validator();
-        let new_candidate: RegisteredValidator<PubKey> = new_validator.clone().into();
+        let new_candidate: RegisteredValidator<BLSPubKey> = new_validator.clone().into();
         let new_candidate_bls = new_candidate
             .stake_table_key
             .expect("random_validator returns authenticated validator");

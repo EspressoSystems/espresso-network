@@ -13,13 +13,12 @@
 use std::num::NonZeroU64;
 
 use alloy::primitives::U256;
-use espresso_types::{EpochCommittees, SeqTypes, v0_3::Fetcher};
+use espresso_types::{EpochCommittees, PubKey, SeqTypes, v0_3::Fetcher};
 use hotshot_example_types::storage_types::TestStorage;
 use hotshot_types::{
     PeerConfig, ValidatorConfig,
     data::EpochNumber,
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
-    signature_key::BLSPubKey,
     traits::{
         election::Membership,
         signature_key::{SchemeId, SignatureKey},
@@ -99,7 +98,7 @@ async fn epoch_with_empty_stake_tables_signs_with_bls() {
 fn assert_scheme_of_the_keys(label: &str, membership: &EpochMembership<SeqTypes>) {
     let scheme = membership.signature_scheme();
     for peer in membership.stake_table().chain(membership.da_stake_table()) {
-        let key = BLSPubKey::public_key(&peer.stake_table_entry);
+        let key = PubKey::public_key(&peer.stake_table_entry);
         assert_eq!(scheme, key.scheme(), "{label}: key {key}");
     }
 }
