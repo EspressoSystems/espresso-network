@@ -3523,10 +3523,11 @@ async fn test_restart_holds_anchor_under_its_own_commitment() {
 }
 
 /// Certificates re-delivered after a restart for views this node already
-/// acted in must not re-record the view's Vote action or re-cast its phase-2
-/// vote once the Cert2 is known; a late Cert2 must still *decide* the view.
+/// acted in must not re-record the view's Vote action. A late Cert2 must still
+/// *decide* the view, and does not excuse the phase-2 vote: it is re-cast as it
+/// is without the Cert2, since the peers may still be waiting on it.
 #[tokio::test]
-async fn test_no_revote2_for_restart_barred_views() {
+async fn test_revote2_for_restart_barred_views_despite_cert2() {
     let test_data = TestData::new(4).await;
     // Decided up to view 2 (the anchor) and voted in view 3 before going down.
     let anchor = &test_data.views[1];
@@ -3553,9 +3554,18 @@ async fn test_no_revote2_for_restart_barred_views() {
         any(harness.outputs(), |o| decides_view(o, *voted.view_number)),
         "a late cert2 must still decide the undecided barred view"
     );
-    assert!(
-        !any(harness.outputs(), is_vote2),
-        "must not re-cast a phase-2 vote in a view acted in before the restart"
+    assert_eq!(
+        count_matching(harness.outputs(), |o| is_vote2_for_view(
+            o,
+            *voted.view_number
+        )),
+        1,
+        "the phase-2 vote of the undecided barred view is re-cast despite its cert2"
+    );
+    assert_eq!(
+        count_matching(harness.outputs(), is_vote2),
+        1,
+        "no phase-2 vote at the anchor, which is at the decide floor"
     );
     assert_eq!(
         count_matching(harness.outputs(), is_record_action),
