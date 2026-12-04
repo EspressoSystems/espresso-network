@@ -22,6 +22,7 @@ mod sign_sites;
 mod signature_scheme;
 mod signer;
 mod signer_id;
+mod signer_scheme;
 mod stake_table_changes;
 mod state;
 mod storage;

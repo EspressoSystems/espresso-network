@@ -270,7 +270,11 @@ mod tests {
         simple_vote::{
             NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
         },
-        traits::{EncodeBytes, block_contents::BlockHeader, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            block_contents::BlockHeader,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::{
             avidm::{AvidMScheme, init_avidm_param},
@@ -776,7 +780,7 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -848,8 +852,9 @@ mod tests {
             Some(vid_share3.clone())
         );
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
 
         let da_proposal_inner = DaProposal2::<SeqTypes> {
             encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1392,8 +1397,9 @@ mod tests {
             QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
                 .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1610,8 +1616,9 @@ mod tests {
             QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
                 .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -2091,17 +2098,21 @@ mod tests {
                 state_cert: None,
             },
         };
-        let quorum_proposal_signature =
-            BLSPubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                .expect("Failed to sign quorum proposal");
+        let quorum_proposal_signature = BLSPubKey::sign(
+            &privkey,
+            &bincode::serialize(&quorum_proposal).unwrap(),
+            SchemeId::Bls,
+        )
+        .expect("Failed to sign quorum proposal");
         let quorum_proposal = Proposal {
             data: quorum_proposal,
             signature: quorum_proposal_signature,
             _pd: Default::default(),
         };
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc,
@@ -3270,7 +3281,7 @@ mod tests {
                 epoch: Some(EpochNumber::new(0)),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             },
-            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc).unwrap(),
+            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls).unwrap(),
             _pd: Default::default(),
         };
         let vid_commitment = vid_commitment(

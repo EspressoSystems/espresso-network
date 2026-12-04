@@ -37,7 +37,7 @@ use crate::{
         BlockPayload,
         block_contents::EncodeBytes,
         node_implementation::NodeType,
-        signature_key::{SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     vid::{
         advz::{ADVZCommitment, ADVZCommon, ADVZScheme, ADVZShare, advz_scheme},
@@ -96,13 +96,15 @@ impl<TYPES: NodeType> HasViewNumber for ADVZDisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> ADVZDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal`
+    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
+    /// epoch whose stake table holds keys of another scheme must be signed
+    /// through a [`Signer`](crate::signer::Signer) instead.
     pub fn to_proposal(
         self,
         private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
     ) -> Option<Proposal<TYPES, Self>> {
         let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref())
+            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
         else {
             tracing::error!("VID: failed to sign dispersal share payload");
             return None;
@@ -240,13 +242,15 @@ impl<TYPES: NodeType> HasViewNumber for AvidMDisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> AvidMDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal`
+    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
+    /// epoch whose stake table holds keys of another scheme must be signed
+    /// through a [`Signer`](crate::signer::Signer) instead.
     pub fn to_proposal(
         self,
         private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
     ) -> Option<Proposal<TYPES, Self>> {
         let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref())
+            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
         else {
             tracing::error!("VID: failed to sign dispersal share payload");
             return None;
@@ -515,13 +519,15 @@ impl<TYPES: NodeType> HasViewNumber for AvidmGf2DisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> AvidmGf2DisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal`
+    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
+    /// epoch whose stake table holds keys of another scheme must be signed
+    /// through a [`Signer`](crate::signer::Signer) instead.
     pub fn to_proposal(
         self,
         private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
     ) -> Option<Proposal<TYPES, Self>> {
         let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref())
+            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
         else {
             tracing::error!("VID: failed to sign dispersal share payload");
             return None;

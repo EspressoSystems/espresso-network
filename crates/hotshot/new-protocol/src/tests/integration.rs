@@ -12,7 +12,7 @@ use hotshot_types::{
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
     x25519::Keypair,
 };
@@ -531,8 +531,9 @@ fn view_one_proposal_on_forged_genesis_parent(
         .expect("view 1 has a leader");
     let keys = super::common::utils::key_map_with_num_nodes(10);
     let leaf: hotshot_types::data::Leaf2<TestTypes> = proposal.clone().into();
-    let signature = <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref())
-        .expect("sign the proposal");
+    let signature =
+        <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref(), SchemeId::Bls)
+            .expect("sign the proposal");
     Message {
         sender: leader,
         message_type: MessageType::Consensus(ConsensusMessage::Proposal(
