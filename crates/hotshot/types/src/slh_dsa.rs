@@ -228,12 +228,14 @@ impl<P: ParameterSet> ToFieldsLightClientCompat for PublicKey<P> {
     /// As many as a BLS key gives, so a stake table entry keeps its shape.
     const SIZE: usize = 3;
 
-    /// A digest of the key, and two zeros.
+    /// A digest of the parameter set's name and the key, and two zeros.
     ///
-    /// The digest is cut to 31 bytes, which fit the field without reduction.
+    /// Sets share key lengths, so the name is what gives the same bytes under two sets different
+    /// fields. The digest is cut to 31 bytes, which fit the field without reduction.
     fn to_fields(&self) -> Vec<CircuitField> {
         let digest = Sha256::new()
             .chain_update(b"SLH-DSA light client key")
+            .chain_update(P::NAME.to_bytes())
             .chain_update(self.as_bytes())
             .finalize();
         vec![
@@ -627,7 +629,12 @@ mod tests {
     fn light_client_fields_are_a_key_digest_and_two_zeros<P: ParameterSet>() {
         let key = PublicKey::<P>::try_from(vec![7; P::PUBLIC_KEY_LEN].as_slice()).unwrap();
         let other = PublicKey::<P>::try_from(vec![8; P::PUBLIC_KEY_LEN].as_slice()).unwrap();
-        let preimage = [b"SLH-DSA light client key", key.as_bytes()].concat();
+        let preimage = [
+            b"SLH-DSA light client key",
+            P::NAME.to_bytes(),
+            key.as_bytes(),
+        ]
+        .concat();
         let digest = Sha256::digest(preimage);
 
         let fields = key.to_fields();
@@ -643,15 +650,25 @@ mod tests {
 
     /// The fields of a stake table entry feed the light client's stake table commitment, so the
     /// first is pinned for a fixed key. The number is the first 31 bytes, read little-endian, of
-    /// what `sha256sum` gives for the label followed by the key.
+    /// what `sha256sum` gives for the label, the set's name and the key.
     #[test]
     fn light_client_fields_are_pinned() {
         let key = SlhDsaPubKey::try_from([7; 32].as_slice()).unwrap();
 
         assert_eq!(
             key.to_fields()[0].to_string(),
-            "210078032503972291749094816107336942601597726403309966920291009030371228040"
+            "114618365196066709374487002270407254093545214706446979885817937884563292666"
         );
+    }
+
+    /// The same bytes are a key of SHA2-128f and of SHAKE-128f.
+    #[test]
+    fn light_client_fields_name_the_parameter_set() {
+        let sha2 = PublicKey::<Sha2_128f>::try_from([7; 32].as_slice()).unwrap();
+        let shake = PublicKey::<Shake128f>::try_from([7; 32].as_slice()).unwrap();
+
+        assert_eq!(sha2.as_bytes(), shake.as_bytes());
+        assert_ne!(sha2.to_fields(), shake.to_fields());
     }
 
     /// SHA2-128s and SHAKE-128s keys and signatures have the same lengths, as do the other
