@@ -711,4 +711,446 @@ mod test {
             "{err:#}"
         );
     }
+
+    type Part = anyhow::Result<Vec<Leaf2<TestTypes>>>;
+
+    /// The epoch of the block at `height`.
+    fn epoch_of(height: u64) -> u64 {
+        height.div_ceil(EPOCH_HEIGHT)
+    }
+
+    /// `quorum1` for epoch 1, `quorum2` for epoch 2.
+    fn quorum_of<'a>(epoch: u64, quorum1: &'a Quorum, quorum2: &'a Quorum) -> &'a Quorum {
+        match epoch {
+            1 => quorum1,
+            2 => quorum2,
+            _ => panic!("no quorum for epoch {epoch}"),
+        }
+    }
+
+    /// A valid chain of new-protocol leaves at `heights`, each at the view of its height, and a
+    /// cert2 finalizing its last leaf. Each leaf's justify QC certifies the leaf below it, and the
+    /// first leaf's certifies `parent`. Every QC and the cert2 are signed by the quorum of the
+    /// epoch of the block they certify: `quorum1` in epoch 1, `quorum2` in epoch 2.
+    fn cert2_chain(
+        heights: std::ops::RangeInclusive<u64>,
+        parent: Commitment<Leaf2<TestTypes>>,
+        quorum1: &Quorum,
+        quorum2: &Quorum,
+        upgrade_lock: &UpgradeLock<TestTypes>,
+    ) -> (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>) {
+        let mut parent = parent;
+        let mut chain = vec![];
+        for height in heights {
+            let parent_height = height - 1;
+            let parent_epoch = epoch_of(parent_height);
+            let justify_qc = signed_qc(
+                QuorumData2 {
+                    leaf_commit: parent,
+                    epoch: Some(EpochNumber::new(parent_epoch)),
+                    block_number: Some(parent_height),
+                },
+                parent_height,
+                quorum_of(parent_epoch, quorum1, quorum2),
+                upgrade_lock,
+            );
+            let leaf = make_leaf(
+                height,
+                height,
+                epoch_of(height),
+                justify_qc,
+                NEW_PROTOCOL_VERSION,
+            );
+            parent = Committable::commit(&leaf);
+            chain.push(leaf);
+        }
+        let last = chain.last().unwrap();
+        let epoch = epoch_of(last.height());
+        let cert2 = signed_cert2(
+            Vote2Data {
+                leaf_commit: Committable::commit(last),
+                epoch: EpochNumber::new(epoch),
+                block_number: last.height(),
+            },
+            last.height(),
+            quorum_of(epoch, quorum1, quorum2),
+            upgrade_lock,
+        );
+        (chain, cert2)
+    }
+
+    /// A [`cert2_chain`] whose first leaf certifies a fixed parent.
+    fn valid_chain(
+        heights: std::ops::RangeInclusive<u64>,
+        quorum1: &Quorum,
+        quorum2: &Quorum,
+        upgrade_lock: &UpgradeLock<TestTypes>,
+    ) -> (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>) {
+        cert2_chain(
+            heights,
+            Commitment::from_raw([9; 32]),
+            quorum1,
+            quorum2,
+            upgrade_lock,
+        )
+    }
+
+    /// The leaves of `chain` at `heights`, in that order.
+    fn leaves_at(
+        chain: &[Leaf2<TestTypes>],
+        heights: impl IntoIterator<Item = u64>,
+    ) -> Vec<Leaf2<TestTypes>> {
+        heights
+            .into_iter()
+            .map(|height| {
+                chain
+                    .iter()
+                    .find(|leaf| leaf.height() == height)
+                    .unwrap_or_else(|| panic!("no leaf at height {height}"))
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// A responder's cut response from `from` that fits `per_part` leaves below the last leaf of
+    /// `chain`: those leaves, then the last leaf.
+    fn cut_part(chain: &[Leaf2<TestTypes>], from: u64, per_part: usize) -> Vec<Leaf2<TestTypes>> {
+        let (final_leaf, run) = chain.split_last().unwrap();
+        let mut part: Vec<_> = run
+            .iter()
+            .filter(|leaf| leaf.height() >= from)
+            .take(per_part)
+            .cloned()
+            .collect();
+        part.push(final_leaf.clone());
+        part
+    }
+
+    /// A `fetch_part` that answers with `serve` and records each height it is asked for.
+    fn recording<'a>(
+        calls: &'a mut Vec<u64>,
+        mut serve: impl FnMut(u64) -> Part + 'a,
+    ) -> impl FnMut(u64) -> std::future::Ready<Part> + 'a {
+        move |from| {
+            calls.push(from);
+            std::future::ready(serve(from))
+        }
+    }
+
+    fn upgrade_lock() -> UpgradeLock<TestTypes> {
+        UpgradeLock::<TestTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION))
+    }
+
+    /// A first part with consecutive heights is the whole chain: it is verified as it is and no
+    /// part is fetched. A single leaf is a whole chain too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_whole_chain() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            chain.clone(),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2.clone(),
+            recording(&mut calls, |from| {
+                Err(anyhow!("asked for a part from {from}"))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(calls, Vec::<u64>::new());
+
+        let final_leaf = leaves_at(&chain, [9]);
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            final_leaf.clone(),
+            &coordinator,
+            9,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| {
+                Err(anyhow!("asked for a part from {from}"))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Committable::commit(&leaf),
+            Committable::commit(&final_leaf[0])
+        );
+        assert_eq!(calls, Vec::<u64>::new());
+    }
+
+    /// A first part `[h, final]` is completed by asking for the chain from each missing height;
+    /// here every part holds two leaves and the final leaf.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_two_leaves_per_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| Ok(cut_part(&chain, from, 2))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(calls, [3, 5, 7]);
+    }
+
+    /// A first part `[h, h + 1, final]` is completed one leaf per part.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_one_leaf_per_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 3, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| Ok(cut_part(&chain, from, 1))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(calls, [4, 5, 6, 7, 8]);
+    }
+
+    /// Other responders may hold an earlier cert2, so their parts end at a lower finalizing leaf:
+    /// a whole chain without the final leaf, or a cut chain ending with another leaf. The leaves
+    /// that continue the chain are still used.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_end_at_lower_leaf() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| match from {
+                // A whole chain up to a cert2 at 5.
+                3 => Ok(leaves_at(&chain, [3, 4, 5])),
+                // A cut chain up to a cert2 at 8.
+                6 => Ok(leaves_at(&chain, [6, 8])),
+                // A whole chain up to a cert2 at 8.
+                7 => Ok(leaves_at(&chain, [7, 8])),
+                _ => Err(anyhow!("unexpected request for the chain from {from}")),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(calls, [3, 6, 7]);
+    }
+
+    /// For a cut chain, a cert2 that does not finalize the final leaf is rejected before any part
+    /// is fetched: one for another leaf, and one signed by the wrong quorum.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_bad_cert2_fetches_nothing() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let leaf8 = &leaves_at(&chain, [8])[0];
+        let other_leaf = signed_cert2(
+            Vote2Data {
+                leaf_commit: Committable::commit(leaf8),
+                epoch: EpochNumber::new(1),
+                block_number: 8,
+            },
+            8,
+            &quorum1,
+            &upgrade_lock,
+        );
+        let leaf9 = &leaves_at(&chain, [9])[0];
+        let wrong_quorum = signed_cert2(
+            Vote2Data {
+                leaf_commit: Committable::commit(leaf9),
+                epoch: EpochNumber::new(1),
+                block_number: 9,
+            },
+            9,
+            &quorum2,
+            &upgrade_lock,
+        );
+
+        for cert2 in [other_leaf, wrong_quorum] {
+            let mut calls = vec![];
+            verify_new_protocol_leaf_chain_parts(
+                leaves_at(&chain, [2, 9]),
+                &coordinator,
+                2,
+                &upgrade_lock,
+                cert2,
+                recording(&mut calls, |from| Ok(cut_part(&chain, from, 2))),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(calls, Vec::<u64>::new());
+        }
+    }
+
+    /// A part that does not start at the height asked for adds nothing, so it is an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_part_starts_elsewhere() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| Ok(cut_part(&chain, from + 1, 2))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, [3]);
+    }
+
+    /// An empty part adds nothing, so it is an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_empty_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |_| Ok(vec![])),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, [3]);
+    }
+
+    /// A part with a validly signed leaf from another chain at the height asked for does not link
+    /// to the leaves around it, so the assembled chain is rejected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_forged_leaf() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let (forged_chain, _) = cert2_chain(
+            2..=9,
+            Commitment::from_raw([8; 32]),
+            &quorum1,
+            &quorum2,
+            &upgrade_lock,
+        );
+        let forged = &leaves_at(&forged_chain, [5])[0];
+        assert_ne!(
+            Committable::commit(forged),
+            Committable::commit(&leaves_at(&chain, [5])[0])
+        );
+
+        let mut calls = vec![];
+        verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| {
+                let mut part = cut_part(&chain, from, 1);
+                if from == 5 {
+                    part[0] = forged.clone();
+                }
+                Ok(part)
+            }),
+        )
+        .await
+        .unwrap_err();
+    }
+
+    /// An error fetching a part is returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_fetch_error() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let err = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |_| Err(anyhow!("peer unavailable"))),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("peer unavailable"), "{err:#}");
+    }
+
+    /// A cut chain whose parts cross from epoch 1 into epoch 2: each QC is checked against the
+    /// quorum of the epoch of the block it certifies, and the cert2 against epoch 2's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_across_epoch_boundary() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(7..=14, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [7, 14]),
+            &coordinator,
+            7,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| Ok(cut_part(&chain, from, 2))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(calls, [8, 10, 12]);
+    }
 }
