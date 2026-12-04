@@ -479,7 +479,7 @@ mod tests {
 
         assert!(BLSPubKey::assemble(&no_threshold, &BTreeMap::new()).is_err());
 
-        let signature = BLSPubKey::sign(&keys[0], &MSG).unwrap();
+        let signature = BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap();
         let empty = (signature, bitvec![0; entries.len()]);
         assert!(BLSPubKey::check(&no_threshold, &MSG, &empty).is_err());
     }
