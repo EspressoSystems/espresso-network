@@ -54,11 +54,12 @@ impl SignatureKey for ConsensusPubKey {
 
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         match (self, signature) {
-            (Self::Bls(key), _) => key.validate(signature, data),
+            (Self::Bls(key), ConsensusSignature::Bls(_)) => key.validate(signature, data),
             (Self::SlhDsa(key), ConsensusSignature::SlhDsa(signature)) => {
                 key.verify(data, signature).is_ok()
             },
-            (Self::SlhDsa(_), ConsensusSignature::Bls(_)) => false,
+            (Self::Bls(_), ConsensusSignature::SlhDsa(_))
+            | (Self::SlhDsa(_), ConsensusSignature::Bls(_)) => false,
         }
     }
 
