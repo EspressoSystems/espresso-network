@@ -12,12 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use data_source::DataSource;
 use derive_more::derive::Deref;
 use hotshot_types::traits::signature_key::SignatureKey;
 use message::{Message, MessageFrame, RequestMessage, ResponseMessage};
-use network::{Bytes, Receiver, Sender};
+use network::{Bytes, Received, Receiver, Sender};
 use parking_lot::RwLock;
 use rand::seq::SliceRandom;
 use recipient_source::RecipientSource;
@@ -120,7 +120,7 @@ pub struct RequestResponseConfig {
 #[derive(Deref)]
 pub struct RequestResponse<
     S: Sender<K>,
-    R: Receiver,
+    R: Receiver<K>,
     Req: Request,
     RS: RecipientSource<Req, K>,
     DS: DataSource<Req>,
@@ -137,7 +137,7 @@ pub struct RequestResponse<
 /// `Deref` will cause an issue where it tries to clone the inner field instead
 impl<
     S: Sender<K>,
-    R: Receiver,
+    R: Receiver<K>,
     Req: Request,
     RS: RecipientSource<Req, K>,
     DS: DataSource<Req>,
@@ -154,7 +154,7 @@ impl<
 
 impl<
     S: Sender<K>,
-    R: Receiver,
+    R: Receiver<K>,
     Req: Request,
     RS: RecipientSource<Req, K>,
     DS: DataSource<Req>,
@@ -204,7 +204,7 @@ impl<
 /// The inner implementation for the request-response protocol
 pub struct RequestResponseInner<
     S: Sender<K>,
-    R: Receiver,
+    R: Receiver<K>,
     Req: Request,
     RS: RecipientSource<Req, K>,
     DS: DataSource<Req>,
@@ -227,7 +227,7 @@ pub struct RequestResponseInner<
 }
 impl<
     S: Sender<K>,
-    R: Receiver,
+    R: Receiver<K>,
     Req: Request,
     RS: RecipientSource<Req, K>,
     DS: DataSource<Req>,
@@ -468,12 +468,20 @@ impl<
     /// Route a message by its framing, deserializing only what will be acted on
     fn handle_message(
         self: &Arc<Self>,
-        message: &[u8],
+        message: &Received<K>,
         incoming_requests: &mut IncomingRequests<K>,
     ) -> Result<()> {
-        match MessageFrame::parse(message)? {
+        match MessageFrame::parse(&message.bytes)? {
             MessageFrame::Request { body } => {
-                self.handle_request(RequestMessage::from_bytes(body)?, incoming_requests);
+                let request = RequestMessage::from_bytes(body)?;
+                // Before any permit or signature check, so that a request replayed under
+                // another node's key cannot use up that node's allowance
+                ensure!(
+                    message.source_keys.contains(&request.public_key),
+                    "request names key {}, which its sender does not hold",
+                    request.public_key
+                );
+                self.handle_request(request, incoming_requests);
             },
             MessageFrame::Response { request_hash, body } => {
                 self.handle_response(request_hash, body);
