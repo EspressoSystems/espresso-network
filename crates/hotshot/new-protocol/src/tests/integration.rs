@@ -1121,7 +1121,8 @@ async fn proposal_views_before_cert1(network: &mut Cliquenet<TestTypes>) -> Vec<
         let message = timeout(Duration::from_secs(30), network.receive())
             .await
             .expect("a Certificate1 should arrive")
-            .unwrap();
+            .unwrap()
+            .message;
         match message.message_type {
             MessageType::Consensus(ConsensusMessage::Proposal(p)) => views.push(p.view_number()),
             MessageType::Consensus(ConsensusMessage::Certificate1(..)) => {
@@ -2742,7 +2743,8 @@ async fn received_before_marker(
         let message = timeout(Duration::from_secs(30), network.receive())
             .await
             .expect("the marker should arrive")
-            .unwrap();
+            .unwrap()
+            .message;
         if matches!(
             message.message_type,
             MessageType::Consensus(ConsensusMessage::HighQc(_))
