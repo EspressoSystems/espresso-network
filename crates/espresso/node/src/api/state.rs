@@ -1854,7 +1854,7 @@ where
     ) -> anyhow::Result<
         indexmap::IndexMap<
             alloy::primitives::Address,
-            espresso_types::v0_3::AuthenticatedValidator<espresso_types::PubKey>,
+            espresso_types::v0_3::AuthenticatedValidator<hotshot_types::signature_key::BLSPubKey>,
         >,
     > {
         let ds = &*self.data_source;
@@ -1867,8 +1867,9 @@ where
         epoch: u64,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<espresso_types::v0_3::RegisteredValidator<espresso_types::PubKey>>>
-    {
+    ) -> anyhow::Result<
+        Vec<espresso_types::v0_3::RegisteredValidator<hotshot_types::signature_key::BLSPubKey>>,
+    > {
         if limit > 1000 {
             return Err(bad_request("Limit cannot be greater than 1000"));
         }
@@ -4777,13 +4778,14 @@ mod tests {
     use alloy::primitives::{Address, U256};
     use base64::Engine as _;
     use committable::Committable as _;
-    use espresso_types::{PubKey, v0_3::RegisteredValidator};
+    use espresso_types::v0_3::RegisteredValidator;
     use hotshot_query_service::{
         explorer::errors::BadQuery,
         node::{ResourceSyncStatus, SyncStatus, SyncStatusRange},
     };
     use hotshot_types::{
         addr::NetAddr,
+        signature_key::BLSPubKey,
         vid::{
             advz::advz_scheme,
             avidm::{AvidMScheme, init_avidm_param},
@@ -5238,7 +5240,7 @@ mod tests {
             .public_key();
         let stake = U256::from(1_000_000_000_000_000_000u64);
         let p2p_addr = NetAddr::Inet(IpAddr::V6(Ipv6Addr::LOCALHOST), 9977);
-        let registered = RegisteredValidator::<PubKey> {
+        let registered = RegisteredValidator::<BLSPubKey> {
             account: delegator(0xab),
             stake_table_key: None,
             state_ver_key: None,
