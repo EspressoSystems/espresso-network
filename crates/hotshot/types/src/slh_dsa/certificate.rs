@@ -253,9 +253,7 @@ impl<P: ParameterSet> Serialize for Certificate<P> {
 impl<'de, P: ParameterSet> Deserialize<'de> for Certificate<P> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (signatures, signers) = <(TaggedValue, BitVec)>::deserialize(deserializer)?;
-        let bytes = signatures
-            .untagged(Self::TAG)
-            .map_err(|err| D::Error::custom(CertificateError::Tag(err)))?;
+        let bytes = signatures.untagged(Self::TAG).map_err(D::Error::custom)?;
         Self::from_joined(bytes, signers).map_err(D::Error::custom)
     }
 }

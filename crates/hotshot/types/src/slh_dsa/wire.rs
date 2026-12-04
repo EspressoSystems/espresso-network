@@ -20,6 +20,10 @@ pub(super) struct Tagged<'a> {
 }
 
 /// A tagged value as deserialized, before its tag is checked.
+///
+/// The binary form is read in one piece. From a slice, bincode checks the block's length against
+/// the input first. From an `io::Read` it allocates the declared length before reading, as it does
+/// for every `String`, so decode untrusted input from a slice.
 pub(super) enum TaggedValue {
     /// The bytes of a binary `TaggedBase64`.
     Binary(Vec<u8>),
