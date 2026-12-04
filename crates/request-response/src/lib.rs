@@ -660,7 +660,10 @@ mod tests {
     /// A test sender that has a list of all the participants in the network
     #[derive(Clone)]
     pub struct TestSender {
-        network: Arc<HashMap<BLSPubKey, mpsc::Sender<Bytes>>>,
+        network: Arc<HashMap<BLSPubKey, mpsc::Sender<Received<BLSPubKey>>>>,
+        /// The key of the participant that sends through this sender, which its messages
+        /// arrive from
+        key: BLSPubKey,
     }
 
     /// An implementation of the [`Sender`] trait for the [`TestSender`] type
@@ -670,7 +673,10 @@ mod tests {
             self.network
                 .get(&recipient)
                 .ok_or(anyhow::anyhow!("recipient not found"))?
-                .send(Arc::clone(message))
+                .send(Received {
+                    source_keys: vec![self.key],
+                    bytes: Arc::clone(message),
+                })
                 .await
                 .map_err(|_| anyhow::anyhow!("failed to send message"))?;
 
@@ -751,10 +757,15 @@ mod tests {
         }
     }
 
+    /// A participant: its sender, its inbox and its key pair
+    type Participant = (
+        TestSender,
+        mpsc::Receiver<Received<BLSPubKey>>,
+        (BLSPubKey, BLSPrivKey),
+    );
+
     /// Create fully connected test networks with `num_participants` participants
-    fn create_participants(
-        num: usize,
-    ) -> Vec<(TestSender, mpsc::Receiver<Bytes>, (BLSPubKey, BLSPrivKey))> {
+    fn create_participants(num: usize) -> Vec<Participant> {
         // The entire network
         let mut network = HashMap::new();
 
@@ -774,7 +785,7 @@ mod tests {
             keypairs.push((public_key, private_key));
 
             // Create a channel for sending and receiving messages
-            let (sender, receiver) = mpsc::channel::<Bytes>(100);
+            let (sender, receiver) = mpsc::channel::<Received<BLSPubKey>>(100);
 
             // Add the participant to the network
             network.insert(public_key, sender);
@@ -783,16 +794,20 @@ mod tests {
             receivers.push(receiver);
         }
 
-        // Create a test sender from the network
-        let sender = TestSender {
-            network: Arc::new(network),
-        };
+        // Create a test sender per participant from the network
+        let network = Arc::new(network);
 
         // Return all senders and receivers
         receivers
             .into_iter()
             .zip(keypairs)
-            .map(|(r, k)| (sender.clone(), r, k))
+            .map(|(r, k)| {
+                let sender = TestSender {
+                    network: Arc::clone(&network),
+                    key: k.0,
+                };
+                (sender, r, k)
+            })
             .collect()
     }
 
@@ -1026,7 +1041,7 @@ mod tests {
     /// The concrete protocol type used in tests
     type TestProtocol = RequestResponse<
         TestSender,
-        mpsc::Receiver<Bytes>,
+        mpsc::Receiver<Received<BLSPubKey>>,
         TestRequest,
         TestSender,
         TestDataSource,
@@ -1213,7 +1228,10 @@ mod tests {
         unknown_response.extend_from_slice(b"payload");
         for junk in [vec![], vec![7], vec![1; 20], unknown_response] {
             inbox
-                .send(Bytes::from(junk))
+                .send(Received {
+                    source_keys: vec![*public_key],
+                    bytes: Bytes::from(junk),
+                })
                 .await
                 .expect("failed to inject");
         }
