@@ -604,6 +604,7 @@ mod test {
             authenticated: true,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr.clone()),
+            slh_dsa_key: None,
         })
         .unwrap();
 

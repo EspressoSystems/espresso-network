@@ -2400,6 +2400,7 @@ mod test {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         // Create an unauthenticated validator
@@ -2413,6 +2414,7 @@ mod test {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let mut validators: IndexMap<Address, RegisteredValidator<BLSPubKey>> = IndexMap::new();
@@ -2618,5 +2620,167 @@ mod test {
             exported.contains("consensus_disk_fsync_micros"),
             "{exported}"
         );
+    }
+
+    /// A stake table stored before validators had an SLH-DSA key still loads, with the reward
+    /// and hash stored beside it.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+
+        let validators = slh_dsa_test_validators();
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(12_345)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        let stored: (
+            indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
+            Option<RewardAmount>,
+            Option<StakeTableHash>,
+        ) = (
+            validators
+                .iter()
+                .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(v)))
+                .collect(),
+            reward,
+            hash,
+        );
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("3.txt"), bincode::serialize(&stored).unwrap()).unwrap();
+
+        let expected = authenticated_map(validators);
+        let loaded = storage
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, (expected.clone(), reward, hash));
+
+        let latest = storage.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(
+            latest,
+            vec![(EpochNumber::new(3), (expected, reward), hash)]
+        );
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_stake_keeps_slh_dsa_keys() {
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+
+        let validators = slh_dsa_test_validators().map(|v| RegisteredValidator {
+            slh_dsa_key: Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+                [v.account[0]; 32],
+            )),
+            ..v
+        });
+        let stake = authenticated_map(validators);
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(54_321)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        storage
+            .store_stake(EpochNumber::new(4), stake.clone(), reward, hash)
+            .await
+            .unwrap();
+
+        let loaded = storage
+            .load_stake(EpochNumber::new(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(loaded.0.values().all(|v| v.slh_dsa_key.is_some()));
+        assert_eq!(loaded, (stake.clone(), reward, hash));
+
+        let latest = storage.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(latest, vec![(EpochNumber::new(4), (stake, reward), hash)]);
+    }
+
+    /// `RegisteredValidator<PubKey>` as stored before the SLH-DSA key: the same fields in the same
+    /// order, as bincode is order-sensitive.
+    #[derive(serde::Serialize)]
+    struct ValidatorWithoutSlhDsaKey {
+        account: Address,
+        stake_table_key: Option<PubKey>,
+        state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+        stake: alloy::primitives::U256,
+        commission: u16,
+        delegators: std::collections::HashMap<Address, alloy::primitives::U256>,
+        authenticated: bool,
+        x25519_key: Option<hotshot_types::x25519::PublicKey>,
+        p2p_addr: Option<hotshot_types::addr::NetAddr>,
+    }
+
+    impl From<&RegisteredValidator<PubKey>> for ValidatorWithoutSlhDsaKey {
+        fn from(v: &RegisteredValidator<PubKey>) -> Self {
+            Self {
+                account: v.account,
+                stake_table_key: v.stake_table_key,
+                state_ver_key: v.state_ver_key.clone(),
+                stake: v.stake,
+                commission: v.commission,
+                delegators: v.delegators.clone(),
+                authenticated: v.authenticated,
+                x25519_key: v.x25519_key,
+                p2p_addr: v.p2p_addr.clone(),
+            }
+        }
+    }
+
+    /// Two validators with every field set: one with a hostname and one with an IP address.
+    /// They have no SLH-DSA key.
+    fn slh_dsa_test_validators() -> [RegisteredValidator<PubKey>; 2] {
+        [
+            slh_dsa_test_validator(
+                1,
+                hotshot_types::addr::NetAddr::named("validator-1.example.com", 9000),
+            ),
+            slh_dsa_test_validator(2, "203.0.113.2:9001".parse().unwrap()),
+        ]
+    }
+
+    fn slh_dsa_test_validator(
+        seed: u8,
+        p2p_addr: hotshot_types::addr::NetAddr,
+    ) -> RegisteredValidator<PubKey> {
+        use alloy::primitives::U256;
+        use hotshot_types::{
+            light_client::StateVerKey, traits::signature_key::StateSignatureKey, x25519,
+        };
+
+        RegisteredValidator {
+            account: Address::repeat_byte(seed),
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            state_ver_key: Some(StateVerKey::generated_from_seed_indexed([seed; 32], 0).0),
+            stake: U256::from(100 * u64::from(seed)),
+            commission: 100 + u16::from(seed),
+            delegators: [
+                (
+                    Address::repeat_byte(seed + 100),
+                    U256::from(70 * u64::from(seed)),
+                ),
+                (
+                    Address::repeat_byte(seed + 200),
+                    U256::from(30 * u64::from(seed)),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            authenticated: true,
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([seed; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(p2p_addr),
+            slh_dsa_key: None,
+        }
+    }
+
+    fn authenticated_map(
+        validators: impl IntoIterator<Item = RegisteredValidator<PubKey>>,
+    ) -> AuthenticatedValidatorMap {
+        validators
+            .into_iter()
+            .map(|v| (v.account, AuthenticatedValidator::try_from(v).unwrap()))
+            .collect()
     }
 }
