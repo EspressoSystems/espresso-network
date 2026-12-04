@@ -1336,7 +1336,7 @@ mod test {
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData},
         stake_table::supermajority_threshold,
-        traits::signature_key::{SignatureKey, StateSignatureKey},
+        traits::signature_key::{SchemeId, SignatureKey, StateSignatureKey},
         utils::epoch_from_block_number,
         vote::Certificate as _,
         x25519,
@@ -2785,7 +2785,8 @@ mod test {
             .enumerate()
             .filter(|(_, e)| signers.contains(&e.stake_key))
             .map(|(index, e)| {
-                let signature = PubKey::sign(&keys[&e.stake_key], commit.as_ref()).unwrap();
+                let signature =
+                    PubKey::sign(&keys[&e.stake_key], commit.as_ref(), SchemeId::Bls).unwrap();
                 (index, signature)
             })
             .collect();
