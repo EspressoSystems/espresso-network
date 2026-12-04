@@ -20,7 +20,7 @@ use anyhow::Result;
 use derivative::Derivative;
 use derive_more::{Display, From};
 #[cfg(feature = "client")]
-use espresso_types::{BackoffParams, PubKey, Ratio, v0_3::RegisteredValidator};
+use espresso_types::{BackoffParams, Ratio, v0_3::RegisteredValidator};
 use espresso_types::{SeqTypes, StakeTableState};
 #[cfg(feature = "client")]
 use futures::TryStreamExt;
@@ -31,7 +31,7 @@ use hotshot_query_service_types::HeightIndexed;
 use hotshot_query_service_types::availability::{BlockId, LeafId, LeafQueryData};
 use hotshot_types::data::EpochNumber;
 #[cfg(feature = "client")]
-use hotshot_types::{light_client::StateVerKey, x25519};
+use hotshot_types::{light_client::StateVerKey, signature_key::BLSPubKey, x25519};
 #[cfg(feature = "client")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "client")]
@@ -714,7 +714,7 @@ impl Storage for SqlStorage {
             .fetch(tx.as_mut())
             .map_err(anyhow::Error::new)
             .and_then(|(json,)| async move {
-                let validator: RegisteredValidator<PubKey> = serde_json::from_value(json)?;
+                let validator: RegisteredValidator<BLSPubKey> = serde_json::from_value(json)?;
                 Ok((validator.account, validator))
             })
             .try_collect()
@@ -736,7 +736,7 @@ impl Storage for SqlStorage {
                     .bind(epoch)
                     .fetch(tx.as_mut())
                     .map_err(anyhow::Error::new)
-                    .and_then(|(s,)| async move { Ok(PubKey::from_str(&s)?) })
+                    .and_then(|(s,)| async move { Ok(BLSPubKey::from_str(&s)?) })
                     .try_collect()
                     .await
                     .context(format!("loading BLS keys for epoch {epoch}"))?;

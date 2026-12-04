@@ -33,8 +33,8 @@ use catchup::{ParallelStateCatchup, StatePeers};
 use context::SequencerContext;
 use dyn_clone::clone_box;
 use espresso_types::{
-    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, SeqTypes,
-    ValidatedState,
+    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, PubKey,
+    SeqTypes, ValidatedState,
     traits::{EventConsumer, MembershipPersistence},
     v0::traits::SequencerPersistence,
     v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
@@ -287,7 +287,7 @@ where
         ]);
 
     // Stick our public key in `metrics` so it is easily accessible via the status API.
-    let pub_key = BLSPubKey::from(&network_params.private_staking_key);
+    let pub_key = PubKey::from(BLSPubKey::from(&network_params.private_staking_key));
     metrics
         .text_family("node".into(), vec!["key".into()])
         .create(vec![pub_key.to_string()]);
@@ -466,7 +466,7 @@ fn local_validator_config(
 ) -> ValidatorConfig<SeqTypes> {
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
-        public_key: BLSPubKey::from(&staking_key),
+        public_key: PubKey::from(BLSPubKey::from(&staking_key)),
         private_key: staking_key.into(),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
@@ -752,7 +752,7 @@ pub(crate) async fn prefetch_stake_table_events(
 /// actionable path), detected via `getVersion()` on the proxy.
 async fn check_cliquenet_info_registered(
     membership: &EpochCommittees,
-    pub_key: &BLSPubKey,
+    pub_key: &PubKey,
     current_version: vbs::version::Version,
     stake_table_contract: Option<alloy::primitives::Address>,
     l1_client: &espresso_types::v0::L1Client,

@@ -1854,7 +1854,7 @@ where
     ) -> anyhow::Result<
         indexmap::IndexMap<
             alloy::primitives::Address,
-            espresso_types::v0_3::AuthenticatedValidator<espresso_types::PubKey>,
+            espresso_types::v0_3::AuthenticatedValidator<hotshot_types::signature_key::BLSPubKey>,
         >,
     > {
         let ds = &*self.data_source;
@@ -1867,8 +1867,9 @@ where
         epoch: u64,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<espresso_types::v0_3::RegisteredValidator<espresso_types::PubKey>>>
-    {
+    ) -> anyhow::Result<
+        Vec<espresso_types::v0_3::RegisteredValidator<hotshot_types::signature_key::BLSPubKey>>,
+    > {
         if limit > 1000 {
             return Err(bad_request("Limit cannot be greater than 1000"));
         }

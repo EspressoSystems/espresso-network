@@ -1265,7 +1265,7 @@ fn stake_table_state_to_quorum(
         .active_validators()
         .values()
         .map(|validator| StakeTableEntry {
-            stake_key: *validator.stake_table_key(),
+            stake_key: (*validator.stake_table_key()).into(),
             stake_amount: validator.stake,
         })
         .collect())

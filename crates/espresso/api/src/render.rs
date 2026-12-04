@@ -37,6 +37,7 @@ use hotshot_types::{
     data::{Leaf2, VidCommon, VidShare, ViewChangeEvidence2},
     light_client::LCV3StateSignatureRequestBody,
     network::BuilderType,
+    signature_key::BLSPubKey,
     simple_certificate::{
         Certificate2, CertificatePair, SimpleCertificate, SuccessThreshold, Threshold,
         TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
@@ -346,8 +347,8 @@ impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
     }
 }
 
-impl From<RegisteredValidator<PubKey>> for proto::Validator {
-    fn from(registered: RegisteredValidator<PubKey>) -> Self {
+impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
+    fn from(registered: RegisteredValidator<BLSPubKey>) -> Self {
         let mut delegators: Vec<_> = registered
             .delegators
             .into_iter()

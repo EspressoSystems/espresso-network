@@ -57,6 +57,7 @@ use hotshot_types::{
     data::{EpochNumber, VidCommitment, VidCommon, VidShare, ViewNumber},
     light_client::LCV3StateSignatureRequestBody,
     network::NetworkConfig,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
     traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
@@ -259,7 +260,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.as_ref().get_all_validators(epoch, offset, limit).await
     }
 
@@ -451,7 +452,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.membership()
             .await
             .load_all_validators(epoch, offset, limit)

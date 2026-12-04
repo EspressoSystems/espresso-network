@@ -1,4 +1,4 @@
-use hotshot_types::signature_key::BLSPubKey;
+use espresso_types::PubKey;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -8,7 +8,7 @@ use super::LocationDetails;
 /// in the network.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct NodeIdentity {
-    pub(crate) public_key: BLSPubKey,
+    pub(crate) public_key: PubKey,
     pub(crate) name: Option<String>,
     pub(crate) public_url: Option<Url>,
     pub(crate) company: Option<String>,
@@ -51,7 +51,7 @@ pub struct NodeIdentity {
 impl NodeIdentity {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        public_key: BLSPubKey,
+        public_key: PubKey,
         name: Option<String>,
         public_url: Option<Url>,
         company: Option<String>,
@@ -74,7 +74,7 @@ impl NodeIdentity {
         }
     }
 
-    pub fn public_key(&self) -> &BLSPubKey {
+    pub fn public_key(&self) -> &PubKey {
         &self.public_key
     }
 
@@ -110,7 +110,7 @@ impl NodeIdentity {
         &self.network_type
     }
 
-    pub fn from_public_key(public_key: BLSPubKey) -> Self {
+    pub fn from_public_key(public_key: PubKey) -> Self {
         Self {
             public_key,
             name: None,

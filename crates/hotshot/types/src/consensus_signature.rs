@@ -55,6 +55,8 @@ pub enum ConsensusDecodeError {
     UnknownTag(String),
     #[error("malformed {tag} value: {reason}")]
     Malformed { tag: String, reason: String },
+    #[error("not a tagged value: {0}")]
+    NotTagged(#[from] Tb64Error),
 }
 
 impl ConsensusQc {
@@ -243,7 +245,7 @@ fn bls_commitment_bytes(signature: &BLSSignature, signers: &BitSlice) -> Vec<u8>
     bytes
 }
 
-fn malformed(tag: String, error: impl Display) -> ConsensusDecodeError {
+pub(crate) fn malformed(tag: String, error: impl Display) -> ConsensusDecodeError {
     ConsensusDecodeError::Malformed {
         tag,
         reason: error.to_string(),

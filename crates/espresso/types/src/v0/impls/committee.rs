@@ -131,7 +131,7 @@ struct EpochCommittee {
     /// Keys for nodes participating in the network
     stake_table: IndexMap<PubKey, PeerConfig<SeqTypes>>,
     validators: AuthenticatedValidatorMap,
-    address_mapping: HashMap<BLSPubKey, Address>,
+    address_mapping: HashMap<PubKey, Address>,
     block_reward: Option<RewardAmount>,
     stake_table_hash: Option<StakeTableHash>,
     header: Option<Header>,
@@ -148,12 +148,12 @@ impl EpochCommittee {
         let stake_table: IndexMap<PubKey, PeerConfig<SeqTypes>> = validators
             .values()
             .map(|v| {
-                let key = *v.stake_table_key();
+                let key = PubKey::from(*v.stake_table_key());
                 address_mapping.insert(key, v.account);
                 (
                     key,
                     PeerConfig {
-                        stake_table_entry: BLSPubKey::stake_table_entry(&key, v.stake),
+                        stake_table_entry: key.stake_table_entry(v.stake),
                         state_ver_key: v.state_ver_key().clone(),
                         connect_info: v.x25519_key.and_then(|p| {
                             let a = v.p2p_addr.clone()?;
@@ -411,14 +411,14 @@ impl EpochCommittees {
         self.inner.read().active_validators(e)
     }
 
-    pub fn address(&self, e: EpochNumber, key: &BLSPubKey) -> anyhow::Result<Address> {
+    pub fn address(&self, e: EpochNumber, key: &PubKey) -> anyhow::Result<Address> {
         self.inner.read().address(e, key)
     }
 
     pub fn get_validator_config(
         &self,
         epoch: EpochNumber,
-        key: &BLSPubKey,
+        key: &PubKey,
     ) -> anyhow::Result<AuthenticatedValidator<BLSPubKey>> {
         let inner = self.inner.read();
         let address = inner.address(epoch, key)?;
@@ -1518,7 +1518,7 @@ impl Inner {
         self.snapshots.get(&e).map(|s| &s.inner.committee)
     }
 
-    fn address(&self, e: EpochNumber, key: &BLSPubKey) -> anyhow::Result<Address> {
+    fn address(&self, e: EpochNumber, key: &PubKey) -> anyhow::Result<Address> {
         self.epoch_committee(e)
             .context("state for found")?
             .address_mapping
@@ -1663,7 +1663,7 @@ impl EpochSnapshot {
     /// The full validator record (account, stake, delegators, etc.) for `key`.
     pub fn validator_config(
         &self,
-        key: &BLSPubKey,
+        key: &PubKey,
     ) -> anyhow::Result<&AuthenticatedValidator<BLSPubKey>> {
         let address = self
             .inner

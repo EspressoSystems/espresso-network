@@ -662,7 +662,7 @@ async fn connect_startup_peers(
                 .values()
                 .map(|validator| {
                     (
-                        *validator.stake_table_key(),
+                        PubKey::from(*validator.stake_table_key()),
                         validator.x25519_key,
                         validator.p2p_addr.clone(),
                     )
