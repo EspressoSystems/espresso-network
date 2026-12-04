@@ -471,68 +471,100 @@
 <a href=#471 id=471 data-nosnippet>471</a>        <span class="macro">assert!</span>(BLSPubKey::assemble(<span class="kw-2">&amp;</span>no_threshold, <span class="kw-2">&amp;</span>one_signer).is_ok());
 <a href=#472 id=472 data-nosnippet>472</a>    }
 <a href=#473 id=473 data-nosnippet>473</a>
-<a href=#474 id=474 data-nosnippet>474</a>    <span class="kw">const </span>MSG: [u8; <span class="number">32</span>] = [<span class="number">55</span>; <span class="number">32</span>];
-<a href=#475 id=475 data-nosnippet>475</a>
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="doccomment">/// The private keys and unit-stake entries of three members, in stake table order.
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">fn </span>committee_of_three() -&gt; (Vec&lt;BLSPrivKey&gt;, Vec&lt;StakeTableEntry&lt;BLSPubKey&gt;&gt;) {
-<a href=#478 id=478 data-nosnippet>478</a>        (<span class="number">0</span>..<span class="number">3</span>)
-<a href=#479 id=479 data-nosnippet>479</a>            .map(|index| {
-<a href=#480 id=480 data-nosnippet>480</a>                <span class="kw">let </span>(key, private_key) = BLSPubKey::generated_from_seed_indexed([<span class="number">0</span>; <span class="number">32</span>], index);
-<a href=#481 id=481 data-nosnippet>481</a>                (private_key, key.stake_table_entry(U256::from(<span class="number">1u8</span>)))
-<a href=#482 id=482 data-nosnippet>482</a>            })
-<a href=#483 id=483 data-nosnippet>483</a>            .unzip()
-<a href=#484 id=484 data-nosnippet>484</a>    }
-<a href=#485 id=485 data-nosnippet>485</a>
-<a href=#486 id=486 data-nosnippet>486</a>    <span class="doccomment">/// The signatures over [`MSG`] of the members at `signers`, by stake table index.
-<a href=#487 id=487 data-nosnippet>487</a>    </span><span class="kw">fn </span>signatures(
-<a href=#488 id=488 data-nosnippet>488</a>        keys: <span class="kw-2">&amp;</span>[BLSPrivKey],
-<a href=#489 id=489 data-nosnippet>489</a>        signers: <span class="kw-2">&amp;</span>[usize],
-<a href=#490 id=490 data-nosnippet>490</a>    ) -&gt; BTreeMap&lt;usize, &lt;BLSPubKey <span class="kw">as </span>SignatureKey&gt;::PureAssembledSignatureType&gt; {
-<a href=#491 id=491 data-nosnippet>491</a>        signers
-<a href=#492 id=492 data-nosnippet>492</a>            .iter()
-<a href=#493 id=493 data-nosnippet>493</a>            .map(|<span class="kw-2">&amp;</span>index| {
-<a href=#494 id=494 data-nosnippet>494</a>                (
-<a href=#495 id=495 data-nosnippet>495</a>                    index,
-<a href=#496 id=496 data-nosnippet>496</a>                    BLSPubKey::sign(<span class="kw-2">&amp;</span>keys[index], <span class="kw-2">&amp;</span>MSG, SchemeId::Bls).unwrap(),
-<a href=#497 id=497 data-nosnippet>497</a>                )
-<a href=#498 id=498 data-nosnippet>498</a>            })
-<a href=#499 id=499 data-nosnippet>499</a>            .collect()
-<a href=#500 id=500 data-nosnippet>500</a>    }
-<a href=#501 id=501 data-nosnippet>501</a>
-<a href=#502 id=502 data-nosnippet>502</a>    <span class="attr">#[test]
-<a href=#503 id=503 data-nosnippet>503</a>    </span><span class="kw">fn </span>test_bls_signers_bitvec_mismatch() {
-<a href=#504 id=504 data-nosnippet>504</a>        <span class="kw">let </span><span class="kw-2">mut </span>rng = jf_utils::test_rng();
-<a href=#505 id=505 data-nosnippet>505</a>        <span class="kw">let </span>kp1 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
-<a href=#506 id=506 data-nosnippet>506</a>        <span class="kw">let </span>kp2 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
-<a href=#507 id=507 data-nosnippet>507</a>        <span class="kw">let </span>kp3 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
-<a href=#508 id=508 data-nosnippet>508</a>        <span class="kw">let </span>entries: Vec&lt;StakeTableEntry&lt;BLSPubKey&gt;&gt; = <span class="macro">vec!</span>[
-<a href=#509 id=509 data-nosnippet>509</a>            StakeTableEntry {
-<a href=#510 id=510 data-nosnippet>510</a>                stake_key: kp1.ver_key(),
-<a href=#511 id=511 data-nosnippet>511</a>                stake_amount: U256::from(<span class="number">1u8</span>),
-<a href=#512 id=512 data-nosnippet>512</a>            },
-<a href=#513 id=513 data-nosnippet>513</a>            StakeTableEntry {
-<a href=#514 id=514 data-nosnippet>514</a>                stake_key: kp2.ver_key(),
-<a href=#515 id=515 data-nosnippet>515</a>                stake_amount: U256::from(<span class="number">1u8</span>),
-<a href=#516 id=516 data-nosnippet>516</a>            },
-<a href=#517 id=517 data-nosnippet>517</a>            StakeTableEntry {
-<a href=#518 id=518 data-nosnippet>518</a>                stake_key: kp3.ver_key(),
-<a href=#519 id=519 data-nosnippet>519</a>                stake_amount: U256::from(<span class="number">1u8</span>),
-<a href=#520 id=520 data-nosnippet>520</a>            },
-<a href=#521 id=521 data-nosnippet>521</a>        ];
-<a href=#522 id=522 data-nosnippet>522</a>        <span class="kw">let </span>qc_pp = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries, U256::from(<span class="number">2u8</span>));
-<a href=#523 id=523 data-nosnippet>523</a>
-<a href=#524 id=524 data-nosnippet>524</a>        <span class="comment">// Build a QC with a bitvec of length 2 (should be 3).
-<a href=#525 id=525 data-nosnippet>525</a>        </span><span class="kw">let </span>wrong_bv = <span class="macro">bitvec!</span>[<span class="number">1</span>, <span class="number">1</span>];
-<a href=#526 id=526 data-nosnippet>526</a>        <span class="kw">let </span>sig = BitVectorQc::&lt;BLSOverBN254CurveSignatureScheme&gt;::sign(
-<a href=#527 id=527 data-nosnippet>527</a>            <span class="kw-2">&amp;</span>(),
-<a href=#528 id=528 data-nosnippet>528</a>            kp1.sign_key_ref(),
-<a href=#529 id=529 data-nosnippet>529</a>            [<span class="number">0u8</span>; <span class="number">32</span>],
-<a href=#530 id=530 data-nosnippet>530</a>            <span class="kw-2">&amp;mut </span>rng,
-<a href=#531 id=531 data-nosnippet>531</a>        )
-<a href=#532 id=532 data-nosnippet>532</a>        .unwrap();
-<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">let </span>qc_bad = (sig, wrong_bv);
-<a href=#534 id=534 data-nosnippet>534</a>        <span class="kw">let </span>result = BLSPubKey::signers(<span class="kw-2">&amp;</span>qc_pp, <span class="kw-2">&amp;</span>qc_bad);
-<a href=#535 id=535 data-nosnippet>535</a>        <span class="macro">assert!</span>(result.is_err());
-<a href=#536 id=536 data-nosnippet>536</a>    }
-<a href=#537 id=537 data-nosnippet>537</a>}
+<a href=#474 id=474 data-nosnippet>474</a>    <span class="doccomment">/// No signers meet a zero threshold, and are still not a certificate.
+<a href=#475 id=475 data-nosnippet>475</a>    </span><span class="attr">#[test]
+<a href=#476 id=476 data-nosnippet>476</a>    </span><span class="kw">fn </span>test_a_certificate_without_signers_is_rejected() {
+<a href=#477 id=477 data-nosnippet>477</a>        <span class="kw">let </span>(keys, entries) = committee_of_three();
+<a href=#478 id=478 data-nosnippet>478</a>        <span class="kw">let </span>no_threshold = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries, U256::ZERO);
+<a href=#479 id=479 data-nosnippet>479</a>
+<a href=#480 id=480 data-nosnippet>480</a>        <span class="macro">assert!</span>(BLSPubKey::assemble(<span class="kw-2">&amp;</span>no_threshold, <span class="kw-2">&amp;</span>BTreeMap::new()).is_err());
+<a href=#481 id=481 data-nosnippet>481</a>
+<a href=#482 id=482 data-nosnippet>482</a>        <span class="kw">let </span>signature = BLSPubKey::sign(<span class="kw-2">&amp;</span>keys[<span class="number">0</span>], <span class="kw-2">&amp;</span>MSG, SchemeId::Bls).unwrap();
+<a href=#483 id=483 data-nosnippet>483</a>        <span class="kw">let </span>empty = (signature, <span class="macro">bitvec!</span>[<span class="number">0</span>; entries.len()]);
+<a href=#484 id=484 data-nosnippet>484</a>        <span class="macro">assert!</span>(BLSPubKey::check(<span class="kw-2">&amp;</span>no_threshold, <span class="kw-2">&amp;</span>MSG, <span class="kw-2">&amp;</span>empty).is_err());
+<a href=#485 id=485 data-nosnippet>485</a>    }
+<a href=#486 id=486 data-nosnippet>486</a>
+<a href=#487 id=487 data-nosnippet>487</a>    <span class="doccomment">/// A certificate has one signer bit for each entry of its stake table. Its signers hold the
+<a href=#488 id=488 data-nosnippet>488</a>    /// threshold in every table here, so the length is what is rejected.
+<a href=#489 id=489 data-nosnippet>489</a>    </span><span class="attr">#[test]
+<a href=#490 id=490 data-nosnippet>490</a>    </span><span class="kw">fn </span>test_check_rejects_a_stake_table_of_another_length() {
+<a href=#491 id=491 data-nosnippet>491</a>        <span class="kw">let </span>(keys, entries) = committee_of_three();
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="kw">let </span>qc_pp = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries, U256::from(<span class="number">2u8</span>));
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">let </span>qc = BLSPubKey::assemble(<span class="kw-2">&amp;</span>qc_pp, <span class="kw-2">&amp;</span>signatures(<span class="kw-2">&amp;</span>keys, <span class="kw-2">&amp;</span>[<span class="number">0</span>, <span class="number">1</span>])).unwrap();
+<a href=#494 id=494 data-nosnippet>494</a>        BLSPubKey::check(<span class="kw-2">&amp;</span>qc_pp, <span class="kw-2">&amp;</span>MSG, <span class="kw-2">&amp;</span>qc).unwrap();
+<a href=#495 id=495 data-nosnippet>495</a>
+<a href=#496 id=496 data-nosnippet>496</a>        <span class="kw">let </span>shorter = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries[..<span class="number">2</span>], U256::from(<span class="number">2u8</span>));
+<a href=#497 id=497 data-nosnippet>497</a>        <span class="macro">assert!</span>(BLSPubKey::check(<span class="kw-2">&amp;</span>shorter, <span class="kw-2">&amp;</span>MSG, <span class="kw-2">&amp;</span>qc).is_err());
+<a href=#498 id=498 data-nosnippet>498</a>
+<a href=#499 id=499 data-nosnippet>499</a>        <span class="kw">let </span>(fourth, <span class="kw">_</span>) = BLSPubKey::generated_from_seed_indexed([<span class="number">0</span>; <span class="number">32</span>], <span class="number">3</span>);
+<a href=#500 id=500 data-nosnippet>500</a>        <span class="kw">let </span><span class="kw-2">mut </span>longer = entries.clone();
+<a href=#501 id=501 data-nosnippet>501</a>        longer.push(fourth.stake_table_entry(U256::from(<span class="number">1u8</span>)));
+<a href=#502 id=502 data-nosnippet>502</a>        <span class="kw">let </span>longer = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>longer, U256::from(<span class="number">2u8</span>));
+<a href=#503 id=503 data-nosnippet>503</a>        <span class="macro">assert!</span>(BLSPubKey::check(<span class="kw-2">&amp;</span>longer, <span class="kw-2">&amp;</span>MSG, <span class="kw-2">&amp;</span>qc).is_err());
+<a href=#504 id=504 data-nosnippet>504</a>    }
+<a href=#505 id=505 data-nosnippet>505</a>
+<a href=#506 id=506 data-nosnippet>506</a>    <span class="kw">const </span>MSG: [u8; <span class="number">32</span>] = [<span class="number">55</span>; <span class="number">32</span>];
+<a href=#507 id=507 data-nosnippet>507</a>
+<a href=#508 id=508 data-nosnippet>508</a>    <span class="doccomment">/// The private keys and unit-stake entries of three members, in stake table order.
+<a href=#509 id=509 data-nosnippet>509</a>    </span><span class="kw">fn </span>committee_of_three() -&gt; (Vec&lt;BLSPrivKey&gt;, Vec&lt;StakeTableEntry&lt;BLSPubKey&gt;&gt;) {
+<a href=#510 id=510 data-nosnippet>510</a>        (<span class="number">0</span>..<span class="number">3</span>)
+<a href=#511 id=511 data-nosnippet>511</a>            .map(|index| {
+<a href=#512 id=512 data-nosnippet>512</a>                <span class="kw">let </span>(key, private_key) = BLSPubKey::generated_from_seed_indexed([<span class="number">0</span>; <span class="number">32</span>], index);
+<a href=#513 id=513 data-nosnippet>513</a>                (private_key, key.stake_table_entry(U256::from(<span class="number">1u8</span>)))
+<a href=#514 id=514 data-nosnippet>514</a>            })
+<a href=#515 id=515 data-nosnippet>515</a>            .unzip()
+<a href=#516 id=516 data-nosnippet>516</a>    }
+<a href=#517 id=517 data-nosnippet>517</a>
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="doccomment">/// The signatures over [`MSG`] of the members at `signers`, by stake table index.
+<a href=#519 id=519 data-nosnippet>519</a>    </span><span class="kw">fn </span>signatures(
+<a href=#520 id=520 data-nosnippet>520</a>        keys: <span class="kw-2">&amp;</span>[BLSPrivKey],
+<a href=#521 id=521 data-nosnippet>521</a>        signers: <span class="kw-2">&amp;</span>[usize],
+<a href=#522 id=522 data-nosnippet>522</a>    ) -&gt; BTreeMap&lt;usize, &lt;BLSPubKey <span class="kw">as </span>SignatureKey&gt;::PureAssembledSignatureType&gt; {
+<a href=#523 id=523 data-nosnippet>523</a>        signers
+<a href=#524 id=524 data-nosnippet>524</a>            .iter()
+<a href=#525 id=525 data-nosnippet>525</a>            .map(|<span class="kw-2">&amp;</span>index| {
+<a href=#526 id=526 data-nosnippet>526</a>                (
+<a href=#527 id=527 data-nosnippet>527</a>                    index,
+<a href=#528 id=528 data-nosnippet>528</a>                    BLSPubKey::sign(<span class="kw-2">&amp;</span>keys[index], <span class="kw-2">&amp;</span>MSG, SchemeId::Bls).unwrap(),
+<a href=#529 id=529 data-nosnippet>529</a>                )
+<a href=#530 id=530 data-nosnippet>530</a>            })
+<a href=#531 id=531 data-nosnippet>531</a>            .collect()
+<a href=#532 id=532 data-nosnippet>532</a>    }
+<a href=#533 id=533 data-nosnippet>533</a>
+<a href=#534 id=534 data-nosnippet>534</a>    <span class="attr">#[test]
+<a href=#535 id=535 data-nosnippet>535</a>    </span><span class="kw">fn </span>test_bls_signers_bitvec_mismatch() {
+<a href=#536 id=536 data-nosnippet>536</a>        <span class="kw">let </span><span class="kw-2">mut </span>rng = jf_utils::test_rng();
+<a href=#537 id=537 data-nosnippet>537</a>        <span class="kw">let </span>kp1 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
+<a href=#538 id=538 data-nosnippet>538</a>        <span class="kw">let </span>kp2 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
+<a href=#539 id=539 data-nosnippet>539</a>        <span class="kw">let </span>kp3 = KeyPair::generate(<span class="kw-2">&amp;mut </span>rng);
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="kw">let </span>entries: Vec&lt;StakeTableEntry&lt;BLSPubKey&gt;&gt; = <span class="macro">vec!</span>[
+<a href=#541 id=541 data-nosnippet>541</a>            StakeTableEntry {
+<a href=#542 id=542 data-nosnippet>542</a>                stake_key: kp1.ver_key(),
+<a href=#543 id=543 data-nosnippet>543</a>                stake_amount: U256::from(<span class="number">1u8</span>),
+<a href=#544 id=544 data-nosnippet>544</a>            },
+<a href=#545 id=545 data-nosnippet>545</a>            StakeTableEntry {
+<a href=#546 id=546 data-nosnippet>546</a>                stake_key: kp2.ver_key(),
+<a href=#547 id=547 data-nosnippet>547</a>                stake_amount: U256::from(<span class="number">1u8</span>),
+<a href=#548 id=548 data-nosnippet>548</a>            },
+<a href=#549 id=549 data-nosnippet>549</a>            StakeTableEntry {
+<a href=#550 id=550 data-nosnippet>550</a>                stake_key: kp3.ver_key(),
+<a href=#551 id=551 data-nosnippet>551</a>                stake_amount: U256::from(<span class="number">1u8</span>),
+<a href=#552 id=552 data-nosnippet>552</a>            },
+<a href=#553 id=553 data-nosnippet>553</a>        ];
+<a href=#554 id=554 data-nosnippet>554</a>        <span class="kw">let </span>qc_pp = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries, U256::from(<span class="number">2u8</span>));
+<a href=#555 id=555 data-nosnippet>555</a>
+<a href=#556 id=556 data-nosnippet>556</a>        <span class="comment">// Build a QC with a bitvec of length 2 (should be 3).
+<a href=#557 id=557 data-nosnippet>557</a>        </span><span class="kw">let </span>wrong_bv = <span class="macro">bitvec!</span>[<span class="number">1</span>, <span class="number">1</span>];
+<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">let </span>sig = BitVectorQc::&lt;BLSOverBN254CurveSignatureScheme&gt;::sign(
+<a href=#559 id=559 data-nosnippet>559</a>            <span class="kw-2">&amp;</span>(),
+<a href=#560 id=560 data-nosnippet>560</a>            kp1.sign_key_ref(),
+<a href=#561 id=561 data-nosnippet>561</a>            [<span class="number">0u8</span>; <span class="number">32</span>],
+<a href=#562 id=562 data-nosnippet>562</a>            <span class="kw-2">&amp;mut </span>rng,
+<a href=#563 id=563 data-nosnippet>563</a>        )
+<a href=#564 id=564 data-nosnippet>564</a>        .unwrap();
+<a href=#565 id=565 data-nosnippet>565</a>        <span class="kw">let </span>qc_bad = (sig, wrong_bv);
+<a href=#566 id=566 data-nosnippet>566</a>        <span class="kw">let </span>result = BLSPubKey::signers(<span class="kw-2">&amp;</span>qc_pp, <span class="kw-2">&amp;</span>qc_bad);
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="macro">assert!</span>(result.is_err());
+<a href=#568 id=568 data-nosnippet>568</a>    }
+<a href=#569 id=569 data-nosnippet>569</a>}
 </code></pre></div></section></main></body></html>
