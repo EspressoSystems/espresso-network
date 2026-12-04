@@ -1336,7 +1336,7 @@
 <a href=#1336 id=1336 data-nosnippet>1336</a>        simple_certificate::QuorumCertificate2,
 <a href=#1337 id=1337 data-nosnippet>1337</a>        simple_vote::{QuorumData2, VersionedVoteData},
 <a href=#1338 id=1338 data-nosnippet>1338</a>        stake_table::supermajority_threshold,
-<a href=#1339 id=1339 data-nosnippet>1339</a>        traits::signature_key::{SignatureKey, StateSignatureKey},
+<a href=#1339 id=1339 data-nosnippet>1339</a>        traits::signature_key::{SchemeId, SignatureKey, StateSignatureKey},
 <a href=#1340 id=1340 data-nosnippet>1340</a>        utils::epoch_from_block_number,
 <a href=#1341 id=1341 data-nosnippet>1341</a>        vote::Certificate <span class="kw">as _</span>,
 <a href=#1342 id=1342 data-nosnippet>1342</a>        x25519,
@@ -2785,213 +2785,214 @@
 <a href=#2785 id=2785 data-nosnippet>2785</a>            .enumerate()
 <a href=#2786 id=2786 data-nosnippet>2786</a>            .filter(|(<span class="kw">_</span>, e)| signers.contains(<span class="kw-2">&amp;</span>e.stake_key))
 <a href=#2787 id=2787 data-nosnippet>2787</a>            .map(|(index, e)| {
-<a href=#2788 id=2788 data-nosnippet>2788</a>                <span class="kw">let </span>signature = PubKey::sign(<span class="kw-2">&amp;</span>keys[<span class="kw-2">&amp;</span>e.stake_key], commit.as_ref()).unwrap();
-<a href=#2789 id=2789 data-nosnippet>2789</a>                (index, signature)
-<a href=#2790 id=2790 data-nosnippet>2790</a>            })
-<a href=#2791 id=2791 data-nosnippet>2791</a>            .collect();
-<a href=#2792 id=2792 data-nosnippet>2792</a>        <span class="kw">let </span>signature = PubKey::assemble(<span class="kw-2">&amp;</span>pp, <span class="kw-2">&amp;</span>signatures).unwrap();
-<a href=#2793 id=2793 data-nosnippet>2793</a>        QuorumCertificate2::create_signed_certificate(commit, data, signature, view)
-<a href=#2794 id=2794 data-nosnippet>2794</a>    }
-<a href=#2795 id=2795 data-nosnippet>2795</a>
-<a href=#2796 id=2796 data-nosnippet>2796</a>    <span class="doccomment">/// A server that serves one epoch's registrations in another order must not change the
-<a href=#2797 id=2797 data-nosnippet>2797</a>    /// light client's stake table: the light client either refuses the events or ends up
-<a href=#2798 id=2798 data-nosnippet>2798</a>    /// with the network's quorum, and accepts the network's certificates, for that epoch and
-<a href=#2799 id=2799 data-nosnippet>2799</a>    /// for the next, which it catches up from what it stored.
-<a href=#2800 id=2800 data-nosnippet>2800</a>    ///
-<a href=#2801 id=2801 data-nosnippet>2801</a>    /// Holds from `CANONICAL_STAKE_TABLE_ORDER_VERSION` on, the version every epoch root
-<a href=#2802 id=2802 data-nosnippet>2802</a>    /// here has. Epochs selected before it depend on the order validators registered in,
-<a href=#2803 id=2803 data-nosnippet>2803</a>    /// which the stake table hash does not cover: there the light client accepts and stores
-<a href=#2804 id=2804 data-nosnippet>2804</a>    /// the reordered table, and rejects the network's certificates.
-<a href=#2805 id=2805 data-nosnippet>2805</a>    </span><span class="attr">#[tokio::test]
-<a href=#2806 id=2806 data-nosnippet>2806</a>    #[test_log::test]
-<a href=#2807 id=2807 data-nosnippet>2807</a>    </span><span class="kw">async fn </span>test_reordered_registrations_keep_the_quorum() {
-<a href=#2808 id=2808 data-nosnippet>2808</a>        <span class="kw">let </span>db = SqlStorage::default().<span class="kw">await</span>.unwrap();
-<a href=#2809 id=2809 data-nosnippet>2809</a>        <span class="kw">let </span>client = TestClient::default();
-<a href=#2810 id=2810 data-nosnippet>2810</a>        client.register_network_info().<span class="kw">await</span>;
-<a href=#2811 id=2811 data-nosnippet>2811</a>        client
-<a href=#2812 id=2812 data-nosnippet>2812</a>            .set_upgrade(<span class="number">1</span>, CANONICAL_STAKE_TABLE_ORDER_VERSION)
-<a href=#2813 id=2813 data-nosnippet>2813</a>            .<span class="kw">await</span>;
-<a href=#2814 id=2814 data-nosnippet>2814</a>        <span class="kw">let </span>genesis = client.genesis().<span class="kw">await</span>;
-<a href=#2815 id=2815 data-nosnippet>2815</a>        <span class="kw">let </span>epoch = genesis.first_epoch_with_dynamic_stake_table;
-<a href=#2816 id=2816 data-nosnippet>2816</a>        <span class="kw">let </span>keys = test_client_keys(client.quorum_for_epoch(epoch + <span class="number">1</span>).<span class="kw">await</span>.len());
-<a href=#2817 id=2817 data-nosnippet>2817</a>
-<a href=#2818 id=2818 data-nosnippet>2818</a>        <span class="comment">// A certificate of the network's committee, signed by all members but the first.
-<a href=#2819 id=2819 data-nosnippet>2819</a>        </span><span class="kw">let </span>genuine = |network: <span class="kw-2">&amp;</span>[StakeTableEntry&lt;PubKey&gt;]| {
-<a href=#2820 id=2820 data-nosnippet>2820</a>            <span class="kw">let </span>signers: Vec&lt;<span class="kw">_</span>&gt; = network[<span class="number">1</span>..].iter().map(|e| e.stake_key).collect();
-<a href=#2821 id=2821 data-nosnippet>2821</a>            signed_qc(network, <span class="kw-2">&amp;</span>keys, <span class="kw-2">&amp;</span>signers)
-<a href=#2822 id=2822 data-nosnippet>2822</a>        };
-<a href=#2823 id=2823 data-nosnippet>2823</a>
-<a href=#2824 id=2824 data-nosnippet>2824</a>        client.reorder_registrations(epoch).<span class="kw">await</span>;
-<a href=#2825 id=2825 data-nosnippet>2825</a>        <span class="kw">let </span>lc = LightClient::from_genesis(db.clone(), client.clone(), genesis.clone());
-<a href=#2826 id=2826 data-nosnippet>2826</a>        <span class="kw">let </span>accepted = lc.quorum_for_epoch(epoch).<span class="kw">await</span>.unwrap();
-<a href=#2827 id=2827 data-nosnippet>2827</a>        <span class="kw">let </span>network = client.quorum_for_epoch(epoch).<span class="kw">await</span>;
-<a href=#2828 id=2828 data-nosnippet>2828</a>        <span class="macro">assert_eq!</span>(
-<a href=#2829 id=2829 data-nosnippet>2829</a>            Vec::from((<span class="kw-2">*</span>accepted).clone()),
-<a href=#2830 id=2830 data-nosnippet>2830</a>            network,
-<a href=#2831 id=2831 data-nosnippet>2831</a>            <span class="string">"the reordered quorum"
-<a href=#2832 id=2832 data-nosnippet>2832</a>        </span>);
-<a href=#2833 id=2833 data-nosnippet>2833</a>        accepted
-<a href=#2834 id=2834 data-nosnippet>2834</a>            .verify_cert::&lt;DrbAndHeaderUpgradeVersion, <span class="kw">_</span>&gt;(<span class="kw-2">&amp;</span>genuine(<span class="kw-2">&amp;</span>network))
-<a href=#2835 id=2835 data-nosnippet>2835</a>            .<span class="kw">await
-<a href=#2836 id=2836 data-nosnippet>2836</a>            </span>.expect(<span class="string">"the light client accepts the network's certificate"</span>);
-<a href=#2837 id=2837 data-nosnippet>2837</a>
-<a href=#2838 id=2838 data-nosnippet>2838</a>        <span class="comment">// The server turns honest and the light client restarts from what it stored.
-<a href=#2839 id=2839 data-nosnippet>2839</a>        </span>client.restore_registration_order(epoch).<span class="kw">await</span>;
-<a href=#2840 id=2840 data-nosnippet>2840</a>        <span class="kw">let </span>lc = LightClient::from_genesis(db, client.clone(), genesis);
-<a href=#2841 id=2841 data-nosnippet>2841</a>        <span class="kw">for </span>epoch <span class="kw">in </span>[epoch, epoch + <span class="number">1</span>] {
-<a href=#2842 id=2842 data-nosnippet>2842</a>            <span class="kw">let </span>stored = lc.quorum_for_epoch(epoch).<span class="kw">await</span>.unwrap();
-<a href=#2843 id=2843 data-nosnippet>2843</a>            <span class="kw">let </span>network = client.quorum_for_epoch(epoch).<span class="kw">await</span>;
-<a href=#2844 id=2844 data-nosnippet>2844</a>            <span class="macro">assert_eq!</span>(Vec::from((<span class="kw-2">*</span>stored).clone()), network, <span class="string">"epoch {epoch}"</span>);
-<a href=#2845 id=2845 data-nosnippet>2845</a>            stored
-<a href=#2846 id=2846 data-nosnippet>2846</a>                .verify_cert::&lt;DrbAndHeaderUpgradeVersion, <span class="kw">_</span>&gt;(<span class="kw-2">&amp;</span>genuine(<span class="kw-2">&amp;</span>network))
-<a href=#2847 id=2847 data-nosnippet>2847</a>                .<span class="kw">await
-<a href=#2848 id=2848 data-nosnippet>2848</a>                </span>.expect(<span class="string">"the light client accepts the network's certificate"</span>);
-<a href=#2849 id=2849 data-nosnippet>2849</a>        }
-<a href=#2850 id=2850 data-nosnippet>2850</a>    }
-<a href=#2851 id=2851 data-nosnippet>2851</a>
-<a href=#2852 id=2852 data-nosnippet>2852</a>    <span class="doccomment">/// Validators whose stakes each fit in 256 bits but together do not give no quorum.
-<a href=#2853 id=2853 data-nosnippet>2853</a>    ///
-<a href=#2854 id=2854 data-nosnippet>2854</a>    /// A replay accepts such events, since it bounds each validator's stake only.
-<a href=#2855 id=2855 data-nosnippet>2855</a>    </span><span class="attr">#[test]
-<a href=#2856 id=2856 data-nosnippet>2856</a>    </span><span class="kw">fn </span>test_quorum_rejects_total_stake_overflow() {
-<a href=#2857 id=2857 data-nosnippet>2857</a>        <span class="kw">let </span>half = U256::from(<span class="number">1</span>) &lt;&lt; <span class="number">255</span>;
-<a href=#2858 id=2858 data-nosnippet>2858</a>        <span class="kw">let </span><span class="kw-2">mut </span>state = StakeTableState::default();
-<a href=#2859 id=2859 data-nosnippet>2859</a>        <span class="kw">let </span>delegate_half = |state: <span class="kw-2">&amp;mut </span>StakeTableState| {
-<a href=#2860 id=2860 data-nosnippet>2860</a>            <span class="kw">let </span><span class="kw-2">mut </span>validator: RegisteredValidator&lt;PubKey&gt; = random_validator().into();
-<a href=#2861 id=2861 data-nosnippet>2861</a>            validator.stake = half;
-<a href=#2862 id=2862 data-nosnippet>2862</a>            validator.delegators = [(Address::random(), half)].into_iter().collect();
-<a href=#2863 id=2863 data-nosnippet>2863</a>            <span class="kw">let </span><span class="kw-2">mut </span>events = <span class="macro">vec!</span>[];
-<a href=#2864 id=2864 data-nosnippet>2864</a>            register_validator_events(<span class="kw-2">&amp;mut </span>events, <span class="kw-2">&amp;</span>validator.try_into().unwrap());
-<a href=#2865 id=2865 data-nosnippet>2865</a>            <span class="kw">for </span>event <span class="kw">in </span>events {
-<a href=#2866 id=2866 data-nosnippet>2866</a>                state.apply_event(event).unwrap().unwrap();
-<a href=#2867 id=2867 data-nosnippet>2867</a>            }
-<a href=#2868 id=2868 data-nosnippet>2868</a>        };
-<a href=#2869 id=2869 data-nosnippet>2869</a>
-<a href=#2870 id=2870 data-nosnippet>2870</a>        delegate_half(<span class="kw-2">&amp;mut </span>state);
-<a href=#2871 id=2871 data-nosnippet>2871</a>        <span class="kw">let </span>quorum: Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; =
-<a href=#2872 id=2872 data-nosnippet>2872</a>            stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, DRB_AND_HEADER_UPGRADE_VERSION)
-<a href=#2873 id=2873 data-nosnippet>2873</a>                .unwrap()
-<a href=#2874 id=2874 data-nosnippet>2874</a>                .into();
-<a href=#2875 id=2875 data-nosnippet>2875</a>        <span class="macro">assert_eq!</span>(quorum.len(), <span class="number">1</span>);
-<a href=#2876 id=2876 data-nosnippet>2876</a>
-<a href=#2877 id=2877 data-nosnippet>2877</a>        delegate_half(<span class="kw-2">&amp;mut </span>state);
-<a href=#2878 id=2878 data-nosnippet>2878</a>        <span class="kw">let </span>err = stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, DRB_AND_HEADER_UPGRADE_VERSION).unwrap_err();
-<a href=#2879 id=2879 data-nosnippet>2879</a>        <span class="macro">assert!</span>(err.to_string().contains(<span class="string">"total stake"</span>), <span class="string">"{err:#}"</span>);
-<a href=#2880 id=2880 data-nosnippet>2880</a>    }
-<a href=#2881 id=2881 data-nosnippet>2881</a>
-<a href=#2882 id=2882 data-nosnippet>2882</a>    <span class="doccomment">/// Stake tables with the same hash must give the same committee, or a server could
-<a href=#2883 id=2883 data-nosnippet>2883</a>    /// change the light client's committee without the hash check noticing.
-<a href=#2884 id=2884 data-nosnippet>2884</a>    ///
-<a href=#2885 id=2885 data-nosnippet>2885</a>    /// The hash does not cover the order validators registered in, so a server can serve
-<a href=#2886 id=2886 data-nosnippet>2886</a>    /// the registrations in any order. Two things could depend on that order: who is in the
-<a href=#2887 id=2887 data-nosnippet>2887</a>    /// committee when stakes tie at the cut-off, and where each member is listed, which is
-<a href=#2888 id=2888 data-nosnippet>2888</a>    /// how a certificate names its signers. With the attacker's validator in place of a tied
-<a href=#2889 id=2889 data-nosnippet>2889</a>    /// honest one, colluders short of a supermajority in the network's committee would reach
-<a href=#2890 id=2890 data-nosnippet>2890</a>    /// one in the light client's; with the members listed in another order, the light client
-<a href=#2891 id=2891 data-nosnippet>2891</a>    /// would reject the network's certificates. From `CANONICAL_STAKE_TABLE_ORDER_VERSION` on,
-<a href=#2892 id=2892 data-nosnippet>2892</a>    /// neither depends on the order.
-<a href=#2893 id=2893 data-nosnippet>2893</a>    </span><span class="attr">#[tokio::test]
-<a href=#2894 id=2894 data-nosnippet>2894</a>    #[test_log::test]
-<a href=#2895 id=2895 data-nosnippet>2895</a>    </span><span class="kw">async fn </span>test_equal_stake_table_hashes_keep_the_committee() {
-<a href=#2896 id=2896 data-nosnippet>2896</a>        <span class="kw">let </span>esp = U256::from(<span class="number">10</span>).pow(U256::from(<span class="number">18</span>));
-<a href=#2897 id=2897 data-nosnippet>2897</a>        <span class="kw">let </span>validator = |i: u64, stake: U256| {
-<a href=#2898 id=2898 data-nosnippet>2898</a>            <span class="kw">let </span>(bls, priv_key) = PubKey::generated_from_seed_indexed([<span class="number">2</span>; <span class="number">32</span>], i);
-<a href=#2899 id=2899 data-nosnippet>2899</a>            <span class="kw">let </span>(schnorr, <span class="kw">_</span>) = SchnorrPubKey::generated_from_seed_indexed([<span class="number">2</span>; <span class="number">32</span>], i);
-<a href=#2900 id=2900 data-nosnippet>2900</a>            <span class="kw">let </span><span class="kw-2">mut </span>x25519_key = [<span class="number">1u8</span>; <span class="number">32</span>];
-<a href=#2901 id=2901 data-nosnippet>2901</a>            x25519_key[..<span class="number">8</span>].copy_from_slice(<span class="kw-2">&amp;</span>i.to_be_bytes());
-<a href=#2902 id=2902 data-nosnippet>2902</a>            <span class="kw">let </span>validator: AuthenticatedValidator&lt;PubKey&gt; = RegisteredValidator {
-<a href=#2903 id=2903 data-nosnippet>2903</a>                account: Address::left_padding_from(<span class="kw-2">&amp;</span>i.to_be_bytes()),
-<a href=#2904 id=2904 data-nosnippet>2904</a>                stake_table_key: <span class="prelude-val">Some</span>(bls),
-<a href=#2905 id=2905 data-nosnippet>2905</a>                state_ver_key: <span class="prelude-val">Some</span>(schnorr),
-<a href=#2906 id=2906 data-nosnippet>2906</a>                stake,
-<a href=#2907 id=2907 data-nosnippet>2907</a>                commission: <span class="number">1</span>,
-<a href=#2908 id=2908 data-nosnippet>2908</a>                delegators: [(Address::left_padding_from(<span class="kw-2">&amp;</span>(<span class="number">1000 </span>+ i).to_be_bytes()), stake)]
-<a href=#2909 id=2909 data-nosnippet>2909</a>                    .into_iter()
-<a href=#2910 id=2910 data-nosnippet>2910</a>                    .collect(),
-<a href=#2911 id=2911 data-nosnippet>2911</a>                authenticated: <span class="bool-val">true</span>,
-<a href=#2912 id=2912 data-nosnippet>2912</a>                x25519_key: <span class="prelude-val">Some</span>(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
-<a href=#2913 id=2913 data-nosnippet>2913</a>                p2p_addr: <span class="prelude-val">Some</span>(<span class="string">"127.0.0.1:9000"</span>.parse::&lt;NetAddr&gt;().unwrap()),
-<a href=#2914 id=2914 data-nosnippet>2914</a>            }
-<a href=#2915 id=2915 data-nosnippet>2915</a>            .try_into()
-<a href=#2916 id=2916 data-nosnippet>2916</a>            .unwrap();
-<a href=#2917 id=2917 data-nosnippet>2917</a>            (priv_key, validator)
-<a href=#2918 id=2918 data-nosnippet>2918</a>        };
-<a href=#2919 id=2919 data-nosnippet>2919</a>        <span class="comment">// One fewer than a committee with more stake, then two tied below them.
-<a href=#2920 id=2920 data-nosnippet>2920</a>        </span><span class="kw">let </span>others: Vec&lt;<span class="kw">_</span>&gt; = (<span class="number">0</span>..<span class="number">99</span>)
-<a href=#2921 id=2921 data-nosnippet>2921</a>            .map(|i| validator(i, U256::from(<span class="number">10_000 </span>+ i) * esp))
-<a href=#2922 id=2922 data-nosnippet>2922</a>            .collect();
-<a href=#2923 id=2923 data-nosnippet>2923</a>        <span class="kw">let </span>tied = U256::from(<span class="number">5_000</span>) * esp;
-<a href=#2924 id=2924 data-nosnippet>2924</a>        <span class="kw">let </span>honest = validator(<span class="number">99</span>, tied);
-<a href=#2925 id=2925 data-nosnippet>2925</a>        <span class="kw">let </span>attacker = validator(<span class="number">100</span>, tied);
-<a href=#2926 id=2926 data-nosnippet>2926</a>
-<a href=#2927 id=2927 data-nosnippet>2927</a>        <span class="kw">let </span>state = |order: Vec&lt;<span class="kw-2">&amp;</span>(PrivKey, AuthenticatedValidator&lt;PubKey&gt;)&gt;| {
-<a href=#2928 id=2928 data-nosnippet>2928</a>            <span class="kw">let </span><span class="kw-2">mut </span>events = <span class="macro">vec!</span>[];
-<a href=#2929 id=2929 data-nosnippet>2929</a>            <span class="kw">for </span>(<span class="kw">_</span>, v) <span class="kw">in </span>order {
-<a href=#2930 id=2930 data-nosnippet>2930</a>                register_validator_events(<span class="kw-2">&amp;mut </span>events, v);
-<a href=#2931 id=2931 data-nosnippet>2931</a>            }
-<a href=#2932 id=2932 data-nosnippet>2932</a>            <span class="kw">let </span><span class="kw-2">mut </span>state = StakeTableState::default();
-<a href=#2933 id=2933 data-nosnippet>2933</a>            <span class="kw">for </span>e <span class="kw">in </span>events {
-<a href=#2934 id=2934 data-nosnippet>2934</a>                state.apply_event(e).unwrap().unwrap();
-<a href=#2935 id=2935 data-nosnippet>2935</a>            }
-<a href=#2936 id=2936 data-nosnippet>2936</a>            state
-<a href=#2937 id=2937 data-nosnippet>2937</a>        };
-<a href=#2938 id=2938 data-nosnippet>2938</a>        <span class="comment">// The network saw the validators register in one order; the server serves the reverse.
-<a href=#2939 id=2939 data-nosnippet>2939</a>        </span><span class="kw">let </span>registered: Vec&lt;<span class="kw">_</span>&gt; = others.iter().chain([<span class="kw-2">&amp;</span>honest, <span class="kw-2">&amp;</span>attacker]).collect();
-<a href=#2940 id=2940 data-nosnippet>2940</a>        <span class="kw">let </span>network_state = state(registered.clone());
-<a href=#2941 id=2941 data-nosnippet>2941</a>        <span class="kw">let </span>served_state = state(registered.into_iter().rev().collect());
-<a href=#2942 id=2942 data-nosnippet>2942</a>        <span class="macro">assert_eq!</span>(network_state.commit(), served_state.commit());
-<a href=#2943 id=2943 data-nosnippet>2943</a>
-<a href=#2944 id=2944 data-nosnippet>2944</a>        <span class="kw">let </span>quorum = |state: <span class="kw-2">&amp;</span>StakeTableState, version| -&gt; Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; {
-<a href=#2945 id=2945 data-nosnippet>2945</a>            stake_table_state_to_quorum(state, version).unwrap().into()
-<a href=#2946 id=2946 data-nosnippet>2946</a>        };
-<a href=#2947 id=2947 data-nosnippet>2947</a>        <span class="kw">let </span>has = |q: <span class="kw-2">&amp;</span>[StakeTableEntry&lt;PubKey&gt;], v: <span class="kw-2">&amp;</span>AuthenticatedValidator&lt;PubKey&gt;| {
-<a href=#2948 id=2948 data-nosnippet>2948</a>            q.iter().any(|e| e.stake_key == <span class="kw-2">*</span>v.stake_table_key())
-<a href=#2949 id=2949 data-nosnippet>2949</a>        };
-<a href=#2950 id=2950 data-nosnippet>2950</a>        <span class="comment">// Before the canonical order the tie goes to whoever registered first, so the
-<a href=#2951 id=2951 data-nosnippet>2951</a>        // served order swaps the attacker in. This is what makes the tie decide below.
-<a href=#2952 id=2952 data-nosnippet>2952</a>        </span><span class="kw">let </span>reordered = quorum(<span class="kw-2">&amp;</span>served_state, DRB_AND_HEADER_UPGRADE_VERSION);
-<a href=#2953 id=2953 data-nosnippet>2953</a>        <span class="macro">assert!</span>(has(<span class="kw-2">&amp;</span>reordered, <span class="kw-2">&amp;</span>attacker.<span class="number">1</span>) &amp;&amp; !has(<span class="kw-2">&amp;</span>reordered, <span class="kw-2">&amp;</span>honest.<span class="number">1</span>));
-<a href=#2954 id=2954 data-nosnippet>2954</a>
-<a href=#2955 id=2955 data-nosnippet>2955</a>        <span class="kw">let </span>network = quorum(<span class="kw-2">&amp;</span>network_state, CANONICAL_STAKE_TABLE_ORDER_VERSION);
-<a href=#2956 id=2956 data-nosnippet>2956</a>        <span class="kw">let </span>served = quorum(<span class="kw-2">&amp;</span>served_state, CANONICAL_STAKE_TABLE_ORDER_VERSION);
-<a href=#2957 id=2957 data-nosnippet>2957</a>        <span class="macro">assert!</span>(has(<span class="kw-2">&amp;</span>network, <span class="kw-2">&amp;</span>honest.<span class="number">1</span>) &amp;&amp; !has(<span class="kw-2">&amp;</span>network, <span class="kw-2">&amp;</span>attacker.<span class="number">1</span>));
-<a href=#2958 id=2958 data-nosnippet>2958</a>        <span class="macro">assert_eq!</span>(
-<a href=#2959 id=2959 data-nosnippet>2959</a>            served, network,
-<a href=#2960 id=2960 data-nosnippet>2960</a>            <span class="string">"tables with the same hash give different committees"
-<a href=#2961 id=2961 data-nosnippet>2961</a>        </span>);
-<a href=#2962 id=2962 data-nosnippet>2962</a>    }
-<a href=#2963 id=2963 data-nosnippet>2963</a>}
-<a href=#2964 id=2964 data-nosnippet>2964</a>
-<a href=#2965 id=2965 data-nosnippet>2965</a><span class="attr">#[cfg(all(test, feature = <span class="string">"rlp"</span>))]
-<a href=#2966 id=2966 data-nosnippet>2966</a></span><span class="kw">mod </span>rlp_test {
-<a href=#2967 id=2967 data-nosnippet>2967</a>    <span class="kw">use </span>alloy::primitives::U256;
-<a href=#2968 id=2968 data-nosnippet>2968</a>    <span class="kw">use </span>alloy_rlp::{Decodable, Encodable};
-<a href=#2969 id=2969 data-nosnippet>2969</a>    <span class="kw">use </span>hotshot_types::traits::signature_key::SignatureKey;
-<a href=#2970 id=2970 data-nosnippet>2970</a>
-<a href=#2971 id=2971 data-nosnippet>2971</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#2972 id=2972 data-nosnippet>2972</a>
-<a href=#2973 id=2973 data-nosnippet>2973</a>    <span class="attr">#[test_log::test]
-<a href=#2974 id=2974 data-nosnippet>2974</a>    </span><span class="kw">fn </span>rlp_genesis_round_trip() {
-<a href=#2975 id=2975 data-nosnippet>2975</a>        <span class="kw">let </span>genesis = Genesis {
-<a href=#2976 id=2976 data-nosnippet>2976</a>            epoch_height: <span class="number">1000</span>,
-<a href=#2977 id=2977 data-nosnippet>2977</a>            first_epoch_with_dynamic_stake_table: EpochNumber::new(<span class="number">3</span>),
-<a href=#2978 id=2978 data-nosnippet>2978</a>            stake_table: <span class="macro">vec!</span>[StakeTableEntry {
-<a href=#2979 id=2979 data-nosnippet>2979</a>                stake_key: PubKey::generated_from_seed_indexed(
-<a href=#2980 id=2980 data-nosnippet>2980</a>                    Default::default(),
+<a href=#2788 id=2788 data-nosnippet>2788</a>                <span class="kw">let </span>signature =
+<a href=#2789 id=2789 data-nosnippet>2789</a>                    PubKey::sign(<span class="kw-2">&amp;</span>keys[<span class="kw-2">&amp;</span>e.stake_key], commit.as_ref(), SchemeId::Bls).unwrap();
+<a href=#2790 id=2790 data-nosnippet>2790</a>                (index, signature)
+<a href=#2791 id=2791 data-nosnippet>2791</a>            })
+<a href=#2792 id=2792 data-nosnippet>2792</a>            .collect();
+<a href=#2793 id=2793 data-nosnippet>2793</a>        <span class="kw">let </span>signature = PubKey::assemble(<span class="kw-2">&amp;</span>pp, <span class="kw-2">&amp;</span>signatures).unwrap();
+<a href=#2794 id=2794 data-nosnippet>2794</a>        QuorumCertificate2::create_signed_certificate(commit, data, signature, view)
+<a href=#2795 id=2795 data-nosnippet>2795</a>    }
+<a href=#2796 id=2796 data-nosnippet>2796</a>
+<a href=#2797 id=2797 data-nosnippet>2797</a>    <span class="doccomment">/// A server that serves one epoch's registrations in another order must not change the
+<a href=#2798 id=2798 data-nosnippet>2798</a>    /// light client's stake table: the light client either refuses the events or ends up
+<a href=#2799 id=2799 data-nosnippet>2799</a>    /// with the network's quorum, and accepts the network's certificates, for that epoch and
+<a href=#2800 id=2800 data-nosnippet>2800</a>    /// for the next, which it catches up from what it stored.
+<a href=#2801 id=2801 data-nosnippet>2801</a>    ///
+<a href=#2802 id=2802 data-nosnippet>2802</a>    /// Holds from `CANONICAL_STAKE_TABLE_ORDER_VERSION` on, the version every epoch root
+<a href=#2803 id=2803 data-nosnippet>2803</a>    /// here has. Epochs selected before it depend on the order validators registered in,
+<a href=#2804 id=2804 data-nosnippet>2804</a>    /// which the stake table hash does not cover: there the light client accepts and stores
+<a href=#2805 id=2805 data-nosnippet>2805</a>    /// the reordered table, and rejects the network's certificates.
+<a href=#2806 id=2806 data-nosnippet>2806</a>    </span><span class="attr">#[tokio::test]
+<a href=#2807 id=2807 data-nosnippet>2807</a>    #[test_log::test]
+<a href=#2808 id=2808 data-nosnippet>2808</a>    </span><span class="kw">async fn </span>test_reordered_registrations_keep_the_quorum() {
+<a href=#2809 id=2809 data-nosnippet>2809</a>        <span class="kw">let </span>db = SqlStorage::default().<span class="kw">await</span>.unwrap();
+<a href=#2810 id=2810 data-nosnippet>2810</a>        <span class="kw">let </span>client = TestClient::default();
+<a href=#2811 id=2811 data-nosnippet>2811</a>        client.register_network_info().<span class="kw">await</span>;
+<a href=#2812 id=2812 data-nosnippet>2812</a>        client
+<a href=#2813 id=2813 data-nosnippet>2813</a>            .set_upgrade(<span class="number">1</span>, CANONICAL_STAKE_TABLE_ORDER_VERSION)
+<a href=#2814 id=2814 data-nosnippet>2814</a>            .<span class="kw">await</span>;
+<a href=#2815 id=2815 data-nosnippet>2815</a>        <span class="kw">let </span>genesis = client.genesis().<span class="kw">await</span>;
+<a href=#2816 id=2816 data-nosnippet>2816</a>        <span class="kw">let </span>epoch = genesis.first_epoch_with_dynamic_stake_table;
+<a href=#2817 id=2817 data-nosnippet>2817</a>        <span class="kw">let </span>keys = test_client_keys(client.quorum_for_epoch(epoch + <span class="number">1</span>).<span class="kw">await</span>.len());
+<a href=#2818 id=2818 data-nosnippet>2818</a>
+<a href=#2819 id=2819 data-nosnippet>2819</a>        <span class="comment">// A certificate of the network's committee, signed by all members but the first.
+<a href=#2820 id=2820 data-nosnippet>2820</a>        </span><span class="kw">let </span>genuine = |network: <span class="kw-2">&amp;</span>[StakeTableEntry&lt;PubKey&gt;]| {
+<a href=#2821 id=2821 data-nosnippet>2821</a>            <span class="kw">let </span>signers: Vec&lt;<span class="kw">_</span>&gt; = network[<span class="number">1</span>..].iter().map(|e| e.stake_key).collect();
+<a href=#2822 id=2822 data-nosnippet>2822</a>            signed_qc(network, <span class="kw-2">&amp;</span>keys, <span class="kw-2">&amp;</span>signers)
+<a href=#2823 id=2823 data-nosnippet>2823</a>        };
+<a href=#2824 id=2824 data-nosnippet>2824</a>
+<a href=#2825 id=2825 data-nosnippet>2825</a>        client.reorder_registrations(epoch).<span class="kw">await</span>;
+<a href=#2826 id=2826 data-nosnippet>2826</a>        <span class="kw">let </span>lc = LightClient::from_genesis(db.clone(), client.clone(), genesis.clone());
+<a href=#2827 id=2827 data-nosnippet>2827</a>        <span class="kw">let </span>accepted = lc.quorum_for_epoch(epoch).<span class="kw">await</span>.unwrap();
+<a href=#2828 id=2828 data-nosnippet>2828</a>        <span class="kw">let </span>network = client.quorum_for_epoch(epoch).<span class="kw">await</span>;
+<a href=#2829 id=2829 data-nosnippet>2829</a>        <span class="macro">assert_eq!</span>(
+<a href=#2830 id=2830 data-nosnippet>2830</a>            Vec::from((<span class="kw-2">*</span>accepted).clone()),
+<a href=#2831 id=2831 data-nosnippet>2831</a>            network,
+<a href=#2832 id=2832 data-nosnippet>2832</a>            <span class="string">"the reordered quorum"
+<a href=#2833 id=2833 data-nosnippet>2833</a>        </span>);
+<a href=#2834 id=2834 data-nosnippet>2834</a>        accepted
+<a href=#2835 id=2835 data-nosnippet>2835</a>            .verify_cert::&lt;DrbAndHeaderUpgradeVersion, <span class="kw">_</span>&gt;(<span class="kw-2">&amp;</span>genuine(<span class="kw-2">&amp;</span>network))
+<a href=#2836 id=2836 data-nosnippet>2836</a>            .<span class="kw">await
+<a href=#2837 id=2837 data-nosnippet>2837</a>            </span>.expect(<span class="string">"the light client accepts the network's certificate"</span>);
+<a href=#2838 id=2838 data-nosnippet>2838</a>
+<a href=#2839 id=2839 data-nosnippet>2839</a>        <span class="comment">// The server turns honest and the light client restarts from what it stored.
+<a href=#2840 id=2840 data-nosnippet>2840</a>        </span>client.restore_registration_order(epoch).<span class="kw">await</span>;
+<a href=#2841 id=2841 data-nosnippet>2841</a>        <span class="kw">let </span>lc = LightClient::from_genesis(db, client.clone(), genesis);
+<a href=#2842 id=2842 data-nosnippet>2842</a>        <span class="kw">for </span>epoch <span class="kw">in </span>[epoch, epoch + <span class="number">1</span>] {
+<a href=#2843 id=2843 data-nosnippet>2843</a>            <span class="kw">let </span>stored = lc.quorum_for_epoch(epoch).<span class="kw">await</span>.unwrap();
+<a href=#2844 id=2844 data-nosnippet>2844</a>            <span class="kw">let </span>network = client.quorum_for_epoch(epoch).<span class="kw">await</span>;
+<a href=#2845 id=2845 data-nosnippet>2845</a>            <span class="macro">assert_eq!</span>(Vec::from((<span class="kw-2">*</span>stored).clone()), network, <span class="string">"epoch {epoch}"</span>);
+<a href=#2846 id=2846 data-nosnippet>2846</a>            stored
+<a href=#2847 id=2847 data-nosnippet>2847</a>                .verify_cert::&lt;DrbAndHeaderUpgradeVersion, <span class="kw">_</span>&gt;(<span class="kw-2">&amp;</span>genuine(<span class="kw-2">&amp;</span>network))
+<a href=#2848 id=2848 data-nosnippet>2848</a>                .<span class="kw">await
+<a href=#2849 id=2849 data-nosnippet>2849</a>                </span>.expect(<span class="string">"the light client accepts the network's certificate"</span>);
+<a href=#2850 id=2850 data-nosnippet>2850</a>        }
+<a href=#2851 id=2851 data-nosnippet>2851</a>    }
+<a href=#2852 id=2852 data-nosnippet>2852</a>
+<a href=#2853 id=2853 data-nosnippet>2853</a>    <span class="doccomment">/// Validators whose stakes each fit in 256 bits but together do not give no quorum.
+<a href=#2854 id=2854 data-nosnippet>2854</a>    ///
+<a href=#2855 id=2855 data-nosnippet>2855</a>    /// A replay accepts such events, since it bounds each validator's stake only.
+<a href=#2856 id=2856 data-nosnippet>2856</a>    </span><span class="attr">#[test]
+<a href=#2857 id=2857 data-nosnippet>2857</a>    </span><span class="kw">fn </span>test_quorum_rejects_total_stake_overflow() {
+<a href=#2858 id=2858 data-nosnippet>2858</a>        <span class="kw">let </span>half = U256::from(<span class="number">1</span>) &lt;&lt; <span class="number">255</span>;
+<a href=#2859 id=2859 data-nosnippet>2859</a>        <span class="kw">let </span><span class="kw-2">mut </span>state = StakeTableState::default();
+<a href=#2860 id=2860 data-nosnippet>2860</a>        <span class="kw">let </span>delegate_half = |state: <span class="kw-2">&amp;mut </span>StakeTableState| {
+<a href=#2861 id=2861 data-nosnippet>2861</a>            <span class="kw">let </span><span class="kw-2">mut </span>validator: RegisteredValidator&lt;PubKey&gt; = random_validator().into();
+<a href=#2862 id=2862 data-nosnippet>2862</a>            validator.stake = half;
+<a href=#2863 id=2863 data-nosnippet>2863</a>            validator.delegators = [(Address::random(), half)].into_iter().collect();
+<a href=#2864 id=2864 data-nosnippet>2864</a>            <span class="kw">let </span><span class="kw-2">mut </span>events = <span class="macro">vec!</span>[];
+<a href=#2865 id=2865 data-nosnippet>2865</a>            register_validator_events(<span class="kw-2">&amp;mut </span>events, <span class="kw-2">&amp;</span>validator.try_into().unwrap());
+<a href=#2866 id=2866 data-nosnippet>2866</a>            <span class="kw">for </span>event <span class="kw">in </span>events {
+<a href=#2867 id=2867 data-nosnippet>2867</a>                state.apply_event(event).unwrap().unwrap();
+<a href=#2868 id=2868 data-nosnippet>2868</a>            }
+<a href=#2869 id=2869 data-nosnippet>2869</a>        };
+<a href=#2870 id=2870 data-nosnippet>2870</a>
+<a href=#2871 id=2871 data-nosnippet>2871</a>        delegate_half(<span class="kw-2">&amp;mut </span>state);
+<a href=#2872 id=2872 data-nosnippet>2872</a>        <span class="kw">let </span>quorum: Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; =
+<a href=#2873 id=2873 data-nosnippet>2873</a>            stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, DRB_AND_HEADER_UPGRADE_VERSION)
+<a href=#2874 id=2874 data-nosnippet>2874</a>                .unwrap()
+<a href=#2875 id=2875 data-nosnippet>2875</a>                .into();
+<a href=#2876 id=2876 data-nosnippet>2876</a>        <span class="macro">assert_eq!</span>(quorum.len(), <span class="number">1</span>);
+<a href=#2877 id=2877 data-nosnippet>2877</a>
+<a href=#2878 id=2878 data-nosnippet>2878</a>        delegate_half(<span class="kw-2">&amp;mut </span>state);
+<a href=#2879 id=2879 data-nosnippet>2879</a>        <span class="kw">let </span>err = stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, DRB_AND_HEADER_UPGRADE_VERSION).unwrap_err();
+<a href=#2880 id=2880 data-nosnippet>2880</a>        <span class="macro">assert!</span>(err.to_string().contains(<span class="string">"total stake"</span>), <span class="string">"{err:#}"</span>);
+<a href=#2881 id=2881 data-nosnippet>2881</a>    }
+<a href=#2882 id=2882 data-nosnippet>2882</a>
+<a href=#2883 id=2883 data-nosnippet>2883</a>    <span class="doccomment">/// Stake tables with the same hash must give the same committee, or a server could
+<a href=#2884 id=2884 data-nosnippet>2884</a>    /// change the light client's committee without the hash check noticing.
+<a href=#2885 id=2885 data-nosnippet>2885</a>    ///
+<a href=#2886 id=2886 data-nosnippet>2886</a>    /// The hash does not cover the order validators registered in, so a server can serve
+<a href=#2887 id=2887 data-nosnippet>2887</a>    /// the registrations in any order. Two things could depend on that order: who is in the
+<a href=#2888 id=2888 data-nosnippet>2888</a>    /// committee when stakes tie at the cut-off, and where each member is listed, which is
+<a href=#2889 id=2889 data-nosnippet>2889</a>    /// how a certificate names its signers. With the attacker's validator in place of a tied
+<a href=#2890 id=2890 data-nosnippet>2890</a>    /// honest one, colluders short of a supermajority in the network's committee would reach
+<a href=#2891 id=2891 data-nosnippet>2891</a>    /// one in the light client's; with the members listed in another order, the light client
+<a href=#2892 id=2892 data-nosnippet>2892</a>    /// would reject the network's certificates. From `CANONICAL_STAKE_TABLE_ORDER_VERSION` on,
+<a href=#2893 id=2893 data-nosnippet>2893</a>    /// neither depends on the order.
+<a href=#2894 id=2894 data-nosnippet>2894</a>    </span><span class="attr">#[tokio::test]
+<a href=#2895 id=2895 data-nosnippet>2895</a>    #[test_log::test]
+<a href=#2896 id=2896 data-nosnippet>2896</a>    </span><span class="kw">async fn </span>test_equal_stake_table_hashes_keep_the_committee() {
+<a href=#2897 id=2897 data-nosnippet>2897</a>        <span class="kw">let </span>esp = U256::from(<span class="number">10</span>).pow(U256::from(<span class="number">18</span>));
+<a href=#2898 id=2898 data-nosnippet>2898</a>        <span class="kw">let </span>validator = |i: u64, stake: U256| {
+<a href=#2899 id=2899 data-nosnippet>2899</a>            <span class="kw">let </span>(bls, priv_key) = PubKey::generated_from_seed_indexed([<span class="number">2</span>; <span class="number">32</span>], i);
+<a href=#2900 id=2900 data-nosnippet>2900</a>            <span class="kw">let </span>(schnorr, <span class="kw">_</span>) = SchnorrPubKey::generated_from_seed_indexed([<span class="number">2</span>; <span class="number">32</span>], i);
+<a href=#2901 id=2901 data-nosnippet>2901</a>            <span class="kw">let </span><span class="kw-2">mut </span>x25519_key = [<span class="number">1u8</span>; <span class="number">32</span>];
+<a href=#2902 id=2902 data-nosnippet>2902</a>            x25519_key[..<span class="number">8</span>].copy_from_slice(<span class="kw-2">&amp;</span>i.to_be_bytes());
+<a href=#2903 id=2903 data-nosnippet>2903</a>            <span class="kw">let </span>validator: AuthenticatedValidator&lt;PubKey&gt; = RegisteredValidator {
+<a href=#2904 id=2904 data-nosnippet>2904</a>                account: Address::left_padding_from(<span class="kw-2">&amp;</span>i.to_be_bytes()),
+<a href=#2905 id=2905 data-nosnippet>2905</a>                stake_table_key: <span class="prelude-val">Some</span>(bls),
+<a href=#2906 id=2906 data-nosnippet>2906</a>                state_ver_key: <span class="prelude-val">Some</span>(schnorr),
+<a href=#2907 id=2907 data-nosnippet>2907</a>                stake,
+<a href=#2908 id=2908 data-nosnippet>2908</a>                commission: <span class="number">1</span>,
+<a href=#2909 id=2909 data-nosnippet>2909</a>                delegators: [(Address::left_padding_from(<span class="kw-2">&amp;</span>(<span class="number">1000 </span>+ i).to_be_bytes()), stake)]
+<a href=#2910 id=2910 data-nosnippet>2910</a>                    .into_iter()
+<a href=#2911 id=2911 data-nosnippet>2911</a>                    .collect(),
+<a href=#2912 id=2912 data-nosnippet>2912</a>                authenticated: <span class="bool-val">true</span>,
+<a href=#2913 id=2913 data-nosnippet>2913</a>                x25519_key: <span class="prelude-val">Some</span>(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
+<a href=#2914 id=2914 data-nosnippet>2914</a>                p2p_addr: <span class="prelude-val">Some</span>(<span class="string">"127.0.0.1:9000"</span>.parse::&lt;NetAddr&gt;().unwrap()),
+<a href=#2915 id=2915 data-nosnippet>2915</a>            }
+<a href=#2916 id=2916 data-nosnippet>2916</a>            .try_into()
+<a href=#2917 id=2917 data-nosnippet>2917</a>            .unwrap();
+<a href=#2918 id=2918 data-nosnippet>2918</a>            (priv_key, validator)
+<a href=#2919 id=2919 data-nosnippet>2919</a>        };
+<a href=#2920 id=2920 data-nosnippet>2920</a>        <span class="comment">// One fewer than a committee with more stake, then two tied below them.
+<a href=#2921 id=2921 data-nosnippet>2921</a>        </span><span class="kw">let </span>others: Vec&lt;<span class="kw">_</span>&gt; = (<span class="number">0</span>..<span class="number">99</span>)
+<a href=#2922 id=2922 data-nosnippet>2922</a>            .map(|i| validator(i, U256::from(<span class="number">10_000 </span>+ i) * esp))
+<a href=#2923 id=2923 data-nosnippet>2923</a>            .collect();
+<a href=#2924 id=2924 data-nosnippet>2924</a>        <span class="kw">let </span>tied = U256::from(<span class="number">5_000</span>) * esp;
+<a href=#2925 id=2925 data-nosnippet>2925</a>        <span class="kw">let </span>honest = validator(<span class="number">99</span>, tied);
+<a href=#2926 id=2926 data-nosnippet>2926</a>        <span class="kw">let </span>attacker = validator(<span class="number">100</span>, tied);
+<a href=#2927 id=2927 data-nosnippet>2927</a>
+<a href=#2928 id=2928 data-nosnippet>2928</a>        <span class="kw">let </span>state = |order: Vec&lt;<span class="kw-2">&amp;</span>(PrivKey, AuthenticatedValidator&lt;PubKey&gt;)&gt;| {
+<a href=#2929 id=2929 data-nosnippet>2929</a>            <span class="kw">let </span><span class="kw-2">mut </span>events = <span class="macro">vec!</span>[];
+<a href=#2930 id=2930 data-nosnippet>2930</a>            <span class="kw">for </span>(<span class="kw">_</span>, v) <span class="kw">in </span>order {
+<a href=#2931 id=2931 data-nosnippet>2931</a>                register_validator_events(<span class="kw-2">&amp;mut </span>events, v);
+<a href=#2932 id=2932 data-nosnippet>2932</a>            }
+<a href=#2933 id=2933 data-nosnippet>2933</a>            <span class="kw">let </span><span class="kw-2">mut </span>state = StakeTableState::default();
+<a href=#2934 id=2934 data-nosnippet>2934</a>            <span class="kw">for </span>e <span class="kw">in </span>events {
+<a href=#2935 id=2935 data-nosnippet>2935</a>                state.apply_event(e).unwrap().unwrap();
+<a href=#2936 id=2936 data-nosnippet>2936</a>            }
+<a href=#2937 id=2937 data-nosnippet>2937</a>            state
+<a href=#2938 id=2938 data-nosnippet>2938</a>        };
+<a href=#2939 id=2939 data-nosnippet>2939</a>        <span class="comment">// The network saw the validators register in one order; the server serves the reverse.
+<a href=#2940 id=2940 data-nosnippet>2940</a>        </span><span class="kw">let </span>registered: Vec&lt;<span class="kw">_</span>&gt; = others.iter().chain([<span class="kw-2">&amp;</span>honest, <span class="kw-2">&amp;</span>attacker]).collect();
+<a href=#2941 id=2941 data-nosnippet>2941</a>        <span class="kw">let </span>network_state = state(registered.clone());
+<a href=#2942 id=2942 data-nosnippet>2942</a>        <span class="kw">let </span>served_state = state(registered.into_iter().rev().collect());
+<a href=#2943 id=2943 data-nosnippet>2943</a>        <span class="macro">assert_eq!</span>(network_state.commit(), served_state.commit());
+<a href=#2944 id=2944 data-nosnippet>2944</a>
+<a href=#2945 id=2945 data-nosnippet>2945</a>        <span class="kw">let </span>quorum = |state: <span class="kw-2">&amp;</span>StakeTableState, version| -&gt; Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; {
+<a href=#2946 id=2946 data-nosnippet>2946</a>            stake_table_state_to_quorum(state, version).unwrap().into()
+<a href=#2947 id=2947 data-nosnippet>2947</a>        };
+<a href=#2948 id=2948 data-nosnippet>2948</a>        <span class="kw">let </span>has = |q: <span class="kw-2">&amp;</span>[StakeTableEntry&lt;PubKey&gt;], v: <span class="kw-2">&amp;</span>AuthenticatedValidator&lt;PubKey&gt;| {
+<a href=#2949 id=2949 data-nosnippet>2949</a>            q.iter().any(|e| e.stake_key == <span class="kw-2">*</span>v.stake_table_key())
+<a href=#2950 id=2950 data-nosnippet>2950</a>        };
+<a href=#2951 id=2951 data-nosnippet>2951</a>        <span class="comment">// Before the canonical order the tie goes to whoever registered first, so the
+<a href=#2952 id=2952 data-nosnippet>2952</a>        // served order swaps the attacker in. This is what makes the tie decide below.
+<a href=#2953 id=2953 data-nosnippet>2953</a>        </span><span class="kw">let </span>reordered = quorum(<span class="kw-2">&amp;</span>served_state, DRB_AND_HEADER_UPGRADE_VERSION);
+<a href=#2954 id=2954 data-nosnippet>2954</a>        <span class="macro">assert!</span>(has(<span class="kw-2">&amp;</span>reordered, <span class="kw-2">&amp;</span>attacker.<span class="number">1</span>) &amp;&amp; !has(<span class="kw-2">&amp;</span>reordered, <span class="kw-2">&amp;</span>honest.<span class="number">1</span>));
+<a href=#2955 id=2955 data-nosnippet>2955</a>
+<a href=#2956 id=2956 data-nosnippet>2956</a>        <span class="kw">let </span>network = quorum(<span class="kw-2">&amp;</span>network_state, CANONICAL_STAKE_TABLE_ORDER_VERSION);
+<a href=#2957 id=2957 data-nosnippet>2957</a>        <span class="kw">let </span>served = quorum(<span class="kw-2">&amp;</span>served_state, CANONICAL_STAKE_TABLE_ORDER_VERSION);
+<a href=#2958 id=2958 data-nosnippet>2958</a>        <span class="macro">assert!</span>(has(<span class="kw-2">&amp;</span>network, <span class="kw-2">&amp;</span>honest.<span class="number">1</span>) &amp;&amp; !has(<span class="kw-2">&amp;</span>network, <span class="kw-2">&amp;</span>attacker.<span class="number">1</span>));
+<a href=#2959 id=2959 data-nosnippet>2959</a>        <span class="macro">assert_eq!</span>(
+<a href=#2960 id=2960 data-nosnippet>2960</a>            served, network,
+<a href=#2961 id=2961 data-nosnippet>2961</a>            <span class="string">"tables with the same hash give different committees"
+<a href=#2962 id=2962 data-nosnippet>2962</a>        </span>);
+<a href=#2963 id=2963 data-nosnippet>2963</a>    }
+<a href=#2964 id=2964 data-nosnippet>2964</a>}
+<a href=#2965 id=2965 data-nosnippet>2965</a>
+<a href=#2966 id=2966 data-nosnippet>2966</a><span class="attr">#[cfg(all(test, feature = <span class="string">"rlp"</span>))]
+<a href=#2967 id=2967 data-nosnippet>2967</a></span><span class="kw">mod </span>rlp_test {
+<a href=#2968 id=2968 data-nosnippet>2968</a>    <span class="kw">use </span>alloy::primitives::U256;
+<a href=#2969 id=2969 data-nosnippet>2969</a>    <span class="kw">use </span>alloy_rlp::{Decodable, Encodable};
+<a href=#2970 id=2970 data-nosnippet>2970</a>    <span class="kw">use </span>hotshot_types::traits::signature_key::SignatureKey;
+<a href=#2971 id=2971 data-nosnippet>2971</a>
+<a href=#2972 id=2972 data-nosnippet>2972</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#2973 id=2973 data-nosnippet>2973</a>
+<a href=#2974 id=2974 data-nosnippet>2974</a>    <span class="attr">#[test_log::test]
+<a href=#2975 id=2975 data-nosnippet>2975</a>    </span><span class="kw">fn </span>rlp_genesis_round_trip() {
+<a href=#2976 id=2976 data-nosnippet>2976</a>        <span class="kw">let </span>genesis = Genesis {
+<a href=#2977 id=2977 data-nosnippet>2977</a>            epoch_height: <span class="number">1000</span>,
+<a href=#2978 id=2978 data-nosnippet>2978</a>            first_epoch_with_dynamic_stake_table: EpochNumber::new(<span class="number">3</span>),
+<a href=#2979 id=2979 data-nosnippet>2979</a>            stake_table: <span class="macro">vec!</span>[StakeTableEntry {
+<a href=#2980 id=2980 data-nosnippet>2980</a>                stake_key: PubKey::generated_from_seed_indexed(
 <a href=#2981 id=2981 data-nosnippet>2981</a>                    Default::default(),
-<a href=#2982 id=2982 data-nosnippet>2982</a>                )
-<a href=#2983 id=2983 data-nosnippet>2983</a>                .<span class="number">0</span>,
-<a href=#2984 id=2984 data-nosnippet>2984</a>                stake_amount: U256::MAX,
-<a href=#2985 id=2985 data-nosnippet>2985</a>            }],
-<a href=#2986 id=2986 data-nosnippet>2986</a>            chain_id: DECAF_CHAIN_ID,
-<a href=#2987 id=2987 data-nosnippet>2987</a>        };
-<a href=#2988 id=2988 data-nosnippet>2988</a>
-<a href=#2989 id=2989 data-nosnippet>2989</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[];
-<a href=#2990 id=2990 data-nosnippet>2990</a>        genesis.encode(<span class="kw-2">&amp;mut </span>buf);
-<a href=#2991 id=2991 data-nosnippet>2991</a>
-<a href=#2992 id=2992 data-nosnippet>2992</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = buf.as_slice();
-<a href=#2993 id=2993 data-nosnippet>2993</a>        <span class="macro">assert_eq!</span>(genesis, Genesis::decode(<span class="kw-2">&amp;mut </span>buf).unwrap());
-<a href=#2994 id=2994 data-nosnippet>2994</a>        <span class="macro">assert!</span>(buf.is_empty());
-<a href=#2995 id=2995 data-nosnippet>2995</a>    }
-<a href=#2996 id=2996 data-nosnippet>2996</a>}
+<a href=#2982 id=2982 data-nosnippet>2982</a>                    Default::default(),
+<a href=#2983 id=2983 data-nosnippet>2983</a>                )
+<a href=#2984 id=2984 data-nosnippet>2984</a>                .<span class="number">0</span>,
+<a href=#2985 id=2985 data-nosnippet>2985</a>                stake_amount: U256::MAX,
+<a href=#2986 id=2986 data-nosnippet>2986</a>            }],
+<a href=#2987 id=2987 data-nosnippet>2987</a>            chain_id: DECAF_CHAIN_ID,
+<a href=#2988 id=2988 data-nosnippet>2988</a>        };
+<a href=#2989 id=2989 data-nosnippet>2989</a>
+<a href=#2990 id=2990 data-nosnippet>2990</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = <span class="macro">vec!</span>[];
+<a href=#2991 id=2991 data-nosnippet>2991</a>        genesis.encode(<span class="kw-2">&amp;mut </span>buf);
+<a href=#2992 id=2992 data-nosnippet>2992</a>
+<a href=#2993 id=2993 data-nosnippet>2993</a>        <span class="kw">let </span><span class="kw-2">mut </span>buf = buf.as_slice();
+<a href=#2994 id=2994 data-nosnippet>2994</a>        <span class="macro">assert_eq!</span>(genesis, Genesis::decode(<span class="kw-2">&amp;mut </span>buf).unwrap());
+<a href=#2995 id=2995 data-nosnippet>2995</a>        <span class="macro">assert!</span>(buf.is_empty());
+<a href=#2996 id=2996 data-nosnippet>2996</a>    }
+<a href=#2997 id=2997 data-nosnippet>2997</a>}
 </code></pre></div></section></main></body></html>

@@ -154,7 +154,7 @@
 <a href=#154 id=154 data-nosnippet>154</a>        simple_certificate::QuorumCertificate2,
 <a href=#155 id=155 data-nosnippet>155</a>        simple_vote::{QuorumData2, VersionedVoteData, Vote2Data},
 <a href=#156 id=156 data-nosnippet>156</a>        stake_table::{StakeTableEntry, supermajority_threshold},
-<a href=#157 id=157 data-nosnippet>157</a>        traits::signature_key::SignatureKey,
+<a href=#157 id=157 data-nosnippet>157</a>        traits::signature_key::{SchemeId, SignatureKey},
 <a href=#158 id=158 data-nosnippet>158</a>        utils::{BuilderCommitment, verify_leaf_chain},
 <a href=#159 id=159 data-nosnippet>159</a>    };
 <a href=#160 id=160 data-nosnippet>160</a>    <span class="kw">use </span>versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, Upgrade};
@@ -214,7 +214,7 @@
 <a href=#214 id=214 data-nosnippet>214</a>        <span class="kw">let </span>pp = BLSPubKey::public_parameter(<span class="kw-2">&amp;</span>entries, supermajority_threshold(total));
 <a href=#215 id=215 data-nosnippet>215</a>        <span class="kw">let </span>sigs: BTreeMap&lt;<span class="kw">_</span>, <span class="kw">_</span>&gt; = keys
 <a href=#216 id=216 data-nosnippet>216</a>            .iter()
-<a href=#217 id=217 data-nosnippet>217</a>            .map(|key| BLSPubKey::sign(key, msg).unwrap())
+<a href=#217 id=217 data-nosnippet>217</a>            .map(|key| BLSPubKey::sign(key, msg, SchemeId::Bls).unwrap())
 <a href=#218 id=218 data-nosnippet>218</a>            .enumerate()
 <a href=#219 id=219 data-nosnippet>219</a>            .collect();
 <a href=#220 id=220 data-nosnippet>220</a>        BLSPubKey::assemble(<span class="kw-2">&amp;</span>pp, <span class="kw-2">&amp;</span>sigs).unwrap()

@@ -5393,12 +5393,12 @@
 <a href=#5393 id=5393 data-nosnippet>5393</a>                TimeoutCertificate2, UpgradeCertificate, ViewSyncFinalizeCertificate2,
 <a href=#5394 id=5394 data-nosnippet>5394</a>            },
 <a href=#5395 id=5395 data-nosnippet>5395</a>            simple_vote::{TimeoutData2, UpgradeProposalData, ViewSyncFinalizeData2, Vote2Data},
-<a href=#5396 id=5396 data-nosnippet>5396</a>            traits::signature_key::SignatureKey <span class="kw">as _</span>,
+<a href=#5396 id=5396 data-nosnippet>5396</a>            traits::signature_key::{SchemeId, SignatureKey <span class="kw">as _</span>},
 <a href=#5397 id=5397 data-nosnippet>5397</a>        };
 <a href=#5398 id=5398 data-nosnippet>5398</a>        <span class="kw">use </span>proto::view_change_evidence2::Evidence;
 <a href=#5399 id=5399 data-nosnippet>5399</a>
 <a href=#5400 id=5400 data-nosnippet>5400</a>        <span class="kw">let </span>(<span class="kw">_</span>, private_key) = PubKey::generated_from_seed_indexed([<span class="number">7</span>; <span class="number">32</span>], <span class="number">0</span>);
-<a href=#5401 id=5401 data-nosnippet>5401</a>        <span class="kw">let </span>signature = PubKey::sign(<span class="kw-2">&amp;</span>private_key, <span class="string">b"vote"</span>).unwrap();
+<a href=#5401 id=5401 data-nosnippet>5401</a>        <span class="kw">let </span>signature = PubKey::sign(<span class="kw-2">&amp;</span>private_key, <span class="string">b"vote"</span>, SchemeId::Bls).unwrap();
 <a href=#5402 id=5402 data-nosnippet>5402</a>        <span class="kw">let </span><span class="kw-2">mut </span>signers = bitvec::vec::BitVec::&lt;usize, bitvec::order::Lsb0&gt;::repeat(<span class="bool-val">false</span>, <span class="number">4</span>);
 <a href=#5403 id=5403 data-nosnippet>5403</a>        signers.set(<span class="number">1</span>, <span class="bool-val">true</span>);
 <a href=#5404 id=5404 data-nosnippet>5404</a>        signers.set(<span class="number">3</span>, <span class="bool-val">true</span>);

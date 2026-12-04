@@ -474,7 +474,7 @@
 <a href=#474 id=474 data-nosnippet>474</a>    }
 <a href=#475 id=475 data-nosnippet>475</a>
 <a href=#476 id=476 data-nosnippet>476</a>    <span class="doccomment">/// The membership for `epoch`, if its stake table is in memory.
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">fn </span>epoch_membership(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
+<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>epoch_membership(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
 <a href=#478 id=478 data-nosnippet>478</a>        <span class="prelude-val">Some</span>(<span class="self">self</span>.membership_of(epoch, <span class="self">self</span>.membership.snapshot(epoch)<span class="question-mark">?</span>))
 <a href=#479 id=479 data-nosnippet>479</a>    }
 <a href=#480 id=480 data-nosnippet>480</a>
@@ -1074,18 +1074,24 @@
 <a href=#1074 id=1074 data-nosnippet>1074</a>    /// stake table (in the node, from its config or from genesis), and it must
 <a href=#1075 id=1075 data-nosnippet>1075</a>    /// hold keys of the same scheme for DA votes to verify.
 <a href=#1076 id=1076 data-nosnippet>1076</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
-<a href=#1077 id=1077 data-nosnippet>1077</a>        <span class="comment">// A stake table without keys reports BLS rather than fail a signer.
-<a href=#1078 id=1078 data-nosnippet>1078</a>        </span><span class="kw">let </span><span class="prelude-val">Some</span>(first) = <span class="self">self</span>.stake_table().next() <span class="kw">else </span>{
-<a href=#1079 id=1079 data-nosnippet>1079</a>            <span class="kw">return </span>SchemeId::Bls;
-<a href=#1080 id=1080 data-nosnippet>1080</a>        };
-<a href=#1081 id=1081 data-nosnippet>1081</a>        <span class="kw">let </span>scheme = first.stake_table_entry.public_key().scheme();
-<a href=#1082 id=1082 data-nosnippet>1082</a>        <span class="macro">debug_assert!</span>(
-<a href=#1083 id=1083 data-nosnippet>1083</a>            <span class="self">self</span>.stake_table()
-<a href=#1084 id=1084 data-nosnippet>1084</a>                .all(|peer| peer.stake_table_entry.public_key().scheme() == scheme),
-<a href=#1085 id=1085 data-nosnippet>1085</a>            <span class="string">"the stake table of epoch {} mixes signature schemes"</span>,
-<a href=#1086 id=1086 data-nosnippet>1086</a>            <span class="self">self</span>.epoch
-<a href=#1087 id=1087 data-nosnippet>1087</a>        );
-<a href=#1088 id=1088 data-nosnippet>1088</a>        scheme
-<a href=#1089 id=1089 data-nosnippet>1089</a>    }
-<a href=#1090 id=1090 data-nosnippet>1090</a>}
+<a href=#1077 id=1077 data-nosnippet>1077</a>        stake_table_scheme(<span class="self">self</span>.stake_table())
+<a href=#1078 id=1078 data-nosnippet>1078</a>    }
+<a href=#1079 id=1079 data-nosnippet>1079</a>}
+<a href=#1080 id=1080 data-nosnippet>1080</a>
+<a href=#1081 id=1081 data-nosnippet>1081</a><span class="doccomment">/// The signature scheme of the keys in `stake_table`: that of its first key, as
+<a href=#1082 id=1082 data-nosnippet>1082</a>/// a stake table holds keys of one scheme. A stake table without keys reports
+<a href=#1083 id=1083 data-nosnippet>1083</a>/// BLS rather than fail a signer.
+<a href=#1084 id=1084 data-nosnippet>1084</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>stake_table_scheme&lt;<span class="lifetime">'a</span>, TYPES: NodeType&gt;(
+<a href=#1085 id=1085 data-nosnippet>1085</a>    stake_table: <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>PeerConfig&lt;TYPES&gt;&gt;,
+<a href=#1086 id=1086 data-nosnippet>1086</a>) -&gt; SchemeId {
+<a href=#1087 id=1087 data-nosnippet>1087</a>    <span class="kw">let </span><span class="kw-2">mut </span>schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
+<a href=#1088 id=1088 data-nosnippet>1088</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = schemes.next() <span class="kw">else </span>{
+<a href=#1089 id=1089 data-nosnippet>1089</a>        <span class="kw">return </span>SchemeId::Bls;
+<a href=#1090 id=1090 data-nosnippet>1090</a>    };
+<a href=#1091 id=1091 data-nosnippet>1091</a>    <span class="macro">debug_assert!</span>(
+<a href=#1092 id=1092 data-nosnippet>1092</a>        schemes.all(|scheme| scheme == first),
+<a href=#1093 id=1093 data-nosnippet>1093</a>        <span class="string">"a stake table mixes signature schemes"
+<a href=#1094 id=1094 data-nosnippet>1094</a>    </span>);
+<a href=#1095 id=1095 data-nosnippet>1095</a>    first
+<a href=#1096 id=1096 data-nosnippet>1096</a>}
 </code></pre></div></section></main></body></html>

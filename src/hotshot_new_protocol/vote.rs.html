@@ -798,7 +798,7 @@
 <a href=#798 id=798 data-nosnippet>798</a>        stake_table::StakeTableEntries,
 <a href=#799 id=799 data-nosnippet>799</a>        traits::{
 <a href=#800 id=800 data-nosnippet>800</a>            node_implementation::NodeType,
-<a href=#801 id=801 data-nosnippet>801</a>            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey},
+<a href=#801 id=801 data-nosnippet>801</a>            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey},
 <a href=#802 id=802 data-nosnippet>802</a>        },
 <a href=#803 id=803 data-nosnippet>803</a>        vote::{Certificate, HasViewNumber, Vote, VoteAccumulator},
 <a href=#804 id=804 data-nosnippet>804</a>    };
@@ -1027,7 +1027,7 @@
 <a href=#1027 id=1027 data-nosnippet>1027</a>            VersionedVoteData::&lt;TestTypes, <span class="kw">_</span>&gt;::new(data.clone(), view, <span class="kw-2">&amp;</span>test_upgrade_lock())
 <a href=#1028 id=1028 data-nosnippet>1028</a>                .unwrap()
 <a href=#1029 id=1029 data-nosnippet>1029</a>                .commit();
-<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="kw">let </span>bad_sig = BLSPubKey::sign(<span class="kw-2">&amp;</span>wrong_priv_key, commit.as_ref()).unwrap();
+<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="kw">let </span>bad_sig = BLSPubKey::sign(<span class="kw-2">&amp;</span>wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
 <a href=#1031 id=1031 data-nosnippet>1031</a>        SimpleVote {
 <a href=#1032 id=1032 data-nosnippet>1032</a>            signature: (pub_key, bad_sig),
 <a href=#1033 id=1033 data-nosnippet>1033</a>            data,
@@ -1413,7 +1413,7 @@
 <a href=#1413 id=1413 data-nosnippet>1413</a>                .commit();
 <a href=#1414 id=1414 data-nosnippet>1414</a>            TimeoutVoteMessage3 {
 <a href=#1415 id=1415 data-nosnippet>1415</a>                signer: pub_key,
-<a href=#1416 id=1416 data-nosnippet>1416</a>                signature: BLSPubKey::sign(<span class="kw-2">&amp;</span>priv_key, commit.as_ref()).unwrap(),
+<a href=#1416 id=1416 data-nosnippet>1416</a>                signature: BLSPubKey::sign(<span class="kw-2">&amp;</span>priv_key, commit.as_ref(), SchemeId::Bls).unwrap(),
 <a href=#1417 id=1417 data-nosnippet>1417</a>                view,
 <a href=#1418 id=1418 data-nosnippet>1418</a>                epoch,
 <a href=#1419 id=1419 data-nosnippet>1419</a>                lock: <span class="prelude-val">None</span>,
@@ -2341,7 +2341,7 @@
 <a href=#2341 id=2341 data-nosnippet>2341</a>            VersionedVoteData::&lt;TestTypes, <span class="kw">_</span>&gt;::new(data.clone(), view, <span class="kw-2">&amp;</span>test_upgrade_lock())
 <a href=#2342 id=2342 data-nosnippet>2342</a>                .unwrap()
 <a href=#2343 id=2343 data-nosnippet>2343</a>                .commit();
-<a href=#2344 id=2344 data-nosnippet>2344</a>        <span class="kw">let </span>bad_sig = BLSPubKey::sign(<span class="kw-2">&amp;</span>wrong_priv_key, commit.as_ref()).unwrap();
+<a href=#2344 id=2344 data-nosnippet>2344</a>        <span class="kw">let </span>bad_sig = BLSPubKey::sign(<span class="kw-2">&amp;</span>wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
 <a href=#2345 id=2345 data-nosnippet>2345</a>        SimpleVote {
 <a href=#2346 id=2346 data-nosnippet>2346</a>            signature: (pub_key, bad_sig),
 <a href=#2347 id=2347 data-nosnippet>2347</a>            data,

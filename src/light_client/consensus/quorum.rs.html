@@ -489,7 +489,7 @@
 <a href=#489 id=489 data-nosnippet>489</a>        data::{EpochNumber, ViewNumber},
 <a href=#490 id=490 data-nosnippet>490</a>        simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2},
 <a href=#491 id=491 data-nosnippet>491</a>        simple_vote::{NextEpochQuorumData2, QuorumData2, VersionedVoteData, Vote2Data},
-<a href=#492 id=492 data-nosnippet>492</a>        traits::signature_key::SignatureKey,
+<a href=#492 id=492 data-nosnippet>492</a>        traits::signature_key::{SchemeId, SignatureKey},
 <a href=#493 id=493 data-nosnippet>493</a>        vote::Certificate <span class="kw">as _</span>,
 <a href=#494 id=494 data-nosnippet>494</a>    };
 <a href=#495 id=495 data-nosnippet>495</a>    <span class="kw">use </span>pretty_assertions::assert_eq;
@@ -704,7 +704,7 @@
 <a href=#704 id=704 data-nosnippet>704</a>        <span class="kw">let </span>pp = PubKey::public_parameter(entries, supermajority_threshold(total));
 <a href=#705 id=705 data-nosnippet>705</a>        <span class="kw">let </span>sigs = keys
 <a href=#706 id=706 data-nosnippet>706</a>            .iter()
-<a href=#707 id=707 data-nosnippet>707</a>            .map(|key| PubKey::sign(key, msg).unwrap())
+<a href=#707 id=707 data-nosnippet>707</a>            .map(|key| PubKey::sign(key, msg, SchemeId::Bls).unwrap())
 <a href=#708 id=708 data-nosnippet>708</a>            .enumerate()
 <a href=#709 id=709 data-nosnippet>709</a>            .collect::&lt;BTreeMap&lt;<span class="kw">_</span>, <span class="kw">_</span>&gt;&gt;();
 <a href=#710 id=710 data-nosnippet>710</a>        PubKey::assemble(<span class="kw-2">&amp;</span>pp, <span class="kw-2">&amp;</span>sigs).unwrap()
