@@ -4342,6 +4342,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
+name = "fips205"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-cache"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5263,9 +5275,12 @@ dependencies = [
  "derive_more 2.1.1",
  "digest 0.10.7",
  "displaydoc",
+ "fips205",
+ "foreign-types",
  "futures",
  "generic-array 1.4.3",
  "hotshot-metrics",
+ "hotshot-types",
  "hotshot-utils",
  "jf-advz",
  "jf-crhf",
@@ -5276,6 +5291,8 @@ dependencies = [
  "lazy_static",
  "memoize",
  "mnemonic",
+ "openssl",
+ "openssl-sys",
  "parking_lot",
  "quickcheck",
  "rand 0.8.6",
@@ -9193,6 +9210,7 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
+ "zeroize",
 ]
 
 [[package]]

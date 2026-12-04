@@ -12,6 +12,9 @@ path = "bin/mnemonic.rs"
 
 [features]
 gpu-vid = ["jf-advz/gpu-vid"]
+# SLH-DSA signing and verification through OpenSSL; leave off for constrained
+# targets (e.g. SP1 zkVM), where OpenSSL does not build.
+openssl = ["dep:foreign-types", "dep:openssl", "dep:openssl-sys"]
 rlp = ["alloy-primitives/rlp", "alloy-rlp"]
 test-srs = ["jf-advz/test-srs"]
 
@@ -35,6 +38,7 @@ committable = { workspace = true }
 derive_more = { workspace = true }
 digest = { workspace = true }
 displaydoc = { workspace = true }
+foreign-types = { workspace = true, optional = true }
 futures = { workspace = true }
 generic-array = { workspace = true }
 hotshot-metrics = { workspace = true }
@@ -48,6 +52,8 @@ jf-utils = { workspace = true }
 lazy_static = { workspace = true }
 memoize = { workspace = true }
 mnemonic = { workspace = true }
+openssl = { workspace = true, optional = true }
+openssl-sys = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
@@ -67,6 +73,7 @@ vbs = { workspace = true }
 vec1 = { workspace = true }
 versions = { workspace = true }
 vid = { workspace = true }
+zeroize = { workspace = true }
 
 [build-dependencies]
 ark-bn254 = { workspace = true }
@@ -75,9 +82,12 @@ ark-srs = { workspace = true }
 jf-pcs = { workspace = true }
 
 [dev-dependencies]
+# An independent SLH-DSA implementation, to check the OpenSSL one against.
+fips205 = { workspace = true }
+# Turns on `openssl` for this crate's own tests.
+hotshot-types = { path = ".", features = ["openssl"] }
 quickcheck.workspace = true
 test-log.workspace = true
-zeroize.workspace = true
 
 [lints]
 workspace = true
