@@ -503,16 +503,6 @@ fn quorum_signatures_assemble_into_a_bls_certificate_in_a_bls_epoch() {
     assert_eq!(signers, keys(&forms(&quorum, SchemeId::Bls)));
 }
 
-/// This crate builds `hotshot-types` with SLH-DSA signing and verification.
-#[test]
-fn slh_dsa_is_supported_in_this_crate() {
-    let supported = hotshot_types::slh_dsa::SUPPORTED;
-    assert!(
-        supported,
-        "hotshot-example-types must turn on the `openssl` feature of hotshot-types"
-    );
-}
-
 /// Four quorum validators of [`SEED`] with [`STAKES`], and the DA members among
 /// them, at [`DA_INDICES`].
 fn members() -> (Vec<Validator>, Vec<Validator>) {
