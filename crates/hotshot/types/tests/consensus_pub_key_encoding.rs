@@ -12,7 +12,7 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     slh_dsa::{PublicKey, Sha2_128s, Shake128f, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
     traits::signature_key::SignatureKey,
-    utils::bincode_opts,
+    utils::{bincode_opts, mnemonic},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tagged_base64::TaggedBase64;
@@ -514,6 +514,20 @@ fn hash_set_holds_both_forms_of_one_validator_as_two_keys() {
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&bls));
     assert!(keys.contains(&slh_dsa));
+}
+
+/// A key's hash feeds `mnemonic`, the name a log gives the sender of a message, and the
+/// `mnemonic` binary hashes a bare BLS key. The BLS form hashes as its bare key, so both give one
+/// name.
+#[test]
+fn bls_form_hashes_as_the_bare_key() {
+    for bare in bls_keys() {
+        assert_eq!(
+            mnemonic(ConsensusPubKey::Bls(bare)),
+            mnemonic(bare),
+            "{bare}"
+        );
+    }
 }
 
 #[test]
