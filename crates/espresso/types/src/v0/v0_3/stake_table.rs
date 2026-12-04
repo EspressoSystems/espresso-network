@@ -9,10 +9,13 @@ use async_lock::OnceCell;
 use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
-use hotshot_contract_adapter::sol_types::StakeTableV3::{
-    CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-    Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
-    ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+use hotshot_contract_adapter::{
+    sol_types::StakeTableV3::{
+        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
+        Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
+        ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    },
+    stake_table::SlhDsaKeyBytes,
 };
 use hotshot_types::{
     PeerConfig,
@@ -29,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use vbs::version::Version;
-use versions::NEW_PROTOCOL_VERSION;
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
 
 #[cfg(feature = "node")]
 use super::L1Client;
@@ -85,6 +88,8 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
     pub x25519_key: Option<x25519::PublicKey>,
     /// Network address.
     pub p2p_addr: Option<NetAddr>,
+    /// SLH-DSA key, which signs consensus messages from `SLH_DSA_VERSION` on.
+    pub slh_dsa_key: Option<SlhDsaKeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
@@ -112,6 +117,7 @@ mod registered_validator_rlp {
         state_ver_key: Option<Vec<u8>>,
         x25519_key: Option<Vec<u8>>,
         p2p_addr: Option<Vec<u8>>,
+        slh_dsa_key: Option<Vec<u8>>,
     }
 
     impl<KEY: SignatureKey> TryFrom<&RegisteredValidator<KEY>> for RegisteredValidatorRlp {
@@ -153,6 +159,10 @@ mod registered_validator_rlp {
                     Some(addr) => Some(bincode::serialize(addr).context("serializing p2p2_addr")?),
                     None => None,
                 },
+                slh_dsa_key: match &v.slh_dsa_key {
+                    Some(key) => Some(bincode::serialize(key).context("serializing slh_dsa_key")?),
+                    None => None,
+                },
             })
         }
     }
@@ -188,6 +198,11 @@ mod registered_validator_rlp {
                 },
                 p2p_addr: if let Some(bytes) = &v.p2p_addr {
                     Some(bincode::deserialize(bytes).context("deserializing p2p_addr")?)
+                } else {
+                    None
+                },
+                slh_dsa_key: if let Some(bytes) = &v.slh_dsa_key {
+                    Some(bincode::deserialize(bytes).context("deserializing slh_dsa_key")?)
                 } else {
                     None
                 },
@@ -280,6 +295,12 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     ///
     /// Operators are warned at startup on the version immediately preceding
     /// NEW_PROTOCOL if their on-chain entry is missing network info.
+    ///
+    /// # The SLH-DSA key
+    ///
+    /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key. The same
+    /// two-epoch window applies: the sets for the first two epochs at that version were
+    /// selected before it, so they may hold validators without one.
     pub fn ensure_eligible(&self, protocol_version: Version) -> Result<(), IneligibleValidator> {
         if protocol_version < NEW_PROTOCOL_VERSION {
             return Ok(());
@@ -295,7 +316,11 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
             .map_err(|source| IneligibleValidator::InvalidP2pAddr {
                 addr: addr.clone(),
                 source,
-            })
+            })?;
+        if protocol_version >= SLH_DSA_VERSION && self.slh_dsa_key.is_none() {
+            return Err(IneligibleValidator::MissingSlhDsaKey);
+        }
+        Ok(())
     }
 
     pub fn stake_table_key(&self) -> &KEY {
@@ -332,6 +357,8 @@ pub enum IneligibleValidator {
     MissingX25519Key,
     #[error("missing p2p address")]
     MissingP2pAddr,
+    #[error("missing SLH-DSA key")]
+    MissingSlhDsaKey,
     #[error("invalid p2p address {addr:?}: {source}")]
     InvalidP2pAddr {
         addr: NetAddr,
@@ -399,6 +426,10 @@ impl<KEY: SignatureKey> Committable for RegisteredValidator<KEY> {
         }
         if let Some(addr) = &self.p2p_addr {
             builder = builder.var_size_field("p2p_addr", addr.unbracketed_string().as_bytes());
+        }
+        // Likewise, slh_dsa_key is None until StakeTableV4 is deployed and the validator sets it.
+        if let Some(key) = &self.slh_dsa_key {
+            builder = builder.var_size_field("slh_dsa_key", key.as_slice());
         }
 
         builder = builder.constant_str("delegators");

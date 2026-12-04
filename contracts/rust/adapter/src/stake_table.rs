@@ -1,5 +1,5 @@
 use alloy::{
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, FixedBytes},
     sol_types::SolValue,
 };
 use ark_bn254::G2Affine;
@@ -16,6 +16,7 @@ use jf_signature::{
     constants::{CS_ID_BLS_BN254, CS_ID_SCHNORR},
     schnorr,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     field_to_u256,
@@ -26,6 +27,44 @@ use crate::{
 // Allows us to implement From on existing Bytes type
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSignatureSol(pub Bytes);
+
+/// Length of an SLH-DSA public key, as `StakeTableV4` checks it.
+pub const SLH_DSA_KEY_LENGTH: usize = 32;
+
+/// An SLH-DSA public key as the stake table contract stores it: raw bytes, not parsed.
+///
+/// Any 32 bytes are a well-formed public key of a 128-bit parameter set, so only the length is
+/// checked. JSON shows the key as a 0x hex string, like other L1 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SlhDsaKeyBytes(FixedBytes<SLH_DSA_KEY_LENGTH>);
+
+impl SlhDsaKeyBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<[u8; SLH_DSA_KEY_LENGTH]> for SlhDsaKeyBytes {
+    fn from(bytes: [u8; SLH_DSA_KEY_LENGTH]) -> Self {
+        Self(FixedBytes(bytes))
+    }
+}
+
+impl TryFrom<&[u8]> for SlhDsaKeyBytes {
+    type Error = SlhDsaKeyLengthError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        FixedBytes::try_from(bytes)
+            .map(Self)
+            .map_err(|_| SlhDsaKeyLengthError(bytes.len()))
+    }
+}
+
+/// An SLH-DSA key whose length is not [`SLH_DSA_KEY_LENGTH`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("SLH-DSA key has {0} bytes, expected {SLH_DSA_KEY_LENGTH}")]
+pub struct SlhDsaKeyLengthError(pub usize);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {

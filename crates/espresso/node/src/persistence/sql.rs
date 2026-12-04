@@ -1805,6 +1805,21 @@ fn deserialize_authenticated_validator_map(
         return Ok(map);
     }
 
+    // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
+    if let Ok(pre_slh_dsa) = bincode::deserialize::<
+        IndexMap<Address, crate::persistence::RegisteredValidatorPreSlhDsa>,
+    >(bytes)
+    {
+        return pre_slh_dsa
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect();
+    }
+
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
     if let Ok(pre_schnorr) = bincode::deserialize::<
         IndexMap<Address, crate::persistence::RegisteredValidatorPreSchnorrOption>,

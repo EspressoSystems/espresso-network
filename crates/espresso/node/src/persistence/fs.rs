@@ -50,6 +50,7 @@ use itertools::Itertools;
 
 use super::{
     RegisteredValidatorNoX25519, RegisteredValidatorPreOption, RegisteredValidatorPreSchnorrOption,
+    RegisteredValidatorPreSlhDsa,
 };
 use crate::{
     RECENT_STAKE_TABLES_LIMIT, ViewNumber,
@@ -66,6 +67,22 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
     // Try current format (both keys as Option<KEY>).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
+    }
+
+    // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
+    type PreSlhDsaMap = indexmap::IndexMap<Address, RegisteredValidatorPreSlhDsa>;
+    type PreSlhDsaTuple = (PreSlhDsaMap, Option<RewardAmount>, Option<StakeTableHash>);
+    if let Ok(pre_slh_dsa) = bincode::deserialize::<PreSlhDsaTuple>(bytes) {
+        let migrated: AuthenticatedValidatorMap = pre_slh_dsa
+            .0
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        return Ok(((migrated, pre_slh_dsa.1, pre_slh_dsa.2), true));
     }
 
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
