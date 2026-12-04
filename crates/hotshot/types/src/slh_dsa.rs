@@ -108,7 +108,12 @@ pub struct ContextTooLong {
 }
 
 /// Errors from parsing, signing and verifying.
+///
+/// Non-exhaustive because the `OpenSsl` variant exists only with the `openssl` feature: a crate
+/// that matched every variant without it would stop compiling when another crate of the same
+/// build turned it on.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("an SLH-DSA public key of this parameter set is {expected} bytes, got {actual}")]
     PublicKeyLength { expected: usize, actual: usize },
