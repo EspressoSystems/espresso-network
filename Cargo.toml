@@ -164,6 +164,8 @@ cliquenet-types = { path = "crates/cliquenet-types", features = ["serde"] }
 committable = { git = "https://github.com/EspressoSystems/commit.git", features = [
     "ark-serialize",
 ] }
+# Only for the checksum of a binary TaggedBase64, which tagged-base64 computes with it.
+crc-any = { version = "2.4.1", default-features = false }
 criterion = "0.8.1"
 csv = "1"
 custom_debug = "0.6"

@@ -35,6 +35,7 @@ bs58 = { workspace = true }
 clap = { workspace = true }
 cliquenet-types = { workspace = true }
 committable = { workspace = true }
+crc-any = { workspace = true }
 derive_more = { workspace = true }
 digest = { workspace = true }
 displaydoc = { workspace = true }
