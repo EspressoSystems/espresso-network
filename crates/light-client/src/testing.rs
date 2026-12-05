@@ -40,7 +40,7 @@ use hotshot_types::{
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
         block_contents::{BlockPayload as _, EncodeBytes},
-        signature_key::{SignatureKey, StateSignatureKey},
+        signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
     utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root},
     vid::avidm::init_avidm_param,
@@ -678,7 +678,7 @@ impl InnerTestClient {
                 };
                 let next_sigs = next_keys
                     .iter()
-                    .map(|key| PubKey::sign(key, &sign_bytes).unwrap())
+                    .map(|key| PubKey::sign(key, &sign_bytes, SchemeId::Bls).unwrap())
                     .enumerate()
                     .collect::<BTreeMap<_, _>>();
                 let next_signature = PubKey::assemble(&next_pp, &next_sigs).unwrap();
@@ -720,7 +720,7 @@ impl InnerTestClient {
             .commit();
             let signatures = quorum
                 .iter()
-                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref()).unwrap())
+                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
                 .enumerate()
                 .collect::<BTreeMap<_, _>>();
             let assembled = PubKey::assemble(&pp, &signatures).unwrap();
@@ -747,7 +747,7 @@ impl InnerTestClient {
                 .commit();
                 let cert2_sigs = quorum
                     .iter()
-                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref()).unwrap())
+                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref(), SchemeId::Bls).unwrap())
                     .enumerate()
                     .collect::<BTreeMap<_, _>>();
                 let cert2_assembled = PubKey::assemble(&pp, &cert2_sigs).unwrap();
