@@ -114,4 +114,16 @@ contract StakeTableV2InvariantTest is StdInvariant, Test {
             "Total validator stake should not exceed contract balance"
         );
     }
+
+    /// @dev Every SLH-DSA key the contract accepted is marked used in `slhDsaKeys`
+    function invariant_AcceptedSlhDsaKeysMarkedUsed() public view {
+        handler.assertAcceptedSlhDsaKeysMarkedUsed();
+    }
+
+    /// @dev A call with an SLH-DSA key the contract accepted before never succeeds
+    function invariant_SlhDsaKeyReuseNeverAccepted() public view {
+        assertEq(
+            handler.getNumSlhDsaKeyReusesAccepted(), 0, "Contract accepted a reused SLH-DSA key"
+        );
+    }
 }
