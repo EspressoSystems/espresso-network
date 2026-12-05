@@ -1153,4 +1153,31 @@ mod test {
         assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
         assert_eq!(calls, [8, 10, 12]);
     }
+
+    /// A cut chain that is not complete after `MAX_LEAF_CHAIN_PARTS` parts is an error, and no
+    /// more parts are fetched for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_stops_after_max_parts() {
+        // One leaf per part needs 17 parts, from heights 3 to 19, to complete `[2, 20]`.
+        const { assert!(MAX_LEAF_CHAIN_PARTS < 17) };
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=20, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let result = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 20]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| Ok(cut_part(&chain, from, 1))),
+        )
+        .await;
+        let expected: Vec<u64> = (3..=2 + MAX_LEAF_CHAIN_PARTS as u64).collect();
+        assert_eq!(calls, expected);
+        assert!(result.is_err(), "a chain needing 17 parts was accepted");
+    }
 }
