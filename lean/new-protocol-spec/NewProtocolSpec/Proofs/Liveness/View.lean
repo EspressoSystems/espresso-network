@@ -1069,39 +1069,36 @@ theorem ready_of_tuple {r : Trace} {m n : Nat} (hmn : m ≤ n) {l : PubKey} {v :
 
 omit hcf hw hl hcfg in
 /--
-No honest node holds a `Cert2` over the last block of `E`.
+No node honest in `E` or later holds a `Cert2` over the last block of `E`.
 
-An honest signer of it held the block, and it gets the `Cert2` within `Δ`; then it
-holds both, which a stable epoch rules out.
+An honest signer of it held the block with a `Cert1` over it, so the holder gets the
+block within `Δ` (`Synchrony.blockSpread`); then it holds both, which a stable epoch
+rules out.
 -/
-theorem stable_no_cert2_last {j : PubKey} {hj : C.Honest j} {n : Nat} {c2 : Cert2}
+theorem stable_no_cert2_last {j : PubKey} {hj : C.Honest j} (hjE : C.HonestFrom E j) {n : Nat} {c2 : Cert2}
     (hc2 : ((N.trace j hj).history n).HasCert2 c2)
     (hlast : IsLastBlock c2.data.blockNumber cfg.epochHeight) (he : c2.data.epoch = E) : False := by
-  have hu := hs.timeUnbounded
   obtain ⟨q, hq, hcast⟩ := cert2_held_backed N.toNetwork hc2
   obtain ⟨k', hqk, -, hk'e⟩ := C.intersect _ q q hq hq
   have hk' : C.Honest k' := .of hk'e
   obtain ⟨i, hi⟩ := hcast k' hqk hk'e
-  obtain ⟨-, -, c, b, -, hb, hcert, -, hvv, hvd⟩ := (N.safe_at k' hk' i).vote2Justified i _ ⟨_, (Trace.history_getElem? _ (Nat.lt_succ_self i)), hi⟩ hk'e
-  rw [Trace.history_upTo _ (Nat.le_refl _)] at hb
+  obtain ⟨-, -, c, b, hc, hb, hcert, -, hvv, hvd⟩ := (N.safe_at k' hk' i).vote2Justified i _ ⟨_, (Trace.history_getElem? _ (Nat.lt_succ_self i)), hi⟩ hk'e
+  rw [Trace.history_upTo _ (Nat.le_refl _)] at hb hc
   have hcq : Commits c2 b := by
     refine ⟨Nat.le_trans hcert.1 (by rw [show c2.view = c.view from hvv]; exact Nat.le_refl _), ?_⟩
     rw [show c2.data = c.data.toVote2 from hvd, hcert.2]; rfl
-  cases n with
-  | zero =>
-    rcases hc2 with h | ⟨_, _, h⟩ <;>
-      · obtain ⟨_, hj', -⟩ := (Trace.received_history _).mp h; exact absurd hj' (Nat.not_lt_zero _)
-  | succ n =>
-    obtain ⟨m, -, hc2'⟩ := hs.cert2Spread c2 j hj n hc2 k' hk' (.of hk'e)
-    have hbe : b.epoch = E := by
-      have := congrArg Vote2Data.epoch hcq.2
-      simp only at this; rw [← this, he]
-    have hbl : IsLastBlock b.blockHeader.blockNumber cfg.epochHeight := by
-      have := congrArg Vote2Data.blockNumber hcq.2
-      simp only at this; rw [← this]; exact hlast
-    exact stable_no_commit hs hst
-      (hasProposal_grows (received_grows _ (Nat.le_max_left (i + 1) m)) hb)
-      (hasCert2_grows (received_grows _ (Nat.le_max_right (i + 1) m)) hc2') hcq hbl hbe
+  have hbe : b.epoch = E := by
+    have := congrArg Vote2Data.epoch hcq.2
+    simp only at this; rw [← this, he]
+  have hbl : IsLastBlock b.blockHeader.blockNumber cfg.epochHeight := by
+    have := congrArg Vote2Data.blockNumber hcq.2
+    simp only at this; rw [← this]; exact hlast
+  have hce : c.data.epoch = E := by rw [hcert.2]; exact hbe
+  -- The block a signer voted2 on reaches the holder of the `Cert2`.
+  obtain ⟨m, -, hb'⟩ := hs.blockSpread c b hcert k' hk' i ⟨hc, hb⟩ j hj (by rw [hce]; exact hjE)
+  exact stable_no_commit hs hst
+    (hasProposal_grows (received_grows _ (Nat.le_max_left m n)) hb')
+    (hasCert2_grows (received_grows _ (Nat.le_max_right m n)) hc2) hcq hbl hbe
 
 omit hcfg hcf hs hst hw hl in
 /-- A view whose number is one less than `w`'s is `w - 1`. -/
@@ -1215,7 +1212,7 @@ theorem leader_acts {δ : Nat} (hp : Prompt N δ) (hw3 : cfg.anchorView.toNat + 
     · exact Or.inr ⟨r, (hsi.revoteJustified r).mpr
         (revoteJustified_grows _ hle hrj (by rw [hre]; exact hnbE _ (by omega))), hrv, hre,
         -- In a stable epoch nobody holds a `Cert2` over its last block.
-        fun c2 hc2 hd => stable_no_cert2_last hs hst ((hsi.hasCert2 _).mp hc2)
+        fun c2 hc2 hd => stable_no_cert2_last hs hst (.of hlE) ((hsi.hasCert2 _).mp hc2)
           (by rw [hd]; exact hrj.wellFormed.2.2) (by rw [hd]; exact hre)⟩
   · rcases hprop with ⟨p', hs', hv', -⟩ | ⟨r', hs', hv', -⟩
     · obtain ⟨hs', he'⟩ := restrict_sent.mp hs'
@@ -1558,17 +1555,12 @@ theorem member_ready {δ : Nat} (hex : ∃ T, ReachedBy N T w)
       exact ⟨⟨cfg.anchorBlock, Or.inl rfl, hqv, hqh⟩, c2, Or.inr hc2a, hc2v, hc2d⟩
     rcases hpcg with hpcb | ha
     case inr =>
-      -- The parent is the anchor, which every node holds; the `Cert2` spreads.
+      -- The parent is the anchor, which every node holds with its `Cert2`.
       have hqa : q = cfg.anchorBlock := hcf q _ (by rw [← hqh, ha, hcfg.anchorCertBlock])
       subst hqa
-      have hc2e : c2.data.epoch.toNat ≤ E.toNat := by
-        rw [show c2.data.epoch = pw.parentCert.data.epoch from congrArg Vote2Data.epoch hc2d, ha]
-        exact stable_anchor hst
-      obtain ⟨m, hm, hc2k⟩ := hs.cert2Spread c2 l hl' jp hc2 k hk (hkE.mono hc2e)
-      have hmc : m ≤ cut N hu k hk (firstReach N hex + Δ + 5 * Δ + 2 * δ) :=
-        le_cut N hu fun i hi => by have := hm i hi; omega
-      exact ⟨⟨cfg.anchorBlock, Or.inl rfl, hqv, hqh⟩, c2, Or.inl (hasCert2_grows (received_grows _ hmc) hc2k),
-        hc2v, hc2d⟩
+      exact ⟨⟨cfg.anchorBlock, Or.inl rfl, hqv, hqh⟩, cfg.anchorCert2, Or.inr rfl,
+        by show cfg.anchorCert.view < _; rw [← ha]; exact hjust.wellFormed.parentEarlier,
+        by show cfg.anchorCert.data.toVote2 = _; rw [ha]⟩
     obtain ⟨b, -, hbd⟩ := cert1_data_eq hpcb
     have hbq : b = q := hcf b q (by
       have h1 := congrArg Vote1Data.blockHash hbd
@@ -1675,7 +1667,7 @@ theorem revote_block_ready {l : PubKey} {hl' : C.Honest l} {jr : Nat} {rw : Revo
         (Nat.le_trans (time_mono N l hl' (by omega : m ≤ jr)) hjt) hgstp k hk hkm hkE
     exact ⟨b, hb, ⟨hbv, hbd⟩, hpay⟩
   · exfalso
-    exact stable_no_cert2_last hs hst hc2
+    exact stable_no_cert2_last hs hst (.of (hre ▸ hre')) hc2
       (by rw [hc2d]; exact hlast) (by rw [hc2d]; exact hre)
 
 /-- Every honest member of `E` answers the honest leader's re-vote request for `w` within `2Δ + δ` of it. -/
@@ -1722,7 +1714,7 @@ theorem members_vote1_revote {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, Reached
     (hsi.notBehind _).mpr (by rw [hre]; exact stable_notBehind hst hu (.of hkE) ht0), fun ht => ?_,
     fun vote hsv _ hvw => ?_,
     -- In a stable epoch nobody holds a `Cert2` over its last block.
-    fun c2 hc2 hd => stable_no_cert2_last hs hst ((hsi.hasCert2 _).mp hc2)
+    fun c2 hc2 hd => stable_no_cert2_last hs hst (.of hkE) ((hsi.hasCert2 _).mp hc2)
       (by rw [hd]; exact hj.wellFormed.2.2) (by rw [hd]; exact hre),
     (hsi.inView _).mpr ?_⟩
   · refine not_past hcfg hs hw hex (n := m + 1) (fun i hi => ?_)
@@ -1739,18 +1731,6 @@ theorem members_vote1_revote {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, Reached
 end Members
 
 /-! ## A lock at `w`, its `Cert2`, and the decide -/
-
-/--
-Node `k` decided a view at `w` or later by `T`, on a `Cert2` of an epoch it is
-honest in.
-
-A node that has decided that far no longer owes a vote2 on a certificate at or
-before a view it decided (`OwedVote2.notDecidedPast`).
--/
-def EarlyDecide (N : TimedNetwork cfg leader C) (k : PubKey) (hk : C.Honest k) (w : ViewNumber) (T : Nat) :
-    Prop :=
-  ∃ n, (∀ i, i < n → N.time k hk i ≤ T)
-    ∧ ∃ u, w ≤ u ∧ (((N.trace k hk).history n).restrict (C.honest · k)).DecidedView u
 
 section Commit
 
@@ -1845,17 +1825,17 @@ variable {w' : ViewNumber}
 
 /--
 Once every honest member of `E` can lock on `L`, at `w` or later, by `T`, each votes2 for it
-within `δ` of `T`, unless by then some honest node holds a `Cert2` at its view.
+within `δ` of `T`.
+
+Whether it already holds a `Cert2` at the view does not matter (`OwedVote2`), and
+it has not decided past its floor (`Synchrony.vote2BeforeFloor`).
 -/
-theorem vote2_or_cert2 {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, ReachedBy N T w) {T : Nat}
+theorem members_vote2 {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, ReachedBy N T w) {T : Nat}
     (hT : T + δ < firstReach N hex + τ) {L : Cert1} (hwL : w ≤ L.view) (hLb : Cert1Backed N.trace L)
     (hlock : ∀ k (hk : C.Honest k), C.members E k → C.honest E k →
       ((N.trace k hk).history (cut N hs.timeUnbounded k hk T)).Lockable cfg L)
     (k : PubKey) (hk : C.Honest k) (hkE : C.honest E k) (hkm : C.members E k) :
-    N.SentByTime k hk (T + δ) (.vote2 ⟨L.data.toVote2, L.view, k⟩)
-      ∨ (∃ k', ∃ hk' : C.Honest k', ∃ n c2, ((N.trace k' hk').history (n + 1)).HasCert2 c2
-        ∧ c2.view = L.view ∧ N.time k' hk' n ≤ T + δ)
-      ∨ EarlyDecide N k hk w (T + δ) := by
+    N.SentByTime k hk (T + δ) (.vote2 ⟨L.data.toVote2, L.view, k⟩) := by
   have hu := hs.timeUnbounded
   have hgen := anchor_lt hw hwL
   obtain ⟨n1', hn1', ht1⟩ := cut_pred N hu (lockable_pos hcfg hgen (hlock k hk hkm hkE))
@@ -1872,21 +1852,27 @@ theorem vote2_or_cert2 {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, ReachedBy N T
     fun i hi => by have := hbefore i hi; omega
   have hgr := received_grows (N.trace k hk) hle
   have hsi := sameInputs_restrict (P := (C.honest · k)) (h := (N.trace k hk).history (m + 1))
-  refine ⟨show C.honest L.data.epoch k by rw [hLe]; exact hkE,
+  have hnv : ∀ vote : Vote2, (((N.trace k hk).history (m + 1)).restrict (C.honest · k)).Sent (.vote2 vote) →
+      vote.view ≠ L.view := fun vote hsv hvv => by
+    obtain ⟨hsv, hev⟩ := restrict_sent.mp hsv
+    obtain ⟨i, hi, hiout⟩ := (Trace.sent_history _).mp hsv
+    have hvote := vote2_is hcfg hcf hs hst hw hl hLb hwL hiout hev hvv
+    exact hneg ⟨m + 1, hbefore, (Trace.sent_history _).mpr ⟨i, hi, hvote ▸ hiout⟩⟩
+  have hpast := not_past hcfg hs hw hex hlt hwL
+  have hfresh : ∀ j hj i, (∀ a, a < i → N.time j hj a ≤ GST) →
+      ∀ v, ((N.trace j hj).history i).ViewGround cfg v → v < L.view := fun j hj i hi v hv =>
+    Nat.lt_of_not_le fun hLv => hl ⟨j, hj, i, fun a ha => Nat.le_trans (hi a ha) hst.gst, v, hv, by
+      have : w.toNat ≤ L.view.toNat := hwL
+      have : L.view.toNat ≤ v.toNat := hLv
+      show w.toNat - 1 ≤ v.toNat; omega⟩
+  have hfloor := (hs.vote2BeforeFloor L k hk (m + 1) hfresh (hLe ▸ hkm) (hLe ▸ hkE)
+    ((hsi.lockable _).mpr (lockable_grows hgr (hlock k hk hkm hkE))) hpast).resolve_right
+    fun ⟨vote, hsv, _, hvv⟩ => hnv vote hsv hvv
+  exact ⟨show C.honest L.data.epoch k by rw [hLe]; exact hkE,
     ⟨b, (hsi.hasCert1 _).mpr (hasCert1_grows hgr hc1), (hsi.hasProposal _).mpr (hasProposal_grows hgr hb), hcert,
       (hsi.hasPayload _ _).mpr (hasPayload_grows hgr hpay)⟩,
     (hsi.notBehind _).mpr (by rw [hLe]; exact fun e' he' => hst.bound k hk _ e' he'.1),
-    fun vote hsv _ hvv => ?_,
-    fun c2 hc2 _ hv => hneg (Or.inr (Or.inl ⟨k, hk, m, c2, (hsi.hasCert2 _).mp hc2, hv, htm⟩)),
-    not_past hcfg hs hw hex hlt hwL, hgen, fun u hu => ?_⟩
-  · obtain ⟨hsv, hev⟩ := restrict_sent.mp hsv
-    obtain ⟨i, hi, hiout⟩ := (Trace.sent_history _).mp hsv
-    have hvote := vote2_is hcfg hcf hs hst hw hl hLb hwL hiout hev hvv
-    exact hneg (Or.inl ⟨m + 1, hbefore, (Trace.sent_history _).mpr ⟨i, hi, hvote ▸ hiout⟩⟩)
-  · refine Nat.lt_of_not_le fun hle => hneg (Or.inr (Or.inr ⟨m + 1, hbefore, u, ?_, hu⟩))
-    have : w.toNat ≤ L.view.toNat := hwL
-    show w.toNat ≤ u.toNat
-    omega
+    fun vote hsv _ => hnv vote hsv, hpast, hgen, hfloor⟩
 
 /--
 Once every honest member of `E` can lock on `L`, at `w` or later, by `T`, every
@@ -1898,35 +1884,18 @@ theorem cert2_everywhere {δ : Nat} (hp : Prompt N δ) (hex : ∃ T, ReachedBy N
     (hlock : ∀ k (hk : C.Honest k), C.members E k → C.honest E k →
       ((N.trace k hk).history (cut N hs.timeUnbounded k hk T)).Lockable cfg L)
     (k : PubKey) (hk : C.Honest k) (hkE : C.HonestFrom E k) :
-    N.By k hk (T + Δ + δ) (fun h => h.HasCert2 ⟨L.data.toVote2, L.view⟩)
-      ∨ ∃ j, ∃ hj : C.Honest j, C.honest E j ∧ EarlyDecide N j hj w (T + δ) := by
+    N.By k hk (T + Δ + δ) (fun h => h.HasCert2 ⟨L.data.toVote2, L.view⟩) := by
   have hLl : Late N t0 L.view := late_mono hl (by
     have : w.toNat ≤ L.view.toNat := hwL
     show w.toNat - 1 ≤ L.view.toNat; omega)
   have hLe := late_cert_epoch hcfg hcf hs hst hLb hLl
-  by_cases hgood : ∃ k', ∃ hk' : C.Honest k', ∃ n c2, ((N.trace k' hk').history (n + 1)).HasCert2 c2
-      ∧ c2.view = L.view ∧ N.time k' hk' n ≤ T + δ
-  · obtain ⟨k', hk', n, c2, hc2, hv, htn⟩ := hgood
-    obtain ⟨c, hb, hcv, hcd⟩ := cert2_backed_data hcfg hc2
-    have hdata := late_cert_data hcfg hcf hs hst hb hLb (hcv.trans hv) (by rw [hcv, hv]; exact hLl)
-    have hc2eq : c2 = ⟨L.data.toVote2, L.view⟩ := by
-      obtain ⟨d, v⟩ := c2
-      simp only at hv hcd
-      rw [hcd, hdata, hv]
-    rw [← hc2eq]
-    have := Nat.max_le.mpr ⟨htn, show GST ≤ T + δ by omega⟩
-    exact Or.inl (by_later (by omega) (hs.cert2Spread c2 k' hk' n hc2 k hk
-      (by rw [hc2eq]; show C.HonestFrom L.data.epoch k; rw [hLe]; exact hkE)))
-  by_cases hearly : ∃ j, ∃ hj : C.Honest j, C.honest E j ∧ EarlyDecide N j hj w (T + δ)
-  · exact Or.inr hearly
   have hall : ∀ k', (C.members E k' ∧ C.honest E k') → ∃ hk' : C.honest L.data.epoch k',
       N.SentByTime k' (.of hk') (T + δ) (.vote2 ⟨L.data.toVote2, L.view, k'⟩) := fun k' ⟨hm', hkE⟩ =>
-    ⟨hLe ▸ hkE, ((vote2_or_cert2 hcfg hcf hs hst hw hl hp hex hT hwL hLb hlock k' (.of hkE) hkE
-      hm').resolve_right fun h => h.elim hgood fun he => hearly ⟨k', .of hkE, hkE, he⟩)⟩
+    ⟨hLe ▸ hkE, members_vote2 hcfg hcf hs hst hw hl hp hex hT hwL hLb hlock k' (.of hkE) hkE hm'⟩
   obtain ⟨n, hn, hr⟩ := hs.cert2 _ L.data.toVote2 L.view (T + δ) (hLe ▸ N.honestQuorum E) hall k hk
     (by show C.HonestFrom L.data.epoch k; rw [hLe]; exact hkE)
   have := Nat.max_le.mpr ⟨Nat.le_refl (T + δ), show GST ≤ T + δ by omega⟩
-  exact Or.inl ⟨n, fun i hi => by have := hn i hi; omega, Or.inl hr⟩
+  exact ⟨n, fun i hi => by have := hn i hi; omega, Or.inl hr⟩
 
 omit hw in
 /--
@@ -1998,79 +1967,6 @@ theorem decides_of_cert2 {δ : Nat} (hp : Prompt N δ) {L : Cert1} (hwL : w ≤ 
   decides_of_held hcfg hcf hs hst hw hl hp hkE hab hc1 hb hcert hc2
     ⟨hcert.1, by show L.data.toVote2 = _; rw [hcert.2]; rfl⟩ hLe hwL
 
-/--
-A view at `w` or later that a node honest in `E` decided comes with what it decided
-on: a `Cert2` of `E` at `w` or later, the block it commits, and a `Cert1` over it.
-
-The decided block is before the committed one (`ChainLinked.ancestor`), so it is at
-the `Cert2`'s view or an earlier one (`ancestor_view_le`).
--/
-theorem decided_commit {j : PubKey} {hj : C.Honest j} {n : Nat} {u : ViewNumber}
-    (hd : (((N.trace j hj).history n).restrict (C.honest · j)).DecidedView u) (hwu : w ≤ u) :
-    ∃ m c1 c2 q, m < n ∧ ((N.trace j hj).history (m + 1)).HasCert2 c2
-      ∧ ((N.trace j hj).history (m + 1)).HasProposal cfg q ∧ ((N.trace j hj).history (m + 1)).HasCert1 cfg c1
-      ∧ Commits c2 q ∧ Certifies c1 q ∧ c2.data.epoch = E ∧ w ≤ c2.view := by
-  obtain ⟨st, hstm, blocks, c1, c2, b, hout, hep, hb, hv⟩ := restrict_decidedView.mp hd
-  obtain ⟨m, hm, rfl⟩ := (Trace.mem_history _).mp hstm
-  obtain ⟨head, rest, rfl, hc2, hcommit, hc1, hcert, hlinked, hall⟩ :=
-    (N.safe_at j hj m).decideJustified m (N.trace j hj m) blocks c1 c2
-      (Trace.history_getElem? _ (Nat.lt_succ_self m)) hout hep
-  rw [Trace.history_upTo _ (Nat.le_refl _)] at hc2 hc1 hall
-  have htree : ∀ x ∈ head :: rest, heldTree N.toNetwork (blockHash x) = some x :=
-    fun x hx => heldTree_resolves N.toNetwork hcf j hj (m + 1) x (hall x hx).1
-  have hgen : ∀ x ∈ head :: rest, x.viewNumber ≠ cfg.anchorView :=
-    fun x hx hz => absurd (hz ▸ (hall x hx).2) (Nat.lt_irrefl _)
-  have hanc := ChainLinked.ancestor htree hgen hlinked b hb
-  obtain ⟨cc, hccb, hccv, hcch, hcce⟩ :=
-    cert2_implies_cert1 cfg N.toNetwork hcfg (cert2_held_backed N.toNetwork hc2)
-  have hhead : cc.data.blockHash = blockHash head :=
-    hcch.trans (congrArg Vote2Data.blockHash hcommit.2)
-  have hbv := ancestor_view_le (heldTree N.toNetwork) N.toNetwork hcfg (heldTree_coherent N.toNetwork) hcf
-    (heldTree_resolves N.toNetwork hcf) _ cc (Nat.le_refl _) hccb _ b (hhead ▸ hanc) (htree b hb)
-  have hwc : w ≤ c2.view := by
-    rw [← hccv]
-    have : w.toNat ≤ u.toNat := hwu
-    have : b.viewNumber.toNat ≤ cc.view.toNat := hbv
-    show w.toNat ≤ cc.view.toNat
-    rw [← hv] at *
-    omega
-  have hce := late_cert_epoch hcfg hcf hs hst hccb (late_mono hl (by
-    have : w.toNat ≤ cc.view.toNat := by rw [hccv]; exact hwc
-    show w.toNat - 1 ≤ cc.view.toNat; omega))
-  exact ⟨m, c1, c2, head, hm, hc2, (hall head (List.mem_cons_self ..)).1, hc1, hcommit, hcert,
-    hcce ▸ hce, hwc⟩
-
-/--
-A view at `w` or later that a node honest in `E` decided by `T`, after GST, every
-node honest in `E` decides too, or a later view, within `Δ` and `δ` of `T`: what it
-decided on spreads (`Synchrony.cert2Spread`, `Synchrony.certSpread`,
-`Synchrony.blockSpread`) and is owed as a decide (`Liveness.decides_of_held`).
--/
-theorem early_decide_spreads {δ : Nat} (hp : Prompt N δ) {T : Nat} (hgst : GST ≤ T) {j : PubKey}
-    {hj : C.Honest j} (hjd : EarlyDecide N j hj w T) (k : PubKey) (hkE : C.honest E k) :
-    ∃ n v, w ≤ v ∧ (((N.trace k (.of hkE)).history n).restrict (C.honest · k)).DecidedView v := by
-  have hk : C.Honest k := .of hkE
-  have hu := hs.timeUnbounded
-  obtain ⟨n, hn, u, hwu, hd⟩ := hjd
-  obtain ⟨m, c1, c2, q, hmn, hc2, hq, hc1, hcq, hcert, hce, hwc⟩ := decided_commit hcfg hcf hs hst hw hl hd hwu
-  have htm : N.time j hj m ≤ T := hn m hmn
-  have hmax := Nat.max_le.mpr ⟨htm, hgst⟩
-  have hc1e : c1.data.epoch = E := by
-    have h1 := congrArg Vote1Data.epoch hcert.2
-    have h2 := congrArg Vote2Data.epoch hcq.2
-    simp only at h1 h2
-    rw [h1, ← h2, hce]
-  have hlate : max (N.time j hj m) GST + Δ ≤ T + Δ := by omega
-  have hkc2 := by_cut N hu (fun a b hab h => hasCert2_grows (received_grows _ hab) h)
-    (by_later hlate (hs.cert2Spread c2 j hj m hc2 k hk (by rw [hce]; exact .of hkE)))
-  have hkc1 := by_cut N hu (fun a b hab h => hasCert1_grows (received_grows _ hab) h)
-    (by_later hlate (hs.certSpread c1 j hj m hc1 k hk (by rw [hc1e]; exact .of hkE)))
-  have hkq := by_cut N hu (fun a b hab h => hasProposal_grows (received_grows _ hab) h)
-    (by_later hlate (hs.blockSpread c1 q hcert j hj m ⟨hc1, hq⟩ k hk (by rw [hc1e]; exact .of hkE)))
-  obtain ⟨n', v, hcv, hd'⟩ := decides_of_held hcfg hcf hs hst hw hl hp hkE (Nat.le_refl _) hkc1 hkq hcert hkc2
-    hcq hce hwc
-  exact ⟨n', v, Nat.le_trans hwc hcv, hd'⟩
-
 omit hw in
 /--
 **A view with an honest leader decides.** In a stable epoch `E`, if the leader of
@@ -2092,9 +1988,7 @@ theorem late_decide {δ : Nat} (hp : Prompt N δ) (hw3 : cfg.anchorView.toNat + 
   have hLe := late_cert_epoch hcfg hcf hs hst hLb (late_mono hl (by
     have : w.toNat ≤ L.view.toNat := hwL
     show w.toNat - 1 ≤ L.view.toNat; omega))
-  rcases cert2_everywhere hcfg hcf hs hst hw hl hp hex (by omega) (by omega) hwL hLb hlock k hk (.of hkE)
-    with hc2 | ⟨j, hj, -, hjd⟩
-  case inr => exact early_decide_spreads hcfg hcf hs hst hw hl hp (by omega) hjd k hkE
+  have hc2 := cert2_everywhere hcfg hcf hs hst hw hl hp hex (by omega) (by omega) hwL hLb hlock k hk (.of hkE)
   have hc2 := by_cut N hu (fun a b hab h => hasCert2_grows (received_grows _ hab) h) hc2
   -- A member holds `L` with its block's proposal, and the proposal reaches `k`.
   obtain ⟨m0, ⟨hm0, -⟩, -, hk0E⟩ := C.intersect _ _ _ (N.honestQuorum E) (N.honestQuorum E)
@@ -2134,11 +2028,7 @@ theorem late_cert2 {δ : Nat} (hp : Prompt N δ) (hw3 : cfg.anchorView.toNat + 3
   obtain ⟨m0, ⟨hm0, -⟩, -, hk0E⟩ := C.intersect _ _ _ (N.honestQuorum E) (N.honestQuorum E)
   have hk0 : C.Honest m0 := .of hk0E
   obtain ⟨-, b, hb0, hcert, -⟩ := lockable_late hcfg hcf hs hst hw hl (hlock m0 hk0 hm0 hk0E) hwL
-  rcases cert2_everywhere hcfg hcf hs hst hw hl hp hex (by omega) (by omega) hwL hLb hlock m0 hk0 (.of hk0E)
-    with hc2 | ⟨j, hj, -, n, -, u, hwu, hd⟩
-  case inr =>
-    obtain ⟨m, -, c2, q, -, hc2, hq, -, hcq, -, hce, hwc⟩ := decided_commit hcfg hcf hs hst hw hl hd hwu
-    exact ⟨j, hj, m + 1, c2, q, hq, hc2, hcq, hce, hwc⟩
+  have hc2 := cert2_everywhere hcfg hcf hs hst hw hl hp hex (by omega) (by omega) hwL hLb hlock m0 hk0 (.of hk0E)
   have hc2 := by_cut N hu (fun a b hab h => hasCert2_grows (received_grows _ hab) h) hc2
   have hcut := cut_mono N hu (k := m0) (hk := hk0)
     (show firstReach N hex + Δ + 6 * Δ + 3 * δ + Δ ≤ firstReach N hex + Δ + 6 * Δ + 3 * δ + Δ + Δ + δ by omega)

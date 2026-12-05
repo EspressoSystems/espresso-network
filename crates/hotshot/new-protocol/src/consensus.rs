@@ -46,7 +46,7 @@ use tracing::{debug, info, instrument, warn};
 use crate::{
     block::BlockAndHeaderRequest,
     cert_verifier::ValidCert,
-    coordinator::{GcScope, VID_RECONSTRUCT_GC_MARGIN},
+    coordinator::GcScope,
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     logging::KeyPrefix,
     message::{
@@ -219,9 +219,6 @@ pub(crate) const DECIDE_BUFFER: u64 = 20;
 /// retransmitting: the bound the coordinator gives the network's collection,
 /// and so the earliest a missing payload is worth fetching.
 pub(crate) const GC_MARGIN_VIEWS: NonZeroU64 = NonZeroU64::new(2).expect("2 > 0");
-
-// The decide buffer retains the proposals the VID reconstructor reads.
-const _: () = assert!(DECIDE_BUFFER >= VID_RECONSTRUCT_GC_MARGIN);
 
 fn cert1_key<T: NodeType>(cert: &Certificate1<T>) -> ViewEpoch {
     ViewEpoch(cert.view_number(), LockView::of(cert).epoch)
@@ -1327,7 +1324,10 @@ impl<T: NodeType> Consensus<T> {
     /// The decide inputs (`proposals`, `certs`, `certs2`, deferred certs,
     /// `decided_views`) survive down to [`Self::decide_floor`] so a late
     /// Cert2 can still decide a gap view. Parked proposal halves survive as
-    /// long, so such a Cert2 can adopt one instead of fetching.
+    /// long, so such a Cert2 can adopt one instead of fetching. So does what a
+    /// vote2 reads and waits on (`blocks_reconstructed`, the stored and
+    /// requested writes, `pending_vote2`): a vote2 is owed down to the floor,
+    /// also for a view this node has decided or decided past.
     pub fn gc(&mut self, scope: GcScope) {
         match scope {
             GcScope::Local(view) => {
@@ -1352,8 +1352,8 @@ impl<T: NodeType> Consensus<T> {
             GcScope::Decided(view) => {
                 let vc = VidCommitment2::default();
                 self.blocks = self.blocks.split_off(&(view, vc));
-                self.blocks_reconstructed = self.blocks_reconstructed.split_off(&(view, vc));
                 let keep_from = self.decide_floor();
+                self.blocks_reconstructed = self.blocks_reconstructed.split_off(&(keep_from, vc));
                 self.certs1 = self.certs1.split_off(&ViewEpoch::start(keep_from));
                 self.certs2 = self.certs2.split_off(&ViewEpoch::start(keep_from));
                 self.decided_views = self.decided_views.split_off(&keep_from);
@@ -1367,12 +1367,15 @@ impl<T: NodeType> Consensus<T> {
                 self.signed_proposals = self.signed_proposals.split_off(&(view, c));
                 self.vid_shares = self.vid_shares.split_off(&view);
                 self.stored_proposals = self.stored_proposals.split_off(&view);
-                self.stored_vids = self.stored_vids.split_off(&view);
-                self.stored_actions = self.stored_actions.split_off(&(view, ActionKind::Vote));
-                self.requested_actions =
-                    self.requested_actions.split_off(&(view, ActionKind::Vote));
+                self.stored_vids = self.stored_vids.split_off(&keep_from);
+                self.stored_actions = self
+                    .stored_actions
+                    .split_off(&(keep_from, ActionKind::Vote));
+                self.requested_actions = self
+                    .requested_actions
+                    .split_off(&(keep_from, ActionKind::Vote));
                 self.pending_vote1 = self.pending_vote1.split_off(&ViewEpoch::start(view));
-                self.pending_vote2 = self.pending_vote2.split_off(&ViewEpoch::start(view));
+                self.pending_vote2 = self.pending_vote2.split_off(&ViewEpoch::start(keep_from));
                 self.pending_proposal = self.pending_proposal.split_off(&ViewEpoch::start(view));
                 self.pending_revote = self.pending_revote.split_off(&ViewEpoch::start(view));
                 self.pending_timeout_vote =
@@ -3485,10 +3488,6 @@ impl<T: NodeType> Consensus<T> {
         let Some(pending) = self.pending_vote2.get(&key) else {
             return;
         };
-        if self.certs2.contains_key(&key) {
-            self.pending_vote2.remove(&key);
-            return;
-        }
         if !self.vote2_persisted(view, pending.block_view) || !self.high_qc_persisted(pending.lock)
         {
             return;
@@ -3932,11 +3931,10 @@ impl<T: NodeType> Consensus<T> {
             self.persist_boundary_qc(&cert1, outbox);
         }
 
-        if self.voted_2_at(view, epoch)
-            || self.certs2.contains_key(&key)
-            || self.decided_views.contains(&view)
-            || view <= self.decide_floor()
-        {
+        // A `Certificate2` this node holds, or a decide of the view, does not
+        // excuse the vote: the certificate may have formed here from votes the
+        // other nodes never saw, and they may be waiting on this one.
+        if self.voted_2_at(view, epoch) || view <= self.decide_floor() {
             return;
         }
 

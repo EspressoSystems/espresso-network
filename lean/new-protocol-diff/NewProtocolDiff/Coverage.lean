@@ -90,10 +90,8 @@ def conjuncts (h : History) : Obligation → List (String × Bool)
         ∨ ∃ b ∈ proposalsHeld cfg h, Certifies c b ∧ h.HasPayload cfg b.viewNumber b.payloadCommit)),
       ("current", decide (NotBehindB cfg h c.data.epoch)),
       ("notVoted", decide (∀ vote ∈ vote2sSent h, vote.data.epoch = c.data.epoch → vote.view ≠ c.view)),
-      ("notCommitted", decide (∀ c2 ∈ cert2sHeld h, c2.data.epoch = c.data.epoch → c2.view ≠ c.view)),
       ("notPast", !decide (PastViewB cfg h c.view)),
-      ("afterAnchor", decide (cfg.anchorView < c.view)),
-      ("notDecidedPast", decide (∀ u ∈ decidedViews h, u < c.view)) ]
+      ("afterFloor", decide (AboveFloorB cfg h c.view)) ]
   | .decide c =>
     [ ("holds.cert2", decide (c ∈ cert2sHeld h)),
       ("holds.block", decide (∃ b ∈ proposalsHeld cfg h, Commits c b)),
@@ -245,8 +243,8 @@ def allConjuncts : List (String × List String) :=
       "notTimedOut", "notVoted", "inView"]),
     ("vote1Again", ["received", "wellFormed", "safe", "payload", "current", "notTimedOut",
       "notVoted", "notCommitted", "inView"]),
-    ("vote2", ["holds.cert1", "holds.block", "holds.payload", "current", "notVoted", "notCommitted",
-      "notPast", "afterAnchor", "notDecidedPast"]),
+    ("vote2", ["holds.cert1", "holds.block", "holds.payload", "current", "notVoted", "notPast",
+      "afterFloor"]),
     ("decide", ["holds.cert2", "holds.block", "holds.cert1", "notDecided", "afterFloor"]),
     ("propose", ["justified", "notProposed", "notTimedOut", "inView"]) ]
 

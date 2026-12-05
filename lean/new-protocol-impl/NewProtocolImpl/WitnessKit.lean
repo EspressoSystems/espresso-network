@@ -142,6 +142,36 @@ theorem decidedBefore_of {n : Nat} {v : ViewNumber}
   show u.toNat < v.toNat
   omega
 
+/-- A view after the anchor's is after the node's floor if every `Cert2` it holds is before the view. -/
+theorem afterFloor_of {n : Nat} {v : ViewNumber} (hgen : cfg.anchorView < v)
+    (hc2 : ∀ c2, (H cfg leader input k n).HasCert2 c2 → c2.view < v) :
+    (H cfg leader input k n).AfterFloor cfg v :=
+  ⟨hgen, fun u hu => by
+    have : u.toNat < v.toNat := decidedBefore_of hc2 u hu
+    have : (u - cfg.decideBuffer).toNat ≤ u.toNat := Nat.sub_le _ _
+    show (u - cfg.decideBuffer).toNat < v.toNat
+    omega⟩
+
+/--
+What `Synchrony.vote2BeforeFloor` asks of a node at a certificate `c`: it has decided
+nothing `Config.decideBuffer` or more past `c`'s view, or it has voted2 there. It is
+enough that the node has voted2 there whenever it holds a `Cert2` that far past.
+-/
+theorem beforeFloor_of {n : Nat} {c : Cert1} (hpos : 0 < c.view.toNat)
+    (hvoted : ∀ c2, (H cfg leader input k n).HasCert2 c2 →
+      c.view.toNat + cfg.decideBuffer ≤ c2.view.toNat →
+      ∃ vote : Vote2, (H cfg leader input k n).Sent (.vote2 vote)
+        ∧ vote.data.epoch = c.data.epoch ∧ vote.view = c.view) :
+    (∀ u, (H cfg leader input k n).DecidedView u → u - cfg.decideBuffer < c.view)
+      ∨ ∃ vote : Vote2, (H cfg leader input k n).Sent (.vote2 vote)
+        ∧ vote.data.epoch = c.data.epoch ∧ vote.view = c.view := by
+  refine Classical.or_iff_not_imp_right.mpr fun hno u hu => Nat.lt_of_not_le fun hle => hno ?_
+  obtain ⟨c2, hc2, hu2⟩ := decided_le_cert2 hu
+  refine hvoted c2 hc2 ?_
+  have h1 : c.view.toNat ≤ u.toNat - cfg.decideBuffer := hle
+  have h2 : u.toNat ≤ c2.view.toNat := hu2
+  omega
+
 /-! ## Views and epochs, from a candidate -/
 
 theorem inView_unique {h : History} {v w : ViewNumber} (hv : h.InView cfg v) (hw : h.InView cfg w) : v = w :=

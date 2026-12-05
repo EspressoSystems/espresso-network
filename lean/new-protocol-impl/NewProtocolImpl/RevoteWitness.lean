@@ -1320,20 +1320,14 @@ theorem votes2 (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ 15 * u +
     ⟨⟨blk u, hasCert1_of u (by omega), hasProposal_of u (by omega), ⟨Nat.le_refl _, rfl⟩,
       payload_of u hl (by omega)⟩,
       notBehind (by rw [cert_epoch]; have := eAt_facts u 5 (by omega); show eAt (15 * u + 5) ≤ u + 1; omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_,
-      by rw [cert_view]; show 0 < 3 * u + 1; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by rw [cert_view]; show 0 < 3 * u + 1; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', -, ⟨rfl, -⟩ | ⟨rfl, -⟩⟩ := sent_vote2 hv hjv
     · rw [cert_view] at hvv
       obtain rfl : u' = u := by have := view_inj hvv; omega
       exact hneg ⟨j, by omega, hjv⟩
     · rw [cert_view] at hvv; have := view_inj hvv; omega
-  · rw [cert_view] at hv2
-    rcases hasCert2 hc2 with ⟨x, rfl, hlt⟩ | ⟨x, rfl, hlt⟩
-    · have : 3 * x + 1 = 3 * u + 1 := view_inj hv2
-      omega
-    · have : 3 * x + 2 = 3 * u + 1 := view_inj hv2
-      omega
   · rw [cert_view]
     rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · obtain ⟨y, hle, hy⟩ := timedOut ht
@@ -1363,18 +1357,13 @@ theorem votes2R (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ 15 * u 
         have := eAt_facts u 7 (by omega)
         show eAt (15 * u + 7) ≤ u + 1
         omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_, by show 0 < 3 * u + 2; omega,
-      Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by show 0 < 3 * u + 2; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', -, ⟨rfl, -⟩ | ⟨rfl, -⟩⟩ := sent_vote2 hv hjv
     · have := view_inj hvv; omega
     · obtain rfl : u' = u := by have := view_inj hvv; omega
       exact hneg ⟨j, by omega, hjv⟩
-  · rcases hasCert2 hc2 with ⟨x, rfl, hlt⟩ | ⟨x, rfl, hlt⟩
-    · have : 3 * x + 1 = 3 * u + 2 := view_inj hv2
-      omega
-    · have : 3 * x + 2 = 3 * u + 2 := view_inj hv2
-      omega
   · rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · obtain ⟨y, hle, hy⟩ := timedOut ht
       have : 3 * u + 2 ≤ 3 * y + 3 := hle
@@ -1808,13 +1797,31 @@ theorem sync : Synchrony (net hv) 0 4 33 where
       have := (tm_facts x 10 (by omega)).1 (by omega)
       exact by_at hv (m := 15 * x + 11) (fun _ => by show tm (15 * x + 10) ≤ _; omega)
         (recv_at (k := k) x 10 (by omega) (by omega))
-  cert2Spread c k hk n hc k' hk' _ := by
-    simp only [net_time hv]
-    have hmax := Nat.le_max_left (tm n) 0
-    refine by_at hv (m := n + 1) (fun _ => by simp only [Nat.add_sub_cancel]; omega) ?_
-    rcases hasCert2 hc with ⟨x, rfl, hx⟩ | ⟨x, rfl, hx⟩
-    · exact hasC2_of x hx
-    · exact hasC2R_of x hx
+  vote2BeforeFloor c k hk n hfresh hmem _ hlock _ := by
+    rw [restrict_all (Kit.steady_of_uniform (fun _ _ _ h => h) hk)] at hlock ⊢
+    have hpos : cfg.anchorCert.view + 1 < c.view :=
+      hfresh k hk 0 (fun i hi => absurd hi (Nat.not_lt_zero _)) _ (Or.inl ⟨_, Or.inl rfl, rfl⟩)
+    rcases lockable_iff.mp hlock with rfl | ⟨x, rfl, -⟩ | ⟨x, rfl, -, -⟩
+    · exact absurd hpos (by decide)
+    · rw [cert_epoch] at hmem
+      refine Kit.beforeFloor_of (by rw [cert_view]; show 0 < 3 * x + 1; omega) fun c2 hc2 hle => ?_
+      rw [cert_view] at hle
+      obtain ⟨j, hj, hjv⟩ := votes2 hv k x (lag_member hmem)
+      refine ⟨_, sent_iff.mpr ⟨j, ?_, hjv⟩, rfl, (cert_view x).symm⟩
+      rcases hasCert2 hc2 with ⟨x', rfl, hx'⟩ | ⟨x', rfl, hx'⟩
+      · have : 3 * x + 1 + 20 ≤ 3 * x' + 1 := hle
+        omega
+      · have : 3 * x + 1 + 20 ≤ 3 * x' + 2 := hle
+        omega
+    · rw [cr_epoch] at hmem
+      refine Kit.beforeFloor_of (by show 0 < 3 * x + 2; omega) fun c2 hc2 hle => ?_
+      obtain ⟨j, hj, hjv⟩ := votes2R hv k x (lag_member hmem)
+      refine ⟨_, sent_iff.mpr ⟨j, ?_, hjv⟩, rfl, rfl⟩
+      rcases hasCert2 hc2 with ⟨x', rfl, hx'⟩ | ⟨x', rfl, hx'⟩
+      · have : 3 * x + 2 + 20 ≤ 3 * x' + 1 := hle
+        omega
+      · have : 3 * x + 2 + 20 ≤ 3 * x' + 2 := hle
+        omega
   certSpread c k hk n hc k' hk' _ := by
     simp only [net_time hv]
     have hmax := Nat.le_max_left (tm n) 0
