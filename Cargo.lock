@@ -3892,7 +3892,6 @@ dependencies = [
  "derivative",
  "dotenvy",
  "hotshot-types",
- "rand 0.8.6",
  "tagged-base64",
  "tempfile",
  "tracing",
