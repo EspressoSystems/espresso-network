@@ -22,7 +22,7 @@ use futures::future::Future;
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    Resolvable,
+    QueryError, QueryResult, Resolvable,
     availability::LeafId,
     data_source::{
         VersionedDataSource,
@@ -899,9 +899,11 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
         .saturating_sub(encoded_size(&final_leaf)?);
     let mut leaves = vec![leaf];
     for h in height + 1..final_height {
-        // A leaf this node lacks ends the run, and the requester asks for the rest from there.
-        let Ok(next) = load_leaf(tx, h).await else {
-            break;
+        let next = match load_leaf(tx, h).await {
+            Ok(next) => next,
+            // A leaf this node lacks ends the run, and the requester asks for the rest from there.
+            Err(QueryError::NotFound | QueryError::Missing | QueryError::Pruned { .. }) => break,
+            Err(err) => return Err(err).context(format!("loading leaf {h}")),
         };
         let Some(left) = room.checked_sub(encoded_size(&next)?) else {
             break;
@@ -959,7 +961,7 @@ async fn legacy_leaf_chain<Mode: TransactionMode>(
 async fn load_leaf<Mode: TransactionMode>(
     tx: &mut Transaction<Mode>,
     height: u64,
-) -> anyhow::Result<Leaf2> {
+) -> QueryResult<Leaf2> {
     let leaf = tx
         .get_leaf(LeafId::<SeqTypes>::from(height as usize))
         .await?;

@@ -24,7 +24,7 @@ use versions::NEW_PROTOCOL_VERSION;
 
 use crate::{
     api::RewardMerkleTreeV2Data,
-    catchup::verify_legacy_leaf_chain,
+    catchup::{leaf_chain_starting_at, verify_legacy_leaf_chain},
     request_response::{
         RequestResponseProtocol,
         request::{Request, Response},
@@ -543,7 +543,7 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
 }
 
 impl<P: SequencerPersistence> RequestResponseProtocol<P> {
-    /// The leaf chain from `height`, from the first peer that answers with a non-empty one.
+    /// The leaf chain from `height`, from the first peer that answers with one starting there.
     async fn request_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
         self.request_indefinitely(
             Request::Leaf(height),
@@ -551,12 +551,7 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
                 let Response::Leaf(leaves) = response else {
                     return Err(anyhow::anyhow!("expected leaf response"));
                 };
-                if leaves.is_empty() {
-                    return Err(anyhow::anyhow!(
-                        "received empty leaf chain for height {height}"
-                    ));
-                }
-                Ok(leaves)
+                leaf_chain_starting_at(height, leaves)
             },
         )
         .await

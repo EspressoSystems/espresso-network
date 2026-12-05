@@ -272,17 +272,31 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
             .await
     }
 
-    /// The leaf chain from `height`, from the most reliable peer that serves it.
+    /// The leaf chain from `height`, from the most reliable peer that serves one starting there.
     async fn fetch_leaf_chain(&self, retry: usize, height: u64) -> anyhow::Result<Vec<Leaf2>> {
         self.fetch(retry, |client| async move {
-            client
+            let chain = client
                 .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
                 .send()
-                .await
+                .await?;
+            leaf_chain_starting_at(height, chain)
         })
         .await
         .with_context(|| format!("failed to fetch leaf chain at height {height}"))
     }
+}
+
+/// `chain` if it is a leaf chain from `height`: not empty, and its first leaf at `height`.
+pub(crate) fn leaf_chain_starting_at(height: u64, chain: Vec<Leaf2>) -> anyhow::Result<Vec<Leaf2>> {
+    let first = chain
+        .first()
+        .with_context(|| format!("empty leaf chain for height {height}"))?;
+    ensure!(
+        first.height() == height,
+        "leaf chain for height {height} starts at height {}",
+        first.height()
+    );
+    Ok(chain)
 }
 
 /// Verify a legacy (pre-V6) leaf chain

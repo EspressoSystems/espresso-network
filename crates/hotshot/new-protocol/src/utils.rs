@@ -132,6 +132,13 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     ))
 }
 
+/// The most parts [`verify_new_protocol_leaf_chain_parts`] fetches to complete one cut chain.
+///
+/// The first responder picks the final leaf, and parts from other nodes can hold one leaf each, so
+/// this bounds the requests and the leaves one attempt can cost. A chain that needs more fails the
+/// attempt, and the next attempt can start from another node.
+pub const MAX_LEAF_CHAIN_PARTS: usize = 16;
+
 /// Verify a new-protocol leaf chain that may arrive in parts.
 ///
 /// A responder whose chain does not fit in one message cuts it after its first leaves and
@@ -139,8 +146,9 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
 /// `first_part` is such a response and `cert2` finalizes its last leaf. A whole chain is
 /// verified by [`verify_new_protocol_leaf_chain`] and `fetch_part` is not called. For a cut
 /// chain, `cert2` is first checked against the final leaf; then `fetch_part(h)` asks for the
-/// chain from each missing height `h`, and the leaves of each part that continue the chain
-/// below the final leaf are kept. The assembled chain is then verified as a whole.
+/// chain from each missing height `h`, at most [`MAX_LEAF_CHAIN_PARTS`] times, and the leaves of
+/// each part that continue the chain below the final leaf are kept. The assembled chain is then
+/// verified as a whole.
 pub async fn verify_new_protocol_leaf_chain_parts<T, F, Fut>(
     mut first_part: Vec<Leaf2<T>>,
     coordinator: &EpochMembershipCoordinator<T>,
@@ -183,11 +191,18 @@ where
 
     let mut chain = first_part;
     chain.truncate(run);
+    let mut parts = 0;
     while let Some(next) = chain
         .last()
         .and_then(|leaf| leaf.height().checked_add(1))
         .filter(|&next| next < final_height)
     {
+        ensure!(
+            parts < MAX_LEAF_CHAIN_PARTS,
+            "the leaf chain from height {expected_height} needs more than {MAX_LEAF_CHAIN_PARTS} \
+             parts"
+        );
+        parts += 1;
         let part = fetch_part(next)
             .await
             .with_context(|| format!("failed to fetch the leaf chain from height {next}"))?;
