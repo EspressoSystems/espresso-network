@@ -316,11 +316,14 @@ mod tests {
 
     fn timeout_cert_v3() -> TimeoutCertificate3<TestTypes> {
         use alloy::primitives::U256;
-        use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+        use hotshot_types::{
+            signature_key::BLSPubKey,
+            traits::signature_key::{SchemeId, SignatureKey},
+        };
 
         let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let entries = vec![key.stake_table_entry(U256::from(1))];
-        let signature = BLSPubKey::sign(&private_key, b"timeout").unwrap();
+        let signature = BLSPubKey::sign(&private_key, b"timeout", SchemeId::Bls).unwrap();
         TimeoutCertificate3::assemble(
             ViewNumber::new(7),
             EpochNumber::new(1),

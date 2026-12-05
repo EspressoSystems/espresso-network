@@ -489,7 +489,7 @@ mod test {
         data::{EpochNumber, ViewNumber},
         simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2},
         simple_vote::{NextEpochQuorumData2, QuorumData2, VersionedVoteData, Vote2Data},
-        traits::signature_key::SignatureKey,
+        traits::signature_key::{SchemeId, SignatureKey},
         vote::Certificate as _,
     };
     use pretty_assertions::assert_eq;
@@ -704,7 +704,7 @@ mod test {
         let pp = PubKey::public_parameter(entries, supermajority_threshold(total));
         let sigs = keys
             .iter()
-            .map(|key| PubKey::sign(key, msg).unwrap())
+            .map(|key| PubKey::sign(key, msg, SchemeId::Bls).unwrap())
             .enumerate()
             .collect::<BTreeMap<_, _>>();
         PubKey::assemble(&pp, &sigs).unwrap()
