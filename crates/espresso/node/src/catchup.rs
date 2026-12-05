@@ -2248,4 +2248,43 @@ mod test {
         assert_eq!(start.elapsed(), FALLBACK_DELAY);
         assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 2);
     }
+
+    /// A leaf chain is accepted as it is when it starts at the height asked for, and rejected when
+    /// it is empty or starts at another height.
+    #[tokio::test]
+    async fn test_leaf_chain_starting_at() {
+        let leaves: Vec<Leaf2> = light_client::testing::leaf_chain(1..=4, NEW_PROTOCOL_VERSION)
+            .await
+            .iter()
+            .map(|leaf| leaf.leaf().clone())
+            .collect();
+        let from_2 = leaves[1..].to_vec();
+        assert_eq!(from_2[0].height(), 2);
+
+        assert_eq!(
+            leaf_chain_starting_at(2, from_2.clone()).unwrap(),
+            from_2,
+            "a chain from the height asked for is returned as it is"
+        );
+        assert!(
+            leaf_chain_starting_at(1, from_2.clone()).is_err(),
+            "a chain from above the height asked for is rejected"
+        );
+        assert!(
+            leaf_chain_starting_at(3, from_2.clone()).is_err(),
+            "a chain from below the height asked for is rejected"
+        );
+        assert!(
+            leaf_chain_starting_at(2, vec![]).is_err(),
+            "an empty chain is rejected"
+        );
+
+        let single = leaves[3..].to_vec();
+        assert_eq!(single[0].height(), 4);
+        assert_eq!(
+            leaf_chain_starting_at(4, single.clone()).unwrap(),
+            single,
+            "a single leaf at the height asked for is returned as it is"
+        );
+    }
 }
