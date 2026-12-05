@@ -982,7 +982,7 @@ fn certificate<P: ParameterSet>(members: u8, signers: &[u8]) -> Certificate<P> {
             (index, keys[index].sign(MESSAGE).unwrap())
         })
         .collect();
-    // A zero threshold lets any signers, none included, assemble a certificate.
+    // A zero threshold lets any signers but none assemble a certificate.
     let params = CertificateParams {
         entries: &entries,
         threshold: U256::ZERO,
@@ -990,13 +990,21 @@ fn certificate<P: ParameterSet>(members: u8, signers: &[u8]) -> Certificate<P> {
     Certificate::assemble(&params, &signatures).unwrap()
 }
 
+/// A certificate with no signer, for a stake table of `members`.
+///
+/// `assemble` and `check` refuse it, but it decodes, so its empty value still has a binary form.
+fn certificate_without_signers<P: ParameterSet>(members: usize) -> Certificate<P> {
+    let signatures = TaggedBase64::new(Certificate::<P>::TAG, &[]).unwrap();
+    Certificate::try_from((signatures, bitvec![0; members])).unwrap()
+}
+
 /// Certificates of each shape: no signer, one, several, and an empty stake table.
 fn certificates<P: ParameterSet>() -> Vec<Certificate<P>> {
     vec![
-        certificate(4, &[]),
+        certificate_without_signers(4),
         certificate(4, &[2]),
         certificate(4, &[0, 1, 3]),
-        certificate(0, &[]),
+        certificate_without_signers(0),
     ]
 }
 
