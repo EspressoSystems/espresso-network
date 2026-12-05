@@ -50,6 +50,7 @@ use itertools::Itertools;
 
 use super::{
     RegisteredValidatorNoX25519, RegisteredValidatorPreOption, RegisteredValidatorPreSchnorrOption,
+    RegisteredValidatorPreSlhDsa,
 };
 use crate::{
     RECENT_STAKE_TABLES_LIMIT, ViewNumber,
@@ -63,9 +64,25 @@ use crate::{
 /// Deserialize a stake table from bytes, trying current and legacy formats.
 /// Returns (stake_tuple, needs_rewrite) where needs_rewrite=true means legacy format was used.
 fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
-    // Try current format (both keys as Option<KEY>).
+    // Try current format (both keys as Option<KEY>, with slh_dsa_key).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
+    }
+
+    // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
+    type PreSlhDsaMap = indexmap::IndexMap<Address, RegisteredValidatorPreSlhDsa>;
+    type PreSlhDsaTuple = (PreSlhDsaMap, Option<RewardAmount>, Option<StakeTableHash>);
+    if let Ok(pre_slh_dsa) = bincode::deserialize::<PreSlhDsaTuple>(bytes) {
+        let migrated: AuthenticatedValidatorMap = pre_slh_dsa
+            .0
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        return Ok(((migrated, pre_slh_dsa.1, pre_slh_dsa.2), true));
     }
 
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
@@ -2084,7 +2101,13 @@ mod test {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{BLSPubKey, persistence::tests::TestablePersistence};
+    use crate::{
+        BLSPubKey,
+        persistence::tests::{
+            TestablePersistence, ValidatorWithoutSlhDsaKey, authenticated_map,
+            slh_dsa_test_validators,
+        },
+    };
 
     #[async_trait]
     impl TestablePersistence for Persistence {
@@ -2400,6 +2423,7 @@ mod test {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         // Create an unauthenticated validator
@@ -2413,6 +2437,7 @@ mod test {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let mut validators: IndexMap<Address, RegisteredValidator<BLSPubKey>> = IndexMap::new();
@@ -2617,6 +2642,47 @@ mod test {
         assert!(
             exported.contains("consensus_disk_fsync_micros"),
             "{exported}"
+        );
+    }
+
+    /// A stake table stored before validators had an SLH-DSA key still loads, with the reward
+    /// and hash stored beside it.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+
+        let validators = slh_dsa_test_validators();
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(12_345)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        let stored: (
+            indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
+            Option<RewardAmount>,
+            Option<StakeTableHash>,
+        ) = (
+            validators
+                .iter()
+                .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(v)))
+                .collect(),
+            reward,
+            hash,
+        );
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("3.txt"), bincode::serialize(&stored).unwrap()).unwrap();
+
+        let expected = authenticated_map(validators);
+        let loaded = storage
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, (expected.clone(), reward, hash));
+
+        let latest = storage.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(
+            latest,
+            vec![(EpochNumber::new(3), (expected, reward), hash)]
         );
     }
 }
