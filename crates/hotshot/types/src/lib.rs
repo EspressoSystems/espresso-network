@@ -27,6 +27,7 @@ use crate::{addr::NetAddr, utils::bincode_opts};
 
 pub mod addr;
 pub mod consensus;
+pub mod consensus_signature;
 pub mod constants;
 pub mod data;
 /// Holds the types and functions for DRB computation.
