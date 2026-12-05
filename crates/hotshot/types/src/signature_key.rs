@@ -484,6 +484,19 @@ mod tests {
         assert!(BLSPubKey::assemble(&no_threshold, &one_signer).is_ok());
     }
 
+    /// No signers meet a zero threshold, and are still not a certificate.
+    #[test]
+    fn test_a_certificate_without_signers_is_rejected() {
+        let (keys, entries) = committee_of_three();
+        let no_threshold = BLSPubKey::public_parameter(&entries, U256::ZERO);
+
+        assert!(BLSPubKey::assemble(&no_threshold, &BTreeMap::new()).is_err());
+
+        let signature = BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap();
+        let empty = (signature, bitvec![0; entries.len()]);
+        assert!(BLSPubKey::check(&no_threshold, &MSG, &empty).is_err());
+    }
+
     /// A certificate has one signer bit for each entry of its stake table. Its signers hold the
     /// threshold in every table here, so the length is what is rejected.
     #[test]
