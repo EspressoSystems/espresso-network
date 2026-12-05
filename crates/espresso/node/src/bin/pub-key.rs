@@ -3,7 +3,7 @@ use clap::{Parser, ValueEnum};
 use derive_more::Display;
 use espresso_node::keyset::{KeySet, KeySetOptions};
 use espresso_types::PubKey;
-use hotshot_types::{light_client::StateKeyPair, traits::signature_key::SignatureKey, x25519};
+use hotshot_types::{light_client::StateKeyPair, x25519};
 
 #[derive(Clone, Copy, Debug, Display, Default, ValueEnum)]
 enum Scheme {
@@ -26,7 +26,7 @@ impl Scheme {
                     scheme.print(keys)?;
                 }
             },
-            Scheme::Bls => println!("{}", PubKey::from_private(&keys.staking)),
+            Scheme::Bls => println!("{}", PubKey::from(&keys.staking)),
             Scheme::Schnorr => println!(
                 "{}",
                 StateKeyPair::from_sign_key(keys.state.clone()).ver_key()

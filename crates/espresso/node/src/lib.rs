@@ -287,7 +287,7 @@ where
         ]);
 
     // Stick our public key in `metrics` so it is easily accessible via the status API.
-    let pub_key = BLSPubKey::from_private(&network_params.private_staking_key);
+    let pub_key = BLSPubKey::from(&network_params.private_staking_key);
     metrics
         .text_family("node".into(), vec!["key".into()])
         .create(vec![pub_key.to_string()]);
@@ -466,8 +466,8 @@ fn local_validator_config(
 ) -> ValidatorConfig<SeqTypes> {
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
-        public_key: BLSPubKey::from_private(&staking_key),
-        private_key: staking_key,
+        public_key: BLSPubKey::from(&staking_key),
+        private_key: staking_key.into(),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
@@ -858,6 +858,7 @@ pub mod testing {
     use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         HotShotConfig, PeerConfig, PeerConnectInfo,
+        consensus_signature::ConsensusPrivKey,
         data::EpochNumber,
         event::LeafInfo,
         light_client::StateKeyPair,
@@ -895,7 +896,7 @@ pub mod testing {
 
     pub struct TestConfigBuilder<const NUM_NODES: usize> {
         config: HotShotConfig<SeqTypes>,
-        priv_keys: Vec<BLSPrivKey>,
+        priv_keys: Vec<ConsensusPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
@@ -939,7 +940,7 @@ pub mod testing {
     }
 
     pub fn staking_priv_keys(
-        priv_keys: &[BLSPrivKey],
+        priv_keys: &[ConsensusPrivKey],
         state_key_pairs: &[StateKeyPair],
         coordinator_addrs: &[NetAddr],
         num_nodes: usize,
@@ -953,7 +954,7 @@ pub mod testing {
             .enumerate()
             .map(|(i, ((eth, bls), state))| StakingKeySet {
                 signer: eth,
-                bls: bls.clone().into(),
+                bls: bls.bls().clone().into(),
                 state: state.clone(),
                 // x25519 key derived from the BLS key, matching `init_node`'s
                 // cliquenet bind.
@@ -1292,7 +1293,7 @@ pub mod testing {
     #[derive(Clone)]
     pub struct TestConfig<const NUM_NODES: usize> {
         config: HotShotConfig<SeqTypes>,
-        priv_keys: Vec<BLSPrivKey>,
+        priv_keys: Vec<ConsensusPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
@@ -1385,7 +1386,7 @@ pub mod testing {
         /// the genesis stake table, so a rotated node stops contributing
         /// state-relay signatures. No test combines rotation with a state
         /// relay yet.
-        pub fn set_consensus_keys(&mut self, i: usize, bls: BLSPrivKey, state: StateKeyPair) {
+        pub fn set_consensus_keys(&mut self, i: usize, bls: ConsensusPrivKey, state: StateKeyPair) {
             self.priv_keys[i] = bls;
             self.state_key_pairs[i] = state;
         }
