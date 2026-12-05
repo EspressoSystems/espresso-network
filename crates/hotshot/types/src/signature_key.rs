@@ -380,7 +380,7 @@ mod tests {
     use bitvec::prelude::*;
     use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
 
-    use super::{BLSPubKey, ConsensusPrivKey};
+    use super::{BLSPubKey, ConsensusPrivKey, ConsensusSignature};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
@@ -492,8 +492,12 @@ mod tests {
 
         assert!(BLSPubKey::assemble(&no_threshold, &BTreeMap::new()).is_err());
 
-        let signature = BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap();
-        let empty = (signature, bitvec![0; entries.len()]);
+        let ConsensusSignature::Bls(signature) =
+            BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
+        let empty = (signature, bitvec![0; entries.len()]).into();
         assert!(BLSPubKey::check(&no_threshold, &MSG, &empty).is_err());
     }
 
