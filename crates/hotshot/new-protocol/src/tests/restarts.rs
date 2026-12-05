@@ -16,7 +16,10 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
-    traits::{signature_key::SignatureKey, storage::Storage as _},
+    traits::{
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage as _,
+    },
     upgrade_config::UpgradeConfig,
     x25519::Keypair,
 };
@@ -437,7 +440,7 @@ async fn restarted_node_does_not_serve_a_proposal_its_leader_did_not_sign() {
     node.storage()
         .append_proposal_wrapper(&SignedProposal {
             data: QuorumProposalWrapper::from(view.proposal.data.clone()),
-            signature: BLSPubKey::sign(&node_private_key, &[]).unwrap(),
+            signature: BLSPubKey::sign(&node_private_key, &[], SchemeId::Bls).unwrap(),
             _pd: PhantomData,
         })
         .await

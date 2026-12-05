@@ -18,7 +18,7 @@ use hotshot_types::{
     signature_key::{BLSPrivKey, BLSPubKey},
     simple_certificate::TimeoutCertificate2,
     simple_vote::{HasEpoch, TimeoutData2},
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
 };
 
 use super::common::{
@@ -323,7 +323,8 @@ async fn upgrade_proposal_and_vote_name_the_epoch_of_their_data() {
     let (_, private_key) = key_pair(2);
     let upgrade = test_upgrade_lock::<TestTypes>().upgrade();
     let data = expected_upgrade_data(&upgrade, VIEW, epoch(3)).expect("the view is small");
-    let signature = BLSPubKey::sign(&private_key, data.commit().as_ref()).expect("the key signs");
+    let signature = BLSPubKey::sign(&private_key, data.commit().as_ref(), SchemeId::Bls)
+        .expect("the key signs");
     let proposal = SignedProposal::new(
         UpgradeProposal2 {
             upgrade_proposal: data,
@@ -400,8 +401,8 @@ async fn proposal_fetch_names_the_epoch_of_a_response_only() {
         view_number: VIEW,
         key,
     };
-    let signature =
-        BLSPubKey::sign(&private_key, payload.commit().as_ref()).expect("the key signs");
+    let signature = BLSPubKey::sign(&private_key, payload.commit().as_ref(), SchemeId::Bls)
+        .expect("the key signs");
     let request = ProposalFetchRequest { payload, signature };
 
     assert_eq!(

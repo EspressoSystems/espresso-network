@@ -43,7 +43,7 @@ use hotshot_types::{
         BlockPayload,
         block_contents::BlockHeader,
         election::Membership,
-        signature_key::{SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     vote::{Certificate, Vote},
 };
@@ -567,8 +567,9 @@ impl World {
         };
         let leaf = Leaf2::from(proposal.clone());
         let (leader, leader_key) = self.leader(*committee_epoch, def.view);
-        let signature = <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref())
-            .expect("the leader signs the leaf");
+        let signature =
+            <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref(), SchemeId::Bls)
+                .expect("the leader signs the leaf");
         if epoch_length(self.epoch_height)
             .position(def.height)
             .is_root()

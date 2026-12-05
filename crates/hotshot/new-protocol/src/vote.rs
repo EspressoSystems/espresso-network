@@ -798,7 +798,7 @@ mod tests {
         stake_table::StakeTableEntries,
         traits::{
             node_implementation::NodeType,
-            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey},
+            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey},
         },
         vote::{Certificate, HasViewNumber, Vote, VoteAccumulator},
     };
@@ -1027,7 +1027,7 @@ mod tests {
             VersionedVoteData::<TestTypes, _>::new(data.clone(), view, &test_upgrade_lock())
                 .unwrap()
                 .commit();
-        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref()).unwrap();
+        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
         SimpleVote {
             signature: (pub_key, bad_sig),
             data,
@@ -1413,7 +1413,7 @@ mod tests {
                 .commit();
             TimeoutVoteMessage3 {
                 signer: pub_key,
-                signature: BLSPubKey::sign(&priv_key, commit.as_ref()).unwrap(),
+                signature: BLSPubKey::sign(&priv_key, commit.as_ref(), SchemeId::Bls).unwrap(),
                 view,
                 epoch,
                 lock: None,
@@ -2341,7 +2341,7 @@ mod tests {
             VersionedVoteData::<TestTypes, _>::new(data.clone(), view, &test_upgrade_lock())
                 .unwrap()
                 .commit();
-        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref()).unwrap();
+        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
         SimpleVote {
             signature: (pub_key, bad_sig),
             data,

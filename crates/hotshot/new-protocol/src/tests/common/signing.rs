@@ -48,9 +48,9 @@ pub(crate) fn test_memberships() -> EpochMembershipCoordinator<TestTypes> {
 
 /// A signer for `private_key` over the memberships of the ten test nodes.
 ///
-/// A signature does not depend on the memberships yet. Once the scheme follows
-/// the keys of an epoch's stake table, a stake table of BLS keys keeps these
-/// test signatures BLS.
+/// It signs with the scheme of the message epoch's stake table, or with BLS
+/// for an epoch whose stake table is not loaded. Every key here is BLS, so its
+/// signatures are BLS.
 pub(crate) fn test_signer(private_key: &BLSPrivKey) -> Signer<TestTypes> {
     Signer::new(private_key.clone(), test_memberships())
 }
