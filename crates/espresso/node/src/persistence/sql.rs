@@ -52,7 +52,10 @@ use hotshot_types::{
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
     simple_vote::LockView,
-    traits::block_contents::{BlockHeader, BlockPayload},
+    traits::{
+        block_contents::{BlockHeader, BlockPayload},
+        signature_key::SchemeId,
+    },
     vote::HasViewNumber,
 };
 use indexmap::IndexMap;
@@ -1849,6 +1852,24 @@ fn deserialize_authenticated_validator_map(
         .collect()
 }
 
+/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table.
+fn scheme_column(scheme: SchemeId) -> &'static str {
+    match scheme {
+        SchemeId::Bls => "bls",
+        SchemeId::SlhDsa => "slh-dsa",
+    }
+}
+
+/// The scheme in `epoch_drb_and_root.stake_scheme`. A table stored before the column existed has
+/// none and is BLS.
+fn scheme_from_column(column: Option<&str>) -> anyhow::Result<SchemeId> {
+    match column {
+        None | Some("bls") => Ok(SchemeId::Bls),
+        Some("slh-dsa") => Ok(SchemeId::SlhDsa),
+        Some(other) => bail!("unknown stake table scheme {other:?}"),
+    }
+}
+
 #[async_trait]
 impl MembershipPersistence for Persistence {
     async fn load_stake(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTuple>> {
@@ -1858,8 +1879,8 @@ impl MembershipPersistence for Persistence {
             .await?
             .fetch_optional(
                 query(
-                    "SELECT stake, block_reward, stake_table_hash FROM epoch_drb_and_root WHERE \
-                     epoch = $1 AND stake IS NOT NULL",
+                    "SELECT stake, block_reward, stake_table_hash, stake_scheme FROM \
+                     epoch_drb_and_root WHERE epoch = $1 AND stake IS NOT NULL",
                 )
                 .bind(epoch.u64() as i64),
             )
@@ -1870,6 +1891,7 @@ impl MembershipPersistence for Persistence {
                 let stake_table_bytes: Vec<u8> = row.get("stake");
                 let reward_bytes: Option<Vec<u8>> = row.get("block_reward");
                 let stake_table_hash_bytes: Option<Vec<u8>> = row.get("stake_table_hash");
+                let scheme: Option<String> = row.get("stake_scheme");
                 let stake_table = deserialize_authenticated_validator_map(&stake_table_bytes)?;
                 let reward: Option<RewardAmount> = reward_bytes
                     .map(|b| bincode::deserialize(&b).context("deserializing block_reward"))
@@ -1878,7 +1900,12 @@ impl MembershipPersistence for Persistence {
                     .map(|b| bincode::deserialize(&b).context("deserializing stake table hash"))
                     .transpose()?;
 
-                Ok((stake_table, reward, stake_table_hash))
+                Ok((
+                    stake_table,
+                    reward,
+                    stake_table_hash,
+                    scheme_from_column(scheme.as_deref())?,
+                ))
             })
             .transpose()
     }
@@ -1966,9 +1993,15 @@ impl MembershipPersistence for Persistence {
     async fn load_latest_stake(&self, limit: u64) -> anyhow::Result<Option<Vec<IndexedStake>>> {
         let mut tx = self.db.read().await?;
 
-        let rows = match query_as::<(i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>(
-            "SELECT epoch, stake, block_reward, stake_table_hash FROM epoch_drb_and_root WHERE \
-             stake is NOT NULL ORDER BY epoch DESC LIMIT $1",
+        let rows = match query_as::<(
+            i64,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+        )>(
+            "SELECT epoch, stake, block_reward, stake_table_hash, stake_scheme FROM \
+             epoch_drb_and_root WHERE stake is NOT NULL ORDER BY epoch DESC LIMIT $1",
         )
         .bind(limit as i64)
         .fetch_all(tx.as_mut())
@@ -1984,7 +2017,7 @@ impl MembershipPersistence for Persistence {
         let stakes: anyhow::Result<Vec<IndexedStake>> = rows
             .into_iter()
             .map(
-                |(id, stake_bytes, reward_bytes_opt, stake_table_hash_bytes_opt)| {
+                |(id, stake_bytes, reward_bytes_opt, stake_table_hash_bytes_opt, scheme)| {
                     let stake_table = deserialize_authenticated_validator_map(&stake_bytes)?;
 
                     let block_reward: Option<RewardAmount> = reward_bytes_opt
@@ -1999,6 +2032,7 @@ impl MembershipPersistence for Persistence {
                         EpochNumber::new(id as u64),
                         (stake_table, block_reward),
                         stake_table_hash,
+                        scheme_from_column(scheme.as_deref())?,
                     ))
                 },
             )
@@ -2013,6 +2047,7 @@ impl MembershipPersistence for Persistence {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         let epoch_i64 = epoch.u64() as i64;
         let stake_table_bytes = bincode::serialize(&stake).context("serializing stake table")?;
@@ -2027,10 +2062,12 @@ impl MembershipPersistence for Persistence {
             // A write without a reward or hash keeps the stored one.
             tx.execute(
                 query(
-                    "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash)
-                    VALUES ($1, $2, $3, $4)
+                    "INSERT INTO epoch_drb_and_root
+                        (epoch, stake, block_reward, stake_table_hash, stake_scheme)
+                    VALUES ($1, $2, $3, $4, $5)
                     ON CONFLICT (epoch) DO UPDATE SET
                         stake = excluded.stake,
+                        stake_scheme = excluded.stake_scheme,
                         block_reward = COALESCE(
                             excluded.block_reward, epoch_drb_and_root.block_reward),
                         stake_table_hash = COALESCE(
@@ -2039,7 +2076,8 @@ impl MembershipPersistence for Persistence {
                 .bind(epoch_i64)
                 .bind(stake_table_bytes.clone())
                 .bind(reward_bytes.clone())
-                .bind(stake_table_hash_bytes.clone()),
+                .bind(stake_table_hash_bytes.clone())
+                .bind(scheme_column(scheme)),
             )
             .await?;
             tx.commit().await

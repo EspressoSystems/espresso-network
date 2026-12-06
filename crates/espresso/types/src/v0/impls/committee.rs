@@ -16,12 +16,12 @@ use hotshot_types::{
         DrbResult, INITIAL_DRB_RESULT,
         election::{RandomizedCommittee, generate_stake_cdf, select_randomized_leader},
     },
-    epoch_membership::EpochMembershipCoordinator,
+    epoch_membership::{EpochMembershipCoordinator, stake_table_scheme},
     signature_key::BLSPubKey,
     stake_table::StakeTableEntry,
     traits::{
         election::{GenesisStakeTables, Membership, MembershipSnapshot},
-        signature_key::{SignatureKey as _, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey as _, StakeTableEntryType},
     },
     utils::{epoch_from_block_number, root_block_in_epoch, transition_block_for_epoch},
 };
@@ -41,6 +41,8 @@ use super::{
     AuthenticatedValidatorMap, RegisteredValidatorMap, StakeTableHash, StakeTableState,
     compute_block_reward,
 };
+#[cfg(feature = "node")]
+use crate::v0_3::consensus_scheme;
 use crate::{
     Header, Leaf2, PubKey, SeqTypes,
     traits::StateCatchup,
@@ -135,22 +137,35 @@ struct EpochCommittee {
     block_reward: Option<RewardAmount>,
     stake_table_hash: Option<StakeTableHash>,
     header: Option<Header>,
+    /// The scheme of the keys that name the members.
+    #[cfg_attr(not(feature = "node"), allow(dead_code))]
+    scheme: SchemeId,
 }
 
 impl EpochCommittee {
+    /// Names every validator by its key of `scheme`.
+    ///
+    /// # Errors
+    ///
+    /// If a validator has no key of `scheme`. Selection guarantees one, so this only guards
+    /// stored and reused tables: leaving the validator out would change the quorum.
     fn new(
         validators: AuthenticatedValidatorMap,
+        scheme: SchemeId,
         block_reward: Option<RewardAmount>,
         hash: Option<StakeTableHash>,
         header: Option<Header>,
-    ) -> Self {
+    ) -> Result<Self, MissingConsensusKey> {
         let mut address_mapping = HashMap::new();
-        let stake_table: IndexMap<PubKey, PeerConfig<SeqTypes>> = validators
+        let stake_table = validators
             .values()
             .map(|v| {
-                let key = PubKey::from(*v.stake_table_key());
+                let key = v.consensus_key(scheme).ok_or(MissingConsensusKey {
+                    account: v.account,
+                    scheme,
+                })?;
                 address_mapping.insert(key, v.account);
-                (
+                Ok((
                     key,
                     PeerConfig {
                         stake_table_entry: key.stake_table_entry(v.stake),
@@ -163,14 +178,14 @@ impl EpochCommittee {
                             })
                         }),
                     },
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<IndexMap<PubKey, PeerConfig<SeqTypes>>, _>>()?;
 
         let eligible_leaders: Vec<PeerConfig<SeqTypes>> =
             stake_table.iter().map(|(_, l)| l.clone()).collect();
 
-        Self {
+        Ok(Self {
             eligible_leaders,
             stake_table,
             validators,
@@ -178,8 +193,17 @@ impl EpochCommittee {
             block_reward,
             stake_table_hash: hash,
             header,
-        }
+            scheme,
+        })
     }
+}
+
+/// A validator without a key of its stake table's scheme.
+#[derive(Debug, Error)]
+#[error("validator {account:#x} has no {scheme:?} key")]
+struct MissingConsensusKey {
+    account: Address,
+    scheme: SchemeId,
 }
 
 /// The table of one epoch as its root header defines it.
@@ -191,6 +215,9 @@ struct DerivedStakeTable {
     all_validators: RegisteredValidatorMap,
     block_reward: Option<RewardAmount>,
     stake_table_hash: Option<StakeTableHash>,
+    /// The scheme of the keys that name `validators`: the held committee's, or the one of the
+    /// version the set was selected at.
+    scheme: SchemeId,
 }
 
 impl EpochCommittees {
@@ -489,6 +516,7 @@ impl EpochCommittees {
             block_reward: Default::default(),
             stake_table_hash: None,
             header: None,
+            scheme: stake_table_scheme(stake_table.iter()),
         });
 
         let mut snapshots = BTreeMap::new();
@@ -624,6 +652,7 @@ impl EpochCommittees {
             all_validators,
             block_reward,
             stake_table_hash,
+            scheme,
         } = self
             .derive_stake_table(
                 epoch,
@@ -636,10 +665,14 @@ impl EpochCommittees {
 
         let committee = EpochCommittee::new(
             active_validators,
+            scheme,
             block_reward,
             stake_table_hash,
             Some(block_header.clone()),
-        );
+        )
+        .map_err(|err| {
+            EpochCommitteesError::Message(format!("the stake table of epoch {epoch}: {err}"))
+        })?;
 
         let previous_epoch = EpochNumber::new(epoch.saturating_sub(1));
         let decided_hash = block_header.next_stake_table_hash();
@@ -667,6 +700,7 @@ impl EpochCommittees {
                     previous_committee.validators.clone(),
                     previous_committee.block_reward,
                     previous_committee.stake_table_hash,
+                    previous_committee.scheme,
                 )
                 .await
                 .map_err(EpochCommitteesError::Storage)?;
@@ -737,14 +771,19 @@ impl EpochCommittees {
 
         // A held committee keeps its validators, and its hash unless that is missing; without a
         // held committee, or without its hash, the validators are derived from events.
-        let (active_validators, all_validators, stake_table_hash) = match held {
+        let (active_validators, all_validators, stake_table_hash, scheme) = match held {
             Some(committee) => {
                 if let Some(reward) = committee.block_reward {
                     block_reward = Some(reward);
                 }
 
                 if let Some(hash) = committee.stake_table_hash {
-                    (committee.validators.clone(), Default::default(), Some(hash))
+                    (
+                        committee.validators.clone(),
+                        Default::default(),
+                        Some(hash),
+                        committee.scheme,
+                    )
                 } else {
                     // if stake table hash is missing then recalculate from events
                     info!("Stake table hash missing for epoch {epoch}. recalculating from events.");
@@ -753,10 +792,12 @@ impl EpochCommittees {
                         .fetch(epoch, header, source)
                         .await
                         .map_err(EpochCommitteesError::Fetcher)?;
+                    let scheme = consensus_scheme(set.protocol_version());
                     (
                         set.active_validators,
                         set.all_validators,
                         set.stake_table_hash,
+                        scheme,
                     )
                 }
             },
@@ -768,10 +809,12 @@ impl EpochCommittees {
                     .fetch(epoch, header, source)
                     .await
                     .map_err(EpochCommitteesError::Fetcher)?;
+                let scheme = consensus_scheme(set.protocol_version());
                 (
                     set.active_validators,
                     set.all_validators,
                     set.stake_table_hash,
+                    scheme,
                 )
             },
         };
@@ -802,6 +845,7 @@ impl EpochCommittees {
             all_validators,
             block_reward,
             stake_table_hash,
+            scheme,
         })
     }
 
@@ -911,6 +955,7 @@ impl EpochCommittees {
                 derived.validators,
                 derived.block_reward,
                 derived.stake_table_hash,
+                derived.scheme,
             )
             .await
             .map_err(EpochCommitteesError::Storage)?;
@@ -950,12 +995,20 @@ impl EpochCommittees {
         };
 
         let first_epoch = self.inner.read().first_epoch;
-        for (epoch, (validators, block_reward), stake_table_hash) in loaded_stake {
+        for (epoch, (validators, block_reward), stake_table_hash, scheme) in loaded_stake {
             // `new` seeded the epochs up to `first_epoch + 1` with the genesis stake table.
             if epoch <= first_epoch + 1 {
                 continue;
             }
-            let committee = EpochCommittee::new(validators, block_reward, stake_table_hash, None);
+            let committee =
+                match EpochCommittee::new(validators, scheme, block_reward, stake_table_hash, None)
+                {
+                    Ok(committee) => committee,
+                    Err(err) => {
+                        error!(%epoch, "not reloading the stored stake table: {err}");
+                        continue;
+                    },
+                };
             self.inner
                 .write()
                 .put_epoch_committee(epoch, Arc::new(committee));
@@ -1193,7 +1246,7 @@ impl Membership<SeqTypes> for EpochCommittees {
             Some((stake, drb, header))
         })
         .await;
-        let ((validators, block_reward, stake_table_hash), drb, header) = match read {
+        let ((validators, block_reward, stake_table_hash, scheme), drb, header) = match read {
             Ok(Some(loaded)) => loaded,
             Ok(None) => return None,
             Err(_) => {
@@ -1216,12 +1269,14 @@ impl Membership<SeqTypes> for EpochCommittees {
             has_header = header.is_some(),
             "stake table loaded from persistence"
         );
-        let committee = Arc::new(EpochCommittee::new(
-            validators,
-            block_reward,
-            stake_table_hash,
-            header,
-        ));
+        let committee =
+            match EpochCommittee::new(validators, scheme, block_reward, stake_table_hash, header) {
+                Ok(committee) => Arc::new(committee),
+                Err(err) => {
+                    warn!(%epoch, "the stored stake table cannot be used: {err}");
+                    return None;
+                },
+            };
         let randomized = drb.map(|drb| {
             let leaders = committee
                 .eligible_leaders

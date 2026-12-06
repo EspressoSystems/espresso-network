@@ -44,6 +44,7 @@ use hotshot_types::{
     traits::{
         block_contents::{BlockHeader, BlockPayload},
         node_implementation::NodeType,
+        signature_key::SchemeId,
     },
     vote::HasViewNumber,
 };
@@ -65,9 +66,23 @@ use crate::{
 /// Deserialize a stake table from bytes, trying current and legacy formats.
 /// Returns (stake_tuple, needs_rewrite) where needs_rewrite=true means legacy format was used.
 fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
-    // Try current format (both keys as Option<KEY>, with slh_dsa_key).
+    // Try current format (both keys as Option<KEY>, with slh_dsa_key, and the scheme).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
+    }
+
+    // Pre-scheme: the current validators without the scheme, which is BLS for every table
+    // stored before it was kept.
+    type PreSchemeTuple = (
+        AuthenticatedValidatorMap,
+        Option<RewardAmount>,
+        Option<StakeTableHash>,
+    );
+    if let Ok(pre_scheme) = bincode::deserialize::<PreSchemeTuple>(bytes) {
+        return Ok((
+            (pre_scheme.0, pre_scheme.1, pre_scheme.2, SchemeId::Bls),
+            true,
+        ));
     }
 
     // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
@@ -83,7 +98,10 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_slh_dsa.1, pre_slh_dsa.2), true));
+        return Ok((
+            (migrated, pre_slh_dsa.1, pre_slh_dsa.2, SchemeId::Bls),
+            true,
+        ));
     }
 
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
@@ -99,7 +117,10 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_schnorr.1, pre_schnorr.2), true));
+        return Ok((
+            (migrated, pre_schnorr.1, pre_schnorr.2, SchemeId::Bls),
+            true,
+        ));
     }
 
     // Pre-Option: both keys raw, x25519/p2p fields present.
@@ -115,7 +136,7 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_option.1, pre_option.2), true));
+        return Ok(((migrated, pre_option.1, pre_option.2, SchemeId::Bls), true));
     }
 
     // Pre-x25519: RegisteredValidator without x25519_key/p2p_addr.
@@ -135,7 +156,7 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
             )
         })
         .collect();
-    Ok(((migrated, legacy.1, legacy.2), true))
+    Ok(((migrated, legacy.1, legacy.2, SchemeId::Bls), true))
 }
 
 /// Options for file system backed persistence.
@@ -1706,7 +1727,7 @@ impl MembershipPersistence for Persistence {
                     file_path.display()
                 )
             })?;
-            validator_sets.push((epoch, (stake.0, stake.1), stake.2));
+            validator_sets.push((epoch, (stake.0, stake.1), stake.2, stake.3));
         }
 
         Ok(Some(validator_sets))
@@ -1718,6 +1739,7 @@ impl MembershipPersistence for Persistence {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         let mut inner = self.inner.write().await;
         let dir_path = &inner.stake_table_dir_path();
@@ -1731,9 +1753,12 @@ impl MembershipPersistence for Persistence {
             if block_reward.is_some() && stake_table_hash.is_some() || !file_path.is_file() {
                 (block_reward, stake_table_hash)
             } else {
-                let (_, stored_reward, stored_hash) = fs::read(&file_path)
+                let (stored_reward, stored_hash) = fs::read(&file_path)
                     .map_err(anyhow::Error::from)
-                    .and_then(|bytes| Ok(deserialize_stake_table(&bytes)?.0))
+                    .and_then(|bytes| {
+                        let (stored, _) = deserialize_stake_table(&bytes)?;
+                        Ok((stored.1, stored.2))
+                    })
                     .inspect_err(|err| tracing::warn!(%epoch, "unreadable stake file: {err:#}"))
                     .unwrap_or_default();
                 (
@@ -1749,7 +1774,7 @@ impl MembershipPersistence for Persistence {
                 Ok(true)
             },
             |mut file| {
-                let data: StakeTuple = (stake, block_reward, stake_table_hash);
+                let data: StakeTuple = (stake, block_reward, stake_table_hash, scheme);
                 let bytes =
                     bincode::serialize(&data).context("serializing combined stake table")?;
                 file.write_all(&bytes)?;

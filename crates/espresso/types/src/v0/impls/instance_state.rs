@@ -14,8 +14,12 @@ use async_trait::async_trait;
 #[cfg(feature = "node")]
 use hotshot_contract_adapter::sol_types::{LightClientV3, StakeTableV3};
 use hotshot_types::{
-    HotShotConfig, data::EpochNumber, drb::DrbResult, epoch_membership::EpochMembershipCoordinator,
-    signature_key::BLSPubKey, traits::states::InstanceState,
+    HotShotConfig,
+    data::EpochNumber,
+    drb::DrbResult,
+    epoch_membership::EpochMembershipCoordinator,
+    signature_key::BLSPubKey,
+    traits::{signature_key::SchemeId, states::InstanceState},
 };
 use moka::future::Cache;
 use vbs::version::Version;
@@ -252,6 +256,7 @@ impl MembershipPersistence for NoStorage {
         _stake: AuthenticatedValidatorMap,
         _block_reward: Option<RewardAmount>,
         _stake_table_hash: Option<StakeTableHash>,
+        _scheme: SchemeId,
     ) -> anyhow::Result<()> {
         Ok(())
     }

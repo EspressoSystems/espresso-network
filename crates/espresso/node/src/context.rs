@@ -13,7 +13,7 @@ use derivative::Derivative;
 use espresso_types::{
     NodeState, PubKey, Transaction, ValidatedState,
     v0::traits::{EventConsumer as PersistenceEventConsumer, SequencerPersistence},
-    v0_3::StakeTableError,
+    v0_3::{StakeTableError, consensus_scheme},
 };
 use futures::{
     future::join_all,
@@ -657,17 +657,19 @@ async fn connect_startup_peers(
             .validator_set_at(l1_block, version)
             .await
         {
-            Ok(set) => set
-                .active_validators()
-                .values()
-                .map(|validator| {
-                    (
-                        PubKey::from(*validator.stake_table_key()),
-                        validator.x25519_key,
-                        validator.p2p_addr.clone(),
-                    )
-                })
-                .collect(),
+            Ok(set) => {
+                let scheme = consensus_scheme(version);
+                set.active_validators()
+                    .values()
+                    .filter_map(|validator| {
+                        Some((
+                            validator.consensus_key(scheme)?,
+                            validator.x25519_key,
+                            validator.p2p_addr.clone(),
+                        ))
+                    })
+                    .collect()
+            },
             Err(err) if is_no_valid_validators(&err) => Vec::new(),
             Err(err) => return Err(err.context("dialing the validators active on L1")),
         };

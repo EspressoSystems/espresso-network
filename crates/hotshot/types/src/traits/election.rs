@@ -26,7 +26,7 @@ use crate::{
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     stake_table::{one_honest_threshold, supermajority_threshold, upgrade_threshold},
-    traits::signature_key::StakeTableEntryType,
+    traits::signature_key::{SignatureKey, StakeTableEntryType},
 };
 
 pub struct NoStakeTableHash;
@@ -167,13 +167,16 @@ impl<T: NodeType> GenesisStakeTables<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a table holds a key twice.
+    /// Returns an error if a table holds a key twice, or keys of two signature schemes. The
+    /// two tables may use different schemes.
     pub fn new(
         stake_table: Vec<PeerConfig<T>>,
         da_stake_table: Vec<PeerConfig<T>>,
     ) -> anyhow::Result<Self> {
         let stake_index = index_keys(&stake_table, "stake table")?;
         index_keys(&da_stake_table, "DA committee")?;
+        ensure_one_scheme(&stake_table, "stake table")?;
+        ensure_one_scheme(&da_stake_table, "DA committee")?;
         Ok(Self {
             tables: Arc::new(Tables {
                 stake_table,
@@ -232,6 +235,20 @@ fn index_keys<T: NodeType>(
         }
     }
     Ok(index)
+}
+
+/// Fails if `table` holds keys of more than one signature scheme: a certificate is checked
+/// against one table with one scheme.
+fn ensure_one_scheme<T: NodeType>(table: &[PeerConfig<T>], name: &str) -> anyhow::Result<()> {
+    let mut schemes = table
+        .iter()
+        .map(|peer| peer.stake_table_entry.public_key().scheme());
+    if let Some(first) = schemes.next()
+        && let Some(other) = schemes.find(|scheme| *scheme != first)
+    {
+        anyhow::bail!("the genesis {name} holds {first:?} and {other:?} keys");
+    }
+    Ok(())
 }
 
 /// A protocol for determining membership in and participating in a committee.

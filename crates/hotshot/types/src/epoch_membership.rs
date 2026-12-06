@@ -1081,7 +1081,7 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
 /// The signature scheme of the keys in `stake_table`: that of its first key, as
 /// a stake table holds keys of one scheme. A stake table without keys reports
 /// BLS rather than fail a signer.
-pub(crate) fn stake_table_scheme<'a, TYPES: NodeType>(
+pub fn stake_table_scheme<'a, TYPES: NodeType>(
     stake_table: impl Iterator<Item = &'a PeerConfig<TYPES>>,
 ) -> SchemeId {
     let mut schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());

@@ -13,7 +13,7 @@ use async_lock::RwLock;
 use committable::Committable;
 use espresso_types::{
     Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId,
-    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet,
+    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -1245,9 +1245,11 @@ where
     }
 }
 
-/// The quorum of the active validators selected from `state`.
+/// The quorum of the active validators selected from `state`, each named by its key of the
+/// scheme of `protocol_version`.
 ///
-/// Fails if their stakes together do not fit in 256 bits. The state may come from events a
+/// Fails if their stakes together do not fit in 256 bits, or a validator has no key of that
+/// scheme. The state may come from events a
 /// server sent, where each stake fits but nothing bounds their sum, and the quorum's
 /// threshold is taken from the sum.
 fn stake_table_state_to_quorum(
@@ -1261,14 +1263,19 @@ fn stake_table_state_to_quorum(
             total.checked_add(validator.stake)
         })
         .context("total stake of the active validators overflows")?;
-    Ok(vs
-        .active_validators()
+    let scheme = consensus_scheme(protocol_version);
+    vs.active_validators()
         .values()
-        .map(|validator| StakeTableEntry {
-            stake_key: (*validator.stake_table_key()).into(),
-            stake_amount: validator.stake,
+        .map(|validator| {
+            let stake_key = validator.consensus_key(scheme).with_context(|| {
+                format!("validator {:#x} has no {scheme:?} key", validator.account)
+            })?;
+            Ok(StakeTableEntry {
+                stake_key,
+                stake_amount: validator.stake,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Context for an error loading a stake table while verifying a response, which says nothing

@@ -23,7 +23,9 @@ use hotshot_types::{
     data::EpochNumber,
     light_client::StateVerKey,
     network::PeerConfigKeys,
-    traits::signature_key::SignatureKey,
+    signature_key::BLSPubKey,
+    slh_dsa::SlhDsaPubKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     x25519,
 };
 use itertools::Itertools;
@@ -37,7 +39,7 @@ use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
 #[cfg(feature = "node")]
 use super::L1Client;
 use crate::{
-    AuthenticatedValidatorMap, SeqTypes,
+    AuthenticatedValidatorMap, PubKey, SeqTypes,
     traits::{MembershipPersistence, StateCatchup},
     v0::{ChainConfig, impls::StakeTableHash},
     v0_3::RewardAmount,
@@ -236,7 +238,8 @@ mod registered_validator_rlp {
 }
 
 /// Validator eligible for consensus participation.
-/// Guaranteed to have valid BLS and Schnorr signatures.
+/// Guaranteed to have a Schnorr key and at least one consensus key (BLS or SLH-DSA), with
+/// valid registration signatures.
 /// This is a newtype wrapper around RegisteredValidator that guarantees authenticated=true.
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedValidator<KEY: SignatureKey>(RegisteredValidator<KEY>);
@@ -252,9 +255,9 @@ impl<'de, KEY: SignatureKey> Deserialize<'de> for AuthenticatedValidator<KEY> {
                 "cannot deserialize unauthenticated validator as AuthenticatedValidator",
             ));
         }
-        if inner.stake_table_key.is_none() {
+        if !inner.has_consensus_key() {
             return Err(serde::de::Error::custom(
-                "cannot deserialize validator without BLS key as AuthenticatedValidator",
+                "cannot deserialize validator without a consensus key as AuthenticatedValidator",
             ));
         }
         if inner.state_ver_key.is_none() {
@@ -301,7 +304,16 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key. The same
     /// two-epoch window applies: the sets for the first two epochs at that version were
     /// selected before it, so they may hold validators without one.
+    ///
+    /// # The BLS key
+    ///
+    /// Below [`SLH_DSA_VERSION`] a stake table names its members by BLS key (see
+    /// [`consensus_scheme`]), so a validator registered without one is not eligible there, at
+    /// any version.
     pub fn ensure_eligible(&self, protocol_version: Version) -> Result<(), IneligibleValidator> {
+        if protocol_version < SLH_DSA_VERSION && self.stake_table_key.is_none() {
+            return Err(IneligibleValidator::MissingBlsKey);
+        }
         if protocol_version < NEW_PROTOCOL_VERSION {
             return Ok(());
         }
@@ -338,6 +350,32 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     }
 }
 
+impl AuthenticatedValidator<BLSPubKey> {
+    /// The key that names this validator in a stake table of `scheme`, or `None` if it has no
+    /// key of that scheme.
+    pub fn consensus_key(&self, scheme: SchemeId) -> Option<PubKey> {
+        match scheme {
+            SchemeId::Bls => self.stake_table_key.map(PubKey::Bls),
+            SchemeId::SlhDsa => {
+                let key = self.slh_dsa_key?;
+                SlhDsaPubKey::try_from(key.as_slice())
+                    .ok()
+                    .map(PubKey::SlhDsa)
+            },
+        }
+    }
+}
+
+/// The scheme of the keys that name the validators of a stake table selected at
+/// `protocol_version`: SLH-DSA from [`SLH_DSA_VERSION`] on, BLS below it.
+pub fn consensus_scheme(protocol_version: Version) -> SchemeId {
+    if protocol_version >= SLH_DSA_VERSION {
+        SchemeId::SlhDsa
+    } else {
+        SchemeId::Bls
+    }
+}
+
 impl<KEY: SignatureKey> std::ops::Deref for AuthenticatedValidator<KEY> {
     type Target = RegisteredValidator<KEY>;
 
@@ -359,6 +397,8 @@ pub enum IneligibleValidator {
     MissingP2pAddr,
     #[error("missing SLH-DSA key")]
     MissingSlhDsaKey,
+    #[error("missing BLS key")]
+    MissingBlsKey,
     #[error("invalid p2p address {addr:?}: {source}")]
     InvalidP2pAddr {
         addr: NetAddr,
@@ -366,11 +406,17 @@ pub enum IneligibleValidator {
     },
 }
 
+impl<KEY: SignatureKey> RegisteredValidator<KEY> {
+    fn has_consensus_key(&self) -> bool {
+        self.stake_table_key.is_some() || self.slh_dsa_key.is_some()
+    }
+}
+
 impl<KEY: SignatureKey + Clone> TryFrom<&RegisteredValidator<KEY>> for AuthenticatedValidator<KEY> {
     type Error = UnauthenticatedValidatorError;
 
     fn try_from(v: &RegisteredValidator<KEY>) -> Result<Self, Self::Error> {
-        if !v.authenticated || v.stake_table_key.is_none() || v.state_ver_key.is_none() {
+        if !v.authenticated || !v.has_consensus_key() || v.state_ver_key.is_none() {
             return Err(UnauthenticatedValidatorError(v.account));
         }
         Ok(AuthenticatedValidator(v.clone()))
@@ -381,7 +427,7 @@ impl<KEY: SignatureKey> TryFrom<RegisteredValidator<KEY>> for AuthenticatedValid
     type Error = UnauthenticatedValidatorError;
 
     fn try_from(v: RegisteredValidator<KEY>) -> Result<Self, Self::Error> {
-        if !v.authenticated || v.stake_table_key.is_none() || v.state_ver_key.is_none() {
+        if !v.authenticated || !v.has_consensus_key() || v.state_ver_key.is_none() {
             return Err(UnauthenticatedValidatorError(v.account));
         }
         Ok(AuthenticatedValidator(v))
@@ -465,6 +511,7 @@ pub type IndexedStake = (
     EpochNumber,
     (AuthenticatedValidatorMap, Option<RewardAmount>),
     Option<StakeTableHash>,
+    SchemeId,
 );
 
 #[derive(Clone, derive_more::derive::Debug)]
