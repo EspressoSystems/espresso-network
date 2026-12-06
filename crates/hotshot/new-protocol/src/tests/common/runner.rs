@@ -15,9 +15,8 @@ use hotshot_example_types::{
 };
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
-    PeerConnectInfo, addr::NetAddr, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
-    message::UpgradeLock, signature_key::BLSPubKey, simple_certificate::TimeoutEvidence,
-    simple_vote::HasEpoch, traits::signature_key::SignatureKey, vote::HasViewNumber,
+    PeerConnectInfo, addr::NetAddr, data::ViewNumber, message::UpgradeLock,
+    simple_certificate::TimeoutEvidence, simple_vote::HasEpoch, vote::HasViewNumber,
     x25519::Keypair,
 };
 use tokio::{
@@ -34,24 +33,22 @@ use tracing::{debug, info};
 
 use crate::{
     cert_verifier::ValidCert,
-    client::{ClientApi, CoordinatorClient},
+    client::ClientApi,
     consensus::{ConsensusInput, ConsensusOutput},
     coordinator::{Coordinator, error::Severity},
     message::{ConsensusMessage, Message, MessageType, OpaqueMessage, Unchecked},
     network::Cliquenet,
     tests::common::{
         coordinator_builder::{UpgradeSetup, build_test_coordinator},
-        utils::{
-            StakeTableSchedule, mock_membership_with_client,
-            mock_membership_with_client_and_schedule,
-        },
+        runner_types::{MembershipSetup, NodeKeys, NodeMembership, RunnerTypes},
+        utils::StakeTableSchedule,
     },
 };
 
 /// Extra inbound-message drop predicate for every node's network:
 /// `(node index, message) -> drop?`.
-pub type DropInbound =
-    std::sync::Arc<dyn Fn(usize, &Message<TestTypes, Unchecked>) -> bool + Send + Sync>;
+pub type DropInbound<T = TestTypes> =
+    std::sync::Arc<dyn Fn(usize, &Message<T, Unchecked>) -> bool + Send + Sync>;
 
 /// Action to apply to a node at a specific view.
 #[derive(Clone, Debug)]
@@ -84,9 +81,12 @@ pub enum NodeAction {
     Shutdown,
 }
 
+/// A multi-node integration test of [`TestTypes`] nodes.
+pub type TestRunner = NetworkRunner<TestTypes>;
+
 /// Configuration for a multi-node integration test.
 #[derive(Builder)]
-pub struct TestRunner {
+pub struct NetworkRunner<T: RunnerTypes> {
     /// Number of nodes in the test network.
     #[builder(default = 5)]
     num_nodes: usize,
@@ -127,7 +127,7 @@ pub struct TestRunner {
     /// Per-node storage, created at the start of `run()`.  Exposed so tests
     /// can inspect persisted state (e.g. the action log) after a run.
     #[builder(skip)]
-    node_storages: Vec<TestStorage<TestTypes>>,
+    node_storages: Vec<TestStorage<T>>,
 
     /// Node indices that are offline for the entire test.  Down nodes do
     /// not run a coordinator.  Views where a down node is leader are
@@ -185,7 +185,7 @@ pub struct TestRunner {
     /// Simulates certificates that formed while other nodes were down (the
     /// certs are not forwarded, so only the seeded nodes know them).
     #[builder(default)]
-    initial_timeout_certs: BTreeMap<usize, Vec<TimeoutEvidence<TestTypes>>>,
+    initial_timeout_certs: BTreeMap<usize, Vec<TimeoutEvidence<T>>>,
 
     /// Unique transactions submitted while the network runs, round-robin over the live nodes.
     #[builder(default)]
@@ -205,12 +205,12 @@ pub struct TestRunner {
 
     /// Extra inbound-message drop predicate installed on every node's
     /// network, combined with `starved_of_shares`.
-    drop_inbound: Option<DropInbound>,
+    drop_inbound: Option<DropInbound<T>>,
 
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
     #[builder(skip)]
-    node_locks: Vec<Option<UpgradeLock<TestTypes>>>,
+    node_locks: Vec<Option<UpgradeLock<T>>>,
 }
 
 #[derive(Debug)]
@@ -325,7 +325,7 @@ struct TaggedEvent {
     event: NodeEvent,
 }
 
-impl TestRunner {
+impl<T: RunnerTypes> NetworkRunner<T> {
     fn initially_down_nodes(&self) -> BTreeSet<usize> {
         let mut down = self.down_nodes.clone();
         let mut first_action_seen: BTreeSet<usize> = BTreeSet::new();
@@ -365,7 +365,7 @@ impl TestRunner {
         result
     }
 
-    pub fn node_storages(&self) -> &[TestStorage<TestTypes>] {
+    pub fn node_storages(&self) -> &[TestStorage<T>] {
         &self.node_storages
     }
 
@@ -373,12 +373,12 @@ impl TestRunner {
         &self.decided_transactions
     }
 
-    pub fn node_locks(&self) -> &[Option<UpgradeLock<TestTypes>>] {
+    pub fn node_locks(&self) -> &[Option<UpgradeLock<T>>] {
         &self.node_locks
     }
 
     /// A node's upgrade lock, restored from its (possibly persisted) storage.
-    async fn make_upgrade_lock(&mut self, idx: usize) -> UpgradeLock<TestTypes> {
+    async fn make_upgrade_lock(&mut self, idx: usize) -> UpgradeLock<T> {
         let decided_cert = self.node_storages[idx].decided_upgrade_certificate().await;
         let lock = UpgradeLock::from_certificate(self.upgrade, &decided_cert);
         self.node_locks[idx] = Some(lock.clone());
@@ -417,28 +417,17 @@ impl TestRunner {
     /// Build a node's membership, honoring the stake table schedule if set.
     fn make_membership(
         &self,
-        public_key: BLSPubKey,
-        storage: TestStorage<TestTypes>,
+        public_key: T::SignatureKey,
+        storage: TestStorage<T>,
         connect_infos: &[PeerConnectInfo],
-    ) -> (
-        EpochMembershipCoordinator<TestTypes>,
-        TestStorage<TestTypes>,
-        CoordinatorClient<TestTypes>,
-        Sender<ExternalMessage>,
-    ) {
-        match &self.stake_table_schedule {
-            Some(schedule) => mock_membership_with_client_and_schedule(
-                self.num_nodes,
-                self.epoch_height,
-                public_key,
-                storage,
-                schedule,
-                connect_infos,
-            ),
-            None => {
-                mock_membership_with_client(self.num_nodes, self.epoch_height, public_key, storage)
-            },
-        }
+    ) -> NodeMembership<T> {
+        let setup = MembershipSetup {
+            num_nodes: self.num_nodes,
+            epoch_height: self.epoch_height,
+            schedule: self.stake_table_schedule.as_ref(),
+            connect_infos,
+        };
+        T::membership(&setup, public_key, storage)
     }
 
     pub async fn run(&mut self) -> Result<(), TestError> {
@@ -471,9 +460,8 @@ impl TestRunner {
         // Generate keys and addresses for all nodes.
         let mut parties = (0..self.num_nodes)
             .map(|i| {
-                let (public_key, private_key) =
-                    BLSPubKey::generated_from_seed_indexed([0u8; 32], i as u64);
-                let keypair = Keypair::derive_from::<BLSPubKey>(&private_key).unwrap();
+                let keys = T::node_keys(i);
+                let keypair = Keypair::derive_from::<T::SignatureKey>(&keys.private_key).unwrap();
                 let port = test_utils::reserve_tcp_port()
                     .expect("OS should have ephemeral ports available");
                 let ip = self
@@ -482,7 +470,7 @@ impl TestRunner {
                     .copied()
                     .unwrap_or_else(|| std::net::Ipv4Addr::LOCALHOST.into());
                 let addr = NetAddr::Inet(ip, port);
-                (keypair, public_key, addr)
+                (keypair, keys, addr)
             })
             .collect::<Vec<_>>();
         let connect_infos: Vec<PeerConnectInfo> = parties
@@ -503,7 +491,7 @@ impl TestRunner {
         // Spawn one coordinator task per live node.  Each node gets its
         // own membership instance so they don't share internal state.
         for i in 0..parties.len() {
-            let public_key = parties[i].1;
+            let public_key = parties[i].1.genesis_key.clone();
             // Down nodes get their network when `NodeAction::Start` fires. Binding
             // the port here would leave it held until the discarded instance's server
             // task exits (release is asynchronous), racing the later rebind.
@@ -530,6 +518,7 @@ impl TestRunner {
             let (external_tx, external_rx) = mpsc::unbounded_channel();
             let mut coord = build_test_coordinator(
                 i as u64,
+                parties[i].1.private_key.clone(),
                 network,
                 membership,
                 storage,
@@ -662,13 +651,14 @@ impl TestRunner {
                                 .await;
                                 let (membership, storage, client, external_events_tx) = self
                                     .make_membership(
-                                        parties[change.idx].1,
+                                        parties[change.idx].1.genesis_key.clone(),
                                         self.node_storages[change.idx].clone(),
                                         &connect_infos,
                                     );
                                 let (external_tx, external_rx) = mpsc::unbounded_channel();
                                 let coord = build_test_coordinator(
                                     change.idx as u64,
+                                    parties[change.idx].1.private_key.clone(),
                                     net,
                                     membership,
                                     storage,
@@ -846,31 +836,39 @@ impl TestRunner {
     }
 }
 
-async fn create_network(
+/// Node `i`'s network: one cliquenet party per node, and one peer per key of
+/// each node, all of a node's keys on its x25519 key and address.
+async fn create_network<T: RunnerTypes>(
     i: usize,
-    parties: &[(Keypair, BLSPubKey, NetAddr)],
+    parties: &[(Keypair, NodeKeys<T>, NetAddr)],
     blocked_pairs: &BTreeSet<(usize, usize)>,
     starved_views: BTreeSet<ViewNumber>,
     unreachable_addr: &NetAddr,
-    lock: &UpgradeLock<TestTypes>,
-    drop_inbound: Option<DropInbound>,
-) -> Cliquenet<TestTypes> {
-    let peer_infos: Vec<(BLSPubKey, PeerConnectInfo)> = parties
+    lock: &UpgradeLock<T>,
+    drop_inbound: Option<DropInbound<T>>,
+) -> Cliquenet<T> {
+    let node_infos: Vec<PeerConnectInfo> = parties
         .iter()
         .enumerate()
-        .map(|(j, (kp, pk, addr))| {
+        .map(|(j, (kp, _, addr))| {
             let blocked = blocked_pairs.contains(&(i, j)) || blocked_pairs.contains(&(j, i));
-            (
-                *pk,
-                PeerConnectInfo {
-                    x25519_key: kp.public_key(),
-                    p2p_addr: if blocked {
-                        unreachable_addr.clone()
-                    } else {
-                        addr.clone()
-                    },
+            PeerConnectInfo {
+                x25519_key: kp.public_key(),
+                p2p_addr: if blocked {
+                    unreachable_addr.clone()
+                } else {
+                    addr.clone()
                 },
-            )
+            }
+        })
+        .collect();
+    let peer_infos: Vec<(T::SignatureKey, PeerConnectInfo)> = parties
+        .iter()
+        .zip(&node_infos)
+        .flat_map(|((_, keys, _), info)| {
+            keys.all_keys
+                .iter()
+                .map(move |key| (key.clone(), info.clone()))
         })
         .collect();
 
@@ -884,19 +882,24 @@ async fn create_network(
         // the default 15-30s tail, or the node misses its next leader slot.
         .connect_retry_delays([1, 1, 1, 2, 3, 5])
         .parties(
-            peer_infos
+            node_infos
                 .iter()
-                .map(|(_, info)| (info.x25519_key.into(), info.p2p_addr.clone())),
+                .map(|info| (info.x25519_key.into(), info.p2p_addr.clone())),
         )
         .noise_protocols([(1.into(), Protocol::IK_25519_AesGcm_Blake2s)])
         .build();
 
     let met = Box::new(NoMetrics);
 
-    let mut network =
-        Cliquenet::create_with_config(parties[i].1, lock.clone(), config, peer_infos.clone(), met)
-            .await
-            .unwrap();
+    let mut network = Cliquenet::create_with_config(
+        parties[i].1.genesis_key.clone(),
+        lock.clone(),
+        config,
+        peer_infos,
+        met,
+    )
+    .await
+    .unwrap();
 
     if !starved_views.is_empty() || drop_inbound.is_some() {
         network.drop_inbound(Box::new(move |message| {
@@ -916,7 +919,7 @@ async fn create_network(
 
 /// Submits `count` unique transactions round-robin over `clients`, spaced out so that they
 /// spread over many views.
-async fn submit_transactions(clients: Vec<ClientApi<TestTypes>>, count: usize) {
+async fn submit_transactions<T: RunnerTypes>(clients: Vec<ClientApi<T>>, count: usize) {
     for (i, client) in (0..count).zip(clients.iter().cycle()) {
         _ = client
             .submit_transaction(TestTransaction::new(i.to_le_bytes().to_vec()))
@@ -926,10 +929,10 @@ async fn submit_transactions(clients: Vec<ClientApi<TestTypes>>, count: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_node(
-    mut coord: Coordinator<TestTypes, TestStorage<TestTypes>>,
-    mut external_rx: mpsc::UnboundedReceiver<OpaqueMessage<BLSPubKey>>,
-    storage: TestStorage<TestTypes>,
+async fn run_node<T: RunnerTypes>(
+    mut coord: Coordinator<T, TestStorage<T>>,
+    mut external_rx: mpsc::UnboundedReceiver<OpaqueMessage<T::SignatureKey>>,
+    storage: TestStorage<T>,
     output_tx: UnboundedSender<TaggedEvent>,
     idx: usize,
     generation: u64,
