@@ -15,16 +15,8 @@ use crate::{
 /// A signature made with `T`'s consensus key.
 pub type Signature<T> = <<T as NodeType>::SignatureKey as SignatureKey>::PureAssembledSignatureType;
 
-/// Why a [`Signer`] could not sign.
-#[derive(Debug, thiserror::Error)]
-pub enum SignError<T: NodeType> {
-    /// The stake table of the message's epoch is not in memory.
-    #[error("no stake table in memory for epoch {0}")]
-    NoStakeTable(EpochNumber),
-    /// The key could not sign.
-    #[error("the key could not sign: {0}")]
-    Key(<T::SignatureKey as SignatureKey>::SignError),
-}
+/// The error of signing with `T`'s consensus key.
+pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignError;
 
 /// Holds this node's consensus private key and signs consensus messages with it.
 ///
@@ -59,41 +51,40 @@ impl<T: NodeType> Signer<T> {
     /// stake table.
     ///
     /// # Errors
-    /// If the stake table of `epoch` is not in memory, or the key cannot sign
-    /// `data`.
+    /// If the key cannot sign `data` with that scheme.
     pub fn sign(
         &self,
         epoch: Option<EpochNumber>,
         data: &[u8],
     ) -> Result<Signature<T>, SignError<T>> {
-        let scheme = self.scheme(epoch)?;
-        T::SignatureKey::sign(&self.private_key, data, scheme).map_err(SignError::Key)
+        T::SignatureKey::sign(&self.private_key, data, self.scheme(epoch))
     }
 
     /// This node's public key for a message of `epoch`, or of no epoch (`None`):
-    /// its key of the scheme of that epoch's stake table. That is the BLS key
-    /// when the private key holds no secret of that scheme, or when the stake
-    /// table is not in memory.
+    /// its key of the scheme of that epoch's stake table, or the BLS key when
+    /// the private key holds no secret of that scheme.
     ///
     /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
     pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
         match self.scheme(epoch) {
-            Ok(SchemeId::SlhDsa) => self.slh_dsa_key.as_ref().unwrap_or(&self.bls_key),
-            Ok(SchemeId::Bls) | Err(_) => &self.bls_key,
+            SchemeId::SlhDsa => self.slh_dsa_key.as_ref().unwrap_or(&self.bls_key),
+            SchemeId::Bls => &self.bls_key,
         }
     }
 
     /// The scheme of the stake table of `epoch`, or of the genesis stake table
     /// for no epoch. It reads memory only, so it never starts a catchup.
-    fn scheme(&self, epoch: Option<EpochNumber>) -> Result<SchemeId, SignError<T>> {
+    ///
+    /// An epoch whose stake table is not in memory signs with BLS, the scheme of
+    /// every key until a stake table can hold keys of another scheme.
+    fn scheme(&self, epoch: Option<EpochNumber>) -> SchemeId {
         let Some(epoch) = epoch else {
             let genesis = self.memberships.membership().genesis_stake_tables();
-            return Ok(stake_table_scheme(genesis.stake_table()));
+            return stake_table_scheme(genesis.stake_table());
         };
         self.memberships
             .epoch_membership(epoch)
-            .map(|membership| membership.signature_scheme())
-            .ok_or(SignError::NoStakeTable(epoch))
+            .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
     }
 }
 
