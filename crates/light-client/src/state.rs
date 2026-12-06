@@ -2948,7 +2948,7 @@ mod test {
         };
         let has = |q: &[StakeTableEntry<PubKey>], v: &AuthenticatedValidator<BLSPubKey>| {
             q.iter()
-                .any(|e| e.stake_key == PubKey::from(*v.stake_table_key()))
+                .any(|e| e.stake_key == PubKey::from(v.stake_table_key.unwrap()))
         };
         // Before the canonical order the tie goes to whoever registered first, so the
         // served order swaps the attacker in. This is what makes the tie decide below.
@@ -2962,6 +2962,152 @@ mod test {
             served, network,
             "tables with the same hash give different committees"
         );
+    }
+
+    /// From `SLH_DSA_VERSION` on, the quorum names each member by its SLH-DSA key.
+    #[test]
+    fn test_quorum_at_slh_dsa_version_names_members_by_slh_dsa_key() {
+        use versions::SLH_DSA_VERSION;
+
+        let validators = [1, 2, 3].map(validator_with_slh_dsa_key);
+        let state = state_of(validators.clone());
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, SLH_DSA_VERSION)
+                .unwrap()
+                .into();
+        let expected: Vec<_> = validators
+            .iter()
+            .map(|v| StakeTableEntry {
+                stake_key: slh_dsa_pub_key(v),
+                stake_amount: v.stake,
+            })
+            .collect();
+        assert_eq!(quorum, expected);
+    }
+
+    /// Below `SLH_DSA_VERSION`, the quorum names each member by its BLS key, also when the
+    /// validator has an SLH-DSA key.
+    #[test]
+    fn test_quorum_below_slh_dsa_version_names_members_by_bls_key() {
+        use versions::MAX_SUPPORTED_VERSION;
+
+        let validators = [1, 2, 3].map(validator_with_slh_dsa_key);
+        let state = state_of(validators.clone());
+        let expected: Vec<_> = validators
+            .iter()
+            .map(|v| StakeTableEntry {
+                stake_key: PubKey::from(v.stake_table_key.unwrap()),
+                stake_amount: v.stake,
+            })
+            .collect();
+
+        for version in [
+            DRB_AND_HEADER_UPGRADE_VERSION,
+            NEW_PROTOCOL_VERSION,
+            MAX_SUPPORTED_VERSION,
+        ] {
+            let quorum: Vec<StakeTableEntry<PubKey>> =
+                stake_table_state_to_quorum(&state, version).unwrap().into();
+            assert_eq!(quorum, expected, "version {version}");
+        }
+    }
+
+    /// A validator registered without a BLS key is left out of a quorum named by BLS keys, and
+    /// is in the quorum from `SLH_DSA_VERSION` on, named by its SLH-DSA key.
+    #[test]
+    fn test_quorum_at_slh_dsa_version_includes_validator_without_bls_key() {
+        use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION};
+
+        let without_bls_key = RegisteredValidator {
+            stake_table_key: None,
+            ..validator_with_slh_dsa_key(1)
+        };
+        let with_both_keys = validator_with_slh_dsa_key(2);
+        let state = state_of([without_bls_key.clone(), with_both_keys.clone()]);
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, MAX_SUPPORTED_VERSION)
+                .unwrap()
+                .into();
+        assert_eq!(
+            quorum,
+            vec![StakeTableEntry {
+                stake_key: PubKey::from(with_both_keys.stake_table_key.unwrap()),
+                stake_amount: with_both_keys.stake,
+            }]
+        );
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, SLH_DSA_VERSION)
+                .unwrap()
+                .into();
+        assert_eq!(
+            quorum,
+            vec![
+                StakeTableEntry {
+                    stake_key: slh_dsa_pub_key(&without_bls_key),
+                    stake_amount: without_bls_key.stake,
+                },
+                StakeTableEntry {
+                    stake_key: slh_dsa_pub_key(&with_both_keys),
+                    stake_amount: with_both_keys.stake,
+                },
+            ]
+        );
+    }
+
+    /// An authenticated validator with stake, a delegator, an x25519 key, a valid p2p address,
+    /// a BLS key and an SLH-DSA key: eligible at every version. Its address orders it by `seed`.
+    fn validator_with_slh_dsa_key(seed: u8) -> RegisteredValidator<BLSPubKey> {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+
+        let stake = U256::from(1000 * u64::from(seed));
+        RegisteredValidator {
+            account: Address::repeat_byte(seed),
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            state_ver_key: Some(SchnorrPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            stake,
+            commission: 1,
+            delegators: [(Address::repeat_byte(seed.wrapping_add(100)), stake)]
+                .into_iter()
+                .collect(),
+            authenticated: true,
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([seed; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(NetAddr::named(
+                format!("validator-{seed}.example.com"),
+                9000,
+            )),
+            slh_dsa_key: Some(SlhDsaKeyBytes::from([seed.wrapping_add(50); 32])),
+        }
+    }
+
+    /// The SLH-DSA key of `validator` as a consensus key.
+    fn slh_dsa_pub_key(validator: &RegisteredValidator<BLSPubKey>) -> PubKey {
+        let bytes = validator.slh_dsa_key.expect("validator has an SLH-DSA key");
+        PubKey::SlhDsa(
+            hotshot_types::slh_dsa::SlhDsaPubKey::try_from(bytes.as_slice())
+                .expect("32 bytes are an SLH-DSA key"),
+        )
+    }
+
+    /// A stake table state with `validators` registered in the given order.
+    fn state_of(
+        validators: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+    ) -> StakeTableState {
+        let validators: RegisteredValidatorMap =
+            validators.into_iter().map(|v| (v.account, v)).collect();
+        StakeTableState::new(
+            validators,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+        )
     }
 }
 

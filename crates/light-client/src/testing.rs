@@ -553,7 +553,7 @@ impl InnerTestClient {
         let mut used_x25519_keys = HashSet::default();
         for (_, validator) in quorum {
             validators.insert(validator.account, validator.clone().into());
-            used_bls_keys.insert(*validator.stake_table_key());
+            used_bls_keys.insert(validator.stake_table_key.unwrap());
             used_schnorr_keys.insert(validator.state_ver_key().clone());
             used_x25519_keys.extend(validator.x25519_key);
         }
@@ -586,7 +586,7 @@ impl InnerTestClient {
             let mut total_stake = U256::ZERO;
             for validator in &stake_table {
                 stake_entries.push(StakeTableEntry {
-                    stake_key: (*validator.stake_table_key()).into(),
+                    stake_key: validator.stake_table_key.unwrap().into(),
                     stake_amount: validator.stake,
                 });
                 total_stake += validator.stake;
@@ -667,7 +667,7 @@ impl InnerTestClient {
                 let mut next_total = U256::ZERO;
                 for validator in &next_validators {
                     next_entries.push(StakeTableEntry {
-                        stake_key: (*validator.stake_table_key()).into(),
+                        stake_key: validator.stake_table_key.unwrap().into(),
                         stake_amount: validator.stake,
                     });
                     next_total += validator.stake;
@@ -833,7 +833,7 @@ impl TestClient {
                 .quorum_for_epoch(1)
                 .iter()
                 .map(|(_, validator)| StakeTableEntry {
-                    stake_key: (*validator.stake_table_key()).into(),
+                    stake_key: validator.stake_table_key.unwrap().into(),
                     stake_amount: validator.stake,
                 })
                 .collect(),
@@ -901,7 +901,7 @@ impl TestClient {
             .quorum_for_epoch(*epoch)
             .iter()
             .map(|(_, validator)| StakeTableEntry {
-                stake_key: (*validator.stake_table_key()).into(),
+                stake_key: validator.stake_table_key.unwrap().into(),
                 stake_amount: validator.stake,
             })
             .collect()
@@ -1334,7 +1334,7 @@ pub fn register_validator_events(
 ) {
     events.push(StakeTableEvent::Register(ValidatorRegistered {
         account: validator.account,
-        blsVk: (*validator.stake_table_key()).into(),
+        blsVk: validator.stake_table_key.unwrap().into(),
         schnorrVk: validator.state_ver_key().clone().into(),
         commission: validator.commission,
     }));

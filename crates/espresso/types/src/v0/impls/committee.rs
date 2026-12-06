@@ -1869,7 +1869,8 @@ mod tests {
             &self,
             epoch: EpochNumber,
         ) -> anyhow::Result<Option<crate::traits::StakeTuple>> {
-            Ok((*epoch == 7 || *epoch == 8).then(|| (Default::default(), None, None)))
+            Ok((*epoch == 7 || *epoch == 8)
+                .then(|| (Default::default(), None, None, SchemeId::Bls)))
         }
 
         async fn load_latest_stake(
@@ -1915,6 +1916,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             _block_reward: Option<RewardAmount>,
             _stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -2826,7 +2828,14 @@ mod tests {
             [(stored.account, stored)].into_iter().collect();
         let fetcher = fetcher_with_latest_stake(
             (3..=8)
-                .map(|e| (EpochNumber::new(e), (stored_table.clone(), None), None))
+                .map(|e| {
+                    (
+                        EpochNumber::new(e),
+                        (stored_table.clone(), None),
+                        None,
+                        SchemeId::Bls,
+                    )
+                })
                 .collect(),
         );
         let mut committees = committees_from_first_epoch(EpochNumber::genesis(), fetcher);
@@ -2966,6 +2975,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             _block_reward: Option<RewardAmount>,
             _stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -3024,13 +3034,13 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = PubKey::from(*stored.stake_table_key());
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
             stakes: [first_epoch, first_epoch + 1, first_epoch + 2]
                 .into_iter()
-                .map(|epoch| (epoch, (stored_table.clone(), None), None))
+                .map(|epoch| (epoch, (stored_table.clone(), None), None, SchemeId::Bls))
                 .collect(),
         };
         let fetcher = Fetcher::new(
@@ -3104,11 +3114,11 @@ mod tests {
         let first_epoch = EpochNumber::new(5);
         let epoch = first_epoch + 2;
         let stored = AuthenticatedValidator::mock();
-        let stored_key = PubKey::from(*stored.stake_table_key());
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
-            stakes: vec![(epoch, (stored_table, None), None)],
+            stakes: vec![(epoch, (stored_table, None), None, SchemeId::Bls)],
         };
         let fetcher = Fetcher::new(
             Arc::new(crate::mock::MockStateCatchup::default()),
@@ -3298,10 +3308,11 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = PubKey::from(*stored.stake_table_key());
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
-        let fetcher = fetcher_with_latest_stake(vec![(later, (stored_table, None), None)]);
+        let fetcher =
+            fetcher_with_latest_stake(vec![(later, (stored_table, None), None, SchemeId::Bls)]);
         let mut committees = committees_from_first_epoch(first_epoch, fetcher);
         committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
         let later_da: Vec<_> = (0..2).map(|i| peer(77, i, 50)).collect();
@@ -4018,6 +4029,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             block_reward: Option<RewardAmount>,
             stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             self.store_stake_entries.fetch_add(1, Ordering::SeqCst);
             while self.stall_store_stake.load(Ordering::SeqCst) {

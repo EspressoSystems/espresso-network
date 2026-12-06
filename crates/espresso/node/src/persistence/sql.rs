@@ -2627,7 +2627,7 @@ mod test {
         let mut current_map = IndexMap::new();
         current_map.insert(current_addr, current_v);
         persistence
-            .store_stake(EpochNumber::new(6), current_map, None, None)
+            .store_stake(EpochNumber::new(6), current_map, None, None, SchemeId::Bls)
             .await
             .unwrap();
 
@@ -2635,7 +2635,7 @@ mod test {
         assert_eq!(latest.len(), 2);
         let by_epoch: std::collections::HashMap<_, _> = latest
             .into_iter()
-            .map(|(e, (map, _), _)| (e, map))
+            .map(|(e, (map, _), ..)| (e, map))
             .collect();
         assert!(
             by_epoch
@@ -3164,12 +3164,61 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(loaded, (expected.clone(), Some(reward), Some(hash)));
+        assert_eq!(
+            loaded,
+            (expected.clone(), Some(reward), Some(hash), SchemeId::Bls)
+        );
 
         let latest = persistence.load_latest_stake(10).await.unwrap().unwrap();
         assert_eq!(
             latest,
-            vec![(EpochNumber::new(3), (expected, Some(reward)), Some(hash))]
+            vec![(
+                EpochNumber::new(3),
+                (expected, Some(reward)),
+                Some(hash),
+                SchemeId::Bls
+            )]
+        );
+    }
+
+    /// A stake table row stored before stake tables had a scheme loads as BLS.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_row_without_scheme_as_bls() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = RewardAmount(alloy::primitives::U256::from(31_000));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stake).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            persistence.load_stake(EpochNumber::new(3)).await.unwrap(),
+            Some((stake.clone(), Some(reward), Some(hash), SchemeId::Bls))
+        );
+        assert_eq!(
+            persistence.load_latest_stake(10).await.unwrap().unwrap(),
+            vec![(
+                EpochNumber::new(3),
+                (stake, Some(reward)),
+                Some(hash),
+                SchemeId::Bls
+            )]
         );
     }
 }
