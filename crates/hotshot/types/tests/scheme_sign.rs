@@ -1,8 +1,9 @@
 //! `SignatureKey::sign` and `SignatureKey::from_private_for` take the
 //! signature scheme to use.
 //!
-//! A BLS private key holds a BLS secret only. So for `SchemeId::Bls` it signs
-//! and has a public key, as before, and for `SchemeId::SlhDsa` it has neither.
+//! A `BLSPubKey` signs and has a public key only for `SchemeId::Bls`, as
+//! before. For `SchemeId::SlhDsa` it has neither, even when its private key
+//! holds an SLH-DSA secret.
 
 use hotshot_types::{
     consensus_signature::ConsensusPrivKey,
@@ -87,8 +88,8 @@ fn bls_scheme_gives_the_same_signature_for_the_same_key_and_data() {
     }
 }
 
-/// A BLS private key holds no SLH-DSA secret, so the SLH-DSA scheme fails to
-/// sign with it, also for empty data.
+/// A `BLSPubKey` never signs with the SLH-DSA scheme, so signing fails, also
+/// for empty data.
 #[test]
 fn slh_dsa_scheme_fails_to_sign_with_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
@@ -119,7 +120,7 @@ fn from_private_for_bls_is_the_public_key_of_the_pair() {
     }
 }
 
-/// A BLS private key has no SLH-DSA public key.
+/// A `BLSPubKey` is never an SLH-DSA key, so it has no SLH-DSA public key.
 #[test]
 fn from_private_for_slh_dsa_is_none_for_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
