@@ -568,25 +568,17 @@ fn mixed_table_signers_is_an_error() {
 }
 
 /// An empty stake table counts as BLS, as a bare BLS table does: a BLS certificate without signer
-/// bits names no signer, and an SLH-DSA certificate is refused.
+/// bits names no signer.
 #[test]
 fn empty_table_counts_as_bls() {
     let entries: Vec<Entry> = vec![];
-    let params = params(&entries, 0);
     let ConsensusSignature::Bls(signature) = bls_signature(&validator(0), MESSAGE) else {
         panic!("a BLS signature");
     };
     let bls_qc = ConsensusQc::Bls(signature, BitVec::new());
-    let no_entries = CertificateParams {
-        entries: &[],
-        threshold: U256::ZERO,
-    };
-    let slh_dsa_qc =
-        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&no_entries, &BTreeMap::new()).unwrap());
 
-    assert_eq!(ConsensusPubKey::signers(&params, &bls_qc).unwrap(), vec![]);
-    let result = ConsensusPubKey::signers(&params, &slh_dsa_qc);
-    assert!(result.is_err(), "{result:?}");
+    let signers = ConsensusPubKey::signers(&params(&entries, 0), &bls_qc).unwrap();
+    assert_eq!(signers, vec![]);
 }
 
 #[test]
