@@ -1071,8 +1071,9 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
     /// Every consensus message of the epoch is signed with it.
     ///
     /// The DA committee is not read. It can come from another source than the
-    /// stake table (in the node, from its config or from genesis), and it must
-    /// hold keys of the same scheme for DA votes to verify.
+    /// stake table (in the node, from its config or from genesis), and its keys
+    /// may be of another scheme: nothing verifies a DA vote, so a BLS DA
+    /// committee can stay beside an SLH-DSA stake table.
     pub fn signature_scheme(&self) -> SchemeId {
         stake_table_scheme(self.stake_table())
     }

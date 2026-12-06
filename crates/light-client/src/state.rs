@@ -1249,9 +1249,8 @@ where
 /// scheme of `protocol_version`.
 ///
 /// Fails if their stakes together do not fit in 256 bits, or a validator has no key of that
-/// scheme. The state may come from events a
-/// server sent, where each stake fits but nothing bounds their sum, and the quorum's
-/// threshold is taken from the sum.
+/// scheme. The state may come from events a server sent, where each stake fits but nothing
+/// bounds their sum, and the quorum's threshold is taken from the sum.
 fn stake_table_state_to_quorum(
     state: &StakeTableState,
     protocol_version: Version,
