@@ -335,13 +335,6 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
         Ok(())
     }
 
-    pub fn stake_table_key(&self) -> &KEY {
-        self.0
-            .stake_table_key
-            .as_ref()
-            .expect("AuthenticatedValidator invariant: key is Some")
-    }
-
     pub fn state_ver_key(&self) -> &StateVerKey {
         self.0
             .state_ver_key
