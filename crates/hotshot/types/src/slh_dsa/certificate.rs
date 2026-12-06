@@ -55,6 +55,8 @@ pub enum CertificateError {
     SignerIndex { index: usize, entries: usize },
     #[error("{bits} signer bits for a stake table of {entries} entries")]
     SignerBits { bits: usize, entries: usize },
+    #[error("a certificate has no signers")]
+    NoSigners,
     #[error("the signers hold {stake} stake, below the threshold {threshold}")]
     BelowThreshold { stake: U256, threshold: U256 },
     #[error("the signature of stake table entry {entry} does not verify")]
@@ -78,8 +80,8 @@ impl<P: ParameterSet> Certificate<P> {
     /// takes microseconds. The signatures themselves are not checked here.
     ///
     /// # Errors
-    /// Fails if an index is outside the stake table, or if the signers hold less than the
-    /// threshold.
+    /// Fails if an index is outside the stake table, if there are no signatures, or if the
+    /// signers hold less than the threshold.
     pub fn assemble(
         params: &CertificateParams<'_, P>,
         signatures: &BTreeMap<usize, Signature<P>>,
@@ -97,7 +99,8 @@ impl<P: ParameterSet> Certificate<P> {
         Ok(certificate)
     }
 
-    /// Checks that the signers hold the threshold stake and that each of them signed `message`.
+    /// Checks that there are signers, that they hold the threshold stake and that each of them
+    /// signed `message`.
     ///
     /// Returns the stake of the signers.
     pub fn check(
@@ -176,13 +179,20 @@ impl<P: ParameterSet> Certificate<P> {
         })
     }
 
-    /// The stake of the signers, if the certificate fits the stake table and meets its threshold.
+    /// The stake of the signers, if the certificate fits the stake table, has a signer and meets
+    /// the threshold.
+    ///
+    /// A zero threshold alone would let a certificate of no signatures through, for any message.
+    /// A BLS certificate of no signatures is rejected too.
     fn stake(&self, params: &CertificateParams<'_, P>) -> Result<U256, CertificateError> {
         if self.signers.len() != params.entries.len() {
             return Err(CertificateError::SignerBits {
                 bits: self.signers.len(),
                 entries: params.entries.len(),
             });
+        }
+        if self.signers.not_any() {
+            return Err(CertificateError::NoSigners);
         }
         let stake = self.signers.iter_ones().fold(U256::ZERO, |stake, entry| {
             stake + params.entries[entry].stake_amount
@@ -364,6 +374,31 @@ mod tests {
             matches!(result, Err(CertificateError::BelowThreshold { .. })),
             "{result:?}"
         );
+    }
+
+    /// One group of a timeout certificate is checked against a zero threshold, which no signers
+    /// at all would meet.
+    #[test]
+    fn a_certificate_without_signers_is_rejected() {
+        let table = Table::new();
+
+        let result = Certificate::<P>::assemble(&table.params(0), &BTreeMap::new());
+        assert!(
+            matches!(result, Err(CertificateError::NoSigners)),
+            "{result:?}"
+        );
+
+        // `assemble` builds none, so the empty certificate comes off the wire.
+        let empty = Certificate::<P>::try_from(pair(TAG, &[], bits![0, 0, 0, 0])).unwrap();
+        let result = empty.check(&table.params(0), MESSAGE);
+        assert!(
+            matches!(result, Err(CertificateError::NoSigners)),
+            "{result:?}"
+        );
+
+        // One signer meets the zero threshold, so the missing signers are what is rejected.
+        let one = Certificate::assemble(&table.params(0), &table.sign(&[1])).unwrap();
+        one.check(&table.params(0), MESSAGE).unwrap();
     }
 
     #[test]
