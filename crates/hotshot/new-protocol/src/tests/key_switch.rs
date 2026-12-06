@@ -48,6 +48,7 @@ const VOTE2: &str = "vote2";
 const JUSTIFY_QC: &str = "justify_qc";
 const NEXT_EPOCH_JUSTIFY_QC: &str = "next_epoch_justify_qc";
 const TIMEOUT_CERTIFICATE: &str = "timeout certificate";
+const TIMEOUT_LOCK: &str = "timeout certificate lock";
 const PROPOSAL_SIGNATURE: &str = "proposal signature";
 const CERT2: &str = "cert2";
 
@@ -447,7 +448,7 @@ impl Forms {
             );
         }
         if let Some(lock) = &certificate.latest.lock_cert {
-            self.note_certificate(JUSTIFY_QC, lock);
+            self.note_certificate(TIMEOUT_LOCK, lock);
         }
     }
 

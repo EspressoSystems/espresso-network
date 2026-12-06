@@ -190,9 +190,14 @@ fn with_connect_info(
 
 /// The SLH-DSA key of the validator whose BLS key is `bls_key`.
 ///
-/// A dual-key node's leaf fetcher sends under it. A node that catches up asks
-/// peers past the switch, and their networks drop messages from any key
-/// outside their epoch's peer window, which holds no BLS key there.
+/// A dual-key node's leaf fetcher sends under it. A peer's network keeps the
+/// keys of its epoch and of the epochs on each side, and drops messages from
+/// any other key: SLH-DSA keys are in that window from the epoch before the
+/// switch on, BLS keys only up to the epoch after it. A node that catches up
+/// asks peers past the switch, so it needs the SLH-DSA key. A node that asked
+/// for a leaf while its peers were two or more epochs before the switch would
+/// get no answer until they reach the epoch before it; no test restarts that
+/// early.
 fn slh_dsa_key_of(
     validators: &[ValidatorConfig<TestTypesDualKey>],
     bls_key: &ConsensusPubKey,

@@ -454,6 +454,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             "stake table schedules are incompatible with blocked_pairs: scheduled connect infos \
              are applied at epoch changes and would heal the partition"
         );
+        assert!(
+            self.key_switch_epoch.is_none() || self.blocked_pairs.is_empty(),
+            "a dual-key network is incompatible with blocked_pairs: every validator's connect \
+             info carries its real address, so the first epoch change would heal the partition"
+        );
 
         self.node_storages = (0..self.num_nodes)
             .map(|_| TestStorage::default())
