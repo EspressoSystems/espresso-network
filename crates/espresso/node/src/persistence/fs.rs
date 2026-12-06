@@ -2786,6 +2786,43 @@ mod test {
         );
     }
 
+    /// A stake file stored with a scheme still reads in the format without it, so a binary
+    /// from before the scheme, which reads the validators, the reward and the hash, can run on
+    /// it after a rollback: the scheme is the last element, and bincode ignores trailing bytes.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_stake_file_with_scheme_reads_in_the_format_without_scheme() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(24_000)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        storage
+            .store_stake(
+                EpochNumber::new(5),
+                stake.clone(),
+                reward,
+                hash,
+                SchemeId::SlhDsa,
+            )
+            .await
+            .unwrap();
+
+        let path = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("5.txt");
+        let read_without_scheme: (
+            AuthenticatedValidatorMap,
+            Option<RewardAmount>,
+            Option<StakeTableHash>,
+        ) = bincode::deserialize(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(read_without_scheme, (stake, reward, hash));
+    }
+
     /// Writes `stake` for `epoch` as `store_stake` did before stake tables had a scheme: the
     /// bincode of the validators, the reward and the hash.
     async fn write_stake_file_without_scheme(
