@@ -214,6 +214,24 @@ async fn node_started_after_the_key_switch_catches_up_from_genesis() {
         .assert_of_their_epochs();
 }
 
+/// Every validator of a dual-key network carries its real address, so the
+/// first epoch change would heal a partition: the runner refuses one.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "blocked_pairs")]
+async fn dual_key_runner_rejects_blocked_pairs() {
+    DualKeyRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .key_switch_epoch(*SWITCH_EPOCH)
+        .target_decisions(1)
+        .max_runtime(Duration::from_secs(60))
+        .blocked_pairs([(0, 1)].into())
+        .build()
+        .run()
+        .await
+        .unwrap();
+}
+
 /// The scheme of the stake table of `epoch`; no epoch is the genesis stake
 /// table's.
 fn scheme_of(epoch: Option<EpochNumber>) -> SchemeId {
