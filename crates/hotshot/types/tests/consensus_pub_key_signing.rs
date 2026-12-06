@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::U256;
+use bitvec::vec::BitVec;
 use hotshot_types::{
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
@@ -543,6 +544,49 @@ fn mixed_table_check_is_an_error() {
         let result = ConsensusPubKey::check(&params(&entries, THRESHOLD), MESSAGE, &qc);
         assert!(result.is_err(), "{qc:?}: {result:?}");
     }
+}
+
+/// Only a non-signer's entry has the other form, so a `signers` that read only the signers'
+/// entries would name them.
+#[test]
+fn mixed_table_signers_is_an_error() {
+    let validators = validators();
+    let non_signer = 3;
+    let mut bls_entries = bls_table(&validators);
+    bls_entries[non_signer] = slh_dsa_table(&validators).swap_remove(non_signer);
+    let mut slh_dsa_entries = slh_dsa_table(&validators);
+    slh_dsa_entries[non_signer] = bls_table(&validators).swap_remove(non_signer);
+
+    let cases = [
+        (bls_entries, bare_bls_certificate(&validators)),
+        (slh_dsa_entries, bare_slh_dsa_certificate(&validators)),
+    ];
+    for (entries, qc) in cases {
+        let result = ConsensusPubKey::signers(&params(&entries, THRESHOLD), &qc);
+        assert!(result.is_err(), "{qc:?}: {result:?}");
+    }
+}
+
+/// An empty stake table counts as BLS, as a bare BLS table does: a BLS certificate without signer
+/// bits names no signer, and an SLH-DSA certificate is refused.
+#[test]
+fn empty_table_counts_as_bls() {
+    let entries: Vec<Entry> = vec![];
+    let params = params(&entries, 0);
+    let ConsensusSignature::Bls(signature) = bls_signature(&validator(0), MESSAGE) else {
+        panic!("a BLS signature");
+    };
+    let bls_qc = ConsensusQc::Bls(signature, BitVec::new());
+    let no_entries = CertificateParams {
+        entries: &[],
+        threshold: U256::ZERO,
+    };
+    let slh_dsa_qc =
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&no_entries, &BTreeMap::new()).unwrap());
+
+    assert_eq!(ConsensusPubKey::signers(&params, &bls_qc).unwrap(), vec![]);
+    let result = ConsensusPubKey::signers(&params, &slh_dsa_qc);
+    assert!(result.is_err(), "{result:?}");
 }
 
 #[test]
