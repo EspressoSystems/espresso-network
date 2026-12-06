@@ -2378,6 +2378,7 @@ mod tests {
                     stake_table: template.stake_table.clone(),
                     validators: template.validators.clone(),
                     address_mapping: template.address_mapping.clone(),
+                    scheme: template.scheme,
                 };
                 inner.put_epoch_committee(target, Arc::new(prefilled));
             }
@@ -2478,6 +2479,7 @@ mod tests {
                 stake_table: template.stake_table.clone(),
                 validators: template.validators.clone(),
                 address_mapping: template.address_mapping.clone(),
+                scheme: template.scheme,
             };
             inner.put_epoch_committee(epoch, Arc::new(prefilled));
         }
@@ -3668,6 +3670,7 @@ mod tests {
             stake_table: template.stake_table.clone(),
             validators: template.validators.clone(),
             address_mapping: template.address_mapping.clone(),
+            scheme: template.scheme,
         };
         inner.put_epoch_committee(EpochNumber::new(epoch), Arc::new(prefilled));
     }
