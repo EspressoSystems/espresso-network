@@ -15,8 +15,13 @@ use hotshot_example_types::{
 };
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
-    PeerConnectInfo, addr::NetAddr, data::ViewNumber, message::UpgradeLock,
-    simple_certificate::TimeoutEvidence, simple_vote::HasEpoch, vote::HasViewNumber,
+    PeerConnectInfo,
+    addr::NetAddr,
+    data::{EpochNumber, ViewNumber},
+    message::UpgradeLock,
+    simple_certificate::TimeoutEvidence,
+    simple_vote::HasEpoch,
+    vote::HasViewNumber,
     x25519::Keypair,
 };
 use tokio::{
@@ -139,6 +144,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// `num_nodes` are members of every epoch.  Incompatible with
     /// `down_nodes`: failed-view prediction assumes the full committee leads.
     stake_table_schedule: Option<StakeTableSchedule>,
+
+    /// The epoch from which a dual-key network names validators by their
+    /// SLH-DSA keys. Required for `TestTypesDualKey`; must be unset for
+    /// `TestTypes`.
+    key_switch_epoch: Option<u64>,
 
     /// Pairs of nodes that cannot connect to each other: both sides get an
     /// unreachable address for their counterpart.  Order within a pair does
@@ -426,6 +436,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             epoch_height: self.epoch_height,
             schedule: self.stake_table_schedule.as_ref(),
             connect_infos,
+            key_switch_epoch: self.key_switch_epoch.map(EpochNumber::new),
         };
         T::membership(&setup, public_key, storage)
     }

@@ -1,23 +1,34 @@
+use std::sync::Arc;
+
 use async_broadcast::Sender;
 use hotshot_example_types::{
     block_types::{TestBlockHeader, TestBlockPayload, TestTransaction},
-    membership::fetcher::ExternalMessage,
-    node_types::TestTypes,
+    dual_key::{DualKeyMembership, dual_key_validator, switching_membership},
+    membership::{TestableMembership, fetcher::ExternalMessage},
+    node_stake::TestNodeStakes,
+    node_types::{TestTypes, TestTypesDualKey},
     state_types::{TestInstanceState, TestValidatedState},
     storage_types::TestStorage,
 };
 use hotshot_types::{
-    PeerConnectInfo,
+    PeerConnectInfo, ValidatorConfig,
+    consensus_pub_key::ConsensusPubKey,
     consensus_signature::ConsensusPrivKey,
+    data::EpochNumber,
     epoch_membership::EpochMembershipCoordinator,
     signature_key::{BLSPubKey, SchnorrPubKey},
-    traits::{node_implementation::NodeType, signature_key::SignatureKey},
+    traits::{
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
+    },
+    x25519::Keypair,
 };
 
 use crate::{
-    client::CoordinatorClient,
+    client::{ClientLeafFetcherNetwork, CoordinatorClient},
     tests::common::utils::{
-        StakeTableSchedule, mock_membership_with_client, mock_membership_with_client_and_schedule,
+        StakeTableSchedule, epoch_length_or_single_epoch, mock_membership_with_client,
+        mock_membership_with_client_and_schedule,
     },
 };
 
@@ -72,6 +83,9 @@ pub struct MembershipSetup<'a> {
     pub schedule: Option<&'a StakeTableSchedule>,
     /// Every node's connect info, by node index.
     pub connect_infos: &'a [PeerConnectInfo],
+    /// The epoch from which a dual-key network names validators by their
+    /// SLH-DSA keys.
+    pub key_switch_epoch: Option<EpochNumber>,
 }
 
 impl RunnerTypes for TestTypes {
@@ -89,6 +103,10 @@ impl RunnerTypes for TestTypes {
         own_key: BLSPubKey,
         storage: TestStorage<Self>,
     ) -> NodeMembership<Self> {
+        assert!(
+            setup.key_switch_epoch.is_none(),
+            "a BLS-only network has no key switch"
+        );
         match setup.schedule {
             Some(schedule) => mock_membership_with_client_and_schedule(
                 setup.num_nodes,
@@ -103,4 +121,118 @@ impl RunnerTypes for TestTypes {
             },
         }
     }
+}
+
+impl RunnerTypes for TestTypesDualKey {
+    fn node_keys(index: usize) -> NodeKeys<Self> {
+        let validator = dual_key_test_validator(index);
+        let slh_dsa_key =
+            ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+                .expect("a dual-key validator holds an SLH-DSA secret");
+        NodeKeys {
+            genesis_key: validator.public_key,
+            all_keys: vec![validator.public_key, slh_dsa_key],
+            private_key: validator.private_key,
+        }
+    }
+
+    /// Every member carries connect info: at an epoch change the network adds
+    /// a member's SLH-DSA key to its peers only from that.
+    fn membership(
+        setup: &MembershipSetup<'_>,
+        own_key: ConsensusPubKey,
+        storage: TestStorage<Self>,
+    ) -> NodeMembership<Self> {
+        assert!(
+            setup.schedule.is_none(),
+            "stake table schedules are not supported for TestTypesDualKey"
+        );
+        let switch_epoch = setup
+            .key_switch_epoch
+            .expect("a dual-key network needs key_switch_epoch");
+        let validators: Vec<_> = (0..setup.num_nodes)
+            .map(|index| {
+                with_connect_info(dual_key_test_validator(index), &setup.connect_infos[index])
+            })
+            .collect();
+        let membership = switching_membership(
+            &validators,
+            &validators,
+            setup.epoch_height,
+            EpochNumber::genesis(),
+            switch_epoch,
+        );
+        let fetcher_key = slh_dsa_key_of(&validators, &own_key);
+        dual_key_membership_coordinator(membership, setup.epoch_height, fetcher_key, storage)
+    }
+}
+
+/// Dual-key validator `index`, with the stake and DA seat a [`TestTypes`] node
+/// of the same index has.
+fn dual_key_test_validator(index: usize) -> ValidatorConfig<TestTypesDualKey> {
+    let index = index as u64;
+    dual_key_validator([0u8; 32], index, TestNodeStakes::default().get(index), true)
+}
+
+/// `validator` with the x25519 key of its private key and the address of
+/// `connect_info`.
+fn with_connect_info(
+    mut validator: ValidatorConfig<TestTypesDualKey>,
+    connect_info: &PeerConnectInfo,
+) -> ValidatorConfig<TestTypesDualKey> {
+    validator.x25519_keypair = Some(
+        Keypair::derive_from::<ConsensusPubKey>(&validator.private_key)
+            .expect("a test key derives an x25519 key"),
+    );
+    validator.p2p_addr = Some(connect_info.p2p_addr.clone());
+    validator
+}
+
+/// The SLH-DSA key of the validator whose BLS key is `bls_key`.
+///
+/// A dual-key node's leaf fetcher sends under it. A node that catches up asks
+/// peers past the switch, and their networks drop messages from any key
+/// outside their epoch's peer window, which holds no BLS key there.
+fn slh_dsa_key_of(
+    validators: &[ValidatorConfig<TestTypesDualKey>],
+    bls_key: &ConsensusPubKey,
+) -> ConsensusPubKey {
+    let validator = validators
+        .iter()
+        .find(|validator| validator.public_key == *bls_key)
+        .expect("a node's genesis key is a validator's BLS key");
+    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+        .expect("a dual-key validator holds an SLH-DSA secret")
+}
+
+/// `membership` with a leaf fetcher sending under `fetcher_key`, as a
+/// coordinator that computes DRB results instantly: the steps
+/// `mock_membership_core` takes for [`TestTypes`].
+fn dual_key_membership_coordinator(
+    membership: DualKeyMembership,
+    epoch_height: u64,
+    fetcher_key: ConsensusPubKey,
+    storage: TestStorage<TestTypesDualKey>,
+) -> NodeMembership<TestTypesDualKey> {
+    let client = CoordinatorClient::<TestTypesDualKey>::default();
+    let leaf_fetcher_network = Arc::new(ClientLeafFetcherNetwork::new(client.handle().clone()));
+    // Overflow is enabled so slow listeners don't stall the Coordinator.
+    let (mut external_events_tx, mut external_events_rx) =
+        async_broadcast::broadcast::<ExternalMessage>(1024);
+    external_events_tx.set_overflow(true);
+    external_events_rx.set_overflow(true);
+    membership.set_leaf_fetcher(
+        leaf_fetcher_network,
+        storage.clone(),
+        fetcher_key,
+        external_events_rx,
+    );
+
+    let coordinator = EpochMembershipCoordinator::new(
+        membership,
+        epoch_length_or_single_epoch(epoch_height),
+        &TestStorage::default(),
+    );
+    coordinator.set_drb_difficulty_selector(Arc::new(|_version| Box::pin(async { 0u64 })));
+    (coordinator, storage, client, external_events_tx)
 }
