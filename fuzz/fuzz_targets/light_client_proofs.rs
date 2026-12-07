@@ -137,7 +137,7 @@ fuzz_target!(init: { LazyLock::force(&CHAIN); }, |input: Input| {
             };
             let namespace = NamespaceId::from(NAMESPACES[usize::from(input.namespace) % NAMESPACES.len()]);
             let total_weight = chain.vid_total_weights[header.height() as usize];
-            if let Ok(txs) = proof.verify(header, namespace, total_weight) {
+            if let Ok(txs) = proof.verify(header, namespace, Some(total_weight)) {
                 assert_eq!(
                     txs,
                     chain.namespace_txs(header.height() as usize, namespace),
@@ -283,7 +283,7 @@ impl Chain {
                     .verify(
                         self.header(height),
                         namespace,
-                        self.vid_total_weights[height]
+                        Some(self.vid_total_weights[height])
                     )
                     .unwrap(),
                 self.namespace_txs(height, namespace)

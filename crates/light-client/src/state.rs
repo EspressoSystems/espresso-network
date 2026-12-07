@@ -35,6 +35,7 @@ use crate::{
     client::Client,
     consensus::{
         leaf::LeafProofHint,
+        namespace::NamespaceProof,
         quorum::{Quorum, StakeTable, StakeTablePair, StakeTableQuorum},
     },
     metrics::LightClientMetrics,
@@ -869,7 +870,9 @@ where
             .server
             .namespace_proof(header.height(), namespace)
             .await?;
-        let total_weight = self.vid_total_weight(header).await?;
+        let total_weight = self
+            .namespace_vid_total_weight(header, std::iter::once(&proof))
+            .await?;
         proof
             .verify(header, namespace, total_weight)
             .map_err(|err| self.verification_failure(err))
@@ -898,7 +901,9 @@ where
         );
         let mut namespaces = Vec::with_capacity(proofs.len());
         for (proof, header) in proofs.into_iter().zip(&headers) {
-            let total_weight = self.vid_total_weight(header).await?;
+            let total_weight = self
+                .namespace_vid_total_weight(header, std::iter::once(&proof))
+                .await?;
             namespaces.push(
                 proof
                     .verify(header, namespace, total_weight)
@@ -934,7 +939,9 @@ where
         );
         let mut blocks = Vec::with_capacity(proofs.len());
         for (proofs, header) in proofs.into_iter().zip(&headers) {
-            let total_weight = self.vid_total_weight(header).await?;
+            let total_weight = self
+                .namespace_vid_total_weight(header, proofs.values())
+                .await?;
             blocks.push(
                 proofs
                     .into_iter()
@@ -950,6 +957,20 @@ where
             );
         }
         Ok(blocks)
+    }
+
+    /// The VID total weight to check `proofs` of namespaces in the block of `header` against, or
+    /// [`None`] when every one of them claims its namespace is absent, so that verifying those
+    /// does not load a stake table.
+    async fn namespace_vid_total_weight<'a>(
+        &self,
+        header: &Header,
+        mut proofs: impl Iterator<Item = &'a NamespaceProof>,
+    ) -> Result<Option<usize>> {
+        if proofs.all(|proof| proof.contents().is_none()) {
+            return Ok(None);
+        }
+        Ok(Some(self.vid_total_weight(header).await?))
     }
 
     /// The VID total weight consensus used for the block of `header`, which the proofs for its

@@ -831,7 +831,7 @@ mod test {
         let ns_proof = client.namespace_proof(1, ns).await.unwrap();
         assert_eq!(
             ns_proof
-                .verify(blocks[0].header(), ns, total_weight)
+                .verify(blocks[0].header(), ns, Some(total_weight))
                 .unwrap(),
             vec![]
         );
@@ -896,7 +896,7 @@ mod test {
             let proof = client.namespace_proof(header.height(), ns).await.unwrap();
             let total_weight = vid_total_weight(&network.cfg, header);
             assert_eq!(
-                proof.verify(header, ns, total_weight).unwrap(),
+                proof.verify(header, ns, Some(total_weight)).unwrap(),
                 std::slice::from_ref(tx)
             );
         }
@@ -912,13 +912,21 @@ mod test {
         );
         assert_eq!(
             proofs[0]
-                .verify(&headers[0], ns, vid_total_weight(&network.cfg, &headers[0]))
+                .verify(
+                    &headers[0],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[0]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[0])
         );
         assert_eq!(
             proofs[proofs.len() - 1]
-                .verify(&headers[1], ns, vid_total_weight(&network.cfg, &headers[1]))
+                .verify(
+                    &headers[1],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[1]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[1])
         );
@@ -933,7 +941,10 @@ mod test {
                 .await
                 .unwrap();
             let total_weight = vid_total_weight(&network.cfg, &header);
-            assert_eq!(proof.verify(&header, ns, total_weight).unwrap(), vec![]);
+            assert_eq!(
+                proof.verify(&header, ns, Some(total_weight)).unwrap(),
+                vec![]
+            );
         }
 
         let absent = NamespaceId::from(u64::from(ns) + 1);
@@ -955,7 +966,7 @@ mod test {
             for queried in [ns, absent] {
                 match (header.ns_table().find_ns_id(&queried), block.get(&queried)) {
                     (Some(_), Some(proof)) => {
-                        proof.verify(&header, queried, total_weight).unwrap();
+                        proof.verify(&header, queried, Some(total_weight)).unwrap();
                     },
                     (None, None) => {},
                     (present, returned) => panic!(
@@ -973,7 +984,11 @@ mod test {
             blocks[0]
                 .get(&ns)
                 .unwrap()
-                .verify(&headers[0], ns, vid_total_weight(&network.cfg, &headers[0]))
+                .verify(
+                    &headers[0],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[0]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[0])
         );
@@ -981,7 +996,11 @@ mod test {
             blocks[blocks.len() - 1]
                 .get(&ns)
                 .unwrap()
-                .verify(&headers[1], ns, vid_total_weight(&network.cfg, &headers[1]))
+                .verify(
+                    &headers[1],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[1]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[1])
         );

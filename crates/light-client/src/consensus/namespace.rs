@@ -47,14 +47,15 @@ impl NamespaceProof {
     /// Verify a [`NamespaceProof`].
     ///
     /// `total_weight` is the VID total weight of the stake table the block was dispersed with,
-    /// which the light client derives itself rather than taking from the proof. If the data in
-    /// this proof matches the expected `header` and belongs to `namespace`, the list of
-    /// transactions from the namespace is returned.
+    /// which the light client derives itself rather than taking from the proof. A trivial proof
+    /// needs none, and any other proof is rejected without one. If the data in this proof matches
+    /// the expected `header` and belongs to `namespace`, the list of transactions from the
+    /// namespace is returned.
     pub fn verify(
         &self,
         header: &Header,
         namespace: NamespaceId,
-        total_weight: usize,
+        total_weight: Option<usize>,
     ) -> Result<Vec<Transaction>> {
         let Some(proof) = &self.proof else {
             // A trivial proof is a claim that the requested namespace is not present in the
@@ -68,6 +69,8 @@ impl NamespaceProof {
             return Ok(vec![]);
         };
 
+        let total_weight =
+            total_weight.context("no VID total weight to check the proof's common against")?;
         check_vid_param(&proof.common, total_weight)?;
         let (txs, ns) = proof
             .proof
@@ -114,14 +117,14 @@ mod test {
             NamespaceProof::new(NsProof::new(&payload, &0.into(), &common).unwrap(), common);
         assert_eq!(
             proof
-                .verify(leaf.header(), tx.namespace(), total_weight)
+                .verify(leaf.header(), tx.namespace(), Some(total_weight))
                 .unwrap(),
             vec![tx.clone()]
         );
 
         // Check that a trivial proof is not accepted for a non-trivial namespace.
         let err = NamespaceProof::not_present()
-            .verify(leaf.header(), tx.namespace(), total_weight)
+            .verify(leaf.header(), tx.namespace(), Some(total_weight))
             .unwrap_err();
         assert!(
             err.to_string()
@@ -137,7 +140,9 @@ mod test {
         let proof = NamespaceProof::not_present();
 
         assert_eq!(
-            proof.verify(leaf.block_header(), 0u64.into(), 1).unwrap(),
+            proof
+                .verify(leaf.block_header(), 0u64.into(), None)
+                .unwrap(),
             vec![]
         );
     }
@@ -163,7 +168,7 @@ mod test {
         let leaf2 = client.leaf(2).await;
         let total_weight = client.vid_total_weight(2).await;
         let err = proof
-            .verify(leaf2.header(), tx.namespace(), total_weight)
+            .verify(leaf2.header(), tx.namespace(), Some(total_weight))
             .unwrap_err();
         assert!(
             err.to_string().contains("invalid namespace proof"),
@@ -191,7 +196,7 @@ mod test {
             .verify(
                 leaf.header(),
                 NamespaceId::from(u64::from(tx.namespace()) + 1),
-                client.vid_total_weight(1).await,
+                Some(client.vid_total_weight(1).await),
             )
             .unwrap_err();
         assert!(
@@ -229,7 +234,7 @@ mod test {
             .verify(
                 leaf.header(),
                 tx.namespace(),
-                client.vid_total_weight(1).await,
+                Some(client.vid_total_weight(1).await),
             )
             .unwrap_err();
         assert!(err.to_string().contains("stake table"), "{err:#}");
@@ -285,7 +290,7 @@ mod test {
         assert_ne!(txs, vec![tx]);
 
         let err = proof
-            .verify(&header, namespace, param.total_weights)
+            .verify(&header, namespace, Some(param.total_weights))
             .unwrap_err();
         assert!(err.to_string().contains("stake table"), "{err:#}");
     }
