@@ -192,7 +192,7 @@ impl TryFrom<KeySetOptions> for KeySet {
                 );
             }
             if slh_dsa.is_none() {
-                slh_dsa = Some(slh_dsa_key_from_mnemonic(&entropy, index)?);
+                slh_dsa = Some(slh_dsa_key_from_mnemonic(&entropy[..], index)?);
             }
         } else if let Some(path) = &opt.key_file {
             let vars = dotenvy::from_path_iter(path)
