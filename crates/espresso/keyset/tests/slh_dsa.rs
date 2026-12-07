@@ -248,6 +248,24 @@ fn debug_output_does_not_show_the_slh_dsa_secret() {
     );
 }
 
+/// Operators register the public key that this derivation gives, so it must never change.
+#[test]
+fn mnemonic_derivation_gives_pinned_slh_dsa_keys() {
+    for (index, expected) in [
+        (
+            0,
+            "SLH_DSA_SHA2_128F_VER_KEY~shnv1lXeP4vFtZUf61sIlqqVwMZxoijiZzZssiQDfVBk",
+        ),
+        (
+            20,
+            "SLH_DSA_SHA2_128F_VER_KEY~QtXt4uZrplgN9MIFH6xZBjBJQGQpRlSfwDIeWWNcmhIO",
+        ),
+    ] {
+        let public_key = derived_slh_dsa(PHRASE, Some(index)).public_key();
+        assert_eq!(public_key.to_string(), expected, "index {index}");
+    }
+}
+
 fn mnemonic(phrase: &str) -> Mnemonic<English> {
     Mnemonic::<English>::new_from_phrase(phrase).unwrap()
 }
