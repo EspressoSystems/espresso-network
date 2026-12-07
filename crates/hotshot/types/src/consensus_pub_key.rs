@@ -60,8 +60,16 @@ impl SignatureKey for ConsensusPubKey {
             },
             (Self::Bls(_), ConsensusSignature::SlhDsa(_))
             | (Self::SlhDsa(_), ConsensusSignature::Bls(_))
-            | (_, ConsensusSignature::Dual(..)) => false,
+            | (_, ConsensusSignature::Dual(..) | ConsensusSignature::Placeholder) => false,
         }
+    }
+
+    fn placeholder_signature() -> Self::PureAssembledSignatureType {
+        ConsensusSignature::Placeholder
+    }
+
+    fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool {
+        matches!(signature, ConsensusSignature::Placeholder)
     }
 
     fn sign_dual(
@@ -495,9 +503,9 @@ fn slh_dsa_signatures(
         .iter()
         .map(|(&index, signature)| match signature {
             ConsensusSignature::SlhDsa(signature) => Ok((index, signature.clone())),
-            ConsensusSignature::Bls(_) | ConsensusSignature::Dual(..) => {
-                Err(form_mismatch("signature"))
-            },
+            ConsensusSignature::Bls(_)
+            | ConsensusSignature::Dual(..)
+            | ConsensusSignature::Placeholder => Err(form_mismatch("signature")),
         })
         .collect()
 }

@@ -28,7 +28,13 @@ pub enum ConsensusSignature {
     /// A BLS and an SLH-DSA signature over the same data, as a vote for an upgrade to the signing
     /// version carries them.
     Dual(BLSSignature, SlhDsaSignature),
+    /// No signature. A request named by an SLH-DSA key, and a record stored in an SLH-DSA epoch,
+    /// carry it instead of a signature; no key validates it.
+    Placeholder,
 }
+
+/// The tag of [`ConsensusSignature::Placeholder`], whose value is empty.
+pub const PLACEHOLDER_SIGNATURE_TAG: &str = "PLACEHOLDER_SIG";
 
 /// A certificate: the signatures of a quorum over one message, with one bit per stake table
 /// entry.
@@ -178,6 +184,7 @@ impl From<&ConsensusSignature> for TaggedBase64 {
                 ConsensusParameterSet::DUAL_SIGNATURE_TAG,
                 &[bls_bytes(bls).as_slice(), slh_dsa.as_bytes()].concat(),
             ),
+            ConsensusSignature::Placeholder => tagged(PLACEHOLDER_SIGNATURE_TAG, &[]),
         }
     }
 }
@@ -203,6 +210,8 @@ impl TryFrom<&TaggedBase64> for ConsensusSignature {
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_SIGNATURE_TAG {
             dual_signature(tagged.as_ref()).map_err(|err| malformed(tag, err))
+        } else if tag == PLACEHOLDER_SIGNATURE_TAG {
+            placeholder(tagged.as_ref()).map_err(|err| malformed(tag, err))
         } else {
             Err(ConsensusDecodeError::UnknownTag(tag))
         }
@@ -319,6 +328,18 @@ fn bls_signature(bytes: &[u8]) -> Result<BLSSignature, String> {
         return Err("not exactly the bytes of a BLS signature".to_string());
     }
     Ok(signature)
+}
+
+/// The placeholder holds no bytes.
+fn placeholder(bytes: &[u8]) -> Result<ConsensusSignature, String> {
+    if bytes.is_empty() {
+        Ok(ConsensusSignature::Placeholder)
+    } else {
+        Err(format!(
+            "the placeholder holds no bytes, not {}",
+            bytes.len()
+        ))
+    }
 }
 
 fn tagged(tag: &str, bytes: &[u8]) -> TaggedBase64 {

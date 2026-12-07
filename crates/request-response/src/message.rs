@@ -3,9 +3,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use hotshot_types::traits::signature_key::SignatureKey;
+use hotshot_types::traits::signature_key::{SchemeId, SignatureKey};
 
 use super::{RequestHash, Serializable, request::Request};
 
@@ -85,7 +85,10 @@ impl<'a> MessageFrame<'a> {
 }
 
 impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
-    /// Create a new signed request message from a request
+    /// Create a new signed request message from a request. A request named by an SLH-DSA key
+    /// carries the placeholder of [`SignatureKey::placeholder_signature`] instead of a
+    /// signature: the responder checks its sender against the transport (see
+    /// [`RequestMessage::validate_from`]).
     ///
     /// # Errors
     /// - If the request's content cannot be serialized
@@ -116,8 +119,11 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
 
         // Sign the actual request content (+ a namespace) with the private key, in
         // the scheme of the public key that the responder checks it with
-        let signature = K::sign(private_key, &content_to_sign, public_key.scheme())
-            .with_context(|| "failed to sign message")?;
+        let signature = match public_key.scheme() {
+            SchemeId::SlhDsa => K::placeholder_signature(),
+            SchemeId::Bls => K::sign(private_key, &content_to_sign, SchemeId::Bls)
+                .with_context(|| "failed to sign message")?,
+        };
 
         // Return the newly signed request message
         Ok(RequestMessage {
@@ -138,32 +144,74 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
     /// # Panics
     /// - If time is not monotonic
     pub fn validate(&self, incoming_request_ttl: Duration) -> Result<()> {
-        // Make sure the request is not too old
-        if self
-            .timestamp_unix_seconds
-            .saturating_add(incoming_request_ttl.as_secs())
-            < SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time went backwards")
-                .as_secs()
-        {
-            return Err(anyhow::anyhow!("request is too old"));
-        }
-        // Check the signature over the request content and timestamp
-        if !self.public_key.validate(
-            &self.signature,
-            &[
-                self.request.to_bytes()?,
-                self.timestamp_unix_seconds.to_le_bytes().to_vec(),
-                b"espresso-request-response".to_vec(),
-            ]
-            .concat(),
-        ) {
-            return Err(anyhow::anyhow!("invalid request signature"));
+        self.ensure_fresh(incoming_request_ttl)?;
+        self.ensure_signed()?;
+
+        // Call the request's application-specific validation function
+        self.request.validate()
+    }
+
+    /// Validate a [`RequestMessage`] that arrived from a transport source the network
+    /// authenticated, which holds `source_keys`: as [`RequestMessage::validate`] does, except
+    /// that a request named by an SLH-DSA key among `source_keys` may carry the placeholder of
+    /// [`SignatureKey::placeholder_signature`] instead of a signature.
+    ///
+    /// # Errors
+    /// - If `source_keys` does not hold the request's key
+    /// - If the request carries the placeholder and is not named by an SLH-DSA key
+    /// - Otherwise as [`RequestMessage::validate`]
+    pub fn validate_from(&self, incoming_request_ttl: Duration, source_keys: &[K]) -> Result<()> {
+        ensure!(
+            source_keys.contains(&self.public_key),
+            "request names key {}, which its sender does not hold",
+            self.public_key
+        );
+        self.ensure_fresh(incoming_request_ttl)?;
+        if K::is_placeholder(&self.signature) {
+            ensure!(
+                self.public_key.scheme() == SchemeId::SlhDsa,
+                "a request named by a BLS key must be signed"
+            );
+        } else {
+            self.ensure_signed()?;
         }
 
         // Call the request's application-specific validation function
         self.request.validate()
+    }
+
+    /// Make sure the request is not too old
+    ///
+    /// # Panics
+    /// - If time is not monotonic
+    fn ensure_fresh(&self, incoming_request_ttl: Duration) -> Result<()> {
+        ensure!(
+            self.timestamp_unix_seconds
+                .saturating_add(incoming_request_ttl.as_secs())
+                >= SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("time went backwards")
+                    .as_secs(),
+            "request is too old"
+        );
+        Ok(())
+    }
+
+    /// Check the signature over the request content and timestamp
+    fn ensure_signed(&self) -> Result<()> {
+        ensure!(
+            self.public_key.validate(
+                &self.signature,
+                &[
+                    self.request.to_bytes()?,
+                    self.timestamp_unix_seconds.to_le_bytes().to_vec(),
+                    b"espresso-request-response".to_vec(),
+                ]
+                .concat(),
+            ),
+            "invalid request signature"
+        );
+        Ok(())
     }
 }
 

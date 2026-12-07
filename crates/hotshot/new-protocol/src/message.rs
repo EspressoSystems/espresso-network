@@ -19,7 +19,9 @@ use hotshot_types::{
         TimeoutData3, TimeoutLock, TimeoutVote2, TimeoutVote3, UpgradeVote2, Vote2Data,
     },
     traits::{
-        block_contents::BlockHeader, node_implementation::NodeType, signature_key::SignatureKey,
+        block_contents::BlockHeader,
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
     },
     vote::{HasViewNumber, Vote},
 };
@@ -639,7 +641,8 @@ pub struct ProposalFetchRequest<T: NodeType> {
 impl<T: NodeType> ProposalFetchRequest<T> {
     /// Sign a request for the proposal of `view_number`. A request names no
     /// epoch, so it names the requester's key in its current epoch, `epoch`,
-    /// and is signed for that epoch.
+    /// and is signed for that epoch; in an SLH-DSA epoch it carries the
+    /// placeholder instead (see [`Signer::sign_or_placeholder`]).
     pub fn new(
         view_number: ViewNumber,
         signer: &Signer<T>,
@@ -650,7 +653,7 @@ impl<T: NodeType> ProposalFetchRequest<T> {
             view_number,
             key: signer.id(epoch).clone(),
         };
-        let signature = signer.sign(epoch, payload.commit().as_ref())?;
+        let signature = signer.sign_or_placeholder(epoch, payload.commit().as_ref())?;
         Ok(Self { payload, signature })
     }
 
@@ -660,6 +663,20 @@ impl<T: NodeType> ProposalFetchRequest<T> {
                 .payload
                 .key
                 .validate(&self.signature, self.payload.commit().as_ref())
+    }
+
+    /// Whether this request may be answered when it arrived from a transport source that holds
+    /// `source_keys`: that source holds the request's key, and the request carries a valid
+    /// signature by that key, or the placeholder of [`SignatureKey::placeholder_signature`] when
+    /// the key is an SLH-DSA key.
+    pub fn validate_from(&self, source_keys: &[T::SignatureKey]) -> bool {
+        let key = &self.payload.key;
+        source_keys.contains(key)
+            && if T::SignatureKey::is_placeholder(&self.signature) {
+                key.scheme() == SchemeId::SlhDsa
+            } else {
+                key.validate(&self.signature, self.payload.commit().as_ref())
+            }
     }
 }
 

@@ -158,6 +158,13 @@ pub trait SignatureKey:
         scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
+    /// The placeholder that a request named by an SLH-DSA key, and a record stored in an SLH-DSA
+    /// epoch, carry instead of a signature. No key validates it.
+    fn placeholder_signature() -> Self::PureAssembledSignatureType;
+
+    /// Whether `signature` is the placeholder of [`SignatureKey::placeholder_signature`].
+    fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool;
+
     /// Sign `data` with both the BLS and the SLH-DSA secret of `private_key`, as a vote for an
     /// upgrade to the signing version is signed.
     ///

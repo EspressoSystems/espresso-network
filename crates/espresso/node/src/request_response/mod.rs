@@ -3,7 +3,10 @@ use std::future::Future;
 use data_source::DataSource;
 use derive_more::derive::Deref;
 use espresso_types::{PubKey, traits::SequencerPersistence};
-use hotshot_types::consensus_signature::ConsensusPrivKey;
+use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
+    traits::signature_key::{SchemeId, SignatureKey},
+};
 use network::Sender;
 use recipient_source::RecipientSource;
 use request::{Request, Response};
@@ -40,6 +43,8 @@ pub struct RequestResponseProtocol<P: SequencerPersistence> {
     public_key: PubKey,
     /// The private key of this node
     private_key: ConsensusPrivKey,
+    /// Tells which of this node's keys its requests are named by
+    recipient_source: RecipientSource<P>,
 }
 
 impl<P: SequencerPersistence> RequestResponseProtocol<P> {
@@ -67,12 +72,13 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
                 config.clone(),
                 sender,
                 receiver,
-                recipient_source,
+                recipient_source.clone(),
                 data_source,
             ),
             config,
             public_key,
             private_key,
+            recipient_source,
         }
     }
 }
@@ -90,10 +96,18 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         Fut: Future<Output = anyhow::Result<O>> + Send + Sync + 'static,
         O: Send + Sync + 'static + Clone,
     {
+        // Name the request by this node's key of the scheme its responders' stake table uses,
+        // which is the key their peer maps hold for this node
+        let public_key = request_key(
+            &self.public_key,
+            &self.private_key,
+            self.recipient_source.request_scheme().await,
+        );
+
         // Request from the inner protocol
         self.inner
             .request_indefinitely(
-                &self.public_key,
+                &public_key,
                 &self.private_key,
                 self.config.incoming_request_ttl,
                 request,
@@ -101,6 +115,16 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
             )
             .await
     }
+}
+
+/// This node's key for a request of `scheme`: its SLH-DSA key when the scheme is SLH-DSA and
+/// `private_key` holds an SLH-DSA secret, and its BLS key `public_key` otherwise.
+pub(crate) fn request_key(
+    public_key: &PubKey,
+    private_key: &ConsensusPrivKey,
+    scheme: SchemeId,
+) -> PubKey {
+    PubKey::from_private_for(private_key, scheme).unwrap_or(*public_key)
 }
 
 #[cfg(test)]

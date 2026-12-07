@@ -79,12 +79,22 @@ impl SignatureKey for BLSPubKey {
         match signature {
             // This is the validation for QC partial signature before append().
             ConsensusSignature::Bls(signature) => verify_bls(self, data, signature),
-            ConsensusSignature::SlhDsa(_) | ConsensusSignature::Dual(..) => false,
+            ConsensusSignature::SlhDsa(_)
+            | ConsensusSignature::Dual(..)
+            | ConsensusSignature::Placeholder => false,
         }
     }
 
     fn scheme(&self) -> SchemeId {
         SchemeId::Bls
+    }
+
+    fn placeholder_signature() -> Self::PureAssembledSignatureType {
+        ConsensusSignature::Placeholder
+    }
+
+    fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool {
+        matches!(signature, ConsensusSignature::Placeholder)
     }
 
     /// A BLS key has no SLH-DSA form, so it has no dual form either.
@@ -230,6 +240,7 @@ impl SignatureKey for BLSPubKey {
                 ConsensusSignature::Bls(signature) => Ok(signature.clone()),
                 ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
                 ConsensusSignature::Dual(..) => Err(not_bls("a dual signature")),
+                ConsensusSignature::Placeholder => Err(not_bls("a placeholder")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)

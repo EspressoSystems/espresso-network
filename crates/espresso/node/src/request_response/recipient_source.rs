@@ -10,7 +10,7 @@ use hotshot_new_protocol::network::Sender;
 use hotshot_types::{
     data::EpochNumber,
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
-    traits::election::Membership,
+    traits::{election::Membership, signature_key::SchemeId},
 };
 use request_response::recipient_source::RecipientSource as RecipientSourceTrait;
 use tracing::debug;
@@ -25,6 +25,8 @@ pub struct RecipientSource<P: SequencerPersistence> {
     pub memberships: EpochMembershipCoordinator<SeqTypes>,
     /// The public key of the node
     pub public_key: PubKey,
+    /// The node's SLH-DSA public key, when its private key holds an SLH-DSA secret.
+    pub slh_dsa_key: Option<PubKey>,
     /// Keys of the validators active at the L1 finalized block at startup, held or not; responders
     /// are these and the keys of the consensus-epoch table that the network holds at request time,
     /// deduplicated, without self.
@@ -33,17 +35,33 @@ pub struct RecipientSource<P: SequencerPersistence> {
     pub network: Sender<SeqTypes>,
 }
 
+impl<P: SequencerPersistence> RecipientSource<P> {
+    /// The scheme of the key this node names its requests by now (see [`request_scheme`]).
+    pub async fn request_scheme(&self) -> SchemeId {
+        request_scheme(&self.memberships, self.current_epoch().await)
+    }
+
+    async fn current_epoch(&self) -> EpochNumber {
+        self.consensus_handle
+            .current_epoch()
+            .await
+            .unwrap_or(EpochNumber::genesis())
+    }
+
+    /// This node's keys: its BLS key, and its SLH-DSA key when it holds an SLH-DSA secret.
+    fn own_keys(&self) -> Vec<PubKey> {
+        std::iter::once(self.public_key)
+            .chain(self.slh_dsa_key)
+            .collect()
+    }
+}
+
 /// Implement the RecipientSourceTrait, which allows the request-response protocol to derive the
 /// intended recipients for a given request
 #[async_trait]
 impl<P: SequencerPersistence> RecipientSourceTrait<Request, PubKey> for RecipientSource<P> {
     async fn get_expected_responders(&self, _request: &Request) -> Result<Vec<PubKey>> {
-        let current_epoch = self
-            .consensus_handle
-            .current_epoch()
-            .await
-            .unwrap_or(EpochNumber::genesis());
-        let membership = responder_membership(&self.memberships, current_epoch)?;
+        let membership = responder_membership(&self.memberships, self.current_epoch().await)?;
 
         let table_keys = membership
             .stake_table()
@@ -52,21 +70,32 @@ impl<P: SequencerPersistence> RecipientSourceTrait<Request, PubKey> for Recipien
             table_keys,
             &self.l1_finalized_peers,
             &self.network.peer_keys(),
-            &self.public_key,
+            &self.own_keys(),
         ))
     }
 }
 
-/// The `table_keys` and `l1_finalized_peers` that are in `held`, deduplicated, without `own_key`.
+/// The signature scheme of the stake table this node draws responders from at `current_epoch`
+/// (see [`responder_membership`]); its requests are named by its key of that scheme. BLS when no
+/// stake table is held.
+pub(crate) fn request_scheme(
+    memberships: &EpochMembershipCoordinator<SeqTypes>,
+    current_epoch: EpochNumber,
+) -> SchemeId {
+    responder_membership(memberships, current_epoch)
+        .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
+}
+
+/// The `table_keys` and `l1_finalized_peers` that are in `held`, deduplicated, without `own_keys`.
 fn responders(
     table_keys: impl Iterator<Item = PubKey>,
     l1_finalized_peers: &[PubKey],
     held: &HashSet<PubKey>,
-    own_key: &PubKey,
+    own_keys: &[PubKey],
 ) -> Vec<PubKey> {
     let keys: BTreeSet<PubKey> = table_keys
         .chain(l1_finalized_peers.iter().copied())
-        .filter(|key| held.contains(key) && key != own_key)
+        .filter(|key| held.contains(key) && !own_keys.contains(key))
         .collect();
     keys.into_iter().collect()
 }
