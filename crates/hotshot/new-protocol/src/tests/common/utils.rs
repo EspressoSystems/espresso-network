@@ -46,7 +46,8 @@ use hotshot_types::{
         block_contents::{BlockHeader, BuilderFee},
         election::Membership,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StakeTableEntryType,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
+            StakeTableEntryType,
         },
     },
     utils::BuilderCommitment,
@@ -142,6 +143,7 @@ impl TestView {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &self.leader_private_key,
             share.payload_commitment.as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign vid share commitment");
         vid_fragments(&share)
@@ -635,9 +637,12 @@ impl TestData {
 
             // Re-sign the proposal when the leaf commitment changed due to patching.
 
-            let signature =
-                <BLSPubKey as SignatureKey>::sign(leader_private_key, leaf_commit.as_ref())
-                    .expect("Failed to sign patched leaf commitment");
+            let signature = <BLSPubKey as SignatureKey>::sign(
+                leader_private_key,
+                leaf_commit.as_ref(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign patched leaf commitment");
             let signed_proposal = SignedProposal {
                 data: proposal.clone(),
                 signature,

@@ -9,7 +9,7 @@ use hotshot_types::{
     data::EpochNumber,
     signature_key::{BLSPrivKey, BLSPubKey},
     signer::Signer,
-    traits::signature_key::{PrivateSignatureKey, SignatureKey},
+    traits::signature_key::{PrivateSignatureKey, SchemeId, SignatureKey},
 };
 
 use super::common::signing::test_memberships;
@@ -33,7 +33,7 @@ fn key_signature(
     private_key: &BLSPrivKey,
     data: &[u8],
 ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
-    BLSPubKey::sign(private_key, data).expect("the key signs")
+    BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the key signs")
 }
 
 /// For a message of either genesis epoch, and of an epoch whose stake table is

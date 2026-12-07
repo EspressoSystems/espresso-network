@@ -16,7 +16,10 @@ use hotshot_types::{
     signature_key::{BLSPrivKey, BLSPubKey},
     simple_certificate::QuorumCertificate2,
     simple_vote::{QuorumData2, QuorumVote2},
-    traits::{BlockPayload, EncodeBytes, signature_key::SignatureKey},
+    traits::{
+        BlockPayload, EncodeBytes,
+        signature_key::{SchemeId, SignatureKey},
+    },
 };
 use rand::{Rng, thread_rng};
 use vbs::version::Version;
@@ -189,8 +192,9 @@ impl TestViewGenerator {
         };
         let mut leaf = Leaf2::from_quorum_proposal(&proposal);
         leaf.fill_block_payload_unchecked(payload);
-        let signature = <BLSPubKey as SignatureKey>::sign(&private_key, leaf.commit().as_ref())
-            .expect("Failed to sign leaf commitment");
+        let signature =
+            <BLSPubKey as SignatureKey>::sign(&private_key, leaf.commit().as_ref(), SchemeId::Bls)
+                .expect("Failed to sign leaf commitment");
 
         GeneratedView {
             quorum_proposal: Proposal {

@@ -21,7 +21,7 @@ use hotshot_types::{
     simple_vote::{LockView, QuorumData2, TimeoutData3, UpgradeProposalData2, Voteable},
     traits::{
         node_implementation::NodeType,
-        signature_key::{SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
 };
 use pretty_assertions::assert_eq;
@@ -70,7 +70,7 @@ fn test_reference_consensus_key() {
 
 #[test_log::test]
 fn test_reference_consensus_signature() {
-    let signature = Key::sign(&member(0).1, &MESSAGE).unwrap();
+    let signature = Key::sign(&member(0).1, &MESSAGE, SchemeId::Bls).unwrap();
     reference_test_without_committable("v7", "consensus_signature", &signature);
 }
 
@@ -218,7 +218,12 @@ fn certificate(signers: &[u64], data: &[u8]) -> Qc {
     let params = Key::public_parameter(&stake_table, U256::from(1));
     let signatures: BTreeMap<usize, Signature> = signers
         .iter()
-        .map(|&index| (index as usize, Key::sign(&member(index).1, data).unwrap()))
+        .map(|&index| {
+            (
+                index as usize,
+                Key::sign(&member(index).1, data, SchemeId::Bls).unwrap(),
+            )
+        })
         .collect();
     Key::assemble(&params, &signatures).unwrap()
 }

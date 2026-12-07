@@ -114,9 +114,10 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
         ]
         .concat();
 
-        // Sign the actual request content (+ a namespace) with the private key
-        let signature =
-            K::sign(private_key, &content_to_sign).with_context(|| "failed to sign message")?;
+        // Sign the actual request content (+ a namespace) with the private key, in
+        // the scheme of the public key that the responder checks it with
+        let signature = K::sign(private_key, &content_to_sign, public_key.scheme())
+            .with_context(|| "failed to sign message")?;
 
         // Return the newly signed request message
         Ok(RequestMessage {
@@ -317,7 +318,7 @@ fn read_to_end<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::signature_key::BLSPubKey;
+    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SchemeId};
     use rand::Rng;
 
     use super::*;
@@ -482,7 +483,7 @@ mod tests {
         .concat();
         let message = RequestMessage {
             public_key,
-            signature: BLSPubKey::sign(&private_key, &signed_content).unwrap(),
+            signature: BLSPubKey::sign(&private_key, &signed_content, SchemeId::Bls).unwrap(),
             timestamp_unix_seconds,
             request,
         };
