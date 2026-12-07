@@ -44,7 +44,7 @@ contract StakeTableV4Test is Test {
 
     uint256 public constant DELEGATE_AMOUNT = 2 ether;
     uint256 internal constant SLH_DSA_KEY_LENGTH = 32;
-    uint256 internal constant SLH_DSA_SIG_LENGTH = 7856;
+    uint256 internal constant SLH_DSA_SIG_LENGTH = 17088;
     uint256 internal constant MAX_FUZZ_LENGTH = 20_000;
 
     struct RegV3 {

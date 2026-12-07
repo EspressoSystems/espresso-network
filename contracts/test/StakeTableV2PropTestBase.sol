@@ -147,7 +147,7 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     // they sometimes reuse a key. "Ok" actions take new keys from the counters.
     uint256 public constant SLH_DSA_KEY_POOL_SIZE = 32;
     uint256 public constant SCHNORR_KEY_POOL_SIZE = 64;
-    uint256 internal constant SLH_DSA_SIG_LENGTH = 7856;
+    uint256 internal constant SLH_DSA_SIG_LENGTH = 17088;
     mapping(bytes32 slhDsaKeyHash => bool accepted) internal acceptedSlhDsaKeys;
     bytes32[] internal acceptedSlhDsaKeyHashes;
     // Successful calls with an SLH-DSA key the contract had accepted before. Must stay zero.
