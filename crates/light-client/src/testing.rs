@@ -39,7 +39,7 @@ use hotshot_types::{
     },
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
-        block_contents::{BlockPayload as _, EncodeBytes},
+        block_contents::{BlockPayload as _, EncodeBytes, GENESIS_VID_NUM_STORAGE_NODES},
         signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
     utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root},
@@ -503,6 +503,9 @@ impl InnerTestClient {
     /// The VID total weight consensus derives for the block at `height`, which the light client
     /// recomputes from the quorum of that block's epoch.
     fn vid_total_weight(&mut self, height: u64, epoch_height: u64) -> usize {
+        if height == 0 {
+            return GENESIS_VID_NUM_STORAGE_NODES;
+        }
         let epoch = epoch_from_block_number(height, epoch_height);
         let version = self.version_at(height);
         let stakes: Vec<_> = self

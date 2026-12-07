@@ -3623,7 +3623,10 @@ mod test {
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
-        traits::{block_contents::BlockHeader, election::Membership},
+        traits::{
+            block_contents::{BlockHeader, GENESIS_VID_NUM_STORAGE_NODES},
+            election::Membership,
+        },
         utils::epoch_from_block_number,
         x25519,
     };
@@ -15071,15 +15074,19 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            let epoch = leaf.leaf().epoch(epoch_height);
-            // Before epochs consensus ran on the genesis committee, which the first epoch's stake
-            // table still holds.
-            let stake_table = coordinator
-                .stake_table_for_epoch(
-                    epoch.unwrap_or_else(|| coordinator.membership().first_epoch()),
-                )
-                .unwrap();
-            let total_weight = vid_total_weight(stake_table.stake_table(), epoch);
+            let total_weight = if i == 0 {
+                GENESIS_VID_NUM_STORAGE_NODES
+            } else {
+                let epoch = leaf.leaf().epoch(epoch_height);
+                // Before epochs consensus ran on the genesis committee, which the first epoch's
+                // stake table still holds.
+                let stake_table = coordinator
+                    .stake_table_for_epoch(
+                        epoch.unwrap_or_else(|| coordinator.membership().first_epoch()),
+                    )
+                    .unwrap();
+                vid_total_weight(stake_table.stake_table(), epoch)
+            };
             assert_eq!(
                 proof.verify(leaf.header(), total_weight).unwrap(),
                 *block.payload()

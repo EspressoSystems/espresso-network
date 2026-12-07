@@ -24,6 +24,7 @@ use hotshot_query_service_types::{
 use hotshot_types::{
     data::EpochNumber,
     stake_table::StakeTableEntry,
+    traits::block_contents::GENESIS_VID_NUM_STORAGE_NODES,
     utils::{epoch_from_block_number, root_block_in_epoch},
 };
 use serde::{Deserialize, Serialize};
@@ -954,6 +955,10 @@ where
     /// The VID total weight consensus used for the block of `header`, which the proofs for its
     /// payload are checked against.
     async fn vid_total_weight(&self, header: &Header) -> Result<usize> {
+        // Consensus commits the genesis block with a fixed weight, whatever its stake table.
+        if header.height() == 0 {
+            return Ok(GENESIS_VID_NUM_STORAGE_NODES);
+        }
         if header.version() < EPOCH_VERSION {
             return Ok(self.genesis_stake_table.vid_total_weight(None));
         }
@@ -2513,6 +2518,20 @@ mod test {
             db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
         assert_eq!(cached_epoch, epoch);
         assert_eq!(cached_version, DRB_AND_HEADER_UPGRADE_VERSION);
+    }
+
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_genesis_payload() {
+        let client = TestClient::default();
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+
+        let res = lc.fetch_payload(BlockId::Number(0)).await.unwrap();
+        assert_eq!(res.data(), &client.payload(0).await);
     }
 
     #[tokio::test]
