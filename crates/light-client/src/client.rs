@@ -555,7 +555,7 @@ mod test {
         Resolvable,
         availability::{BlockQueryData, LeafQueryData},
     };
-    use hotshot_types::{stake_table::HSStakeTable, utils::epoch_from_block_number};
+    use hotshot_types::utils::epoch_from_block_number;
     use pretty_assertions::assert_eq;
     use rand::RngCore;
     use rstest_reuse::apply;
@@ -565,10 +565,7 @@ mod test {
 
     use super::*;
     use crate::{
-        consensus::{
-            leaf::{FinalityProof, LeafProofHint},
-            quorum::StakeTable,
-        },
+        consensus::leaf::{FinalityProof, LeafProofHint},
         testing::AlwaysTrueQuorum,
     };
 
@@ -581,8 +578,10 @@ mod test {
                 cfg.hotshot_config().epoch_height,
             ))
         });
-        StakeTable::from(HSStakeTable::from(cfg.known_nodes_with_stake().to_vec()))
-            .vid_total_weight(epoch)
+        hotshot_types::data::vid_disperse::vid_total_weight(
+            cfg.known_nodes_with_stake().iter(),
+            epoch,
+        )
     }
 
     #[rstest_reuse::template]

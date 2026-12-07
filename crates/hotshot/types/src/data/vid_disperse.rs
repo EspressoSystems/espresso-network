@@ -158,21 +158,19 @@ where
     T: NodeType,
     I: Iterator<Item = &'a PeerConfig<T>>,
 {
-    vid_total_weight_from_stakes(
-        stake_table.map(|peer| peer.stake_table_entry.stake()),
+    vid_total_weight_of_stakes(
+        stake_table.map(|entry| entry.stake_table_entry.stake()),
         epoch,
     )
 }
 
-/// [`vid_total_weight`] from stake amounts alone, for a verifier that holds a stake table
-/// without [`PeerConfig`]s, such as the light client.
-pub fn vid_total_weight_from_stakes(
-    stakes: impl IntoIterator<Item = U256>,
+/// The total VID weight of a stake table, given the stake of each of its entries.
+pub fn vid_total_weight_of_stakes(
+    stakes: impl Iterator<Item = U256>,
     epoch: Option<EpochNumber>,
 ) -> usize {
     if epoch.is_none() {
         stakes
-            .into_iter()
             .fold(U256::ZERO, |acc, stake| acc + stake)
             .to::<usize>()
     } else {
@@ -180,9 +178,9 @@ pub fn vid_total_weight_from_stakes(
     }
 }
 
-fn approximate_weights(stakes: impl IntoIterator<Item = U256>) -> Weights {
-    let stakes: Vec<U256> = stakes.into_iter().collect();
-    let total_stake = stakes.iter().fold(U256::ZERO, |acc, stake| acc + stake);
+fn approximate_weights(stakes: impl Iterator<Item = U256>) -> Weights {
+    let stakes = stakes.collect::<Vec<_>>();
+    let total_stake = stakes.iter().fold(U256::ZERO, |acc, stake| acc + *stake);
 
     let mut total_weight: usize = 0;
 
@@ -202,7 +200,7 @@ fn approximate_weights(stakes: impl IntoIterator<Item = U256>) -> Weights {
             .iter()
             .map(|stake| {
                 let weight: U256 =
-                    ((stake * U256::from(VID_TARGET_TOTAL_STAKE)) / total_stake) + U256::ONE;
+                    ((*stake * U256::from(VID_TARGET_TOTAL_STAKE)) / total_stake) + U256::ONE;
 
                 // Note: this panics if `weight` exceeds `usize::MAX`, but this shouldn't happen.
                 total_weight += weight.to::<usize>();
@@ -364,11 +362,10 @@ impl<TYPES: NodeType> AvidmGf2Disperse<TYPES> {
         metadata: &<TYPES::BlockPayload as BlockPayload<TYPES>>::Metadata,
     ) -> Result<(Self, Duration)> {
         let target_mem = membership.stake_table_for_epoch(target_epoch)?;
-        let stake_table: Vec<_> = target_mem.stake_table().cloned().collect();
         let approximate_weights = approximate_weights(
-            stake_table
-                .iter()
-                .map(|peer| peer.stake_table_entry.stake()),
+            target_mem
+                .stake_table()
+                .map(|entry| entry.stake_table_entry.stake()),
         );
 
         let txns = payload.encode();
@@ -654,7 +651,7 @@ impl<T: NodeType> AvidmGf2DisperseParams<T> {
         } = approximate_weights(
             stake_table
                 .iter()
-                .map(|peer| peer.stake_table_entry.stake()),
+                .map(|entry| entry.stake_table_entry.stake()),
         );
         let recipients = stake_table
             .iter()

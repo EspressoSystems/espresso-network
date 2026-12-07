@@ -90,9 +90,16 @@ impl NamespaceProof {
 
 #[cfg(test)]
 mod test {
-    use espresso_types::{Leaf2, NodeState, NsIndex, v0_3::AvidMNsProof};
+    use espresso_types::{
+        Leaf2, NodeState, NsIndex,
+        v0_3::{AvidMIncorrectEncodingNsProof, AvidMNsProof},
+    };
     use hotshot_query_service_types::availability::TransactionIndex;
-    use hotshot_types::vid::avidm::AvidMParam;
+    use hotshot_types::{
+        data::{VidCommitment, ns_table::parse_ns_table},
+        traits::block_contents::EncodeBytes,
+        vid::avidm::{AvidMParam, AvidMScheme, init_avidm_param},
+    };
     use versions::FEE_VERSION;
 
     use super::*;
@@ -238,6 +245,49 @@ mod test {
             )
             .unwrap_err();
         assert!(err.to_string().contains("stake table"), "{err:#}");
+    }
+
+    /// Nothing binds the V1 VID parameter to the commitment, so a server can pick one with
+    /// `total_weights = 1` and turn any honest share into a bad-encoding proof for a namespace
+    /// that fits one erasure-coding chunk.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_namespace_proof_rejects_bad_encoding_proof_under_forged_param() {
+        let client = TestClient::default();
+        let height = 1;
+        let namespace = NamespaceId::from(1u32);
+        client
+            .add_block(height, vec![Transaction::new(namespace, vec![7; 20])])
+            .await;
+        let header = client.leaf(height).await.header().clone();
+        let bytes = client.payload(height).await.encode();
+        let VidCommon::V1(param) = client.vid_common(height as u64).await else {
+            panic!("test harness builds V1 blocks");
+        };
+        assert!(param.recovery_threshold > 1);
+
+        let weights = vec![1; param.total_weights];
+        let ns_table = parse_ns_table(bytes.len(), &header.ns_table().encode());
+        let (commit, shares) =
+            AvidMScheme::ns_disperse(&param, &weights, &bytes, ns_table).unwrap();
+        assert_eq!(VidCommitment::V1(commit), header.payload_commitment());
+
+        let forged = init_avidm_param(1).unwrap();
+        let proof = AvidMIncorrectEncodingNsProof::new(
+            &shares,
+            header.ns_table(),
+            &NsIndex::from(0),
+            &header.payload_commitment(),
+            &forged,
+        )
+        .unwrap();
+        let proof = NamespaceProof::new(NsProof::V1IncorrectEncoding(proof), VidCommon::V1(forged));
+
+        proof
+            .verify(&header, namespace, Some(param.total_weights))
+            .unwrap_err();
+        // the weight is the only thing standing in the way
+        assert_eq!(proof.verify(&header, namespace, Some(1)).unwrap(), vec![]);
     }
 
     /// Over the same evaluation points, a polynomial of degree below the recovery threshold `k`

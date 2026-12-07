@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use committable::Committable;
 use espresso_types::{Certificate2, Leaf2, PubKey, SeqTypes};
 use hotshot_types::{
-    data::{EpochNumber, ViewNumber, vid_disperse::vid_total_weight_from_stakes},
+    data::ViewNumber,
     epoch_membership::EpochMembership,
     message::UpgradeLock,
     simple_certificate::CertificatePair,
@@ -335,10 +335,9 @@ impl StakeTable {
         HSStakeTable::from_iter(membership.stake_table()).into()
     }
 
-    /// The VID total weight consensus derives from this stake table, which fixes the erasure
-    /// parameters of every block it disperses.
-    pub fn vid_total_weight(&self, epoch: Option<EpochNumber>) -> usize {
-        vid_total_weight_from_stakes(self.entries.iter().map(|entry| entry.stake_amount), epoch)
+    /// The stake of each entry, in stake table order.
+    pub fn stakes(&self) -> impl Iterator<Item = U256> + '_ {
+        self.entries.iter().map(|entry| entry.stake_amount)
     }
 
     /// Verify that a certificate is signed by a quorum of this stake table.

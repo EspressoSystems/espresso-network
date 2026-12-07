@@ -22,7 +22,7 @@ use hotshot_query_service_types::{
     node::BlockId,
 };
 use hotshot_types::{
-    data::EpochNumber,
+    data::{EpochNumber, vid_disperse::vid_total_weight_of_stakes},
     stake_table::StakeTableEntry,
     traits::block_contents::GENESIS_VID_NUM_STORAGE_NODES,
     utils::{epoch_from_block_number, root_block_in_epoch},
@@ -981,13 +981,17 @@ where
             return Ok(GENESIS_VID_NUM_STORAGE_NODES);
         }
         if header.version() < EPOCH_VERSION {
-            return Ok(self.genesis_stake_table.vid_total_weight(None));
+            return Ok(vid_total_weight_of_stakes(
+                self.genesis_stake_table.stakes(),
+                None,
+            ));
         }
         let epoch = EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height));
-        Ok(self
-            .quorum_for_epoch(epoch)
-            .await?
-            .vid_total_weight(Some(epoch)))
+        let stake_table = self.quorum_for_epoch(epoch).await?;
+        Ok(vid_total_weight_of_stakes(
+            stake_table.stakes(),
+            Some(epoch),
+        ))
     }
 
     /// Fetch and verify the stake table for the requested epoch.
@@ -1378,7 +1382,7 @@ mod test {
     use hotshot_query_service_types::availability::TransactionIndex;
     use hotshot_types::{
         addr::NetAddr,
-        data::ViewNumber,
+        data::{VidCommon, ViewNumber},
         message::UpgradeLock,
         signature_key::SchnorrPubKey,
         simple_certificate::QuorumCertificate2,
@@ -1386,6 +1390,7 @@ mod test {
         stake_table::supermajority_threshold,
         traits::signature_key::{SchemeId, SignatureKey, StateSignatureKey},
         utils::epoch_from_block_number,
+        vid::avidm::init_avidm_param,
         vote::Certificate as _,
         x25519,
     };
@@ -1398,9 +1403,32 @@ mod test {
 
     use super::*;
     use crate::{
+        consensus::payload::PayloadProof,
         storage::SqlStorage,
         testing::{TestClient, leaf_chain, random_validator, register_validator_events},
     };
+
+    /// The weight derived from the stake table must be the one consensus committed the block
+    /// with, or every honest bad-encoding proof is rejected under it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_vid_total_weight_reproduces_payload_commitment() {
+        let client = TestClient::with_epoch_height(10);
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+        let height = 41;
+        let header = client.leaf(height).await.header().clone();
+        let payload = client.payload(height).await;
+
+        let vid_total_weight = lc.vid_total_weight(&header).await.unwrap();
+        let common = VidCommon::V1(init_avidm_param(vid_total_weight).unwrap());
+        PayloadProof::new(payload, common)
+            .verify(&header, vid_total_weight)
+            .unwrap();
+    }
 
     #[tokio::test]
     #[test_log::test]
