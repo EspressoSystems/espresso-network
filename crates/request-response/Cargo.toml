@@ -21,6 +21,8 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# SLH-DSA keys for the tests of requests named by them.
+hotshot-types = { workspace = true, features = ["openssl"] }
 serde = { workspace = true }
 
 [lints]

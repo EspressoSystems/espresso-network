@@ -106,7 +106,9 @@ mod tests {
     use alloy::primitives::U256;
     use espresso_types::{EpochCommittees, v0_3::Fetcher};
     use hotshot_example_types::storage_types::TestStorage;
-    use hotshot_types::{PeerConfig, ValidatorConfig, traits::signature_key::SignatureKey};
+    use hotshot_types::{
+        PeerConfig, ValidatorConfig, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+    };
 
     use super::*;
 
@@ -128,11 +130,118 @@ mod tests {
         let l1_finalized = [key(2), key(3), key(4), own];
         let held = HashSet::from([key(1), key(3), own]);
 
-        let out = responders(table.into_iter(), &l1_finalized, &held, &own);
+        let out = responders(table.into_iter(), &l1_finalized, &held, &[own]);
 
         let mut expected = vec![key(1), key(3)];
         expected.sort();
         assert_eq!(out, expected);
+    }
+
+    /// The SLH-DSA key of the participant with index `i`.
+    fn slh_dsa_key(i: u8) -> PubKey {
+        PubKey::SlhDsa(
+            SlhDsaPrivKey::from_seed(&[i + 1; 48])
+                .expect("a seed of the right length")
+                .public_key(),
+        )
+    }
+
+    /// A node names its requests by its BLS key or by its SLH-DSA key, so neither is a responder.
+    #[test]
+    fn responders_leave_out_every_own_key() {
+        let own = [key(0), slh_dsa_key(0)];
+        let table = [own[1], slh_dsa_key(1), slh_dsa_key(2)];
+        let l1_finalized = [own[0], key(1), key(3), own[1]];
+        let held = HashSet::from([own[0], own[1], slh_dsa_key(1), key(1), key(3)]);
+
+        let out = responders(table.into_iter(), &l1_finalized, &held, &own);
+
+        let mut expected = vec![slh_dsa_key(1), key(1), key(3)];
+        expected.sort();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn responders_without_own_keys_are_every_held_key_once() {
+        let table = [key(1), key(2), key(3)];
+        let l1_finalized = [key(3), key(4), key(1)];
+        let held = HashSet::from([key(1), key(3), key(4), key(5)]);
+
+        let out = responders(table.into_iter(), &l1_finalized, &held, &[]);
+
+        let mut expected = vec![key(1), key(3), key(4)];
+        expected.sort();
+        assert_eq!(out, expected);
+    }
+
+    /// A membership whose genesis stake table names its validators by their SLH-DSA keys, holding
+    /// the stake tables for `FIRST_EPOCH` and the epoch after it.
+    fn slh_dsa_memberships() -> EpochMembershipCoordinator<SeqTypes> {
+        let peers: Vec<PeerConfig<SeqTypes>> = (0..STAKERS)
+            .map(|i| {
+                let config = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
+                    [7u8; 32],
+                    i,
+                    U256::from(100),
+                    true,
+                )
+                .public_config();
+                PeerConfig {
+                    stake_table_entry: slh_dsa_key(i as u8).stake_table_entry(U256::from(100)),
+                    ..config
+                }
+            })
+            .collect();
+        let committees = EpochCommittees::new(
+            peers.clone(),
+            peers,
+            None,
+            Fetcher::mock(),
+            EPOCH_HEIGHT,
+            EpochNumber::new(FIRST_EPOCH),
+        )
+        .expect("genesis without duplicate keys");
+        EpochMembershipCoordinator::new(
+            committees,
+            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
+            &TestStorage::default(),
+        )
+    }
+
+    /// Requests drawn from a BLS stake table are BLS requests: of the current epoch's table, and
+    /// of the newest table for a node below the first epoch.
+    #[tokio::test]
+    async fn request_scheme_of_a_bls_stake_table_is_bls() {
+        let memberships = memberships();
+
+        for epoch in [EpochNumber::new(FIRST_EPOCH), EpochNumber::genesis()] {
+            assert_eq!(
+                request_scheme(&memberships, epoch),
+                SchemeId::Bls,
+                "epoch {epoch}"
+            );
+        }
+    }
+
+    /// Requests drawn from an SLH-DSA stake table are SLH-DSA requests: of the current epoch's
+    /// table, and of the newest table for a node below the first epoch.
+    #[tokio::test]
+    async fn request_scheme_of_an_slh_dsa_stake_table_is_slh_dsa() {
+        let memberships = slh_dsa_memberships();
+        let membership = responder_membership(&memberships, EpochNumber::new(FIRST_EPOCH)).unwrap();
+        assert_eq!(
+            membership.signature_scheme(),
+            SchemeId::SlhDsa,
+            "setup: the stake table is an SLH-DSA table"
+        );
+
+        for epoch in [EpochNumber::new(FIRST_EPOCH), EpochNumber::genesis()] {
+            assert_eq!(
+                request_scheme(&memberships, epoch),
+                SchemeId::SlhDsa,
+                "epoch {epoch}"
+            );
+        }
     }
 
     /// A membership holding the stake tables for `FIRST_EPOCH` and the epoch after it.

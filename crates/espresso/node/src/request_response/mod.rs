@@ -102,3 +102,58 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hotshot_types::{slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey};
+
+    use super::*;
+
+    /// This node's BLS key, and a private key that holds an SLH-DSA secret beside the BLS one.
+    fn dual_keys() -> (PubKey, ConsensusPrivKey) {
+        let (public_key, bls_only) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let slh_dsa = SlhDsaPrivKey::from_seed(&[5; 48]).expect("a seed of the right length");
+        (
+            public_key,
+            ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)),
+        )
+    }
+
+    /// This node's BLS key, and a private key that holds no SLH-DSA secret.
+    fn bls_only_keys() -> (PubKey, ConsensusPrivKey) {
+        PubKey::generated_from_seed_indexed([0; 32], 1)
+    }
+
+    #[test]
+    fn request_key_for_slh_dsa_is_the_slh_dsa_key_of_the_private_key() {
+        let (public_key, private_key) = dual_keys();
+        let slh_dsa_key = PubKey::from_private_for(&private_key, SchemeId::SlhDsa).unwrap();
+        assert_ne!(slh_dsa_key, public_key, "setup: the node has two keys");
+
+        assert_eq!(
+            request_key(&public_key, &private_key, SchemeId::SlhDsa),
+            slh_dsa_key
+        );
+    }
+
+    /// A node without an SLH-DSA secret names its requests by its BLS key.
+    #[test]
+    fn request_key_for_slh_dsa_without_an_slh_dsa_secret_is_the_bls_key() {
+        let (public_key, private_key) = bls_only_keys();
+
+        assert_eq!(
+            request_key(&public_key, &private_key, SchemeId::SlhDsa),
+            public_key
+        );
+    }
+
+    #[test]
+    fn request_key_for_bls_is_the_bls_key() {
+        for (public_key, private_key) in [dual_keys(), bls_only_keys()] {
+            assert_eq!(
+                request_key(&public_key, &private_key, SchemeId::Bls),
+                public_key
+            );
+        }
+    }
+}

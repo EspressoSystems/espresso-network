@@ -247,6 +247,7 @@ fn signature_scheme(signature: &ConsensusSignature) -> SchemeId {
         ConsensusSignature::Bls(_) => SchemeId::Bls,
         ConsensusSignature::SlhDsa(_) => SchemeId::SlhDsa,
         ConsensusSignature::Dual(..) => panic!("a dual signature in a run without an upgrade"),
+        ConsensusSignature::Placeholder => panic!("a placeholder signature on a consensus message"),
     }
 }
 
