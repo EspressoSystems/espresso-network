@@ -181,32 +181,27 @@ fn key_file_with_a_bls_key_in_the_slh_dsa_entry_fails() {
 }
 
 #[test]
-fn key_file_without_slh_dsa_entry_has_no_slh_dsa_secret() {
+fn key_file_without_slh_dsa_entry_loads_until_the_secret_is_required() {
     let base = base_keys();
     let file = key_file(&base, None);
 
-    let keys = KeySet::try_from(key_file_options(file.path().to_path_buf())).unwrap();
+    let result = KeySet::try_from(key_file_options(file.path().to_path_buf()));
 
-    assert!(keys.slh_dsa.is_none());
+    assert_loads_without_slh_dsa_secret_until_required(result);
 }
 
 // e. No SLH-DSA key anywhere.
 
 #[test]
-fn explicit_keys_without_slh_dsa_key_have_no_slh_dsa_secret() {
+fn explicit_keys_without_slh_dsa_key_load_until_the_secret_is_required() {
     let base = base_keys();
 
-    let keys = KeySet::try_from(explicit_options(&base)).unwrap();
+    let result = KeySet::try_from(explicit_options(&base));
 
-    assert!(keys.slh_dsa.is_none());
+    assert_loads_without_slh_dsa_secret_until_required(result);
 }
 
 // f. When the SLH-DSA secret is required.
-
-#[test]
-fn slh_dsa_secret_is_not_required_at_the_max_supported_version() {
-    assert!(!slh_dsa_secret_required(MAX_SUPPORTED_VERSION));
-}
 
 #[test]
 fn slh_dsa_secret_is_required_at_the_signing_version() {
@@ -263,6 +258,20 @@ fn mnemonic_derivation_gives_pinned_slh_dsa_keys() {
     ] {
         let public_key = derived_slh_dsa(PHRASE, Some(index)).public_key();
         assert_eq!(public_key.to_string(), expected, "index {index}");
+    }
+}
+
+/// A key set without an SLH-DSA secret loads, holding none, while this binary cannot run the
+/// signing version; from the release that can, it fails. Either side of that release passes.
+fn assert_loads_without_slh_dsa_secret_until_required(result: anyhow::Result<KeySet>) {
+    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
+        let err = result.expect_err("a key set without an SLH-DSA secret loaded");
+        assert!(
+            err.to_string().contains("SLH-DSA"),
+            "unexpected error: {err:#}"
+        );
+    } else {
+        assert!(result.unwrap().slh_dsa.is_none());
     }
 }
 
