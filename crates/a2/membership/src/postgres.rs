@@ -1,9 +1,10 @@
 //! Membership in Postgres, in tables of its own.
 //!
 //! The per-epoch parts share a table with a row per part and epoch, the events are a table with a
-//! row per event, and how far the events go a row of the table of single values. Several processes may share the
-//! tables: every write, and the creation of the tables, holds a transaction-level advisory lock,
-//! so that what a write reads stays as it read it until the write commits.
+//! row per event, and how far the events go a row of the table of single values. Refinery
+//! migrations create and change the tables, and record what they did in `membership_migrations`.
+//! Several processes may share the tables: every write holds a transaction-level advisory lock, so
+//! that what a write reads stays as it read it until the write commits.
 
 use std::collections::BTreeMap;
 
@@ -23,47 +24,25 @@ const EVENTS_UNTIL: &str = "events_until";
 /// How many events one statement inserts.
 const EVENTS_PER_INSERT: usize = 1000;
 
-/// The advisory lock membership writes hold, in the space of 64-bit keys: `membership` in ASCII.
+/// The advisory lock membership writes and migrations hold.
+///
+/// It is `membership` in ASCII, in the space of 64-bit keys.
 const LOCK: i64 = 0x6d65_6d62_6572_7368;
+
+/// The table in which refinery records the migrations applied.
+const MIGRATIONS_TABLE: &str = "membership_migrations";
+
+/// The migrations of the tables, in order.
+const MIGRATIONS: &[(&str, &str)] = &[("V1__init", include_str!("../migrations/V1__init.sql"))];
 
 pub(crate) struct Postgres {
     pool: PgPool,
 }
 
 impl Postgres {
-    /// Membership in the database of `pool`, whose tables this creates if they do not exist.
+    /// Membership in the database of `pool`, after the [`MIGRATIONS`] it lacks.
     pub(crate) async fn new(pool: PgPool) -> anyhow::Result<Self> {
-        // Concurrent `CREATE TABLE IF NOT EXISTS` of the same table can fail; the lock orders them.
-        let mut txn = locked(&pool).await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS membership_epochs (
-                 part SMALLINT NOT NULL,
-                 epoch BIGINT NOT NULL,
-                 value BYTEA NOT NULL,
-                 PRIMARY KEY (part, epoch)
-             )",
-        )
-        .execute(&mut *txn)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS membership_events (
-                 l1_block BIGINT NOT NULL,
-                 log_index BIGINT NOT NULL,
-                 event BYTEA NOT NULL,
-                 PRIMARY KEY (l1_block, log_index)
-             )",
-        )
-        .execute(&mut *txn)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS membership_meta (
-                 key TEXT PRIMARY KEY,
-                 value BYTEA NOT NULL
-             )",
-        )
-        .execute(&mut *txn)
-        .await?;
-        txn.commit().await?;
+        sqlx_refinery::migrate(&pool, LOCK, MIGRATIONS_TABLE, MIGRATIONS).await?;
         Ok(Self { pool })
     }
 }
@@ -477,6 +456,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.retained, None);
+    }
+
+    /// A database with a migration this binary does not know is refused.
+    #[tokio::test]
+    async fn refuses_a_database_from_a_newer_binary() {
+        let db = TmpPostgres::init().await;
+        let pool = PgPool::connect(&db.url()).await.unwrap();
+        Postgres::new(pool.clone()).await.unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
+             VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = Postgres::new(pool).await.err().expect("refused");
+        assert!(format!("{err:#}").contains("missing"), "{err:#}");
     }
 
     /// Processes that start together on an empty database all create the tables, or find them.

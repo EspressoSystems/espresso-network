@@ -6620,9 +6620,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "sqlx-refinery",
  "test-utils",
  "tokio",
  "tracing",
+ "versions",
 ]
 
 [[package]]
@@ -9768,6 +9770,17 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "whoami 1.6.1",
+]
+
+[[package]]
+name = "sqlx-refinery"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "refinery-core",
+ "sqlx",
+ "time",
 ]
 
 [[package]]

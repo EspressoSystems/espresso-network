@@ -27,6 +27,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// for, and how many DRB results a restarted node begins with.
 pub const RETAINED_EPOCHS: u64 = espresso_types::RECENT_STAKE_TABLES_LIMIT;
 
+/// The version of the encoding of every stored part and event, its first byte.
+///
+/// A store refuses values of other versions.
+const FORMAT: u8 = 1;
+
 /// What a store keeps of the membership of an epoch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -74,8 +79,10 @@ impl MembershipStore {
         }
     }
 
-    /// Membership in the tables `membership_*` of the Postgres database of `pool`, which this
-    /// creates if they do not exist yet, for every epoch.
+    /// Membership in the tables `membership_*` of the Postgres database of `pool`.
+    ///
+    /// It keeps every epoch. This applies the migrations of the tables that the database lacks,
+    /// and refuses a database with migrations this binary does not know.
     #[cfg(feature = "postgres")]
     pub async fn postgres(pool: sqlx::PgPool) -> anyhow::Result<Self> {
         Ok(Self {
@@ -183,7 +190,8 @@ impl MembershipStore {
         };
         let mut events = Vec::new();
         for (key, value) in stored {
-            let event = serde_json::from_slice(&value)
+            let event = unformatted(&value)
+                .and_then(|json| Ok(serde_json::from_slice(json)?))
                 .with_context(|| format!("stake-table event at {}/{}", key.0, key.1))?;
             events.push((key, event));
         }
@@ -202,7 +210,11 @@ impl MembershipStore {
     ) -> anyhow::Result<()> {
         let events = events
             .into_iter()
-            .map(|(key, event)| Ok((key, serde_json::to_vec(&event)?.into())))
+            .map(|(key, event)| {
+                let mut bytes = vec![FORMAT];
+                serde_json::to_writer(&mut bytes, &event)?;
+                Ok((key, bytes.into()))
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.backend
             .write(vec![Write::Events {
@@ -326,12 +338,15 @@ impl Part {
         }
     }
 
+    /// `value` as stored: [`FORMAT`], then its encoding.
+    ///
     /// The validators are JSON, as espresso-node keeps them, like the events; the rest bincode.
     pub(crate) fn encode<V: Serialize>(self, value: &V) -> anyhow::Result<Bytes> {
-        let bytes = match self {
-            Self::Validators => serde_json::to_vec(value)?,
-            _ => bincode::serialize(value)?,
-        };
+        let mut bytes = vec![FORMAT];
+        match self {
+            Self::Validators => serde_json::to_writer(&mut bytes, value)?,
+            _ => bincode::serialize_into(&mut bytes, value)?,
+        }
         Ok(bytes.into())
     }
 
@@ -340,10 +355,10 @@ impl Part {
         epoch: EpochNumber,
         bytes: &[u8],
     ) -> anyhow::Result<V> {
-        let value = match self {
+        let value = unformatted(bytes).and_then(|bytes| match self {
             Self::Validators => serde_json::from_slice(bytes).map_err(anyhow::Error::from),
             _ => bincode::deserialize(bytes).map_err(anyhow::Error::from),
-        };
+        });
         value.with_context(|| format!("decoding {} of epoch {epoch}", self.name()))
     }
 }
@@ -413,6 +428,15 @@ impl Write {
             }
         }
         Part::DrbInput.encode(input)
+    }
+}
+
+/// The encoding in `bytes`, a stored value, after its [`FORMAT`].
+fn unformatted(bytes: &[u8]) -> anyhow::Result<&[u8]> {
+    match bytes.split_first() {
+        Some((&FORMAT, rest)) => Ok(rest),
+        Some((format, _)) => bail!("a value of format {format}, this store reads {FORMAT}"),
+        None => bail!("an empty value"),
     }
 }
 
@@ -795,5 +819,115 @@ pub(crate) mod tests {
         store.save_events(5, events).await.unwrap();
         let read = store.events((0, 0), 5, 10).await.unwrap();
         assert_eq!(read.events, vec![((3, 0), event(2))]);
+    }
+
+    /// The bytes the store keeps of each part and of an event.
+    ///
+    /// Existing stores hold them, so they must not change, also when the types they come from
+    /// change. `data/{name}.bin` holds each. On a mismatch the test writes the bytes it got to
+    /// `data/{name}-actual.bin`.
+    #[tokio::test]
+    async fn stored_encodings_do_not_change() {
+        use std::collections::HashMap;
+
+        use alloy::primitives::{Address, U256};
+        use consensus_store::mem::MemStore;
+        use espresso_types::{
+            Leaf2, NodeState, ValidatedState,
+            v0_3::{RegisteredValidator, RewardAmount},
+        };
+        use hotshot_types::{
+            signature_key::{BLSPubKey, SchnorrPubKey},
+            traits::signature_key::{SignatureKey, StateSignatureKey},
+        };
+        use versions::NEW_PROTOCOL_VERSION;
+
+        let account = Address::with_last_byte(1);
+        let validator = RegisteredValidator {
+            account,
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([1; 32], 0).0),
+            state_ver_key: Some(SchnorrPubKey::generated_from_seed_indexed([1; 32], 0).0),
+            stake: U256::from(10),
+            commission: 5,
+            delegators: HashMap::from([(Address::with_last_byte(2), U256::from(10))]),
+            authenticated: true,
+            x25519_key: None,
+            p2p_addr: None,
+        };
+        let validators: RegisteredValidatorMap = [(account, validator.clone())].into();
+        let stake: StakeTuple = (
+            [(account, validator.try_into().unwrap())].into(),
+            Some(RewardAmount::from(7u64)),
+            Some(StakeTableHash::from_raw([3; 32])),
+        );
+        let drb_input = DrbInput {
+            epoch: 4,
+            iteration: 5,
+            value: [6; 32],
+            difficulty_level: 7,
+        };
+        let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
+        let state = ValidatedState {
+            chain_config: instance.chain_config.into(),
+            ..Default::default()
+        };
+        let leaf = Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION).await;
+        let root = leaf.block_header().clone();
+        let store = MembershipStore::kv(Arc::new(MemStore::new()));
+        let event = StakeTableEvent::Deregister(
+            hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator: account },
+        );
+        store
+            .save_events(1, vec![((1, 0), event.clone())])
+            .await
+            .unwrap();
+        let (_, mut events) = store.backend.events((0, 0), 1, 1).await.unwrap();
+        let encoded = [
+            ("stake", Part::Stake.encode(&stake).unwrap()),
+            ("validators", Part::Validators.encode(&validators).unwrap()),
+            ("drb_result", Part::DrbResult.encode(&[8u8; 32]).unwrap()),
+            ("drb_input", Part::DrbInput.encode(&drb_input).unwrap()),
+            ("epoch_root", Part::Root.encode(&root).unwrap()),
+            ("event", events.pop().unwrap().1),
+        ];
+
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let mut changed = Vec::new();
+        for (name, actual) in &encoded {
+            let expected = std::fs::read(data.join(format!("{name}.bin"))).unwrap_or_default();
+            if actual[..] != expected[..] {
+                std::fs::write(data.join(format!("{name}-actual.bin")), actual).unwrap();
+                changed.push(*name);
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "changed: {changed:?}; see data/*-actual.bin"
+        );
+
+        let epoch = EpochNumber::new(4);
+        let [stake_bytes, validators_bytes, _, input_bytes, root_bytes, _] =
+            encoded.map(|(_, bytes)| bytes);
+        assert_eq!(
+            Part::Stake
+                .decode::<StakeTuple>(epoch, &stake_bytes)
+                .unwrap(),
+            stake
+        );
+        let decoded: RegisteredValidatorMap =
+            Part::Validators.decode(epoch, &validators_bytes).unwrap();
+        assert_eq!(decoded, validators);
+        assert_eq!(
+            Part::DrbInput
+                .decode::<DrbInput>(epoch, &input_bytes)
+                .unwrap(),
+            drb_input
+        );
+        assert_eq!(
+            Part::Root.decode::<Header>(epoch, &root_bytes).unwrap(),
+            root
+        );
+        let loaded = store.events((0, 0), 1, 1).await.unwrap();
+        assert_eq!(loaded.events, [((1, 0), event)]);
     }
 }
