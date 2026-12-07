@@ -4933,8 +4933,11 @@ mod tests {
             let older = Address::repeat_byte(0xa1);
             let newer = Address::repeat_byte(0xa2);
             // Each epoch names the node by its key of the epoch's scheme only.
-            assert_eq!(committees.latest_account(&bls_key(NODE)), Some(older));
-            assert_eq!(committees.latest_account(&slh_dsa_key(NODE)), Some(newer));
+            assert_eq!(committees.latest_account_for(&[bls_key(NODE)]), Some(older));
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE)]),
+                Some(newer)
+            );
 
             assert_eq!(
                 committees.latest_account_for(&[slh_dsa_key(NODE), bls_key(NODE)]),
@@ -4980,7 +4983,7 @@ mod tests {
         async fn keys_no_loaded_epoch_names_give_none() {
             let committees = committees_with_stored(two_epochs_naming_the_node()).await;
             let unnamed = 99;
-            assert!(committees.latest_account(&bls_key(NODE)).is_some());
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
 
             assert_eq!(
                 committees.latest_account_for(&[bls_key(unnamed), slh_dsa_key(unnamed)]),
@@ -4991,7 +4994,7 @@ mod tests {
         #[tokio::test]
         async fn no_keys_give_none() {
             let committees = committees_with_stored(two_epochs_naming_the_node()).await;
-            assert!(committees.latest_account(&bls_key(NODE)).is_some());
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
 
             assert_eq!(committees.latest_account_for(&[]), None);
         }
