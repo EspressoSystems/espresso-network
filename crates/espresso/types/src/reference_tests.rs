@@ -188,6 +188,8 @@ async fn reference_ns_proof_enum_avidm() -> NamespaceProofQueryData {
 /// Ports verifying the `ns_proof_V2` vector need this commitment. It is derivable from the
 /// `ns_commits` of the pinned `vid_common_v2` vector, but it is *not* the `payload_commitment` of
 /// `data/v6/header.json`, which is computed at a total weight of 1 rather than the 10 used here.
+const REFERENCE_VID_TOTAL_WEIGHT: usize = 10;
+
 fn reference_avidm_gf2_commit_and_common(payload: &Payload) -> (VidCommitment, VidCommon) {
     let payload_byte_len = payload.byte_len();
     let ns_table = payload.ns_table();
@@ -195,7 +197,7 @@ fn reference_avidm_gf2_commit_and_common(payload: &Payload) -> (VidCommitment, V
         .iter()
         .map(|index| ns_table.ns_range(&index, &payload_byte_len).0)
         .collect::<Vec<_>>();
-    let param = init_avidm_gf2_param(10).unwrap();
+    let param = init_avidm_gf2_param(REFERENCE_VID_TOTAL_WEIGHT).unwrap();
     let (commit, common) = AvidmGf2Scheme::commit(&param, &payload.encode(), ns_table).unwrap();
     (VidCommitment::V2(commit), VidCommon::V2(common))
 }
@@ -214,7 +216,12 @@ async fn reference_ns_proof_enum_avidm_gf2() -> NamespaceProofQueryData {
     // Pinning bytes that do not verify would be worse than pinning none, so check the proof
     // against the commitment it was built for.
     let (verified_transactions, ns_id) = proof
-        .verify(payload.ns_table(), &commit, &common)
+        .verify(
+            payload.ns_table(),
+            &commit,
+            &common,
+            REFERENCE_VID_TOTAL_WEIGHT,
+        )
         .expect("reference V2 ns proof verifies");
     assert_eq!(ns_id, REFERENCE_NAMESPACE_ID.into());
     assert_eq!(verified_transactions, transactions);

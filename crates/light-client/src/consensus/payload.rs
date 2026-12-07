@@ -5,8 +5,8 @@ use hotshot_types::{
     traits::block_contents::EncodeBytes,
     vid::{
         advz::{ADVZScheme, advz_scheme},
-        avidm::{AvidMScheme, init_avidm_param},
-        avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
+        avidm::AvidMScheme,
+        avidm_gf2::AvidmGf2Scheme,
     },
 };
 use jf_advz::VidScheme;
@@ -69,7 +69,12 @@ impl PayloadProof {
             self.payload.ns_table() == header.ns_table(),
             "namespace table of payload does not match namespace table in header"
         );
-        check_vid_param(&self.vid_common, total_weight)?;
+        // A provider could otherwise pick parameters that make recomputing the commitment
+        // arbitrarily expensive, or that the scheme cannot encode with at all.
+        ensure!(
+            self.vid_common.matches_total_weight(total_weight),
+            "VID common does not match the stake table, whose total weight is {total_weight}"
+        );
         let (commit, vid_common) = match self.vid_common {
             VidCommon::V0(common) => {
                 let commit = advz_scheme(ADVZScheme::get_num_storage_nodes(&common) as usize)
@@ -114,29 +119,13 @@ impl PayloadProof {
     }
 }
 
-/// Check that `common` carries the VID parameters consensus derived from a stake table of
-/// `total_weight`.
-///
-/// The commitment binds the payload but not these parameters, so a provider could otherwise pick
-/// ones that make recomputing the commitment arbitrarily expensive, or that the scheme cannot
-/// encode with at all.
-pub(crate) fn check_vid_param(common: &VidCommon, total_weight: usize) -> Result<()> {
-    let matches = match common {
-        VidCommon::V0(common) => ADVZScheme::get_num_storage_nodes(common) as usize == total_weight,
-        VidCommon::V1(param) => *param == init_avidm_param(total_weight)?,
-        VidCommon::V2(common) => common.param == init_avidm_gf2_param(total_weight)?,
-    };
-    ensure!(
-        matches,
-        "VID common does not match the stake table, whose total weight is {total_weight}"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use espresso_types::{NamespaceId, NodeState, Transaction};
-    use hotshot_types::{traits::block_contents::BlockPayload, vid::avidm::AvidMParam};
+    use hotshot_types::{
+        traits::block_contents::BlockPayload,
+        vid::{avidm::AvidMParam, avidm_gf2::init_avidm_gf2_param},
+    };
 
     use super::*;
     use crate::testing::TestClient;

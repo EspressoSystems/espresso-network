@@ -62,12 +62,23 @@ impl NsProof {
         }
     }
 
+    /// Verify the proof against the block's namespace table and payload commitment, returning the
+    /// namespace's transactions and ID.
+    ///
+    /// `vid_total_weight` is the VID total weight of the block's stake table, as
+    /// [`vid_total_weight`](hotshot_types::data::vid_disperse::vid_total_weight) computes it. A
+    /// `common` whose parameters were not derived from it fails, since the commitment does not bind
+    /// them and a proof can verify forged contents under parameters of the prover's choosing.
     pub fn verify(
         &self,
         ns_table: &NsTable,
         commit: &VidCommitment,
         common: &VidCommon,
+        vid_total_weight: usize,
     ) -> Option<(Vec<Transaction>, NamespaceId)> {
+        if !common.matches_total_weight(vid_total_weight) {
+            return None;
+        }
         match (self, common) {
             (Self::V0(proof), VidCommon::V0(common)) => proof.verify(ns_table, commit, common),
             (Self::V1(proof), VidCommon::V1(common)) => proof.verify(ns_table, commit, common),
