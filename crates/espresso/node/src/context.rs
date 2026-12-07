@@ -819,8 +819,11 @@ async fn handle_events<P, C>(
         tracing::debug!(node_id, ?event, "consensus event");
 
         match &event {
-            CoordinatorEvent::ExternalMessageReceived { data, .. } => {
-                if let Err(err) = external_event_handler.handle_event(data).await {
+            CoordinatorEvent::ExternalMessageReceived { source_keys, data } => {
+                if let Err(err) = external_event_handler
+                    .handle_event(source_keys.clone(), data)
+                    .await
+                {
                     tracing::warn!("Failed to handle external message: {:?}", err);
                 }
             },
