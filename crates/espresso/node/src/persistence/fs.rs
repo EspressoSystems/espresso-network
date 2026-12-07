@@ -2668,4 +2668,57 @@ mod test {
             vec![(EpochNumber::new(3), (expected, reward), hash)]
         );
     }
+
+    /// A one-validator stake table stored before the SLH-DSA key. With one validator, the new
+    /// layout's extra field lines up with the reward and hash tags, so only the end of the input
+    /// stops it; every reward and hash combination must still fall back to the old layout.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+
+        let [validator, _] = slh_dsa_test_validators();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        let cases = [
+            (None, None),
+            (None, Some(hash)),
+            (Some(reward), None),
+            (Some(reward), Some(hash)),
+        ];
+        for (epoch, (reward, hash)) in (3u64..).zip(cases) {
+            let stored: (
+                indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
+                Option<RewardAmount>,
+                Option<StakeTableHash>,
+            ) = (
+                [(
+                    validator.account,
+                    ValidatorWithoutSlhDsaKey::from(&validator),
+                )]
+                .into_iter()
+                .collect(),
+                reward,
+                hash,
+            );
+            fs::write(
+                path.join(format!("{epoch}.txt")),
+                bincode::serialize(&stored).unwrap(),
+            )
+            .unwrap();
+
+            let loaded = storage
+                .load_stake(EpochNumber::new(epoch))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                loaded,
+                (authenticated_map([validator.clone()]), reward, hash),
+                "reward {reward:?}, hash {hash:?}"
+            );
+        }
+    }
 }

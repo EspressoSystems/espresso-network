@@ -3156,4 +3156,46 @@ mod test {
             vec![(EpochNumber::new(3), (expected, Some(reward)), Some(hash))]
         );
     }
+
+    /// A one-validator stake table stored before the SLH-DSA key still loads: the new layout
+    /// runs out of input, and the old layout is tried.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let [validator, _] = slh_dsa_test_validators();
+        let stored: IndexMap<Address, ValidatorWithoutSlhDsaKey> = [(
+            validator.account,
+            ValidatorWithoutSlhDsaKey::from(&validator),
+        )]
+        .into_iter()
+        .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let loaded = persistence
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded,
+            (authenticated_map([validator]), Some(reward), Some(hash))
+        );
+    }
 }
