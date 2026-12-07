@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package espresso.chain.v1;
+
+// The chain an API service keeps, for other API services to fill their gaps from.
+//
+// Records are in the chain store's own encoding, so that the receiver checks each exactly as it
+// stores it: a proposal against the parent certificate of the proposal after it, and a payload
+// against its header. gRPC only; clients reading the chain use the availability API.
+service Chain {
+  // The records of the heights `from` up to `until`, in height order. A server covers only the
+  // first 1000 heights of a longer range (`RECORD_RANGE_LIMIT` in the crate), and the client asks
+  // again for the rest. Heights the server does not have are left out, and the client asks
+  // another server for them.
+  rpc GetRecords(GetRecordsRequest) returns (stream Record);
+
+  // The payload with the commitment asked for, in chunks in order.
+  //
+  // Not found if the server does not have it.
+  rpc GetPayload(GetPayloadRequest) returns (stream PayloadChunk);
+}
+
+message GetRecordsRequest {
+  // The first height.
+  uint64 from = 1;
+
+  // The height just past the last one.
+  uint64 until = 2;
+
+  // Leave out the VID common data, for a client that wants only certificates.
+  bool skip_vid_common = 3;
+}
+
+// What the server's chain store holds of a height, the payload aside.
+message Record {
+  uint64 height = 1;
+
+  // The proposal, without its payload, and the certificate that certifies it, as the chain store
+  // encodes them.
+  bytes item = 2;
+
+  // The VID common data, encoded as the item is; absent if the server does not have it or the
+  // client asked to leave it out.
+  optional bytes vid_common = 3;
+
+  // The certificate that decided the block directly, encoded as the item is; absent if none did
+  // or the server does not have it.
+  optional bytes cert2 = 4;
+
+  // The light client state certificate of an epoch root, encoded as the item is; absent if the
+  // block is no epoch root or the server does not have it.
+  optional bytes state_cert = 5;
+
+  // Whether the server knows which of `cert2` and `state_cert` the block has, so that an absent one
+  // means the block has none rather than that the server lacks it.
+  bool certs_known = 6;
+
+  // The hash, size and transaction count of the payload, encoded as the item is; absent if the
+  // server does not have them. A client learns from them what `GetPayload` would send.
+  optional bytes payload_info = 7;
+}
+
+message GetPayloadRequest {
+  // The payload's VID commitment, bincode-encoded, without the format byte the record fields
+  // start with.
+  bytes commitment = 1;
+}
+
+message PayloadChunk {
+  // The next bytes of the payload.
+  bytes data = 1;
+}

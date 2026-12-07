@@ -2278,6 +2278,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chain-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hotshot-types",
+ "prost",
+ "store-api",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
