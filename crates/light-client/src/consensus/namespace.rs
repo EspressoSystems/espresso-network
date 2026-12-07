@@ -87,7 +87,7 @@ impl NamespaceProof {
 
 #[cfg(test)]
 mod test {
-    use espresso_types::{Leaf2, NodeState};
+    use espresso_types::{Leaf2, NodeState, NsIndex, v0_3::AvidMNsProof};
     use hotshot_query_service_types::availability::TransactionIndex;
     use hotshot_types::vid::avidm::AvidMParam;
     use versions::FEE_VERSION;
@@ -231,6 +231,61 @@ mod test {
                 tx.namespace(),
                 client.vid_total_weight(1).await,
             )
+            .unwrap_err();
+        assert!(err.to_string().contains("stake table"), "{err:#}");
+    }
+
+    /// Over the same evaluation points, a polynomial of degree below the recovery threshold `k`
+    /// also has degree below any `k' > k`. So under a param with a larger threshold, a namespace
+    /// payload with zeros spliced in after every `k`-element chunk has the same codewords and
+    /// the same commitment as the real one.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_namespace_proof_rejects_spliced_payload_under_forged_param() {
+        // Payload bytes AvidM packs into each BN254 field element.
+        const ELEM_BYTES: usize = 31;
+
+        let client = TestClient::default();
+        let height = 1;
+        let namespace = NamespaceId::from(1u32);
+        let tx = Transaction::new(namespace, vec![7; 20_000]);
+        client.add_block(height, vec![tx.clone()]).await;
+        let header = client.leaf(height).await.header().clone();
+        let payload = client.payload(height).await;
+        let common = client.vid_common(height as u64).await;
+        let VidCommon::V1(param) = &common else {
+            panic!("test harness builds V1 blocks");
+        };
+        let Some(NsProof::V1(AvidMNsProof(mut inner))) =
+            NsProof::new(&payload, &NsIndex::from(0), &common)
+        else {
+            panic!("a V1 block has a V1 proof");
+        };
+
+        let chunk = param.recovery_threshold * ELEM_BYTES;
+        assert!(inner.ns_payload.len() > chunk);
+        let forged = AvidMParam::new(2 * param.recovery_threshold, param.total_weights).unwrap();
+        let mut padded = inner.ns_payload.clone();
+        padded.push(1);
+        padded.resize(padded.len().next_multiple_of(chunk), 0);
+        let mut spliced = Vec::with_capacity(2 * padded.len());
+        for piece in padded.chunks(chunk) {
+            spliced.extend_from_slice(piece);
+            spliced.resize(spliced.len() + chunk, 0);
+        }
+        let end = spliced.iter().rposition(|byte| *byte == 1).unwrap();
+        spliced.truncate(end);
+        inner.ns_payload = spliced;
+        let proof = NamespaceProof::new(NsProof::V1(AvidMNsProof(inner)), VidCommon::V1(forged));
+
+        let (contents, common) = proof.contents().unwrap();
+        let (txs, _) = contents
+            .verify(header.ns_table(), &header.payload_commitment(), common)
+            .expect("the spliced payload matches the commitment under the forged param");
+        assert_ne!(txs, vec![tx]);
+
+        let err = proof
+            .verify(&header, namespace, param.total_weights)
             .unwrap_err();
         assert!(err.to_string().contains("stake table"), "{err:#}");
     }
