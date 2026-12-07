@@ -7,6 +7,7 @@
 //! switch is past the end of the run.
 
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -72,7 +73,8 @@ async fn network_upgrades_to_the_signing_version_on_dual_signed_votes() {
 
 /// With two of the five nodes registered under SLH-DSA keys they do not hold,
 /// in every node's membership, those two cannot sign with both keys. The other
-/// three hold less than the upgrade threshold, so no node decides the upgrade.
+/// three vote with both keys, but hold less than the upgrade threshold, so no
+/// node decides the upgrade.
 #[tokio::test(flavor = "multi_thread")]
 async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
     const MISREGISTERED: [usize; 2] = [3, 4];
@@ -99,6 +101,12 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
         }
     });
 
+    let able_keys: BTreeSet<_> = (0..NUM_NODES)
+        .filter(|node| !MISREGISTERED.contains(node))
+        .map(|node| key_of(&validators[node], SchemeId::Bls))
+        .collect();
+
+    let wire = Arc::new(Mutex::new(UpgradeVotes::default()));
     let mut runner = NetworkRunner::<TestTypesDualKey>::builder()
         .num_nodes(NUM_NODES)
         .epoch_height(EPOCH_HEIGHT)
@@ -107,10 +115,17 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
         .max_runtime(MAX_RUNTIME)
         .upgrade(upgrade())
         .upgrade_config(window(5, 15))
+        .drop_inbound(wire_tap(Arc::clone(&wire)))
         .membership_hook(hook)
         .build();
     runner.run().await.unwrap();
 
+    let wire = wire.lock().unwrap();
+    wire.assert_all_dual();
+    assert_eq!(
+        wire.voters, able_keys,
+        "the nodes with their own registered keys, and only they, voted for the upgrade"
+    );
     for (node, lock) in runner.node_locks().iter().enumerate() {
         let lock = lock.as_ref().expect("node ran");
         assert!(
@@ -268,27 +283,30 @@ fn key_of(validator: &ValidatorConfig<TestTypesDualKey>, scheme: SchemeId) -> Co
         .expect("a dual-key validator holds both secrets")
 }
 
-/// A drop predicate that drops nothing, and notes the signature form of every
-/// upgrade vote a node receives.
+/// A drop predicate that drops nothing, and notes the voter and the signature
+/// form of every upgrade vote a node receives.
 fn wire_tap(votes: Arc<Mutex<UpgradeVotes>>) -> DropInbound<TestTypesDualKey> {
     Arc::new(move |_node, message| {
         if let MessageType::Consensus(ConsensusMessage::UpgradeVote(vote)) = &message.message_type {
-            votes.lock().unwrap().note(&vote.signature.1);
+            votes.lock().unwrap().note(&vote.signature);
         }
         false
     })
 }
 
-/// How many upgrade votes were seen on the wire, and how many were not dual.
+/// How many upgrade votes were seen on the wire, which keys sent them, and
+/// which were not dual.
 #[derive(Default)]
 struct UpgradeVotes {
     seen: usize,
+    voters: BTreeSet<ConsensusPubKey>,
     not_dual: Vec<String>,
 }
 
 impl UpgradeVotes {
-    fn note(&mut self, signature: &ConsensusSignature) {
+    fn note(&mut self, (voter, signature): &(ConsensusPubKey, ConsensusSignature)) {
         self.seen += 1;
+        self.voters.insert(*voter);
         if !matches!(signature, ConsensusSignature::Dual(..)) {
             self.not_dual.push(format!("{signature:?}"));
         }
