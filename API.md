@@ -38,8 +38,14 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   exactly one must be given. `/v2/node/block-height` duplicates `/v2/status/block-height` because v1 has both. The
   transaction count and the payload size count from genesis, so only nodes that keep every block have them. A node
   started with `--prune` or `--lightweight` has none: these routes are a 404 on v1 and v2, and so is the explorer
-  summary, which counts transactions from genesis. A validator's SLH-DSA key is TaggedBase64, as the stake table of an
-  epoch that signs with SLH-DSA writes it, where v1 writes the same 32 bytes as `0x` hex.
+  summary, which counts transactions from genesis. A stake table entry and a participation entry name their validator by
+  `consensus_key`, the key the epoch's stake table holds, of either signature scheme, and by `account`, its L1 address.
+  The key changes when a validator rotates it or the network changes scheme and the account does not, so follow a
+  validator by account. A stake table that was configured rather than selected from L1 has no accounts.
+  `Validator.slh_dsa_key`, the SLH-DSA key a validator registered, is TaggedBase64, as `consensus_key` is in the stake
+  table of an epoch that signs with SLH-DSA, where v1 writes the same 32 bytes as `0x` hex.
+  `NodeKeysResponse.consensus_key`, which `StatusService` serves, shares the name but is BLS-typed and stays the node's
+  own BLS key, whatever scheme the epoch signs with.
 - `ConfigService` serves v1's config module as typed messages. `hotshot` carries every consensus parameter, including
   the genesis membership and the DA committee overrides. The comment on `HotshotConfigResponse` in `config.proto` says
   what it drops from v1's orchestrator wrapper. `runtime` carries the identity, endpoints, storage settings and enabled
