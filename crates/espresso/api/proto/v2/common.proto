@@ -48,6 +48,11 @@ message PeerConfig {
 
   // Absent for a peer that published no network address
   optional PeerConnectInfo connect_info = 3;
+
+  // The validator's L1 account, 0x-prefixed hex. It stays the same when the validator's consensus
+  // key changes, so follow a validator by it. Absent for a peer that an L1 stake table does not
+  // name, such as one of the node's configuration
+  optional string account = 4;
 }
 
 message ChainConfig {

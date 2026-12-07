@@ -2088,7 +2088,12 @@ where
                 .await
                 .map_err(to_status)?,
         };
-        Ok(tonic::Response::new(table.into()))
+        let accounts = match table.epoch {
+            Some(epoch) => self.data_source.validator_accounts(epoch).await,
+            // Before the first epoch the stake table is the configured one.
+            None => HashMap::new(),
+        };
+        Ok(tonic::Response::new((table, &accounts).into()))
     }
 
     async fn get_validators(

@@ -2,6 +2,7 @@
 
 use std::{borrow::Borrow, collections::HashMap};
 
+use alloy::primitives::Address;
 use ark_serialize::CanonicalSerialize;
 use espresso_types::{
     AccountQueryData, BuilderSignature, FeeAccount, FeeAccountProof, FeeInfo, FeeMerkleProof,
@@ -335,6 +336,7 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                 p2p_addr: info.p2p_addr.unbracketed_string(),
                 x25519_key: info.x25519_key.to_string(),
             }),
+            account: None,
         }
     }
 }
@@ -347,11 +349,23 @@ impl From<PubKey> for proto::ConsensusPublicKey {
     }
 }
 
-impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
-    fn from(table: StakeTableWithEpochNumber<SeqTypes>) -> Self {
+/// The L1 account of each validator, by the key a stake table names it by.
+type Accounts = HashMap<PubKey, Address>;
+
+impl From<(StakeTableWithEpochNumber<SeqTypes>, &Accounts)> for proto::StakeTableResponse {
+    fn from((table, accounts): (StakeTableWithEpochNumber<SeqTypes>, &Accounts)) -> Self {
         Self {
             epoch: table.epoch.map(|epoch| *epoch),
-            stake_table: table.stake_table.into_iter().map(Into::into).collect(),
+            stake_table: table
+                .stake_table
+                .into_iter()
+                .map(|peer| proto::PeerConfig {
+                    account: accounts
+                        .get(&peer.stake_table_entry.stake_key)
+                        .map(|account| format!("{account:#x}")),
+                    ..peer.into()
+                })
+                .collect(),
         }
     }
 }

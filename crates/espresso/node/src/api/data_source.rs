@@ -169,6 +169,13 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
         epoch: EpochNumber,
     ) -> impl Send + Future<Output = anyhow::Result<IndexMap<Address, AuthenticatedValidator<BLSPubKey>>>>;
 
+    /// The L1 account of each validator in the stake table of `epoch`, by the key the table names
+    /// it by. Empty for a configured stake table and for an epoch this node has not loaded.
+    fn validator_accounts(
+        &self,
+        epoch: EpochNumber,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>>;
+
     fn get_block_reward(
         &self,
         epoch: Option<EpochNumber>,
@@ -500,6 +507,14 @@ where
     {
         let this = self.clone();
         async move { (*this).get_validators(epoch).await }
+    }
+
+    fn validator_accounts(
+        &self,
+        epoch: EpochNumber,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>> {
+        let this = self.clone();
+        async move { (*this).validator_accounts(epoch).await }
     }
 
     fn get_block_reward(

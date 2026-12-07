@@ -11,7 +11,7 @@ use ::light_client::{
     state::{Genesis, LightClientOptions},
     storage::LightClientDbOptions,
 };
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use anyhow::{Context, bail, ensure};
 use async_once_cell::Lazy;
 use async_trait::async_trait;
@@ -232,6 +232,10 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         self.as_ref().get_validators(epoch).await
     }
 
+    async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
+        self.as_ref().validator_accounts(epoch).await
+    }
+
     async fn get_block_reward(
         &self,
         epoch: Option<EpochNumber>,
@@ -422,6 +426,15 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .snapshot()
             .validators()
             .clone())
+    }
+
+    async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
+        let coordinator = self.consensus().await.membership_coordinator().await;
+        coordinator
+            .membership()
+            .snapshot(epoch)
+            .map(|snapshot| snapshot.accounts().clone())
+            .unwrap_or_default()
     }
 
     /// Get the current proposal participation.
@@ -9309,6 +9322,38 @@ mod test {
                     v1_delegators[&delegator.account].as_str().unwrap()
                 );
             }
+        }
+
+        // The stake table names the account of each validator, where the validator records are the
+        // only place v1 has it.
+        let account_of: HashMap<&str, &str> = v2_validators
+            .validators
+            .iter()
+            .map(|validator| {
+                let key = validator.stake_table_key.as_ref().unwrap();
+                (key.key.as_str(), validator.account.as_str())
+            })
+            .collect();
+        let v2_table: espresso_api::proto::StakeTableResponse = client
+            .get(&format!("v2/node/stake-table?epoch={epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v2 stake table");
+        assert_eq!(v2_table.stake_table.len(), account_of.len());
+        for peer in &v2_table.stake_table {
+            let entry = peer.stake_table_entry.as_ref().unwrap();
+            let key = entry.consensus_key.as_ref().unwrap().key.as_str();
+            assert_eq!(peer.account.as_deref(), Some(account_of[key]));
+        }
+        // The first epoch runs on the configured stake table, which names no account.
+        let v2_configured: espresso_api::proto::StakeTableResponse = client
+            .get("v2/node/stake-table?epoch=1")
+            .send()
+            .await
+            .expect("failed to get the v2 stake table of the first epoch");
+        assert!(!v2_configured.stake_table.is_empty());
+        for peer in &v2_configured.stake_table {
+            assert_eq!(peer.account, None);
         }
 
         let v1_page: serde_json::Value = client

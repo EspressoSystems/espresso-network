@@ -1,19 +1,78 @@
 //! How the v2 responses name a validator.
 //!
 //! A validator signs with a BLS key until the network switches to SLH-DSA, so a client that
-//! follows one across the switch reads the consensus key of either scheme. The fields that carry
-//! a BLS key today keep their value.
+//! follows one across the switch reads the consensus key of either scheme, and joins on the L1
+//! account, which the switch does not change. The fields that carry a BLS key today keep their
+//! value.
 
 use std::collections::HashMap;
 
-use alloy::primitives::U256;
-use espresso_api::proto;
+use alloy::primitives::{Address, U256};
+use espresso_api::{proto, v1::node::StakeTableWithEpochNumber};
 use espresso_types::{PubKey, SeqTypes};
 use hotshot_types::{
-    PeerConfig, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
+    PeerConfig, data::EpochNumber, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
     traits::signature_key::SignatureKey,
 };
 use serde_json::json;
+
+#[test]
+fn stake_table_names_the_account_of_each_validator_that_has_one() {
+    let (bls, configured, slh_dsa) = (bls_key(0), bls_key(1), slh_dsa_key(7));
+    let accounts = HashMap::from([
+        (bls, Address::repeat_byte(0xab)),
+        (slh_dsa, Address::repeat_byte(0xcd)),
+    ]);
+    let table = StakeTableWithEpochNumber {
+        epoch: Some(EpochNumber::new(3)),
+        stake_table: vec![peer(bls), peer(configured), peer(slh_dsa)],
+    };
+
+    let response = proto::StakeTableResponse::from((table, &accounts));
+
+    assert_eq!(response.epoch, Some(3));
+    let keys: Vec<_> = response.stake_table.iter().map(consensus_key).collect();
+    assert_eq!(keys, [bls, configured, slh_dsa].map(|key| key.to_string()));
+    let accounts: Vec<_> = response
+        .stake_table
+        .iter()
+        .map(|peer| peer.account.as_deref())
+        .collect();
+    assert_eq!(
+        accounts,
+        [
+            Some("0xabababababababababababababababababababab"),
+            None,
+            Some("0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"),
+        ]
+    );
+}
+
+#[test]
+fn account_is_a_new_json_field_of_a_peer_and_absent_without_one() {
+    let table = |accounts: &HashMap<PubKey, Address>| {
+        let table = StakeTableWithEpochNumber {
+            epoch: None,
+            stake_table: vec![peer(bls_key(0))],
+        };
+        serde_json::to_value(proto::StakeTableResponse::from((table, accounts))).unwrap()
+    };
+
+    let named = table(&HashMap::from([(bls_key(0), Address::repeat_byte(0xab))]));
+    let unnamed = table(&HashMap::new());
+
+    assert_eq!(
+        named["stakeTable"][0]["account"],
+        json!("0xabababababababababababababababababababab")
+    );
+    assert_eq!(unnamed["stakeTable"][0].get("account"), None);
+}
+
+// A peer of the node's configuration is not rendered from an L1 stake table.
+#[test]
+fn configured_peer_has_no_account() {
+    assert_eq!(proto::PeerConfig::from(peer(bls_key(0))).account, None);
+}
 
 #[test]
 fn stake_table_entry_names_a_bls_key_in_both_fields() {
@@ -98,6 +157,11 @@ fn stake_table_entry(key: PubKey) -> proto::StakeTableEntry {
     proto::PeerConfig::from(peer(key))
         .stake_table_entry
         .unwrap()
+}
+
+fn consensus_key(peer: &proto::PeerConfig) -> &str {
+    let entry = peer.stake_table_entry.as_ref().unwrap();
+    &entry.consensus_key.as_ref().unwrap().key
 }
 
 fn peer(key: PubKey) -> PeerConfig<SeqTypes> {
