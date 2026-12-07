@@ -7,10 +7,12 @@ use derivative::Derivative;
 use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
     signature_key::{BLSPrivKey, BLSPubKey},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     traits::signature_key::SignatureKey,
     x25519,
 };
 use tagged_base64::TaggedBase64;
+use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION, Version};
 
 /// Keys can be specified in one of three ways:
 /// * A mnemonic phrase
@@ -42,6 +44,7 @@ pub struct KeySetOptions {
     /// * ESPRESSO_NODE_PRIVATE_STAKING_KEY
     /// * ESPRESSO_NODE_PRIVATE_STATE_KEY
     /// * ESPRESSO_NODE_PRIVATE_X25519_KEY (optional)
+    /// * ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY (optional)
     ///
     /// Appropriate key files can be generated with the `keygen` utility program.
     #[clap(
@@ -84,6 +87,17 @@ pub struct KeySetOptions {
     )]
     #[derivative(Debug = "ignore")]
     pub private_x25519_key: Option<TaggedBase64>,
+
+    /// Private SLH-DSA key, the post-quantum consensus key.
+    ///
+    /// This can be used as an alternative to MNEMONIC or KEY_FILE.
+    #[clap(
+        long,
+        env = "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
+        conflicts_with = "KEY_FILE"
+    )]
+    #[derivative(Debug = "ignore")]
+    pub private_slh_dsa_key: Option<TaggedBase64>,
 }
 
 #[derive(Clone, Derivative)]
@@ -95,6 +109,15 @@ pub struct KeySet {
     pub state: StateSignKey,
     #[derivative(Debug = "ignore")]
     pub x25519: x25519::SecretKey,
+    /// The SLH-DSA secret, if one was configured or derived.
+    #[derivative(Debug = "ignore")]
+    pub slh_dsa: Option<SlhDsaPrivKey>,
+}
+
+/// Whether a node built with `max_supported` as its highest protocol version must have an SLH-DSA
+/// secret to start.
+pub fn slh_dsa_secret_required(max_supported: Version) -> bool {
+    max_supported >= SLH_DSA_VERSION
 }
 
 impl KeySet {
@@ -107,6 +130,7 @@ impl KeySet {
             private_staking_key: None,
             private_state_key: None,
             private_x25519_key: None,
+            private_slh_dsa_key: None,
         })
     }
 }
@@ -131,6 +155,12 @@ impl TryFrom<KeySetOptions> for KeySet {
             .map(x25519::SecretKey::try_from)
             .transpose()
             .context("parsing private x25519 key")?;
+        let mut slh_dsa = opt
+            .private_slh_dsa_key
+            .as_ref()
+            .map(SlhDsaPrivKey::try_from)
+            .transpose()
+            .context("parsing private SLH-DSA key")?;
 
         // If provided, a mnemonic or key file can be used to fill in missing keys.
         if let Some(mnemonic) = opt.mnemonic {
@@ -161,6 +191,9 @@ impl TryFrom<KeySetOptions> for KeySet {
                         .secret_key(),
                 );
             }
+            if slh_dsa.is_none() {
+                slh_dsa = Some(slh_dsa_key_from_mnemonic(&entropy, index)?);
+            }
         } else if let Some(path) = &opt.key_file {
             let vars = dotenvy::from_path_iter(path)
                 .context("reading key file")?
@@ -189,6 +222,14 @@ impl TryFrom<KeySetOptions> for KeySet {
                         .context("key file has malformed ESPRESSO_NODE_PRIVATE_X25519_KEY")?,
                 );
             }
+            if slh_dsa.is_none()
+                && let Some(raw) = lookup_key_file_var(&vars, "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY")
+            {
+                slh_dsa = Some(
+                    parse_slh_dsa_key(raw)
+                        .context("key file has malformed ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY")?,
+                );
+            }
         }
 
         let (Some(staking), Some(state)) = (staking, state) else {
@@ -211,11 +252,15 @@ impl TryFrom<KeySetOptions> for KeySet {
                     .secret_key()
             },
         };
+        if slh_dsa.is_none() {
+            missing_slh_dsa_key()?;
+        }
 
         Ok(Self {
             staking,
             state,
             x25519,
+            slh_dsa,
         })
     }
 }
@@ -231,6 +276,41 @@ fn read_from_key_file<
         .context(format!("key file has malformed {key}"))?
         .try_into()
         .context(format!("key file has malformed {key}"))
+}
+
+/// The SLH-DSA secret that a mnemonic's `entropy` gives at `index`.
+///
+/// Registered public keys come from this derivation, so it must never change.
+fn slh_dsa_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<SlhDsaPrivKey> {
+    let seed = blake3::derive_key("espresso slh-dsa key", entropy);
+    let mut key_seed = vec![0; ConsensusParameterSet::SEED_LEN];
+    blake3::Hasher::new()
+        .update(&seed)
+        .update(&index.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut key_seed);
+    SlhDsaPrivKey::from_seed(&key_seed).context("generating SLH-DSA key from mnemonic")
+}
+
+fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
+    Ok(SlhDsaPrivKey::try_from(&TaggedBase64::parse(raw)?)?)
+}
+
+/// Warns that no SLH-DSA key is configured, or fails once this binary supports the signing
+/// version.
+fn missing_slh_dsa_key() -> anyhow::Result<()> {
+    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
+        bail!(
+            "no SLH-DSA key provided: set ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, add it to the key \
+             file, or use a mnemonic"
+        );
+    }
+    tracing::warn!(
+        "No SLH-DSA key provided. Protocol {SLH_DSA_VERSION} signs with SLH-DSA, and a release \
+         that supports it will not start without one (via ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, the \
+         key file or a mnemonic)."
+    );
+    Ok(())
 }
 
 /// Look up a key file variable by new name, falling back to the deprecated

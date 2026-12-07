@@ -251,6 +251,17 @@ impl EpochCommittees {
         inner.genesis.stake(key)
     }
 
+    /// The account of the newest loaded epoch that names any of `keys`.
+    ///
+    /// A node has a key of each scheme, and each epoch names its members by the keys of one scheme.
+    pub fn latest_account_for(&self, keys: &[PubKey]) -> Option<Address> {
+        let inner = self.inner.read();
+        inner.snapshots.values().rev().find_map(|snap| {
+            keys.iter()
+                .find_map(|key| snap.inner.committee.address_mapping.get(key).copied())
+        })
+    }
+
     pub fn latest_account(&self, key: &PubKey) -> Option<Address> {
         let inner = self.inner.read();
         inner

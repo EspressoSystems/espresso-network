@@ -15,6 +15,8 @@ enum Scheme {
     Schnorr,
     #[display("x25519")]
     X25519,
+    #[display("slh-dsa")]
+    SlhDsa,
 }
 
 impl Scheme {
@@ -23,6 +25,10 @@ impl Scheme {
             Scheme::All => {
                 for scheme in [Scheme::Bls, Scheme::Schnorr, Scheme::X25519] {
                     scheme.print(keys)?;
+                }
+                // The SLH-DSA key is optional until a release supports the signing version.
+                if keys.slh_dsa.is_some() {
+                    Scheme::SlhDsa.print(keys)?;
                 }
             },
             Scheme::Bls => println!("{}", BLSPubKey::from(&keys.staking)),
@@ -33,6 +39,13 @@ impl Scheme {
             Scheme::X25519 => println!(
                 "{}",
                 x25519::Keypair::from(keys.x25519.clone()).public_key()
+            ),
+            Scheme::SlhDsa => println!(
+                "{}",
+                keys.slh_dsa
+                    .as_ref()
+                    .context("no SLH-DSA key is configured")?
+                    .public_key()
             ),
         }
 

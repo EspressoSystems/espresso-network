@@ -4,6 +4,7 @@ use hotshot_types::{
     HotShotConfig, PeerConfig, ValidatorConfig, VersionedDaCommittee,
     addr::NetAddr,
     network::{BuilderType, NetworkConfig, RandomBuilderConfig},
+    traits::signature_key::{SchemeId, SignatureKey},
     x25519,
 };
 use serde::{Deserialize, Serialize};
@@ -278,11 +279,16 @@ impl PublicNetworkConfig {
         self,
         my_own_validator_config: ValidatorConfig<SeqTypes>,
     ) -> anyhow::Result<NetworkConfig<SeqTypes>> {
+        let slh_dsa_key =
+            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::SlhDsa);
         let node_index = self
             .config
             .known_nodes_with_stake
             .iter()
-            .position(|peer| peer.stake_table_entry.stake_key == my_own_validator_config.public_key)
+            .position(|peer| {
+                let key = peer.stake_table_entry.stake_key;
+                key == my_own_validator_config.public_key || Some(key) == slh_dsa_key
+            })
             .unwrap_or(0) as u64;
 
         Ok(NetworkConfig {

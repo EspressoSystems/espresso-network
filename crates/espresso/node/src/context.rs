@@ -190,7 +190,7 @@ where
             &membership_coordinator,
             &initializer,
             version,
-            pub_key,
+            crate::own_consensus_key(&validator_config, consensus_scheme(version)),
         )
         .await?;
         let network_sender = coordinator_network.sender().clone();

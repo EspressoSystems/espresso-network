@@ -66,12 +66,18 @@ use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
 use hotshot_types::{
     ValidatorConfig,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::ViewNumber,
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    traits::{node_implementation::NodeType, signature_key::SignatureKey, storage::Storage},
+    slh_dsa::SlhDsaPrivKey,
+    traits::{
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage,
+    },
     x25519,
 };
 use moka::future::Cache;
@@ -86,6 +92,10 @@ use vbs::version::StaticVersion;
 use crate::request_response::data_source::Storage as RequestResponseStorage;
 
 pub type SequencerApiVersion = StaticVersion<0, 1>;
+
+// The node signs and verifies with SLH-DSA from the signing version on. Without the `openssl`
+// feature of hotshot-types every SLH-DSA operation fails at run time (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 #[derive(Clone, Debug)]
 pub struct NetworkParams {
@@ -107,6 +117,8 @@ pub struct NetworkParams {
     pub cliquenet_advertise_addr: Option<NetAddr>,
     /// X25519 secret key.
     pub x25519_secret_key: x25519::SecretKey,
+    /// SLH-DSA secret key, the post-quantum consensus key, if one is configured.
+    pub private_slh_dsa_key: Option<SlhDsaPrivKey>,
 }
 
 pub struct L1Params {
@@ -297,6 +309,7 @@ where
 
     let validator_config = local_validator_config(
         network_params.private_staking_key,
+        network_params.private_slh_dsa_key,
         network_params.private_state_key,
         &network_params.x25519_secret_key,
         network_params.cliquenet_advertise_addr,
@@ -459,6 +472,7 @@ where
 /// [`orchestrator_registration`].
 fn local_validator_config(
     staking_key: BLSPrivKey,
+    slh_dsa_key: Option<SlhDsaPrivKey>,
     state_key: StateSignKey,
     x25519_key: &x25519::SecretKey,
     advertise_addr: Option<NetAddr>,
@@ -467,7 +481,7 @@ fn local_validator_config(
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
         public_key: PubKey::from(BLSPubKey::from(&staking_key)),
-        private_key: staking_key.into(),
+        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
@@ -475,6 +489,16 @@ fn local_validator_config(
         x25519_keypair: Some(x25519::Keypair::from(x25519_key)),
         p2p_addr: advertise_addr,
     }
+}
+
+/// The node's own key among the keys of `scheme`: its SLH-DSA key in an SLH-DSA stake table when it
+/// holds an SLH-DSA secret, and its BLS key otherwise.
+pub(crate) fn own_consensus_key(
+    validator_config: &ValidatorConfig<SeqTypes>,
+    scheme: SchemeId,
+) -> PubKey {
+    PubKey::from_private_for(&validator_config.private_key, scheme)
+        .unwrap_or(validator_config.public_key)
 }
 
 /// The config this node registers with the orchestrator. Its `public_config()` is also what
