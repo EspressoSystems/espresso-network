@@ -1,0 +1,16 @@
+[package]
+name        = "sqlx-refinery"
+description = "Refinery migrations over sqlx, for the tables of a store in a shared Postgres database"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+anyhow        = { workspace = true }
+async-trait   = { workspace = true }
+refinery-core = { workspace = true }
+sqlx          = { workspace = true }
+time          = { workspace = true, features = ["parsing"] }
+
+[lints]
+workspace = true

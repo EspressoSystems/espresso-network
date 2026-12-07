@@ -11,6 +11,7 @@ members = [
     "crates/a2/consensus-store",
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
+    "crates/a2/sqlx-refinery",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -69,6 +70,7 @@ default-members = [
     "crates/a2/consensus-store",
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
+    "crates/a2/sqlx-refinery",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -339,6 +341,7 @@ sqlx = { version = "0.8.3", features = [
     "runtime-tokio",
     "tls-native-tls",
 ] }
+sqlx-refinery = { path = "crates/a2/sqlx-refinery" }
 staking-cli = { path = "crates/staking-cli" }
 static_assertions = "1.1"
 strum = { version = "0.26", features = ["derive"] }

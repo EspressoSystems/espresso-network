@@ -6,7 +6,7 @@ authors     = { workspace = true }
 edition     = { workspace = true }
 
 [features]
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "dep:sqlx-refinery"]
 
 [dependencies]
 alloy            = { workspace = true }
@@ -21,6 +21,7 @@ indexmap         = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 sqlx             = { workspace = true, optional = true }
+sqlx-refinery    = { workspace = true, optional = true }
 tokio            = { workspace = true }
 tracing          = { workspace = true }
 
@@ -30,6 +31,7 @@ espresso-types  = { workspace = true, features = ["testing"] }
 hotshot-contract-adapter = { workspace = true }
 test-utils      = { workspace = true }
 tokio           = { workspace = true, features = ["macros", "rt-multi-thread"] }
+versions        = { workspace = true }
 
 # Only the `postgres` tests use it.
 [package.metadata.cargo-udeps.ignore]
