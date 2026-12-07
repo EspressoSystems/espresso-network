@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package espresso.chain.v1;
+
+// The API services of the validators, as the records they signed name them.
+service Discovery {
+  // The records of the epoch asked for, or of the latest epoch with records, newest per
+  // validator. Not found if there are none.
+  rpc GetPeers(GetPeersRequest) returns (GetPeersResponse);
+}
+
+message GetPeersRequest {
+  // The epoch; the latest epoch with records if absent.
+  optional uint64 epoch = 1;
+}
+
+message GetPeersResponse {
+  // The epoch the records are for.
+  uint64 epoch = 1;
+
+  // Each an encoded `espresso.consensus.v1.SignedServiceRecord`, exactly as signed. A client
+  // checks itself that each record is for `epoch` and that its signature verifies against the
+  // stake table of `epoch`.
+  repeated bytes records = 2;
+}
