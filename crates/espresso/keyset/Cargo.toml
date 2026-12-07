@@ -17,7 +17,6 @@ tagged-base64 = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-rand = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
