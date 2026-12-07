@@ -156,9 +156,44 @@ impl<P: ParameterSet> Certificate<P> {
         .concat()
     }
 
+    /// The signatures joined end to end, as the certificate's tagged value holds them.
+    pub(crate) fn joined_signatures(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.signatures.len() * P::SIGNATURE_LEN);
+        for signature in &self.signatures {
+            bytes.extend_from_slice(signature.as_bytes());
+        }
+        bytes
+    }
+
+    /// SHA-256 of the signatures, joined end to end.
+    pub(crate) fn signatures_digest(&self) -> &[u8; 32] {
+        &self.signatures_digest
+    }
+
+    /// The certificate of `signers` whose signatures `bytes` holds, joined end to end.
+    pub(crate) fn from_joined_signatures(
+        signers: BitVec,
+        bytes: &[u8],
+    ) -> Result<Self, CertificateError> {
+        // A chunk fails to parse only if it is short, and only the last one of a value whose
+        // length is not a multiple of a signature's is short.
+        let signatures = bytes
+            .chunks(P::SIGNATURE_LEN)
+            .map(Signature::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(|_| CertificateError::SignaturesLength {
+                bytes: bytes.len(),
+                signature_len: P::SIGNATURE_LEN,
+            })?;
+        Self::new(signers, signatures)
+    }
+
     /// The only way to build a certificate, so every certificate has one signature for each
     /// signer.
-    fn new(signers: BitVec, signatures: Vec<Signature<P>>) -> Result<Self, CertificateError> {
+    pub(crate) fn new(
+        signers: BitVec,
+        signatures: Vec<Signature<P>>,
+    ) -> Result<Self, CertificateError> {
         let count = signers.count_ones();
         if signatures.len() != count {
             return Err(CertificateError::SignatureCount {
@@ -209,12 +244,8 @@ impl<P: ParameterSet> Certificate<P> {
 
 impl<P: ParameterSet> From<&Certificate<P>> for (TaggedBase64, BitVec) {
     fn from(certificate: &Certificate<P>) -> Self {
-        let mut signatures = Vec::with_capacity(certificate.signatures.len() * P::SIGNATURE_LEN);
-        for signature in &certificate.signatures {
-            signatures.extend_from_slice(signature.as_bytes());
-        }
         (
-            tagged(Certificate::<P>::TAG, &signatures),
+            tagged(Certificate::<P>::TAG, &certificate.joined_signatures()),
             certificate.signers.clone(),
         )
     }
@@ -225,17 +256,7 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
 
     fn try_from((signatures, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
         let bytes = untagged(Self::TAG, &signatures).map_err(CertificateError::Tag)?;
-        // A chunk fails to parse only if it is short, and only the last one of a value whose
-        // length is not a multiple of a signature's is short.
-        let signatures = bytes
-            .chunks(P::SIGNATURE_LEN)
-            .map(Signature::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(|_| CertificateError::SignaturesLength {
-                bytes: bytes.len(),
-                signature_len: P::SIGNATURE_LEN,
-            })?;
-        Self::new(signers, signatures)
+        Self::from_joined_signatures(signers, bytes)
     }
 }
 

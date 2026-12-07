@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use tracing::error;
 
 use crate::{
-    cert_verifier::{verify_signatures, verify_timeout3},
+    cert_verifier::{verify_signatures, verify_timeout3, verify_upgrade_certificate},
     message::{
         Certificate1, Certificate2, Proposal, ProposalMessage, Unchecked, Validated,
         VidShareMessage,
@@ -592,9 +592,7 @@ impl<T: NodeType> Validator<T> {
             ));
         }
         let membership = self.membership(cert.data.epoch).await?;
-        let entries = StakeTableEntries::from_iter(membership.stake_table()).0;
-        let threshold = membership.upgrade_threshold();
-        verify_signatures(cert, &entries, threshold, &self.upgrade_lock)
+        verify_upgrade_certificate(cert, &membership, &self.upgrade_lock)
             .map_err(ValidationError::InvalidUpgradeCertificate)
     }
 

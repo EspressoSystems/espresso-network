@@ -11,17 +11,20 @@ use alloy::primitives::U256;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch::EpochLength,
-    epoch_membership::EpochMembershipCoordinator,
+    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
     message::UpgradeLock,
     simple_certificate::{
         Certificate1, Certificate2, SimpleCertificate, Threshold, TimeoutCertificate2,
-        TimeoutCertificate3,
+        TimeoutCertificate3, UpgradeCertificate2,
     },
     simple_vote::{
         HasEpoch, LockView, QuorumData2, TimeoutData2, TimeoutLock, Vote2Data, Voteable,
     },
     stake_table::StakeTableEntries,
-    traits::{node_implementation::NodeType, signature_key::SignatureKey},
+    traits::{
+        node_implementation::NodeType,
+        signature_key::{SignatureKey, StakeTableEntryType},
+    },
     vote::{Certificate, HasViewNumber},
 };
 use hotshot_utils::anytrace::{Result, Wrap, bail, ensure};
@@ -196,6 +199,37 @@ where
     let params = <T::SignatureKey as SignatureKey>::public_parameter(stake_table, threshold);
     let commit = cert.data_commitment(upgrade_lock)?;
     <T::SignatureKey as SignatureKey>::check(&params, commit.as_ref(), signatures).wrap()
+}
+
+/// Verify an upgrade certificate's signatures under `membership`, the
+/// membership of the epoch the certificate binds.
+///
+/// A certificate of an upgrade that crosses the signing version must be dual:
+/// its BLS aggregate and stake are checked against the epoch's stake table at
+/// the upgrade threshold, and each SLH-DSA signature against the key registered
+/// for its signer. Any other upgrade certificate is checked as
+/// [`verify_signatures`] checks it, so a dual one fails.
+pub(crate) fn verify_upgrade_certificate<T: NodeType>(
+    cert: &UpgradeCertificate2<T>,
+    membership: &EpochMembership<T>,
+    upgrade_lock: &UpgradeLock<T>,
+) -> Result<()> {
+    let stake_table = StakeTableEntries::<T>::from_iter(membership.stake_table()).0;
+    let threshold = membership.upgrade_threshold();
+    if !cert.data.crosses_signing_version() {
+        return verify_signatures(cert, &stake_table, threshold, upgrade_lock);
+    }
+    let Some(signatures) = cert.signatures.as_ref() else {
+        bail!("certificate has no signatures");
+    };
+    let registered: Vec<_> = stake_table
+        .iter()
+        .map(|entry| membership.registered_slh_dsa_key(&entry.public_key()))
+        .collect();
+    let params = <T::SignatureKey as SignatureKey>::public_parameter(&stake_table, threshold);
+    let commit = cert.data_commitment(upgrade_lock)?;
+    <T::SignatureKey as SignatureKey>::check_dual(&params, &registered, commit.as_ref(), signatures)
+        .wrap()
 }
 
 impl<T: NodeType> Verifiable<T> for EpochChangeMessage<T, Unchecked> {

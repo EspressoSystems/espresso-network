@@ -857,6 +857,8 @@ fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatur
         ConsensusQc::Bls(signature, _) => signature.to_string(),
         // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
         ConsensusQc::SlhDsa(_) => String::new(),
+        // Only an upgrade certificate is dual. Its BLS aggregate is the aggregate signature.
+        ConsensusQc::Dual(signature, _) => signature.to_string(),
     };
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
     proto::QuorumSignatures {

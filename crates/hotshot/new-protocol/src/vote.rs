@@ -29,7 +29,7 @@ use hotshot_types::{
     message::UpgradeLock,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, QuorumCertificate2, SuccessThreshold, Threshold,
-        TimeoutCertificate3, UpgradeThreshold,
+        TimeoutCertificate3, UpgradeCertificate2, UpgradeThreshold,
     },
     simple_vote::{
         HasEpoch, LockView, QuorumVote2, SimpleVote, TimeoutLock, UpgradeVote2, VersionedVoteData,
@@ -40,7 +40,9 @@ use hotshot_types::{
         node_implementation::NodeType,
         signature_key::{SignatureKey, StakeTableEntryType},
     },
-    vote::{Certificate, HasViewNumber, LightClientStateUpdateVoteAccumulator, Vote},
+    vote::{
+        Certificate, HasViewNumber, LightClientStateUpdateVoteAccumulator, Vote, VoteAccumulator,
+    },
 };
 use hotshot_utils::anytrace;
 use tokio::{sync::mpsc, task::spawn_blocking};
@@ -173,7 +175,88 @@ where
 
 /// Accumulates [`UpgradeVote2`]s into an `UpgradeCertificate2`, under the
 /// epoch the votes bind.
-pub type UpgradeTally<T> = SimpleTally<T, UpgradeVote2<T>, UpgradeThreshold>;
+///
+/// A vote for an upgrade that crosses the signing version counts only with
+/// both its signatures, the SLH-DSA one by the key registered for the voter.
+/// Both are checked when the vote arrives, and the dual certificate is
+/// assembled from checked votes only. Other votes are counted as a
+/// [`SimpleTally`] counts them.
+pub struct UpgradeTally<T: NodeType> {
+    plain: SimpleTally<T, UpgradeVote2<T>, UpgradeThreshold>,
+    dual: VoteAccumulator<T, UpgradeVote2<T>, UpgradeCertificate2<T>>,
+    membership: EpochMembership<T>,
+    upgrade_lock: UpgradeLock<T>,
+}
+
+impl<T: NodeType> Tally<T> for UpgradeTally<T> {
+    type Vote = UpgradeVote2<T>;
+    type Output = ValidCert<UpgradeCertificate2<T>>;
+
+    fn new(m: EpochMembership<T>, l: UpgradeLock<T>) -> Self {
+        Self {
+            plain: SimpleTally::new(m.clone(), l.clone()),
+            dual: VoteAccumulator::new(l.clone()),
+            membership: m,
+            upgrade_lock: l,
+        }
+    }
+
+    fn min_votes(&self) -> usize {
+        self.plain.min_votes()
+    }
+
+    fn has_signer(m: &EpochMembership<T>, signer: &T::SignatureKey) -> bool {
+        SimpleTally::<T, UpgradeVote2<T>, UpgradeThreshold>::has_signer(m, signer)
+    }
+
+    fn add(&mut self, vote: UpgradeVote2<T>) -> Option<Self::Output> {
+        if !vote.date().crosses_signing_version() {
+            return self.plain.add(vote);
+        }
+        if !self.is_valid_dual_vote(&vote) {
+            return None;
+        }
+        match self.dual.accumulate(&vote, self.membership.clone())? {
+            Ok(cert) => {
+                info!(view = %cert.view_number(), "dual upgrade certificate formed");
+                let epoch = cert.data.epoch;
+                Some(ValidCert::new(cert, epoch))
+            },
+            Err(err) => {
+                error!(view = %vote.view_number(), %err, "checked dual votes do not assemble into a certificate");
+                None
+            },
+        }
+    }
+}
+
+impl<T: NodeType> UpgradeTally<T> {
+    /// Whether both signatures of `vote` verify, the SLH-DSA one under the key
+    /// registered for its signer.
+    fn is_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> bool {
+        let commit = match VersionedVoteData::new(
+            vote.date().clone(),
+            vote.view_number(),
+            &self.upgrade_lock,
+        ) {
+            Ok(data) => data.commit(),
+            Err(err) => {
+                warn!(%err, "failed to generate versioned vote data");
+                return false;
+            },
+        };
+        let signer = vote.signing_key();
+        let Some(registered) = self.membership.registered_slh_dsa_key(&signer) else {
+            warn!(view = %vote.view_number(), %signer, "upgrade vote from a voter without a registered SLH-DSA key");
+            return false;
+        };
+        let valid = signer.validate_dual(&registered, &vote.signature(), commit.as_ref());
+        if !valid {
+            warn!(view = %vote.view_number(), %signer, "upgrade vote without both valid signatures");
+        }
+        valid
+    }
+}
 
 /// The quorum and light-client state certificates formed at an epoch-root view.
 pub type EpochRootCerts<T> = (
