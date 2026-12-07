@@ -9,8 +9,10 @@ use hotshot_types::{
         EpochNumber, UpgradeProposal2, VidDisperseShare2, ViewNumber,
         vid_disperse::AvidmGf2DisperseShareFragment,
     },
+    epoch::EpochLength,
     message::{Proposal as SignedProposal, UpgradeLock},
     request_response::ProposalRequestPayload,
+    signer::{SignError, Signer},
     simple_certificate::{TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
@@ -19,7 +21,6 @@ use hotshot_types::{
     traits::{
         block_contents::BlockHeader, node_implementation::NodeType, signature_key::SignatureKey,
     },
-    utils::{epoch_from_block_number, is_last_block},
     vote::{HasViewNumber, Vote},
 };
 pub use hotshot_types::{
@@ -65,8 +66,7 @@ impl<T: NodeType> TimeoutBallot<T> {
         view: ViewNumber,
         epoch: EpochNumber,
         lock: Option<Certificate1<T>>,
-        public_key: &T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<T>,
         upgrade_lock: &UpgradeLock<T>,
     ) -> anyhow::Result<Self> {
         let data = TimeoutData3 {
@@ -74,9 +74,8 @@ impl<T: NodeType> TimeoutBallot<T> {
             epoch,
             lock: lock.as_ref().map(LockView::of),
         };
-        let vote =
-            SimpleVote::create_signed_vote(data, view, public_key, private_key, upgrade_lock)
-                .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
+        let vote = SimpleVote::create_signed_vote(data, view, signer, upgrade_lock)
+            .map_err(|err| anyhow::anyhow!("failed to sign timeout vote: {err}"))?;
         Ok(Self { vote, lock })
     }
 
@@ -403,7 +402,7 @@ impl<T: NodeType, S> EpochChangeMessage<T, S> {
     /// What the embedded proposal claims about itself and its parent is checked
     /// by the same functions the proposal path uses, except for the boundary
     /// Cert2 only the first proposal of an epoch carries.
-    pub fn well_formed(&self, epoch_height: u64) -> Result<(), EpochChangeError> {
+    pub fn well_formed(&self, epoch_length: EpochLength) -> Result<(), EpochChangeError> {
         let block_number = self.cert2.data.block_number;
         if self.cert1.view_number() > self.cert2.view_number()
             || self.cert1.epoch() != self.cert2.epoch()
@@ -412,10 +411,10 @@ impl<T: NodeType, S> EpochChangeMessage<T, S> {
         {
             return Err(EpochChangeError::CertificateMismatch);
         }
-        if !is_last_block(block_number, epoch_height) {
+        if !epoch_length.position(block_number).is_last() {
             return Err(EpochChangeError::NotLastBlock);
         }
-        if self.cert2.data.epoch != epoch_from_block_number(block_number, epoch_height).into() {
+        if self.cert2.data.epoch != epoch_length.epoch_of(block_number) {
             return Err(EpochChangeError::WrongEpoch);
         }
         if proposal_commitment(&self.proposal) != self.cert1.data.leaf_commit {
@@ -426,9 +425,9 @@ impl<T: NodeType, S> EpochChangeMessage<T, S> {
         {
             return Err(EpochChangeError::ProposalCertificateMismatch);
         }
-        epoch_matches_height(&self.proposal, epoch_height)?;
-        justify_qc_matches_parent(&self.proposal, epoch_height)?;
-        state_cert_matches_parent(&self.proposal, epoch_height)?;
+        epoch_matches_height(&self.proposal, epoch_length)?;
+        justify_qc_matches_parent(&self.proposal, epoch_length)?;
+        state_cert_matches_parent(&self.proposal, epoch_length)?;
         view_change_evidence_matches_parent(&self.proposal)?;
         Ok(())
     }
@@ -511,7 +510,7 @@ impl<T: NodeType> ReVote<T> {
     }
 
     /// Structural validity, independent of signatures.
-    pub fn well_formed(&self, epoch_height: u64) -> Result<(), ReVoteError> {
+    pub fn well_formed(&self, epoch_length: EpochLength) -> Result<(), ReVoteError> {
         let data = &self.cert1.data;
         if data.epoch != Some(self.epoch) {
             return Err(ReVoteError::Epoch);
@@ -519,9 +518,7 @@ impl<T: NodeType> ReVote<T> {
         let Some(block) = data.block_number else {
             return Err(ReVoteError::NotLastBlock);
         };
-        if !is_last_block(block, epoch_height)
-            || EpochNumber::new(epoch_from_block_number(block, epoch_height)) != self.epoch
-        {
+        if !epoch_length.position(block).is_last() || epoch_length.epoch_of(block) != self.epoch {
             return Err(ReVoteError::NotLastBlock);
         }
         let parent = self.cert1.view_number();
@@ -584,11 +581,8 @@ pub struct ReVoteMessage<T: NodeType, S> {
 
 impl<T: NodeType> ReVoteMessage<T, Validated> {
     /// Sign a re-vote request.
-    pub fn new(
-        revote: ReVote<T>,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let signature = T::SignatureKey::sign(private_key, revote.commit().as_ref())?;
+    pub fn new(revote: ReVote<T>, signer: &Signer<T>) -> Result<Self, SignError<T>> {
+        let signature = signer.sign(Some(revote.epoch), revote.commit().as_ref())?;
         Ok(Self {
             revote,
             signature,
@@ -643,13 +637,20 @@ pub struct ProposalFetchRequest<T: NodeType> {
 }
 
 impl<T: NodeType> ProposalFetchRequest<T> {
+    /// Sign a request for the proposal of `view_number`. A request names no
+    /// epoch, so it names the requester's key in its current epoch, `epoch`,
+    /// and is signed for that epoch.
     pub fn new(
         view_number: ViewNumber,
-        key: T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<Self, <T::SignatureKey as SignatureKey>::SignError> {
-        let payload = ProposalRequestPayload { view_number, key };
-        let signature = T::SignatureKey::sign(private_key, payload.commit().as_ref())?;
+        signer: &Signer<T>,
+        epoch: EpochNumber,
+    ) -> Result<Self, SignError<T>> {
+        let epoch = Some(epoch);
+        let payload = ProposalRequestPayload {
+            view_number,
+            key: signer.id(epoch).clone(),
+        };
+        let signature = signer.sign(epoch, payload.commit().as_ref())?;
         Ok(Self { payload, signature })
     }
 
@@ -741,6 +742,31 @@ impl<T: NodeType, S> HasViewNumber for ConsensusMessage<T, S> {
     }
 }
 
+impl<T: NodeType, S> HasEpoch for ConsensusMessage<T, S> {
+    /// The epoch the message belongs to, or `None` for a message from before
+    /// epochs existed.
+    fn epoch(&self) -> Option<EpochNumber> {
+        match self {
+            Self::Proposal(proposal) => proposal.proposal.data.epoch(),
+            Self::Vote1(vote) => vote.vote.epoch(),
+            Self::Vote2(vote) => vote.epoch(),
+            Self::Certificate1(certificate, _) => certificate.epoch(),
+            Self::Certificate2(certificate, _) => certificate.epoch(),
+            Self::TimeoutVote(msg) => msg.vote.epoch(),
+            Self::TimeoutCertificate(certificate) => certificate.epoch(),
+            Self::EpochChange(epoch_change) => epoch_change.epoch(),
+            Self::VidShareFragment(fragment) => fragment.data.epoch,
+            Self::VidShareBroadcast(vid_share) => vid_share.epoch,
+            Self::HighQc(certificate) => certificate.epoch(),
+            Self::TimeoutVote3(msg) => Some(msg.epoch),
+            Self::TimeoutCertificate3(certificate) => certificate.epoch(),
+            Self::UpgradeProposal(proposal) => proposal.data.epoch(),
+            Self::UpgradeVote(vote) => vote.epoch(),
+            Self::ReVote(revote) => revote.epoch(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Hash, Eq)]
 #[serde(bound(deserialize = ""))]
 pub enum ProposalFetchMessage<T: NodeType> {
@@ -808,6 +834,23 @@ impl<T: NodeType, S> MessageType<T, S> {
             Self::ProposalFetch(r) => MessageType::ProposalFetch(r),
             Self::External(v) => MessageType::External(v),
             Self::PayloadFetch(r) => MessageType::PayloadFetch(r),
+        }
+    }
+}
+
+impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
+    /// The epoch the message names. `None` when it names none (transactions,
+    /// proposal fetch requests, payload fetch and external messages), or when it
+    /// is from before epochs existed.
+    fn epoch(&self) -> Option<EpochNumber> {
+        match self {
+            Self::Consensus(message) => message.epoch(),
+            Self::Block(BlockMessage::DedupManifest(manifest)) => Some(manifest.epoch),
+            Self::ProposalFetch(ProposalFetchMessage::Response(proposal)) => proposal.data.epoch(),
+            Self::Block(BlockMessage::Transactions(_))
+            | Self::ProposalFetch(ProposalFetchMessage::Request(_))
+            | Self::External(_)
+            | Self::PayloadFetch(_) => None,
         }
     }
 }

@@ -209,7 +209,13 @@ pub trait ChainConfigPersistence: Sized + Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use std::{cmp::max, collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
+    use std::{
+        cmp::max,
+        collections::{BTreeMap, BTreeSet},
+        marker::PhantomData,
+        sync::Arc,
+        time::Duration,
+    };
 
     use alloy::{
         network::EthereumWallet,
@@ -231,7 +237,10 @@ mod tests {
             EventConsumer, EventsPersistenceRead, MembershipPersistence, NullEventConsumer,
             PersistenceOptions, SequencerPersistence,
         },
-        v0_3::{AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, StakeTableEvent},
+        v0_3::{
+            AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, RewardAmount,
+            StakeTableEvent,
+        },
     };
     use futures::{StreamExt, TryStreamExt, future::join_all};
     use hotshot_contract_adapter::{
@@ -261,7 +270,11 @@ mod tests {
         simple_vote::{
             NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
         },
-        traits::{EncodeBytes, block_contents::BlockHeader, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            block_contents::BlockHeader,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::{
             avidm::{AvidMScheme, init_avidm_param},
@@ -296,6 +309,13 @@ mod tests {
         type Storage: Sync;
 
         async fn tmp_storage() -> Self::Storage;
+
+        /// Seed the historical eQC format without depending on a production writer.
+        async fn insert_legacy_eqc(
+            &self,
+            high_qc: &QuorumCertificate2<SeqTypes>,
+            next_epoch_qc: &NextEpochQuorumCertificate2<SeqTypes>,
+        ) -> anyhow::Result<()>;
         fn options(storage: &Self::Storage) -> impl PersistenceOptions<Persistence = Self>;
 
         async fn connect(storage: &Self::Storage) -> Self {
@@ -760,7 +780,7 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -832,8 +852,9 @@ mod tests {
             Some(vid_share3.clone())
         );
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
 
         let da_proposal_inner = DaProposal2::<SeqTypes> {
             encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1232,7 +1253,7 @@ mod tests {
         assert_eq!(initializer.high_qc().view_number, ViewNumber::new(9));
     }
 
-    /// `load_consensus_state` adopts the running high QC persisted via `update_high_qc2` over an
+    /// `load_consensus_state` adopts the running high QC persisted via `append_high_qc2` over an
     /// older eQC checkpoint.
     #[rstest_reuse::apply(persistence_types)]
     pub async fn test_load_consensus_state_prefers_running_high_qc_over_eqc<
@@ -1277,12 +1298,26 @@ mod tests {
         .await;
         eqc_high_qc.view_number = ViewNumber::new(5);
         storage
-            .store_eqc(eqc_high_qc.clone(), next_epoch_qc.clone())
+            .insert_legacy_eqc(&eqc_high_qc, &next_epoch_qc)
             .await
             .unwrap();
 
-        // A newer running high QC (view 9): recovery adopts it over the eQC checkpoint.
+        let storage = P::connect(&tmp).await;
+        assert_eq!(
+            storage.load_eqc().await,
+            Some((eqc_high_qc.clone(), next_epoch_qc))
+        );
         let epoch_height = 10;
+        let (initializer, _) = storage
+            .load_consensus_state(
+                NodeState::mock().with_epoch_height(epoch_height),
+                Upgrade::trivial(versions::EPOCH_REWARD_VERSION),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initializer.high_qc().view_number, ViewNumber::new(5));
+
+        // A newer running high QC (view 9): recovery adopts it over the eQC checkpoint.
         let mut running_high_qc = eqc_high_qc.clone();
         running_high_qc.view_number = ViewNumber::new(9);
         running_high_qc.data.block_number = Some(epoch_height);
@@ -1362,8 +1397,9 @@ mod tests {
             QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
                 .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1580,8 +1616,9 @@ mod tests {
             QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
                 .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -2061,17 +2098,21 @@ mod tests {
                 state_cert: None,
             },
         };
-        let quorum_proposal_signature =
-            BLSPubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                .expect("Failed to sign quorum proposal");
+        let quorum_proposal_signature = BLSPubKey::sign(
+            &privkey,
+            &bincode::serialize(&quorum_proposal).unwrap(),
+            SchemeId::Bls,
+        )
+        .expect("Failed to sign quorum proposal");
         let quorum_proposal = Proposal {
             data: quorum_proposal,
             signature: quorum_proposal_signature,
             _pd: Default::default(),
         };
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc,
@@ -2506,7 +2547,7 @@ mod tests {
         let l1_client = L1ClientOptions {
             stake_table_update_interval: Duration::from_secs(7),
             l1_retry_delay: Duration::from_millis(10),
-            l1_events_max_block_range: 10000,
+            l1_events_max_block_range: std::num::NonZeroU64::new(10000).unwrap(),
             ..Default::default()
         }
         .connect(vec![l1_url])
@@ -2770,6 +2811,81 @@ mod tests {
         );
         assert_eq!(None, iter.next());
 
+        Ok(())
+    }
+
+    /// Epochs with only a DRB result or an epoch root are not listed; those with a stake table are.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_stored_stake_epochs<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        assert!(storage.stored_stake_epochs().await?.is_empty());
+
+        let validator = AuthenticatedValidator::mock();
+        let mut stake = IndexMap::new();
+        stake.insert(validator.account, validator);
+
+        storage
+            .store_drb_result(EpochNumber::new(1), [1; 32])
+            .await?;
+        let instance_state = NodeState::mock();
+        let validated_state = hotshot_types::traits::ValidatedState::genesis(&instance_state).0;
+        let leaf: Leaf2 = Leaf::genesis(&validated_state, &instance_state, MOCK_UPGRADE.base)
+            .await
+            .into();
+        storage
+            .store_epoch_root(EpochNumber::new(9), leaf.block_header().clone())
+            .await?;
+        for epoch in [7, 3, 5] {
+            storage
+                .store_stake(EpochNumber::new(epoch), stake.clone(), None, None)
+                .await?;
+        }
+
+        let expected: BTreeSet<_> = [3, 5, 7].into_iter().map(EpochNumber::new).collect();
+        assert_eq!(storage.stored_stake_epochs().await?, expected);
+        Ok(())
+    }
+
+    /// A write without a block reward or stake table hash keeps the stored one; `Some` replaces it.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_block_reward_and_hash<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let validator = AuthenticatedValidator::mock();
+        let mut stake = IndexMap::new();
+        stake.insert(validator.account, validator);
+        let reward = RewardAmount::from(7u64);
+        let hash = Commitment::from_raw([7; 32]);
+        let epoch = EpochNumber::new(4);
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None)
+            .await?;
+        storage
+            .store_stake(epoch, stake.clone(), Some(reward), Some(hash))
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None)
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
+
+        let new_reward = RewardAmount::from(9u64);
+        let new_hash = Commitment::from_raw([9; 32]);
+        storage
+            .store_stake(epoch, stake.clone(), Some(new_reward), Some(new_hash))
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(new_reward), Some(new_hash)));
         Ok(())
     }
 
@@ -3165,7 +3281,7 @@ mod tests {
                 epoch: Some(EpochNumber::new(0)),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             },
-            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc).unwrap(),
+            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls).unwrap(),
             _pd: Default::default(),
         };
         let vid_commitment = vid_commitment(

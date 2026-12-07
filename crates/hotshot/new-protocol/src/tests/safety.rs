@@ -24,7 +24,10 @@ use hotshot_types::{
     message::Proposal,
     signature_key::BLSPubKey,
     stake_table::StakeTableEntries,
-    traits::{block_contents::BlockHeader, signature_key::SignatureKey},
+    traits::{
+        block_contents::BlockHeader,
+        signature_key::{SchemeId, SignatureKey},
+    },
     vote::{Certificate, HasViewNumber, Vote},
 };
 
@@ -160,7 +163,7 @@ async fn conflicting_quorums_cannot_both_reach_threshold() {
     let timeout_cert_5 = {
         let membership = mock_membership();
         let epoch_membership = membership
-            .membership_for_epoch(Some(EpochNumber::genesis()))
+            .membership_for_epoch(EpochNumber::genesis())
             .expect("genesis membership");
         build_timeout_cert_signed_by(
             ViewNumber::new(5),
@@ -205,6 +208,7 @@ async fn conflicting_quorums_cannot_both_reach_threshold() {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &test_data.views[5].leader_private_key,
             proposal_commitment(&forked).as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign the competing proposal");
         Proposal::new(forked, signature)
@@ -353,7 +357,7 @@ async fn conflicting_quorums_cannot_both_reach_threshold() {
 
     let membership = mock_membership();
     let epoch_membership = membership
-        .membership_for_epoch(Some(EpochNumber::genesis()))
+        .membership_for_epoch(EpochNumber::genesis())
         .expect("genesis membership");
     let entries = StakeTableEntries::from_iter(epoch_membership.stake_table()).0;
     let threshold = epoch_membership.success_threshold();

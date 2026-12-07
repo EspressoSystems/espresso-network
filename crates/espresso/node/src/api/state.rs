@@ -1825,7 +1825,7 @@ where
         epoch: u64,
     ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
         let ds = &*self.data_source;
-        ds.get_stake_table(Some(hotshot_types::data::EpochNumber::new(epoch)))
+        ds.get_stake_table(hotshot_types::data::EpochNumber::new(epoch))
             .await
     }
 
@@ -1839,7 +1839,7 @@ where
         epoch: u64,
     ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
         let ds = &*self.data_source;
-        ds.get_da_stake_table(Some(hotshot_types::data::EpochNumber::new(epoch)))
+        ds.get_da_stake_table(hotshot_types::data::EpochNumber::new(epoch))
             .await
     }
 
@@ -5393,12 +5393,12 @@ mod tests {
                 TimeoutCertificate2, UpgradeCertificate, ViewSyncFinalizeCertificate2,
             },
             simple_vote::{TimeoutData2, UpgradeProposalData, ViewSyncFinalizeData2, Vote2Data},
-            traits::signature_key::SignatureKey as _,
+            traits::signature_key::{SchemeId, SignatureKey as _},
         };
         use proto::view_change_evidence2::Evidence;
 
         let (_, private_key) = PubKey::generated_from_seed_indexed([7; 32], 0);
-        let signature = PubKey::sign(&private_key, b"vote").unwrap();
+        let signature = PubKey::sign(&private_key, b"vote", SchemeId::Bls).unwrap();
         let mut signers = bitvec::vec::BitVec::<usize, bitvec::order::Lsb0>::repeat(false, 4);
         signers.set(1, true);
         signers.set(3, true);

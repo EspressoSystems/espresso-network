@@ -29,14 +29,10 @@ use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
 use futures::future::Future;
+use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_types::{
     data::VidShare,
-    traits::{
-        EncodeBytes,
-        block_contents::BlockHeader,
-        metrics::{Counter, Gauge, Histogram, Metrics},
-        node_implementation::NodeType,
-    },
+    traits::{EncodeBytes, block_contents::BlockHeader, node_implementation::NodeType},
 };
 use itertools::Itertools;
 use jf_merkle_tree_compat::prelude::MerkleProof;
@@ -517,8 +513,14 @@ impl Transaction<Prune> {
     /// and re-evaluates with a fresh snapshot after the insert commits. If the payload was
     /// already deleted, the inserting SERIALIZABLE transaction gets a serialization error
     /// and retries, recreating the payload.
+    ///
+    /// Deletes at most `cert2_limit` cert2s at or below `height`, the lowest first.
     #[instrument(skip(self))]
-    pub(super) async fn delete_batch(&mut self, height: u64) -> anyhow::Result<()> {
+    pub(super) async fn delete_batch(
+        &mut self,
+        height: u64,
+        cert2_limit: u64,
+    ) -> anyhow::Result<()> {
         let res = query("DELETE FROM transactions WHERE block_height <= $1")
             .bind(height as i64)
             .execute(self.as_mut())
@@ -532,6 +534,8 @@ impl Transaction<Prune> {
             .await
             .context("deleting leaf2")?;
         tracing::debug!(rows_affected = res.rows_affected(), "pruned leaf2");
+
+        self.delete_cert2s(height, cert2_limit).await?;
 
         let res = query("DELETE FROM header WHERE height <= $1")
             .bind(height as i64)
@@ -578,6 +582,27 @@ impl Transaction<Prune> {
             "garbage collected VID common"
         );
 
+        Ok(())
+    }
+
+    /// Delete the lowest `limit` cert2s at or below `height`.
+    ///
+    /// Every reader of a cert2 needs the leaf at its height too, so cert2s are pruned with the
+    /// leaves. The limit keeps a batch small on a node that has a backlog of cert2s from versions
+    /// that did not prune them.
+    async fn delete_cert2s(&mut self, height: u64, limit: u64) -> anyhow::Result<()> {
+        // Neither backend has a portable `DELETE ... LIMIT`.
+        let res = query(
+            "DELETE FROM cert2 WHERE height IN (
+                SELECT height FROM cert2 WHERE height <= $1 ORDER BY height LIMIT $2
+             )",
+        )
+        .bind(height as i64)
+        .bind(limit as i64)
+        .execute(self.as_mut())
+        .await
+        .context("deleting cert2")?;
+        tracing::debug!(rows_affected = res.rows_affected(), "pruned cert2");
         Ok(())
     }
 

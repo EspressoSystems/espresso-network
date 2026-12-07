@@ -20,7 +20,9 @@ use hotshot_types::{
 };
 
 use super::common::utils::{build_cert1, mock_membership};
-use crate::{helpers::test_timeout_epoch_lock, message::Certificate1};
+use crate::{
+    helpers::test_timeout_epoch_lock, message::Certificate1, tests::common::signing::test_signer,
+};
 
 const VIEW: u64 = 10;
 
@@ -135,7 +137,7 @@ impl Setup {
     async fn new() -> Self {
         let epoch = EpochNumber::genesis();
         let membership = mock_membership()
-            .membership_for_epoch(Some(epoch))
+            .membership_for_epoch(epoch)
             .expect("the genesis epoch resolves");
         let stake_table = StakeTableEntries::<TestTypes>::from_iter(membership.stake_table()).0;
         Self {
@@ -168,7 +170,7 @@ impl Setup {
 
     /// A `Certificate1` at `view` over a block of its own.
     fn cert1(&self, view: u64) -> Certificate1<TestTypes> {
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let leaf = RawCommitmentBuilder::new("leaf").u64(view).finalize();
         build_cert1(
             leaf,
@@ -176,7 +178,6 @@ impl Setup {
             view,
             &self.membership,
             ViewNumber::new(view),
-            &public_key,
             &private_key,
         )
     }
@@ -206,8 +207,7 @@ impl Setup {
                 let vote = SimpleVote::create_signed_vote(
                     data.clone(),
                     ViewNumber::new(VIEW),
-                    &key,
-                    &private_key,
+                    &test_signer(&private_key),
                     &upgrade_lock,
                 )
                 .expect("sign timeout vote");

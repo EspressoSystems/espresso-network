@@ -849,13 +849,13 @@ where
 }
 
 /// An aggregate signature and who signed it.
-fn qc_signatures(
-    (signature, signers): &<PubKey as SignatureKey>::QcType,
-) -> proto::QuorumSignatures {
+fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatures {
+    // `SignatureKey` has no accessor for the aggregate, which only a scheme that aggregates has.
+    let (signature, _) = qc;
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
     proto::QuorumSignatures {
         signature: signature.to_string(),
-        signers: signers.iter().by_vals().collect(),
+        signers: PubKey::signer_bits(qc).iter().by_vals().collect(),
     }
 }
 
@@ -1144,9 +1144,11 @@ impl From<&FinalityProof> for proto::FinalityProof {
             FinalityProof::HotStuff2 {
                 committing_qc,
                 deciding_qc,
+                deciding_leaf,
             } => Proof::HotStuff2(proto::HotStuff2Finality {
                 committing_qc: Some(committing_qc.as_ref().into()),
                 deciding_qc: Some(deciding_qc.as_ref().into()),
+                deciding_leaf: Some(deciding_leaf.as_ref().into()),
             }),
             FinalityProof::NewProtocol { cert2, leaf_qc } => {
                 Proof::NewProtocol(proto::NewProtocolFinality {
@@ -1158,10 +1160,14 @@ impl From<&FinalityProof> for proto::FinalityProof {
                 precommit_qc,
                 committing_qc,
                 deciding_qc,
+                committing_leaf,
+                deciding_leaf,
             } => Proof::HotStuff(proto::HotStuffFinality {
                 precommit_qc: Some(precommit_qc.as_ref().into()),
                 committing_qc: Some(committing_qc.as_ref().into()),
                 deciding_qc: Some(deciding_qc.as_ref().into()),
+                committing_leaf: Some(committing_leaf.as_ref().into()),
+                deciding_leaf: Some(deciding_leaf.as_ref().into()),
             }),
         };
         proto::FinalityProof { proof: Some(arm) }

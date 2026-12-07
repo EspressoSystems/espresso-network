@@ -24,8 +24,8 @@ use clap::Parser;
 use derive_more::Deref;
 use espresso_utils::redact::redact_urls;
 #[cfg(feature = "node")]
-use hotshot_types::traits::metrics::{Counter, Gauge};
-use hotshot_types::traits::metrics::{Metrics, NoMetrics};
+use hotshot_metrics::{Counter, Gauge};
+use hotshot_metrics::{Metrics, NoMetrics};
 #[cfg(feature = "node")]
 use lru::LruCache;
 #[cfg(feature = "node")]
@@ -160,7 +160,7 @@ pub struct L1ClientOptions {
         env = "ESPRESSO_L1_EVENTS_MAX_BLOCK_RANGE",
         default_value = "10000"
     )]
-    pub l1_events_max_block_range: u64,
+    pub l1_events_max_block_range: NonZeroU64,
 
     /// Maximum time to wait for new heads before considering a stream invalid and reconnecting.
     #[clap(

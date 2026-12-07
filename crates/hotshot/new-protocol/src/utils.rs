@@ -1,12 +1,11 @@
 use anyhow::{anyhow, ensure};
 use committable::Committable;
 use hotshot_types::{
-    data::{EpochNumber, Leaf2, ViewNumber},
+    data::{Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     stake_table::StakeTableEntries,
     traits::node_implementation::NodeType,
-    utils::{epoch_from_block_number, is_last_block},
     vote::{Certificate, HasViewNumber},
 };
 
@@ -58,13 +57,13 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     );
     ensure!(
         cert2.view_number() == newest.view_number()
-            || is_last_block(newest.height(), *coordinator.epoch_height()),
+            || coordinator
+                .epoch_length()
+                .position(newest.height())
+                .is_last(),
         "cert2 view is after the newest leaf's, which is not the last block of its epoch"
     );
-    let epoch = EpochNumber::new(epoch_from_block_number(
-        cert2.data.block_number,
-        *coordinator.epoch_height(),
-    ));
+    let epoch = coordinator.epoch_length().epoch_of(cert2.data.block_number);
     ensure!(
         cert2.data.epoch == epoch,
         "cert2 epoch {} does not match epoch {epoch} derived from its block number {}",
@@ -73,7 +72,7 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     );
 
     let membership = coordinator
-        .stake_table_for_epoch(Some(epoch))
+        .stake_table_for_epoch(epoch)
         .map_err(|err| anyhow!("no stake table available for epoch {epoch}: {err:?}"))?;
     let entries = StakeTableEntries::<T>::from_iter(membership.stake_table()).0;
     cert2.is_valid_cert(&entries, membership.success_threshold(), upgrade_lock)?;
@@ -103,10 +102,7 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
             leaf.height().checked_add(1) == Some(current.height()),
             "leaf heights do not chain"
         );
-        let qc_epoch = EpochNumber::new(epoch_from_block_number(
-            leaf.height(),
-            *coordinator.epoch_height(),
-        ));
+        let qc_epoch = coordinator.epoch_length().epoch_of(leaf.height());
         ensure!(
             justify_qc.data().epoch == Some(qc_epoch),
             "justify QC claims epoch {:?} but certifies the leaf at height {} in epoch {qc_epoch}",
@@ -121,7 +117,7 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
             );
         }
         let membership = coordinator
-            .stake_table_for_epoch(Some(qc_epoch))
+            .stake_table_for_epoch(qc_epoch)
             .map_err(|err| anyhow!("no stake table available for epoch {qc_epoch}: {err:?}"))?;
         let entries = StakeTableEntries::<T>::from_iter(membership.stake_table()).0;
         justify_qc.is_valid_cert(&entries, membership.success_threshold(), upgrade_lock)?;
@@ -138,8 +134,9 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
 
 #[cfg(test)]
 mod test {
+    use std::collections::BTreeMap;
+
     use alloy::primitives::U256;
-    use bitvec::vec::BitVec;
     use committable::Commitment;
     use hotshot_example_types::{
         block_types::{TestBlockHeader, TestMetadata},
@@ -152,12 +149,12 @@ mod test {
     };
     use hotshot_types::{
         PeerConfig,
-        data::{QuorumProposal2, QuorumProposalWrapper, VidCommitment},
+        data::{EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment},
         signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData, Vote2Data},
         stake_table::{StakeTableEntry, supermajority_threshold},
-        traits::signature_key::SignatureKey,
+        traits::signature_key::{SchemeId, SignatureKey},
         utils::{BuilderCommitment, verify_leaf_chain},
     };
     use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, Upgrade};
@@ -206,7 +203,7 @@ mod test {
         membership.add_quorum_committee(EpochNumber::new(2), peers2.clone());
         EpochMembershipCoordinator::new(
             membership,
-            EPOCH_HEIGHT,
+            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
             &TestStorage::<TestTypes>::default(),
         )
     }
@@ -215,15 +212,12 @@ mod test {
         let entries: Vec<_> = peers.iter().map(|p| p.stake_table_entry.clone()).collect();
         let total: U256 = entries.iter().map(|e| e.stake_amount).sum();
         let pp = BLSPubKey::public_parameter(&entries, supermajority_threshold(total));
-        let sigs: Vec<_> = keys
+        let sigs: BTreeMap<_, _> = keys
             .iter()
-            .map(|key| BLSPubKey::sign(key, msg).unwrap())
+            .map(|key| BLSPubKey::sign(key, msg, SchemeId::Bls).unwrap())
+            .enumerate()
             .collect();
-        BLSPubKey::assemble(
-            &pp,
-            &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
-            &sigs,
-        )
+        BLSPubKey::assemble(&pp, &sigs).unwrap()
     }
 
     fn signed_qc(

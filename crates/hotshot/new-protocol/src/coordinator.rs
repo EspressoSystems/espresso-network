@@ -9,13 +9,19 @@ use std::{
 };
 
 use bon::{Builder, bon};
-use committable::Commitment;
+use committable::{Commitment, Committable};
+use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
-    data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, ViewChangeEvidence2, ViewNumber},
+    data::{
+        EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidCommitment2,
+        ViewChangeEvidence2, ViewNumber,
+    },
+    epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         OneHonestThreshold, SuccessThreshold, TimeoutCertificate2, TimeoutCertificate3,
         TimeoutEvidence, UpgradeCertificate2,
@@ -24,12 +30,10 @@ use hotshot_types::{
     traits::{
         BlockPayload,
         block_contents::BlockHeader,
-        metrics::Metrics,
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
     },
     upgrade_config::UpgradeConfig,
-    utils::{is_epoch_root, is_last_block},
     vote::{HasViewNumber, Vote},
 };
 use time::OffsetDateTime;
@@ -61,7 +65,7 @@ use crate::{
     },
     network::Cliquenet,
     outbox::Outbox,
-    proposal::{ProposalValidator, VidShareValidator},
+    proposal::{MalformedProposal, ProposalValidator, VidShareValidator, well_formed},
     serve::Server,
     state::{HeaderRequest, StateEntry, StateManager, StateManagerOutput},
     storage::{NewProtocolStorage, Storage},
@@ -137,8 +141,7 @@ pub struct Coordinator<T: NodeType, S> {
     outbox: Outbox<ConsensusOutput<T>>,
     /// Forwards external messages on arrival, independent of consensus inputs.
     external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
-    public_key: T::SignatureKey,
-    #[builder(default = KeyPrefix::from(&public_key))]
+    #[builder(default = KeyPrefix::from(consensus.public_key()))]
     node_id: KeyPrefix,
     timer: Timer,
     #[builder(skip)]
@@ -146,9 +149,9 @@ pub struct Coordinator<T: NodeType, S> {
     #[builder(skip)]
     /// Proposals asked for, with the view this node was in when it last asked.
     requested_missing_proposals: HashMap<ProposalFetchKey<T>, ViewNumber>,
-    #[builder(default = Fetcher::new(public_key.clone()))]
+    #[builder(default = Fetcher::new(consensus.signer().clone()))]
     fetcher: Fetcher<T>,
-    #[builder(default = Server::new(public_key.clone()))]
+    #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
     #[builder(skip)]
     da_payloads: BTreeMap<(ViewNumber, VidCommitment2), PendingDa<T>>,
@@ -188,7 +191,6 @@ where
         network: Cliquenet<T>,
         initializer: &HotShotInitializer<T>,
         upgrade_lock: UpgradeLock<T>,
-        public_key: T::SignatureKey,
         private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
@@ -209,22 +211,22 @@ where
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
     ) -> Self {
+        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
-            public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
             state_private_key,
             stake_table_capacity,
             upgrade_lock.clone(),
             initializer.anchor_leaf().clone(),
-            initializer.epoch_height(),
+            membership_coordinator.epoch_length(),
         );
         consensus.set_tracer(leader_tracer.clone());
 
         let anchor_leaf = initializer.anchor_leaf();
         let anchor_view = anchor_leaf.view_number();
         let anchor_epoch = anchor_leaf
-            .epoch(initializer.epoch_height())
+            .epoch(membership_coordinator.epoch_length().get())
             .unwrap_or(EpochNumber::genesis());
         let cert1 = initializer.high_qc().clone();
         let parent_proposal = message::Proposal {
@@ -290,17 +292,28 @@ where
                     _ => None,
                 });
         // Seed every persisted proposal before `seed_parent` so its authoritative anchor wins.
-        // They are kept signed, so this node can serve them to a peer fetching
-        // them, as one fetching an epoch's boundary block for a re-vote.
-        let saved_proposals = initializer
+        // Those a peer accepts are kept signed, so this node can serve them
+        // to a peer fetching them, as one fetching an epoch's boundary block
+        // for a re-vote. The others are restored but not served.
+        let (signed, unsigned): (Vec<_>, Vec<_>) = initializer
             .saved_proposals()
             .values()
-            .map(|p| SignedProposal {
-                data: message::Proposal::from(p.data.clone()),
-                signature: p.signature.clone(),
-                _pd: std::marker::PhantomData,
+            .map(|p| {
+                restored_proposal(
+                    p,
+                    anchor_cert2.as_ref(),
+                    membership_coordinator.epoch_length(),
+                )
+            })
+            .partition(|p| match servable(&membership_coordinator, p) {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(view = %p.data.view_number, %err, "not serving stored proposal");
+                    false
+                },
             });
-        consensus.seed_signed_proposals(saved_proposals);
+        consensus.seed_signed_proposals(signed);
+        consensus.seed_proposals(unsigned.into_iter().map(|p| p.data));
         // `seed_parent` sets the current epoch from the anchor proposal;
         // `resume_from_restart` positions the view so the node never
         // re-enters a view it may have voted or proposed in before it went
@@ -348,8 +361,7 @@ where
         let mut vid_disperser = VidDisperser::new(
             membership_coordinator.clone(),
             network.sender().clone(),
-            public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
         )
         .with_metrics(
             coordinator_metrics
@@ -404,15 +416,14 @@ where
             .upgrade_protocol(UpgradeProtocol::new(
                 upgrade_config,
                 lock.clone(),
-                public_key.clone(),
-                private_key.clone(),
+                signer.clone(),
             ))
             .cert_verifiers(CertVerifiers::new(
                 membership_coordinator.clone(),
                 lock.clone(),
             ))
             .epoch_manager(EpochManager::new(
-                initializer.epoch_height(),
+                membership_coordinator.epoch_length(),
                 membership_coordinator.clone(),
             ))
             .block_builder(
@@ -435,19 +446,18 @@ where
             )
             .proposal_validator(ProposalValidator::new(
                 membership_coordinator.clone(),
-                initializer.epoch_height(),
+                membership_coordinator.epoch_length(),
                 upgrade_lock.clone(),
                 genesis_qc.as_ref(),
             ))
             .share_validator(VidShareValidator::new(
                 membership_coordinator.clone(),
-                initializer.epoch_height(),
+                membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, private_key).with_metrics(metrics))
+            .storage(Storage::new(storage, signer).with_metrics(metrics))
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
-            .public_key(public_key)
             .maybe_metrics(coordinator_metrics)
             .participation(participation)
             .external_tx(external_tx)
@@ -493,7 +503,7 @@ where
             .push_back(ConsensusOutput::ViewChanged(next_view, epoch));
 
         if let Some(leader) = self.leader(next_view, epoch)
-            && leader == self.public_key
+            && leader == *self.consensus.signer().id(Some(epoch))
         {
             // No parent proposal when restarting past the anchor view: the
             // node cannot propose off the anchor for a later view; the
@@ -563,7 +573,7 @@ where
                         }
                         if let Some(m) = &self.metrics {
                             m.consensus.number_of_timeouts.add(1);
-                            if leader.as_ref() == Some(&self.public_key) {
+                            if leader.as_ref() == Some(self.consensus.signer().id(Some(epoch))) {
                                 m.consensus.number_of_timeouts_as_leader.add(1);
                             }
                         }
@@ -689,19 +699,15 @@ where
                         let manifest = block.manifest.clone();
                         // Retain the payload and persist it when consensus proposes this
                         // exact block (cf. SendProposal):
-                        if let VidCommitment::V2(commit) = block.payload_commitment {
-                            self.da_payloads.insert(
-                                (block.view, commit),
-                                PendingDa {
-                                    epoch: block.epoch,
-                                    payload: block.payload.payload.clone(),
-                                    metadata: block.payload.metadata.clone(),
-                                    hashes: manifest.hashes.clone(),
-                                },
-                            );
-                        } else {
-                            warn!(view = %block.view, "block payload commitment is not V2");
-                        }
+                        self.da_payloads.insert(
+                            (block.view, block.payload_commitment),
+                            PendingDa {
+                                epoch: block.epoch,
+                                payload: block.payload.payload.clone(),
+                                metadata: block.payload.metadata.clone(),
+                                hashes: manifest.hashes.clone(),
+                            },
+                        );
                         // We built this block; skip reconstructing it from our own loopback share.
                         self.vid_reconstructor.retire_view(block.view);
                         // A leader of several views builds a copy sent for a later one into this
@@ -722,11 +728,11 @@ where
                         }
                         // Held only now, as an error above drops the block: consensus asks to
                         // disperse every block it is given, and that request takes it back.
-                        if let VidCommitment::V2(commit) = block.payload_commitment
-                            && let Some(dispersal) = block.dispersal.take()
-                        {
-                            self.built_dispersals
-                                .insert((block.view, epoch, commit), dispersal);
+                        if let Some(dispersal) = block.dispersal.take() {
+                            self.built_dispersals.insert(
+                                (block.view, epoch, block.payload_commitment),
+                                dispersal,
+                            );
                         }
                         return Ok(block.into())
                     }
@@ -791,7 +797,7 @@ where
 
     fn on_payload_obtained(&mut self, out: ObtainedPayload<T>) -> ConsensusInput<T> {
         self.server
-            .retain(out.view, out.payload_commitment, &out.payload);
+            .retain(out.view, out.epoch, out.payload_commitment, &out.payload);
         self.payload_txn_bytes
             .insert(out.view, out.payload.txn_bytes());
         self.block_builder.on_block_reconstructed(
@@ -926,19 +932,14 @@ where
                 payload_commitment,
             } => {
                 debug!(%node, %view, "request missing payload");
-                if let Some((peer, message)) = self.fetcher.request(
+                if let Some((peer, request)) = self.fetcher.request(
                     view,
                     payload_commitment,
                     Retry::NewRound,
                     &self.consensus,
                     &self.membership_coordinator,
                 ) {
-                    self.unicast_in(
-                        self.slot_for(view),
-                        &peer,
-                        message.message_type,
-                        "payload request",
-                    )?;
+                    self.unicast_in(self.slot_for(view), &peer, request, "payload request")?;
                 }
             },
             ConsensusOutput::RequestBlockAndHeader(request) => {
@@ -957,7 +958,7 @@ where
             ConsensusOutput::PersistProposal(proposal) => {
                 let view = proposal.data.view_number;
                 debug!(%node, %view, "persist proposal");
-                self.storage.append_proposal(proposal.data.clone());
+                self.storage.append_proposal(proposal.clone());
                 // Two blocks can be built for one view. Here we know which one
                 // wins and we persist just that one:
                 if let VidCommitment::V2(commit) = proposal.data.block_header.payload_commitment() {
@@ -992,7 +993,7 @@ where
                 let view = proposal.data.view_number;
                 debug!(%node, %view, "proposal paired with vid share");
                 self.storage.append_vid(vid_share.clone());
-                self.storage.append_proposal(proposal.data.clone());
+                self.storage.append_proposal(proposal.clone());
                 // Same gate as the in-memory store in `Consensus::apply`: persisting
                 // unconditionally writes a `state_cert` row under a view the sender
                 // chose, which decide promotes into `finalized_state_cert` under the
@@ -1000,14 +1001,14 @@ where
                 // from on restart (highest epoch wins) and what `load_state_cert_by_epoch`
                 // serves.
                 if let Some(state_cert) =
-                    validated_state_cert(&proposal.data, *self.consensus.epoch_height)
+                    validated_state_cert(&proposal.data, self.consensus.epoch_length)
                 {
                     self.storage
                         .append_state_cert(state_cert.view_number(), state_cert.clone());
                 }
                 self.notify_vid_reconstructor(&proposal.data, PinnedBy::Leader);
-                self.vid_reconstructor
-                    .handle_vid_share(self.public_key.clone(), vid_share);
+                let me = self.consensus.signer().id(vid_share.target_epoch).clone();
+                self.vid_reconstructor.handle_vid_share(me, vid_share);
             },
             ConsensusOutput::SendProposal(proposal) => {
                 let view = proposal.data.view_number;
@@ -1198,9 +1199,10 @@ where
                     view,
                     crate::leader_trace::LeaderEvent::Cert1VMinus1BroadcastStart
                 );
+                let me = self.own_key(cert1.epoch()).clone();
                 let r = self.broadcast_in(
                     self.slot_for(view),
-                    ConsensusMessage::Certificate1(cert1, self.public_key.clone()),
+                    ConsensusMessage::Certificate1(cert1, me),
                     "broadcast certificate1",
                 );
                 crate::trace_leader_event!(
@@ -1218,9 +1220,10 @@ where
                     epoch = ?cert2.epoch().map(|e| *e),
                     "send certificate2"
                 );
+                let me = self.own_key(cert2.epoch()).clone();
                 self.broadcast_in(
                     self.slot_for(view),
-                    ConsensusMessage::Certificate2(cert2, self.public_key.clone()),
+                    ConsensusMessage::Certificate2(cert2, me),
                     "broadcast certificate2",
                 )?
             },
@@ -1258,7 +1261,8 @@ where
                     self.epoch_manager.request_drb_result(next_epoch);
                 }
 
-                if self.leader(view, epoch).as_ref() == Some(&self.public_key)
+                if self.leader(view, epoch).as_ref()
+                    == Some(self.consensus.signer().id(Some(epoch)))
                     && let Some(upgrade_proposal) = self.upgrade_protocol.maybe_propose(view, epoch)
                 {
                     self.broadcast_in(
@@ -1410,7 +1414,9 @@ where
                         warn!(%node, %sender, %view, "vid share fragment is too far ahead");
                         return None;
                     }
-                    if fragment.data.recipient_key != self.public_key {
+                    if fragment.data.recipient_key
+                        != *self.consensus.signer().id(fragment.data.target_epoch)
+                    {
                         warn!(
                             %node,
                             %sender,
@@ -1485,7 +1491,7 @@ where
                         warn!(%node, %sender, %view, "vote1 signing key != sender");
                         return None;
                     }
-                    if !vote1.vote.data.is_well_formed(*self.consensus.epoch_height) {
+                    if !vote1.vote.data.is_well_formed(self.consensus.epoch_length) {
                         warn!(%node, %sender, %view, "vote1 is not well formed");
                         return None;
                     }
@@ -1495,8 +1501,8 @@ where
                         crate::leader_trace::LeaderEvent::Vote1VMinus1Arrived
                     );
                     let bn = vote1.vote.data.block_number.unwrap_or(0);
-                    let epoch_height = *self.consensus.epoch_height;
-                    let is_epoch_root_vote = is_epoch_root(bn, epoch_height);
+                    let epoch_length = self.consensus.epoch_length;
+                    let is_epoch_root_vote = epoch_length.position(bn).is_root();
                     debug!(
                         %node, %sender, %view,
                         epoch_root = is_epoch_root_vote,
@@ -1547,7 +1553,7 @@ where
                         warn!(%node, %sender, %view, "vote2 signing key != sender");
                         return None;
                     }
-                    if !vote2.data.is_well_formed(*self.consensus.epoch_height) {
+                    if !vote2.data.is_well_formed(self.consensus.epoch_length) {
                         warn!(%node, %sender, %view, "vote2 is not well formed");
                         return None;
                     }
@@ -1642,7 +1648,7 @@ where
                         return None;
                     }
                     // Checked before the lock's epoch can start a catchup.
-                    if let Err(err) = revote.revote.well_formed(*self.consensus.epoch_height) {
+                    if let Err(err) = revote.revote.well_formed(self.consensus.epoch_length) {
                         warn!(%node, %sender, %view, %err, "malformed re-vote request");
                         return None;
                     }
@@ -1832,10 +1838,15 @@ where
             MessageType::PayloadFetch(PayloadFetchMessage::Req(request)) => {
                 let view = request.view_number();
                 debug!(%node, %sender, %view, "received payload fetch request");
+                let epoch = self
+                    .consensus
+                    .proposal_at(view)
+                    .map_or_else(|| self.consensus.current_epoch(), |p| p.epoch);
                 if let Err(err) = self.server.handle_request(
                     &request,
                     &message.sender,
                     self.consensus.current_view(),
+                    epoch,
                     self.network.sender(),
                 ) {
                     warn!(%node, %sender, %view, %err, "failed to send payload response");
@@ -1853,19 +1864,15 @@ where
                 );
                 for commit in refused {
                     if !self.consensus.is_reconstructed(view, commit)
-                        && let Some((peer, message)) = self.fetcher.request(
+                        && let Some((peer, request)) = self.fetcher.request(
                             view,
                             commit,
                             Retry::SameRound,
                             &self.consensus,
                             &self.membership_coordinator,
                         )
-                        && let Err(err) = self.unicast_in(
-                            self.slot_for(view),
-                            &peer,
-                            message.message_type,
-                            "payload request",
-                        )
+                        && let Err(err) =
+                            self.unicast_in(self.slot_for(view), &peer, request, "payload request")
                     {
                         warn!(%node, %sender, %view, %err, "failed to send payload request");
                     }
@@ -1931,10 +1938,7 @@ where
         message_type: impl Into<MessageType<T, Validated>>,
         ctx: &'static str,
     ) -> Result<(), CoordinatorError> {
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: message_type.into(),
-        };
+        let message = self.own_message(message_type.into());
         self.network
             .sender()
             .broadcast(slot, &message)
@@ -1948,14 +1952,26 @@ where
         message_type: impl Into<MessageType<T, Validated>>,
         ctx: &'static str,
     ) -> Result<(), CoordinatorError> {
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: message_type.into(),
-        };
+        let message = self.own_message(message_type.into());
         self.network
             .sender()
             .unicast(slot, recipient, &message)
             .map_err(|e| CoordinatorError::from(e).context(ctx))
+    }
+
+    /// `message_type` as a message from this node, sent under [`Self::own_key`].
+    fn own_message(&self, message_type: MessageType<T, Validated>) -> Message<T, Validated> {
+        Message {
+            sender: self.own_key(message_type.epoch()).clone(),
+            message_type,
+        }
+    }
+
+    /// This node's key in a message of `epoch`, or of the current epoch for a
+    /// message that names none.
+    fn own_key(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
+        let epoch = epoch.unwrap_or_else(|| self.consensus.current_epoch());
+        self.consensus.signer().id(Some(epoch))
     }
 
     /// Sends `forward` to the leaders of the `fanout` views from its own, each leader once with
@@ -2007,7 +2023,12 @@ where
     /// is the fallback when there is no proposal yet or its epoch's stake table is unknown.
     fn upcoming_leader(&mut self, view: ViewNumber, epoch: EpochNumber) -> Option<T::SignatureKey> {
         let expected = self.consensus.last_proposal_before(view).map(|p| {
-            if is_last_block(p.block_header.block_number(), *self.consensus.epoch_height) {
+            if self
+                .consensus
+                .epoch_length
+                .position(p.block_header.block_number())
+                .is_last()
+            {
                 p.epoch + 1
             } else {
                 p.epoch
@@ -2021,7 +2042,7 @@ where
     fn leader(&mut self, view: ViewNumber, epoch: EpochNumber) -> Option<T::SignatureKey> {
         let membership = self
             .membership_coordinator
-            .membership_for_epoch(Some(epoch))
+            .membership_for_epoch(epoch)
             .ok()?;
         membership.leader(view).ok()
     }
@@ -2107,10 +2128,7 @@ where
                 recipient,
                 respond,
             } => {
-                let message = Message {
-                    sender: self.public_key.clone(),
-                    message_type: MessageType::External(payload),
-                };
+                let message = self.own_message(MessageType::External(payload));
                 let result = self
                     .network
                     .sender()
@@ -2148,8 +2166,9 @@ where
         }
         let prev = self.view_started.replace((view, epoch, Instant::now()));
         let duration_as_leader = prev.and_then(|(prev_view, prev_epoch, entered)| {
-            (self.leader(prev_view, prev_epoch).as_ref() == Some(&self.public_key))
-                .then(|| entered.elapsed())
+            (self.leader(prev_view, prev_epoch).as_ref()
+                == Some(self.consensus.signer().id(Some(prev_epoch))))
+            .then(|| entered.elapsed())
         });
         let Some(m) = &self.metrics else { return };
         let consensus = &m.consensus;
@@ -2585,10 +2604,9 @@ where
         let Some(epoch_change) = self.consensus.epoch_change_ending(epoch) else {
             return;
         };
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: MessageType::Consensus(ConsensusMessage::EpochChange(epoch_change)),
-        };
+        let message = self.own_message(MessageType::Consensus(ConsensusMessage::EpochChange(
+            epoch_change,
+        )));
         if let Err(err) =
             self.network
                 .sender()
@@ -2627,6 +2645,79 @@ pub enum GcScope {
 pub(crate) fn is_epoch_admissible(epoch: EpochNumber, current: EpochNumber) -> bool {
     current.saturating_sub(EPOCH_CHANGE_LOOKBEHIND) <= *epoch
         && *epoch <= current.saturating_add(EPOCH_CHANGE_LOOKAHEAD)
+}
+
+/// A stored proposal as it was before it was stored, as far as it can be
+/// rebuilt.
+///
+/// The stored form has no field for `next_epoch_justify_qc`, the Cert2 of
+/// the block before that the first block of an epoch carries. `anchor_cert2`
+/// is that certificate when the anchor is that block. The leader signs the
+/// leaf commitment, which does not cover the field, so the proposal need not
+/// get back the very certificate it came with.
+fn restored_proposal<T: NodeType>(
+    stored: &SignedProposal<T, QuorumProposalWrapper<T>>,
+    anchor_cert2: Option<&Certificate2<T>>,
+    epoch_length: EpochLength,
+) -> SignedProposal<T, Proposal<T>> {
+    let mut data = Proposal::from(stored.data.clone());
+    data.next_epoch_justify_qc = anchor_cert2
+        .filter(|cert2| {
+            epoch_length.position(cert2.data.block_number).is_last()
+                && cert2.data.leaf_commit == data.justify_qc.data.leaf_commit
+        })
+        .cloned();
+    SignedProposal {
+        data,
+        signature: stored.signature.clone(),
+        _pd: std::marker::PhantomData,
+    }
+}
+
+/// Whether a peer fetching `proposal` accepts it, short of verifying its
+/// certificates: those were verified before it was stored.
+///
+/// A peer drops its request on the first answer, so one it refuses costs it
+/// the proposal until it asks again.
+fn servable<T: NodeType>(
+    membership: &EpochMembershipCoordinator<T>,
+    proposal: &SignedProposal<T, Proposal<T>>,
+) -> Result<(), Unservable> {
+    well_formed(&proposal.data, membership.epoch_length())?;
+    if !is_signed_by_leader(membership, proposal) {
+        return Err(Unservable::NotLeaderSigned);
+    }
+    Ok(())
+}
+
+/// Reason a stored proposal is not [served](servable) to peers.
+#[derive(Debug, thiserror::Error)]
+enum Unservable {
+    /// A first block of an epoch restored without `next_epoch_justify_qc`:
+    /// see [`restored_proposal`].
+    #[error(transparent)]
+    Malformed(#[from] MalformedProposal),
+
+    /// A row written before the leader's signature was stored, or one whose
+    /// leader is not known yet.
+    #[error("not signed by the leader of its view")]
+    NotLeaderSigned,
+}
+
+/// Whether `proposal` carries the signature of its view's leader, as a peer
+/// fetching it requires.
+///
+/// Also false while the leader of its epoch is not known: only a verified
+/// copy is served.
+fn is_signed_by_leader<T: NodeType>(
+    membership: &EpochMembershipCoordinator<T>,
+    proposal: &SignedProposal<T, Proposal<T>>,
+) -> bool {
+    let leader = membership
+        .leader_snapshot(proposal.data.epoch)
+        .and_then(|epoch| epoch.leader(proposal.data.view_number).ok());
+    let leaf: Leaf2<T> = proposal.data.clone().into();
+    leader.is_some_and(|leader| leader.validate(&proposal.signature, leaf.commit().as_ref()))
 }
 
 /// A payload built locally and awaiting DA persistence.
