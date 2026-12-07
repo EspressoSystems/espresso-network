@@ -106,7 +106,8 @@ impl ServiceRecord {
         private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
     ) -> Result<SignedServiceRecord<T>, <T::SignatureKey as SignatureKey>::SignError> {
         let record = self.encode();
-        let signature = T::SignatureKey::sign(private_key, &signed_bytes(&record))?;
+        let scheme = public_key.scheme();
+        let signature = T::SignatureKey::sign(private_key, &signed_bytes(&record), scheme)?;
         Ok(SignedServiceRecord {
             record,
             signer: public_key,
@@ -253,7 +254,7 @@ mod tests {
     /// Signs `bytes` as an encoded record, whatever they hold.
     fn sign_bytes(bytes: Vec<u8>) -> SignedServiceRecord<TestTypes> {
         let (public, private) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
-        let signature = BLSPubKey::sign(&private, &signed_bytes(&bytes)).unwrap();
+        let signature = BLSPubKey::sign(&private, &signed_bytes(&bytes), public.scheme()).unwrap();
         SignedServiceRecord {
             record: bytes.into(),
             signer: public,
