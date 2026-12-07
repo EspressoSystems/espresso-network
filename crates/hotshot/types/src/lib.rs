@@ -26,12 +26,12 @@ use vec1::Vec1;
 use crate::{addr::NetAddr, utils::bincode_opts};
 
 pub mod addr;
-pub mod bundle;
 pub mod consensus;
 pub mod constants;
 pub mod data;
 /// Holds the types and functions for DRB computation.
 pub mod drb;
+pub mod epoch;
 /// Epoch Membership wrappers
 pub mod epoch_membership;
 pub mod error;
@@ -48,8 +48,10 @@ pub mod network;
 pub mod qc;
 pub mod request_response;
 pub mod signature_key;
+pub mod signer;
 pub mod simple_certificate;
 pub mod simple_vote;
+pub mod slh_dsa;
 pub mod stake_table;
 pub mod traits;
 

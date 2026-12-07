@@ -79,6 +79,8 @@ use crate::{
     v0_5::{LeaderCounts, MAX_VALIDATORS},
 };
 
+mod consensus_signatures;
+
 type V1Serializer = vbs::Serializer<StaticVersion<0, 1>>;
 type V2Serializer = vbs::Serializer<StaticVersion<0, 2>>;
 type V3Serializer = vbs::Serializer<StaticVersion<0, 3>>;
