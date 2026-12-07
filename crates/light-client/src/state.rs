@@ -22,13 +22,12 @@ use hotshot_query_service_types::{
     node::BlockId,
 };
 use hotshot_types::{
-    data::{EpochNumber, vid_disperse::vid_total_weight_of_stakes},
+    data::{EpochNumber, VidCommitment, vid_disperse::vid_total_weight_of_stakes},
     stake_table::StakeTableEntry,
     utils::{epoch_from_block_number, root_block_in_epoch},
 };
 use serde::{Deserialize, Serialize};
 use vbs::version::{StaticVersionType, Version};
-use versions::EPOCH_VERSION;
 
 use crate::{
     client::Client,
@@ -949,14 +948,23 @@ where
         Ok(blocks)
     }
 
-    async fn vid_total_weight(&self, header: &Header) -> Result<usize> {
-        let epoch = (header.version() >= EPOCH_VERSION)
-            .then(|| EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height)));
-        let stake_table = match epoch {
-            Some(epoch) => self.quorum_for_epoch(epoch).await?,
-            None => Arc::clone(&self.genesis_stake_table),
+    /// The VID total weight a V1 namespace proof for `header` is verified under.
+    ///
+    /// [`None`] for blocks without a V1 payload commitment, whose proofs do not need it, so that
+    /// fetching them does not load the stake table.
+    async fn vid_total_weight(&self, header: &Header) -> Result<Option<usize>> {
+        let VidCommitment::V1(_) = header.payload_commitment() else {
+            return Ok(None);
         };
-        Ok(vid_total_weight_of_stakes(stake_table.stakes(), epoch))
+        let epoch = EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height));
+        let stake_table = self
+            .quorum_for_epoch(epoch)
+            .await
+            .context("loading the stake table to verify a V1 namespace proof")?;
+        Ok(Some(vid_total_weight_of_stakes(
+            stake_table.stakes(),
+            Some(epoch),
+        )))
     }
 
     /// Fetch and verify the stake table for the requested epoch.
@@ -1361,8 +1369,8 @@ mod test {
     use itertools::izip;
     use pretty_assertions::assert_eq;
     use versions::{
-        CANONICAL_STAKE_TABLE_ORDER_VERSION, DRB_AND_HEADER_UPGRADE_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        CANONICAL_STAKE_TABLE_ORDER_VERSION, DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION,
+        NEW_PROTOCOL_VERSION, Upgrade,
     };
 
     use super::*;
@@ -1387,7 +1395,11 @@ mod test {
         let header = client.leaf(height).await.header().clone();
         let payload = client.payload(height).await;
 
-        let vid_total_weight = lc.vid_total_weight(&header).await.unwrap();
+        let vid_total_weight = lc
+            .vid_total_weight(&header)
+            .await
+            .unwrap()
+            .expect("an epoch block before the new protocol has a V1 commitment");
         let common = VidCommon::V1(init_avidm_param(vid_total_weight).unwrap());
         PayloadProof::new(payload, common).verify(&header).unwrap();
     }

@@ -2015,7 +2015,7 @@ mod test {
                 .verify(
                     leaf.header(),
                     ns,
-                    client.vid_total_weight(leaf.height()).await,
+                    Some(client.vid_total_weight(leaf.height()).await),
                 )
                 .unwrap();
         }
@@ -2034,7 +2034,11 @@ mod test {
         assert_eq!(proofs.len(), 1);
         assert_eq!(
             proofs[0]
-                .verify(leaves[1].header(), ns, client.vid_total_weight(1).await)
+                .verify(
+                    leaves[1].header(),
+                    ns,
+                    Some(client.vid_total_weight(1).await)
+                )
                 .unwrap(),
             [tx]
         );
