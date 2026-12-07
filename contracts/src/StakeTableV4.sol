@@ -29,11 +29,11 @@ contract StakeTableV4 is StakeTableV3 {
 
     // === Constants ===
 
-    /// @notice Length of an SLH-DSA-SHA2-128s public key in bytes
+    /// @notice Length of an SLH-DSA-SHA2-128f public key in bytes
     uint256 public constant SLH_DSA_KEY_LENGTH = 32;
 
-    /// @notice Length of an SLH-DSA-SHA2-128s signature in bytes
-    uint256 public constant SLH_DSA_SIG_LENGTH = 7856;
+    /// @notice Length of an SLH-DSA-SHA2-128f signature in bytes
+    uint256 public constant SLH_DSA_SIG_LENGTH = 17_088;
 
     // === Events ===
 
