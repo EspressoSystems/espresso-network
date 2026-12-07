@@ -6,7 +6,7 @@ use ark_serialize::CanonicalSerialize;
 use espresso_types::{
     AccountQueryData, BuilderSignature, FeeAccount, FeeAccountProof, FeeInfo, FeeMerkleProof,
     Header, L1BlockInfo, NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction,
-    TxProof,
+    TxProof, ValidatorAccounts,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -337,6 +337,7 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                 p2p_addr: info.p2p_addr.unbracketed_string(),
                 x25519_key: info.x25519_key.to_string(),
             }),
+            account: None,
         }
     }
 }
@@ -349,11 +350,20 @@ impl From<PubKey> for proto::ConsensusPublicKey {
     }
 }
 
-impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
-    fn from(table: StakeTableWithEpochNumber<SeqTypes>) -> Self {
+impl From<(StakeTableWithEpochNumber<SeqTypes>, &ValidatorAccounts)> for proto::StakeTableResponse {
+    fn from((table, accounts): (StakeTableWithEpochNumber<SeqTypes>, &ValidatorAccounts)) -> Self {
         Self {
             epoch: table.epoch.map(|epoch| *epoch),
-            stake_table: table.stake_table.into_iter().map(Into::into).collect(),
+            stake_table: table
+                .stake_table
+                .into_iter()
+                .map(|peer| proto::PeerConfig {
+                    account: accounts
+                        .get(&peer.stake_table_entry.stake_key)
+                        .map(|account| format!("{account:#x}")),
+                    ..peer.into()
+                })
+                .collect(),
         }
     }
 }

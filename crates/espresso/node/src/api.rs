@@ -17,8 +17,8 @@ use async_once_cell::Lazy;
 use async_trait::async_trait;
 use committable::Commitment;
 use data_source::{
-    CatchupDataSource, RequestResponseDataSource, StakeTableDataSource, StateCertDataSource,
-    StateCertFetchingDataSource, SubmitDataSource,
+    CatchupDataSource, RequestResponseDataSource, StakeTableAccounts, StakeTableDataSource,
+    StateCertDataSource, StateCertFetchingDataSource, SubmitDataSource,
 };
 use derivative::Derivative;
 use espresso_api::{
@@ -31,7 +31,7 @@ use espresso_api::{
 };
 use espresso_types::{
     AccountQueryData, AuthenticatedValidatorMap, BlockMerkleTree, ChainId, FeeAccount,
-    FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction,
+    FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction, ValidatorAccounts,
     config::PublicNetworkConfig,
     retain_accounts,
     traits::{EventsPersistenceRead, MembershipPersistence},
@@ -196,16 +196,16 @@ impl<D: Send + Sync> SubmitDataSource for StorageState<D> {
 }
 
 impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table(epoch).await
     }
 
-    /// Get the stake table for the current epoch if not provided
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
+    /// Get the stake table for the current epoch, with its accounts
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table_current().await
     }
 
@@ -317,11 +317,11 @@ impl TokenDataSource<SeqTypes> for ApiState {
 }
 
 impl StakeTableDataSource<SeqTypes> for ApiState {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         let handle = self.consensus().await;
         let first_epoch = handle
             .membership_coordinator()
@@ -345,23 +345,36 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .await
             .stake_table_for_epoch(epoch)?;
 
-        Ok(mem.stake_table().cloned().collect())
+        // `mem` holds one snapshot of the epoch, so an eviction cannot separate the table from its
+        // accounts.
+        Ok(StakeTableAccounts {
+            table: StakeTableWithEpochNumber {
+                epoch: Some(epoch),
+                stake_table: mem.stake_table().cloned().collect(),
+            },
+            accounts: mem.snapshot().accounts().clone(),
+        })
     }
 
-    /// Get the stake table for the current epoch and return it along with the epoch number
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
-        let epoch = self.consensus().await.current_epoch().await;
-        let stake_table = match epoch {
-            Some(epoch) => self.get_stake_table(epoch).await?,
-            None => self
+    /// Get the stake table for the current epoch, with its accounts
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
+        let Some(epoch) = self.consensus().await.current_epoch().await else {
+            // Before the first epoch the stake table is the configured one.
+            let stake_table = self
                 .genesis_stake_tables()
                 .await
                 .stake_table()
                 .cloned()
-                .collect(),
+                .collect();
+            return Ok(StakeTableAccounts {
+                table: StakeTableWithEpochNumber {
+                    epoch: None,
+                    stake_table,
+                },
+                accounts: ValidatorAccounts::new(),
+            });
         };
-
-        Ok(StakeTableWithEpochNumber { epoch, stake_table })
+        self.get_stake_table(epoch).await
     }
 
     /// Get the DA stake table for a given epoch
@@ -9309,6 +9322,38 @@ mod test {
                     v1_delegators[&delegator.account].as_str().unwrap()
                 );
             }
+        }
+
+        // The stake table names the account of each validator, where the validator records are the
+        // only place v1 has it.
+        let account_of: HashMap<&str, &str> = v2_validators
+            .validators
+            .iter()
+            .map(|validator| {
+                let key = validator.stake_table_key.as_ref().unwrap();
+                (key.key.as_str(), validator.account.as_str())
+            })
+            .collect();
+        let v2_table: espresso_api::proto::StakeTableResponse = client
+            .get(&format!("v2/node/stake-table?epoch={epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v2 stake table");
+        assert_eq!(v2_table.stake_table.len(), account_of.len());
+        for peer in &v2_table.stake_table {
+            let entry = peer.stake_table_entry.as_ref().unwrap();
+            let key = entry.consensus_key.as_ref().unwrap().key.as_str();
+            assert_eq!(peer.account.as_deref(), Some(account_of[key]));
+        }
+        // The first epoch runs on the configured stake table, which names no account.
+        let v2_configured: espresso_api::proto::StakeTableResponse = client
+            .get("v2/node/stake-table?epoch=1")
+            .send()
+            .await
+            .expect("failed to get the v2 stake table of the first epoch");
+        assert!(!v2_configured.stake_table.is_empty());
+        for peer in &v2_configured.stake_table {
+            assert_eq!(peer.account, None);
         }
 
         let v1_page: serde_json::Value = client

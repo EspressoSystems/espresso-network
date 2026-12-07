@@ -11,7 +11,7 @@ use espresso_api::v1::{
 };
 use espresso_types::{
     Certificate2, FeeAccount, FeeAccountProof, FeeMerkleTree, Leaf2, NodeState, PubKey,
-    Transaction,
+    Transaction, ValidatorAccounts,
     config::PublicNetworkConfig,
     v0::traits::PersistenceOptions,
     v0_3::{
@@ -140,17 +140,26 @@ pub(crate) trait TokenDataSource<T: NodeType> {
     fn get_decided_header(&self) -> impl Send + Future<Output = espresso_types::Header>;
 }
 
+/// A stake table and the L1 account of each validator in it, by the key the table names it by.
+///
+/// Both come from one read of the epoch's membership, so the accounts are this table's. A
+/// configured table has none.
+pub(crate) struct StakeTableAccounts<T: NodeType> {
+    pub table: StakeTableWithEpochNumber<T>,
+    pub accounts: ValidatorAccounts,
+}
+
 pub(crate) trait StakeTableDataSource<T: NodeType> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
-    /// Get the stake table for the current epoch if not provided
+    /// Get the stake table for the current epoch, with its accounts
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
     /// Get the DA stake table for a given epoch
     fn get_da_stake_table(
@@ -466,14 +475,14 @@ where
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table(epoch).await }
     }
 
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table_current().await }
     }
