@@ -51,6 +51,7 @@ pub mod signature_key;
 pub mod signer;
 pub mod simple_certificate;
 pub mod simple_vote;
+pub mod slh_dsa;
 pub mod stake_table;
 pub mod traits;
 

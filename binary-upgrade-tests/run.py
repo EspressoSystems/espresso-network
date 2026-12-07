@@ -81,6 +81,9 @@ NOUPGRADE_SERVICES = (
     "wait-for-v4",
 )
 
+LCV3_UPGRADE_SERVICE = "deploy-lcv3-upgrade"
+LC_EPOCH_WAIT_SERVICE = "wait-for-lc-epoch-2"
+
 ESPRESSO_IMAGE_PREFIX = "ghcr.io/espressosystems/espresso-network/"
 
 REPO_ROOT = Path(
@@ -302,7 +305,10 @@ class Compose:
             "-f", str(PERSIST_OVERLAY),
         ]  # fmt: skip
         base_compose = (self.base_dir / "docker-compose.yaml").read_text()
-        if "wait-for-lc-epoch" not in base_compose:
+        if (
+            LCV3_UPGRADE_SERVICE in base_compose
+            and "wait-for-lc-epoch" not in base_compose
+        ):
             args += ["-f", str(LC_GATING_OVERLAY)]
         if "cdn-whitelist" in base_compose:
             args += ["-f", str(CDN_OPEN_OVERLAY)]
@@ -385,6 +391,16 @@ class Compose:
             check=False,
         )
         return result.stdout.strip() or None
+
+    def container_exit_code(self, service: str) -> int | None:
+        """Exit code of a stopped container, None while absent or not yet stopped."""
+        out = self.run(
+            "ps", "-a", "--format", "{{.State}} {{.ExitCode}}", service, capture=True
+        ).stdout.split()
+        if not out:
+            return None
+        state, code = out
+        return int(code) if state in ("exited", "dead") else None
 
     def dump_service_logs(self, service: str, tail: int = 1000) -> None:
         name = self.find_container(service)
@@ -850,7 +866,7 @@ def _boot_network(compose: Compose, config: Config) -> None:
     # `compose up -d` blocks on `depends_on: service_completed_successfully`,
     # but `deploy-lcv3-upgrade` retries forever and `prover-one-shot` has a
     # broken healthcheck, so a synchronous call would never return. Run in
-    # the background; the smoke test that follows verifies readiness end-to-end.
+    # the background; later steps wait for readiness.
     compose_up_log = compose.base_dir / "compose-up.log"
     with compose_up_log.open("wb") as f:
         subprocess.Popen(
@@ -861,6 +877,27 @@ def _boot_network(compose: Compose, config: Config) -> None:
             stderr=subprocess.STDOUT,
         )
     log.info(f"compose up -d running in background; log at {compose_up_log}")
+
+
+def _wait_lcv3_upgrade(compose: Compose, timeout: float = 600.0) -> None:
+    """UPGRADE_TAG provers only support LC contract V3; base composes that
+    upgrade the LC contract to V3 after boot must finish that before any roll."""
+    if LCV3_UPGRADE_SERVICE not in compose.services():
+        return
+    log.info(f"Waiting for {LCV3_UPGRADE_SERVICE} to complete")
+
+    def upgraded() -> bool:
+        code = compose.container_exit_code(LCV3_UPGRADE_SERVICE)
+        if code not in (None, 0):
+            raise RuntimeError(f"{LCV3_UPGRADE_SERVICE} exited with code {code}")
+        return code == 0
+
+    try:
+        poll_until(upgraded, LCV3_UPGRADE_SERVICE, timeout=timeout, interval=5.0)
+    except (TimeoutError, RuntimeError):
+        compose.dump_service_logs(LC_EPOCH_WAIT_SERVICE)
+        compose.dump_service_logs(LCV3_UPGRADE_SERVICE)
+        raise
 
 
 def _wait_safe_stop_position(ref: Node, timeout: float = 180.0) -> None:
@@ -1016,6 +1053,7 @@ def run_scenario(actions: list[Action], compose: Compose, config: Config) -> Non
     if any(isinstance(action, JoinNode) for action in actions):
         compose = compose.with_overlays(STAKE_NODE_5_OVERLAY)
     _boot_network(compose, config)
+    _wait_lcv3_upgrade(compose)
     for action in actions:
         _execute(action, compose, config)
 

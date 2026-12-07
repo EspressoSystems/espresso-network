@@ -59,16 +59,8 @@ pub async fn run(cfg: NodeConfig) -> Result<()> {
         .transpose()?
         .map(|tracer| Arc::new(tracer) as LeaderTracerHandle);
 
-    let coordinator = build_coordinator(
-        public_key,
-        private_key,
-        membership,
-        network,
-        client,
-        &cfg,
-        tracer,
-    )
-    .await;
+    let coordinator =
+        build_coordinator(private_key, membership, network, client, &cfg, tracer).await;
 
     run_instrumented(coordinator, &cfg).await
 }
@@ -128,7 +120,6 @@ async fn create_network(
 }
 
 async fn build_coordinator(
-    public_key: BLSPubKey,
     private_key: <BLSPubKey as SignatureKey>::PrivateKey,
     membership: EpochMembershipCoordinator<TestTypes>,
     network: Cliquenet<TestTypes>,
@@ -153,7 +144,6 @@ async fn build_coordinator(
 
     let mut consensus = Consensus::new(
         membership.clone(),
-        public_key,
         signer.clone(),
         state_private_key,
         cfg.total_nodes,
@@ -174,12 +164,8 @@ async fn build_coordinator(
 
     let epoch_manager = EpochManager::new(epoch_length, membership.clone());
 
-    let mut vid_disperser = VidDisperser::new(
-        membership.clone(),
-        network.sender().clone(),
-        public_key,
-        signer.clone(),
-    );
+    let mut vid_disperser =
+        VidDisperser::new(membership.clone(), network.sender().clone(), signer.clone());
     vid_disperser.set_tracer(tracer.clone());
 
     let mut vid_reconstructor = VidReconstructor::new();
@@ -244,7 +230,6 @@ async fn build_coordinator(
         .upgrade_protocol(UpgradeProtocol::new(
             UpgradeConfig::default(),
             upgrade_lock.clone(),
-            public_key,
             signer.clone(),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
@@ -263,7 +248,6 @@ async fn build_coordinator(
         .outbox(Outbox::new())
         .external_tx(mpsc::unbounded_channel().0)
         .timer(timer)
-        .public_key(public_key)
         .build();
 
     // Emit initial ViewChanged and (for the leader) RequestBlockAndHeader.

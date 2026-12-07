@@ -1321,7 +1321,6 @@ mod test {
     use std::collections::HashSet;
 
     use alloy::primitives::{Address, U256};
-    use bitvec::vec::BitVec;
     use committable::Commitment;
     use espresso_types::{
         NsIndex, PrivKey, RegisteredValidatorMap, StakeTableState, ValidatorSet,
@@ -1337,7 +1336,7 @@ mod test {
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData},
         stake_table::supermajority_threshold,
-        traits::signature_key::{SignatureKey, StateSignatureKey},
+        traits::signature_key::{SchemeId, SignatureKey, StateSignatureKey},
         utils::epoch_from_block_number,
         vote::Certificate as _,
         x25519,
@@ -2781,14 +2780,17 @@ mod test {
             &UpgradeLock::<SeqTypes>::new(Upgrade::trivial(DRB_AND_HEADER_UPGRADE_VERSION)),
         )
         .commit();
-        let signed = |e: &&StakeTableEntry<PubKey>| signers.contains(&e.stake_key);
-        let bits: BitVec = entries.iter().map(|e| signed(&e)).collect();
-        let signatures: Vec<_> = entries
+        let signatures: BTreeMap<_, _> = entries
             .iter()
-            .filter(signed)
-            .map(|e| PubKey::sign(&keys[&e.stake_key], commit.as_ref()).unwrap())
+            .enumerate()
+            .filter(|(_, e)| signers.contains(&e.stake_key))
+            .map(|(index, e)| {
+                let signature =
+                    PubKey::sign(&keys[&e.stake_key], commit.as_ref(), SchemeId::Bls).unwrap();
+                (index, signature)
+            })
             .collect();
-        let signature = PubKey::assemble(&pp, &bits, &signatures);
+        let signature = PubKey::assemble(&pp, &signatures).unwrap();
         QuorumCertificate2::create_signed_certificate(commit, data, signature, view)
     }
 

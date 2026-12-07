@@ -134,8 +134,9 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
 
 #[cfg(test)]
 mod test {
+    use std::collections::BTreeMap;
+
     use alloy::primitives::U256;
-    use bitvec::vec::BitVec;
     use committable::Commitment;
     use hotshot_example_types::{
         block_types::{TestBlockHeader, TestMetadata},
@@ -153,7 +154,7 @@ mod test {
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData, Vote2Data},
         stake_table::{StakeTableEntry, supermajority_threshold},
-        traits::signature_key::SignatureKey,
+        traits::signature_key::{SchemeId, SignatureKey},
         utils::{BuilderCommitment, verify_leaf_chain},
     };
     use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, Upgrade};
@@ -211,15 +212,12 @@ mod test {
         let entries: Vec<_> = peers.iter().map(|p| p.stake_table_entry.clone()).collect();
         let total: U256 = entries.iter().map(|e| e.stake_amount).sum();
         let pp = BLSPubKey::public_parameter(&entries, supermajority_threshold(total));
-        let sigs: Vec<_> = keys
+        let sigs: BTreeMap<_, _> = keys
             .iter()
-            .map(|key| BLSPubKey::sign(key, msg).unwrap())
+            .map(|key| BLSPubKey::sign(key, msg, SchemeId::Bls).unwrap())
+            .enumerate()
             .collect();
-        BLSPubKey::assemble(
-            &pp,
-            &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
-            &sigs,
-        )
+        BLSPubKey::assemble(&pp, &sigs).unwrap()
     }
 
     fn signed_qc(

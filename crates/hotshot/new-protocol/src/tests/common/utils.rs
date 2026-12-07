@@ -46,7 +46,8 @@ use hotshot_types::{
         block_contents::{BlockHeader, BuilderFee},
         election::Membership,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StakeTableEntryType,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
+            StakeTableEntryType,
         },
     },
     utils::BuilderCommitment,
@@ -142,6 +143,7 @@ impl TestView {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &self.leader_private_key,
             share.payload_commitment.as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign vid share commitment");
         vid_fragments(&share)
@@ -247,7 +249,6 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
             &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
@@ -303,7 +304,6 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
             &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
@@ -357,7 +357,6 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
             &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
@@ -406,7 +405,6 @@ impl TestView {
             self.view_number,
             epoch,
             None,
-            &pub_key,
             &test_signer(&priv_key),
             &test_timeout_epoch_lock(),
         )
@@ -433,7 +431,6 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
             &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
@@ -505,8 +502,7 @@ impl TestData {
                 let epoch_membership = membership
                     .membership_for_epoch(EpochNumber::genesis())
                     .unwrap();
-                let (leader_pk, leader_priv_key) =
-                    BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+                let (_, leader_priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
                 let cert = build_cert::<
                     TestTypes,
                     UpgradeProposalData,
@@ -516,7 +512,6 @@ impl TestData {
                     data.clone(),
                     &epoch_membership,
                     target_view,
-                    &leader_pk,
                     &leader_priv_key,
                     &test_upgrade_lock::<TestTypes>(),
                 );
@@ -642,9 +637,12 @@ impl TestData {
 
             // Re-sign the proposal when the leaf commitment changed due to patching.
 
-            let signature =
-                <BLSPubKey as SignatureKey>::sign(leader_private_key, leaf_commit.as_ref())
-                    .expect("Failed to sign patched leaf commitment");
+            let signature = <BLSPubKey as SignatureKey>::sign(
+                leader_private_key,
+                leaf_commit.as_ref(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign patched leaf commitment");
             let signed_proposal = SignedProposal {
                 data: proposal.clone(),
                 signature,
@@ -657,7 +655,6 @@ impl TestData {
                 block_number,
                 &epoch_membership,
                 view_number,
-                &leader_public_key,
                 leader_private_key,
             );
             let cert2 = build_cert2(
@@ -666,7 +663,6 @@ impl TestData {
                 block_number,
                 &epoch_membership,
                 view_number,
-                &leader_public_key,
                 leader_private_key,
             );
 
@@ -722,7 +718,6 @@ impl TestData {
                 epoch,
                 views.last().map(|v: &TestView| v.cert1.clone()),
                 &epoch_membership,
-                &leader_public_key,
                 leader_private_key,
             );
 
@@ -1308,7 +1303,7 @@ impl ConsensusHarness {
         lock: UpgradeLock<TestTypes>,
         membership: EpochMembershipCoordinator<TestTypes>,
     ) -> Self {
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
         let state_key_pair = hotshot_types::light_client::StateKeyPair::generate_from_seed_indexed(
             [0u8; 32], node_index,
         );
@@ -1324,7 +1319,6 @@ impl ConsensusHarness {
         .await;
         let consensus = Consensus::new(
             membership.clone(),
-            public_key,
             Signer::new(private_key, membership.clone()),
             state_private_key,
             STAKE_TABLE_CAPACITY,
@@ -1362,7 +1356,7 @@ impl ConsensusHarness {
         undecided_proposals: impl IntoIterator<Item = Proposal<TestTypes>>,
     ) -> Self {
         let epoch_height = 10;
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
         let state_private_key = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index)
             .sign_key_ref()
             .clone();
@@ -1373,7 +1367,6 @@ impl ConsensusHarness {
 
         let mut consensus = Consensus::new(
             membership.clone(),
-            public_key,
             Signer::new(private_key, membership.clone()),
             state_private_key,
             10,
@@ -1871,7 +1864,6 @@ pub(crate) fn build_cert1(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    public_key: &BLSPubKey,
     private_key: &BLSPrivKey,
 ) -> Certificate1<TestTypes> {
     let data = hotshot_types::simple_vote::QuorumData2 {
@@ -1888,7 +1880,6 @@ pub(crate) fn build_cert1(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     )
@@ -1900,7 +1891,6 @@ pub(crate) fn build_cert2(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    public_key: &BLSPubKey,
     private_key: &BLSPrivKey,
 ) -> Certificate2<TestTypes> {
     let data = Vote2Data {
@@ -1912,7 +1902,6 @@ pub(crate) fn build_cert2(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     )
@@ -1949,7 +1938,6 @@ where
     DATA: hotshot_types::simple_vote::Voteable<TestTypes> + 'static,
     CERT: hotshot_types::vote::Certificate<TestTypes, DATA, Voteable = DATA>,
 {
-    use bitvec::bitvec;
     use hotshot_types::{simple_vote::VersionedVoteData, stake_table::StakeTableEntries};
 
     let upgrade_lock = test_upgrade_lock::<TestTypes>();
@@ -1963,15 +1951,13 @@ where
     );
     let qc_pp = <BLSPubKey as SignatureKey>::public_parameter(&entries, threshold);
 
-    let mut signer_bits = bitvec![0; stake_table.len()];
-    let mut signatures = Vec::new();
-    for (node, signature) in shares {
-        signer_bits.set(*node as usize, true);
-        signatures.push(signature.clone());
-    }
+    let signatures: BTreeMap<_, _> = shares
+        .iter()
+        .map(|(node, signature)| (*node as usize, signature.clone()))
+        .collect();
 
-    let assembled =
-        <BLSPubKey as SignatureKey>::assemble(&qc_pp, signer_bits.as_bitslice(), &signatures[..]);
+    let assembled = <BLSPubKey as SignatureKey>::assemble(&qc_pp, &signatures)
+        .expect("the signers are members and reach the threshold");
     let vote_commitment = VersionedVoteData::new(data.clone(), view_number, &upgrade_lock)
         .expect("versioned vote data")
         .commit();
@@ -1989,11 +1975,10 @@ where
 {
     use hotshot_types::{simple_vote::SimpleVote, vote::Vote};
 
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node);
     let vote = SimpleVote::<TestTypes, DATA>::create_signed_vote(
         data,
         view_number,
-        &public_key,
         &test_signer(&private_key),
         &test_upgrade_lock::<TestTypes>(),
     )
@@ -2049,17 +2034,9 @@ pub(crate) fn build_timeout_cert(
     view_number: ViewNumber,
     epoch: EpochNumber,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    public_key: &BLSPubKey,
     private_key: &BLSPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
-    build_timeout_cert_with_lock(
-        view_number,
-        epoch,
-        None,
-        epoch_membership,
-        public_key,
-        private_key,
-    )
+    build_timeout_cert_with_lock(view_number, epoch, None, epoch_membership, private_key)
 }
 
 /// Build a timeout certificate for `view_number` in the form the version the
@@ -2071,7 +2048,6 @@ pub(crate) fn build_timeout_cert_with_lock(
     epoch: EpochNumber,
     lock: Option<Certificate1<TestTypes>>,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    public_key: &BLSPubKey,
     private_key: &BLSPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     if test_upgrade_lock::<TestTypes>().timeout_epoch_bound(view_number) {
@@ -2095,7 +2071,6 @@ pub(crate) fn build_timeout_cert_with_lock(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     ))
@@ -2217,7 +2192,6 @@ pub(crate) fn build_timeout_cert3_signed_by(
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data.clone(),
             view_number,
-            &key,
             &test_signer(&private_key),
             &upgrade_lock,
         )

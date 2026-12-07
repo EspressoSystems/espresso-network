@@ -86,10 +86,10 @@ async fn test_gc_does_not_abort_the_boundary_certificate() {
     let (mut storage, inner) = test_storage();
     let epoch = EpochNumber::genesis();
     let membership = mock_membership().membership_for_epoch(epoch).unwrap();
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let leaf = RawCommitmentBuilder::new("leaf").u64(9).finalize();
     let view = ViewNumber::new(10);
-    let cert = build_cert1(leaf, epoch, 9, &membership, view, &public_key, &private_key);
+    let cert = build_cert1(leaf, epoch, 9, &membership, view, &private_key);
 
     inner.should_return_err.store(true, Ordering::Relaxed);
     storage.append_boundary_qc2(cert.clone());

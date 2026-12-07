@@ -19,7 +19,6 @@ use std::{
     sync::Arc,
 };
 
-use bitvec::bitvec;
 use committable::{Commitment, Committable};
 use futures::future::BoxFuture;
 use hotshot_example_types::{
@@ -44,7 +43,7 @@ use hotshot_types::{
         BlockPayload,
         block_contents::BlockHeader,
         election::Membership,
-        signature_key::{SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     vote::{Certificate, Vote},
 };
@@ -404,16 +403,13 @@ impl World {
         let view = ViewNumber::new(view);
         let upgrade_lock = test_upgrade_lock::<TestTypes>();
         let entries = StakeTableEntries::<TestTypes>::from(C::stake_table(&membership)).0;
-        let signatures: Vec<_> = entries
+        let signatures: BTreeMap<_, _> = entries
             .iter()
             .map(|e| self.vote(data.clone(), view, &e.public_key(), &upgrade_lock))
+            .enumerate()
             .collect();
         let params = BLSPubKey::public_parameter(&entries, C::threshold(&membership));
-        let signature = BLSPubKey::assemble(
-            &params,
-            bitvec![1; entries.len()].as_bitslice(),
-            &signatures,
-        );
+        let signature = BLSPubKey::assemble(&params, &signatures).unwrap();
         let commitment = VersionedVoteData::new(data.clone(), view, &upgrade_lock)
             .expect("versioned vote data")
             .commit();
@@ -459,7 +455,7 @@ impl World {
         upgrade_lock: &UpgradeLock<TestTypes>,
     ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
         let private_key = self.keys.get(key).expect("every member is a test key");
-        SimpleVote::create_signed_vote(data, view, key, &test_signer(private_key), upgrade_lock)
+        SimpleVote::create_signed_vote(data, view, &test_signer(private_key), upgrade_lock)
             .expect("sign vote")
             .signature()
     }
@@ -571,8 +567,9 @@ impl World {
         };
         let leaf = Leaf2::from(proposal.clone());
         let (leader, leader_key) = self.leader(*committee_epoch, def.view);
-        let signature = <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref())
-            .expect("the leader signs the leaf");
+        let signature =
+            <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref(), SchemeId::Bls)
+                .expect("the leader signs the leaf");
         if epoch_length(self.epoch_height)
             .position(def.height)
             .is_root()

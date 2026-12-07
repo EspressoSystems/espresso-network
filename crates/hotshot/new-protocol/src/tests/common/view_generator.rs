@@ -16,7 +16,10 @@ use hotshot_types::{
     signature_key::{BLSPrivKey, BLSPubKey},
     simple_certificate::QuorumCertificate2,
     simple_vote::{QuorumData2, QuorumVote2},
-    traits::{BlockPayload, EncodeBytes, signature_key::SignatureKey},
+    traits::{
+        BlockPayload, EncodeBytes,
+        signature_key::{SchemeId, SignatureKey},
+    },
 };
 use rand::{Rng, thread_rng};
 use vbs::version::Version;
@@ -108,8 +111,7 @@ impl TestViewGenerator {
     async fn view_after(&self, last: &GeneratedView) -> GeneratedView {
         let view_number = last.view_number + 1;
         let membership = self.epoch_membership();
-        let (last_private_key, last_public_key) =
-            self.leader_key_pair(&membership, last.view_number);
+        let (last_private_key, _) = self.leader_key_pair(&membership, last.view_number);
         let justify_qc = build_cert::<
             TestTypes,
             QuorumData2<TestTypes>,
@@ -123,7 +125,6 @@ impl TestViewGenerator {
             },
             &membership,
             last.view_number,
-            &last_public_key,
             &last_private_key,
             &self.upgrade_lock,
         );
@@ -191,8 +192,9 @@ impl TestViewGenerator {
         };
         let mut leaf = Leaf2::from_quorum_proposal(&proposal);
         leaf.fill_block_payload_unchecked(payload);
-        let signature = <BLSPubKey as SignatureKey>::sign(&private_key, leaf.commit().as_ref())
-            .expect("Failed to sign leaf commitment");
+        let signature =
+            <BLSPubKey as SignatureKey>::sign(&private_key, leaf.commit().as_ref(), SchemeId::Bls)
+                .expect("Failed to sign leaf commitment");
 
         GeneratedView {
             quorum_proposal: Proposal {

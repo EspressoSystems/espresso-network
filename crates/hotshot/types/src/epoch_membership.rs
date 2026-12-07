@@ -27,7 +27,7 @@ use crate::{
         block_contents::BlockHeader,
         election::{Membership, MembershipSnapshot},
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
         storage::{
             LoadDrbProgressFn, Storage, StoreDrbProgressFn, StoreDrbResultFn, load_drb_progress_fn,
             store_drb_progress_fn, store_drb_result_fn,
@@ -474,7 +474,7 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
     }
 
     /// The membership for `epoch`, if its stake table is in memory.
-    fn epoch_membership(&self, epoch: EpochNumber) -> Option<EpochMembership<TYPES>> {
+    pub(crate) fn epoch_membership(&self, epoch: EpochNumber) -> Option<EpochMembership<TYPES>> {
         Some(self.membership_of(epoch, self.membership.snapshot(epoch)?))
     }
 
@@ -1066,4 +1066,31 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
     pub fn stake_table_hash(&self) -> Option<Commitment<SnapshotStakeTableHash<TYPES>>> {
         self.snapshot.stake_table_hash()
     }
+
+    /// The signature scheme of the keys in this epoch's quorum stake table.
+    /// Every consensus message of the epoch is signed with it.
+    ///
+    /// The DA committee is not read. It can come from another source than the
+    /// stake table (in the node, from its config or from genesis), and it must
+    /// hold keys of the same scheme for DA votes to verify.
+    pub fn signature_scheme(&self) -> SchemeId {
+        stake_table_scheme(self.stake_table())
+    }
+}
+
+/// The signature scheme of the keys in `stake_table`: that of its first key, as
+/// a stake table holds keys of one scheme. A stake table without keys reports
+/// BLS rather than fail a signer.
+pub(crate) fn stake_table_scheme<'a, TYPES: NodeType>(
+    stake_table: impl Iterator<Item = &'a PeerConfig<TYPES>>,
+) -> SchemeId {
+    let mut schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
+    let Some(first) = schemes.next() else {
+        return SchemeId::Bls;
+    };
+    debug_assert!(
+        schemes.all(|scheme| scheme == first),
+        "a stake table mixes signature schemes"
+    );
+    first
 }

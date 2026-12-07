@@ -19,7 +19,7 @@ use hotshot_types::{
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
     simple_certificate::TimeoutEvidence,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
 };
 use versions::TIMEOUT_EPOCH_VERSION;
@@ -280,6 +280,7 @@ fn rival(a: &TestView, node: &BLSPubKey) -> (ConsensusInput<TestTypes>, Consensu
     let signature = <BLSPubKey as SignatureKey>::sign(
         &a.leader_private_key,
         proposal_commitment(&rival).as_ref(),
+        SchemeId::Bls,
     )
     .expect("sign the rival");
     let mut share = a.vid_share_for(node);

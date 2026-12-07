@@ -4,8 +4,12 @@ use std::fmt;
 
 use crate::{
     data::EpochNumber,
-    epoch_membership::EpochMembershipCoordinator,
-    traits::{node_implementation::NodeType, signature_key::SignatureKey},
+    epoch_membership::{EpochMembershipCoordinator, stake_table_scheme},
+    traits::{
+        election::Membership,
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
+    },
 };
 
 /// A signature made with `T`'s consensus key.
@@ -16,14 +20,16 @@ pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignErr
 
 /// Holds this node's consensus private key and signs consensus messages with it.
 ///
-/// A message is signed for the epoch it belongs to. The signature scheme can then
-/// follow the keys of that epoch's stake table once more than one scheme exists.
+/// A message is signed with the scheme of the keys in its epoch's stake table,
+/// and the node's key for the message is its key of that scheme.
 #[derive(Clone)]
 pub struct Signer<T: NodeType> {
     private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
-    /// Where the stake table of a message's epoch is found. Nothing reads it
-    /// until the scheme follows that stake table.
-    #[allow(dead_code)]
+    /// The BLS public key of `private_key`, which every private key gives.
+    bls_key: T::SignatureKey,
+    /// The SLH-DSA public key of `private_key`, if it holds an SLH-DSA secret.
+    slh_dsa_key: Option<T::SignatureKey>,
+    /// Where the stake table of a message's epoch is found.
     memberships: EpochMembershipCoordinator<T>,
 }
 
@@ -33,25 +39,52 @@ impl<T: NodeType> Signer<T> {
         memberships: EpochMembershipCoordinator<T>,
     ) -> Self {
         Self {
+            bls_key: T::SignatureKey::from_private(&private_key),
+            slh_dsa_key: T::SignatureKey::from_private_for(&private_key, SchemeId::SlhDsa),
             private_key,
             memberships,
         }
     }
 
     /// Signs `data` for a message of `epoch`, or of no epoch (`None`) for a
-    /// message from before epochs existed.
+    /// message from before epochs existed, with the scheme of that epoch's
+    /// stake table.
     ///
     /// # Errors
-    /// If the key cannot sign `data`.
+    /// If the key cannot sign `data` with that scheme.
     pub fn sign(
         &self,
         epoch: Option<EpochNumber>,
         data: &[u8],
     ) -> Result<Signature<T>, SignError<T>> {
-        // Every epoch signs with the one scheme there is, so the epoch does not
-        // change the signature yet.
-        let _ = epoch;
-        T::SignatureKey::sign(&self.private_key, data)
+        T::SignatureKey::sign(&self.private_key, data, self.scheme(epoch))
+    }
+
+    /// This node's public key for a message of `epoch`, or of no epoch (`None`):
+    /// its key of the scheme of that epoch's stake table, or the BLS key when
+    /// the private key holds no secret of that scheme.
+    ///
+    /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
+    pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
+        match self.scheme(epoch) {
+            SchemeId::SlhDsa => self.slh_dsa_key.as_ref().unwrap_or(&self.bls_key),
+            SchemeId::Bls => &self.bls_key,
+        }
+    }
+
+    /// The scheme of the stake table of `epoch`, or of the genesis stake table
+    /// for no epoch. It reads memory only, so it never starts a catchup.
+    ///
+    /// An epoch whose stake table is not in memory signs with BLS, the scheme of
+    /// every key until a stake table can hold keys of another scheme.
+    fn scheme(&self, epoch: Option<EpochNumber>) -> SchemeId {
+        let Some(epoch) = epoch else {
+            let genesis = self.memberships.membership().genesis_stake_tables();
+            return stake_table_scheme(genesis.stake_table());
+        };
+        self.memberships
+            .epoch_membership(epoch)
+            .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
     }
 }
 

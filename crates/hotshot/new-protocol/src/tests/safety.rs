@@ -24,7 +24,10 @@ use hotshot_types::{
     message::Proposal,
     signature_key::BLSPubKey,
     stake_table::StakeTableEntries,
-    traits::{block_contents::BlockHeader, signature_key::SignatureKey},
+    traits::{
+        block_contents::BlockHeader,
+        signature_key::{SchemeId, SignatureKey},
+    },
     vote::{Certificate, HasViewNumber, Vote},
 };
 
@@ -205,6 +208,7 @@ async fn conflicting_quorums_cannot_both_reach_threshold() {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &test_data.views[5].leader_private_key,
             proposal_commitment(&forked).as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign the competing proposal");
         Proposal::new(forked, signature)

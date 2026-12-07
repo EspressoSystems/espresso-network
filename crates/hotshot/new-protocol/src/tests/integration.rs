@@ -12,7 +12,7 @@ use hotshot_types::{
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
     x25519::Keypair,
 };
@@ -531,8 +531,9 @@ fn view_one_proposal_on_forged_genesis_parent(
         .expect("view 1 has a leader");
     let keys = super::common::utils::key_map_with_num_nodes(10);
     let leaf: hotshot_types::data::Leaf2<TestTypes> = proposal.clone().into();
-    let signature = <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref())
-        .expect("sign the proposal");
+    let signature =
+        <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref(), SchemeId::Bls)
+            .expect("sign the proposal");
     Message {
         sender: leader,
         message_type: MessageType::Consensus(ConsensusMessage::Proposal(
@@ -1817,7 +1818,6 @@ async fn test_timeout_vote_evidence_overrides_distance_check() {
         timed_out.view_number,
         timed_out.epoch_number,
         &membership,
-        &timed_out.leader_public_key,
         &timed_out.leader_private_key,
     ));
     harness.message(test_data.views[31].timeout_vote_input(1, Some(tc)));
@@ -1847,7 +1847,6 @@ async fn test_timeout_vote_lock_serves_as_catchup_evidence() {
         timed_out.view_number,
         timed_out.epoch_number,
         Some(test_data.views[0].cert1.clone()),
-        &pub_key,
         &test_signer(&priv_key),
         &test_timeout_epoch_lock(),
     )
@@ -2153,7 +2152,6 @@ async fn test_malformed_certificate1_is_not_delivered() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2234,7 +2232,6 @@ async fn test_view_zero_certificate1_is_not_delivered() {
         WELL_FORMED_BLOCK,
         &membership,
         ViewNumber::new(1),
-        &signer.leader_public_key,
         &signer.leader_private_key,
     );
     harness.message(message(genuine, &signers.views[1].leader_public_key));
@@ -2260,7 +2257,6 @@ async fn test_malformed_certificate2_is_not_delivered() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2308,7 +2304,6 @@ async fn test_malformed_high_qc_moves_nothing() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2631,7 +2626,6 @@ async fn test_proposal_fetch_response_survives_view_change() {
     harness.add_peer(peer.key, peer.info.clone());
     let request = ProposalFetchRequest::new(
         view,
-        requester,
         &test_signer(&requester_private_key),
         EpochNumber::genesis(),
     )
