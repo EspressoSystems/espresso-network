@@ -48,15 +48,17 @@ impl<T: NodeType> std::fmt::Debug for Cliquenet<T> {
 /// External and proposal fetch messages are bound to their transport source: whatever key
 /// they name, `source_keys` holds every key the peer map has for the source. Every other
 /// message names a key the source holds, and `source_keys` is that key alone.
+///
+/// The coordinator trusts `source_keys` as the transport's word, so only this crate builds one.
 #[derive(Debug, Clone)]
 pub struct Inbound<T: NodeType> {
-    pub message: Message<T, Unchecked>,
-    pub source_keys: Vec<T::SignatureKey>,
+    pub(crate) message: Message<T, Unchecked>,
+    pub(crate) source_keys: Vec<T::SignatureKey>,
 }
 
 impl<T: NodeType> Inbound<T> {
     /// A message whose source is known only by the key it names.
-    pub fn named(message: Message<T, Unchecked>) -> Self {
+    pub(crate) fn named(message: Message<T, Unchecked>) -> Self {
         Self {
             source_keys: vec![message.sender.clone()],
             message,

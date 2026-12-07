@@ -57,7 +57,7 @@ use crate::{
     fetch::{Fetcher, Retry},
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     leader_trace::LeaderTracerHandle,
-    logging::KeyPrefix,
+    logging::{KeyPrefix, KeyPrefixes},
     message::{
         self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
         MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
@@ -1796,16 +1796,13 @@ where
             },
             MessageType::ProposalFetch(ProposalFetchMessage::Request(request)) => {
                 let view = request.view_number();
-                debug!(%node, %sender, %view, "recv proposal fetch request");
+                let source = KeyPrefixes(&source_keys);
+                debug!(%node, %source, %view, "recv proposal fetch request");
                 let requester = &request.payload.key;
                 if !source_keys.contains(requester) {
-                    let source: Vec<_> = source_keys
-                        .iter()
-                        .map(|k| KeyPrefix::from(k).to_string())
-                        .collect();
                     warn!(
                         %node,
-                        source = ?source,
+                        %source,
                         requester = %KeyPrefix::from(requester),
                         %view,
                         "ignoring proposal fetch request for a key its sender does not hold"
@@ -1843,7 +1840,8 @@ where
             },
             MessageType::ProposalFetch(ProposalFetchMessage::Response(proposal)) => {
                 debug!(
-                    %node, %sender,
+                    %node,
+                    source = %KeyPrefixes(&source_keys),
                     view = %proposal.data.view_number,
                     "recv proposal fetch response"
                 );
@@ -1896,7 +1894,12 @@ where
                 None
             },
             MessageType::External(data) => {
-                debug!(%node, %sender, bytes = data.len(), "recv external message");
+                debug!(
+                    %node,
+                    source = %KeyPrefixes(&source_keys),
+                    bytes = data.len(),
+                    "recv external message"
+                );
                 let _ = self.external_tx.send(OpaqueMessage { source_keys, data });
                 None
             },
