@@ -11,6 +11,13 @@ message BLSPublicKey {
   string key = 1;
 }
 
+// The key a validator signs consensus messages with. An epoch's validators all sign with keys of
+// one scheme
+message ConsensusPublicKey {
+  // TaggedBase64. The tag names the signature scheme, "BLS_VER_KEY~AAA..." for a BLS key
+  string key = 1;
+}
+
 message SchnorrPublicKey {
   // TaggedBase64, e.g. "SCHNORR_VER_KEY~AAA..."
   string key = 1;
@@ -29,6 +36,9 @@ message StakeTableEntry {
 
   // 0x-prefixed hex quantity, as v1 renders a U256
   string stake_amount = 2;
+
+  // The key the stake table names this validator by, of the scheme the table's epoch signs with
+  ConsensusPublicKey consensus_key = 3;
 }
 
 message PeerConfig {

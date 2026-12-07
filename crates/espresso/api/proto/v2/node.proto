@@ -348,6 +348,9 @@ message ParticipationEntry {
 
   // From 0 to 1; see the rpc for what it is a fraction of
   double participation = 2;
+
+  // The key the epoch's stake table names this validator by, of the scheme the epoch signs with
+  ConsensusPublicKey consensus_key = 3;
 }
 
 message GetProposalParticipationRequest {
