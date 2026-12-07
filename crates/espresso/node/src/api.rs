@@ -259,6 +259,10 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         self.as_ref().vote_participation(epoch).await
     }
 
+    async fn participation_accounts(&self, epoch: Option<EpochNumber>) -> HashMap<PubKey, Address> {
+        self.as_ref().participation_accounts(epoch).await
+    }
+
     async fn get_all_validators(
         &self,
         epoch: EpochNumber,
@@ -458,6 +462,21 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the vote participation for a given epoch.
     async fn vote_participation(&self, epoch: EpochNumber) -> HashMap<PubKey, f64> {
         self.consensus().await.vote_participation(epoch).await
+    }
+
+    async fn participation_accounts(&self, epoch: Option<EpochNumber>) -> HashMap<PubKey, Address> {
+        if let Some(epoch) = epoch {
+            return self.validator_accounts(epoch).await;
+        }
+        let Some(current) = self.consensus().await.current_epoch().await else {
+            return HashMap::new();
+        };
+        // Vote participation follows the decided blocks, so its current epoch is this one or the
+        // one before it. A key names the same account in both.
+        let previous = EpochNumber::new(current.saturating_sub(1));
+        let mut accounts = self.validator_accounts(previous).await;
+        accounts.extend(self.validator_accounts(current).await);
+        accounts
     }
 
     async fn get_all_validators(
@@ -9446,6 +9465,27 @@ mod test {
         for entry in &v2_proposals.participation {
             let key = &entry.key.as_ref().unwrap().key;
             assert_eq!(entry.participation, v1_proposals[key].as_f64().unwrap());
+            assert_eq!(entry.account.as_deref(), Some(account_of[key.as_str()]));
+        }
+
+        // An epoch has no vote participation until one of its views is decided.
+        let mut attempts = 0;
+        let v2_votes = loop {
+            let votes: espresso_api::proto::ParticipationResponse = client
+                .get(&format!("v2/node/participation/vote?epoch={epoch}"))
+                .send()
+                .await
+                .expect("failed to get v2 vote participation");
+            if !votes.participation.is_empty() {
+                break votes;
+            }
+            attempts += 1;
+            assert!(attempts < 30, "no vote participation in epoch {epoch}");
+            sleep(Duration::from_secs(1)).await;
+        };
+        for entry in &v2_votes.participation {
+            let key = entry.consensus_key.as_ref().unwrap().key.as_str();
+            assert_eq!(entry.account.as_deref(), Some(account_of[key]));
         }
 
         Ok(())

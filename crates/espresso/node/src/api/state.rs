@@ -2137,24 +2137,34 @@ where
         &self,
         request: tonic::Request<proto::GetProposalParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::proposal_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_proposal_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        let accounts = self
+            .data_source
+            .participation_accounts(epoch.map(EpochNumber::new))
+            .await;
+        Ok(tonic::Response::new((fractions, &accounts).into()))
     }
 
     async fn get_vote_participation(
         &self,
         request: tonic::Request<proto::GetVoteParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::vote_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_vote_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        let accounts = self
+            .data_source
+            .participation_accounts(epoch.map(EpochNumber::new))
+            .await;
+        Ok(tonic::Response::new((fractions, &accounts).into()))
     }
 }
 

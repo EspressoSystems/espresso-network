@@ -75,6 +75,56 @@ fn configured_peer_has_no_account() {
 }
 
 #[test]
+fn participation_names_the_account_of_each_validator_that_has_one() {
+    let (bls, unnamed, slh_dsa) = (bls_key(0), bls_key(1), slh_dsa_key(7));
+    let fractions = HashMap::from([(bls, 0.25), (unnamed, 0.5), (slh_dsa, 1.0)]);
+    let accounts = HashMap::from([
+        (bls, Address::repeat_byte(0xab)),
+        (slh_dsa, Address::repeat_byte(0xcd)),
+    ]);
+
+    let response = proto::ParticipationResponse::from((fractions, &accounts));
+
+    let account_of: HashMap<_, _> = response
+        .participation
+        .iter()
+        .map(|entry| {
+            let key = entry.consensus_key.as_ref().unwrap().key.clone();
+            (key, entry.account.as_deref())
+        })
+        .collect();
+    assert_eq!(
+        account_of,
+        HashMap::from([
+            (
+                bls.to_string(),
+                Some("0xabababababababababababababababababababab")
+            ),
+            (unnamed.to_string(), None),
+            (
+                slh_dsa.to_string(),
+                Some("0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+            ),
+        ])
+    );
+}
+
+#[test]
+fn account_is_a_new_json_field_of_a_participation_entry() {
+    let response = proto::ParticipationResponse::from((
+        HashMap::from([(bls_key(0), 0.5)]),
+        &HashMap::from([(bls_key(0), Address::repeat_byte(0xab))]),
+    ));
+
+    let json = serde_json::to_value(response).unwrap();
+
+    assert_eq!(
+        json["participation"][0]["account"],
+        json!("0xabababababababababababababababababababab")
+    );
+}
+
+#[test]
 fn stake_table_entry_names_a_bls_key_in_both_fields() {
     let key = bls_key(0);
 
@@ -104,7 +154,7 @@ fn participation_entries_name_the_consensus_key_in_both_fields() {
     let keys = [bls_key(0), bls_key(1), bls_key(2)];
     let fractions: HashMap<PubKey, f64> = keys.into_iter().zip([0.25, 0.5, 1.0]).collect();
 
-    let response = proto::ParticipationResponse::from(fractions.clone());
+    let response = proto::ParticipationResponse::from((fractions.clone(), &HashMap::new()));
 
     assert_eq!(response.participation.len(), keys.len());
     for entry in &response.participation {
@@ -128,12 +178,11 @@ fn consensus_key_is_a_new_json_field_beside_the_bls_typed_one() {
     let key = bls_key(0).to_string();
 
     let entry = serde_json::to_value(stake_table_entry(bls_key(0))).unwrap();
-    let participation =
-        serde_json::to_value(proto::ParticipationResponse::from(HashMap::from([(
-            bls_key(0),
-            0.5,
-        )])))
-        .unwrap();
+    let participation = serde_json::to_value(proto::ParticipationResponse::from((
+        HashMap::from([(bls_key(0), 0.5)]),
+        &HashMap::new(),
+    )))
+    .unwrap();
 
     assert_eq!(
         entry,

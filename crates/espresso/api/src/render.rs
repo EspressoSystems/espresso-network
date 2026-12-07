@@ -404,21 +404,22 @@ impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
     }
 }
 
-impl From<HashMap<PubKey, f64>> for proto::ParticipationResponse {
-    fn from(fractions: HashMap<PubKey, f64>) -> Self {
-        let mut entries: Vec<(String, f64)> = fractions
+impl From<(HashMap<PubKey, f64>, &Accounts)> for proto::ParticipationResponse {
+    fn from((fractions, accounts): (HashMap<PubKey, f64>, &Accounts)) -> Self {
+        let mut entries: Vec<(String, f64, Option<&Address>)> = fractions
             .into_iter()
-            .map(|(key, participation)| (key.to_string(), participation))
+            .map(|(key, participation)| (key.to_string(), participation, accounts.get(&key)))
             .collect();
         // v1 serves a map, so the order is undefined.
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         proto::ParticipationResponse {
             participation: entries
                 .into_iter()
-                .map(|(key, participation)| proto::ParticipationEntry {
+                .map(|(key, participation, account)| proto::ParticipationEntry {
                     key: Some(proto::BlsPublicKey { key: key.clone() }),
                     participation,
                     consensus_key: Some(proto::ConsensusPublicKey { key }),
+                    account: account.map(|account| format!("{account:#x}")),
                 })
                 .collect(),
         }

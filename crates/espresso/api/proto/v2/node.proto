@@ -351,6 +351,11 @@ message ParticipationEntry {
 
   // The key the epoch's stake table names this validator by, of the scheme the epoch signs with
   ConsensusPublicKey consensus_key = 3;
+
+  // The validator's L1 account, 0x-prefixed hex. It stays the same when the validator's consensus
+  // key changes, so follow a validator by it. Absent when this node has no L1 stake table that
+  // names the key
+  optional string account = 4;
 }
 
 message GetProposalParticipationRequest {

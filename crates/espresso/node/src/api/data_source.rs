@@ -197,6 +197,13 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
         epoch: EpochNumber,
     ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
+    /// The L1 account of each validator whose participation in `epoch` is reported, by the key the
+    /// participation names it by. `None` is the current participation.
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>>;
+
     fn get_all_validators(
         &self,
         epoch: EpochNumber,
@@ -549,6 +556,14 @@ where
     ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).vote_participation(epoch).await }
+    }
+
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>> {
+        let this = self.clone();
+        async move { (*this).participation_accounts(epoch).await }
     }
 
     fn get_all_validators(
