@@ -23,7 +23,7 @@ use espresso_api::{
     },
 };
 use espresso_types::{
-    NamespaceId, NamespaceProofQueryData, NsProof, SeqTypes,
+    NamespaceId, NamespaceProofQueryData, NsProof, PubKey, SeqTypes, ValidatorAccounts,
     v0_3::{RewardAccountV1, RewardAmount as InternalRewardAmount, RewardMerkleTreeV1},
     v0_4::{
         RewardAccountQueryDataV2 as InternalRewardAccountQueryData, RewardAccountV2,
@@ -2130,25 +2130,54 @@ where
         &self,
         request: tonic::Request<proto::GetProposalParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::proposal_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_proposal_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        Ok(tonic::Response::new(
+            participation_response(&*self.data_source, epoch, fractions).await,
+        ))
     }
 
     async fn get_vote_participation(
         &self,
         request: tonic::Request<proto::GetVoteParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::vote_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_vote_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        Ok(tonic::Response::new(
+            participation_response(&*self.data_source, epoch, fractions).await,
+        ))
     }
+}
+
+/// The participation `fractions` of `epoch`, the current one when absent, with the account of each
+/// validator.
+///
+/// The accounts of an epoch that has left memory are read from storage, so they are only looked up
+/// when there is a validator to name, and an epoch without participation costs no read.
+async fn participation_response<S>(
+    data_source: &S,
+    epoch: Option<u64>,
+    fractions: HashMap<PubKey, f64>,
+) -> proto::ParticipationResponse
+where
+    S: StakeTableDataSource<SeqTypes> + ?Sized,
+{
+    let accounts = if fractions.is_empty() {
+        ValidatorAccounts::new()
+    } else {
+        data_source
+            .participation_accounts(epoch.map(EpochNumber::new))
+            .await
+    };
+    (fractions, &accounts).into()
 }
 
 // These stay here rather than in the api crate's `render` for the same reason as the stake table
