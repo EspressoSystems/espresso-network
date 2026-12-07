@@ -328,6 +328,7 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                     key: peer.stake_table_entry.stake_key.to_string(),
                 }),
                 stake_amount: format!("{:#x}", peer.stake_table_entry.stake_amount),
+                consensus_key: Some(peer.stake_table_entry.stake_key.into()),
             }),
             state_ver_key: Some(proto::SchnorrPublicKey {
                 key: peer.state_ver_key.to_string(),
@@ -336,6 +337,14 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                 p2p_addr: info.p2p_addr.unbracketed_string(),
                 x25519_key: info.x25519_key.to_string(),
             }),
+        }
+    }
+}
+
+impl From<PubKey> for proto::ConsensusPublicKey {
+    fn from(key: PubKey) -> Self {
+        Self {
+            key: key.to_string(),
         }
     }
 }
@@ -396,8 +405,9 @@ impl From<HashMap<PubKey, f64>> for proto::ParticipationResponse {
             participation: entries
                 .into_iter()
                 .map(|(key, participation)| proto::ParticipationEntry {
-                    key: Some(proto::BlsPublicKey { key }),
+                    key: Some(proto::BlsPublicKey { key: key.clone() }),
                     participation,
+                    consensus_key: Some(proto::ConsensusPublicKey { key }),
                 })
                 .collect(),
         }

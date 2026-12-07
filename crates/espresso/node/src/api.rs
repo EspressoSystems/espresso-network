@@ -9967,6 +9967,10 @@ mod test {
                     v1_entry["stake_key"].as_str().unwrap()
                 );
                 assert_eq!(
+                    v2_entry.consensus_key.as_ref().unwrap().key,
+                    v1_entry["stake_key"].as_str().unwrap()
+                );
+                assert_eq!(
                     v2_entry.stake_amount,
                     v1_entry["stake_amount"].as_str().unwrap()
                 );
