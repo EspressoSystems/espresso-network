@@ -2076,7 +2076,9 @@ mod test {
     use hotshot_metrics::prometheus::PrometheusMetrics;
     use hotshot_query_service::testing::mocks::MOCK_UPGRADE;
     use hotshot_types::{
-        data::QuorumProposal2, simple_vote::Vote2Data, traits::signature_key::SignatureKey,
+        data::QuorumProposal2,
+        simple_vote::Vote2Data,
+        traits::signature_key::{SchemeId, SignatureKey},
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2225,7 +2227,7 @@ mod test {
         // Generate a couple of valid quorum proposals.
         let leaf = Leaf2::genesis(&Default::default(), &NodeState::mock(), MOCK_UPGRADE.base).await;
         let privkey = PubKey::generated_from_seed_indexed([0; 32], 1).1;
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut quorum_proposal = Proposal {
             data: QuorumProposalWrapper::<SeqTypes> {
                 proposal: QuorumProposal2::<SeqTypes> {
@@ -2309,7 +2311,7 @@ mod test {
             .await
             .into();
         let privkey = PubKey::generated_from_seed_indexed([0; 32], 1).1;
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let quorum_proposal = Proposal {
             data: QuorumProposalWrapper::<SeqTypes> {
                 proposal: QuorumProposal2::<SeqTypes> {

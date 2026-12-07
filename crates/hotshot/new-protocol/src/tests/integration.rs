@@ -12,7 +12,7 @@ use hotshot_types::{
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
     x25519::Keypair,
 };
@@ -39,14 +39,17 @@ use crate::{
     network::Cliquenet,
     outbox::Outbox,
     storage::ActionKind,
-    tests::common::assertions::{
-        any, count_matching, is_block_built, is_block_reconstructed, is_cert1, is_cert2,
-        is_drb_result, is_header_created, is_header_created_for_view, is_leaf_decided, is_proposal,
-        is_proposal_for_view, is_proposal_paired, is_request_block_and_header,
-        is_request_vid_disperse, is_send_cert1, is_send_epoch_change, is_send_timeout_cert,
-        is_send_timeout_vote, is_state_validated, is_timeout, is_timeout_cert,
-        is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed, is_vote1,
-        is_vote2, node_index_for_key,
+    tests::common::{
+        assertions::{
+            any, count_matching, is_block_built, is_block_reconstructed, is_cert1, is_cert2,
+            is_drb_result, is_header_created, is_header_created_for_view, is_leaf_decided,
+            is_proposal, is_proposal_for_view, is_proposal_paired, is_request_block_and_header,
+            is_request_vid_disperse, is_send_cert1, is_send_epoch_change, is_send_timeout_cert,
+            is_send_timeout_vote, is_state_validated, is_timeout, is_timeout_cert,
+            is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed,
+            is_vote1, is_vote2, node_index_for_key,
+        },
+        signing::test_signer,
     },
 };
 
@@ -528,8 +531,9 @@ fn view_one_proposal_on_forged_genesis_parent(
         .expect("view 1 has a leader");
     let keys = super::common::utils::key_map_with_num_nodes(10);
     let leaf: hotshot_types::data::Leaf2<TestTypes> = proposal.clone().into();
-    let signature = <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref())
-        .expect("sign the proposal");
+    let signature =
+        <BLSPubKey as SignatureKey>::sign(&keys[&leader], leaf.commit().as_ref(), SchemeId::Bls)
+            .expect("sign the proposal");
     Message {
         sender: leader,
         message_type: MessageType::Consensus(ConsensusMessage::Proposal(
@@ -1814,7 +1818,6 @@ async fn test_timeout_vote_evidence_overrides_distance_check() {
         timed_out.view_number,
         timed_out.epoch_number,
         &membership,
-        &timed_out.leader_public_key,
         &timed_out.leader_private_key,
     ));
     harness.message(test_data.views[31].timeout_vote_input(1, Some(tc)));
@@ -1844,8 +1847,7 @@ async fn test_timeout_vote_lock_serves_as_catchup_evidence() {
         timed_out.view_number,
         timed_out.epoch_number,
         Some(test_data.views[0].cert1.clone()),
-        &pub_key,
-        &priv_key,
+        &test_signer(&priv_key),
         &test_timeout_epoch_lock(),
     )
     .expect("sign the timeout vote");
@@ -2150,7 +2152,6 @@ async fn test_malformed_certificate1_is_not_delivered() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2231,7 +2232,6 @@ async fn test_view_zero_certificate1_is_not_delivered() {
         WELL_FORMED_BLOCK,
         &membership,
         ViewNumber::new(1),
-        &signer.leader_public_key,
         &signer.leader_private_key,
     );
     harness.message(message(genuine, &signers.views[1].leader_public_key));
@@ -2257,7 +2257,6 @@ async fn test_malformed_certificate2_is_not_delivered() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2305,7 +2304,6 @@ async fn test_malformed_high_qc_moves_nothing() {
             block,
             &membership,
             view,
-            &signer.leader_public_key,
             &signer.leader_private_key,
         )
     };
@@ -2626,7 +2624,12 @@ async fn test_proposal_fetch_response_survives_view_change() {
     let (requester, requester_private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
     let peer = late_member(&requester);
     harness.add_peer(peer.key, peer.info.clone());
-    let request = ProposalFetchRequest::new(view, requester, &requester_private_key).unwrap();
+    let request = ProposalFetchRequest::new(
+        view,
+        &test_signer(&requester_private_key),
+        EpochNumber::genesis(),
+    )
+    .unwrap();
     harness.message(Message::<TestTypes, Validated> {
         sender: requester,
         message_type: MessageType::ProposalFetch(ProposalFetchMessage::Request(request)),

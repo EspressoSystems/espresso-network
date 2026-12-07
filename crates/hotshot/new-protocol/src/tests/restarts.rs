@@ -16,7 +16,10 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
-    traits::{signature_key::SignatureKey, storage::Storage as _},
+    traits::{
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage as _,
+    },
     upgrade_config::UpgradeConfig,
     x25519::Keypair,
 };
@@ -229,7 +232,6 @@ async fn view_divergence_between_cohorts_recovers() {
                 ViewNumber::new(view),
                 EpochNumber::genesis(),
                 &epoch_membership,
-                &public_key,
                 &private_key,
             )
         })
@@ -438,7 +440,7 @@ async fn restarted_node_does_not_serve_a_proposal_its_leader_did_not_sign() {
     node.storage()
         .append_proposal_wrapper(&SignedProposal {
             data: QuorumProposalWrapper::from(view.proposal.data.clone()),
-            signature: BLSPubKey::sign(&node_private_key, &[]).unwrap(),
+            signature: BLSPubKey::sign(&node_private_key, &[], SchemeId::Bls).unwrap(),
             _pd: PhantomData,
         })
         .await
@@ -627,7 +629,6 @@ async fn restart_at(
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .public_key(public_key)
         .private_key(private_key)
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)

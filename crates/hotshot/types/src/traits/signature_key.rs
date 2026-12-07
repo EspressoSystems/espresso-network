@@ -10,6 +10,7 @@
 #![forbid(clippy::little_endian_bytes)]
 
 use std::{
+    collections::BTreeMap,
     fmt::{Debug, Display},
     hash::Hash,
 };
@@ -26,6 +27,18 @@ use crate::{
     data::VidCommitment,
     light_client::{CircuitField, LightClientState, StakeTableState, ToFieldsLightClientCompat},
 };
+
+/// The signature scheme of a consensus key.
+///
+/// A stake table holds keys of one scheme, and an epoch signs with the scheme of
+/// its stake table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SchemeId {
+    /// BLS over BN254.
+    Bls,
+    /// SLH-DSA (FIPS 205).
+    SlhDsa,
+}
 
 /// Type representing stake table entries in a `StakeTable`
 pub trait StakeTableEntryType<K> {
@@ -131,16 +144,24 @@ pub trait SignatureKey:
     /// Validate a signature
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool;
 
-    /// Produce a signature
+    /// The signature scheme this key verifies.
+    fn scheme(&self) -> SchemeId;
+
+    /// Sign `data` with the secret of `scheme` in `private_key`.
     /// # Errors
-    /// If unable to sign the data with the key
+    /// If `private_key` holds no secret of `scheme`, or cannot sign the data.
     fn sign(
         private_key: &Self::PrivateKey,
         data: &[u8],
+        scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
     /// Produce a public key from a private key
     fn from_private(private_key: &Self::PrivateKey) -> Self;
+
+    /// The public key of `scheme` for `private_key`, or `None` if the private key
+    /// holds no secret of that scheme.
+    fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self>;
     /// Serialize a public key to bytes
     fn to_bytes(&self) -> Vec<u8>;
     /// Deserialize a public key from bytes
@@ -195,12 +216,22 @@ pub trait SignatureKey:
     /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
-    /// assemble the signature from the partial signature and the indication of signers in `BitVec`
+    /// Assemble a certificate from `signatures`, each under its signer's index in the stake
+    /// table of `real_qc_pp`.
+    ///
+    /// A scheme that does not aggregate lists its signatures in index order, and a verifier
+    /// pairs each one with the key at its index. Taking them by index leaves no order for a
+    /// caller to get wrong.
+    ///
+    /// # Errors
+    /// Every implementation returns an error if an index is outside the stake table, or if the
+    /// stake of the signers is below the threshold of `real_qc_pp`. Signers that are not a
+    /// quorum on their own, as one group of a `TimeoutCertificate3` is, are assembled with
+    /// parameters built for a zero threshold.
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
-        signers: &BitSlice,
-        sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType;
+        signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
+    ) -> Result<Self::QcType, SignatureError>;
 
     /// generates the genesis public key. Meant to be dummy/filler
     #[must_use]

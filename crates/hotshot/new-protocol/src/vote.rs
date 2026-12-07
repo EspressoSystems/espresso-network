@@ -22,6 +22,7 @@ use std::{
 pub(crate) use accumulate::{Cert, CheckedAccumulator};
 use alloy::primitives::U256;
 use committable::Committable;
+use hotshot_contract_adapter::light_client::derive_signed_state_digest;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
@@ -195,10 +196,9 @@ impl<T: NodeType> Tally<T> for EpochRootTally<T> {
 
     fn new(m: EpochMembership<T>, l: UpgradeLock<T>) -> Self {
         Self {
-            quorum: CheckedAccumulator::new(m.clone(), l.clone()),
+            quorum: CheckedAccumulator::new(m.clone(), l),
             state: LightClientStateUpdateVoteAccumulator {
                 vote_outcomes: HashMap::new(),
-                upgrade_lock: l,
             },
             membership: m,
             quorum_cert: None,
@@ -229,9 +229,14 @@ impl<T: NodeType> Tally<T> for EpochRootTally<T> {
         // their signatures, by the accumulator, so the certificate does
         // not need to be validated again.
         if self.state_cert.is_none() {
-            self.state_cert = self
-                .state
-                .accumulate(&bls_key, &state_vote, &self.membership);
+            let signed_state_digest = derive_signed_state_digest(
+                &state_vote.light_client_state,
+                &state_vote.next_stake_table_state,
+                &state_vote.auth_root,
+            );
+            self.state_cert =
+                self.state
+                    .accumulate(&bls_key, &state_vote, signed_state_digest, &self.membership);
         }
 
         let (Some(q), Some(s)) = (&self.quorum_cert, &self.state_cert) else {
@@ -768,6 +773,9 @@ mod tests {
     use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
     use committable::Committable;
+    use hotshot_contract_adapter::light_client::{
+        derive_signed_state_digest, validate_light_client_state_update_certificate,
+    };
     use hotshot_example_types::{
         node_stake::{TestNodeStakes, gen_node_lists},
         node_types::TestTypes,
@@ -775,31 +783,41 @@ mod tests {
     use hotshot_types::{
         data::{EpochNumber, ViewNumber},
         epoch_membership::EpochMembership,
+        light_client::{CircuitField, LightClientState, StakeTableState, StateKeyPair},
         message::UpgradeLock,
-        signature_key::BLSPubKey,
+        signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::{
             Certificate1, SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3,
             TimeoutEvidence, UpgradeCertificate,
         },
         simple_vote::{
-            HasEpoch, LockView, QuorumData2, QuorumVote2, SimpleVote, TimeoutData2, TimeoutData3,
-            TimeoutVote2, UpgradeProposalData, VersionedVoteData, Vote2Data,
+            HasEpoch, LightClientStateUpdateVote2, LockView, QuorumData2, QuorumVote2, SimpleVote,
+            TimeoutData2, TimeoutData3, TimeoutVote2, UpgradeProposalData, VersionedVoteData,
+            Vote2Data,
         },
         stake_table::StakeTableEntries,
-        traits::{node_implementation::NodeType, signature_key::SignatureKey},
+        traits::{
+            node_implementation::NodeType,
+            signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey},
+        },
         vote::{Certificate, HasViewNumber, Vote, VoteAccumulator},
     };
     use tokio::{sync::mpsc, time::timeout};
-    use versions::{NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION, Upgrade};
+    use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION, Upgrade};
 
-    use super::{Ballot, Cert, SimpleTally, TimeoutTally, VoteCollector};
+    use super::{Ballot, Cert, EpochRootTally, SimpleTally, Tally, TimeoutTally, VoteCollector};
     use crate::{
         cert_verifier::verify_timeout3,
-        helpers::{test_timeout_epoch_lock, test_upgrade_lock},
-        message::{CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote2},
-        tests::common::utils::{
-            TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
-            mock_membership,
+        helpers::{pin_test_version, test_timeout_epoch_lock, test_upgrade_lock},
+        message::{
+            CatchupEvidence, TimeoutBallot, TimeoutVoteMessage3, UpgradeVoteMessage, Vote1, Vote2,
+        },
+        tests::common::{
+            signing::test_signer,
+            utils::{
+                TEST_DRB_RESULT, build_timeout_cert3_signed_by, build_timeout_cert3_with_lock,
+                mock_membership,
+            },
         },
     };
 
@@ -816,13 +834,160 @@ mod tests {
     /// How long to wait to confirm no certificate is produced (failure tests).
     const NO_CERT_TIMEOUT: Duration = Duration::from_millis(500);
 
+    fn make_epoch_root_vote(node_index: u64) -> Vote1<TestTypes> {
+        let view = ViewNumber::new(1);
+        let epoch = EpochNumber::genesis();
+        let key_pair = StateKeyPair::generate_from_seed_indexed([0; 32], node_index);
+        let light_client_state = LightClientState {
+            view_number: view.u64(),
+            ..Default::default()
+        };
+        let next_stake_table_state = StakeTableState::default();
+        let auth_root = [42; 32].into();
+        let signed_state_digest =
+            derive_signed_state_digest(&light_client_state, &next_stake_table_state, &auth_root);
+        Vote1 {
+            vote: make_quorum_vote(node_index, view, epoch),
+            state_vote: Some(LightClientStateUpdateVote2 {
+                epoch,
+                light_client_state,
+                next_stake_table_state,
+                signature: <SchnorrPubKey as LCV3StateSignatureKey>::sign_state(
+                    key_pair.sign_key_ref(),
+                    signed_state_digest,
+                )
+                .unwrap(),
+                v2_signature: <SchnorrPubKey as LCV2StateSignatureKey>::sign_state(
+                    key_pair.sign_key_ref(),
+                    &light_client_state,
+                    &next_stake_table_state,
+                )
+                .unwrap(),
+                auth_root,
+                signed_state_digest,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_epoch_root_state_votes_require_lcv3_signature() {
+        // A legacy upgrade lock must not disable checks in the live tally.
+        pin_test_version(EPOCH_VERSION);
+        let membership = mock_membership()
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap();
+        let mut tally = EpochRootTally::new(membership, test_upgrade_lock());
+        for i in 0..THRESHOLD - 1 {
+            assert!(tally.add(make_epoch_root_vote(i)).is_none());
+        }
+
+        let valid_vote = make_epoch_root_vote(THRESHOLD - 1);
+        let mut invalid_vote = valid_vote.clone();
+        invalid_vote.state_vote.as_mut().unwrap().signature = make_epoch_root_vote(NUM_NODES)
+            .state_vote
+            .unwrap()
+            .signature;
+        assert!(tally.add(invalid_vote).is_none());
+        assert!(tally.quorum_cert.is_some());
+        assert!(tally.state_cert.is_none());
+        let (stake, votes) = tally.state.vote_outcomes.values().next().unwrap();
+        assert_eq!(*stake, alloy::primitives::U256::from(THRESHOLD - 1));
+        assert_eq!(votes.len(), (THRESHOLD - 1) as usize);
+
+        let (_, cert) = tally
+            .add(valid_vote)
+            .expect("valid LCV3 vote reaches quorum");
+        assert_eq!(cert.signatures.len(), THRESHOLD as usize);
+    }
+
+    #[tokio::test]
+    async fn test_epoch_root_state_votes_form_valid_certificate() {
+        let membership = mock_membership()
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap();
+        let mut tally = EpochRootTally::new(membership.clone(), test_upgrade_lock());
+        let mut invalid_vote = make_epoch_root_vote(0);
+        invalid_vote.state_vote.as_mut().unwrap().v2_signature = make_epoch_root_vote(NUM_NODES)
+            .state_vote
+            .unwrap()
+            .v2_signature;
+        assert!(tally.add(invalid_vote).is_none());
+        assert!(tally.state.vote_outcomes.is_empty());
+
+        for i in 0..THRESHOLD - 1 {
+            assert!(tally.add(make_epoch_root_vote(i)).is_none());
+        }
+        let final_vote = make_epoch_root_vote(THRESHOLD - 1);
+        let state_vote = final_vote.state_vote.clone().unwrap();
+        let (quorum, cert) = tally.add(final_vote).expect("valid votes reach quorum");
+        verify_cert(quorum.cert(), quorum.cert().data(), &membership);
+        assert_eq!(cert.epoch, state_vote.epoch);
+        assert_eq!(cert.light_client_state, state_vote.light_client_state);
+        assert_eq!(
+            cert.next_stake_table_state,
+            state_vote.next_stake_table_state
+        );
+        assert_eq!(cert.auth_root, state_vote.auth_root);
+        assert_eq!(cert.signatures.len(), THRESHOLD as usize);
+        let signed_state_digest = derive_signed_state_digest(
+            &cert.light_client_state,
+            &cert.next_stake_table_state,
+            &cert.auth_root,
+        );
+        for (key, v3, v2) in cert.signatures {
+            assert!(<SchnorrPubKey as LCV3StateSignatureKey>::verify_state_sig(
+                &key,
+                &v3,
+                signed_state_digest,
+            ));
+            assert!(<SchnorrPubKey as LCV2StateSignatureKey>::verify_state_sig(
+                &key,
+                &v2,
+                &cert.light_client_state,
+                &cert.next_stake_table_state,
+            ));
+        }
+    }
+
+    /// A state vote whose LCV3 signature covers a digest other than the one
+    /// derived from its state is not counted, so the certificate stays valid.
+    #[tokio::test]
+    async fn state_vote_digest_must_match_its_state() {
+        let coordinator = mock_membership();
+        let membership = coordinator
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap();
+        let mut tally = EpochRootTally::new(membership, test_upgrade_lock());
+
+        let mut mismatched_vote = make_epoch_root_vote(0);
+        let state_vote = mismatched_vote.state_vote.as_mut().unwrap();
+        state_vote.signed_state_digest = CircuitField::from(12345u64);
+        state_vote.signature = <SchnorrPubKey as LCV3StateSignatureKey>::sign_state(
+            StateKeyPair::generate_from_seed_indexed([0; 32], 0).sign_key_ref(),
+            state_vote.signed_state_digest,
+        )
+        .unwrap();
+        let _ = tally.add(mismatched_vote);
+
+        let (_, state_cert) = (1..=THRESHOLD)
+            .find_map(|i| tally.add(make_epoch_root_vote(i)))
+            .expect("certificates form from the matching votes");
+        validate_light_client_state_update_certificate(
+            &state_cert,
+            &coordinator,
+            &test_upgrade_lock(),
+        )
+        .await
+        .unwrap();
+    }
+
     /// Create a signed QuorumVote2 (used for Certificate1 accumulation).
     fn make_quorum_vote(
         node_index: u64,
         view: ViewNumber,
         epoch: EpochNumber,
     ) -> QuorumVote2<TestTypes> {
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
         let data = QuorumData2 {
             leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf")
                 .u64(42)
@@ -830,7 +995,7 @@ mod tests {
             epoch: Some(epoch),
             block_number: Some(1),
         };
-        SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, &test_upgrade_lock())
+        SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), &test_upgrade_lock())
             .expect("Failed to sign vote")
     }
 
@@ -846,9 +1011,9 @@ mod tests {
 
     /// Create a signed Vote2 (used for Certificate2 accumulation).
     fn make_vote2(node_index: u64, view: ViewNumber) -> Vote2<TestTypes> {
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
         let data = vote_2_data();
-        SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, &test_upgrade_lock())
+        SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), &test_upgrade_lock())
             .expect("Failed to sign vote")
     }
 
@@ -862,7 +1027,7 @@ mod tests {
             VersionedVoteData::<TestTypes, _>::new(data.clone(), view, &test_upgrade_lock())
                 .unwrap()
                 .commit();
-        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref()).unwrap();
+        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
         SimpleVote {
             signature: (pub_key, bad_sig),
             data,
@@ -1248,7 +1413,7 @@ mod tests {
                 .commit();
             TimeoutVoteMessage3 {
                 signer: pub_key,
-                signature: BLSPubKey::sign(&priv_key, commit.as_ref()).unwrap(),
+                signature: BLSPubKey::sign(&priv_key, commit.as_ref(), SchemeId::Bls).unwrap(),
                 view,
                 epoch,
                 lock: None,
@@ -1295,8 +1460,8 @@ mod tests {
         let older = lock_cert(ViewNumber::new(2), epoch, &membership, &lock);
         let newer = lock_cert(ViewNumber::new(3), epoch, &membership, &lock);
         let ballot = |node_index, cert: &Option<Certificate1<TestTypes>>| {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
-            TimeoutBallot::sign(view, epoch, cert.clone(), &pub_key, &priv_key, &lock).unwrap()
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
+            TimeoutBallot::sign(view, epoch, cert.clone(), &test_signer(&priv_key), &lock).unwrap()
         };
         for i in 0..3 {
             task.accumulate_vote(ballot(i, &None));
@@ -1346,9 +1511,10 @@ mod tests {
         );
         let view = ViewNumber::new(31);
         for i in 0..NUM_NODES {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
             let ballot =
-                TimeoutBallot::sign(view, epoch, cert.clone(), &pub_key, &priv_key, &lock).unwrap();
+                TimeoutBallot::sign(view, epoch, cert.clone(), &test_signer(&priv_key), &lock)
+                    .unwrap();
             assert_eq!(task.accumulate_vote(ballot), Some(lock_epoch));
         }
         assert!(
@@ -1389,9 +1555,15 @@ mod tests {
         forged.view_number = ViewNumber::new(4);
         forged.signatures = None;
         let ballot = |node_index, cert: &Certificate1<TestTypes>| {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
-            TimeoutBallot::sign(view, epoch, Some(cert.clone()), &pub_key, &priv_key, &lock)
-                .unwrap()
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
+            TimeoutBallot::sign(
+                view,
+                epoch,
+                Some(cert.clone()),
+                &test_signer(&priv_key),
+                &lock,
+            )
+            .unwrap()
         };
         task.accumulate_vote(ballot(0, &forged));
         for i in 1..8 {
@@ -1416,10 +1588,15 @@ mod tests {
         let view = ViewNumber::new(5);
         let later = lock_cert(ViewNumber::new(2), epoch + 1, &membership, &lock);
 
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
-        let ballot =
-            TimeoutBallot::sign(view, epoch, Some(later.clone()), &pub_key, &priv_key, &lock)
-                .unwrap();
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let ballot = TimeoutBallot::sign(
+            view,
+            epoch,
+            Some(later.clone()),
+            &test_signer(&priv_key),
+            &lock,
+        )
+        .unwrap();
         assert!(
             TimeoutVoteMessage3::new(ballot.clone(), None)
                 .ballot()
@@ -1478,13 +1655,12 @@ mod tests {
         let membership = mock_membership().membership_for_epoch(epoch).unwrap();
         let own = lock_cert(ViewNumber::new(2), epoch, &membership, &lock);
         let other = lock_cert(ViewNumber::new(3), epoch, &membership, &lock);
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let ballot = TimeoutBallot::sign(
             ViewNumber::new(5),
             epoch,
             Some(own.clone()),
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &lock,
         )
         .unwrap();
@@ -1532,7 +1708,7 @@ mod tests {
                 lock.clone(),
             );
         for i in 0..NUM_NODES {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
             let data = QuorumData2 {
                 leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf")
                     .u64(*view)
@@ -1540,9 +1716,9 @@ mod tests {
                 epoch: Some(epoch),
                 block_number: Some(*view),
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
+            let vote = SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), lock)
                 .expect("failed to sign quorum vote");
-            if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
+            if let Some(Ok(cert)) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
         }
@@ -1619,7 +1795,7 @@ mod tests {
 
         // Send 4 votes for a different leaf commitment
         for i in 6..NUM_NODES {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
             let data = Vote2Data {
                 leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf")
                     //different leaf commitment
@@ -1631,8 +1807,7 @@ mod tests {
             let vote = SimpleVote::create_signed_vote(
                 data,
                 view,
-                &pub_key,
-                &priv_key,
+                &test_signer(&priv_key),
                 &test_upgrade_lock(),
             )
             .expect("Failed to sign vote");
@@ -1944,14 +2119,14 @@ mod tests {
         >::new(lock.clone());
 
         for i in 0..NUM_NODES {
-            let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
+            let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
             let data = TimeoutData2 {
                 view,
                 epoch: Some(epoch),
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
+            let vote = SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), lock)
                 .expect("failed to sign timeout vote");
-            if let Some(cert) = accumulator.accumulate(&vote, membership.clone()) {
+            if let Some(Ok(cert)) = accumulator.accumulate(&vote, membership.clone()) {
                 return cert;
             }
         }
@@ -1974,7 +2149,7 @@ mod tests {
                 epoch,
                 lock: None,
             };
-            let vote = SimpleVote::create_signed_vote(data, view, &pub_key, &priv_key, lock)
+            let vote = SimpleVote::create_signed_vote(data, view, &test_signer(&priv_key), lock)
                 .expect("failed to sign timeout vote");
             (None, pub_key, vote.signature())
         });
@@ -2145,12 +2320,11 @@ mod tests {
     }
 
     fn make_upgrade_vote(node_index: u64, view: ViewNumber) -> UpgradeVoteMessage<TestTypes> {
-        let (pub_key, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
+        let (_, priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node_index);
         SimpleVote::create_signed_vote(
             upgrade_data(view),
             view,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign vote")
@@ -2167,7 +2341,7 @@ mod tests {
             VersionedVoteData::<TestTypes, _>::new(data.clone(), view, &test_upgrade_lock())
                 .unwrap()
                 .commit();
-        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref()).unwrap();
+        let bad_sig = BLSPubKey::sign(&wrong_priv_key, commit.as_ref(), SchemeId::Bls).unwrap();
         SimpleVote {
             signature: (pub_key, bad_sig),
             data,

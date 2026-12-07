@@ -49,8 +49,8 @@ use espresso_types::{
 };
 use espresso_utils::logging;
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
-use hotshot_contract_adapter::sol_types::LightClientV2Mock::{self, LightClientV2MockInstance};
-use hotshot_state_prover::{StateProverConfig, v2::service::run_prover_service};
+use hotshot_contract_adapter::sol_types::LightClientV3Mock::{self, LightClientV3MockInstance};
+use hotshot_state_prover::{StateProverConfig, v3::service::run_prover_service};
 use hotshot_types::{
     stake_table::{HSStakeTable, one_honest_threshold},
     utils::epoch_from_block_number,
@@ -468,7 +468,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
             None, // no permissioned prover
         )
         .await?;
-        // upgrade to LightClientV2
+        // upgrade to LightClientV3 via V2
         deployer::upgrade_light_client_v2(
             &provider,
             contracts,
@@ -477,6 +477,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
             epoch_start_block,
         )
         .await?;
+        deployer::upgrade_light_client_v3(&provider, contracts, true).await?;
         if let Some(multisig) = multisig_address {
             deployer::transfer_ownership(
                 &provider,
@@ -808,7 +809,7 @@ impl ApiState {
     pub(crate) fn light_client_instance(
         &self,
         chain_id: Option<u64>,
-    ) -> Result<LightClientV2MockInstance<HttpProviderWithWallet>, DevNodeError> {
+    ) -> Result<LightClientV3MockInstance<HttpProviderWithWallet>, DevNodeError> {
         // if chain id is not provided, primary L1 light client is used
         let id = chain_id.unwrap_or(self.l1_chain_id);
 
@@ -828,7 +829,7 @@ impl ApiState {
         let provider = ProviderBuilder::new()
             .wallet(self.wallet.clone())
             .connect_http(provider_url.clone());
-        let contract = LightClientV2Mock::new(*proxy_addr, provider);
+        let contract = LightClientV3Mock::new(*proxy_addr, provider);
         Ok(contract)
     }
 }

@@ -38,7 +38,7 @@ use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     message::Proposal,
     signature_key::BLSPubKey,
-    traits::signature_key::SignatureKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     vote::HasViewNumber,
 };
 
@@ -166,6 +166,7 @@ async fn one_missed_payload_stalls_certification() {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &template.leader_private_key,
             proposal_commitment(&proposal).as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign view 3's proposal");
         Proposal::new(proposal, signature)
@@ -451,6 +452,7 @@ async fn fetched_payload_restores_certification() {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &template.leader_private_key,
             proposal_commitment(&proposal).as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign view 3's proposal");
         Proposal::new(proposal, signature)

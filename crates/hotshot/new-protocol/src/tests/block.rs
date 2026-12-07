@@ -1078,7 +1078,6 @@ async fn coordinator_maker_wires_the_tracer_to_the_block_builder() {
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .public_key(public_key)
         .private_key(private_key)
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)

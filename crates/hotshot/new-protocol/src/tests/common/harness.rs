@@ -12,6 +12,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     signature_key::BLSPubKey,
+    signer::Signer,
     traits::signature_key::SignatureKey,
     upgrade_config::UpgradeConfig,
 };
@@ -119,8 +120,7 @@ impl TestHarness {
 
         let consensus = Consensus::new(
             membership.clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
             state_private_key,
             10,
             upgrade_lock.clone(),
@@ -182,8 +182,7 @@ impl TestHarness {
         let vid_disperse_task = VidDisperser::new(
             membership.clone(),
             network.sender().clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
         );
 
         let membership_handle = membership.clone();
@@ -206,8 +205,7 @@ impl TestHarness {
             .upgrade_protocol(UpgradeProtocol::new(
                 UpgradeConfig::default(),
                 upgrade_lock.clone(),
-                public_key,
-                private_key.clone(),
+                Signer::new(private_key.clone(), membership.clone()),
             ))
             .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
             .vid_disperser(vid_disperse_task)
@@ -216,13 +214,15 @@ impl TestHarness {
             .block_builder(block_builder)
             .proposal_validator(proposal_validator)
             .share_validator(share_validator)
-            .storage(crate::storage::Storage::new(storage, private_key))
+            .storage(crate::storage::Storage::new(
+                storage,
+                Signer::new(private_key, membership.clone()),
+            ))
             .client(client)
             .membership_coordinator(membership)
             .outbox(Outbox::new())
             .external_tx(mpsc::unbounded_channel().0)
             .timer(Timer::new(timer_duration, ViewNumber::genesis() + 1))
-            .public_key(public_key)
             .node_id(KeyPrefix::from(&public_key))
             .build();
         Self {

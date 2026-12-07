@@ -26,6 +26,7 @@ use crate::{
     epoch::EpochLength,
     light_client::{CircuitField, LightClientState, StakeTableState},
     message::UpgradeLock,
+    signer::Signer,
     traits::{
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
@@ -435,21 +436,26 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> Vote<TYPES> for SimpleVot
 }
 
 impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
-    /// Creates and signs a simple vote
+    /// Creates a simple vote, signed by `signer` for the epoch of `data` and
+    /// naming the signer's key for that epoch
     /// # Errors
     /// If we are unable to sign the data
     pub fn create_signed_vote(
         data: DATA,
         view: ViewNumber,
-        pub_key: &TYPES::SignatureKey,
-        private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<TYPES>,
         upgrade_lock: &UpgradeLock<TYPES>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        DATA: HasEpoch,
+    {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
+        let epoch = data.epoch();
         let signature = (
-            pub_key.clone(),
-            TYPES::SignatureKey::sign(private_key, commit.as_ref())
+            signer.id(epoch).clone(),
+            signer
+                .sign(epoch, commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );
