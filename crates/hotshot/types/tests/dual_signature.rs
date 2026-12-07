@@ -84,6 +84,20 @@ fn dual_signature_one_byte_short_is_rejected() {
     assert_malformed_dual_signature(&tagged);
 }
 
+/// A byte between the BLS and the SLH-DSA half is malformed: a BLS signature decodes from the
+/// front of its bytes, so the BLS half must be exactly the BLS signature's bytes.
+#[test]
+fn dual_signature_with_a_byte_between_its_halves_is_rejected() {
+    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let bls_bytes = TaggedBase64::from(&bls).value();
+    let tagged = TaggedBase64::new(
+        DUAL_SIGNATURE_TAG,
+        &[bls_bytes.as_slice(), &[0], slh_dsa.as_bytes()].concat(),
+    )
+    .unwrap();
+    assert_malformed_dual_signature(&tagged);
+}
+
 /// Bytes of the BLS signature's length that are no compressed curve point, then a valid SLH-DSA
 /// signature, are malformed, while the valid BLS bytes before the same SLH-DSA signature decode.
 #[test]
