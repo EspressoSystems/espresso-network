@@ -23,12 +23,10 @@ impl Scheme {
     fn print(self, keys: &KeySet) -> anyhow::Result<()> {
         match self {
             Scheme::All => {
+                // Scripts read these three lines by position, so the SLH-DSA key, which a node
+                // may still lack, has its own scheme instead of a fourth line.
                 for scheme in [Scheme::Bls, Scheme::Schnorr, Scheme::X25519] {
                     scheme.print(keys)?;
-                }
-                // The SLH-DSA key is optional until a release supports the signing version.
-                if keys.slh_dsa.is_some() {
-                    Scheme::SlhDsa.print(keys)?;
                 }
             },
             Scheme::Bls => println!("{}", BLSPubKey::from(&keys.staking)),

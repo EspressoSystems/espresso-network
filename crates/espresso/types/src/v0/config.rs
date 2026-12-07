@@ -289,7 +289,13 @@ impl PublicNetworkConfig {
                 let key = peer.stake_table_entry.stake_key;
                 key == my_own_validator_config.public_key || Some(key) == slh_dsa_key
             })
-            .unwrap_or(0) as u64;
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    bls_key = %my_own_validator_config.public_key,
+                    "none of this node's keys is in the config's stake table, using node index 0"
+                );
+                0
+            }) as u64;
 
         Ok(NetworkConfig {
             rounds: self.rounds,
