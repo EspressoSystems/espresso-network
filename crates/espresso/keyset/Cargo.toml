@@ -12,9 +12,10 @@ blake3 = { workspace = true }
 clap = { workspace = true }
 derivative = { workspace = true }
 dotenvy = { workspace = true }
-hotshot-types = { workspace = true }
+hotshot-types = { workspace = true, features = ["openssl"] }
 tagged-base64 = { workspace = true }
 tracing = { workspace = true }
+versions = { workspace = true }
 
 [dev-dependencies]
 rand = { workspace = true }

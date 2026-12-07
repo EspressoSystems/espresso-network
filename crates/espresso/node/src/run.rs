@@ -282,6 +282,7 @@ where
         staking,
         state,
         x25519,
+        slh_dsa,
     } = opt.key_set.try_into()?;
 
     let network_params = NetworkParams {
@@ -294,6 +295,7 @@ where
         public_api_url: opt.public_api_url,
         private_staking_key: staking,
         private_state_key: state,
+        private_slh_dsa_key: slh_dsa,
         config_peers: opt.config_peers,
         catchup: CatchupParams {
             state_peers: opt.state_peers,
