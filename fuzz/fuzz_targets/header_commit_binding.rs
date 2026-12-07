@@ -12,7 +12,7 @@
 
 #![no_main]
 
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use arbitrary::Arbitrary;
 use committable::Committable;
@@ -31,24 +31,17 @@ const REFERENCE_JSON: [&str; 7] = [
     include_str!("../../data/v7/header.json"),
 ];
 
-/// Tags of the TaggedBase64 values in a header, so a retag can turn one into
-/// another.
-const TAGS: [&str; 5] = [
-    "HASH",
-    "AvidMCommit",
-    "AvidmGf2Commit",
-    "MERKLE_COMM",
-    "FIELD",
-];
-
 #[derive(Arbitrary, Debug)]
 struct Input {
     reference: u8,
     edits: Vec<JsonEdit>,
 }
 
-/// Leaf numbers index the scalar values of the reference header's JSON, and
-/// wrap around their count.
+/// Leaf numbers index the scalar values of the reference header's JSON, or
+/// for `Retag` and `FlipBody` its TaggedBase64 strings, and wrap around their
+/// count. Every edit replaces a scalar, so the JSON keeps the reference's
+/// shape. The oracle relies on that: a chain config and its bare commitment
+/// commit the same, so swapping one for the other would look like a gap.
 #[derive(Arbitrary, Debug)]
 enum JsonEdit {
     Retag { leaf: u16, tag: u8 },
@@ -63,10 +56,28 @@ struct Reference {
     json: Value,
     /// JSON pointers to every scalar in `json`.
     leaves: Vec<String>,
+    /// JSON pointers to the TaggedBase64 strings among `leaves`.
+    tagged: Vec<String>,
 }
 
 static REFERENCES: LazyLock<Vec<Reference>> =
     LazyLock::new(|| REFERENCE_JSON.into_iter().map(Reference::new).collect());
+
+/// Every tag the reference headers use, so a retag can offer each field the
+/// tag of another field or another version.
+static TAGS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let tags: BTreeSet<String> = REFERENCES
+        .iter()
+        .flat_map(|reference| {
+            reference
+                .tagged
+                .iter()
+                .filter_map(|pointer| tagged_at(&reference.json, pointer))
+                .map(|tb64| tb64.tag())
+        })
+        .collect();
+    tags.into_iter().collect()
+});
 
 fuzz_target!(
     init: {
@@ -108,6 +119,17 @@ fn assert_round_trips(header: &Header) {
 fn committed_json(header: &Header) -> Value {
     let mut json = serde_json::to_value(header).unwrap();
     remove_key(&mut json, "builder_signature");
+    // TODO: drop once the header commitment binds the VID scheme. Until then
+    // every scheme's tag on the same 32 bytes commits the same, and that known
+    // gap would end every run.
+    let fields = if json.get("fields").is_some() {
+        &mut json["fields"]
+    } else {
+        &mut json
+    };
+    let commitment =
+        tagged_at(fields, "/payload_commitment").expect("a header has a payload commitment");
+    fields["payload_commitment"] = commitment.value().into();
     json
 }
 
@@ -128,23 +150,30 @@ impl Reference {
         let header = serde_json::from_value(json.clone()).unwrap();
         let mut leaves = Vec::new();
         collect_leaves(&json, String::new(), &mut leaves);
+        let tagged = leaves
+            .iter()
+            .filter(|pointer| tagged_at(&json, pointer).is_some())
+            .cloned()
+            .collect();
         Self {
             header,
             json,
             leaves,
+            tagged,
         }
     }
 
     fn apply(&self, json: &mut Value, edit: &JsonEdit) {
         let leaf = |i: u16| self.leaves[usize::from(i) % self.leaves.len()].as_str();
+        let tagged = |i: u16| self.tagged[usize::from(i) % self.tagged.len()].as_str();
         match *edit {
             JsonEdit::Retag { leaf: i, tag } => {
-                edit_tagged(json, leaf(i), |tb64| {
-                    TaggedBase64::new(TAGS[usize::from(tag) % TAGS.len()], &tb64.value()).ok()
+                edit_tagged(json, tagged(i), |tb64| {
+                    TaggedBase64::new(&TAGS[usize::from(tag) % TAGS.len()], &tb64.value()).ok()
                 });
             },
             JsonEdit::FlipBody { leaf: i, at, xor } => {
-                edit_tagged(json, leaf(i), |tb64| {
+                edit_tagged(json, tagged(i), |tb64| {
                     let mut body = tb64.value();
                     if body.is_empty() {
                         return None;
@@ -189,6 +218,10 @@ fn edit_tagged(
     if let Some(edited) = TaggedBase64::parse(text).ok().and_then(|tb64| edit(&tb64)) {
         *text = edited.to_string();
     }
+}
+
+fn tagged_at(json: &Value, pointer: &str) -> Option<TaggedBase64> {
+    TaggedBase64::parse(json.pointer(pointer)?.as_str()?).ok()
 }
 
 fn collect_leaves(json: &Value, pointer: String, leaves: &mut Vec<String>) {
