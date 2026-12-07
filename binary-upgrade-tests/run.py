@@ -55,13 +55,19 @@ SAFE_STOP_WINDOW = (2, 10)
 
 # Services NOT touched by the binary upgrade test:
 #   - one-shots that already ran in phase 1 (deploy-*, stake-for-demo,
-#     cdn-whitelist, wait-for-v4)
-#   - infra that doesn't use an espresso-network image (postgres, keydb,
-#     L1 anvil, block-explorer)
+#     wait-for-v4)
+#   - infra that doesn't use an espresso-network image (postgres, L1 anvil,
+#     block-explorer)
+#   - the CDN (broker-*, marshal-0, cdn-whitelist, keydb), which only
+#     the base tag's compose runs: no image for it is published any more, and
+#     the upgraded nodes ignore it. Delete these entries once the base tag is a
+#     release cut after the CDN was removed from docker-compose.yaml.
 NOUPGRADE_SERVICES = (
     "block-explorer",
-    "cdn-open",
+    "broker-0",
+    "broker-1",
     "cdn-whitelist",
+    "marshal-0",
     "demo-l1-network",
     "deploy-espresso-contracts",
     "deploy-lcv3-upgrade",
@@ -75,6 +81,9 @@ NOUPGRADE_SERVICES = (
     "wait-for-v4",
 )
 
+LCV3_UPGRADE_SERVICE = "deploy-lcv3-upgrade"
+LC_EPOCH_WAIT_SERVICE = "wait-for-lc-epoch-2"
+
 ESPRESSO_IMAGE_PREFIX = "ghcr.io/espressosystems/espresso-network/"
 
 REPO_ROOT = Path(
@@ -85,6 +94,7 @@ PERSIST_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.persist-storage.
 NODE_5_FS_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.node-5-fs.yaml"
 NODE_5_PG_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.node-5-pg.yaml"
 LC_GATING_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.lc-gating.yaml"
+CDN_OPEN_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.cdn-open.yaml"
 STAKE_NODE_5_OVERLAY = REPO_ROOT / "binary-upgrade-tests" / "compose.stake-node-5.yaml"
 
 
@@ -294,11 +304,14 @@ class Compose:
             "-f", str(self.base_dir / "docker-compose.yaml"),
             "-f", str(PERSIST_OVERLAY),
         ]  # fmt: skip
+        base_compose = (self.base_dir / "docker-compose.yaml").read_text()
         if (
-            "wait-for-lc-epoch"
-            not in (self.base_dir / "docker-compose.yaml").read_text()
+            LCV3_UPGRADE_SERVICE in base_compose
+            and "wait-for-lc-epoch" not in base_compose
         ):
             args += ["-f", str(LC_GATING_OVERLAY)]
+        if "cdn-whitelist" in base_compose:
+            args += ["-f", str(CDN_OPEN_OVERLAY)]
         for overlay in self.extra_overlays:
             args += ["-f", str(overlay)]
         return args
@@ -379,6 +392,16 @@ class Compose:
         )
         return result.stdout.strip() or None
 
+    def container_exit_code(self, service: str) -> int | None:
+        """Exit code of a stopped container, None while absent or not yet stopped."""
+        out = self.run(
+            "ps", "-a", "--format", "{{.State}} {{.ExitCode}}", service, capture=True
+        ).stdout.split()
+        if not out:
+            return None
+        state, code = out
+        return int(code) if state in ("exited", "dead") else None
+
     def dump_service_logs(self, service: str, tail: int = 1000) -> None:
         name = self.find_container(service)
         if not name:
@@ -421,21 +444,22 @@ class Compose:
     def upgraded_services(self) -> list[str]:
         return [s for s in self.services() if s not in NOUPGRADE_SERVICES]
 
-    def pull(self, *tags: str, retries: int = 4, backoff: float = 10.0) -> None:
-        for tag in tags:
-            log.info(f"Pulling images (DOCKER_TAG={tag})")
-            for attempt in range(1, retries + 1):
-                result = self.run("pull", docker_tag=tag, check=False)
-                if result.returncode == 0:
-                    break
-                if attempt == retries:
-                    raise RuntimeError(
-                        f"compose pull failed after {retries} attempts for tag={tag}"
-                    )
-                log.warning(
-                    f"compose pull attempt {attempt}/{retries} for tag={tag} failed; retrying in {backoff:g}s"
+    def pull(
+        self, tag: str, *services: str, retries: int = 4, backoff: float = 10.0
+    ) -> None:
+        log.info(f"Pulling images (DOCKER_TAG={tag})")
+        for attempt in range(1, retries + 1):
+            result = self.run("pull", *services, docker_tag=tag, check=False)
+            if result.returncode == 0:
+                break
+            if attempt == retries:
+                raise RuntimeError(
+                    f"compose pull failed after {retries} attempts for tag={tag}"
                 )
-                time.sleep(backoff)
+            log.warning(
+                f"compose pull attempt {attempt}/{retries} for tag={tag} failed; retrying in {backoff:g}s"
+            )
+            time.sleep(backoff)
 
     def assert_all_espresso_images(self, expected_tag: str) -> None:
         bad: list[str] = []
@@ -842,7 +866,7 @@ def _boot_network(compose: Compose, config: Config) -> None:
     # `compose up -d` blocks on `depends_on: service_completed_successfully`,
     # but `deploy-lcv3-upgrade` retries forever and `prover-one-shot` has a
     # broken healthcheck, so a synchronous call would never return. Run in
-    # the background; the smoke test that follows verifies readiness end-to-end.
+    # the background; later steps wait for readiness.
     compose_up_log = compose.base_dir / "compose-up.log"
     with compose_up_log.open("wb") as f:
         subprocess.Popen(
@@ -853,6 +877,27 @@ def _boot_network(compose: Compose, config: Config) -> None:
             stderr=subprocess.STDOUT,
         )
     log.info(f"compose up -d running in background; log at {compose_up_log}")
+
+
+def _wait_lcv3_upgrade(compose: Compose, timeout: float = 600.0) -> None:
+    """UPGRADE_TAG provers only support LC contract V3; base composes that
+    upgrade the LC contract to V3 after boot must finish that before any roll."""
+    if LCV3_UPGRADE_SERVICE not in compose.services():
+        return
+    log.info(f"Waiting for {LCV3_UPGRADE_SERVICE} to complete")
+
+    def upgraded() -> bool:
+        code = compose.container_exit_code(LCV3_UPGRADE_SERVICE)
+        if code not in (None, 0):
+            raise RuntimeError(f"{LCV3_UPGRADE_SERVICE} exited with code {code}")
+        return code == 0
+
+    try:
+        poll_until(upgraded, LCV3_UPGRADE_SERVICE, timeout=timeout, interval=5.0)
+    except (TimeoutError, RuntimeError):
+        compose.dump_service_logs(LC_EPOCH_WAIT_SERVICE)
+        compose.dump_service_logs(LCV3_UPGRADE_SERVICE)
+        raise
 
 
 def _wait_safe_stop_position(ref: Node, timeout: float = 180.0) -> None:
@@ -1008,6 +1053,7 @@ def run_scenario(actions: list[Action], compose: Compose, config: Config) -> Non
     if any(isinstance(action, JoinNode) for action in actions):
         compose = compose.with_overlays(STAKE_NODE_5_OVERLAY)
     _boot_network(compose, config)
+    _wait_lcv3_upgrade(compose)
     for action in actions:
         _execute(action, compose, config)
 
@@ -1046,10 +1092,9 @@ def main() -> int:
     load_project_env()
 
     with compose_session(config) as compose:
-        tags = (config.base_tag,)
+        compose.pull(config.base_tag)
         if config.upgrade_pull:
-            tags += (config.upgrade_tag,)
-        compose.pull(*tags)
+            compose.pull(config.upgrade_tag, *compose.upgraded_services())
 
         if args.pull_only:
             log.info("--pull-only: images pulled, exiting before stack start")

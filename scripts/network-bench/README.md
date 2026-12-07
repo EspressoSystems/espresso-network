@@ -81,17 +81,18 @@ laptop                       EC2, one AZ, private IPs
                              +-------------------------------------------------+
 ```
 
-| Host      | Runs                                                                                                  |
-| --------- | ----------------------------------------------------------------------------------------------------- |
-| `ctl`     | anvil, `deploy`, orchestrator, state-relay-server, `agent-drive`, `agent-host`                        |
-| `node0`   | espresso-node `-- storage-sql -- http -- query ... -- light-client`, postgres container, `agent-host` |
-| `node1..` | espresso-node `-- storage-fs -- http -- status -- submit -- catchup -- config`, `agent-host`          |
+| Host        | Runs                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| `ctl`       | anvil, `deploy`, `stake`, orchestrator, relay, `state-prover`, `agent-drive`, `agent-host`             |
+| `node0`     | espresso-node `-- storage-sql -- http -- query ... -- light-client`, postgres container, `agent-host`  |
+| query nodes | with `--query-nodes K` (all nodes under `--chaos`), `node0..node{K-1}` run the same modules as `node0` |
+| `node1..`   | espresso-node `-- storage-fs -- http -- status -- submit -- catchup -- config`, `agent-host`           |
 
 Modules shown are for `--consensus-storage fs` (default). With `journal`, both roles also get `storage-journal` first.
 
 ## Requirements
 
-- nix devShell (opentofu, awscli2).
+- nix: `just bench aws` enters devShell `.#aws` (opentofu, awscli2, uv) itself; without nix these must be on PATH.
 - AWS profile `timeboost-dev` (account 027574771971). Region eu-west-1 unless `--region` is given. Constants live in
   `aws-bench` and `aws/terraform/main.tf`.
 - `ssh-keygen`.
@@ -202,6 +203,7 @@ just bench aws run --tag release-x --nodes 5 --latency decaf-2025
 just bench aws run --tag release-x --nodes 5 --latency decaf-2025 --no-intra-latency   # cross-region delay only
 just bench aws run --fleet --latency mainnet
 just bench aws run --tag release-x --latency decaf-2025 --tcp-cc cubic   # cubic instead of bbr
+just bench aws run --tag release-x --latency decaf-2026 --netem full     # per-pair jitter and loss
 ```
 
 - Shaped: node-to-node traffic, including catchup on 8080.
@@ -215,8 +217,229 @@ just bench aws run --tag release-x --latency decaf-2025 --tcp-cc cubic   # cubic
 - `--mtu` (default 1500): interface MTU of the nodes. Traffic between AWS regions or over the internet carries at most
   1500 bytes; only one VPC gets jumbo frames (9001). Checked on every node after shaping.
   [AWS: network MTU](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html).
+- `--netem` (default `delay`; `full` with `--chaos`): `full` adds per-pair jitter and loss to the delay. Model:
+  [Latency model](#latency-model).
+- `--jitter-ratio` (default 0.0065): with `--netem full`, the floor of the jitter half-width as a ratio of the one-way
+  delay.
 - Never shaped: `ctl` traffic (orchestrator, L1, relay, submit, metrics), RDS, ssh.
 - Model and profiles: [Latency model](#latency-model).
+
+### Chaos
+
+```
+just bench aws run --tag release-x --chaos
+just bench aws run --tag release-x --chaos --chaos-min 10 --chaos-rate 4 --chaos-seed 7 --chaos-kinds restart,kill
+just bench aws run --tag release-x --chaos --chaos-kinds none --chaos-rate 0.1   # fault-free baseline of the shape
+just bench aws up --tag release-x --nodes 22 --query-nodes 22 --node-type c8g.large --ctl-type c8g.xlarge --ttl-min 180
+just bench aws run --fleet --chaos --query-engine sqlite
+just bench aws run --tag chaos-dense --chaos --nodes 32 --query-nodes 3 --chaos-min 15 --chaos-gap 10 \
+  --chaos-query-floor 1 --chaos-mass-nodes 11 \
+  --chaos-kinds restart,kill,wipe,restart,kill,wipe,mass-kill,mass-restart   # dense faults, groups beyond f
+```
+
+- `--chaos` restarts, kills and wipes nodes, any node, while the load runs at a constant rate. Flags not given take the
+  chaos shape: 22 nodes, every node a query node, `sqlite` colocated, `c8g.large` nodes, `c8g.xlarge` `ctl`,
+  `--latency decaf-2025`, `--netem full`, `--epoch-height 300`, `--chaos-min` steps of 60 s at `--chaos-rate` MB/s,
+  `--keep-going`. `--nodes`, `--query-nodes`, `--node-type`, `--ctl-type`, `--latency` (`off`, `mainnet`, `decaf-2025`
+  or `decaf-2026`), `--netem`, `--submit-nodes`, `--epoch-height` and `--query-engine` given on the command line are
+  kept; `--latency` is per run, `up` does not take it; `--nodes N` alone gives N query nodes.
+- Any `--epoch-height` stakes every node on L1 before the nodes start: `staking-cli stake-for-demo` on `ctl`, then a
+  wait for the L1 finalized block (`scripts/wait-for-l1-finalized`). Nodes then read the stake table from L1 at each
+  epoch change. A run without `--epoch-height` is unchanged.
+- Refused: `--steps`, `--step-s`, `--search`, `--keep-going` and `--warmup-s` (set by the chaos config); fewer than 7
+  nodes; 2 or fewer query nodes; a shape where no node has 2 peers (`--nodes 7 --query-nodes 6`; not with mass kinds
+  only or `none`); a `--chaos-min` that gives no faults (not with `--chaos-kinds none`); `--query-engine postgres`;
+  `--query-db` other than `colocated`.
+- Faults start after the warmup, one per `--chaos-gap` (45 s), and stop the kill down time plus 120 s (180 s) before the
+  load ends, so a late kill recovers under load; `--chaos-min 3` or less is refused, as it gives no faults. Kinds are
+  used in turn from `--chaos-kinds` (default `restart,kill,wipe`) on nodes in the order `--chaos-seed` shuffles them to.
+  `none` alone issues no faults: the chaos shape and report as a baseline for the view timeout floor. `--chaos-rate`
+  takes any positive value; the heartbeat (50 tx/s of 12 B) does not depend on it.
+  - `restart`: `docker restart`. `kill`: `docker kill`, `docker start` after `--chaos-kill-down` (60 s). `wipe`:
+    container logs saved to `/opt/bench/espresso-node.wiped.log.gz`, container removed, journal and payload dir emptied,
+    container recreated from `node-rejoin.env` (`recreate.sh`), started. `mass-restart` (opt-in, e.g.
+    `--chaos-kinds restart,kill,wipe,mass-restart` or alone): `docker restart` of every node, or of `--chaos-mass-nodes`
+    of them, in one tick, all ssh in parallel, to test recovery from storage. `mass-kill` (opt-in, same use):
+    `docker kill` of the group, `docker start` after `--chaos-kill-down`.
+- Faults beyond `f` only through the mass kinds. A group holding a third of the stake or more halts the network; its
+  members rejoin only after a block decided after the fault.
+- Mass scheduling (`mass-restart` and `mass-kill`): bypasses the fault budget, query floor and peer rules. Issued only
+  when no fault is open; no other fault is issued until every node recovered from it. Alone, one mass restart midway
+  between the first fault time and the stop time (`stop_at`). In a rotation it takes its turn like the other kinds (so
+  again each time the rotation returns to it) and delays the faults behind it until it can be issued. A failed ssh of a
+  node repeats that node alone with its own kind on the next tick (its fault is recorded at the time of the original
+  fault); the nodes whose restart succeeded keep recovering. `--chaos-mass-nodes K` takes the first K non-stuck nodes of
+  the seeded order from the cursor, which moves past them; a mass kill skips stuck nodes. A stuck node is restarted too
+  by a mass restart of all nodes and stays stuck: it gets no fault event, never counts as recovered and is not a target
+  of other faults. Each node whose restart succeeded gets a `started` event at the time the last restart ssh returned.
+- `check_nodes` skips killed nodes, stuck nodes and nodes whose fault ssh failed; a node that was restarted is
+  inspected, so a container that crash-loops after a restart fails the run.
+- A fault is issued only while the faulty stake stays below a third of the total (7 of 22 nodes with equal stake), at
+  least `--chaos-query-floor` (2) query nodes are up and the target and every faulty node keep 2 up peers; otherwise it
+  waits for a recovery. Faulty counts stuck nodes and up nodes whose probe failed or is more than 2 blocks behind the
+  tip; those are never targets.
+- Query nodes get `ESPRESSO_NODE_SYNC_STATUS_TTL=5s` in `node.env` and `node-rejoin.env`; the default 5 min cache would
+  report a wiped node as synced from its empty database.
+- Recovery gates, 2 consecutive 5 s ticks: a node rejoined when its height and voted view are near the tip of the up
+  nodes; a query node then caught up when its height is near the up query nodes' tip and `sync-status` is fully synced
+  (`missing` of blocks, leaves and vid_common all 0), counted only from 10 s after the node first answered after its
+  fault or start. `rejoined` and `caught_up` carry the time of the first tick of the 2.
+- Recovery gates of a mass restart (no node is up): the reference is the highest height, voted view and query height
+  among all answering nodes except stuck ones; a node rejoins when it answers, is near those maxima (same lags) and the
+  highest height is strictly above the progress threshold. The threshold starts as the highest height probed at the
+  restart and is raised, on every tick, to the height of each node's first answer after the restart (blocks decided
+  between the probe and the stop are stored and reported again). It is only exceeded by a block decided after the
+  restart, which one node alone cannot produce. A node that first answers late at the current tip delays the rejoin by
+  one more block. Query nodes then need `caught_up` as above. The `--chaos-recover-timeout` (300 s) applies per node.
+  While the pending members hold a third of the stake or more, the threshold is raised from every answering node, not
+  only from the first answers of members; once they hold less, a member that never answers times out alone.
+- `summary.md` and `driver.log` omit the capacity verdict, the search line and the baseline under `--chaos`: steps with
+  a dead leader do not measure capacity.
+- The load driver submits to the next node when one is down; `submit_failovers` in `load-meta.json` counts the switches,
+  `submit_errors` stays 0 unless every node refused a tx. A submit fails over only on a connection error before the
+  request was sent or an HTTP 5xx; a 4xx fails that tx. A lost response leaves the tx pending until a scan includes it
+  or `--tx-timeout-s` passes, and is no submit error. A reused keep-alive connection is retried on a fresh one only when
+  it failed before sending or was reset by the server. `submit_duplicates` counts scans that saw an already included tx
+  id; the chaos totals line shows it when non-zero.
+- A node not recovered within `--chaos-recover-timeout` (300 s) writes one `timeout` event and turns `stuck`: it keeps
+  its slot in the fault budget, is no longer gated or faulted, and the load runs on; the final drain waits only for the
+  other faults. The run then fails: exit 3, `summary.md` keeps the reason, the run is invalid. A node that crashes
+  without a fault fails the run at once.
+- A failed or truncated probe, a failed stake read or a fault ssh skips the tick; 5 such ticks in a row fail the run. A
+  failed fault keeps its fault time and schedule and is issued again alone on the next tick, as the action may have run
+  before the ssh reply was lost (the wipe script and the kill are rerun-safe).
+- Ctrl-C or an error ends the faults still open with an `interrupted` event; the verdict names them, it does not count
+  them as failures.
+- Output: `chaos.jsonl` (`fault`, `started`, `rejoined`, `caught_up`, `timeout`, `restored`, `interrupted`; `ts` on
+  ctl's clock; a mass restart writes one `fault` event per node with kind `mass-restart`; `query` when the node serves
+  the query API; `after_s` from the fault, from `started` for a kill or mass restart; `caught_up` carries `missing` as
+  [blocks, leaves, vid_common]; a query node's `timeout` carries `missing` when sync-status answered since the fault), a
+  chaos report leading `summary.md` (see [Chaos report](#chaos-report)), `chaos:` lines in `driver.log` (a timeout line
+  lists the last `missing` counts). Faulted nodes are exempt from the per-node scrape coverage and decided-blocks rules.
+- Cost: about $4.4/h for the default fleet, about 40 min per single shot. `render` recomputes the chaos report offline,
+  also for a run that failed.
+- `c8g.large` has 4 GiB; a chaos run peaked at 2.2 GiB used on node0 (`MemAvailable` in `hosts/<node>/host.jsonl`).
+
+#### Chaos report
+
+`summary.md` of a `--chaos` run leads with `## Chaos test`, built from `chaos.jsonl`, `load-meta.json` and `steps.json`:
+
+- Verdict: `fail` on a timeout or a failed run, with the reasons, else `pass`: every fault recovered (rejoined, and
+  caught up for query nodes). A stuck node fails the verdict at the end of the run, not at its timeout. Interrupted
+  faults are listed, not blamed.
+- A fault is active from the fault until its node recovered: `caught_up` for a query node, `rejoined` for a validator. A
+  timed out node stays faulty until the end of the run, an interrupted fault ends at `interrupted`. Max concurrent
+  faulty, the faults per step, the decided split and the plot all use this span; every event carries `query`, events
+  written before it get it from the roles in `topology.json`.
+- Mass line, one per mass fault:
+  `Mass restart|Mass kill: all N nodes|K of N nodes at <s>, first decide after X s, all rejoined after Y s (all caught up after Z s)`
+  `all` when `--chaos-mass-nodes` is unset. First decide: seconds from the time the last restart ssh returned (the last
+  `started` event of the restart) to the first height above every height shown until then (`heights.jsonl`: one poller
+  per validator, every 0.1 s). Without `started` events (older runs) the time of the fault. `never` for a step that did
+  not happen. The recovery table has one row per kind, also for a repeated kind, and a `mass-restart` or `mass-kill` row
+  has one fault per node. Its per-node spans count as during fault for the floor and the other panels.
+- Setup (nodes, rate, kinds, seed, gap, kill down, recover timeout, query floor, mass nodes), and totals: faults per
+  kind (mass kinds as `mass-kill G (N nodes)`), max concurrent faulty against the stake budget, with a note when mass
+  faults exceed it, timeouts, lost payloads, submit failovers, txs submitted, included and timed out.
+- Recovery table per kind: count, rejoin p50 and max, caught-up p50 and max (seconds from the fault, from the start for
+  a kill, as the `from` column says; query nodes only catch up).
+- Throughput: mean decided against offered and the lowest step; then decided MB/s from `consensus.jsonl` over the steps,
+  with an active fault against without: an interval between two counter samples that overlaps a fault counts as with
+  one. Without counter samples that line is omitted.
+- View timeout floor (`### View timeout floor`): view timeouts and views split into during and outside faults, with the
+  timeout rate in % and the seconds of each. Here a fault counts from its start until its node `rejoined` (query
+  catch-up not included) plus a tail of 13 s (`FLOOR_TAIL_S`: the 12 s `next_view_timeout` of the nodes and one sample),
+  as views that began under the fault time out after it. A stuck node stays faulty to the end; an interrupted fault ends
+  at `interrupted` plus the tail. Timeouts are `consensus_number_of_timeouts` and views `consensus_current_view`
+  (`timeouts` and `views` of `consensus.jsonl`, the highest over the nodes), over the sample intervals within the steps;
+  an interval overlapping a fault counts as during. Timeouts are diffed per node with resets stitched (a drop, the
+  process restarted, adds nothing and the count grows on from the value before it), then as the highest count over the
+  nodes sampled at each time, never decreasing: nodes that see a block in different intervals count it once. Views, a
+  gauge, are diffed as the running maximum over the nodes. Runs from before `views` read it from `metrics.jsonl` (a
+  second holds the nodes scraped in it); both series are then clipped to the time both have samples. Decided MB/s, here
+  and in the step table, uses the timeouts' diff.
+- Node log counters, one table row per event and `missing` set: `stub`
+  (`parent state unavailable; ... from_header stub inserted`), `no-propose[missing]`, `no-vote1[missing]`,
+  `header-failed`, `frontier`, `unsafe`, `parent-fetch`, `cert2-fetch`; patterns in `LOG_PATTERNS` of `chaos.py`,
+  matched as message prefix. Columns: total during and outside the node's own fault windows, then outside per latency
+  region with its node count. Source: `espresso-node.log.gz` and `espresso-node.wiped.log.gz` of each node, within the
+  steps. Per node counts and the splits go to `floor.json`. A node's own windows leave other nodes' faults in `outside`,
+  so these counts exceed the timeouts outside any fault.
+- `throughput.png`, then the per-fault table (a `missing` column when a timeout carries counts), then one row per step
+  with its start (s since load start), its view timeouts in place of a verdict (a faulted leader times out its view) and
+  the faults active in it.
+- In the step details a node restarted during the step shows `-` for its CPU, as its counter reset.
+- `throughput.png` has a top panel with one lane per faulted node: down, recovering and catching up in distinct colors,
+  a marker per event, a red x at a timeout. A kill aborted before its node started stays down. A mass restart is a
+  dotted vertical line across the lanes. The other panels shade each fault while it is active.
+- A run with `chaos.jsonl` (also with `--chaos-kinds none`) has bottom panels of view timeouts, `stub`, `no-propose` and
+  `no-vote1` log events per 10 s, the events stacked by latency region (the 6 largest, the rest as `other`).
+- A run that ends early (an error or Ctrl-C) is collected and reported the same way from the files it has: no
+  `result.json` or `run.json`, so the load starts at the first step; consensus counters and steps run up to the end. The
+  log section shows, per node that timed out, its last 30 WARN and ERROR lines before the timeout, else its last lines;
+  without a timeout, every node's last lines. `render` fails when the chaos report raises; the run itself falls back to
+  a plain failure summary.
+- A run that finished its load is analyzed as usual. Its report ends with the same log section for the nodes that timed
+  out, and none without a timeout. An error after the load (Ctrl-C or ssh failures in the final drain) goes to
+  `error.txt`; the verdict fails with it in both reports.
+- `INDEX.md` has a `chaos` column, `F faults, T timeouts` (`-` without chaos). `rate` is the chaos rate, `decided` the
+  mean decided, `bound` is `-`.
+
+#### Not covered
+
+- Stake table changes: no delegation, undelegation, validator registration or exit during the run.
+- Epoch transitions without `--chaos`: the default `--epoch-height` is the template's 1000000, which a run does not
+  reach. `--chaos` crosses several epochs (300 blocks), the stake table fixed at the staked nodes.
+- L1 faults: anvil on ctl never stalls, reorgs or drops RPC.
+- Network faults: no partitions or latency spikes; `--latency` shaping is static, with `--netem full` a steady jitter
+  and loss floor.
+- ctl services: orchestrator, state-relay-server, anvil and the load driver are never faulted.
+- Host faults: no instance reboot, disk full, disk stalls or clock skew.
+- Byzantine behaviour: faulted nodes stop or lose state, they never equivocate or send bad data.
+- Faults at or above `f` from single kinds: they stay below the stake budget; liveness loss only through `mass-restart`
+  and `mass-kill`.
+- Postgres query nodes: wipe needs `--query-engine sqlite`; `volume`, `rds` and `tmpfs` query storage are refused.
+- Upgrades: no binary or protocol version upgrade during the run.
+- Load shape: constant rate only; no bursts or capacity search under faults.
+- Correlated or simultaneous faults: one fault per tick, at least `--chaos-gap` apart; mass kinds fault a group at once.
+- Faults aimed at upcoming leaders: targets follow the seeded order, not the leader schedule.
+
+### Light client prover
+
+```
+just bench aws run --tag release-x --prover
+just bench aws run --tag release-x --chaos --prover
+just bench aws run --fleet --prover   # the fleet's ctl needs 12288 MiB, e.g. up --ctl-type c8g.4xlarge
+```
+
+- `ctl` runs `stake` (`--epoch-height` given or implied) and `state-prover` (`--prover`) in addition to the services of
+  [Topology](#topology). `--prover` runs the light-client prover on `ctl` beside the network: `state-prover -d` of the
+  `prover-service` image against the real verifier, updating the light client contract back to back
+  (`ESPRESSO_STATE_PROVER_UPDATE_INTERVAL=0s`).
+- Flags not given take `--epoch-height 300` and `--ctl-type c8g.4xlarge` (16 vCPU; also with `--chaos`, whose
+  `c8g.xlarge` is too small). A `ctl` below 12288 MiB is refused by `plan`, `run` and `run --fleet`; a fleet from before
+  the image is refused unless a new `--tag` pulls the images.
+- Stake table capacity 200 in genesis (`stake_table_capacity`, `[stake_table] capacity`) and in
+  `ESPRESSO_STAKE_TABLE_CAPACITY` of `ctl.env` (relay, `deploy`, prover). Without `--prover` genesis uses
+  `max(10, nodes)` and `ctl.env` keeps the `ESPRESSO_STAKE_TABLE_CAPACITY` of `.env`. `--prover` with more than 200
+  nodes is refused.
+- The prover reads from node0 only (`ESPRESSO_API_NODE_URL`). With `--chaos`, a fault on node0 stalls the prover until
+  node0 serves again, which lowers the LC height of `summary.md`.
+- `prover.sh` runs as unit `bench-prover` on `ctl` once the nodes have started and the load never waits for it. Steps:
+  `node0-up` (node0 answers `block-height`), `lc-deployed` (container `deploy-lc`:
+  `deploy --deploy-light-client-v1 --upgrade-light-client-v2 --upgrade-light-client-v3`), `lc-address-ok` (code at
+  `ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS` of `.env`), `prover-started`.
+- Output: `hosts/ctl/prover.log` (`<epoch s> <step>`, or `<epoch s> failed <step>`), `hosts/ctl/prover-state.json`
+  (written at freeze: `state-prover` container status, exit code, `finalizedState().blockHeight` of the light client
+  from anvil) and the `light-client prover:` line of `summary.md`: the last step, or once started `running, LC height N`
+  / `exited N at prover-started, LC height N`. A failed step does not fail the run.
+- Nodes find the light client through `StakeTableV3.lightClient()`; no node environment changes.
+- The prover container uses every `ctl` core (no `--cpus`, no `RAYON_NUM_THREADS`) at `--cpu-shares 2` (cgroup v2
+  `cpu.weight` 1, the minimum), so it yields to the orchestrator, the relay and the load driver. `nice` would not: the
+  load driver runs in its own systemd unit cgroup, and CFS weighs sibling cgroups before nice values. The `ctl` CPU
+  noisy check is skipped with `--prover`. The config hash includes `--prover`.
+- SRS: ark-srs downloads its parameters on first use (`ctl` needs internet egress) into `/data/ark-srs` on `ctl`, which
+  a fleet keeps across runs.
 
 ### Node build and config
 
@@ -238,6 +461,8 @@ just bench aws run --tag release-x --leader-trace
     `<branch>-<allocator>`.
   - Each image is `espresso-node:main` with the branch's two binaries, so its revision label is main's.
 - `--max-block-size`: genesis `max_block_size` of both chain configs; part of the config hash, shown in the summary.
+- `--protocol-version`: genesis `base_version` and `upgrade_version`, the protocol the network runs from genesis; the
+  images must support it. Part of the config hash, shown in the summary.
   - Mainnet uses `10mb`. Local `genesis.toml` uses `100mb`.
   - On 5 x c8g.4xlarge the block interval grows superlinearly above about 60 MB blocks. Blocks at a 100 MB cap decide at
     about 93 MB/s, 45 to 60 MB blocks at about 160 MB/s.
@@ -247,10 +472,17 @@ just bench aws run --tag release-x --leader-trace
   `nodes - 1` keeps txs off the query node.
   - With `node0` submitting, query lag, the query-node rule and `node0` CPU are not comparable across `--submit-nodes`
     values.
+- `--slow-nodes N --slow-cores C`: the last N nodes, which must be validator-only, run espresso-node pinned to cores
+  `0-(C-1)` (`docker --cpuset-cpus`): a slower group on the same network, e.g. to see whether a quorum waits for it.
+  Part of the config hash, listed in the summary.
+  - 5 nodes give quorum 4: one slow node leaves a fast quorum, two put a slow node in every quorum.
+  - Pinning, not `--cpus`: a quota stops every thread of the container for the rest of its 100 ms period once C cores'
+    worth of time is used, a stall a smaller machine does not have.
+  - Network bandwidth stays the node type's, unlike a smaller `--node-type`.
 - `--node-type`, `--ctl-type`: both types share one architecture. Preflight picks the Ubuntu AMI and image platform to
   match. Type choice: [instance-types.md](instance-types.md).
-- `--prune [RETENTION]`: node0 deletes data and state older than RETENTION (`90s`, `2m`, `1h`; bare: `1m`), checked
-  every 30 s (`ESPRESSO_NODE_DATABASE_PRUNE`, `ESPRESSO_NODE_PRUNER_TARGET_RETENTION`,
+- `--prune [RETENTION]`: node0 (not the other query nodes) deletes data and state older than RETENTION (`90s`, `2m`,
+  `1h`; bare: `1m`), checked every 30 s (`ESPRESSO_NODE_DATABASE_PRUNE`, `ESPRESSO_NODE_PRUNER_TARGET_RETENTION`,
   `ESPRESSO_NODE_PRUNER_STATE_TARGET_RETENTION`, `ESPRESSO_NODE_PRUNER_INTERVAL`). Part of the config hash.
   - The warmup grows by RETENTION, so the pruner runs before the first measured step.
   - `--node-env` overrides these variables, e.g. `ESPRESSO_NODE_PRUNER_PRUNING_THRESHOLD` for the usage-triggered path.
@@ -264,20 +496,69 @@ just bench aws run --tag release-x --leader-trace
     `/v1/light-client/leaf/{last}`, `/v1/availability/leaf/{start}/{last}` and
     `/v1/light-client/namespaces/{start}/{end}/NS~...` for its namespace. Proofs are not verified; the node's load is
     the same.
-  - A range the node answers with 404 or too slowly (30 s) is retried every poll for 10 s, then counted as missing.
+  - Each request goes to the query nodes in order, node0 first, and moves on at a refused or failed request, a timeout
+    (10 s), 5xx or 404; the height also at one not above the reader's cursor (a node catching up after a wipe). A range
+    no query node serves is retried every poll for 10 s, then counted as missing; the 10 s restart while every query
+    node refuses connections (a mass kill). The load's payload scan follows the same rule.
   - A reader failure ends the run; the cause is in `clients.log`.
   - Writes `clients.jsonl`; the summary reports reader lag behind a validator, fetch time per range and MB/s, the chart
     adds a lag panel. No step rule uses them.
-  - Needs the `light-client` module, which node0 always runs (routes only).
+  - Needs the `light-client` module, which every query node runs (routes only).
 - `--leader-trace`: nodes get `ESPRESSO_NODE_LEADER_TRACE_DIR=/trace` (host `/opt/bench/trace`).
-  - Collected: `hosts/<name>/trace/leader_trace_node*.csv`.
+  - Collected: `hosts/<name>/trace/leader_trace_node*.csv`, `cpu_node*.csv`, `net_node*.csv`.
+  - `agent-host` (validators and query nodes) samples every 10 ms, from the moment the node creates its trace file, on
+    the wall clock of the trace. Values are cumulative counters; `trace-plots` differences them and drops an interval
+    whose counter decreased (container recreated) or whose time did not advance.
+    - `cpu_node{N}.csv`: `t_ns,usage_usec`, the cgroup `usage_usec` of the `espresso-node` container.
+    - `net_node{N}.csv`: `t_ns,rx_bytes,tx_bytes`, `/proc/net/dev` of the default-route interface (resolved once at
+      sampler start, as `ip -o -4 route show to default`).
+    - Files are block-buffered; the last rows reach disk when the buffer fills or the agent stops.
   - `node_id` in the file name and rows is the orchestrator-assigned node index, not the host number; the host is the
     directory it was collected from. Per-view plots name both.
-  - `parent Cert1 wait` (header created until the leaf commitment): `maybe_propose` waits for the parent's Cert1, not
+  - `parent Cert1 wait` (header created until `proposal_assembled`): the proposal waits for the parent's Cert1, not
     leader-local work.
+  - `parent state + header` includes the wait for the parent's validated state on the Built path (espresso-node). On the
+    bench Encode path the header is built right after the block and the segment is near 0.
+  - `persist proposal + action` (`proposal_queued` until `proposal_broadcast_start`): `append_proposal`, `append_da` of the
+    payload and the recorded action, before the proposal is released.
+  - `proposal serialize + enqueue`, `fan-out (serialize + enqueue)` and the TX-row bars of
+    `leader_window.png` (`ser+enq`) measure serialization and enqueue onto the network channel, not wire time.
+  - `cert1_v_minus_1_obtained` and `cert2_v_minus_1_obtained` are stamped when the node first holds the certificate, whether
+    from its own tally, a relay or the next proposal. `request_block_header_queued` is stamped on every block request path.
+  - `trace-plots` skip a view for a missing event; `stats.json` `leader_path.skipped` counts every absent event of the view
+    (`missing <event>`), so its sum can exceed the number of views skipped.
   - `trace-plots RUN_DIR` (uv script, matplotlib; also run by `render`) writes `trace/leader_path.png`,
     `trace/leader_path_typical.png`, `trace/leader_path_worst.png`, `trace/finality.png`, `trace/stats.json`,
-    `trace/leader_path.md` (segment medians per load step).
+    `trace/leader_path.md` (segment medians per load step), `trace/timeline.svg` (median finalization timeline of one
+    view and the next leader's pipeline, SVG), `trace/leader_window.png` (the leader of a view in the middle of the used
+    views: work spans, process CPU in cores busy, network Gbps; a panel reads "no data" without the `cpu_node*.csv` or
+    `net_node*.csv` of that node, as in runs before the sampler).
+  - Dispersal events by path:
+    - Built (espresso-node, bench node with empty blocks): the block builder encodes the block once.
+      `block_commitments_start`/`_end` bracket payload bytes and the VID encode (run in parallel with transaction
+      hashes). The disperser records `vid_fragments_start`/`_end` around signing and fragment assembly of every bucket;
+      no encoding runs there.
+    - Encode (bench node with `--block-size` > 0): the disperser encodes. `ns_disperse_start`/`_end` bracket disperse
+      parameters, signing, encoding and fragment assembly of every bucket.
+    - Both: `vid_shares_unicast_start` (first share send) and `vid_shares_unicast_end` (all sends queued).
+  - Spans in `leader_window.png` and `timeline.svg`. `leader_window.png` skips a span lacking an endpoint; the
+    timeline skips a view lacking an event of its full layout:
+
+    | Span | Events | Path |
+    |---|---|---|
+    | block-build (Encode) | `request_block_header_queued` .. `block_built_applied` | Encode |
+    | block-build (Built) | `block_payload_start` .. `block_built_applied` | Built; includes the VID encode (timeline: build/prep) |
+    | request queue + tx select | `request_block_header_queued` .. `block_request_started` | Built (the consensus outbox to the block builder plus pool transaction selection; `block_request_started` is recorded when the block builder accepts the request); tier 2 in `leader_window.png`, timeline row 0 |
+    | builder start + empty-block delay | `block_request_started` .. `block_payload_start` | Built (tokio scheduling of the builder task plus the `empty_block_delay` sleep (500 ms default) when the pool is empty; the block builder records `block_payload_start` after it; Encode views other than the first have none); tier 2 in `leader_window.png`, timeline row 0 |
+    | encode + commitments | `block_commitments_start` .. `block_commitments_end` | Built; tier 2 in `leader_window.png`, timeline row 1 |
+    | sign + fragments | `vid_fragments_start` .. `vid_fragments_end` | Built; timeline row 1 |
+    | disperse (timeline: dispersal) | `ns_disperse_start` .. `ns_disperse_end` | Encode; timeline row 1 |
+    | fan-out (serialize + enqueue) | `vid_shares_unicast_start` .. `vid_shares_unicast_end` | both; overlaps the span before it with several buckets; tier 3 in `leader_window.png`, timeline row 2 |
+
+  - `leader_window.png` also draws `sign + fragments` (Built) and `disperse` (Encode). Hatched spans are CPU heavy; encode + commitments is not hatched, the CPU panel shows its load.
+
+  - `block build` in `leader_path.*` is `request_block_header_queued` .. `block_built_applied`; it includes the VID encode
+    on the Built path.
   - With `steps.json`, plots and stats cover only views whose t0 lies in a step's measured window `t_mid`..`t_end`.
 
 ### Baselines
@@ -358,8 +639,9 @@ Where:
 | `--tag`                               | required; fleet's on `--fleet` | all          | ghcr image tag pushed by CI                                                                   |
 | `--allocator`                         | none                           | all          | `jemalloc`, `mimalloc`, `snmalloc`, `tcmalloc`                                                |
 | `--nodes`                             | 5                              | provision    | validator count, `node0` included                                                             |
+| `--query-nodes`                       | 1                              | provision    | query service nodes, the first `K` of `--nodes`; above 1 needs `--query-db colocated`         |
 | `--node-type`                         | `c8g.4xlarge`                  | provision    | node instance type                                                                            |
-| `--ctl-type`                          | `c8g.2xlarge`                  | provision    | `ctl` instance type                                                                           |
+| `--ctl-type`                          | `c8g.2xlarge`                  | provision    | `ctl` instance type (`c8g.4xlarge` with `--prover`)                                           |
 | `--root-gb`                           | `auto`                         | provision    | root volume GB; `auto` sizes from the ramp, or from `--offered-gb` with `--search`            |
 | `--pg-iops`, `--pg-mbps`              | 12000, 500                     | provision    | node0 root volume and `volume` store                                                          |
 | `--region`                            | eu-west-1                      | provision    | AWS region                                                                                    |
@@ -376,14 +658,30 @@ Where:
 | `--namespaces`                        | 16                             | all          | namespaces the load spreads over, round robin from 10000; part of the config hash             |
 | `--heartbeat-tx-s`                    | 50                             | all          | 8-byte txs per second for the whole run, 0 for none                                           |
 | `--keep-going`                        | off                            | all          | run every step, then drain                                                                    |
+| `--chaos`                             | off                            | per run      | fault nodes during the load; see [Chaos](#chaos)                                              |
+| `--chaos-min`                         | 10                             | per run      | minutes of load, one 60 s step each                                                           |
+| `--chaos-rate`                        | 4                              | per run      | MB/s of every step                                                                            |
+| `--chaos-seed`                        | 42                             | per run      | seed of the order nodes are faulted in                                                        |
+| `--chaos-kinds`                       | `restart,kill,wipe`            | per run      | comma separated, used in turn, repeats weight; adds `mass-restart`, `mass-kill`; `none`       |
+| `--chaos-gap`                         | 45                             | per run      | seconds between single faults                                                                 |
+| `--chaos-kill-down`                   | 60                             | per run      | seconds a killed node stays down                                                              |
+| `--chaos-recover-timeout`             | 300                            | per run      | seconds a node has to recover; must exceed `--chaos-kill-down`                                |
+| `--chaos-query-floor`                 | 2                              | per run      | query nodes kept up; below `--query-nodes`                                                    |
+| `--chaos-mass-nodes`                  | all nodes                      | per run      | nodes per mass fault; needs a mass kind, at most `--nodes`                                    |
 | `--max-block-size`                    | `50mb`                         | per run      | genesis `max_block_size`                                                                      |
+| `--protocol-version`                  | `0.6`                          | per run      | genesis `base_version` and `upgrade_version`; the images must support it                      |
 | `--node-env KEY=VALUE`                | none                           | per run      | repeatable; node environment                                                                  |
 | `--leader-trace`, `--no-leader-trace` | off                            | per run      | leader trace CSVs and plots                                                                   |
 | `--submit-nodes`                      | nodes                          | per run      | nodes receiving txs, 1..nodes                                                                 |
-| `--latency`                           | `off`                          | per run      | `off`, `decaf-2025`, `mainnet`                                                                |
+| `--slow-nodes`, `--slow-cores`        | off                            | per run      | the last N validator-only nodes run espresso-node on C cores                                  |
+| `--latency`                           | `off`                          | per run      | `off`, `decaf-2025`, `decaf-2026`, `mainnet`; `decaf-2025` with `--chaos`                     |
 | `--no-intra-latency`                  | off                            | per run      | with `--latency`: no same-location delay                                                      |
 | `--tcp-cc`                            | bbr                            | per run      | with `--latency`: TCP congestion control, `bbr`, `cubic`, `bbr_hold` or `bbr3`                |
 | `--mtu`                               | 1500                           | per run      | with `--latency`: interface MTU of the nodes                                                  |
+| `--netem`                             | `delay`; `full` with `--chaos` | per run      | with `--latency`: `full` adds per-pair jitter and loss to the delay                           |
+| `--jitter-ratio`                      | 0.0065                         | per run      | with `--netem full`: floor of the jitter half-width as a ratio of the one-way delay           |
+| `--prover`                            | off                            | per run      | light-client prover on `ctl`; see [Light client prover](#light-client-prover)                 |
+| `--epoch-height`                      | `1000000`; 300 w. `--chaos`    | per run      | genesis `epoch_height`, in blocks; any value stakes every node on L1                          |
 | `--consensus-storage`                 | `fs`                           | per run      | `fs`, `journal` (experimental, not in `main` images); query node uses `storage-sql` with `fs` |
 | `--prune [RETENTION]`                 | off; bare `1m`                 | per run      | node0 prunes data and state older than RETENTION every 30 s; part of the config hash          |
 | `--fleet [FLEET]`                     | none                           | run          | measure on a fleet from `up`                                                                  |
@@ -464,6 +762,11 @@ Progress: one fixed-width line every 10 s, totals at the end.
   256 txs' size, base64-encoded once. Requests are built from slices of the encoded pool.
 - Inclusion: scans of the query node's blocks for the marker. Scans (fetch, JSON, base64, marker search) run in 4
   processes (`SCAN_PROCESSES`), stdlib only.
+- Scans that lag: a tx times out `--tx-timeout-s` after its submit, which frees its in-flight room. A later scan that
+  finds it in a block shown on the query node within `--tx-timeout-s` still includes it; a find in a block shown later
+  leaves it timed out but records its height. At the end of the load the scans go on while such a tx may still be
+  included, for at most `--tx-timeout-s` after the load ended. A lost payload counts as scanned once given up, but not
+  in the benchmark tracker lag.
 - Namespaces 10000 and 10015: the leader disperses a block's namespaces in parallel.
 - With `--clients`, readers fetch each new range of blocks from the query node as a light client does, see `--clients`
   above.
@@ -484,6 +787,15 @@ Each step is judged over its second half. A step stopped early is judged over it
 - Early stop (not with `--keep-going`): from 10 s into a step, decided < 80% of submitted over the last 10 s stops the
   step, which fails on the decided rule.
 - Without `--keep-going` the ramp stops at the first failing step, then runs one refine step halfway back.
+- A tx not yet matched to a block counts as late only as far as the scans prove: until the first height decided after it
+  was sent whose scan is not finished reached a validator, or until now when there is none. A tx that timed out and was
+  never found counts at most its timeout.
+- Two verdicts per step. At the step's end the ramp and the search judge it on what they know then, steer by it and log
+  it in `driver.log` and `steps.json`. `result.json` and the summary judge consensus latency and query lag again on the
+  final `load.jsonl`, `heights.jsonl` and `consensus.jsonl`, as of the last time the run recorded anything. The two can
+  differ while the scans or the query node lag; scans lagging over 1 s p99 mark the run noisy
+  (`benchmark tracker behind`). The final verdict also fails a step when its txs the scans never reached could change
+  its p50 (`consensus latency unknown`). `throughput.png` shades steps by the final verdict.
 
 ### Drain
 
@@ -549,10 +861,10 @@ Each step is judged over its second half. A step stopped early is judged over it
 - vCPUs: an Intel vCPU is a hyperthread (c8i.4xlarge: 16 vCPU = 8 cores). A Graviton vCPU is a physical core
   (c8g.4xlarge: 16 cores).
 - Stake: equal, orchestrator self-registration. 5 nodes give quorum 4, so a lagging `node0` never stalls consensus.
-- Peers: `node0` has state peers like every node and no API peers.
-- Keys: test mnemonic, index 20 + i. No `keygen`, no `stake-for-demo`.
-- Network: cliquenet over private IPs, libp2p over private DNS. The security group allows ssh from this machine's IP
-  only (checkip).
+- Peers: every node has state peers. Query nodes set `ESPRESSO_NODE_API_PEERS` to the other query nodes; the single
+  query node has none.
+- Keys: test mnemonic, index 20 + i. No `keygen`. `stake-for-demo` only with `--epoch-height`.
+- Network: cliquenet over private IPs. The security group allows ssh from this machine's IP only (checkip).
 - Images: `ghcr.io/espressosystems/espresso-network/<component>:<--tag>` plus foundry and postgres. Preflight resolves
   digests, hosts pull by digest, the manifest records them.
 - ssh: every fleet gets an ed25519 key in `<fleet>/ssh/`. The private half is deleted after destroy and kept after a
@@ -620,15 +932,38 @@ real-world RTT. Without it, nodes see about 0.1 ms (one AZ).
 | ------------ | ------------------------------------------------------------------------------------ | ------------------------------------ | --------- |
 | `off`        | none                                                                                 |                                      |           |
 | `decaf-2025` | 38:28:22:8:4 over eu-central-1, ap-southeast-1, us-east-1, ap-southeast-2, sa-east-1 | measured, `latency-matrix.csv`       | 10 ms     |
+| `decaf-2026` | decaf validator cities by node count, `decaf-locations.json`                         | `max(1 ms, 0.0157 ms/km x distance)` | 1 ms      |
 | `mainnet`    | mainnet validator cities by node count, `mainnet-locations.json`                     | `max(1 ms, 0.0157 ms/km x distance)` | 1 ms      |
 
 - Shaping: HTB root with an unshaped default class; per peer one class, netem leaf and u32 filter keyed on the peer's
   private IP; half the directed RTT on each side.
 - `decaf-2025`: the split of the 2025 benchmark network that emulated Decaf (robnet, espresso-deploy, gitbook benchmarks
   page). The derivation of the counts is not recorded. Decaf in 2026 is 69 % Europe.
+- `decaf-2026`: 32 validators on 2026-10-12 (stake table epoch 6084, `intentionally-bad.decaf.espresso.network` excluded
+  as unresolvable); Europe 22 nodes (62 % stake), North America 3, Asia 4 (Singapore 2, Incheon, Tokyo), Sydney 1,
+  Buenos Aires 1, Johannesburg 1. Regenerate with
+  `uv run --script scripts/network-bench/network-locations decaf --exclude-host intentionally-bad.decaf.espresso.network`.
 - `mainnet`: 92 validators on 2026-10-05; Europe 74 nodes (70 % stake), North America 15, Asia 3. Regenerate with
-  `uv run --script scripts/network-bench/mainnet-locations`, which sends validator IPs to ip-api.com. The file holds
-  only city, country, lat/lon, node count and stake share.
+  `uv run --script scripts/network-bench/network-locations mainnet`, which sends validator IPs to ip-api.com. The file
+  holds only city, country, lat/lon, node count and stake share. Stake shares are recorded but placement uses node
+  counts; every node has equal stake.
+- `--netem full`: netem `delay D J rate 100gbit loss P`, per direction. Jitter J is uniform in D +- J and is the larger
+  of the matrix `netem_jitter_ms` and `--jitter-ratio` times the one-way delay. The default ratio is 0.0065
+  (`JITTER_RATIO` in `latency.py`): the median over the matrix of `sqrt(6) * rtt_stdev_ms / rtt_p50_ms`. Uniform jitter
+  of +-J has stdev J / sqrt(3), a round trip of two independent directions sqrt(2) times that, and D is half the RTT.
+  The matrix p95 and p50 RTT coincide, so a percentile spread gives 0; the largest stdev ratio (5 %) is one outlier and
+  is not used. Loss P is the larger of half the matrix `loss_pct` and 0.01 %. The matrix measured quiet links (jitter at
+  most 1.8 ms, no loss), so the floors dominate; `mainnet`, `decaf-2026` and intra-location links have no measurement
+  and use the floors.
+- With `rate`, netem releases each packet no earlier than the previous one, so on a busy link the delay trends to D + J
+  instead of averaging D: the mean one-way delay under load is up to J above the idle value. The ping probe after
+  shaping runs idle and does not see this.
+- netem with jitter reorders packets inside one TCP flow, which real paths rarely do and which causes spurious
+  retransmits. `rate 100gbit` (above any instance's bandwidth) makes netem queue each packet behind the previous one:
+  jitter varies the delay and keeps the order. Checked on loopback, 2000 UDP packets with `delay 20ms 15ms`: 119
+  inversions without `rate`, 0 with it. Each peer has its own netem leaf, so connections to the same peer stay in order;
+  packets to different peers reorder against each other.
+- The probe after shaping pings with 5 samples; jitter and loss average out inside its tolerance.
 - 0.0157 ms/km: least-squares fit through the origin over the 56 measured AWS pairs (RMSE 33 ms). Fibre at 2/3 c is
   0.0100 ms/km, so 1.57x path stretch. Measured pairs take precedence over the model. The model covers city pairs only.
 - Intra RTT applies between nodes sharing a location. 10 ms is the low end of the 5 to 45 ms band measured between
@@ -678,15 +1013,18 @@ runs/01-run/             one measurement
   genesis.toml topology.json config.json
   hosts/<host>/          node.env|ctl.env, start.sh, agent.json, <container>.log.gz, collect-<k>/ (`collect`),
                          cloud-init-output.log, chrony.txt, host.jsonl, sockets.jsonl (nodes), ena-allowance.txt,
-                         trace/ (--leader-trace)
+                         node-rejoin.env, recreate.sh (--chaos), espresso-node.wiped.log.gz (wiped nodes)
+                         trace/ (--leader-trace: leader_trace_node*.csv, cpu_node*.csv, net_node*.csv)
                          pg-stats.json pg-stats.jsonl pg-statements.json pg-settings.json du-payload.txt (node0)
   cloudwatch/            ec2-node0.json (EBS balance, every run); rds.json (rds runs)
   rds-logs/              postgres logs of the run window (rds runs)
   metrics.jsonl heights.jsonl consensus.jsonl load.jsonl steps.json
   clients.jsonl          --clients: one row per range a reader fetched (ns, reader, start, end, t_start, t_done, bytes, status)
   clients.log            --clients: log of the readers process
-  load-meta.json         start_height, max_in_flight, cap_waits, submit_errors, heartbeat_errors,
+  load-meta.json         start_height, max_in_flight, cap_waits, submit_errors, submit_failovers, submit_duplicates, heartbeat_errors,
                          missing_payloads, drain_s, refine_skipped, stop_reason, marker
+  chaos.jsonl            --chaos: one record per fault, start, rejoin, catch-up, timeout and restore
+  floor.json             --chaos: view timeout floor and node log counters, written by `render`
   stake-table.json final-<node>.prom
   run.json agent-state.json agent.log result.json summary.md throughput.png
   trace/                 trace-plots output (--leader-trace)
@@ -709,8 +1047,9 @@ runs/01-run/             one measurement
 
 #### Published files
 
-- Pushed: `summary.md`, `result.json`, `cost.json`, `throughput.png`, `trace/*.png`, `trace/leader_path.md`,
-  `trace/stats.json`, `index-row.json`, a reduced `manifest.json`. Other files stay local. Symlinks are refused.
+- Pushed: `summary.md`, `result.json`, `cost.json`, `throughput.png`, `trace/*.png`, `trace/*.svg`,
+  `trace/leader_path.md`, `trace/stats.json`, `index-row.json`, a reduced `manifest.json`. Other files stay local.
+  Symlinks are refused.
 - A workflow in the results repo rebuilds its `INDEX.md` and `README.md` (leaderboard, recent runs, totals).
 - The reduced `manifest.json` keeps `fleet`, `created_at`, `git_rev`, `query_db`, `images`, `config` without `node_env`,
   and each host's name, role and instance type. `summary.md` is published as written and lists `--node-env` values.
@@ -732,14 +1071,18 @@ scripts/network-bench/
                          metrics scrape, analysis, validity, compare, summary
   bench                  local driver: preflight, process-compose, host sampling, selftest
   aws-bench              AWS driver (laptop) and host agents (agent-drive, agent-host)
+  chaos.py               --chaos: event schema, fault scheduler and probe, fault rows, chaos report
   nullserver.py          null node for `selftest`
   latency.py             --latency profiles: node placement, RTT matrix, per-node tc script, probes
   latency-matrix.csv     56 measured AWS region pairs (espresso-deploy 34b35f6)
-  mainnet-locations      regenerates mainnet-locations.json from the mainnet stake table
+  network-locations      regenerates <network>-locations.json from the mainnet or decaf stake table
   mainnet-locations.json mainnet validator cities: nodes, stake share, lat/lon (no IPs)
+  decaf-locations.json   decaf validator cities, same fields
   throughput-plot        throughput.png of a run dir (uv script)
   trace-plots            leader trace plots of a run dir (uv script)
-  leadertrace.py         leader critical-path breakdown used by trace-plots
+  leadertrace.py         leader critical-path breakdown and trace/sample readers used by trace-plots
+  finalization_timeline.py timeline.svg of trace-plots
+  leader_window.py       leader_window.png of trace-plots
   instance-types.md      leader block-build time and cost per block per instance type
   genesis.toml           0.6, 100 MB blocks, 1 wei base fee
   process-compose.yaml   local 3-node network

@@ -1,8 +1,11 @@
+mod decide_vid_share_tests;
 mod external_event_handler;
+mod lc_contract_headers;
+mod lc_contract_seed;
 mod message_compat_tests;
 mod proposal_fetcher;
 mod request_response;
-mod startup_catchup;
+mod stake_table_backfill;
 
 pub mod api;
 pub mod catchup;
@@ -10,8 +13,9 @@ pub mod consensus_handle;
 pub mod context;
 pub mod follower;
 pub mod genesis;
+#[cfg(any(test, feature = "testing"))]
+pub mod legacy_chain;
 pub use espresso_keyset as keyset;
-pub mod network;
 pub mod options;
 pub mod persistence;
 pub mod run;
@@ -20,18 +24,17 @@ pub mod state_cert;
 pub mod state_signature;
 pub mod util;
 
-use std::{fmt::Debug, marker::PhantomData, sync::Arc, time::Duration};
+use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy::primitives::U256;
 use anyhow::Context;
 use async_lock::Mutex;
 use catchup::{ParallelStateCatchup, StatePeers};
 use context::SequencerContext;
-use derivative::Derivative;
 use dyn_clone::clone_box;
 use espresso_types::{
-    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, PubKey,
-    SeqTypes, ValidatedState,
+    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, SeqTypes,
+    ValidatedState,
     traits::{EventConsumer, MembershipPersistence},
     v0::traits::SequencerPersistence,
     v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
@@ -57,15 +60,7 @@ pub(crate) fn default_telemetry_endpoint(chain_id: ChainId) -> Option<&'static s
 pub use espresso_types::RECENT_STAKE_TABLES_LIMIT;
 use genesis::L1Finalized;
 pub use genesis::{Genesis, GenesisSource};
-use hotshot::{
-    traits::implementations::{
-        CdnMetricsValue, CdnTopic, CombinedNetworks, GossipConfig, KeyPair, Libp2pNetwork,
-        MemoryNetwork, PushCdnNetwork, RequestResponseConfig, WrappedSignatureKey,
-        derive_libp2p_multiaddr, derive_libp2p_peer_id,
-    },
-    types::SignatureKey,
-};
-use hotshot_libp2p_networking::network::behaviours::dht::store::persistent::DhtPersistentStorage;
+use hotshot_metrics::{Metrics, NoMetrics};
 use hotshot_new_protocol::network::{Cliquenet, message_limit};
 use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
 use hotshot_types::{
@@ -76,62 +71,24 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    traits::{
-        metrics::{Metrics, NoMetrics},
-        network::ConnectedNetwork,
-        node_implementation::{NodeImplementation, NodeType},
-        storage::Storage,
-    },
+    traits::{node_implementation::NodeType, signature_key::SignatureKey, storage::Storage},
     x25519,
 };
-use libp2p::Multiaddr;
 use moka::future::Cache;
-use network::libp2p::split_off_peer_id;
 use options::Identity;
 pub use options::Options;
 use proposal_fetcher::ProposalFetcherConfig;
 pub use run::main;
-use serde::{Deserialize, Serialize};
-use tokio::select;
 use tracing::info;
 use url::Url;
-use vbs::version::{StaticVersion, Version};
+use vbs::version::StaticVersion;
 
 use crate::request_response::data_source::Storage as RequestResponseStorage;
 
-/// The Sequencer node is generic over the hotshot CommChannel.
-#[derive(Derivative, Serialize, Deserialize)]
-#[derivative(
-    Copy(bound = ""),
-    Debug(bound = ""),
-    Default(bound = ""),
-    PartialEq(bound = ""),
-    Eq(bound = ""),
-    Hash(bound = "")
-)]
-pub struct Node<N: ConnectedNetwork<PubKey>, P: SequencerPersistence>(PhantomData<fn(&N, &P)>);
-
-// Using derivative to derive Clone triggers the clippy lint
-// https://rust-lang.github.io/rust-clippy/master/index.html#/incorrect_clone_impl_on_copy_type
-impl<N: ConnectedNetwork<PubKey>, P: SequencerPersistence> Clone for Node<N, P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
 pub type SequencerApiVersion = StaticVersion<0, 1>;
-
-impl<N: ConnectedNetwork<PubKey>, P: SequencerPersistence> NodeImplementation<SeqTypes>
-    for Node<N, P>
-{
-    type Network = N;
-    type Storage = Arc<P>;
-}
 
 #[derive(Clone, Debug)]
 pub struct NetworkParams {
-    /// The address where a CDN marshal is located
-    pub cdn_endpoint: String,
     pub orchestrator_url: Url,
     pub state_relay_server_url: Url,
 
@@ -142,9 +99,6 @@ pub struct NetworkParams {
     pub private_state_key: StateSignKey,
     pub config_peers: Option<Vec<Url>>,
     pub catchup: CatchupParams,
-    /// Per-step timeout for the startup stake-table catchup walk
-    /// (`bootstrap_epoch_window`).
-    pub bootstrap_epoch_catchup_timeout: Duration,
     /// The address to advertise as our public API's URL
     pub public_api_url: Option<Url>,
     /// Cliquenet network address.
@@ -153,76 +107,6 @@ pub struct NetworkParams {
     pub cliquenet_advertise_addr: Option<NetAddr>,
     /// X25519 secret key.
     pub x25519_secret_key: x25519::SecretKey,
-    /// The address to send to other Libp2p nodes to contact us. Required for orchestrator
-    /// bootstrap; optional otherwise. When set, it is added to the swarm as an external address
-    /// so peers can reach us behind NAT.
-    pub libp2p_advertise_address: Option<String>,
-    /// The address to bind to for Libp2p
-    pub libp2p_bind_address: String,
-    /// The (optional) bootstrap node addresses for Libp2p. If supplied, these will
-    /// override the bootstrap nodes specified in the config file.
-    pub libp2p_bootstrap_nodes: Option<Vec<Multiaddr>>,
-
-    /// The heartbeat interval
-    pub libp2p_heartbeat_interval: Duration,
-
-    /// The number of past heartbeats to gossip about
-    pub libp2p_history_gossip: usize,
-    /// The number of past heartbeats to remember the full messages for
-    pub libp2p_history_length: usize,
-
-    /// The target number of peers in the mesh
-    pub libp2p_mesh_n: usize,
-    /// The maximum number of peers in the mesh
-    pub libp2p_mesh_n_high: usize,
-    /// The minimum number of peers in the mesh
-    pub libp2p_mesh_n_low: usize,
-    /// The minimum number of mesh peers that must be outbound
-    pub libp2p_mesh_outbound_min: usize,
-
-    /// The maximum gossip message size
-    pub libp2p_max_gossip_transmit_size: usize,
-
-    /// The maximum direct message size
-    pub libp2p_max_direct_transmit_size: u64,
-
-    /// The maximum number of IHAVE messages to accept from a Libp2p peer within a heartbeat
-    pub libp2p_max_ihave_length: usize,
-
-    /// The maximum number of IHAVE messages to accept from a Libp2p peer within a heartbeat
-    pub libp2p_max_ihave_messages: usize,
-
-    /// The time period that message hashes are stored in the cache
-    pub libp2p_published_message_ids_cache_time: Duration,
-
-    /// The time to wait for a Libp2p message requested through IWANT following an IHAVE advertisement
-    pub libp2p_iwant_followup_time: Duration,
-
-    /// The maximum number of Libp2p messages we will process in a given RPC
-    pub libp2p_max_messages_per_rpc: Option<usize>,
-
-    /// How many times we will allow a peer to request the same message id through IWANT gossip before we start ignoring them
-    pub libp2p_gossip_retransmission: u32,
-
-    /// If enabled newly created messages will always be sent to all peers that are subscribed to the topic and have a good enough score
-    pub libp2p_flood_publish: bool,
-
-    /// The time period that Libp2p message hashes are stored in the cache
-    pub libp2p_duplicate_cache_time: Duration,
-
-    /// Time to live for Libp2p fanout peers
-    pub libp2p_fanout_ttl: Duration,
-
-    /// Initial delay in each Libp2p heartbeat
-    pub libp2p_heartbeat_initial_delay: Duration,
-
-    /// How many Libp2p peers we will emit gossip to at each heartbeat
-    pub libp2p_gossip_factor: f64,
-
-    /// Minimum number of Libp2p peers to emit gossip to during a heartbeat
-    pub libp2p_gossip_lazy: usize,
-
-    pub libp2p_dht_put_quorum: Option<std::num::NonZeroUsize>,
 }
 
 pub struct L1Params {
@@ -236,6 +120,7 @@ pub struct CatchupParams {
     pub backoff: BackoffParams,
     pub base_timeout: Duration,
     pub local_timeout: Duration,
+    pub http_delay: Duration,
 }
 
 pub(crate) enum LoadedNetworkConfig {
@@ -263,9 +148,10 @@ pub async fn init_node<P>(
     identity: Identity,
     proposal_fetcher_config: ProposalFetcherConfig,
     empty_block_delay: Duration,
-) -> anyhow::Result<SequencerContext<network::Production, P>>
+    leader_trace_dir: Option<PathBuf>,
+) -> anyhow::Result<SequencerContext<P>>
 where
-    P: SequencerPersistence + MembershipPersistence + DhtPersistentStorage,
+    P: SequencerPersistence + MembershipPersistence,
     Arc<P>: Storage<SeqTypes>,
 {
     // Expose genesis version fields via the status API.
@@ -406,56 +292,6 @@ where
         .text_family("node".into(), vec!["key".into()])
         .create(vec![pub_key.to_string()]);
 
-    // Parse the Libp2p bind and advertise addresses to multiaddresses
-    let libp2p_bind_address = derive_libp2p_multiaddr(&network_params.libp2p_bind_address)
-        .with_context(|| {
-            format!(
-                "Failed to derive Libp2p bind address of {}",
-                network_params.libp2p_bind_address
-            )
-        })?;
-    let advertise_multiaddr = network_params
-        .libp2p_advertise_address
-        .as_ref()
-        .map(|addr| {
-            derive_libp2p_multiaddr(addr)
-                .with_context(|| format!("Failed to derive Libp2p advertise address of {addr}"))
-        })
-        .transpose()?;
-    let advertise_is_global = match network_params
-        .libp2p_advertise_address
-        .as_deref()
-        .and_then(|s| s.parse::<NetAddr>().ok())
-    {
-        Some(parsed) if !parsed.is_probably_global() => {
-            tracing::error!(
-                "Libp2p advertise address {parsed} is probably not publicly routable. This is \
-                 fine for local testing (demo-native, docker-compose) but is wrong for any real \
-                 deployment: remote peers will fail to dial us."
-            );
-            false
-        },
-        _ => true,
-    };
-
-    // Always pass the configured address to the orchestrator stake table; that path is
-    // testing-only and demo-native legitimately uses loopback.
-    let libp2p_announce_addresses: Vec<Multiaddr> = advertise_multiaddr.iter().cloned().collect();
-
-    // Only register the advertise address as a libp2p `external_address` when it looks
-    // publicly routable: announcing local/private values via Identify / Kademlia poisons peer
-    // routing tables in production. Local tests don't need it since peers find each other via
-    // `libp2p_bootstrap_nodes`.
-    let libp2p_external_addresses: Vec<Multiaddr> = if advertise_is_global {
-        advertise_multiaddr.iter().cloned().collect()
-    } else {
-        Vec::new()
-    };
-
-    info!("Libp2p bind address: {}", libp2p_bind_address);
-    info!("Libp2p announce addresses: {:?}", libp2p_announce_addresses);
-    info!("Libp2p external addresses: {:?}", libp2p_external_addresses);
-
     // Orchestrator client
     let orchestrator_client = OrchestratorClient::new(network_params.orchestrator_url);
 
@@ -466,15 +302,6 @@ where
         network_params.cliquenet_advertise_addr,
         is_da,
     );
-
-    // Derive our Libp2p public key from our private key
-    let libp2p_public_key = derive_libp2p_peer_id::<<SeqTypes as NodeType>::SignatureKey>(
-        &validator_config.private_key,
-    )
-    .with_context(|| "Failed to derive Libp2p peer ID")?;
-
-    // Print the libp2p public key
-    info!("Starting Libp2p with PeerID: {libp2p_public_key}");
 
     let catchup_params = network_params.catchup;
 
@@ -497,23 +324,11 @@ where
                 "waiting for other nodes to connect, DO NOT RESTART until fully connected"
             );
 
-            let registration = orchestrator_registration(&validator_config, genesis.base_version)?;
+            let registration = orchestrator_registration(&validator_config)?;
 
-            let bootstrap_advertise_addr = libp2p_announce_addresses.first().cloned().context(
-                "ESPRESSO_NODE_LIBP2P_ADVERTISE_ADDRESS must be set when bootstrapping a libp2p \
-                 network from the orchestrator",
-            )?;
-
-            let config = get_complete_config(
-                &orchestrator_client,
-                registration.clone(),
-                // Register in our Libp2p advertise address and public key so other nodes
-                // can contact us on startup
-                Some(bootstrap_advertise_addr),
-                Some(libp2p_public_key),
-            )
-            .await?
-            .0;
+            let config = get_complete_config(&orchestrator_client, registration.clone())
+                .await?
+                .0;
 
             tracing::warn!(
                 node_id = config.node_index,
@@ -542,78 +357,6 @@ where
     if persist_config {
         persistence.save_config(&network_config).await?;
     }
-
-    // If the `Libp2p` bootstrap nodes were supplied via the command line, override those
-    // present in the config file.
-    if let Some(bootstrap_nodes) = network_params.libp2p_bootstrap_nodes {
-        if let Some(libp2p_config) = network_config.libp2p_config.as_mut() {
-            // If the libp2p configuration is present, we can override the bootstrap nodes.
-
-            // Split off the peer ID from the addresses
-            libp2p_config.bootstrap_nodes = bootstrap_nodes
-                .into_iter()
-                .map(split_off_peer_id)
-                .collect::<Result<Vec<_>, _>>()
-                .with_context(|| "Failed to parse peer ID from bootstrap node")?;
-        } else {
-            // If not, don't try launching with them. Eventually we may want to
-            // provide a default configuration here instead.
-            tracing::warn!("No libp2p configuration found, ignoring supplied bootstrap nodes");
-        }
-    }
-
-    let node_index = network_config.node_index;
-
-    // If we are a DA node, we need to subscribe to the DA topic
-    let topics = {
-        let mut topics = vec![CdnTopic::Global];
-        if is_da {
-            topics.push(CdnTopic::Da);
-        }
-        topics
-    };
-
-    // Initialize the push CDN network (and perform the initial connection)
-    let cdn_network = PushCdnNetwork::new(
-        network_params.cdn_endpoint,
-        topics,
-        KeyPair {
-            public_key: WrappedSignatureKey(validator_config.public_key),
-            private_key: validator_config.private_key.clone(),
-        },
-        CdnMetricsValue::new(&*metrics),
-    )
-    .with_context(|| format!("Failed to create CDN network {node_index}"))?;
-
-    // Configure gossipsub based on the command line options
-    let gossip_config = GossipConfig {
-        heartbeat_interval: network_params.libp2p_heartbeat_interval,
-        history_gossip: network_params.libp2p_history_gossip,
-        history_length: network_params.libp2p_history_length,
-        mesh_n: network_params.libp2p_mesh_n,
-        mesh_n_high: network_params.libp2p_mesh_n_high,
-        mesh_n_low: network_params.libp2p_mesh_n_low,
-        mesh_outbound_min: network_params.libp2p_mesh_outbound_min,
-        max_ihave_messages: network_params.libp2p_max_ihave_messages,
-        max_transmit_size: network_params.libp2p_max_gossip_transmit_size,
-        max_ihave_length: network_params.libp2p_max_ihave_length,
-        published_message_ids_cache_time: network_params.libp2p_published_message_ids_cache_time,
-        iwant_followup_time: network_params.libp2p_iwant_followup_time,
-        max_messages_per_rpc: network_params.libp2p_max_messages_per_rpc,
-        gossip_retransmission: network_params.libp2p_gossip_retransmission,
-        flood_publish: network_params.libp2p_flood_publish,
-        duplicate_cache_time: network_params.libp2p_duplicate_cache_time,
-        fanout_ttl: network_params.libp2p_fanout_ttl,
-        heartbeat_initial_delay: network_params.libp2p_heartbeat_initial_delay,
-        gossip_factor: network_params.libp2p_gossip_factor,
-        gossip_lazy: network_params.libp2p_gossip_lazy,
-    };
-
-    // Configure request/response based on the command line options
-    let request_response_config = RequestResponseConfig {
-        request_size_maximum: network_params.libp2p_max_direct_transmit_size,
-        response_size_maximum: network_params.libp2p_max_direct_transmit_size,
-    };
 
     let NodeStateParts {
         node_state: instance_state,
@@ -646,55 +389,6 @@ where
         .load_consensus_state(instance_state, version_upgrade)
         .await?;
 
-    let combined_network = {
-        info!("Initializing Libp2p network");
-        // Mainnet keeps today's libp2p protocol strings byte-identical.
-        let chain_id = genesis.chain_config.chain_id;
-        let network_discriminator = (chain_id != MAINNET_CHAIN_ID).then_some(chain_id.0);
-        let p2p_network = Libp2pNetwork::from_config(
-            network_config.clone(),
-            persistence.clone(),
-            gossip_config,
-            request_response_config,
-            libp2p_bind_address,
-            libp2p_external_addresses,
-            &validator_config.public_key,
-            // We need the private key so we can derive our Libp2p keypair
-            // (using https://docs.rs/blake3/latest/blake3/fn.derive_key.html)
-            &validator_config.private_key,
-            hotshot::traits::implementations::Libp2pMetricsValue::new(&*metrics),
-            network_discriminator,
-            network_params.libp2p_dht_put_quorum,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to create libp2p network on node {node_index}; binding to {:?}",
-                network_params.libp2p_bind_address
-            )
-        })?;
-
-        info!("Libp2p network initialized");
-
-        // From `NEW_PROTOCOL_VERSION` on, all consensus traffic runs on
-        // cliquenet and the legacy stack is torn down at startup, so don't
-        // hold up boot waiting for legacy connectivity.
-        if genesis.base_version < versions::NEW_PROTOCOL_VERSION {
-            tracing::warn!("Waiting for at least one connection to be initialized");
-            select! {
-                _ = cdn_network.wait_for_ready() => {
-                    tracing::warn!("CDN connection initialized");
-                },
-                _ = p2p_network.wait_for_ready() => {
-                    tracing::warn!("P2P connection initialized");
-                },
-            };
-        }
-
-        // Combine the CDN and P2P networks
-        CombinedNetworks::new(cdn_network, p2p_network, Some(Duration::from_secs(1)))
-    };
-
     let block_sizes = genesis.block_sizes();
     let cliquenet = {
         let metrics = clone_box(&*metrics);
@@ -721,8 +415,6 @@ where
         }
     };
 
-    let network = Arc::new(combined_network);
-
     let mut ctx = SequencerContext::init(
         network_config,
         version_upgrade,
@@ -733,16 +425,15 @@ where
         storage,
         state_catchup_providers,
         persistence,
-        network.clone(),
         cliquenet,
         Some(network_params.state_relay_server_url),
         &*metrics,
         genesis.stake_table.capacity,
         event_consumer,
         proposal_fetcher_config,
-        network_params.bootstrap_epoch_catchup_timeout,
         empty_block_delay,
         block_sizes,
+        leader_trace_dir,
     )
     .await?;
 
@@ -788,27 +479,16 @@ fn local_validator_config(
 
 /// The config this node registers with the orchestrator. Its `public_config()` is also what
 /// `/ready` posts, since the orchestrator equality-checks that against `known_nodes_with_stake`.
-///
-/// From `NEW_PROTOCOL_VERSION` on it carries the node's cliquenet `connect_info` so peers can
-/// dial us from the stake table, which requires an advertise address to be configured. Before
-/// that version the stake table has no `connect_info`, so it is left out even though the node
-/// already runs cliquenet with the identity in `validator_config`.
+/// It carries the node's cliquenet `connect_info` so peers can dial us from the stake table, which
+/// requires an advertise address to be configured.
 fn orchestrator_registration(
     validator_config: &ValidatorConfig<SeqTypes>,
-    base_version: Version,
 ) -> anyhow::Result<ValidatorConfig<SeqTypes>> {
-    let p2p_addr = if base_version >= versions::NEW_PROTOCOL_VERSION {
-        Some(validator_config.p2p_addr.clone().context(
-            "ESPRESSO_NODE_CLIQUENET_ADVERTISE_ADDRESS must be set when bootstrapping a Cliquenet \
-             network from the orchestrator",
-        )?)
-    } else {
-        None
-    };
-    Ok(ValidatorConfig {
-        p2p_addr,
-        ..validator_config.clone()
-    })
+    validator_config.p2p_addr.as_ref().context(
+        "ESPRESSO_NODE_CLIQUENET_ADVERTISE_ADDRESS must be set when bootstrapping a Cliquenet \
+         network from the orchestrator",
+    )?;
+    Ok(validator_config.clone())
 }
 
 pub(crate) async fn load_or_fetch_network_config<P: SequencerPersistence>(
@@ -887,6 +567,9 @@ where
     P: SequencerPersistence + MembershipPersistence,
     Arc<P>: Storage<SeqTypes>,
 {
+    // Before the L1 work below, which can wait a long time for L1.
+    let first_epoch = genesis.first_epoch()?;
+
     let l1_client = l1_params
         .options
         .with_metrics(metrics)
@@ -928,15 +611,22 @@ where
         genesis_state.prefund_account(*address, *amount);
     }
 
-    let state_catchup_providers = ParallelStateCatchup::new(&[], catchup.local_timeout);
-    let state_peers = StatePeers::<SequencerApiVersion>::from_urls(
-        catchup.state_peers,
-        catchup.backoff,
-        catchup.base_timeout,
-        metrics,
-    );
-    state_catchup_providers.add_provider(Arc::new(state_peers));
-    match persistence.clone().into_catchup_provider(catchup.backoff) {
+    let state_catchup_providers = ParallelStateCatchup::new(&[], catchup.local_timeout)
+        .with_fallback_delay(catchup.http_delay);
+    if !catchup.state_peers.is_empty() {
+        let state_peers = StatePeers::<SequencerApiVersion>::from_urls(
+            catchup.state_peers,
+            catchup.backoff,
+            catchup.base_timeout,
+            metrics,
+        );
+        state_catchup_providers.add_fallback_provider(Arc::new(state_peers));
+    }
+    // Local is a single attempt per call; remote providers retry.
+    match persistence
+        .clone()
+        .into_catchup_provider(BackoffParams::disabled())
+    {
         Ok(provider) => {
             state_catchup_providers.add_provider(Arc::new(provider));
         },
@@ -973,19 +663,22 @@ where
     let block_reward = fetcher.fetch_fixed_block_reward().await.ok();
     info!("Block reward fetched: {:?}", block_reward);
     let epoch_height = genesis.epoch_height.unwrap_or_default();
-    let mut membership = EpochCommittees::new_stake(
+    let mut membership = EpochCommittees::new(
         network_config.config.known_nodes_with_stake.clone(),
         network_config.config.known_da_nodes.clone(),
         block_reward,
         fetcher,
         epoch_height,
-    );
+        first_epoch,
+    )?;
     info!("Membership created. Reloading stake");
     membership.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
     info!("Stake reloaded");
 
     let persistence = Arc::new(persistence);
-    let coordinator = EpochMembershipCoordinator::new(membership, epoch_height, &persistence);
+    let epoch_length =
+        std::num::NonZeroU64::new(epoch_height).context("genesis needs a positive epoch_height")?;
+    let coordinator = EpochMembershipCoordinator::new(membership, epoch_length, &persistence);
 
     let epoch_rewards_calculator = Arc::new(Mutex::new(EpochRewardsCalculator::new()));
 
@@ -1020,11 +713,9 @@ where
     })
 }
 
-/// Scans the whole L1 contract history when nothing is persisted yet, keeping every
-/// `bootstrap_epoch_window` step bounded to one epoch instead of loading that scan onto
-/// the first step, which silently downgrades the node to a stale epoch window when it
-/// exceeds its timeout. Untimed: an unreachable L1 panics after
-/// `l1_events_max_retry_duration`.
+/// Scans the whole L1 contract history when nothing is persisted yet, so that the seed's
+/// installs, the follower's polls and the startup dial do not load that scan onto their first
+/// read. Untimed: an unreachable L1 panics after `l1_events_max_retry_duration`.
 pub(crate) async fn prefetch_stake_table_events(
     fetcher: &Fetcher,
     l1_client: &espresso_types::v0::L1Client,
@@ -1035,14 +726,11 @@ pub(crate) async fn prefetch_stake_table_events(
         return Ok(());
     };
 
-    // Not redundant: a genesis pinning a complete L1 block never waits on the L1 client,
-    // so it reaches this with an empty snapshot.
-    l1_client.wait_for_finalized_block(l1_genesis.number).await;
+    // A pinned genesis block never waits on the L1 client, so the snapshot may be empty here.
+    // Does not fetch the genesis block itself: RPCs that prune old history no longer serve it.
     let finalized = l1_client
-        .snapshot()
-        .await
-        .finalized
-        .context("no finalized L1 block after waiting for the genesis block")?;
+        .wait_for_latest_finalized_at_least(l1_genesis.number)
+        .await;
 
     tracing::info!(
         target: "announce",
@@ -1154,7 +842,7 @@ pub mod testing {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        ChainConfig, Event, FeeAccount, L1Client, NetworkConfig, PubKey, SeqTypes, Transaction,
+        ChainConfig, FeeAccount, Header, L1Client, NetworkConfig, PubKey, SeqTypes, Transaction,
         Upgrade, UpgradeMap, UpgradeMode,
         eth_signature_key::EthKeyPair,
         v0::traits::{EventConsumer, NullEventConsumer, PersistenceOptions, StateCatchup},
@@ -1163,17 +851,11 @@ pub mod testing {
         future::join_all,
         stream::{Stream, StreamExt},
     };
-    use hotshot::{
-        traits::{
-            BlockPayload,
-            implementations::{MasterMap, MemoryNetwork},
-        },
-        types::EventType,
+    use hotshot_contract_adapter::{
+        sol_types::{LightClientStateSol, LightClientV3Mock},
+        stake_table::StakeTableContractVersion,
     };
-    use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
-    use hotshot_testing::block_builder::{
-        BuilderTask, SimpleBuilderImplementation, TestBuilderImplementation,
-    };
+    use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         HotShotConfig, PeerConfig, PeerConnectInfo,
         data::EpochNumber,
@@ -1181,9 +863,10 @@ pub mod testing {
         light_client::StateKeyPair,
         new_protocol::CoordinatorEvent,
         traits::{
-            EncodeBytes, block_contents::BlockHeader, metrics::NoMetrics, network::Topic,
+            BlockPayload, EncodeBytes, block_contents::BlockHeader,
             signature_key::BuilderSignatureKey,
         },
+        utils::epoch_from_block_number,
     };
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha20Rng;
@@ -1210,44 +893,15 @@ pub mod testing {
         >,
     >;
 
-    pub async fn run_test_builder<const NUM_NODES: usize>(
-        port: Option<u16>,
-    ) -> (Box<dyn BuilderTask<SeqTypes>>, Url) {
-        let port = match port {
-            Some(p) => p,
-            None => reserve_tcp_port().expect("OS should have ephemeral ports available"),
-        };
-
-        // This should never fail.
-        let url: Url = format!("http://localhost:{port}")
-            .parse()
-            .expect("Failed to parse builder URL");
-        tracing::info!("Starting test builder on {url}");
-
-        let task = <SimpleBuilderImplementation as TestBuilderImplementation<SeqTypes>>::start(
-            NUM_NODES,
-            format!("http://0.0.0.0:{port}")
-                .parse()
-                .expect("Failed to parse builder listener"),
-            (),
-            HashMap::new(),
-        )
-        .await;
-
-        (task, url)
-    }
-
     pub struct TestConfigBuilder<const NUM_NODES: usize> {
         config: HotShotConfig<SeqTypes>,
         priv_keys: Vec<BLSPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
-        master_map: Arc<MasterMap<PubKey>>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
         anvil_provider: Option<AnvilFillProvider>,
         signer: LocalSigner<SigningKey>,
         state_relay_url: Option<Url>,
-        builder_port: Option<u16>,
         upgrades: BTreeMap<Version, Upgrade>,
         coordinator_addrs: Vec<NetAddr>,
         contracts: Option<Contracts>,
@@ -1315,11 +969,6 @@ pub mod testing {
     }
 
     impl<const NUM_NODES: usize> TestConfigBuilder<NUM_NODES> {
-        pub fn builder_port(mut self, builder_port: Option<u16>) -> Self {
-            self.builder_port = builder_port;
-            self
-        }
-
         pub fn state_relay_url(mut self, url: Url) -> Self {
             self.state_relay_url = Some(url);
             self
@@ -1513,12 +1162,10 @@ pub mod testing {
                 config: self.config,
                 priv_keys: self.priv_keys,
                 state_key_pairs: self.state_key_pairs,
-                master_map: self.master_map,
                 l1_url: self.l1_url,
                 l1_opt: self.l1_opt,
                 signer: self.signer,
                 state_relay_url: self.state_relay_url,
-                builder_port: self.builder_port,
                 upgrades: self.upgrades,
                 anvil_provider: self.anvil_provider,
                 coordinator_addrs: self.coordinator_addrs,
@@ -1574,8 +1221,6 @@ pub mod testing {
                 )
                 .collect::<Vec<_>>();
 
-            let master_map = MasterMap::new();
-
             let builder_port = reserve_tcp_port().unwrap();
 
             let config: HotShotConfig<SeqTypes> = HotShotConfig {
@@ -1590,7 +1235,7 @@ pub mod testing {
                 view_sync_timeout: Duration::from_secs(1),
                 data_request_delay: Duration::from_secs(1),
                 builder_urls: vec1::vec1![
-                    Url::parse(&format!("http://127.0.0.1:{builder_port}")).unwrap()
+                    Url::parse(&format!("http://localhost:{builder_port}")).unwrap()
                 ],
                 builder_timeout: Duration::from_secs(1),
                 start_threshold: (
@@ -1626,11 +1271,10 @@ pub mod testing {
                 config,
                 priv_keys,
                 state_key_pairs,
-                master_map,
                 l1_url: anvil_provider.anvil().endpoint().parse().unwrap(),
                 l1_opt: L1ClientOptions {
                     stake_table_update_interval: Duration::from_secs(5),
-                    l1_events_max_block_range: 1000,
+                    l1_events_max_block_range: std::num::NonZeroU64::new(1000).unwrap(),
                     l1_polling_interval: Duration::from_secs(1),
                     subscription_timeout: Duration::from_secs(5),
                     ..Default::default()
@@ -1638,7 +1282,6 @@ pub mod testing {
                 anvil_provider: Some(anvil_provider),
                 signer,
                 state_relay_url: None,
-                builder_port: None,
                 upgrades: Default::default(),
                 coordinator_addrs,
                 contracts: None,
@@ -1651,13 +1294,11 @@ pub mod testing {
         config: HotShotConfig<SeqTypes>,
         priv_keys: Vec<BLSPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
-        master_map: Arc<MasterMap<PubKey>>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
         anvil_provider: Option<AnvilFillProvider>,
         signer: LocalSigner<SigningKey>,
         state_relay_url: Option<Url>,
-        builder_port: Option<u16>,
         upgrades: BTreeMap<Version, Upgrade>,
         /// Per-node cliquenet coordinator bind addresses, indexed by node.
         coordinator_addrs: Vec<NetAddr>,
@@ -1674,14 +1315,6 @@ pub mod testing {
 
         pub fn hotshot_config(&self) -> &HotShotConfig<SeqTypes> {
             &self.config
-        }
-
-        pub fn set_builder_urls(&mut self, builder_urls: vec1::Vec1<Url>) {
-            self.config.builder_urls = builder_urls;
-        }
-
-        pub fn builder_port(&self) -> Option<u16> {
-            self.builder_port
         }
 
         pub fn signer(&self) -> LocalSigner<SigningKey> {
@@ -1772,6 +1405,42 @@ pub mod testing {
             self.contracts.clone()
         }
 
+        /// Sets the mock LC contract's `finalizedState` to `header`'s height and `block_comm_root`,
+        /// as a prover would after proving it; `viewNum` keeps its value. `commitment_header`
+        /// supplies the `block_comm_root`: `header` for a valid state, another header for one no
+        /// header at that height matches. `contracts` are those the network deployed.
+        pub async fn set_lc_contract_finalized_state(
+            &self,
+            contracts: &Contracts,
+            header: &Header,
+            commitment_header: &Header,
+        ) -> anyhow::Result<()> {
+            let address = contracts
+                .address(Contract::LightClientProxy)
+                .context("no LightClientProxy deployed")?;
+            let provider = ProviderBuilder::new()
+                .wallet(EthereumWallet::from(self.signer.clone()))
+                .connect_http(self.l1_url.clone());
+            let lc = LightClientV3Mock::new(address, &provider);
+            let current = LightClientStateSol::from(lc.finalizedState().call().await?);
+            let proven =
+                LightClientStateSol::from(header.get_light_client_state(ViewNumber::new(0))?);
+            let committed = LightClientStateSol::from(
+                commitment_header.get_light_client_state(ViewNumber::new(0))?,
+            );
+            let state = LightClientStateSol {
+                viewNum: current.viewNum,
+                blockCommRoot: committed.blockCommRoot,
+                ..proven
+            };
+            lc.setFinalizedState(state.into())
+                .send()
+                .await?
+                .watch()
+                .await?;
+            Ok(())
+        }
+
         pub fn validator_providers(
             &self,
         ) -> Vec<(Address, impl Provider + Clone + use<NUM_NODES>)> {
@@ -1791,7 +1460,7 @@ pub mod testing {
         pub async fn init_nodes(
             &self,
             upgrade: versions::Upgrade,
-        ) -> Vec<SequencerContext<network::Memory, NoStorage>> {
+        ) -> Vec<SequencerContext<NoStorage>> {
             join_all((0..self.num_nodes()).map(|i| async move {
                 self.init_node(
                     i,
@@ -1818,6 +1487,37 @@ pub mod testing {
         pub async fn init_node<P: PersistenceOptions>(
             &self,
             i: usize,
+            state: ValidatedState,
+            persistence_opt: P,
+            state_peers: Option<impl StateCatchup + 'static>,
+            storage: Option<RequestResponseStorage>,
+            metrics: &dyn Metrics,
+            stake_table_capacity: usize,
+            event_consumer: impl EventConsumer + 'static,
+            upgrade: versions::Upgrade,
+            upgrades: BTreeMap<Version, Upgrade>,
+        ) -> SequencerContext<P::Persistence> {
+            self.try_init_node(
+                i,
+                state,
+                persistence_opt,
+                state_peers,
+                storage,
+                metrics,
+                stake_table_capacity,
+                event_consumer,
+                upgrade,
+                upgrades,
+            )
+            .await
+            .expect("node initializes")
+        }
+
+        /// [`Self::init_node`], returning the error `SequencerContext::init` refuses with.
+        #[allow(clippy::too_many_arguments)]
+        pub async fn try_init_node<P: PersistenceOptions>(
+            &self,
+            i: usize,
             mut state: ValidatedState,
             mut persistence_opt: P,
             state_peers: Option<impl StateCatchup + 'static>,
@@ -1827,7 +1527,7 @@ pub mod testing {
             event_consumer: impl EventConsumer + 'static,
             upgrade: versions::Upgrade,
             upgrades: BTreeMap<Version, Upgrade>,
-        ) -> SequencerContext<network::Memory, P::Persistence> {
+        ) -> anyhow::Result<SequencerContext<P::Persistence>> {
             let config = self.config.clone();
             let my_peer_config = &config.known_nodes_with_stake[i];
             let is_da = config.known_da_nodes.contains(my_peer_config);
@@ -1854,19 +1554,6 @@ pub mod testing {
                 p2p_addr: Some(coordinator_addr.clone()),
             };
 
-            let topics = if is_da {
-                vec![Topic::Global, Topic::Da]
-            } else {
-                vec![Topic::Global]
-            };
-
-            let network = Arc::new(MemoryNetwork::new(
-                &pub_key,
-                &self.master_map,
-                &topics,
-                None,
-            ));
-
             // Make sure the builder account is funded.
             let builder_account = Self::builder_key().fee_account();
             tracing::info!(%builder_account, "prefunding builder account");
@@ -1885,9 +1572,10 @@ pub mod testing {
             }
 
             // If we have a working local catchup provider, add it
+            // Local is a single attempt per call; remote providers retry.
             match persistence
                 .clone()
-                .into_catchup_provider(BackoffParams::default())
+                .into_catchup_provider(BackoffParams::disabled())
             {
                 Ok(local_catchup) => {
                     catchup_providers.add_provider(local_catchup);
@@ -1916,13 +1604,17 @@ pub mod testing {
             fetcher.spawn_update_loop().await;
 
             let block_reward = fetcher.fetch_fixed_block_reward().await.ok();
-            let mut membership = EpochCommittees::new_stake(
+            let mut membership = EpochCommittees::new(
                 config.known_nodes_with_stake.clone(),
                 config.known_da_nodes.clone(),
                 block_reward,
                 fetcher,
                 config.epoch_height,
-            );
+                EpochNumber::new(epoch_from_block_number(
+                    config.epoch_start_block,
+                    config.epoch_height,
+                )),
+            )?;
             membership.reload_stake(50).await;
 
             let membership = Arc::new(membership);
@@ -1930,7 +1622,7 @@ pub mod testing {
 
             let coordinator = EpochMembershipCoordinator::new(
                 membership,
-                config.epoch_height,
+                std::num::NonZeroU64::new(config.epoch_height).unwrap(),
                 &persistence.clone(),
             );
 
@@ -1996,19 +1688,17 @@ pub mod testing {
                 storage,
                 catchup_providers,
                 persistence,
-                network,
                 coordinator_network,
                 self.state_relay_url.clone(),
                 metrics,
                 stake_table_capacity,
                 event_consumer,
                 Default::default(),
-                Duration::from_secs(2),
                 Duration::from_millis(500),
                 BTreeMap::from([(upgrade.base, max_block_size)]),
+                None,
             )
             .await
-            .unwrap()
         }
 
         pub fn builder_key() -> EthKeyPair {
@@ -2016,21 +1706,15 @@ pub mod testing {
         }
     }
 
-    // Wait for the submitted transaction to be sequenced in a decided block. Return the block
-    // number containing the transaction and the block payload size.
-    /// The leaves a decide event finalizes, newest first. Decides arrive as
-    /// `LegacyEvent` before the new protocol and as `NewDecide` after.
+    /// The leaves a decide event finalizes, newest first.
     pub fn decided_leaves(event: &CoordinatorEvent<SeqTypes>) -> Option<&[LeafInfo<SeqTypes>]> {
         match event {
-            CoordinatorEvent::LegacyEvent(Event {
-                event: EventType::Decide { leaf_chain, .. },
-                ..
-            }) => Some(leaf_chain),
             CoordinatorEvent::NewDecide { leaf_infos, .. } => Some(leaf_infos),
             _ => None,
         }
     }
 
+    /// Wait for `submitted_txn` to be decided; returns its block number and payload size.
     pub async fn wait_for_decide_on_handle(
         events: &mut (impl Stream<Item = CoordinatorEvent<SeqTypes>> + Unpin),
         submitted_txn: &Transaction,
@@ -2108,13 +1792,8 @@ pub mod testing {
         tracing::info!(target_epoch, "waiting for epoch");
         let mut last_seen = None;
         while let Some(event) = events.next().await {
-            // Decides arrive as `LegacyEvent` before the new protocol and as
-            // `NewDecide` after; both carry the most recent leaf first.
+            // A decide carries its most recent leaf first.
             let leaf = match event {
-                CoordinatorEvent::LegacyEvent(Event {
-                    event: EventType::Decide { leaf_chain, .. },
-                    ..
-                }) => leaf_chain[0].leaf.clone(),
                 CoordinatorEvent::NewDecide { leaf_infos, .. } => leaf_infos[0].leaf.clone(),
                 _ => continue,
             };
@@ -2146,7 +1825,6 @@ mod test {
     };
     use test_utils::reserve_tcp_port;
     use testing::{TestConfigBuilder, decided_leaves, wait_for_decide_on_handle};
-    use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION};
 
     use super::{local_validator_config, orchestrator_registration};
     use crate::api::{
@@ -2200,11 +1878,8 @@ mod test {
         assert!(without_addr.public_config().connect_info.is_none());
     }
 
-    /// The stake table only carries cliquenet `connect_info` from `NEW_PROTOCOL_VERSION` on. The
-    /// orchestrator registration leaves it out before that, although the node's own config has
-    /// it, and requires an advertise address after.
     #[test]
-    fn orchestrator_registration_publishes_connect_info_only_on_new_protocol() {
+    fn orchestrator_registration_publishes_connect_info() {
         let keys = test_keys();
         let advertise: NetAddr = "node.example.com:9977".parse().unwrap();
         let config = local_validator_config(
@@ -2215,12 +1890,9 @@ mod test {
             false,
         );
 
-        let legacy = orchestrator_registration(&config, EPOCH_VERSION).unwrap();
-        assert!(legacy.public_config().connect_info.is_none());
-
-        let new_protocol = orchestrator_registration(&config, NEW_PROTOCOL_VERSION).unwrap();
+        let registration = orchestrator_registration(&config).unwrap();
         assert_eq!(
-            new_protocol
+            registration
                 .public_config()
                 .connect_info
                 .map(|i| i.p2p_addr),
@@ -2229,7 +1901,7 @@ mod test {
 
         let unconfigured =
             local_validator_config(keys.staking, keys.state, &keys.x25519, None, false);
-        assert!(orchestrator_registration(&unconfigured, NEW_PROTOCOL_VERSION).is_err());
+        assert!(orchestrator_registration(&unconfigured).is_err());
     }
 
     #[test]
@@ -2362,5 +2034,62 @@ mod test {
                 break;
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None)]
+    #[case::zero(Some(0))]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn init_node_state_rejects_epochless_genesis_before_l1(
+        #[case] epoch_height: Option<u64>,
+    ) {
+        use espresso_types::v0::traits::PersistenceOptions;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../data/genesis/mainnet.toml");
+        let mut genesis = Genesis::from_file(&path).unwrap();
+        genesis.epoch_height = epoch_height;
+        // Nothing listens on the L1 port and this block is never finalized, so L1 work cannot finish.
+        genesis.l1_finalized = L1Finalized::Number { number: u64::MAX };
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let l1_params = L1Params {
+            urls: vec![format!("http://127.0.0.1:{port}").parse().unwrap()],
+            options: L1ClientOptions::default(),
+        };
+        let catchup = CatchupParams {
+            state_peers: vec![],
+            backoff: Default::default(),
+            base_timeout: Duration::from_secs(2),
+            local_timeout: Duration::from_secs(5),
+            http_delay: Duration::ZERO,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let persistence = persistence::fs::Options::new(tmp.path().into())
+            .create()
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            init_node_state(
+                &genesis,
+                &NetworkConfig::<SeqTypes>::default(),
+                l1_params,
+                catchup,
+                persistence,
+                &NoMetrics,
+            ),
+        )
+        .await;
+
+        let err = match result {
+            Ok(Err(err)) => err,
+            Ok(Ok(_)) => panic!("init_node_state accepted epoch_height={epoch_height:?}"),
+            Err(_) => panic!("init_node_state did not return within 10s: it is doing L1 work"),
+        };
+        assert!(
+            format!("{err:#}").contains("epoch_height"),
+            "expected an epoch_height error, got: {err:#}"
+        );
     }
 }

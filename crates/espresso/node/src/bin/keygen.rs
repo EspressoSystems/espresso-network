@@ -11,9 +11,11 @@ use clap::{Parser, ValueEnum};
 use derive_more::Display;
 use espresso_node::keyset::{KeySet, KeySetOptions};
 use espresso_utils::logging;
-use hotshot::types::SignatureKey;
-use hotshot_types::{light_client::StateKeyPair, signature_key::BLSPubKey, x25519};
-use rand::{SeedableRng, rngs::StdRng};
+use hotshot_types::{
+    light_client::StateKeyPair, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
+    x25519,
+};
+use rand::{Rng as _, SeedableRng, rngs::StdRng};
 use tagged_base64::TaggedBase64;
 use tracing::info_span;
 
@@ -124,7 +126,8 @@ fn main() -> anyhow::Result<()> {
     );
 
     if opts.key_options.mnemonic.is_none() {
-        opts.key_options.mnemonic = Some(Mnemonic::new(&mut StdRng::from_entropy()));
+        let entropy: [u8; 16] = StdRng::from_entropy().r#gen();
+        opts.key_options.mnemonic = Some(Mnemonic::new_from_entropy(entropy.into()));
     }
 
     if let Some(ref out_dir) = opts.out {
@@ -148,7 +151,7 @@ fn main() -> anyhow::Result<()> {
 
             // Write the mnemonic and index as a comment at the top
             if let Some(mnemonic) = &opts.key_options.mnemonic {
-                writeln!(file, "# Mnemonic: {}", mnemonic.to_phrase())?;
+                writeln!(file, "# Mnemonic: {}", mnemonic.to_phrase().as_str())?;
                 writeln!(file, "# Index: {index}")?;
             }
             Box::new(file) as Box<dyn Write>

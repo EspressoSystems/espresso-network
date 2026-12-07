@@ -20,10 +20,9 @@
 //! If this test is failing and you did not intend to change the consensus API, figure out what
 //! code changed caused the serialization change and revert it.
 
-use std::{fmt::Debug, path::Path, slice};
+use std::{collections::BTreeMap, fmt::Debug, path::Path, slice};
 
 use alloy::primitives::U256;
-use bitvec::bitvec;
 use committable::Committable;
 use espresso_types::{
     EpochCommittees, Leaf, Leaf2, NewProposal, NodeState, Payload, PubKey, SeqTypes, Transaction,
@@ -34,8 +33,8 @@ use hotshot_example_types::{node_types::TEST_VERSIONS, storage_types::TestStorag
 use hotshot_new_protocol::message::{
     BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, DedupManifest,
     EpochChangeMessage, Message as NewProtocolMessage, MessageType, ProposalFetchMessage,
-    ProposalFetchRequest, ProposalMessage, TimeoutVoteMessage, TimeoutVoteMessage3,
-    TransactionMessage, Unchecked, Validated, Vote1,
+    ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutVoteMessage,
+    TimeoutVoteMessage3, TransactionMessage, Unchecked, Validated, Vote1,
     fetch::{Request, Response},
     payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
 };
@@ -44,7 +43,7 @@ use hotshot_types::{
     data::{
         DaProposal, DaProposal2, EpochNumber, QuorumProposal, UpgradeProposal, UpgradeProposal2,
         VidDisperse2, ViewChangeEvidence, ViewNumber,
-        vid_disperse::{ADVZDisperse, AvidmGf2DisperseShareFragment, AvidmGf2NamespacePiece},
+        vid_disperse::{ADVZDisperseShare, AvidmGf2DisperseShareFragment, AvidmGf2NamespacePiece},
     },
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StakeTableState, StateKeyPair},
@@ -52,14 +51,16 @@ use hotshot_types::{
         DaConsensusMessage, DataMessage, GeneralConsensusMessage, Message, MessageKind, Proposal,
         SequencingMessage,
     },
+    signer::Signer,
     simple_certificate::{
-        DaCertificate, LightClientStateUpdateCertificateV2, QuorumCertificate, SimpleCertificate,
-        TimeoutCertificate, TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence,
-        UpgradeCertificate, UpgradeCertificate2, ViewSyncCommitCertificate,
-        ViewSyncFinalizeCertificate, ViewSyncPreCommitCertificate,
+        DaCertificate, LatestTimeoutSignatures, LightClientStateUpdateCertificateV2,
+        QuorumCertificate, SimpleCertificate, TimeoutCertificate, TimeoutCertificate2,
+        TimeoutCertificate3, TimeoutEvidence, TimeoutSignatures, UpgradeCertificate,
+        UpgradeCertificate2, ViewSyncCommitCertificate, ViewSyncFinalizeCertificate,
+        ViewSyncPreCommitCertificate,
     },
     simple_vote::{
-        DaData, DaVote, LightClientStateUpdateVote2, QuorumData, QuorumData2, QuorumVote,
+        DaData, DaVote, LightClientStateUpdateVote2, LockView, QuorumData, QuorumData2, QuorumVote,
         SimpleVote, TimeoutData, TimeoutData2, TimeoutData3, TimeoutVote, UpgradeProposalData,
         UpgradeProposalData2, UpgradeVote, ViewSyncCommitData, ViewSyncCommitVote,
         ViewSyncFinalizeData, ViewSyncFinalizeVote, ViewSyncPreCommitData, ViewSyncPreCommitVote,
@@ -68,13 +69,16 @@ use hotshot_types::{
     traits::{
         BlockPayload, EncodeBytes,
         block_contents::BlockHeader,
-        election::Membership,
         node_implementation::NodeType,
-        signature_key::{LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey},
+        signature_key::{
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
+            StakeTableEntryType,
+        },
     },
     utils::EpochTransitionIndicator,
-    vid::avidm_gf2::AvidmGf2Scheme,
+    vid::{advz::advz_scheme, avidm_gf2::AvidmGf2Scheme},
 };
+use jf_advz::VidScheme;
 use pretty_assertions::assert_eq;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -165,29 +169,10 @@ where
     assert_eq!(&parsed, expected);
 }
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 async fn test_message_compat<Ver: StaticVersionType>(_ver: Ver) {
     let (sender, priv_key) = PubKey::generated_from_seed_indexed(Default::default(), 0);
-    let signature = PubKey::sign(&priv_key, &[]).unwrap();
-    let committee = vec![PeerConfig::test_default()]; /* one committee member, necessary to generate a VID share */
-    let storage = TestStorage::default();
-    let epoch_height = 10;
-
-    let membership = EpochMembershipCoordinator::new(
-        EpochCommittees::new_stake(
-            committee.clone(),
-            committee,
-            None,
-            Fetcher::mock(),
-            epoch_height,
-        ),
-        epoch_height,
-        &storage,
-    );
-
-    EpochMembershipCoordinator::<SeqTypes>::membership(&membership)
-        .set_first_epoch(1.into(), [0u8; 32]);
-
+    let signature = PubKey::sign(&priv_key, &[], SchemeId::Bls).unwrap();
     let upgrade_data = UpgradeProposalData {
         old_version: Version { major: 0, minor: 1 },
         new_version: Version { major: 1, minor: 0 },
@@ -327,6 +312,17 @@ async fn test_message_compat<Ver: StaticVersionType>(_ver: Ver) {
             view_number: ViewNumber::genesis(),
         }),
     ];
+    let mut vid = advz_scheme(1).disperse(payload.encode()).unwrap();
+    let vid_share = ADVZDisperseShare::<SeqTypes> {
+        view_number: ViewNumber::genesis(),
+        payload_commitment: vid.commit,
+        share: vid.shares.remove(0),
+        common: vid.common,
+        recipient_key: PeerConfig::<SeqTypes>::test_default()
+            .stake_table_entry
+            .public_key(),
+    };
+
     let da_messages = [
         DaConsensusMessage::DaProposal(Proposal {
             data: DaProposal {
@@ -361,18 +357,7 @@ async fn test_message_compat<Ver: StaticVersionType>(_ver: Ver) {
             Default::default(),
         )),
         DaConsensusMessage::VidDisperseMsg(Proposal {
-            data: ADVZDisperse::calculate_vid_disperse(
-                &payload,
-                &membership,
-                ViewNumber::genesis(),
-                Some(EpochNumber::genesis()),
-                Some(EpochNumber::new(1)),
-            )
-            .await
-            .unwrap()
-            .0
-            .to_shares()
-            .remove(0),
+            data: vid_share,
             signature: signature.clone(),
             _pd: Default::default(),
         }),
@@ -427,24 +412,24 @@ fn assemble_qc_signature(
     priv_key: &<PubKey as SignatureKey>::PrivateKey,
     commitment: &[u8],
 ) -> <PubKey as SignatureKey>::QcType {
-    let partial = PubKey::sign(priv_key, commitment).unwrap();
+    let partial = PubKey::sign(priv_key, commitment, SchemeId::Bls).unwrap();
     let stake_entries = vec![signer.stake_table_entry(U256::from(1))];
     let params = <PubKey as SignatureKey>::public_parameter(&stake_entries, U256::from(1));
-    let signers = bitvec![1; stake_entries.len()];
-    <PubKey as SignatureKey>::assemble(&params, signers.as_bitslice(), &[partial])
+    let signatures = BTreeMap::from([(0, partial)]);
+    <PubKey as SignatureKey>::assemble(&params, &signatures).unwrap()
 }
 
 /// One instance of every new protocol message variant.
 ///
 /// Optional fields are populated wherever a variant allows it, so the vector pins the encoding of
 /// the `Some` case rather than the cheaper `None` case.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 async fn reference_new_protocol_messages(
     version: Version,
 ) -> Vec<NewProtocolMessage<SeqTypes, Validated>> {
     let bind_timeout_epoch = version >= TIMEOUT_EPOCH_VERSION;
     let (sender, priv_key) = PubKey::generated_from_seed_indexed(Default::default(), 0);
-    let signature = PubKey::sign(&priv_key, &[]).unwrap();
+    let signature = PubKey::sign(&priv_key, &[], SchemeId::Bls).unwrap();
     let view = ViewNumber::genesis();
     let epoch = EpochNumber::new(1);
     let epoch_height = 10;
@@ -453,18 +438,18 @@ async fn reference_new_protocol_messages(
     let committee = vec![PeerConfig::test_default()];
     let storage = TestStorage::default();
     let membership = EpochMembershipCoordinator::new(
-        EpochCommittees::new_stake(
+        EpochCommittees::new(
             committee.clone(),
             committee,
             None,
             Fetcher::mock(),
             epoch_height,
-        ),
-        epoch_height,
+            1.into(),
+        )
+        .expect("genesis without duplicate keys"),
+        std::num::NonZeroU64::new(epoch_height).unwrap(),
         &storage,
     );
-    EpochMembershipCoordinator::<SeqTypes>::membership(&membership)
-        .set_first_epoch(1.into(), [0u8; 32]);
 
     let node_state = NodeState::mock()
         .with_current_version(version)
@@ -531,18 +516,28 @@ async fn reference_new_protocol_messages(
         )),
         Default::default(),
     );
-    let timeout_data3 = TimeoutData3 { view, epoch };
-    let timeout_cert3: TimeoutCertificate3<SeqTypes> = SimpleCertificate::new(
-        timeout_data3.clone(),
-        timeout_data3.commit(),
-        view,
-        Some(assemble_qc_signature(
-            &sender,
-            &priv_key,
-            timeout_data3.commit().as_ref(),
-        )),
-        Default::default(),
-    );
+    // A latest group and an earlier one, so the vector pins both encodings.
+    let timeout_data3 = |lock| TimeoutData3 { view, epoch, lock };
+    let timeout_cert3 = TimeoutCertificate3::<SeqTypes> {
+        view_number: view,
+        epoch,
+        latest: LatestTimeoutSignatures {
+            lock_cert: Some(cert1.clone()),
+            signatures: assemble_qc_signature(
+                &sender,
+                &priv_key,
+                timeout_data3(Some(LockView::of(&cert1))).commit().as_ref(),
+            ),
+        },
+        earlier: vec![TimeoutSignatures {
+            lock: None,
+            signatures: assemble_qc_signature(
+                &sender,
+                &priv_key,
+                timeout_data3(None).commit().as_ref(),
+            ),
+        }],
+    };
 
     let timeout_evidence = if bind_timeout_epoch {
         TimeoutEvidence::V3(timeout_cert3.clone())
@@ -559,11 +554,11 @@ async fn reference_new_protocol_messages(
     let timeout_vote_messages = |evidence: Option<CatchupEvidence<SeqTypes>>| {
         if bind_timeout_epoch {
             ConsensusMessage::TimeoutVote3(TimeoutVoteMessage3 {
-                vote: SimpleVote {
-                    signature: (sender, signature.clone()),
-                    data: timeout_data3.clone(),
-                    view_number: view,
-                },
+                signer: sender,
+                signature: signature.clone(),
+                view,
+                epoch,
+                lock: Some(cert1.clone()),
                 evidence,
             })
         } else {
@@ -577,6 +572,21 @@ async fn reference_new_protocol_messages(
             })
         }
     };
+
+    let revote_message = bind_timeout_epoch.then(|| {
+        ConsensusMessage::ReVote(
+            ReVoteMessage::new(
+                ReVote {
+                    view,
+                    epoch,
+                    cert1: cert1.clone(),
+                    timeout: Some(timeout_cert3.clone()),
+                },
+                &Signer::new(priv_key.clone(), membership.clone()),
+            )
+            .unwrap(),
+        )
+    });
 
     let timeout_certificate_message = if bind_timeout_epoch {
         ConsensusMessage::TimeoutCertificate3(timeout_cert3)
@@ -656,7 +666,7 @@ async fn reference_new_protocol_messages(
         &payload,
         &membership,
         view,
-        Some(epoch),
+        epoch,
         Some(epoch),
         &metadata,
     )
@@ -666,8 +676,7 @@ async fn reference_new_protocol_messages(
     .to_shares()
     .remove(0);
     let params =
-        VidDisperse2::<SeqTypes>::disperse_params(&payload, &membership, Some(epoch), &metadata)
-            .unwrap();
+        VidDisperse2::<SeqTypes>::disperse_params(&payload, &membership, epoch, &metadata).unwrap();
     let dispersal = AvidmGf2Scheme::ns_disperse_one(
         &params.param,
         &params.weights,
@@ -733,7 +742,10 @@ async fn reference_new_protocol_messages(
             data: upgrade_data,
             view_number: view,
         }),
-    ];
+    ]
+    .into_iter()
+    .chain(revote_message)
+    .collect::<Vec<_>>();
 
     let message_types = consensus_messages
         .into_iter()
@@ -749,7 +761,12 @@ async fn reference_new_protocol_messages(
                 hashes: vec![transaction.commit()],
             })),
             MessageType::ProposalFetch(ProposalFetchMessage::Request(
-                ProposalFetchRequest::new(view, sender, &priv_key).unwrap(),
+                ProposalFetchRequest::new(
+                    view,
+                    &Signer::new(priv_key.clone(), membership.clone()),
+                    epoch,
+                )
+                .unwrap(),
             )),
             MessageType::ProposalFetch(ProposalFetchMessage::Response(Box::new(signed_proposal))),
             MessageType::PayloadFetch(PayloadFetchMessage::Req(Request::new(
@@ -784,7 +801,7 @@ async fn reference_new_protocol_messages(
         .collect()
 }
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_v6_new_protocol_message_compat() {
     let messages =
@@ -810,7 +827,7 @@ async fn test_v6_new_protocol_message_compat() {
 /// diff against v6 is wider than the timeout forms alone: every message
 /// carrying a block header, a leaf commitment derived from one, or a signature
 /// over either differs too.
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_v7_new_protocol_message_compat() {
     let messages =

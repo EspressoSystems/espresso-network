@@ -20,9 +20,8 @@ use std::{
 use async_lock::Mutex;
 use async_trait::async_trait;
 use futures::future::Future;
-use hotshot_types::{
-    data::VidShare, simple_certificate::CertificatePair, traits::node_implementation::NodeType,
-};
+use hotshot_metrics::prometheus::PrometheusMetrics;
+use hotshot_types::{data::VidShare, traits::node_implementation::NodeType};
 
 use super::{
     Aggregate, AggregatesStorage, AvailabilityStorage, NodeStorage, UpdateAggregatesStorage,
@@ -40,7 +39,6 @@ use crate::{
         storage::{PayloadMetadata, VidCommonMetadata},
         update,
     },
-    metrics::PrometheusMetrics,
     node::{SyncStatusQueryData, TimeWindowQueryData, WindowStart},
     status::HasMetrics,
 };
@@ -274,6 +272,10 @@ where
     async fn prune<'a>(&'a self, pruner: &mut Self::Pruner<'a>) -> anyhow::Result<Option<u64>> {
         self.inner.prune(pruner).await
     }
+
+    async fn init_pruned_height(&self, height: u64) -> anyhow::Result<()> {
+        self.inner.init_pruned_height(height).await
+    }
 }
 
 impl<S> HasMetrics for FailStorage<S>
@@ -489,15 +491,6 @@ where
     Payload<Types>: QueryablePayload<Types>,
     T: UpdateAvailabilityStorage<Types> + Send + Sync,
 {
-    async fn insert_qc_chain(
-        &mut self,
-        height: u64,
-        qc_chain: Option<[CertificatePair<Types>; 2]>,
-    ) -> anyhow::Result<()> {
-        self.maybe_fail_write(FailableAction::Any).await?;
-        self.inner.insert_qc_chain(height, qc_chain).await
-    }
-
     async fn insert_cert2(
         &mut self,
         height: u64,
@@ -609,11 +602,6 @@ where
     ) -> QueryResult<TimeWindowQueryData<Header<Types>>> {
         self.maybe_fail_read(FailableAction::Any).await?;
         self.inner.get_header_window(start, end, limit).await
-    }
-
-    async fn latest_qc_chain(&mut self) -> QueryResult<Option<[CertificatePair<Types>; 2]>> {
-        self.maybe_fail_read(FailableAction::Any).await?;
-        self.inner.latest_qc_chain().await
     }
 
     async fn load_earliest_cert2(

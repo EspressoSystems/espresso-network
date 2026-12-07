@@ -20,8 +20,18 @@ pub const TIMEOUT_EPOCH_VERSION: Version = version(0, 7);
 pub const NO_BUILDER_COMMITMENT_VERSION: Version = version(0, 7);
 // The LargeBlock chain-config change ships in the same upgrade as the timeout-epoch binding.
 pub const LARGE_BLOCK_VERSION: Version = TIMEOUT_EPOCH_VERSION;
-pub const MIN_SUPPORTED_VERSION: Version = VERSION_0_1;
+// The stake table's canonical order also ships in that upgrade: from it on, equal stakes are
+// ranked by account address and the active validators are listed by address.
+pub const CANONICAL_STAKE_TABLE_ORDER_VERSION: Version = TIMEOUT_EPOCH_VERSION;
+// The signing version: an epoch whose active set is selected at a root header of this version or
+// later signs with SLH-DSA. It stays above `MAX_SUPPORTED_VERSION` until the switch is complete.
+pub const SLH_DSA_VERSION: Version = version(0, 8);
 pub const MAX_SUPPORTED_VERSION: Version = TIMEOUT_EPOCH_VERSION;
+// A node must not accept an upgrade to the signing version before it can sign with SLH-DSA.
+const _: () = assert!(
+    MAX_SUPPORTED_VERSION.major == SLH_DSA_VERSION.major
+        && MAX_SUPPORTED_VERSION.minor < SLH_DSA_VERSION.minor
+);
 
 // Known upgrade hashes:
 

@@ -13,7 +13,7 @@ use espresso_dev_node::{AltChainInfo, DevInfo, SetHotshotDownReqBody, SetHotshot
 use espresso_node::SequencerApiVersion;
 use espresso_types::{BlockMerkleTree, Header, NamespaceProofQueryData, SeqTypes, Transaction};
 use futures::{StreamExt, TryStreamExt};
-use hotshot_contract_adapter::sol_types::LightClientV2Mock;
+use hotshot_contract_adapter::sol_types::LightClientV3Mock;
 use hotshot_query_service::{
     availability::{BlockQueryData, TransactionQueryData, VidCommonQueryData},
     explorer::TransactionDetailResponse,
@@ -41,8 +41,9 @@ impl Drop for BackgroundProcess {
 // and open a PR.
 // - APIs update
 // - Types (like `Header`) update
+#[rstest::rstest]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn slow_dev_node_test() {
+async fn slow_dev_node_test(#[values("0.6", "0.7")] version: &str) {
     let api_port = reserve_tcp_port().unwrap();
     let dev_node_port = reserve_tcp_port().unwrap();
 
@@ -65,6 +66,7 @@ async fn slow_dev_node_test() {
         .env("ESPRESSO_NODE_STORAGE_PATH", tmp_dir.path().as_os_str())
         .env("ESPRESSO_NODE_DATABASE_MAX_CONNECTIONS", "25")
         .env("ESPRESSO_DEV_NODE_MAX_BLOCK_SIZE", "500000")
+        .env("ESPRESSO_DEV_NODE_VERSION", version)
         .spawn()
         .unwrap();
 
@@ -225,11 +227,12 @@ async fn slow_dev_node_test() {
             .await
             .unwrap();
 
-        api_client
+        let header = api_client
             .get::<Header>("availability/header/3")
             .send()
             .await
             .unwrap();
+        assert_eq!(header.version().to_string(), version);
 
         api_client
             .get::<VidCommonQueryData<SeqTypes>>(&format!(
@@ -274,7 +277,7 @@ async fn slow_dev_node_test() {
             .wallet(EthereumWallet::from(signer))
             .connect_http(l1_url.clone());
 
-        let light_client = LightClientV2Mock::new(light_client_address, &provider);
+        let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
         while light_client
             .getHotShotCommitment(U256::from(1))
@@ -429,7 +432,7 @@ async fn slow_dev_node_multiple_lc_providers_test() {
             .wallet(EthereumWallet::from(signer))
             .connect_http(l1_url.clone());
 
-        let light_client = LightClientV2Mock::new(light_client_address, &provider);
+        let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
         while light_client
             .getHotShotCommitment(U256::from(1))
@@ -460,7 +463,7 @@ async fn slow_dev_node_multiple_lc_providers_test() {
                 .wallet(EthereumWallet::from(signer))
                 .connect_http(provider_url.clone());
 
-            let light_client = LightClientV2Mock::new(light_client_address, &provider);
+            let light_client = LightClientV3Mock::new(light_client_address, &provider);
 
             while light_client
                 .getHotShotCommitment(U256::from(1))

@@ -91,11 +91,10 @@ impl AvidMTxProof {
 
 #[cfg(test)]
 mod tests {
-    use hotshot::traits::BlockPayload;
     use hotshot_query_service::availability::QueryablePayload;
     use hotshot_types::{
         data::{VidCommitment, VidCommon},
-        traits::EncodeBytes,
+        traits::{BlockPayload, EncodeBytes},
         vid::avidm::{AvidMParam, AvidMScheme},
     };
 
@@ -110,7 +109,7 @@ mod tests {
         let test = ValidTest::from_tx_lengths(vec![vec![5, 8, 8]], &mut rng);
         let num_txs = test.all_txs().len();
         let block =
-            Payload::from_transactions(test.all_txs(), &Default::default(), &Default::default())
+            Payload::from_transactions(&test.all_txs(), &Default::default(), &Default::default())
                 .await
                 .unwrap()
                 .0;

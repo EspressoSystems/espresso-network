@@ -37,7 +37,7 @@ use espresso_node::{
     api::{
         data_source::testing::TestableSequencerDataSource,
         options,
-        sql::DataSource,
+        sql::sqlite::DataSource,
         test_helpers::{STAKE_TABLE_CAPACITY_FOR_TEST, TestNetwork, TestNetworkConfigBuilder},
     },
     persistence,
@@ -49,8 +49,8 @@ use espresso_types::{
 };
 use espresso_utils::logging;
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
-use hotshot_contract_adapter::sol_types::LightClientV2Mock::{self, LightClientV2MockInstance};
-use hotshot_state_prover::{StateProverConfig, v2::service::run_prover_service};
+use hotshot_contract_adapter::sol_types::LightClientV3Mock::{self, LightClientV3MockInstance};
+use hotshot_state_prover::{StateProverConfig, v3::service::run_prover_service};
 use hotshot_types::{
     stake_table::{HSStakeTable, one_honest_threshold},
     utils::epoch_from_block_number,
@@ -64,7 +64,24 @@ use test_utils::reserve_tcp_port;
 use tokio::spawn;
 use url::Url;
 use vbs::version::StaticVersionType;
-use versions::Upgrade;
+use versions::{Upgrade, Version};
+
+#[derive(Debug, Copy, Clone, ValueEnum)]
+enum DevNodeVersion {
+    #[value(name = "0.6")]
+    V0_6,
+    #[value(name = "0.7")]
+    V0_7,
+}
+
+impl DevNodeVersion {
+    fn protocol_version(self) -> Version {
+        match self {
+            DevNodeVersion::V0_6 => versions::NEW_PROTOCOL_VERSION,
+            DevNodeVersion::V0_7 => versions::TIMEOUT_EPOCH_VERSION,
+        }
+    }
+}
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum L1Deployment {
@@ -224,6 +241,10 @@ struct Args {
     #[clap(flatten)]
     sql: persistence::sql::Options,
 
+    /// protocol version to run
+    #[clap(long, env = "ESPRESSO_DEV_NODE_VERSION", default_value = "0.6")]
+    version: DevNodeVersion,
+
     #[clap(flatten)]
     logging: logging::Config,
 }
@@ -264,7 +285,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         tonic_port,
         prover_port,
         dev_node_port,
-        sql,
+        mut sql,
         logging,
         update_interval,
         retry_interval,
@@ -278,7 +299,10 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         initial_token_supply,
         token_name,
         token_symbol,
+        version,
     } = cli_params;
+    // The dev node always keeps its data in SQLite, under ESPRESSO_NODE_STORAGE_PATH.
+    sql.embedded_db = true;
 
     logging.init();
     espresso_utils::env_compat::log_migrated_env_vars(&migrated_envs);
@@ -444,7 +468,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
             None, // no permissioned prover
         )
         .await?;
-        // upgrade to LightClientV2
+        // upgrade to LightClientV3 via V2
         deployer::upgrade_light_client_v2(
             &provider,
             contracts,
@@ -453,6 +477,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
             epoch_start_block,
         )
         .await?;
+        deployer::upgrade_light_client_v3(&provider, contracts, true).await?;
         if let Some(multisig) = multisig_address {
             deployer::transfer_ownership(
                 &provider,
@@ -652,8 +677,7 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     .submit(Default::default())
     .config(Default::default())
     .explorer(Default::default())
-    .query_sql(Default::default(), sql)
-    .light_client(Default::default());
+    .query_sql(Default::default(), sql);
     let consensus_dbs = join_all((0..NUM_NODES).map(|_| DataSource::create_storage())).await;
     let persistences: [_; NUM_NODES] = consensus_dbs
         .iter()
@@ -670,7 +694,8 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         .build();
 
     // Start the nodes
-    let network = TestNetwork::new(config, Upgrade::trivial(versions::NEW_PROTOCOL_VERSION)).await;
+    let network = TestNetwork::new(config, Upgrade::trivial(version.protocol_version())).await;
+    tracing::info!("Espresso node API on http://0.0.0.0:{sequencer_api_port}");
 
     let relay_server_handle = spawn(async move {
         // using explicit relayer state will avoid it calling the dev-node on `/config/hotshot` for epoch info,
@@ -784,7 +809,7 @@ impl ApiState {
     pub(crate) fn light_client_instance(
         &self,
         chain_id: Option<u64>,
-    ) -> Result<LightClientV2MockInstance<HttpProviderWithWallet>, DevNodeError> {
+    ) -> Result<LightClientV3MockInstance<HttpProviderWithWallet>, DevNodeError> {
         // if chain id is not provided, primary L1 light client is used
         let id = chain_id.unwrap_or(self.l1_chain_id);
 
@@ -804,7 +829,7 @@ impl ApiState {
         let provider = ProviderBuilder::new()
             .wallet(self.wallet.clone())
             .connect_http(provider_url.clone());
-        let contract = LightClientV2Mock::new(*proxy_addr, provider);
+        let contract = LightClientV3Mock::new(*proxy_addr, provider);
         Ok(contract)
     }
 }
@@ -945,7 +970,7 @@ async fn run_dev_node_server<ApiVer: StaticVersionType + 'static>(
     let router = dev_node_router(state);
 
     let addr = format!("0.0.0.0:{port}");
-    tracing::info!("Starting dev-node API on http://{addr}");
+    tracing::info!("Starting dev-node debug API (/api/dev-info) on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|err| {
         // If we get an "Address in use" during startup, make it a bit easier to find the cause.
         tracing::error!("Failed to start dev-node API on http://{addr} : {err}");
