@@ -37,6 +37,16 @@ impl PayloadProof {
         }
     }
 
+    /// Inspect the payload without verifying it.
+    pub fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// Inspect the VID common data the payload commitment is recomputed from.
+    pub fn vid_common(&self) -> &VidCommon {
+        &self.vid_common
+    }
+
     /// Verify a [`PayloadProof`].
     ///
     /// `total_weight` is the VID total weight of the stake table the block was dispersed with,

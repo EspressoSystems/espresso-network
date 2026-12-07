@@ -13,6 +13,7 @@
 use std::ops::{Bound, Range, RangeBounds};
 
 use async_trait::async_trait;
+use hotshot_metrics::prometheus::PrometheusMetrics;
 use hotshot_types::{data::VidShare, traits::node_implementation::NodeType};
 use jf_merkle_tree_compat::prelude::MerkleProof;
 use tagged_base64::TaggedBase64;
@@ -32,7 +33,6 @@ use crate::{
         MerklizedState, MerklizedStateDataSource, MerklizedStateHeightPersistence, Snapshot,
         UpdateStateData,
     },
-    metrics::PrometheusMetrics,
     node::{NodeDataSource, SyncStatusQueryData, TimeWindowQueryData, WindowStart},
     status::{HasMetrics, StatusDataSource},
 };
@@ -436,6 +436,10 @@ where
     async fn get_last_state_height(&self) -> QueryResult<usize> {
         self.data_source.get_last_state_height().await
     }
+
+    async fn load_state_start_height(&self) -> QueryResult<Option<u64>> {
+        self.data_source.load_state_start_height().await
+    }
 }
 
 #[async_trait]
@@ -449,6 +453,14 @@ where
 {
     async fn set_last_state_height(&mut self, height: usize) -> anyhow::Result<()> {
         self.data_source.set_last_state_height(height).await
+    }
+
+    async fn set_state_pruned_height(&mut self, height: u64) -> anyhow::Result<()> {
+        self.data_source.set_state_pruned_height(height).await
+    }
+
+    async fn set_state_start_height(&mut self, height: u64) -> anyhow::Result<()> {
+        self.data_source.set_state_start_height(height).await
     }
 
     async fn insert_merkle_nodes(

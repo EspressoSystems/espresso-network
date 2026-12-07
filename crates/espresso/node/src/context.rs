@@ -1,50 +1,51 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::{Debug, Display},
     future::Future,
-    marker::PhantomData,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use async_lock::RwLock;
 use derivative::Derivative;
 use espresso_types::{
     NodeState, PubKey, Transaction, ValidatedState,
     v0::traits::{EventConsumer as PersistenceEventConsumer, SequencerPersistence},
+    v0_3::StakeTableError,
 };
 use futures::{
     future::join_all,
     stream::{BoxStream, Stream, StreamExt},
 };
-use hotshot::{HotShotInitializer, SystemContext};
+use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_new_protocol::{
     coordinator::Coordinator,
-    network::{Cliquenet, NetworkError},
+    leader_trace::{CsvLeaderTracer, LeaderTracerHandle},
+    network::{Cliquenet, NetworkError, Role},
 };
 use hotshot_orchestrator::client::OrchestratorClient;
 use hotshot_types::{
-    PeerConfig, ValidatorConfig,
+    HotShotConfig, PeerConfig, ValidatorConfig,
+    addr::NetAddr,
     consensus::ConsensusMetricsValue,
     constants::EXTERNAL_EVENT_CHANNEL_SIZE,
-    data::{Leaf2, ViewNumber},
+    data::{EpochNumber, Leaf2, ViewNumber},
+    drb::drb_difficulty_selector,
     epoch_membership::EpochMembershipCoordinator,
+    initializer::{HotShotInitializer, load_start_epoch_info},
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    simple_certificate::CertificatePair,
-    storage_metrics::StorageMetricsValue,
-    traits::{
-        metrics::{Counter, Gauge, Histogram, Metrics},
-        network::ConnectedNetwork,
-    },
+    traits::election::Membership,
     upgrade_config::UpgradeConfig,
+    x25519,
 };
 use parking_lot::Mutex;
 use request_response::RequestResponseConfig;
 use tokio::{
-    spawn,
+    select, spawn,
     sync::{
         broadcast,
         mpsc::{channel, unbounded_channel},
@@ -57,10 +58,11 @@ use url::Url;
 use versions::{NEW_PROTOCOL_VERSION, Version};
 
 use crate::{
-    Node, SeqTypes, SequencerApiVersion,
+    SeqTypes, SequencerApiVersion,
     catchup::ParallelStateCatchup,
     consensus_handle::ConsensusHandle,
     external_event_handler::ExternalEventHandler,
+    lc_contract_seed::LcContractSeed,
     proposal_fetcher::ProposalFetcherConfig,
     request_response::{
         RequestResponseProtocol,
@@ -68,11 +70,8 @@ use crate::{
         network::Sender as RequestResponseSender,
         recipient_source::RecipientSource,
     },
-    startup_catchup::bootstrap_epoch_window,
     state_signature::{self, DecidedLeaf, StateSignatureMemStorage, StateSigner},
 };
-pub(crate) type ConsensusNode<N, P> = Node<N, P>;
-pub type Consensus<N, P> = hotshot::types::SystemContextHandle<SeqTypes, ConsensusNode<N, P>>;
 
 /// Inbound request-response messages are dropped (not queued) when this channel is full. A node
 /// catching up has many batched requests in flight, each answered by up to `request_batch_size`
@@ -85,10 +84,9 @@ const OUTBOUND_MESSAGE_CHANNEL_CAPACITY: usize = 128;
 /// The sequencer context contains a consensus handle and other sequencer specific information.
 #[derive(Derivative, Clone)]
 #[derivative(Debug(bound = ""))]
-pub struct SequencerContext<N: ConnectedNetwork<PubKey>, P: SequencerPersistence> {
-    /// The consensus adapter that dispatches between old HotShot and new coordinator.
+pub struct SequencerContext<P: SequencerPersistence> {
     #[derivative(Debug = "ignore")]
-    consensus_handle: Arc<ConsensusHandle<SeqTypes, ConsensusNode<N, P>>>,
+    consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
 
     #[derivative(Debug = "ignore")]
     persistence: Arc<P>,
@@ -96,7 +94,7 @@ pub struct SequencerContext<N: ConnectedNetwork<PubKey>, P: SequencerPersistence
     /// The request-response protocol
     #[derivative(Debug = "ignore")]
     #[allow(dead_code)]
-    pub request_response_protocol: RequestResponseProtocol<ConsensusNode<N, P>, N, P>,
+    pub request_response_protocol: RequestResponseProtocol<P>,
 
     /// Light client state signatures produced by the state signer task.
     state_signatures: Arc<RwLock<StateSignatureMemStorage>>,
@@ -119,9 +117,8 @@ pub struct SequencerContext<N: ConnectedNetwork<PubKey>, P: SequencerPersistence
     validator_config: ValidatorConfig<SeqTypes>,
 }
 
-impl<N, P> SequencerContext<N, P>
+impl<P> SequencerContext<P>
 where
-    N: ConnectedNetwork<PubKey>,
     P: SequencerPersistence,
 {
     #[tracing::instrument(skip_all, fields(node_id = initializer.instance_state().node_id))]
@@ -136,16 +133,15 @@ where
         storage: Option<RequestResponseStorage>,
         state_catchup: ParallelStateCatchup,
         persistence: Arc<P>,
-        network: Arc<N>,
         coordinator_network: F,
         state_relay_server: Option<Url>,
         metrics: &dyn Metrics,
         stake_table_capacity: usize,
         event_consumer: impl PersistenceEventConsumer + 'static,
         proposal_fetcher_cfg: ProposalFetcherConfig,
-        bootstrap_epoch_catchup_timeout: Duration,
         empty_block_delay: Duration,
         block_sizes: BTreeMap<Version, u64>,
+        leader_trace_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self>
     where
         F: AsyncFnOnce(UpgradeLock<SeqTypes>) -> Result<Cliquenet<SeqTypes>, NetworkError>,
@@ -153,6 +149,13 @@ where
         let config = &network_config.config;
         let pub_key = validator_config.public_key;
         tracing::info!(%pub_key, "initializing consensus");
+        let upgrade_lock = restored_upgrade_lock(upgrade, &initializer);
+        let version = running_version(&upgrade_lock);
+        ensure!(
+            version >= NEW_PROTOCOL_VERSION,
+            "the chain runs version {version}, which predates the new protocol \
+             ({NEW_PROTOCOL_VERSION}), the only consensus this node runs"
+        );
 
         let instance_state = initializer.instance_state().clone();
 
@@ -172,58 +175,25 @@ where
         let should_vote =
             state_signature::should_vote(&stake_table, &validator_config.state_public_key);
 
-        let epoch_height = initializer.epoch_height();
+        seed_membership(&membership_coordinator, config, &upgrade_lock, &initializer).await;
 
-        let initializer_for_coordinator = initializer.clone();
-
-        let consensus_metrics = ConsensusMetricsValue::new(metrics);
-
-        let handle = SystemContext::init(
-            validator_config.public_key,
-            validator_config.private_key.clone(),
-            validator_config.state_private_key.clone(),
-            instance_state.node_id,
-            config.clone(),
-            upgrade,
-            membership_coordinator.clone(),
-            network.clone(),
-            initializer,
-            consensus_metrics.clone(),
-            Arc::clone(&persistence),
-            StorageMetricsValue::new(metrics),
-        )
-        .await?
-        .0;
-
-        let mut coordinator_network =
-            coordinator_network(handle.hotshot.upgrade_lock.clone()).await?;
-
-        // `load_start_epoch_info` ran inside `SystemContext::init`, so
-        // `first_epoch` is now seeded on the shared membership. Walk the
-        // catchup chain forward to populate the stake-table window for the
-        // current epoch.
-        //
-        // Only the new protocol (cliquenet) needs this
-        let max_configured_version = std::cmp::max(upgrade.base, upgrade.target);
-        if max_configured_version >= NEW_PROTOCOL_VERSION {
-            let current_epoch = bootstrap_epoch_window(
-                &membership_coordinator,
-                epoch_height,
-                bootstrap_epoch_catchup_timeout,
-            )
-            .await
-            .context("startup stake-table catchup failed")?;
-            tracing::info!(%current_epoch, "Startup catchup complete");
-
-            // Push the resolved peer window into the coordinator network. For
-            // cliquenet this dials the N-1/N/N+1 sliding window for the current
-            // epoch before consensus starts.
-            if let Err(err) =
-                coordinator_network.apply_epoch(current_epoch, &membership_coordinator)
-            {
-                tracing::warn!(%current_epoch, %err, "coordinator network apply_epoch failed at startup");
-            }
+        // Before the anchor `apply_epoch` in `connect_startup_peers`, which can start a catchup.
+        let mut stake_table_backfill = None;
+        if let Some(seed) = LcContractSeed::new(&instance_state.chain_config, metrics) {
+            stake_table_backfill = Some(seed.install(&membership_coordinator));
         }
+
+        let mut coordinator_network = coordinator_network(upgrade_lock.clone()).await?;
+
+        let l1_finalized_peers = connect_startup_peers(
+            &mut coordinator_network,
+            &membership_coordinator,
+            &initializer,
+            version,
+            pub_key,
+        )
+        .await?;
+        let network_sender = coordinator_network.sender().clone();
 
         // Restore the persisted lock so the new protocol resumes with the lock
         // it actually held, not the older decided-anchor QC.
@@ -231,18 +201,33 @@ where
             .load_high_qc2()
             .await
             .context("loading persisted locked QC")?;
+        // And the epoch boundary certificate a re-vote and the next epoch's
+        // first block name.
+        let boundary_qc = persistence
+            .load_boundary_qc2()
+            .await
+            .context("loading persisted boundary QC")?;
         let anchor_cert2 = persistence
-            .load_cert2(initializer_for_coordinator.anchor_leaf().view_number())
+            .load_cert2(initializer.anchor_leaf().view_number())
             .await
             .context("loading the anchor's cert2")?;
+
+        let leader_tracer = leader_trace_dir
+            .map(|dir| {
+                let node_id = instance_state.node_id;
+                let path = dir.join(format!("leader_trace_node{node_id}.csv"));
+                CsvLeaderTracer::new(node_id, &path)
+                    .map(|tracer| Arc::new(tracer) as LeaderTracerHandle)
+                    .with_context(|| format!("creating leader trace {}", path.display()))
+            })
+            .transpose()?;
 
         let (external_tx, external_rx) = unbounded_channel();
         let coordinator = Coordinator::maker()
             .membership_coordinator(membership_coordinator.clone())
             .network(coordinator_network)
-            .initializer(&initializer_for_coordinator)
-            .upgrade_lock(handle.hotshot.upgrade_lock.clone())
-            .public_key(validator_config.public_key)
+            .initializer(&initializer)
+            .upgrade_lock(upgrade_lock.clone())
             .private_key(validator_config.private_key.clone())
             .state_private_key(validator_config.state_private_key.clone())
             .stake_table_capacity(stake_table_capacity)
@@ -251,9 +236,11 @@ where
             .block_sizes(block_sizes)
             .storage(Arc::clone(&persistence))
             .metrics(metrics)
-            .consensus_metrics(consensus_metrics)
+            .consensus_metrics(ConsensusMetricsValue::new(metrics))
             .maybe_locked_qc(locked_qc)
+            .maybe_boundary_qc(boundary_qc)
             .maybe_anchor_cert2(anchor_cert2)
+            .maybe_leader_tracer(leader_tracer)
             .upgrade_config(UpgradeConfig {
                 start_proposing_view: config.start_proposing_view,
                 stop_proposing_view: config.stop_proposing_view,
@@ -267,22 +254,15 @@ where
             .external_tx(external_tx)
             .make();
 
-        let legacy_event_rx = handle.event_stream_known_impl().deactivate();
-        let hotshot_handle = Arc::new(RwLock::new(handle));
-
-        let consensus_handle = {
-            let handle = ConsensusHandle::new(
-                hotshot_handle.clone(),
-                coordinator,
-                external_rx,
-                epoch_height.into(),
-                legacy_event_rx,
-                EXTERNAL_EVENT_CHANNEL_SIZE,
-                metrics,
-            )
-            .await;
-            Arc::new(handle)
-        };
+        let consensus_handle = Arc::new(ConsensusHandle::new(
+            coordinator,
+            external_rx,
+            upgrade_lock,
+            membership_coordinator.clone(),
+            &initializer,
+            EXTERNAL_EVENT_CHANNEL_SIZE,
+            metrics,
+        ));
 
         let mut state_signer = StateSigner::new(
             validator_config.state_private_key.clone(),
@@ -320,16 +300,17 @@ where
             RequestResponseSender::new(outbound_message_sender),
             request_response_receiver,
             RecipientSource {
-                memberships: membership_coordinator,
+                memberships: membership_coordinator.clone(),
                 consensus_handle: consensus_handle.clone(),
                 public_key: validator_config.public_key,
+                l1_finalized_peers,
+                network: network_sender,
             },
             DataSource {
                 node_state: instance_state.clone(),
                 storage,
                 persistence: persistence.clone(),
                 consensus_handle: consensus_handle.clone(),
-                phantom: PhantomData,
             },
             validator_config.public_key,
             validator_config.private_key.clone(),
@@ -342,12 +323,18 @@ where
 
         // Create the external event handler
         let mut tasks = TaskList::default();
+        // After `add_provider`: the backfill fetches through the complete catchup provider.
+        if let Some(backfill) = stake_table_backfill {
+            tasks.spawn(
+                "stake table backfill",
+                backfill.run(membership_coordinator.clone()),
+            );
+        }
         let external_event_handler = ExternalEventHandler::new(
             &mut tasks,
             request_response_sender,
             outbound_message_receiver,
             consensus_handle.clone(),
-            network,
             pub_key,
             metrics
                 .subgroup("request_response".into())
@@ -377,11 +364,11 @@ where
     /// Constructor
     #[allow(clippy::too_many_arguments)]
     fn new(
-        consensus_handle: Arc<ConsensusHandle<SeqTypes, ConsensusNode<N, P>>>,
+        consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
         persistence: Arc<P>,
         state_signer: StateSigner<SequencerApiVersion>,
         external_event_handler: ExternalEventHandler,
-        request_response_protocol: RequestResponseProtocol<ConsensusNode<N, P>, N, P>,
+        request_response_protocol: RequestResponseProtocol<P>,
         node_state: NodeState,
         network_config: NetworkConfig<SeqTypes>,
         validator_config: ValidatorConfig<SeqTypes>,
@@ -489,8 +476,7 @@ where
         self.consensus_handle.submit_transaction(tx).await
     }
 
-    /// Return a reference to the consensus adapter.
-    pub fn consensus_handle(&self) -> Arc<ConsensusHandle<SeqTypes, ConsensusNode<N, P>>> {
+    pub fn consensus_handle(&self) -> Arc<ConsensusHandle<SeqTypes, Arc<P>>> {
         self.consensus_handle.clone()
     }
 
@@ -498,8 +484,8 @@ where
         &self.validator_config
     }
 
-    pub async fn upgrade_lock(&self) -> UpgradeLock<SeqTypes> {
-        self.consensus_handle.upgrade_lock().await
+    pub fn upgrade_lock(&self) -> UpgradeLock<SeqTypes> {
+        self.consensus_handle.upgrade_lock()
     }
 
     pub async fn shutdown_consensus(&self) {
@@ -586,8 +572,13 @@ where
     ///
     /// Under normal conditions, this function will block forever, which is a convenient way of
     /// keeping the main thread from exiting as long as there are still active background tasks.
+    /// It returns once the coordinator has stopped, so a node whose coordinator died exits
+    /// instead of serving its last state.
     pub async fn join(&mut self) {
-        self.tasks.join().await;
+        select! {
+            () = self.tasks.join() => {},
+            () = self.consensus_handle.stopped() => tracing::error!("coordinator stopped"),
+        }
     }
 
     /// Allow this node to continue participating in consensus even after it is dropped.
@@ -602,7 +593,158 @@ where
     }
 }
 
-impl<N: ConnectedNetwork<PubKey>, P: SequencerPersistence> Drop for SequencerContext<N, P> {
+/// A decided certificate at or below the configured base is from a completed upgrade; kept, it
+/// would make `UpgradeLock::version` fail once the target moves on.
+fn restored_upgrade_lock(
+    upgrade: versions::Upgrade,
+    initializer: &HotShotInitializer<SeqTypes>,
+) -> UpgradeLock<SeqTypes> {
+    let decided_upgrade_certificate = initializer
+        .decided_upgrade_certificate()
+        .filter(|cert| cert.data.new_version > upgrade.base)
+        .cloned();
+    tracing::info!(?upgrade, ?decided_upgrade_certificate, "resuming consensus");
+    UpgradeLock::from_certificate(upgrade, &decided_upgrade_certificate)
+}
+
+/// The version the chain runs now: the decided upgrade's, or the base when none was decided.
+fn running_version(upgrade_lock: &UpgradeLock<SeqTypes>) -> Version {
+    upgrade_lock
+        .decided_upgrade_cert()
+        .map(|cert| cert.data.new_version)
+        .unwrap_or(upgrade_lock.upgrade().base)
+}
+
+/// Applies the stored anchor's epoch to `network` and dials the active validators at the L1
+/// finalized block that it does not hold. Returns the keys of all of them with connect info,
+/// without `own_key`.
+///
+/// Held keys keep the connect info of the held tables, which may be older than L1's. A dial error
+/// fails startup. The first `apply_epoch` for a higher epoch with a table drops the dialed peers
+/// outside that epoch's window.
+async fn connect_startup_peers(
+    network: &mut Cliquenet<SeqTypes>,
+    membership_coordinator: &EpochMembershipCoordinator<SeqTypes>,
+    initializer: &HotShotInitializer<SeqTypes>,
+    version: Version,
+    own_key: PubKey,
+) -> anyhow::Result<Vec<PubKey>> {
+    // Dials the N-1/N/N+1 window of the stored anchor; a node behind it is seeded after start.
+    let anchor_epoch = initializer
+        .anchor_leaf()
+        .epoch(initializer.epoch_height())
+        .unwrap_or_else(EpochNumber::genesis);
+    if let Err(err) = network.apply_epoch(anchor_epoch, membership_coordinator) {
+        tracing::warn!(%anchor_epoch, %err, "coordinator apply_epoch failed at startup");
+    }
+
+    let instance_state = initializer.instance_state();
+    if instance_state.chain_config.stake_table_contract.is_none() {
+        return Ok(Vec::new());
+    }
+
+    let started = Instant::now();
+    let held = network.sender().peer_keys();
+    let l1_finalized_peers = {
+        let l1_block = instance_state
+            .l1_client
+            .finalized_number_within_wait()
+            .await
+            .context("dialing the validators active on L1")?;
+        let validators = match membership_coordinator
+            .membership()
+            .fetcher()
+            .validator_set_at(l1_block, version)
+            .await
+        {
+            Ok(set) => set
+                .active_validators()
+                .values()
+                .map(|validator| {
+                    (
+                        *validator.stake_table_key(),
+                        validator.x25519_key,
+                        validator.p2p_addr.clone(),
+                    )
+                })
+                .collect(),
+            Err(err) if is_no_valid_validators(&err) => Vec::new(),
+            Err(err) => return Err(err.context("dialing the validators active on L1")),
+        };
+        let (l1_active_keys, targets) =
+            startup_dial_targets(&own_key, validators.into_iter(), &held);
+        let targets = targets
+            .into_iter()
+            .map(|(key, (x25519_key, addr))| (key, (x25519_key.into(), addr)))
+            .collect();
+        network
+            .add_peers(Role::Active, targets)
+            .context("dialing the validators active on L1")?;
+        l1_active_keys
+    };
+    info!(
+        target: "announce::catchup",
+        %anchor_epoch,
+        l1_finalized_peers = l1_finalized_peers.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "startup peers"
+    );
+    Ok(l1_finalized_peers)
+}
+
+/// Whether `err` is the stake table having no valid validator, which leaves nothing to dial.
+fn is_no_valid_validators(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<StakeTableError>(),
+        Some(StakeTableError::NoValidValidators)
+    )
+}
+
+/// A validator key with its x25519 key and address.
+type DialTarget = (PubKey, (x25519::PublicKey, NetAddr));
+
+/// The keys of the `validators` other than `own_key` that have an x25519 key and an address, and
+/// the `(key, (x25519 key, address))` of those that `held` lacks.
+fn startup_dial_targets(
+    own_key: &PubKey,
+    validators: impl Iterator<Item = (PubKey, Option<x25519::PublicKey>, Option<NetAddr>)>,
+    held: &HashSet<PubKey>,
+) -> (Vec<PubKey>, Vec<DialTarget>) {
+    let connectable: Vec<_> = validators
+        .filter(|(key, ..)| key != own_key)
+        .filter_map(|(key, x25519_key, p2p_addr)| Some((key, (x25519_key?, p2p_addr?))))
+        .collect();
+    let keys = connectable.iter().map(|(key, _)| *key).collect();
+    let to_dial = connectable
+        .into_iter()
+        .filter(|(key, _)| !held.contains(key))
+        .collect();
+    (keys, to_dial)
+}
+
+async fn seed_membership(
+    membership_coordinator: &EpochMembershipCoordinator<SeqTypes>,
+    config: &HotShotConfig<SeqTypes>,
+    upgrade_lock: &UpgradeLock<SeqTypes>,
+    initializer: &HotShotInitializer<SeqTypes>,
+) {
+    membership_coordinator.set_drb_difficulty_selector(drb_difficulty_selector(config));
+
+    let running_version = running_version(upgrade_lock);
+    let membership = membership_coordinator.membership();
+    for da_committee in &config.da_committees {
+        if running_version >= da_committee.start_version {
+            membership.add_da_committee(
+                da_committee.start_epoch.into(),
+                da_committee.committee.clone(),
+            );
+        }
+    }
+
+    load_start_epoch_info(membership_coordinator, initializer.start_epoch_info()).await;
+}
+
+impl<P: SequencerPersistence> Drop for SequencerContext<P> {
     fn drop(&mut self) {
         if !self.detached {
             // Spawn a task to shut down the context
@@ -623,9 +765,9 @@ impl<N: ConnectedNetwork<PubKey>, P: SequencerPersistence> Drop for SequencerCon
     }
 }
 
-/// Latest decided view and its (optional) deciding QC, sent from the event loop to the background
-/// decide processor. `None` is the initial/no-op value of the `watch` channel.
-type DecideSignal = Option<(ViewNumber, Option<Arc<CertificatePair<SeqTypes>>>)>;
+/// Latest decided view, sent from the event loop to the background decide processor. `None` is
+/// the initial/no-op value of the `watch` channel.
+type DecideSignal = Option<ViewNumber>;
 
 /// Metrics for the background decide processor. `backlog` (decided - processed) is the key signal:
 /// sustained growth means staging tables accumulate (no data lost, but disk grows).
@@ -675,14 +817,6 @@ async fn handle_events<P, C>(
         tracing::debug!(node_id, ?event, "consensus event");
 
         match &event {
-            CoordinatorEvent::LegacyEvent(hotshot_event) => {
-                if let hotshot_types::event::EventType::ExternalMessageReceived { ref data, .. } =
-                    hotshot_event.event
-                    && let Err(err) = external_event_handler.handle_event(data).await
-                {
-                    tracing::warn!(%err, "Failed to handle legacy external message");
-                }
-            },
             CoordinatorEvent::ExternalMessageReceived { data, .. } => {
                 if let Err(err) = external_event_handler.handle_event(data).await {
                     tracing::warn!("Failed to handle external message: {:?}", err);
@@ -712,7 +846,7 @@ async fn handle_events<P, C>(
             // Keep the max view: a gap-fill decide signals an *older* view
             // and must not hide a newer, unconsumed tip signal.
             decide_tx.send_modify(|current| match current {
-                Some((view, _)) if *view > signal.0 => {},
+                Some(view) if *view > signal => {},
                 _ => *current = Some(signal),
             });
         }
@@ -726,12 +860,11 @@ const SIGNER_QUEUE_CAPACITY: usize = 128;
 /// relay post can take as long as its HTTP timeout. The relay needs a threshold of signatures on
 /// one height, so every node must sign the same heights. Signing every decide keeps that while
 /// posts fall behind, and dropping only the oldest once the queue is full keeps it as well.
-async fn sign_decided_leaves<N, P>(
-    consensus_handle: Arc<ConsensusHandle<SeqTypes, ConsensusNode<N, P>>>,
+async fn sign_decided_leaves<P>(
+    consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
     mut state_signer: StateSigner<SequencerApiVersion>,
     mut leaves: broadcast::Receiver<DecidedLeaf>,
 ) where
-    N: ConnectedNetwork<PubKey>,
     P: SequencerPersistence,
 {
     loop {
@@ -772,7 +905,7 @@ async fn process_decided_events_task<P, C>(
     // Process leaves persisted before a previous shutdown but not yet handled.
     if let Some(view) = anchor_view {
         match persistence
-            .process_decided_events(view, None, consumer.as_ref())
+            .process_decided_events(view, consumer.as_ref())
             .await
         {
             Ok(processed) => {
@@ -792,7 +925,7 @@ async fn process_decided_events_task<P, C>(
     loop {
         // Wait for the next decide, retrying the most recent one if none arrives within the timeout.
         match tokio::time::timeout(PROCESS_RETRY_INTERVAL, decide_rx.changed()).await {
-            Ok(Ok(())) => latest = decide_rx.borrow_and_update().clone(),
+            Ok(Ok(())) => latest = *decide_rx.borrow_and_update(),
             Ok(Err(_)) => {
                 tracing::info!("decide signal channel closed, stopping decide processor");
                 return;
@@ -800,7 +933,7 @@ async fn process_decided_events_task<P, C>(
             Err(_) => {}, // Timed out; fall through to retry `latest`.
         }
 
-        let Some((view, deciding_qc)) = latest.clone() else {
+        let Some(view) = latest else {
             continue;
         };
         let decided = view.u64();
@@ -811,7 +944,7 @@ async fn process_decided_events_task<P, C>(
 
         let start = Instant::now();
         let result = persistence
-            .process_decided_events(view, deciding_qc, consumer.as_ref())
+            .process_decided_events(view, consumer.as_ref())
             .await;
         metrics.duration.add_point(start.elapsed().as_secs_f64());
 
@@ -823,7 +956,7 @@ async fn process_decided_events_task<P, C>(
                     last_processed = last_processed.max(v.u64());
                 }
                 // reset latest if we have processed all the decided leaves
-                if let Some((view, _)) = latest.clone()
+                if let Some(view) = latest
                     && last_processed >= view.u64()
                 {
                     latest = None;
@@ -918,5 +1051,79 @@ impl TaskList {
 impl Drop for TaskList {
     fn drop(&mut self) {
         self.shut_down()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+    use rstest::rstest;
+
+    use super::*;
+
+    fn key(i: u64) -> PubKey {
+        BLSPubKey::generated_from_seed_indexed([0; 32], i).0
+    }
+
+    fn x25519_key() -> Option<x25519::PublicKey> {
+        Some(x25519::Keypair::generate().unwrap().public_key())
+    }
+
+    fn addr() -> Option<NetAddr> {
+        Some("127.0.0.1:9000".parse().unwrap())
+    }
+
+    /// Only the typed no-validators error, with or without added context, leaves nothing to dial.
+    #[rstest]
+    #[case::no_validators(anyhow::Error::new(StakeTableError::NoValidValidators), true)]
+    #[case::no_validators_with_context(
+        anyhow::Error::new(StakeTableError::NoValidValidators).context("construct"),
+        true
+    )]
+    #[case::other_stake_table_error(
+        anyhow::Error::new(StakeTableError::BlsKeyAlreadyUsed("k".into())),
+        false
+    )]
+    #[case::unrelated(anyhow::anyhow!("failed to fetch stake table events"), false)]
+    fn is_no_valid_validators_cases(#[case] err: anyhow::Error, #[case] expected: bool) {
+        assert_eq!(is_no_valid_validators(&err), expected);
+    }
+
+    /// A validator is listed when it has an x25519 key and an address and is not the node itself, and
+    /// dialed when it is also not held.
+    #[rstest]
+    #[case::complete(false, true, true, false, true, true)]
+    #[case::held(true, true, true, false, true, false)]
+    #[case::no_x25519_key(false, false, true, false, false, false)]
+    #[case::no_address(false, true, false, false, false, false)]
+    #[case::held_without_address(true, true, false, false, false, false)]
+    #[case::own_key(false, true, true, true, false, false)]
+    fn startup_dial_targets_cases(
+        #[case] held: bool,
+        #[case] has_key: bool,
+        #[case] has_addr: bool,
+        #[case] is_own: bool,
+        #[case] listed: bool,
+        #[case] dialed: bool,
+    ) {
+        let validator = (
+            key(1),
+            has_key.then(x25519_key).flatten(),
+            has_addr.then(addr).flatten(),
+        );
+        let held = if held {
+            HashSet::from([key(1)])
+        } else {
+            HashSet::new()
+        };
+        let own_key = if is_own { key(1) } else { key(9) };
+
+        let (keys, targets) = startup_dial_targets(&own_key, [validator].into_iter(), &held);
+
+        assert_eq!(keys, if listed { vec![key(1)] } else { vec![] });
+        assert_eq!(
+            targets.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            if dialed { vec![key(1)] } else { vec![] }
+        );
     }
 }

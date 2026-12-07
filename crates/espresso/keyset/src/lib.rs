@@ -4,9 +4,10 @@ use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use anyhow::{Context, bail};
 use clap::Parser;
 use derivative::Derivative;
-use hotshot::types::{BLSPrivKey, BLSPubKey, SignatureKey};
 use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
+    signature_key::{BLSPrivKey, BLSPubKey},
+    traits::signature_key::SignatureKey,
     x25519,
 };
 use tagged_base64::TaggedBase64;
@@ -136,11 +137,11 @@ impl TryFrom<KeySetOptions> for KeySet {
             let entropy = mnemonic.to_seed(None).context("invalid mnemonic")?;
             let index = opt.index.unwrap_or_default();
             if staking.is_none() {
-                let seed = blake3::derive_key("espresso staking key", &entropy);
+                let seed = blake3::derive_key("espresso staking key", &entropy[..]);
                 staking = Some(BLSPubKey::generated_from_seed_indexed(seed, index).1);
             }
             if state.is_none() {
-                let seed = blake3::derive_key("espresso state key", &entropy);
+                let seed = blake3::derive_key("espresso state key", &entropy[..]);
                 state = Some(
                     StateKeyPair::generate_from_seed_indexed(seed, index)
                         .0
@@ -148,7 +149,7 @@ impl TryFrom<KeySetOptions> for KeySet {
                 );
             }
             if x25519.is_none() {
-                let seed = blake3::derive_key("espresso x25519 key", &entropy);
+                let seed = blake3::derive_key("espresso x25519 key", &entropy[..]);
                 x25519 = Some(
                     x25519::Keypair::generated_from_seed_indexed(seed, index)
                         .context("generating x25519 key from mnemonic")?
@@ -244,8 +245,46 @@ mod tests {
 
     use super::*;
 
+    /// The keys of a fixed mnemonic, which every version of `coins_bip39` can read.
     fn generate_keys() -> KeySet {
-        KeySet::from_mnemonic(Mnemonic::new(&mut rand::rngs::OsRng), None).unwrap()
+        let phrase = "test test test test test test test test test test test junk";
+        KeySet::from_mnemonic(Mnemonic::new_from_phrase(phrase).unwrap(), None).unwrap()
+    }
+
+    /// The public staking, state and x25519 keys of `keys`.
+    fn public_keys(keys: &KeySet) -> [String; 3] {
+        [
+            BLSPubKey::from_private(&keys.staking).to_string(),
+            StateKeyPair::from_sign_key(keys.state.clone())
+                .ver_key()
+                .to_string(),
+            x25519::Keypair::from(&keys.x25519).public_key().to_string(),
+        ]
+    }
+
+    /// A mnemonic yields the same keys whatever version of `coins_bip39` reads it.
+    #[test]
+    fn keys_from_a_mnemonic_are_pinned() {
+        let phrase = "test test test test test test test test test test test junk";
+        for (index, expected) in [(
+                0,
+                [
+                    "BLS_VER_KEY~j5hdedRSwWoc21z7g4s6lWGQMmge0WDWadZDGi_E3R05_PN8RXfbA_pEPBAPLYNWhN9oIczsMCuYcTFT7F6ZAA34TOE8UM_vtHUAVOn-BFIf4b_1cNhO0lzn14IuAikuJ9-jCbpPTpmlniC5nGBzuDzUIeBbxzvPYfVW_0P-vKg9",
+                    "SCHNORR_VER_KEY~q9OHhk4fZHeTxCFz9JXPLeGQ1enoqOMvAfC-uFRulgnTldjZCMzdR70k7AaWJfZKtxKlaqCJ5cmb1YrtHNbwLms",
+                    "X25519_PK~as2lEzqi9IfpaZNDYw9HqMk9YeG97kWxemJ5WwqWx3oi",
+                ],
+            ), (
+                7,
+                [
+                    "BLS_VER_KEY~rFTffh4DDCn0NQCAIk0hQKbhf_al7412Dx7BkrVWUCogjDAEDCQt6Jhx4WKWYawegbbJERPPDpsZqciT_UHcDoj8s9bR7IJuLMM5hbFuKYAsUlwZOeGY_SIN19tbKWkIeB9Vb1b71_zxyDE7vGew7A5-qbiLCz5gkbXrZkdGUKV1",
+                    "SCHNORR_VER_KEY~kCT1CXu8xICPUSHbPjUWdth7qLlkUMlV26lKUrbszwdw6PL22hYSsegzR70A8NfYN-eyv7kiL_4ZAo48m2pTDuw",
+                    "X25519_PK~XfZTX9r12OUcrgP2rhlNkNtpRFfTr2tM2UFpABPuEheF",
+                ],
+            )] {
+            let mnemonic = Mnemonic::new_from_phrase(phrase).unwrap();
+            let keys = KeySet::from_mnemonic(mnemonic, Some(index)).unwrap();
+            assert_eq!(public_keys(&keys), expected.map(String::from), "index {index}");
+        }
     }
 
     fn staking_tb64(keys: &KeySet) -> TaggedBase64 {

@@ -40,8 +40,8 @@ tagged-base64 = { workspace = true }
 [dev-dependencies]
 ark-bls12-381 = { workspace = true }
 criterion = { workspace = true }
+proptest = { workspace = true }
 rand = { workspace = true }
-serde_json = { workspace = true }
 
 [[bench]]
 name = "avidm"

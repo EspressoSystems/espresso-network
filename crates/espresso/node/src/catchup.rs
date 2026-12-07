@@ -13,8 +13,8 @@ use committable::{Commitment, Committable};
 use espresso_api::routes::v1 as paths;
 use espresso_types::{
     BackoffParams, BlockMerkleCommitment, BlockMerkleTree, Certificate2, FeeAccount,
-    FeeAccountProof, FeeMerkleCommitment, FeeMerkleTree, Leaf2, NodeState, SeqTypes,
-    ValidatedState,
+    FeeAccountProof, FeeMerkleCommitment, FeeMerkleTree, Header, LcContractFinalizedState, Leaf2,
+    NodeState, SeqTypes, ValidatedState,
     config::PublicNetworkConfig,
     v0::traits::StateCatchup,
     v0_3::{
@@ -31,27 +31,22 @@ use futures::{
     future::{Future, FutureExt, TryFuture, TryFutureExt},
     stream::FuturesUnordered,
 };
+use hotshot_metrics::{Counter, CounterFamily, Metrics};
 use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain;
 use hotshot_types::{
-    ValidatorConfig,
-    data::ViewNumber,
-    epoch_membership::EpochMembershipCoordinator,
-    message::UpgradeLock,
-    network::NetworkConfig,
+    ValidatorConfig, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
+    message::UpgradeLock, network::NetworkConfig,
     simple_certificate::LightClientStateUpdateCertificateV2,
-    traits::{
-        ValidatedState as ValidatedStateTrait,
-        metrics::{Counter, CounterFamily, Metrics},
-    },
-    utils::verify_leaf_chain,
+    traits::ValidatedState as ValidatedStateTrait, utils::verify_leaf_chain,
 };
 use http_client::{Request, error::ClientErr};
 use itertools::Itertools;
 use jf_merkle_tree_compat::{ForgetableMerkleTreeScheme, MerkleTreeScheme, prelude::MerkleNode};
+use light_client::consensus::header::HeaderProof;
 use parking_lot::Mutex;
 use priority_queue::PriorityQueue;
 use serde::de::DeserializeOwned;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 use vbs::version::StaticVersionType;
@@ -172,7 +167,7 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         let mut logs = vec!["Fetching failed.\n".to_string()];
         while let Some((id, score)) = scores.pop() {
             let client = &self.clients[id];
-            tracing::info!("fetching from {}", client.url);
+            tracing::debug!("fetching from {}", client.url);
             match timeout(timeout_dur, TryFutureExt::into_future(f(client.clone()))).await {
                 Ok(Ok(t)) => {
                     requests.insert(id, true);
@@ -309,19 +304,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 .body_binary(&accounts.to_vec())?
                 .send()
                 .await?;
-
-            // Verify proofs.
-            let mut proofs = Vec::new();
-            for account in accounts {
-                let (proof, _) = FeeAccountProof::prove(&tree, (*account).into())
-                    .context(format!("response missing fee account {account}"))?;
-                proof.verify(&fee_merkle_tree_root).context(format!(
-                    "invalid proof for fee account {account}, root: {fee_merkle_tree_root}"
-                ))?;
-                proofs.push(proof);
-            }
-
-            anyhow::Ok(proofs)
+            FeeAccountProof::verify_snapshot(&tree, accounts, &fee_merkle_tree_root)
         })
         .await
     }
@@ -499,20 +482,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 .body_binary(&accounts.to_vec())?
                 .send()
                 .await?;
-
-            // Verify proofs.
-            let mut proofs = Vec::new();
-            for account in accounts {
-                let (proof, _) = RewardAccountProofV1::prove(&tree, (*account).into())
-                    .context(format!("response missing reward account {account}"))?;
-                proof.verify(&reward_merkle_tree_root).context(format!(
-                    "invalid proof for v1 reward account {account}, root: \
-                     {reward_merkle_tree_root} height {height} view {view}"
-                ))?;
-                proofs.push(proof);
-            }
-
-            anyhow::Ok(proofs)
+            RewardAccountProofV1::verify_snapshot(&tree, accounts, &reward_merkle_tree_root)
         })
         .await
     }
@@ -529,6 +499,41 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 ))
                 .send()
                 .await
+        })
+        .await
+    }
+
+    // Verified inside `fetch`: a rejected answer scores the peer and the next peer is asked.
+    async fn try_fetch_lc_contract_block_merkle_root(
+        &self,
+        retry: usize,
+        lc_contract_state: &LcContractFinalizedState,
+    ) -> anyhow::Result<BlockMerkleCommitment> {
+        let height = lc_contract_state.height;
+        self.fetch(retry, |client| async move {
+            let leaf_chain = client
+                .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
+                .send()
+                .await?;
+            let first = leaf_chain.first().context("empty leaf chain")?;
+            lc_contract_state.verify_header(first.block_header())
+        })
+        .await
+    }
+
+    async fn try_fetch_proven_header(
+        &self,
+        retry: usize,
+        root_height: u64,
+        root: BlockMerkleCommitment,
+        height: u64,
+    ) -> anyhow::Result<Header> {
+        self.fetch(retry, |client| async move {
+            let proof = client
+                .get::<HeaderProof>(&paths::lc_header_by_height(root_height, height))
+                .send()
+                .await?;
+            proof.verify_at_height(root, height)
         })
         .await
     }
@@ -854,19 +859,7 @@ where
                 tree
             },
         };
-
-        // Verify the accounts
-        let mut proofs = Vec::new();
-        for account in accounts {
-            let (proof, _) = FeeAccountProof::prove(&fee_merkle_tree_from_db, (*account).into())
-                .context(format!("response missing account {account}"))?;
-            proof.verify(&fee_merkle_tree_root).context(format!(
-                "invalid proof for fee account {account}, root: {fee_merkle_tree_root}"
-            ))?;
-            proofs.push(proof);
-        }
-
-        Ok(proofs)
+        FeeAccountProof::verify_snapshot(&fee_merkle_tree_from_db, accounts, &fee_merkle_tree_root)
     }
 
     #[tracing::instrument(skip(self, _retry, instance, mt))]
@@ -959,19 +952,11 @@ where
             .get_reward_accounts_v1(instance, block_height, view, accounts)
             .await
             .with_context(|| "failed to get reward accounts from DB")?;
-        // Verify the accounts
-        let mut proofs = Vec::new();
-        for account in accounts {
-            let (proof, _) =
-                RewardAccountProofV1::prove(&reward_merkle_tree_from_db, (*account).into())
-                    .context(format!("response missing account {account}"))?;
-            proof.verify(&reward_merkle_tree_root).context(format!(
-                "invalid proof for v1 reward account {account}, root: {reward_merkle_tree_root}"
-            ))?;
-            proofs.push(proof);
-        }
-
-        Ok(proofs)
+        RewardAccountProofV1::verify_snapshot(
+            &reward_merkle_tree_from_db,
+            accounts,
+            &reward_merkle_tree_root,
+        )
     }
 
     async fn try_fetch_state_cert(
@@ -1115,100 +1100,254 @@ impl StateCatchup for NullStateCatchup {
     }
 }
 
-/// A catchup implementation that parallelizes requests to many providers.
-/// It returns the result of the first non-erroring provider to complete.
+/// Catchup that sends each request once, for a caller that retries on its own.
+///
+/// The `fetch_*` methods of a [`ParallelStateCatchup`] race the `fetch_*` methods of its providers,
+/// and remote ones retry until a peer answers. Peers may never answer, for example for a height
+/// they have pruned, and then the caller waits for good. Here every `fetch_*` method makes one
+/// `try_*` call on the inner provider and returns its error.
+pub(crate) struct SingleAttemptCatchup<C> {
+    inner: C,
+    /// How many times the caller has tried before. It goes to the inner provider as the retry
+    /// number, so that peers get longer to answer on each try, as on retries of a `fetch_*` call.
+    retry: usize,
+    backoff: BackoffParams,
+}
+
+impl<C> SingleAttemptCatchup<C> {
+    pub(crate) fn new(inner: C, retry: usize) -> Self {
+        Self {
+            inner,
+            retry,
+            backoff: BackoffParams::disabled(),
+        }
+    }
+}
+
+#[async_trait]
+impl<C: StateCatchup> StateCatchup for SingleAttemptCatchup<C> {
+    async fn try_fetch_leaf(
+        &self,
+        retry: usize,
+        coordinator: EpochMembershipCoordinator<SeqTypes>,
+        height: u64,
+    ) -> anyhow::Result<Leaf2> {
+        self.inner
+            .try_fetch_leaf(self.retry + retry, coordinator, height)
+            .await
+    }
+
+    async fn try_fetch_accounts(
+        &self,
+        retry: usize,
+        instance: &NodeState,
+        height: u64,
+        view: ViewNumber,
+        fee_merkle_tree_root: FeeMerkleCommitment,
+        accounts: &[FeeAccount],
+    ) -> anyhow::Result<Vec<FeeAccountProof>> {
+        self.inner
+            .try_fetch_accounts(
+                self.retry + retry,
+                instance,
+                height,
+                view,
+                fee_merkle_tree_root,
+                accounts,
+            )
+            .await
+    }
+
+    async fn try_remember_blocks_merkle_tree(
+        &self,
+        retry: usize,
+        instance: &NodeState,
+        height: u64,
+        view: ViewNumber,
+        mt: &mut BlockMerkleTree,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .try_remember_blocks_merkle_tree(self.retry + retry, instance, height, view, mt)
+            .await
+    }
+
+    async fn try_fetch_chain_config(
+        &self,
+        retry: usize,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<ChainConfig> {
+        self.inner
+            .try_fetch_chain_config(self.retry + retry, commitment)
+            .await
+    }
+
+    async fn try_fetch_reward_merkle_tree_v2(
+        &self,
+        retry: usize,
+        height: u64,
+        view: ViewNumber,
+        reward_merkle_tree_root: RewardMerkleCommitmentV2,
+        accounts: Arc<Vec<RewardAccountV2>>,
+    ) -> anyhow::Result<PermittedRewardMerkleTreeV2> {
+        self.inner
+            .try_fetch_reward_merkle_tree_v2(
+                self.retry + retry,
+                height,
+                view,
+                reward_merkle_tree_root,
+                accounts,
+            )
+            .await
+    }
+
+    async fn try_fetch_reward_accounts_v1(
+        &self,
+        retry: usize,
+        instance: &NodeState,
+        height: u64,
+        view: ViewNumber,
+        reward_merkle_tree_root: RewardMerkleCommitmentV1,
+        accounts: &[RewardAccountV1],
+    ) -> anyhow::Result<Vec<RewardAccountProofV1>> {
+        self.inner
+            .try_fetch_reward_accounts_v1(
+                self.retry + retry,
+                instance,
+                height,
+                view,
+                reward_merkle_tree_root,
+                accounts,
+            )
+            .await
+    }
+
+    async fn try_fetch_state_cert(
+        &self,
+        retry: usize,
+        epoch: u64,
+    ) -> anyhow::Result<LightClientStateUpdateCertificateV2<SeqTypes>> {
+        self.inner
+            .try_fetch_state_cert(self.retry + retry, epoch)
+            .await
+    }
+
+    fn backoff(&self) -> &BackoffParams {
+        &self.backoff
+    }
+
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn is_local(&self) -> bool {
+        self.inner.is_local()
+    }
+}
+
+/// A provider and when it joins the race.
+#[derive(Clone)]
+struct Provider {
+    catchup: Arc<dyn StateCatchup>,
+    /// Starts after `fallback_delay` if a primary (non-fallback) remote provider is present.
+    fallback: bool,
+}
+
+/// A catchup implementation that races all providers.
+/// It returns the first successful result.
 #[derive(Clone)]
 pub struct ParallelStateCatchup {
-    providers: Arc<Mutex<Vec<Arc<dyn StateCatchup>>>>,
+    providers: Arc<Mutex<Vec<Provider>>>,
     backoff: BackoffParams,
     /// Timeout for local provider requests
     local_timeout: Duration,
+    fallback_delay: Duration,
 }
 
 impl ParallelStateCatchup {
     /// Create a new [`ParallelStateCatchup`] with the given providers and local timeout.
     pub fn new(providers: &[Arc<dyn StateCatchup>], local_timeout: Duration) -> Self {
         Self {
-            providers: Arc::new(Mutex::new(providers.to_vec())),
+            providers: Arc::new(Mutex::new(
+                providers
+                    .iter()
+                    .map(|catchup| Provider {
+                        catchup: catchup.clone(),
+                        fallback: false,
+                    })
+                    .collect(),
+            )),
             backoff: BackoffParams::disabled(),
             local_timeout,
+            fallback_delay: Duration::ZERO,
         }
+    }
+
+    /// Delay before fallback providers start; see [`Provider::fallback`].
+    pub fn with_fallback_delay(mut self, delay: Duration) -> Self {
+        self.fallback_delay = delay;
+        self
     }
 
     /// Add a provider to the list of providers
     pub fn add_provider(&self, provider: Arc<dyn StateCatchup>) {
-        self.providers.lock().push(provider);
+        self.add(provider, false);
     }
 
-    /// Perform an async operation on all local providers, returning the first result to succeed.
-    ///
-    /// A timeout is applied so that a slow local lookup does not prevent the node from
-    /// falling back to remote providers in time to vote within the current view.
-    pub async fn on_local_providers<C, F, RT>(&self, closure: C) -> anyhow::Result<RT>
+    /// Add a remote provider that races after the fallback delay; see [`Provider::fallback`].
+    pub fn add_fallback_provider(&self, provider: Arc<dyn StateCatchup>) {
+        self.add(provider, true);
+    }
+
+    fn add(&self, catchup: Arc<dyn StateCatchup>, fallback: bool) {
+        self.providers.lock().push(Provider { catchup, fallback });
+    }
+
+    /// Perform an async operation on all providers, returning the first result to succeed
+    async fn on_providers<C, F, RT>(&self, closure: C) -> anyhow::Result<RT>
     where
         C: Fn(Arc<dyn StateCatchup>) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = anyhow::Result<RT>> + Send + 'static,
         RT: Send + Sync + 'static,
     {
-        let local_timeout = self.local_timeout;
-        match timeout(
-            local_timeout,
-            self.on_providers(|provider| provider.is_local(), closure),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                let err = format!("local provider timed out after {local_timeout:?}");
-                tracing::warn!("{err}");
-                Err(anyhow::anyhow!(err))
-            },
-        }
-    }
-
-    /// Perform an async operation on all remote providers, returning the first result to succeed
-    pub async fn on_remote_providers<C, F, RT>(&self, closure: C) -> anyhow::Result<RT>
-    where
-        C: Fn(Arc<dyn StateCatchup>) -> F + Clone + Send + Sync + 'static,
-        F: Future<Output = anyhow::Result<RT>> + Send + 'static,
-        RT: Send + Sync + 'static,
-    {
-        self.on_providers(|provider| !provider.is_local(), closure)
-            .await
-    }
-
-    /// Perform an async operation on all providers matching the given predicate, returning the first result to succeed
-    pub async fn on_providers<P, C, F, RT>(&self, predicate: P, closure: C) -> anyhow::Result<RT>
-    where
-        P: Fn(&Arc<dyn StateCatchup>) -> bool + Clone + Send + Sync + 'static,
-        C: Fn(Arc<dyn StateCatchup>) -> F + Clone + Send + Sync + 'static,
-        F: Future<Output = anyhow::Result<RT>> + Send + 'static,
-        RT: Send + Sync + 'static,
-    {
-        // Make sure we have at least one provider
         let providers = self.providers.lock().clone();
         if providers.is_empty() {
             return Err(anyhow::anyhow!("no providers were initialized"));
         }
 
-        // Filter the providers by the predicate
-        let providers = providers.into_iter().filter(predicate).collect::<Vec<_>>();
-        if providers.is_empty() {
-            return Err(anyhow::anyhow!("no providers matched the given predicate"));
-        }
+        let has_primary_remote = providers
+            .iter()
+            .any(|p| !p.fallback && !p.catchup.is_local());
+        let local_timeout = self.local_timeout;
+        let fallback_delay = self.fallback_delay;
 
-        // Spawn futures for each provider
         let mut futures = FuturesUnordered::new();
-        for provider in providers {
+        for Provider { catchup, fallback } in providers {
             let closure = closure.clone();
-            futures.push(AbortOnDropHandle::new(tokio::spawn(closure(provider))));
+            let name = catchup.name();
+            futures.push(AbortOnDropHandle::new(tokio::spawn(async move {
+                let result = if catchup.is_local() {
+                    timeout(local_timeout, closure(catchup))
+                        .await
+                        .unwrap_or_else(|_| {
+                            let err = format!("{name} timed out after {local_timeout:?}");
+                            tracing::warn!("{err}");
+                            Err(anyhow::anyhow!(err))
+                        })
+                } else {
+                    if fallback && has_primary_remote {
+                        sleep(fallback_delay).await;
+                    }
+                    closure(catchup).await
+                };
+                (name, result)
+            })));
         }
 
         let mut logs = vec!["No providers returned a successful result.\n".to_string()];
         // Return the first successful result
         while let Some(result) = futures.next().await {
             // Unwrap the inner (join) result
-            let result = match result {
+            let (name, result) = match result {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::debug!("Failed to join on provider: {err:#}.");
@@ -1221,8 +1360,8 @@ impl ParallelStateCatchup {
             let result = match result {
                 Ok(res) => res,
                 Err(err) => {
-                    tracing::debug!("Failed to fetch data: {err:#}.");
-                    logs.push(format!("Failed to fetch data: {err:#}."));
+                    tracing::debug!("Failed to fetch data from {name}: {err:#}.");
+                    logs.push(format!("Failed to fetch data from {name}: {err:#}."));
                     continue;
                 },
             };
@@ -1243,8 +1382,6 @@ macro_rules! clone {
     };
 }
 
-/// A catchup implementation that parallelizes requests to a local and remote provider.
-/// It returns the result of the first provider to complete.
 #[async_trait]
 impl StateCatchup for ParallelStateCatchup {
     async fn try_fetch_leaf(
@@ -1253,25 +1390,7 @@ impl StateCatchup for ParallelStateCatchup {
         coordinator: EpochMembershipCoordinator<SeqTypes>,
         height: u64,
     ) -> anyhow::Result<Leaf2> {
-        // Try fetching the leaf on the local providers first
-        let local_result = self
-            .on_local_providers(clone! {(coordinator) move |provider| {
-                clone!{(coordinator) async move {
-                    provider
-                        .try_fetch_leaf(retry, coordinator, height)
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(clone! {(coordinator) move |provider| {
+        self.on_providers(clone! {(coordinator) move |provider| {
             clone!{(coordinator) async move {
                 provider
                     .try_fetch_leaf(retry, coordinator, height)
@@ -1290,43 +1409,19 @@ impl StateCatchup for ParallelStateCatchup {
         fee_merkle_tree_root: FeeMerkleCommitment,
         accounts: &[FeeAccount],
     ) -> anyhow::Result<Vec<FeeAccountProof>> {
-        // Try to get the accounts on local providers first
         let accounts_vec = accounts.to_vec();
-        let local_result = self
-            .on_local_providers(clone! {(instance, accounts_vec) move |provider| {
-                clone! {(instance, accounts_vec) async move {
-                    provider
-                        .try_fetch_accounts(
-                            retry,
-                            &instance,
-                            height,
-                            view,
-                            fee_merkle_tree_root,
-                            &accounts_vec,
-                        )
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(clone! {(instance, accounts_vec) move |provider| {
-            clone!{(instance, accounts_vec) async move {
+        self.on_providers(clone! {(instance, accounts_vec) move |provider| {
+            clone! {(instance, accounts_vec) async move {
                 provider
-                .try_fetch_accounts(
-                    retry,
-                    &instance,
-                    height,
-                    view,
-                    fee_merkle_tree_root,
-                    &accounts_vec,
-                ).await
+                    .try_fetch_accounts(
+                        retry,
+                        &instance,
+                        height,
+                        view,
+                        fee_merkle_tree_root,
+                        &accounts_vec,
+                    )
+                    .await
             }}
         }})
         .await
@@ -1340,12 +1435,10 @@ impl StateCatchup for ParallelStateCatchup {
         view: ViewNumber,
         mt: &mut BlockMerkleTree,
     ) -> anyhow::Result<()> {
-        // Try to remember the blocks merkle tree on local providers first
-        let local_result = self
-            .on_local_providers(clone! {(mt, instance) move |provider| {
+        *mt = self
+            .on_providers(clone! {(mt, instance) move |provider| {
                 let mut mt = mt.clone();
                 clone! {(instance) async move {
-                    // Perform the call
                     provider
                         .try_remember_blocks_merkle_tree(
                             retry,
@@ -1356,44 +1449,10 @@ impl StateCatchup for ParallelStateCatchup {
                         )
                         .await?;
 
-                    // Return the merkle tree so we can modify it
-                    Ok(mt)
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        if let Ok(modified_mt) = local_result {
-            // Set the merkle tree to the output of the successful local call
-            *mt = modified_mt;
-
-            return Ok(());
-        }
-
-        // If that fails, try the remote ones
-        let remote_result = self
-            .on_remote_providers(clone! {(mt, instance) move |provider| {
-                let mut mt = mt.clone();
-                clone!{(instance) async move {
-                    // Perform the call
-                    provider
-                    .try_remember_blocks_merkle_tree(
-                        retry,
-                        &instance,
-                        height,
-                        view,
-                        &mut mt,
-                    )
-                    .await?;
-
-                    // Return the merkle tree
                     Ok(mt)
                 }}
             }})
             .await?;
-
-        // Update the original, local merkle tree
-        *mt = remote_result;
 
         Ok(())
     }
@@ -1403,21 +1462,7 @@ impl StateCatchup for ParallelStateCatchup {
         retry: usize,
         commitment: Commitment<ChainConfig>,
     ) -> anyhow::Result<ChainConfig> {
-        // Try fetching the chain config on the local providers first
-        let local_result = self
-            .on_local_providers(move |provider| async move {
-                provider.try_fetch_chain_config(retry, commitment).await
-            })
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(move |provider| async move {
+        self.on_providers(move |provider| async move {
             provider.try_fetch_chain_config(retry, commitment).await
         })
         .await
@@ -1431,39 +1476,17 @@ impl StateCatchup for ParallelStateCatchup {
         reward_merkle_tree_root: RewardMerkleCommitmentV2,
         accounts: Arc<Vec<RewardAccountV2>>,
     ) -> anyhow::Result<PermittedRewardMerkleTreeV2> {
-        let local_result = self
-            .on_local_providers(clone! {(accounts) move |provider| {
-                clone! {(accounts) async move {
-                    provider
-                        .try_fetch_reward_merkle_tree_v2(
-                            retry,
-                            height,
-                            view,
-                            reward_merkle_tree_root,
-                            accounts,
-                        )
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(clone! {(accounts) move |provider| {
-            clone!{(accounts) async move {
+        self.on_providers(clone! {(accounts) move |provider| {
+            clone! {(accounts) async move {
                 provider
-                .try_fetch_reward_merkle_tree_v2(
-                    retry,
-                    height,
-                    view,
-                    reward_merkle_tree_root,
-                    accounts
-                ).await
+                    .try_fetch_reward_merkle_tree_v2(
+                        retry,
+                        height,
+                        view,
+                        reward_merkle_tree_root,
+                        accounts,
+                    )
+                    .await
             }}
         }})
         .await
@@ -1478,43 +1501,19 @@ impl StateCatchup for ParallelStateCatchup {
         reward_merkle_tree_root: RewardMerkleCommitmentV1,
         accounts: &[RewardAccountV1],
     ) -> anyhow::Result<Vec<RewardAccountProofV1>> {
-        // Try to get the accounts on local providers first
         let accounts_vec = accounts.to_vec();
-        let local_result = self
-            .on_local_providers(clone! {(instance, accounts_vec) move |provider| {
-                clone! {(instance, accounts_vec) async move {
-                    provider
-                        .try_fetch_reward_accounts_v1(
-                            retry,
-                            &instance,
-                            height,
-                            view,
-                            reward_merkle_tree_root,
-                            &accounts_vec,
-                        )
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(clone! {(instance, accounts_vec) move |provider| {
-            clone!{(instance, accounts_vec) async move {
+        self.on_providers(clone! {(instance, accounts_vec) move |provider| {
+            clone! {(instance, accounts_vec) async move {
                 provider
-                .try_fetch_reward_accounts_v1(
-                    retry,
-                    &instance,
-                    height,
-                    view,
-                    reward_merkle_tree_root,
-                    &accounts_vec,
-                ).await
+                    .try_fetch_reward_accounts_v1(
+                        retry,
+                        &instance,
+                        height,
+                        view,
+                        reward_merkle_tree_root,
+                        &accounts_vec,
+                    )
+                    .await
             }}
         }})
         .await
@@ -1525,21 +1524,7 @@ impl StateCatchup for ParallelStateCatchup {
         retry: usize,
         epoch: u64,
     ) -> anyhow::Result<LightClientStateUpdateCertificateV2<SeqTypes>> {
-        // Try fetching the state cert on the local providers first
-        let local_result = self
-            .on_local_providers(move |provider| async move {
-                provider.try_fetch_state_cert(retry, epoch).await
-            })
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones
-        self.on_remote_providers(move |provider| async move {
+        self.on_providers(move |provider| async move {
             provider.try_fetch_state_cert(retry, epoch).await
         })
         .await
@@ -1555,7 +1540,7 @@ impl StateCatchup for ParallelStateCatchup {
             self.providers
                 .lock()
                 .iter()
-                .map(|p| p.name())
+                .map(|p| p.catchup.name())
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1569,42 +1554,11 @@ impl StateCatchup for ParallelStateCatchup {
         fee_merkle_tree_root: FeeMerkleCommitment,
         accounts: Vec<FeeAccount>,
     ) -> anyhow::Result<Vec<FeeAccountProof>> {
-        // Try to get the accounts on local providers first
-        let accounts_vec = accounts.to_vec();
-        let local_result = self
-            .on_local_providers(clone! {(instance, accounts_vec) move |provider| {
-                clone! {(instance, accounts_vec) async move {
-                    provider
-                        .try_fetch_accounts(
-                            0,
-                            &instance,
-                            height,
-                            view,
-                            fee_merkle_tree_root,
-                            &accounts_vec,
-                        )
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones (with retry)
-        self.on_remote_providers(clone! {(instance, accounts_vec) move |provider| {
-            clone!{(instance, accounts_vec) async move {
+        self.on_providers(clone! {(instance, accounts) move |provider| {
+            clone! {(instance, accounts) async move {
                 provider
-                .fetch_accounts(
-                    &instance,
-                    height,
-                    view,
-                    fee_merkle_tree_root,
-                    accounts_vec,
-                ).await
+                    .fetch_accounts(&instance, height, view, fee_merkle_tree_root, accounts)
+                    .await
             }}
         }})
         .await
@@ -1615,30 +1569,10 @@ impl StateCatchup for ParallelStateCatchup {
         coordinator: EpochMembershipCoordinator<SeqTypes>,
         height: u64,
     ) -> anyhow::Result<Leaf2> {
-        // Try fetching the leaf on the local providers first
-        let local_result = self
-            .on_local_providers(clone! {(coordinator) move |provider| {
-                clone!{(coordinator) async move {
-                    provider
-                        .try_fetch_leaf(0, coordinator, height)
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones (with retry)
-        self.on_remote_providers(clone! {(coordinator) move |provider| {
-        clone!{(coordinator) async move {
-            provider
-                .fetch_leaf(coordinator, height)
-                .await
-        }}
+        self.on_providers(clone! {(coordinator) move |provider| {
+            clone! {(coordinator) async move {
+                provider.fetch_leaf(coordinator, height).await
+            }}
         }})
         .await
     }
@@ -1647,23 +1581,9 @@ impl StateCatchup for ParallelStateCatchup {
         &self,
         commitment: Commitment<ChainConfig>,
     ) -> anyhow::Result<ChainConfig> {
-        // Try fetching the chain config on the local providers first
-        let local_result = self
-            .on_local_providers(move |provider| async move {
-                provider.try_fetch_chain_config(0, commitment).await
-            })
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones (with retry)
-        self.on_remote_providers(move |provider| async move {
-            provider.fetch_chain_config(commitment).await
-        })
+        self.on_providers(
+            move |provider| async move { provider.fetch_chain_config(commitment).await },
+        )
         .await
     }
 
@@ -1675,42 +1595,17 @@ impl StateCatchup for ParallelStateCatchup {
         reward_merkle_tree_root: RewardMerkleCommitmentV1,
         accounts: Vec<RewardAccountV1>,
     ) -> anyhow::Result<Vec<RewardAccountProofV1>> {
-        // Try to get the accounts on local providers first
-        let accounts_vec = accounts.to_vec();
-        let local_result = self
-            .on_local_providers(clone! {(instance, accounts_vec) move |provider| {
-                clone! {(instance, accounts_vec) async move {
-                    provider
-                        .try_fetch_reward_accounts_v1(
-                            0,
-                            &instance,
-                            height,
-                            view,
-                            reward_merkle_tree_root,
-                            &accounts_vec,
-                        )
-                        .await
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones (with retry)
-        self.on_remote_providers(clone! {(instance, accounts_vec) move |provider| {
-            clone!{(instance, accounts_vec) async move {
+        self.on_providers(clone! {(instance, accounts) move |provider| {
+            clone! {(instance, accounts) async move {
                 provider
-                .fetch_reward_accounts_v1(
-                    &instance,
-                    height,
-                    view,
-                    reward_merkle_tree_root,
-                    accounts_vec,
-                ).await
+                    .fetch_reward_accounts_v1(
+                        &instance,
+                        height,
+                        view,
+                        reward_merkle_tree_root,
+                        accounts,
+                    )
+                    .await
             }}
         }})
         .await
@@ -1720,23 +1615,8 @@ impl StateCatchup for ParallelStateCatchup {
         &self,
         epoch: u64,
     ) -> anyhow::Result<LightClientStateUpdateCertificateV2<SeqTypes>> {
-        let local_result = self
-            .on_local_providers(move |provider| async move {
-                provider.try_fetch_state_cert(0, epoch).await
-            })
-            .await;
-
-        // Check if we were successful locally
-        match &local_result {
-            Ok(_) => return local_result,
-            Err(err) => tracing::debug!("{err:#}"),
-        }
-
-        // If that fails, try the remote ones (with retry)
-        self.on_remote_providers(
-            move |provider| async move { provider.fetch_state_cert(epoch).await },
-        )
-        .await
+        self.on_providers(move |provider| async move { provider.fetch_state_cert(epoch).await })
+            .await
     }
 
     async fn remember_blocks_merkle_tree(
@@ -1746,66 +1626,61 @@ impl StateCatchup for ParallelStateCatchup {
         view: ViewNumber,
         mt: &mut BlockMerkleTree,
     ) -> anyhow::Result<()> {
-        // Try to remember the blocks merkle tree on local providers first
-        let local_result = self
-            .on_local_providers(clone! {(mt, instance) move |provider| {
+        *mt = self
+            .on_providers(clone! {(mt, instance) move |provider| {
                 let mut mt = mt.clone();
                 clone! {(instance) async move {
-                    // Perform the call
                     provider
-                        .try_remember_blocks_merkle_tree(
-                            0,
-                            &instance,
-                            height,
-                            view,
-                            &mut mt,
-                        )
+                        .remember_blocks_merkle_tree(&instance, height, view, &mut mt)
                         .await?;
-
-                    // Return the merkle tree so we can modify it
-                    Ok(mt)
-                }}
-            }})
-            .await;
-
-        // Check if we were successful locally
-        if let Ok(modified_mt) = local_result {
-            // Set the merkle tree to the one with the
-            // successful call
-            *mt = modified_mt;
-
-            return Ok(());
-        }
-
-        // If that fails, try the remote ones (with retry)
-        let remote_result = self
-            .on_remote_providers(clone! {(mt, instance) move |provider| {
-                let mut mt = mt.clone();
-                clone!{(instance) async move {
-                    // Perform the call
-                    provider
-                    .remember_blocks_merkle_tree(
-                        &instance,
-                        height,
-                        view,
-                        &mut mt,
-                    )
-                    .await?;
-
-                    // Return the merkle tree
                     Ok(mt)
                 }}
             }})
             .await?;
 
-        // Update the original, local merkle tree
-        *mt = remote_result;
-
         Ok(())
     }
 
     fn is_local(&self) -> bool {
-        self.providers.lock().iter().all(|p| p.is_local())
+        self.providers.lock().iter().all(|p| p.catchup.is_local())
+    }
+
+    fn with_local_timeout(&self, local_timeout: Duration) -> Option<Arc<dyn StateCatchup>> {
+        // The copy shares the provider list, so it also sees providers added later.
+        Some(Arc::new(Self {
+            local_timeout,
+            ..self.clone()
+        }))
+    }
+
+    async fn try_fetch_lc_contract_block_merkle_root(
+        &self,
+        retry: usize,
+        lc_contract_state: &LcContractFinalizedState,
+    ) -> anyhow::Result<BlockMerkleCommitment> {
+        self.on_providers(clone! {(lc_contract_state) move |provider| {
+            clone! {(lc_contract_state) async move {
+                provider
+                    .try_fetch_lc_contract_block_merkle_root(retry, &lc_contract_state)
+                    .await
+            }}
+        }})
+        .await
+    }
+
+    async fn try_fetch_proven_header(
+        &self,
+        retry: usize,
+        root_height: u64,
+        root: BlockMerkleCommitment,
+        height: u64,
+    ) -> anyhow::Result<Header> {
+        self.on_providers(move |provider| async move {
+            provider
+                .try_fetch_proven_header(retry, root_height, root, height)
+                .await
+        })
+        .await
     }
 }
 
@@ -1952,7 +1827,140 @@ pub async fn add_v1_reward_accounts_to_state(
 
 #[cfg(test)]
 mod test {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        time::Instant,
+    };
+
+    use espresso_types::v0::mock::MockStateCatchup;
+    use hotshot_metrics::NoMetrics;
+    use test_utils::reserve_tcp_port;
+
     use super::*;
+    use crate::SequencerApiVersion;
+
+    /// A peer that never answers keeps the `fetch_*` methods of a [`ParallelStateCatchup`] retrying
+    /// for good, so a caller that retries on its own never gets an error to retry from.
+    /// [`SingleAttemptCatchup`] returns the error after one request.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn single_attempt_catchup_does_not_retry_peers() {
+        // Nothing listens on this port, so every request to the peer fails.
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let peer = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![format!("http://127.0.0.1:{port}").parse().unwrap()],
+            BackoffParams::default(),
+            Duration::from_secs(1),
+            &NoMetrics,
+        );
+        let peers = ParallelStateCatchup::new(&[Arc::new(peer)], Duration::from_secs(1));
+        let chain_config = ChainConfig::default().commit();
+        assert!(
+            timeout(
+                Duration::from_secs(3),
+                peers.fetch_chain_config(chain_config)
+            )
+            .await
+            .is_err(),
+            "the parallel catchup should retry the peer until the timeout"
+        );
+
+        let once = SingleAttemptCatchup::new(peers, 0);
+        let res = timeout(
+            Duration::from_secs(3),
+            once.fetch_chain_config(chain_config),
+        )
+        .await
+        .expect("fetching the chain config should not retry");
+        assert!(res.is_err());
+        let instance = NodeState::mock();
+        let fee_root = ValidatedState::default().fee_merkle_tree.commitment();
+        let res = timeout(
+            Duration::from_secs(3),
+            once.fetch_accounts(
+                &instance,
+                1,
+                ViewNumber::new(1),
+                fee_root,
+                vec![FeeAccount::default()],
+            ),
+        )
+        .await
+        .expect("fetching fee accounts should not retry");
+        assert!(res.is_err());
+        let mut frontier = ValidatedState::default().block_merkle_tree;
+        let res = timeout(
+            Duration::from_secs(3),
+            once.remember_blocks_merkle_tree(&instance, 1, ViewNumber::new(1), &mut frontier),
+        )
+        .await
+        .expect("fetching the block frontier should not retry");
+        assert!(res.is_err());
+    }
+
+    /// The try number the caller passes in reaches the peers, so that they get longer to answer on
+    /// later tries.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn single_attempt_catchup_passes_the_try_number_on() {
+        const BASE_TIMEOUT: Duration = Duration::from_millis(200);
+        // The peer accepts connections but never answers, so each request takes its whole timeout.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![
+                format!("http://{}", silent.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+            ],
+            BackoffParams::default(),
+            BASE_TIMEOUT,
+            &NoMetrics,
+        );
+        let peers = ParallelStateCatchup::new(&[Arc::new(peer)], Duration::from_secs(1));
+
+        let start = Instant::now();
+        let res = SingleAttemptCatchup::new(peers, 4)
+            .fetch_chain_config(ChainConfig::default().commit())
+            .await;
+        assert!(res.is_err());
+        // On the fifth try, the peer gets five times the base timeout.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= 5 * BASE_TIMEOUT,
+            "the peer got only {elapsed:?} to answer"
+        );
+    }
+
+    /// A copy with a longer local timeout waits that long on a slow local provider, where the
+    /// original gives up on it.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn with_local_timeout_waits_longer_on_local_providers() {
+        let slow = MockStateCatchup::default().with_delay(Duration::from_millis(500));
+        let catchup = ParallelStateCatchup::new(&[Arc::new(slow)], Duration::from_millis(50));
+        let chain_config = ChainConfig::default().commit();
+        // There is no remote provider, so a local read cut short fails.
+        assert!(
+            catchup
+                .try_fetch_chain_config(0, chain_config)
+                .await
+                .is_err()
+        );
+
+        let longer = catchup
+            .with_local_timeout(Duration::from_secs(5))
+            .expect("a parallel catchup has a local timeout");
+        longer
+            .try_fetch_chain_config(0, chain_config)
+            .await
+            .expect("the local provider answers within the longer timeout");
+
+        // The copy shares the provider list, so it also sees providers added later.
+        catchup.add_provider(Arc::new(StatePeers::<SequencerApiVersion>::from_urls(
+            vec!["http://127.0.0.1:1".parse().unwrap()],
+            BackoffParams::default(),
+            Duration::from_secs(1),
+            &NoMetrics,
+        )));
+        assert!(!longer.is_local());
+    }
 
     #[test]
     fn test_peer_priority() {
@@ -1969,5 +1977,267 @@ mod test {
         let mut peers: PriorityQueue<_, _> = [(0, good_peer), (1, bad_peer)].into_iter().collect();
         assert_eq!(peers.pop(), Some((0, good_peer)));
         assert_eq!(peers.pop(), Some((1, bad_peer)));
+    }
+
+    /// Serves a chain config after `delay`; every other request fails.
+    struct DelayedCatchup {
+        local: bool,
+        delay: Duration,
+        backoff: BackoffParams,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl DelayedCatchup {
+        fn provider(local: bool, delay: Duration) -> Arc<dyn StateCatchup> {
+            Self::counted(local, delay).0
+        }
+
+        fn counted(local: bool, delay: Duration) -> (Arc<dyn StateCatchup>, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(Self {
+                local,
+                delay,
+                backoff: BackoffParams::disabled(),
+                calls: calls.clone(),
+            });
+            (provider, calls)
+        }
+    }
+
+    #[async_trait]
+    impl StateCatchup for DelayedCatchup {
+        async fn try_fetch_chain_config(
+            &self,
+            _retry: usize,
+            _commitment: Commitment<ChainConfig>,
+        ) -> anyhow::Result<ChainConfig> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(ChainConfig::default())
+        }
+
+        async fn try_fetch_leaf(
+            &self,
+            _retry: usize,
+            _coordinator: EpochMembershipCoordinator<SeqTypes>,
+            _height: u64,
+        ) -> anyhow::Result<Leaf2> {
+            bail!("unsupported")
+        }
+
+        async fn try_fetch_accounts(
+            &self,
+            _retry: usize,
+            _instance: &NodeState,
+            _height: u64,
+            _view: ViewNumber,
+            _fee_merkle_tree_root: FeeMerkleCommitment,
+            _account: &[FeeAccount],
+        ) -> anyhow::Result<Vec<FeeAccountProof>> {
+            bail!("unsupported")
+        }
+
+        async fn try_remember_blocks_merkle_tree(
+            &self,
+            _retry: usize,
+            _instance: &NodeState,
+            _height: u64,
+            _view: ViewNumber,
+            _mt: &mut BlockMerkleTree,
+        ) -> anyhow::Result<()> {
+            bail!("unsupported")
+        }
+
+        async fn try_fetch_reward_merkle_tree_v2(
+            &self,
+            _retry: usize,
+            _height: u64,
+            _view: ViewNumber,
+            _reward_merkle_tree_root: RewardMerkleCommitmentV2,
+            _accounts: Arc<Vec<RewardAccountV2>>,
+        ) -> anyhow::Result<PermittedRewardMerkleTreeV2> {
+            bail!("unsupported")
+        }
+
+        async fn try_fetch_reward_accounts_v1(
+            &self,
+            _retry: usize,
+            _instance: &NodeState,
+            _height: u64,
+            _view: ViewNumber,
+            _reward_merkle_tree_root: RewardMerkleCommitmentV1,
+            _accounts: &[RewardAccountV1],
+        ) -> anyhow::Result<Vec<RewardAccountProofV1>> {
+            bail!("unsupported")
+        }
+
+        async fn try_fetch_state_cert(
+            &self,
+            _retry: usize,
+            _epoch: u64,
+        ) -> anyhow::Result<LightClientStateUpdateCertificateV2<SeqTypes>> {
+            bail!("unsupported")
+        }
+
+        fn backoff(&self) -> &BackoffParams {
+            &self.backoff
+        }
+
+        fn name(&self) -> String {
+            format!(
+                "DelayedCatchup({})",
+                if self.local { "local" } else { "remote" }
+            )
+        }
+
+        fn is_local(&self) -> bool {
+            self.local
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_remote_result_does_not_wait_for_local() {
+        let local = DelayedCatchup::provider(true, Duration::from_secs(60));
+        let remote = DelayedCatchup::provider(false, Duration::ZERO);
+        let catchup = ParallelStateCatchup::new(&[local, remote], Duration::from_secs(30));
+
+        let config = ChainConfig::default();
+        timeout(
+            Duration::from_secs(1),
+            catchup.try_fetch_chain_config(0, config.commit()),
+        )
+        .await
+        .expect("remote result should not wait for the local provider")
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_local_result_does_not_wait_for_remote() {
+        let local = DelayedCatchup::provider(true, Duration::ZERO);
+        let remote = DelayedCatchup::provider(false, Duration::from_secs(60));
+        let catchup = ParallelStateCatchup::new(&[local, remote], Duration::from_secs(30));
+
+        let config = ChainConfig::default();
+        timeout(
+            Duration::from_secs(1),
+            catchup.fetch_chain_config(config.commit()),
+        )
+        .await
+        .expect("local result should not wait for the remote provider")
+        .unwrap();
+    }
+
+    /// A provider that keeps the trait defaults answers both seed requests with an error naming it.
+    #[tokio::test(start_paused = true)]
+    async fn test_unsupported_provider_fails() {
+        let provider = DelayedCatchup::provider(true, Duration::ZERO);
+        let catchup = ParallelStateCatchup::new(&[provider], Duration::from_secs(30));
+        let root = BlockMerkleTree::new(32).commitment();
+        let lc_contract_state = LcContractFinalizedState {
+            height: 1,
+            block_comm_root: Default::default(),
+        };
+
+        let root_err = catchup
+            .try_fetch_lc_contract_block_merkle_root(0, &lc_contract_state)
+            .await
+            .unwrap_err();
+        let header_err = catchup
+            .try_fetch_proven_header(0, 1, root, 0)
+            .await
+            .unwrap_err();
+
+        for err in [root_err, header_err] {
+            let err = format!("{err:#}");
+            let expected = "DelayedCatchup(local) does not serve LC contract seed requests";
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_all_providers_failing_reports_every_error() {
+        let local = DelayedCatchup::provider(true, Duration::ZERO);
+        let remote = DelayedCatchup::provider(false, Duration::ZERO);
+        let catchup = ParallelStateCatchup::new(&[local, remote], Duration::from_secs(30));
+
+        let err = format!("{:#}", catchup.fetch_state_cert(1).await.unwrap_err());
+        assert_eq!(err.matches("unsupported").count(), 2, "{err}");
+        assert!(err.contains("DelayedCatchup(local)"), "{err}");
+        assert!(err.contains("DelayedCatchup(remote)"), "{err}");
+    }
+
+    const FALLBACK_DELAY: Duration = Duration::from_secs(2);
+
+    fn fallback_catchup(
+        primary: Arc<dyn StateCatchup>,
+        fallback: Arc<dyn StateCatchup>,
+    ) -> ParallelStateCatchup {
+        let catchup = ParallelStateCatchup::new(&[primary], Duration::from_secs(30))
+            .with_fallback_delay(FALLBACK_DELAY);
+        catchup.add_fallback_provider(fallback);
+        catchup
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fallback_not_called_when_primary_answers_first() {
+        let (primary, _) = DelayedCatchup::counted(false, Duration::from_secs(1));
+        let (fallback, fallback_calls) = DelayedCatchup::counted(false, Duration::ZERO);
+        let catchup = fallback_catchup(primary, fallback);
+
+        catchup
+            .fetch_chain_config(ChainConfig::default().commit())
+            .await
+            .unwrap();
+        tokio::time::sleep(FALLBACK_DELAY * 2).await;
+        assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fallback_answers_after_delay_when_primary_hangs() {
+        let (primary, _) = DelayedCatchup::counted(false, Duration::from_secs(3600));
+        let (fallback, fallback_calls) = DelayedCatchup::counted(false, Duration::ZERO);
+        let catchup = fallback_catchup(primary, fallback);
+
+        let start = tokio::time::Instant::now();
+        catchup
+            .fetch_chain_config(ChainConfig::default().commit())
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), FALLBACK_DELAY);
+        assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fallback_immediate_without_primary_remote() {
+        let local = DelayedCatchup::provider(true, Duration::from_secs(3600));
+        let (fallback, fallback_calls) = DelayedCatchup::counted(false, Duration::ZERO);
+        let catchup = fallback_catchup(local, fallback);
+
+        let start = tokio::time::Instant::now();
+        catchup
+            .fetch_chain_config(ChainConfig::default().commit())
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fallback_delay_is_decided_per_call() {
+        let (fallback, fallback_calls) = DelayedCatchup::counted(false, Duration::ZERO);
+        let catchup = ParallelStateCatchup::new(&[], Duration::from_secs(30))
+            .with_fallback_delay(FALLBACK_DELAY);
+        catchup.add_fallback_provider(fallback);
+        let config = ChainConfig::default();
+
+        let start = tokio::time::Instant::now();
+        catchup.fetch_chain_config(config.commit()).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        catchup.add_provider(DelayedCatchup::provider(false, Duration::from_secs(3600)));
+        let start = tokio::time::Instant::now();
+        catchup.fetch_chain_config(config.commit()).await.unwrap();
+        assert_eq!(start.elapsed(), FALLBACK_DELAY);
+        assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 2);
     }
 }

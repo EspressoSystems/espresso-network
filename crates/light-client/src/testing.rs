@@ -2,7 +2,7 @@
 
 use std::{
     cmp::max,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -10,21 +10,23 @@ use std::{
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result, bail, ensure};
 use async_lock::Mutex;
-use bitvec::vec::BitVec;
 use committable::{Commitment, Committable};
 use derivative::Derivative;
 use espresso_types::{
-    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, Certificate2, EpochVersion, Leaf2, NamespaceId,
-    NodeState, NsProof, Payload, PrivKey, PubKey, RegisteredValidatorMap, SeqTypes, StakeTableHash,
-    StakeTableState, Transaction,
+    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, Certificate2, EpochVersion, Header, Leaf2,
+    NamespaceId, NodeState, NsProof, Payload, PrivKey, PubKey, RegisteredValidatorMap, SeqTypes,
+    StakeTableHash, StakeTableState, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent},
 };
-use hotshot_contract_adapter::sol_types::StakeTableV3::{Delegated, ValidatorRegistered};
+use hotshot_contract_adapter::sol_types::StakeTableV3::{
+    Delegated, P2pAddrUpdated, ValidatorRegistered, X25519KeyUpdated,
+};
 use hotshot_query_service_types::{
     availability::{LeafHash, LeafId, LeafQueryData},
     node::{BlockHash, BlockId},
 };
 use hotshot_types::{
+    addr::NetAddr,
     data::{
         EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment, VidCommon, ViewNumber,
         vid_commitment, vid_disperse::vid_total_weight_from_stakes,
@@ -38,11 +40,12 @@ use hotshot_types::{
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
         block_contents::{BlockPayload as _, EncodeBytes},
-        signature_key::{SignatureKey, StateSignatureKey},
+        signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
     utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root},
     vid::avidm::init_avidm_param,
     vote::Certificate as _,
+    x25519,
 };
 use jf_merkle_tree_compat::{
     AppendableMerkleTreeScheme, MerkleTreeScheme, prelude::SHA3MerkleTree,
@@ -112,46 +115,83 @@ pub async fn custom_leaf_chain_with_upgrade(
     upgrade: Upgrade,
     map: impl Fn(&mut QuorumProposal2<SeqTypes>),
 ) -> Vec<LeafQueryData<SeqTypes>> {
-    let upgrade_leaf: Leaf2 = Leaf2::genesis(
-        &Default::default(),
-        &NodeState::mock()
-            .with_genesis_version(upgrade.target)
-            .with_current_version(upgrade.target),
+    custom_leaf_chain_with_upgrades(
+        range,
         upgrade.base,
+        &[(upgrade_height, upgrade.target)],
+        map,
     )
-    .await;
-    let upgrade_data = UpgradeProposalData {
-        old_version: upgrade.base,
-        new_version: upgrade.target,
-        new_version_hash: Default::default(),
-        old_version_last_view: ViewNumber::new(upgrade_height - 1),
-        new_version_first_view: ViewNumber::new(upgrade_height),
-        decide_by: ViewNumber::new(upgrade_height),
-    };
-    let upgrade_commit = upgrade_data.commit();
-    let upgrade_cert = UpgradeCertificate::new(
-        upgrade_data,
-        upgrade_commit,
-        ViewNumber::new(upgrade_height),
-        Default::default(),
-        Default::default(),
-    );
+    .await
+}
 
-    custom_leaf_chain(upgrade, range, |proposal| {
+/// Construct a customized leaf chain which starts at `base` and takes each `(height, version)`
+/// upgrade in turn, every leaf before an upgrade carrying the certificate announcing it.
+pub async fn custom_leaf_chain_with_upgrades(
+    range: impl IntoIterator<Item = u64>,
+    base: Version,
+    upgrades: &[(u64, Version)],
+    map: impl Fn(&mut QuorumProposal2<SeqTypes>),
+) -> Vec<LeafQueryData<SeqTypes>> {
+    let mut steps = vec![];
+    let mut old_version = base;
+    for &(upgrade_height, new_version) in upgrades {
+        steps.push(UpgradeStep::new(old_version, new_version, upgrade_height).await);
+        old_version = new_version;
+    }
+
+    custom_leaf_chain(Upgrade::new(base, old_version), range, |proposal| {
         let height = proposal.block_header.height();
-        if height < upgrade_height {
-            // All views leading up to the upgrade get a certificate indicating the coming upgrade.
-            proposal.upgrade_certificate = Some(upgrade_cert.clone());
-        } else {
-            // After the upgrade takes effect we stop attaching the upgrade certificate, and we use
-            // the upgraded header version.
-            proposal.upgrade_certificate = None;
-            proposal.block_header = upgrade_leaf.block_header().clone();
+        if let Some(step) = steps.iter().rfind(|step| step.height <= height) {
+            proposal.block_header = step.header.clone();
             *proposal.block_header.height_mut() = height;
         }
+        proposal.upgrade_certificate = steps
+            .iter()
+            .find(|step| height < step.height)
+            .map(|step| step.cert.clone());
         map(proposal);
     })
     .await
+}
+
+struct UpgradeStep {
+    height: u64,
+    header: Header,
+    cert: UpgradeCertificate<SeqTypes>,
+}
+
+impl UpgradeStep {
+    async fn new(old_version: Version, new_version: Version, height: u64) -> Self {
+        let upgrade_leaf: Leaf2 = Leaf2::genesis(
+            &Default::default(),
+            &NodeState::mock()
+                .with_genesis_version(new_version)
+                .with_current_version(new_version),
+            old_version,
+        )
+        .await;
+        let upgrade_data = UpgradeProposalData {
+            old_version,
+            new_version,
+            new_version_hash: Default::default(),
+            old_version_last_view: ViewNumber::new(height - 1),
+            new_version_first_view: ViewNumber::new(height),
+            decide_by: ViewNumber::new(height),
+        };
+        let upgrade_commit = upgrade_data.commit();
+        let cert = UpgradeCertificate::new(
+            upgrade_data,
+            upgrade_commit,
+            ViewNumber::new(height),
+            Default::default(),
+            Default::default(),
+        );
+        Self {
+            height,
+            header: upgrade_leaf.block_header().clone(),
+            cert,
+        }
+    }
 }
 
 /// Construct a customized leaf chain for the given height range.
@@ -193,10 +233,13 @@ pub async fn custom_leaf_chain(
         map(&mut quorum_proposal.proposal);
         let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
 
-        qc.view_number = ViewNumber::new(height);
+        qc.view_number = leaf.view_number();
         qc.data.leaf_commit = Committable::commit(&leaf);
         if leaf.block_header().version() >= EPOCH_VERSION {
             qc.data.block_number = Some(height);
+            // Only the QC gets an epoch, pinned at 1 since these chains are indexed by view; the
+            // proposal's `epoch` stays `None`, so the leaves carry none.
+            qc.data.epoch.get_or_insert(EpochNumber::new(1));
         }
 
         block_merkle_tree
@@ -242,8 +285,22 @@ pub async fn custom_epoch_change_leaf_chain(
     .await
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AlwaysTrueQuorum;
+/// The epoch height for the chains [`custom_leaf_chain`] builds.
+///
+/// Their certificates pin epoch 1, so every height they use lies in the first epoch.
+pub const LEAF_CHAIN_EPOCH_HEIGHT: u64 = 1000;
+
+/// A quorum which accepts every signature.
+#[derive(Clone, Copy, Debug)]
+pub struct AlwaysTrueQuorum {
+    epoch_height: u64,
+}
+
+impl AlwaysTrueQuorum {
+    pub fn new(epoch_height: u64) -> Self {
+        Self { epoch_height }
+    }
+}
 
 impl Quorum for AlwaysTrueQuorum {
     async fn verify_static<V: StaticVersionType + 'static>(&self, _: &Certificate) -> Result<()> {
@@ -256,10 +313,23 @@ impl Quorum for AlwaysTrueQuorum {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn epoch_height(&self) -> u64 {
+        self.epoch_height
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AlwaysFalseQuorum;
+/// A quorum which rejects every signature.
+#[derive(Clone, Copy, Debug)]
+pub struct AlwaysFalseQuorum {
+    epoch_height: u64,
+}
+
+impl AlwaysFalseQuorum {
+    pub fn new(epoch_height: u64) -> Self {
+        Self { epoch_height }
+    }
+}
 
 impl Quorum for AlwaysFalseQuorum {
     async fn verify_static<V: StaticVersionType + 'static>(&self, _: &Certificate) -> Result<()> {
@@ -272,6 +342,10 @@ impl Quorum for AlwaysFalseQuorum {
     ) -> Result<()> {
         bail!("always false quorum");
     }
+
+    fn epoch_height(&self) -> u64 {
+        self.epoch_height
+    }
 }
 
 /// A quorum which verifies that calls to `verify` use the correct version, but does not check
@@ -279,15 +353,17 @@ impl Quorum for AlwaysFalseQuorum {
 #[derive(Clone, Debug, Default)]
 pub struct VersionCheckQuorum {
     leaves: HashMap<Commitment<Leaf2>, Leaf2>,
+    epoch_height: u64,
 }
 
 impl VersionCheckQuorum {
-    pub fn new(leaves: impl IntoIterator<Item = Leaf2>) -> Self {
+    pub fn new(leaves: impl IntoIterator<Item = Leaf2>, epoch_height: u64) -> Self {
         Self {
             leaves: leaves
                 .into_iter()
                 .map(|leaf| (leaf.commit(), leaf))
                 .collect(),
+            epoch_height,
         }
     }
 }
@@ -315,6 +391,10 @@ impl Quorum for VersionCheckQuorum {
         _: &Certificate2<SeqTypes>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn epoch_height(&self) -> u64 {
+        self.epoch_height
     }
 }
 
@@ -346,6 +426,10 @@ impl Quorum for EpochChangeQuorum {
         _: &Certificate2<SeqTypes>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn epoch_height(&self) -> u64 {
+        self.epoch_height
     }
 }
 
@@ -398,6 +482,14 @@ struct InnerTestClient {
     fail_leaf_ranges: bool,
     /// If set, fail payload proof ranges requests, like a server that predates the endpoint.
     fail_payload_proof_ranges: bool,
+    /// If set, fail header proofs, like a server that pruned the root's merklized state.
+    fail_header_proofs: bool,
+    /// Epochs whose registrations are served in reverse order, as a malicious server can
+    /// without changing the stake table hash.
+    reordered_registrations: HashSet<u64>,
+    /// Whether validators register a network key and address, as selection asks for from
+    /// `NEW_PROTOCOL_VERSION` on.
+    network_info: bool,
 }
 
 impl InnerTestClient {
@@ -438,16 +530,25 @@ impl InnerTestClient {
                 self.quorum.len() as u64,
             );
             let stake = U256::from(self.quorum.len() + 1) * U256::from(1_000_000_000u128);
+            // Accounts increase in registration order, so the committee is listed alike
+            // before and from `CANONICAL_STAKE_TABLE_ORDER_VERSION` on.
+            let index = (self.quorum.len() as u64 + 1).to_be_bytes();
+            let mut x25519_key = [1u8; 32];
+            x25519_key[..8].copy_from_slice(&index);
             let validator: AuthenticatedValidator<PubKey> = RegisteredValidator {
-                account: Address::random(),
+                account: Address::left_padding_from(&index),
                 stake_table_key: Some(stake_table_key),
                 state_ver_key: Some(state_ver_key),
                 stake,
                 commission: 1,
                 delegators: [(Address::random(), stake)].into_iter().collect(),
                 authenticated: true,
-                x25519_key: None,
-                p2p_addr: None,
+                x25519_key: self
+                    .network_info
+                    .then(|| x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
+                p2p_addr: self
+                    .network_info
+                    .then(|| "127.0.0.1:9000".parse::<NetAddr>().unwrap()),
             }
             .try_into()
             .expect("authenticated validator");
@@ -462,10 +563,12 @@ impl InnerTestClient {
         let mut validators = RegisteredValidatorMap::default();
         let mut used_bls_keys = HashSet::default();
         let mut used_schnorr_keys = HashSet::default();
+        let mut used_x25519_keys = HashSet::default();
         for (_, validator) in quorum {
             validators.insert(validator.account, validator.clone().into());
             used_bls_keys.insert(*validator.stake_table_key());
             used_schnorr_keys.insert(validator.state_ver_key().clone());
+            used_x25519_keys.extend(validator.x25519_key);
         }
 
         let state = StakeTableState::new(
@@ -473,7 +576,7 @@ impl InnerTestClient {
             Default::default(),
             used_bls_keys,
             used_schnorr_keys,
-            HashSet::default(),
+            used_x25519_keys,
         );
         state.commit()
     }
@@ -592,13 +695,10 @@ impl InnerTestClient {
                 };
                 let next_sigs = next_keys
                     .iter()
-                    .map(|key| PubKey::sign(key, &sign_bytes).unwrap())
-                    .collect::<Vec<_>>();
-                let next_signature = PubKey::assemble(
-                    &next_pp,
-                    &std::iter::repeat_n(true, next_keys.len()).collect::<BitVec>(),
-                    &next_sigs,
-                );
+                    .map(|key| PubKey::sign(key, &sign_bytes, SchemeId::Bls).unwrap())
+                    .enumerate()
+                    .collect::<BTreeMap<_, _>>();
+                let next_signature = PubKey::assemble(&next_pp, &next_sigs).unwrap();
 
                 Some(NextEpochQuorumCertificate2::new(
                     data,
@@ -637,13 +737,10 @@ impl InnerTestClient {
             .commit();
             let signatures = quorum
                 .iter()
-                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref()).unwrap())
-                .collect::<Vec<_>>();
-            let assembled = PubKey::assemble(
-                &pp,
-                &std::iter::repeat_n(true, quorum.len()).collect::<BitVec>(),
-                &signatures,
-            );
+                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
+                .enumerate()
+                .collect::<BTreeMap<_, _>>();
+            let assembled = PubKey::assemble(&pp, &signatures).unwrap();
             let qc = QuorumCertificate2::create_signed_certificate(
                 quorum_data_comm,
                 quorum_data,
@@ -667,13 +764,10 @@ impl InnerTestClient {
                 .commit();
                 let cert2_sigs = quorum
                     .iter()
-                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref()).unwrap())
-                    .collect::<Vec<_>>();
-                let cert2_assembled = PubKey::assemble(
-                    &pp,
-                    &std::iter::repeat_n(true, quorum.len()).collect::<BitVec>(),
-                    &cert2_sigs,
-                );
+                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref(), SchemeId::Bls).unwrap())
+                    .enumerate()
+                    .collect::<BTreeMap<_, _>>();
+                let cert2_assembled = PubKey::assemble(&pp, &cert2_sigs).unwrap();
                 let cert2 = Certificate2::<SeqTypes>::create_signed_certificate(
                     vote2_data_comm,
                     vote2_data,
@@ -874,6 +968,47 @@ impl TestClient {
         let mut inner = self.inner.lock().await;
         inner.fail_payload_proof_ranges = true;
     }
+
+    /// Fail header proofs, like a server that pruned the root's merklized state.
+    pub async fn fail_header_proofs(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.fail_header_proofs = true;
+    }
+
+    /// Have validators register a network key and address. Call it before anything asks
+    /// for a quorum.
+    pub async fn register_network_info(&self) {
+        self.inner.lock().await.network_info = true;
+    }
+
+    /// Serve the registrations of `epoch` in reverse order.
+    ///
+    /// Only the first epoch with a dynamic stake table has more than one registration, so
+    /// only for it does this change anything. The stake table hash covers no order, so the
+    /// reordered events still match it.
+    pub async fn reorder_registrations(&self, epoch: EpochNumber) {
+        self.inner
+            .lock()
+            .await
+            .reordered_registrations
+            .insert(*epoch);
+    }
+
+    /// Serve the registrations of `epoch` in their order again.
+    pub async fn restore_registration_order(&self, epoch: EpochNumber) {
+        self.inner
+            .lock()
+            .await
+            .reordered_registrations
+            .remove(&*epoch);
+    }
+
+    /// Drop the `Certificate2` finalizing the leaf at `height`, like a server that never stored it.
+    pub async fn forget_cert2(&self, height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        inner.cert2s.remove(&height);
+    }
 }
 
 impl Client for TestClient {
@@ -965,6 +1100,10 @@ impl Client for TestClient {
 
     async fn header_proof(&self, root: u64, id: BlockId<SeqTypes>) -> Result<HeaderProof> {
         let mut inner = self.inner.lock().await;
+        ensure!(
+            !inner.fail_header_proofs,
+            "no merklized state at root {root}"
+        );
 
         let root = root as usize;
         let mut height = inner.leaf_height(id.into())?;
@@ -1057,7 +1196,16 @@ impl Client for TestClient {
         if *epoch == inner.first_epoch_with_dynamic_stake_table {
             // Generate events such that the first dynamic stake table is the same as the static
             // stake table we started with.
-            for (_, validator) in inner.quorum_for_epoch(*epoch) {
+            let reorder = inner.reordered_registrations.contains(&*epoch);
+            let mut validators: Vec<_> = inner
+                .quorum_for_epoch(*epoch)
+                .iter()
+                .map(|(_, validator)| validator.clone())
+                .collect();
+            if reorder {
+                validators.reverse();
+            }
+            for validator in &validators {
                 register_validator_events(&mut events, validator);
             }
         } else if *epoch > inner.first_epoch_with_dynamic_stake_table {
@@ -1197,7 +1345,8 @@ impl Client for TestClient {
     }
 }
 
-fn register_validator_events(
+/// The events that register `validator`, delegate its stake and set its network keys.
+pub fn register_validator_events(
     events: &mut Vec<StakeTableEvent>,
     validator: &AuthenticatedValidator<PubKey>,
 ) {
@@ -1212,6 +1361,18 @@ fn register_validator_events(
             delegator,
             validator: validator.account,
             amount,
+        }));
+    }
+    if let Some(key) = validator.x25519_key {
+        events.push(StakeTableEvent::X25519KeyUpdate(X25519KeyUpdated {
+            validator: validator.account,
+            x25519Key: key.as_bytes().into(),
+        }));
+    }
+    if let Some(addr) = &validator.p2p_addr {
+        events.push(StakeTableEvent::P2pAddrUpdate(P2pAddrUpdated {
+            validator: validator.account,
+            p2pAddr: addr.to_string(),
         }));
     }
 }

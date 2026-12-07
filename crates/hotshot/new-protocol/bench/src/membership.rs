@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
-use hotshot::types::{BLSPubKey, SchnorrPubKey};
 use hotshot_example_types::{
     membership::{
         TestableMembership, static_committee::StaticStakeTable, strict_membership::StrictMembership,
     },
+    node_stake::{TestNodeStakes, gen_node_lists},
     node_types::TestTypes,
     storage_types::TestStorage,
 };
 use hotshot_new_protocol::client::{ClientLeafFetcherNetwork, CoordinatorClient};
-use hotshot_testing::{node_stake::TestNodeStakes, test_builder::gen_node_lists};
 use hotshot_types::{
-    data::EpochNumber, epoch_membership::EpochMembershipCoordinator, traits::election::Membership,
+    data::EpochNumber,
+    epoch_membership::EpochMembershipCoordinator,
+    signature_key::{BLSPubKey, SchnorrPubKey},
 };
 
 /// Create an `EpochMembershipCoordinator<TestTypes>` with `num_nodes` validators.
@@ -42,15 +43,17 @@ pub async fn make_membership(
         members.clone(),
         public_key,
         u64::MAX,
+        EpochNumber::genesis(),
     );
     // Bench doesn't drive catchup events into the fetcher; install a
     // disconnected receiver so the fetcher's listener is wired but idle.
     let (_tx, rx) = async_broadcast::broadcast(1);
     membership.set_leaf_fetcher(leaf_fetcher_network, TestStorage::default(), public_key, rx);
 
-    membership.set_first_epoch(EpochNumber::genesis(), [0u8; 32]);
-
-    let coordinator =
-        EpochMembershipCoordinator::new(membership, u64::MAX, &TestStorage::<TestTypes>::default());
+    let coordinator = EpochMembershipCoordinator::new(
+        membership,
+        std::num::NonZeroU64::MAX,
+        &TestStorage::<TestTypes>::default(),
+    );
     (coordinator, client)
 }
