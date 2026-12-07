@@ -30,7 +30,7 @@ use super::common::{
 };
 use crate::{
     cert_verifier::ValidCert,
-    consensus::{ConsensusInput, ConsensusOutput, recorded::HeldKind},
+    consensus::{CertificateRelay, ConsensusInput, ConsensusOutput, recorded::HeldKind},
     coordinator::GcScope,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     leader_trace::LeaderEvent,
@@ -1845,6 +1845,24 @@ async fn test_cert2_broadcast_once() {
         count_matching(harness.outputs(), is_send_cert2),
         1,
         "a cert2 for an already-decided view must not be relayed"
+    );
+}
+
+/// A certificate is relayed where its votes are BLS signatures and withheld
+/// where they are SLH-DSA signatures.
+///
+/// No test stake table holds SLH-DSA keys yet, so the tests below reach the
+/// withheld side through `withhold_certificates_from`, and reach the relayed
+/// side through the scheme of their BLS stake tables.
+#[test]
+fn test_certificate_relay_follows_the_signature_scheme() {
+    assert_eq!(
+        CertificateRelay::of(SchemeId::Bls),
+        CertificateRelay::Broadcast
+    );
+    assert_eq!(
+        CertificateRelay::of(SchemeId::SlhDsa),
+        CertificateRelay::Withheld
     );
 }
 

@@ -34,7 +34,7 @@ use hotshot_types::{
         block_contents::{BlockHeader, EncodeBytes},
         node_implementation::NodeType,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StateSignatureKey,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
     vote::{Certificate, HasViewNumber},
@@ -233,11 +233,22 @@ fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
 
 /// What a node does with a certificate it formed or received, besides keeping it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CertificateRelay {
+pub(crate) enum CertificateRelay {
     /// Broadcast it once, for the peers that missed its votes.
     Broadcast,
     /// Send nothing: the peers assemble it from the votes they received.
     Withheld,
+}
+
+impl CertificateRelay {
+    /// The relay of a certificate whose votes are signed with `scheme`: only
+    /// BLS signatures aggregate into one (see [`Consensus::certificate_relay`]).
+    pub(crate) fn of(scheme: SchemeId) -> Self {
+        match scheme {
+            SchemeId::Bls => Self::Broadcast,
+            SchemeId::SlhDsa => Self::Withheld,
+        }
+    }
 }
 
 pub struct Consensus<T: NodeType> {
@@ -342,11 +353,12 @@ pub struct Consensus<T: NodeType> {
     decided_upgrade_carrier: Option<ViewNumber>,
 
     timeout_view: ViewNumber,
-    /// The first epoch whose certificates this node does not relay.
+    /// The first epoch whose certificates this node does not relay, whatever
+    /// its signature scheme.
     ///
-    /// A stand-in for the epoch's signature scheme, which a stake table does
-    /// not report yet, so nothing but a test sets it (see
-    /// [`Self::certificate_relay`]).
+    /// A stand-in for an epoch that signs with SLH-DSA, which no test stake
+    /// table holds keys of yet (see [`Self::certificate_relay`]).
+    #[cfg(test)]
     unrelayed_from: Option<EpochNumber>,
     /// Highest view this node may have acted in before a restart (from the
     /// persisted action log). Bars re-*recording* a view's Vote action, not
@@ -456,6 +468,7 @@ impl<T: NodeType> Consensus<T> {
             drb_results: BTreeMap::new(),
             node_id: KeyPrefix::from(signer.id(None)),
             timeout_view: ViewNumber::genesis(),
+            #[cfg(test)]
             unrelayed_from: None,
             restart_barred_view: ViewNumber::genesis(),
             current_view: ViewNumber::genesis(),
@@ -750,17 +763,26 @@ impl<T: NodeType> Consensus<T> {
     /// A certificate that is not one aggregate signature holds a signature
     /// for each signer. Every node received those as votes, so a relay from
     /// every node sends each of them again once per peer.
+    ///
+    /// The scheme is the one this node's signer signs its own votes of
+    /// `epoch` with, so the two cannot disagree. The signer reads the epoch's
+    /// stake table from memory, where the check of the certificate found it.
+    /// Should it be gone since, the scheme reads as BLS and the certificate is
+    /// relayed, as every certificate was before: a relay too many costs
+    /// bandwidth, and one too few leaves a peer that missed the votes waiting.
     fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
-        // TODO: withhold where the epoch's stake table holds keys of a scheme
-        // that does not aggregate, in place of `unrelayed_from`.
+        #[cfg(test)]
         if self.unrelayed_from.is_some_and(|first| epoch >= first) {
-            CertificateRelay::Withheld
-        } else {
-            CertificateRelay::Broadcast
+            return CertificateRelay::Withheld;
         }
+        CertificateRelay::of(self.signer.scheme(Some(epoch)))
     }
 
-    /// Stop relaying the certificates of `epoch` and of every epoch after it.
+    /// Stop relaying the certificates of `epoch` and of every epoch after it,
+    /// as if those epochs signed with SLH-DSA.
+    ///
+    /// TODO: drop this, and `unrelayed_from`, for a test stake table of
+    /// SLH-DSA keys once a test node type has them.
     #[cfg(test)]
     pub(crate) fn withhold_certificates_from(&mut self, epoch: EpochNumber) {
         self.unrelayed_from = Some(epoch);
