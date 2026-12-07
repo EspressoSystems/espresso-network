@@ -51,6 +51,12 @@ impl From<[u8; SLH_DSA_KEY_LENGTH]> for SlhDsaKeyBytes {
     }
 }
 
+impl From<SlhDsaKeyBytes> for [u8; SLH_DSA_KEY_LENGTH] {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        key.0.0
+    }
+}
+
 impl TryFrom<&[u8]> for SlhDsaKeyBytes {
     type Error = SlhDsaKeyLengthError;
 
