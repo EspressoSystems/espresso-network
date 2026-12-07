@@ -335,6 +335,32 @@ async fn id_verifies_what_sign_signs_for_the_same_epoch() {
     }
 }
 
+/// `scheme` reports the scheme of the stake table of an epoch in memory, and
+/// of the genesis stake table for no epoch, both BLS here. For an epoch whose
+/// stake table is not in memory it reports BLS and starts no catchup.
+#[tokio::test]
+async fn scheme_reads_memory_and_is_bls_for_an_epoch_not_in_memory() {
+    let memberships = memberships().await;
+    let signer = Signer::new(key_pair(3).1, memberships.coordinator.clone());
+
+    memberships.assert_genesis_keys_report(SchemeId::Bls);
+    assert_eq!(signer.scheme(None), SchemeId::Bls);
+    for epoch in epochs_in_memory() {
+        assert_eq!(
+            signer.scheme(Some(epoch)),
+            memberships.scheme_of(epoch),
+            "epoch {epoch}"
+        );
+    }
+    let missing = std::iter::once(0)
+        .chain(MISSING_EPOCHS)
+        .map(EpochNumber::new);
+    for epoch in missing {
+        assert_eq!(signer.scheme(Some(epoch)), SchemeId::Bls, "epoch {epoch}");
+        memberships.assert_no_catchup(epoch).await;
+    }
+}
+
 /// A coordinator over a test membership, which records each catchup that
 /// starts on it.
 struct Memberships {
