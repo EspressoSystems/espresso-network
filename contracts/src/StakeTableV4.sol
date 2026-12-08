@@ -15,8 +15,9 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 /// 2. `updateSlhDsaKey`, which sets or replaces the SLH-DSA key of an active validator.
 /// 3. `updateConsensusKeysV4`, which rotates the Schnorr key and the SLH-DSA key in one call.
 ///
-/// @dev The contract checks only the lengths of the SLH-DSA key and its proof. Nodes verify the
-/// proof, because SLH-DSA verification costs too much gas on L1. SLH-DSA keys are unique, like
+/// @dev The key is a `bytes32`: every 128-bit SLH-DSA parameter set has a 32-byte public key.
+/// The contract checks only the length of the proof. Nodes verify the proof, because SLH-DSA
+/// verification costs too much gas on L1. SLH-DSA keys are unique, like
 /// the other keys, and an old key is never freed. Without the proof, the contract cannot tell a
 /// key's owner from someone who copied it, so a copier can block a key; its owner then uses a new
 /// one. `registerValidatorV3` stays open, so validators can still join while the network signs
@@ -24,13 +25,10 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 contract StakeTableV4 is StakeTableV3 {
     // === Storage ===
 
-    /// @notice SLH-DSA keys that have been used, by keccak256 hash of the key bytes
-    mapping(bytes32 slhDsaKeyHash => bool used) public slhDsaKeys;
+    /// @notice SLH-DSA keys that have been used
+    mapping(bytes32 slhDsaKey => bool used) public slhDsaKeys;
 
     // === Constants ===
-
-    /// @notice Length of an SLH-DSA-SHA2-128f public key in bytes
-    uint256 public constant SLH_DSA_KEY_LENGTH = 32;
 
     /// @notice Length of an SLH-DSA-SHA2-128f signature in bytes
     uint256 public constant SLH_DSA_SIG_LENGTH = 17_088;
@@ -46,7 +44,7 @@ contract StakeTableV4 is StakeTableV3 {
         string metadataUri,
         bytes32 x25519Key,
         string p2pAddr,
-        bytes slhDsaVK,
+        bytes32 slhDsaVK,
         bytes slhDsaSig
     );
 
@@ -54,7 +52,7 @@ contract StakeTableV4 is StakeTableV3 {
     /// @param validator The address of the validator
     /// @param slhDsaVK The SLH-DSA public key
     /// @param slhDsaSig The SLH-DSA signature over the validator address (proof of possession)
-    event SlhDsaKeyUpdated(address indexed validator, bytes slhDsaVK, bytes slhDsaSig);
+    event SlhDsaKeyUpdated(address indexed validator, bytes32 slhDsaVK, bytes slhDsaSig);
 
     /// @notice A validator rotated its Schnorr key, through `updateConsensusKeysV4`
     /// @param validator The address of the validator
@@ -65,9 +63,6 @@ contract StakeTableV4 is StakeTableV3 {
     );
 
     // === Errors ===
-
-    /// The SLH-DSA key does not have the expected length
-    error InvalidSlhDsaKey();
 
     /// The SLH-DSA signature does not have the expected length
     error InvalidSlhDsaSig();
@@ -120,7 +115,7 @@ contract StakeTableV4 is StakeTableV3 {
         string memory metadataUri,
         bytes32 x25519Key,
         string memory p2pAddr,
-        bytes memory slhDsaVK,
+        bytes32 slhDsaVK,
         bytes memory slhDsaSig
     ) external virtual whenNotPaused {
         address validator = msg.sender;
@@ -135,15 +130,15 @@ contract StakeTableV4 is StakeTableV3 {
         ensureCanonicalX25519Key(x25519Key);
         require(!x25519Keys[x25519Key], X25519KeyAlreadyUsed());
         validateP2pAddr(p2pAddr);
-        ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
-        ensureNewSlhDsaKey(slhDsaVK);
+        require(slhDsaSig.length == SLH_DSA_SIG_LENGTH, InvalidSlhDsaSig());
+        require(!slhDsaKeys[slhDsaVK], SlhDsaKeyAlreadyUsed());
 
         schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
         validators[validator] = Validator({ status: ValidatorStatus.Active, delegatedAmount: 0 });
         commissionTracking[validator] =
             CommissionTracking({ commission: commission, lastIncreaseTime: 0 });
         x25519Keys[x25519Key] = true;
-        slhDsaKeys[keccak256(slhDsaVK)] = true;
+        slhDsaKeys[slhDsaVK] = true;
 
         emit ValidatorRegisteredV4(
             validator,
@@ -163,16 +158,16 @@ contract StakeTableV4 is StakeTableV3 {
     /// @notice Set or replace the SLH-DSA key of an active validator
     /// @param slhDsaVK The SLH-DSA public key
     /// @param slhDsaSig The SLH-DSA signature over the validator address, checked by nodes
-    function updateSlhDsaKey(bytes memory slhDsaVK, bytes memory slhDsaSig)
+    function updateSlhDsaKey(bytes32 slhDsaVK, bytes memory slhDsaSig)
         external
         virtual
         whenNotPaused
     {
         ensureValidatorActive(msg.sender);
-        ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
-        ensureNewSlhDsaKey(slhDsaVK);
+        require(slhDsaSig.length == SLH_DSA_SIG_LENGTH, InvalidSlhDsaSig());
+        require(!slhDsaKeys[slhDsaVK], SlhDsaKeyAlreadyUsed());
 
-        slhDsaKeys[keccak256(slhDsaVK)] = true;
+        slhDsaKeys[slhDsaVK] = true;
 
         emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
     }
@@ -185,18 +180,18 @@ contract StakeTableV4 is StakeTableV3 {
     function updateConsensusKeysV4(
         EdOnBN254.EdOnBN254Point memory schnorrVK,
         bytes memory schnorrSig,
-        bytes memory slhDsaVK,
+        bytes32 slhDsaVK,
         bytes memory slhDsaSig
     ) external virtual whenNotPaused {
         ensureValidatorActive(msg.sender);
         ensureNonZeroSchnorrKey(schnorrVK);
         ensureNewSchnorrKey(schnorrVK);
         require(schnorrSig.length == 64, InvalidSchnorrSig());
-        ensureSlhDsaLengths(slhDsaVK, slhDsaSig);
-        ensureNewSlhDsaKey(slhDsaVK);
+        require(slhDsaSig.length == SLH_DSA_SIG_LENGTH, InvalidSlhDsaSig());
+        require(!slhDsaKeys[slhDsaVK], SlhDsaKeyAlreadyUsed());
 
         schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
-        slhDsaKeys[keccak256(slhDsaVK)] = true;
+        slhDsaKeys[slhDsaVK] = true;
 
         emit StateKeyUpdated(msg.sender, schnorrVK, schnorrSig);
         emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
@@ -208,21 +203,6 @@ contract StakeTableV4 is StakeTableV3 {
     function ensureNewSchnorrKey(EdOnBN254.EdOnBN254Point memory schnorrVK) internal view {
         if (schnorrKeys[_hashSchnorrKey(schnorrVK)]) {
             revert SchnorrKeyAlreadyUsed();
-        }
-    }
-
-    function ensureNewSlhDsaKey(bytes memory slhDsaVK) internal view {
-        if (slhDsaKeys[keccak256(slhDsaVK)]) {
-            revert SlhDsaKeyAlreadyUsed();
-        }
-    }
-
-    function ensureSlhDsaLengths(bytes memory slhDsaVK, bytes memory slhDsaSig) internal pure {
-        if (slhDsaVK.length != SLH_DSA_KEY_LENGTH) {
-            revert InvalidSlhDsaKey();
-        }
-        if (slhDsaSig.length != SLH_DSA_SIG_LENGTH) {
-            revert InvalidSlhDsaSig();
         }
     }
 }
