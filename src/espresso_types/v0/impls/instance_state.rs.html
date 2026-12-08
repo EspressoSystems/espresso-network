@@ -15,7 +15,7 @@
 <a href=#15 id=15 data-nosnippet>15</a></span><span class="kw">use </span>hotshot_contract_adapter::sol_types::{LightClientV3, StakeTableV3};
 <a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>hotshot_types::{
 <a href=#17 id=17 data-nosnippet>17</a>    HotShotConfig, data::EpochNumber, drb::DrbResult, epoch_membership::EpochMembershipCoordinator,
-<a href=#18 id=18 data-nosnippet>18</a>    traits::states::InstanceState,
+<a href=#18 id=18 data-nosnippet>18</a>    signature_key::BLSPubKey, traits::states::InstanceState,
 <a href=#19 id=19 data-nosnippet>19</a>};
 <a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>moka::future::Cache;
 <a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>vbs::version::Version;
@@ -30,7 +30,7 @@
 <a href=#30 id=30 data-nosnippet>30</a><span class="attr">#[cfg(feature = <span class="string">"node"</span>)]
 <a href=#31 id=31 data-nosnippet>31</a></span><span class="kw">use </span><span class="kw">crate</span>::v0::L1Client;
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use crate</span>::{
-<a href=#33 id=33 data-nosnippet>33</a>    AuthenticatedValidatorMap, Header, PubKey, RegisteredValidatorMap,
+<a href=#33 id=33 data-nosnippet>33</a>    AuthenticatedValidatorMap, Header, RegisteredValidatorMap,
 <a href=#34 id=34 data-nosnippet>34</a>    v0::{
 <a href=#35 id=35 data-nosnippet>35</a>        GenesisHeader, L1BlockInfo, Timestamp, Upgrade, UpgradeMode,
 <a href=#36 id=36 data-nosnippet>36</a>        impls::{StakeTableHash, fetch_and_calculate_block_reward, reward::EpochRewardsCalculator},
@@ -292,7 +292,7 @@
 <a href=#292 id=292 data-nosnippet>292</a>        _epoch: EpochNumber,
 <a href=#293 id=293 data-nosnippet>293</a>        _offset: u64,
 <a href=#294 id=294 data-nosnippet>294</a>        _limit: u64,
-<a href=#295 id=295 data-nosnippet>295</a>    ) -&gt; anyhow::Result&lt;Vec&lt;RegisteredValidator&lt;PubKey&gt;&gt;&gt; {
+<a href=#295 id=295 data-nosnippet>295</a>    ) -&gt; anyhow::Result&lt;Vec&lt;RegisteredValidator&lt;BLSPubKey&gt;&gt;&gt; {
 <a href=#296 id=296 data-nosnippet>296</a>        <span class="macro">bail!</span>(<span class="string">"unimplemented"</span>)
 <a href=#297 id=297 data-nosnippet>297</a>    }
 <a href=#298 id=298 data-nosnippet>298</a>}

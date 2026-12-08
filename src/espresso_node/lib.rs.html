@@ -33,8 +33,8 @@
 <a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>context::SequencerContext;
 <a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span>dyn_clone::clone_box;
 <a href=#35 id=35 data-nosnippet>35</a><span class="kw">use </span>espresso_types::{
-<a href=#36 id=36 data-nosnippet>36</a>    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, SeqTypes,
-<a href=#37 id=37 data-nosnippet>37</a>    ValidatedState,
+<a href=#36 id=36 data-nosnippet>36</a>    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, PubKey,
+<a href=#37 id=37 data-nosnippet>37</a>    SeqTypes, ValidatedState,
 <a href=#38 id=38 data-nosnippet>38</a>    traits::{EventConsumer, MembershipPersistence},
 <a href=#39 id=39 data-nosnippet>39</a>    v0::traits::SequencerPersistence,
 <a href=#40 id=40 data-nosnippet>40</a>    v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
@@ -287,7 +287,7 @@
 <a href=#287 id=287 data-nosnippet>287</a>        ]);
 <a href=#288 id=288 data-nosnippet>288</a>
 <a href=#289 id=289 data-nosnippet>289</a>    <span class="comment">// Stick our public key in `metrics` so it is easily accessible via the status API.
-<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">let </span>pub_key = BLSPubKey::from(<span class="kw-2">&amp;</span>network_params.private_staking_key);
+<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">let </span>pub_key = PubKey::from(BLSPubKey::from(<span class="kw-2">&amp;</span>network_params.private_staking_key));
 <a href=#291 id=291 data-nosnippet>291</a>    metrics
 <a href=#292 id=292 data-nosnippet>292</a>        .text_family(<span class="string">"node"</span>.into(), <span class="macro">vec!</span>[<span class="string">"key"</span>.into()])
 <a href=#293 id=293 data-nosnippet>293</a>        .create(<span class="macro">vec!</span>[pub_key.to_string()]);
@@ -466,7 +466,7 @@
 <a href=#466 id=466 data-nosnippet>466</a>) -&gt; ValidatorConfig&lt;SeqTypes&gt; {
 <a href=#467 id=467 data-nosnippet>467</a>    <span class="kw">let </span>state_key_pair = StateKeyPair::from_sign_key(state_key);
 <a href=#468 id=468 data-nosnippet>468</a>    ValidatorConfig {
-<a href=#469 id=469 data-nosnippet>469</a>        public_key: BLSPubKey::from(<span class="kw-2">&amp;</span>staking_key),
+<a href=#469 id=469 data-nosnippet>469</a>        public_key: PubKey::from(BLSPubKey::from(<span class="kw-2">&amp;</span>staking_key)),
 <a href=#470 id=470 data-nosnippet>470</a>        private_key: staking_key.into(),
 <a href=#471 id=471 data-nosnippet>471</a>        stake_value: U256::ONE,
 <a href=#472 id=472 data-nosnippet>472</a>        state_public_key: state_key_pair.ver_key(),
@@ -752,7 +752,7 @@
 <a href=#752 id=752 data-nosnippet>752</a>/// actionable path), detected via `getVersion()` on the proxy.
 <a href=#753 id=753 data-nosnippet>753</a></span><span class="kw">async fn </span>check_cliquenet_info_registered(
 <a href=#754 id=754 data-nosnippet>754</a>    membership: <span class="kw-2">&amp;</span>EpochCommittees,
-<a href=#755 id=755 data-nosnippet>755</a>    pub_key: <span class="kw-2">&amp;</span>BLSPubKey,
+<a href=#755 id=755 data-nosnippet>755</a>    pub_key: <span class="kw-2">&amp;</span>PubKey,
 <a href=#756 id=756 data-nosnippet>756</a>    current_version: vbs::version::Version,
 <a href=#757 id=757 data-nosnippet>757</a>    stake_table_contract: <span class="prelude-ty">Option</span>&lt;alloy::primitives::Address&gt;,
 <a href=#758 id=758 data-nosnippet>758</a>    l1_client: <span class="kw-2">&amp;</span>espresso_types::v0::L1Client,

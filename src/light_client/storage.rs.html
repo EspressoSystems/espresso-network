@@ -20,7 +20,7 @@
 <a href=#20 id=20 data-nosnippet>20</a></span><span class="kw">use </span>derivative::Derivative;
 <a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>derive_more::{Display, From};
 <a href=#22 id=22 data-nosnippet>22</a><span class="attr">#[cfg(feature = <span class="string">"client"</span>)]
-<a href=#23 id=23 data-nosnippet>23</a></span><span class="kw">use </span>espresso_types::{BackoffParams, PubKey, Ratio, v0_3::RegisteredValidator};
+<a href=#23 id=23 data-nosnippet>23</a></span><span class="kw">use </span>espresso_types::{BackoffParams, Ratio, v0_3::RegisteredValidator};
 <a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>espresso_types::{SeqTypes, StakeTableState};
 <a href=#25 id=25 data-nosnippet>25</a><span class="attr">#[cfg(feature = <span class="string">"client"</span>)]
 <a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">use </span>futures::TryStreamExt;
@@ -31,7 +31,7 @@
 <a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span>hotshot_query_service_types::availability::{BlockId, LeafId, LeafQueryData};
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>hotshot_types::data::EpochNumber;
 <a href=#33 id=33 data-nosnippet>33</a><span class="attr">#[cfg(feature = <span class="string">"client"</span>)]
-<a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">use </span>hotshot_types::{light_client::StateVerKey, x25519};
+<a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">use </span>hotshot_types::{light_client::StateVerKey, signature_key::BLSPubKey, x25519};
 <a href=#35 id=35 data-nosnippet>35</a><span class="attr">#[cfg(feature = <span class="string">"client"</span>)]
 <a href=#36 id=36 data-nosnippet>36</a></span><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#37 id=37 data-nosnippet>37</a><span class="attr">#[cfg(feature = <span class="string">"client"</span>)]
@@ -714,7 +714,7 @@
 <a href=#714 id=714 data-nosnippet>714</a>            .fetch(tx.as_mut())
 <a href=#715 id=715 data-nosnippet>715</a>            .map_err(anyhow::Error::new)
 <a href=#716 id=716 data-nosnippet>716</a>            .and_then(|(json,)| <span class="kw">async move </span>{
-<a href=#717 id=717 data-nosnippet>717</a>                <span class="kw">let </span>validator: RegisteredValidator&lt;PubKey&gt; = serde_json::from_value(json)<span class="question-mark">?</span>;
+<a href=#717 id=717 data-nosnippet>717</a>                <span class="kw">let </span>validator: RegisteredValidator&lt;BLSPubKey&gt; = serde_json::from_value(json)<span class="question-mark">?</span>;
 <a href=#718 id=718 data-nosnippet>718</a>                <span class="prelude-val">Ok</span>((validator.account, validator))
 <a href=#719 id=719 data-nosnippet>719</a>            })
 <a href=#720 id=720 data-nosnippet>720</a>            .try_collect()
@@ -736,7 +736,7 @@
 <a href=#736 id=736 data-nosnippet>736</a>                    .bind(epoch)
 <a href=#737 id=737 data-nosnippet>737</a>                    .fetch(tx.as_mut())
 <a href=#738 id=738 data-nosnippet>738</a>                    .map_err(anyhow::Error::new)
-<a href=#739 id=739 data-nosnippet>739</a>                    .and_then(|(s,)| <span class="kw">async move </span>{ <span class="prelude-val">Ok</span>(PubKey::from_str(<span class="kw-2">&amp;</span>s)<span class="question-mark">?</span>) })
+<a href=#739 id=739 data-nosnippet>739</a>                    .and_then(|(s,)| <span class="kw">async move </span>{ <span class="prelude-val">Ok</span>(BLSPubKey::from_str(<span class="kw-2">&amp;</span>s)<span class="question-mark">?</span>) })
 <a href=#740 id=740 data-nosnippet>740</a>                    .try_collect()
 <a href=#741 id=741 data-nosnippet>741</a>                    .<span class="kw">await
 <a href=#742 id=742 data-nosnippet>742</a>                    </span>.context(<span class="macro">format!</span>(<span class="string">"loading BLS keys for epoch {epoch}"</span>))<span class="question-mark">?</span>;
@@ -1652,7 +1652,7 @@
 <a href=#1652 id=1652 data-nosnippet>1652</a>    <span class="doccomment">/// Make a stake table state with all fields populated.
 <a href=#1653 id=1653 data-nosnippet>1653</a>    </span><span class="kw">fn </span>random_stake_table() -&gt; StakeTableState {
 <a href=#1654 id=1654 data-nosnippet>1654</a>        <span class="kw">let </span>validator = random_validator();
-<a href=#1655 id=1655 data-nosnippet>1655</a>        <span class="kw">let </span>candidate: RegisteredValidator&lt;PubKey&gt; = validator.clone().into();
+<a href=#1655 id=1655 data-nosnippet>1655</a>        <span class="kw">let </span>candidate: RegisteredValidator&lt;BLSPubKey&gt; = validator.clone().into();
 <a href=#1656 id=1656 data-nosnippet>1656</a>        <span class="kw">let </span>x25519_key =
 <a href=#1657 id=1657 data-nosnippet>1657</a>            x25519::PublicKey::try_from(rand::random::&lt;[u8; <span class="number">32</span>]&gt;().as_slice()).unwrap();
 <a href=#1658 id=1658 data-nosnippet>1658</a>        <span class="kw">let </span>candidate_bls = candidate
@@ -1676,7 +1676,7 @@
 <a href=#1676 id=1676 data-nosnippet>1676</a>    <span class="doccomment">/// Create a new stake table state which is a possible successor to the given state.
 <a href=#1677 id=1677 data-nosnippet>1677</a>    </span><span class="kw">fn </span>chain_stake_table(state: <span class="kw-2">&amp;</span>StakeTableState) -&gt; StakeTableState {
 <a href=#1678 id=1678 data-nosnippet>1678</a>        <span class="kw">let </span>new_validator = random_validator();
-<a href=#1679 id=1679 data-nosnippet>1679</a>        <span class="kw">let </span>new_candidate: RegisteredValidator&lt;PubKey&gt; = new_validator.clone().into();
+<a href=#1679 id=1679 data-nosnippet>1679</a>        <span class="kw">let </span>new_candidate: RegisteredValidator&lt;BLSPubKey&gt; = new_validator.clone().into();
 <a href=#1680 id=1680 data-nosnippet>1680</a>        <span class="kw">let </span>new_candidate_bls = new_candidate
 <a href=#1681 id=1681 data-nosnippet>1681</a>            .stake_table_key
 <a href=#1682 id=1682 data-nosnippet>1682</a>            .expect(<span class="string">"random_validator returns authenticated validator"</span>);

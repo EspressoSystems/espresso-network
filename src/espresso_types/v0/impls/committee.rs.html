@@ -131,7 +131,7 @@
 <a href=#131 id=131 data-nosnippet>131</a>    <span class="doccomment">/// Keys for nodes participating in the network
 <a href=#132 id=132 data-nosnippet>132</a>    </span>stake_table: IndexMap&lt;PubKey, PeerConfig&lt;SeqTypes&gt;&gt;,
 <a href=#133 id=133 data-nosnippet>133</a>    validators: AuthenticatedValidatorMap,
-<a href=#134 id=134 data-nosnippet>134</a>    address_mapping: HashMap&lt;BLSPubKey, Address&gt;,
+<a href=#134 id=134 data-nosnippet>134</a>    address_mapping: HashMap&lt;PubKey, Address&gt;,
 <a href=#135 id=135 data-nosnippet>135</a>    block_reward: <span class="prelude-ty">Option</span>&lt;RewardAmount&gt;,
 <a href=#136 id=136 data-nosnippet>136</a>    stake_table_hash: <span class="prelude-ty">Option</span>&lt;StakeTableHash&gt;,
 <a href=#137 id=137 data-nosnippet>137</a>    header: <span class="prelude-ty">Option</span>&lt;Header&gt;,
@@ -148,12 +148,12 @@
 <a href=#148 id=148 data-nosnippet>148</a>        <span class="kw">let </span>stake_table: IndexMap&lt;PubKey, PeerConfig&lt;SeqTypes&gt;&gt; = validators
 <a href=#149 id=149 data-nosnippet>149</a>            .values()
 <a href=#150 id=150 data-nosnippet>150</a>            .map(|v| {
-<a href=#151 id=151 data-nosnippet>151</a>                <span class="kw">let </span>key = <span class="kw-2">*</span>v.stake_table_key();
+<a href=#151 id=151 data-nosnippet>151</a>                <span class="kw">let </span>key = PubKey::from(<span class="kw-2">*</span>v.stake_table_key());
 <a href=#152 id=152 data-nosnippet>152</a>                address_mapping.insert(key, v.account);
 <a href=#153 id=153 data-nosnippet>153</a>                (
 <a href=#154 id=154 data-nosnippet>154</a>                    key,
 <a href=#155 id=155 data-nosnippet>155</a>                    PeerConfig {
-<a href=#156 id=156 data-nosnippet>156</a>                        stake_table_entry: BLSPubKey::stake_table_entry(<span class="kw-2">&amp;</span>key, v.stake),
+<a href=#156 id=156 data-nosnippet>156</a>                        stake_table_entry: key.stake_table_entry(v.stake),
 <a href=#157 id=157 data-nosnippet>157</a>                        state_ver_key: v.state_ver_key().clone(),
 <a href=#158 id=158 data-nosnippet>158</a>                        connect_info: v.x25519_key.and_then(|p| {
 <a href=#159 id=159 data-nosnippet>159</a>                            <span class="kw">let </span>a = v.p2p_addr.clone()<span class="question-mark">?</span>;
@@ -411,14 +411,14 @@
 <a href=#411 id=411 data-nosnippet>411</a>        <span class="self">self</span>.inner.read().active_validators(e)
 <a href=#412 id=412 data-nosnippet>412</a>    }
 <a href=#413 id=413 data-nosnippet>413</a>
-<a href=#414 id=414 data-nosnippet>414</a>    <span class="kw">pub fn </span>address(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber, key: <span class="kw-2">&amp;</span>BLSPubKey) -&gt; anyhow::Result&lt;Address&gt; {
+<a href=#414 id=414 data-nosnippet>414</a>    <span class="kw">pub fn </span>address(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber, key: <span class="kw-2">&amp;</span>PubKey) -&gt; anyhow::Result&lt;Address&gt; {
 <a href=#415 id=415 data-nosnippet>415</a>        <span class="self">self</span>.inner.read().address(e, key)
 <a href=#416 id=416 data-nosnippet>416</a>    }
 <a href=#417 id=417 data-nosnippet>417</a>
 <a href=#418 id=418 data-nosnippet>418</a>    <span class="kw">pub fn </span>get_validator_config(
 <a href=#419 id=419 data-nosnippet>419</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
 <a href=#420 id=420 data-nosnippet>420</a>        epoch: EpochNumber,
-<a href=#421 id=421 data-nosnippet>421</a>        key: <span class="kw-2">&amp;</span>BLSPubKey,
+<a href=#421 id=421 data-nosnippet>421</a>        key: <span class="kw-2">&amp;</span>PubKey,
 <a href=#422 id=422 data-nosnippet>422</a>    ) -&gt; anyhow::Result&lt;AuthenticatedValidator&lt;BLSPubKey&gt;&gt; {
 <a href=#423 id=423 data-nosnippet>423</a>        <span class="kw">let </span>inner = <span class="self">self</span>.inner.read();
 <a href=#424 id=424 data-nosnippet>424</a>        <span class="kw">let </span>address = inner.address(epoch, key)<span class="question-mark">?</span>;
@@ -1518,7 +1518,7 @@
 <a href=#1518 id=1518 data-nosnippet>1518</a>        <span class="self">self</span>.snapshots.get(<span class="kw-2">&amp;</span>e).map(|s| <span class="kw-2">&amp;</span>s.inner.committee)
 <a href=#1519 id=1519 data-nosnippet>1519</a>    }
 <a href=#1520 id=1520 data-nosnippet>1520</a>
-<a href=#1521 id=1521 data-nosnippet>1521</a>    <span class="kw">fn </span>address(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber, key: <span class="kw-2">&amp;</span>BLSPubKey) -&gt; anyhow::Result&lt;Address&gt; {
+<a href=#1521 id=1521 data-nosnippet>1521</a>    <span class="kw">fn </span>address(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber, key: <span class="kw-2">&amp;</span>PubKey) -&gt; anyhow::Result&lt;Address&gt; {
 <a href=#1522 id=1522 data-nosnippet>1522</a>        <span class="self">self</span>.epoch_committee(e)
 <a href=#1523 id=1523 data-nosnippet>1523</a>            .context(<span class="string">"state for found"</span>)<span class="question-mark">?
 <a href=#1524 id=1524 data-nosnippet>1524</a>            </span>.address_mapping
@@ -1663,7 +1663,7 @@
 <a href=#1663 id=1663 data-nosnippet>1663</a>    <span class="doccomment">/// The full validator record (account, stake, delegators, etc.) for `key`.
 <a href=#1664 id=1664 data-nosnippet>1664</a>    </span><span class="kw">pub fn </span>validator_config(
 <a href=#1665 id=1665 data-nosnippet>1665</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#1666 id=1666 data-nosnippet>1666</a>        key: <span class="kw-2">&amp;</span>BLSPubKey,
+<a href=#1666 id=1666 data-nosnippet>1666</a>        key: <span class="kw-2">&amp;</span>PubKey,
 <a href=#1667 id=1667 data-nosnippet>1667</a>    ) -&gt; anyhow::Result&lt;<span class="kw-2">&amp;</span>AuthenticatedValidator&lt;BLSPubKey&gt;&gt; {
 <a href=#1668 id=1668 data-nosnippet>1668</a>        <span class="kw">let </span>address = <span class="self">self
 <a href=#1669 id=1669 data-nosnippet>1669</a>            </span>.inner
@@ -1945,7 +1945,7 @@
 <a href=#1945 id=1945 data-nosnippet>1945</a>        <span class="kw">async fn </span>store_all_validators(
 <a href=#1946 id=1946 data-nosnippet>1946</a>            <span class="kw-2">&amp;</span><span class="self">self</span>,
 <a href=#1947 id=1947 data-nosnippet>1947</a>            _epoch: EpochNumber,
-<a href=#1948 id=1948 data-nosnippet>1948</a>            _all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;,
+<a href=#1948 id=1948 data-nosnippet>1948</a>            _all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;,
 <a href=#1949 id=1949 data-nosnippet>1949</a>        ) -&gt; anyhow::Result&lt;()&gt; {
 <a href=#1950 id=1950 data-nosnippet>1950</a>            <span class="prelude-val">Ok</span>(())
 <a href=#1951 id=1951 data-nosnippet>1951</a>        }
@@ -1955,7 +1955,7 @@
 <a href=#1955 id=1955 data-nosnippet>1955</a>            _epoch: EpochNumber,
 <a href=#1956 id=1956 data-nosnippet>1956</a>            _offset: u64,
 <a href=#1957 id=1957 data-nosnippet>1957</a>            _limit: u64,
-<a href=#1958 id=1958 data-nosnippet>1958</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;&gt; {
+<a href=#1958 id=1958 data-nosnippet>1958</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;&gt; {
 <a href=#1959 id=1959 data-nosnippet>1959</a>            <span class="prelude-val">Ok</span>(<span class="macro">vec!</span>[])
 <a href=#1960 id=1960 data-nosnippet>1960</a>        }
 <a href=#1961 id=1961 data-nosnippet>1961</a>    }
@@ -2996,7 +2996,7 @@
 <a href=#2996 id=2996 data-nosnippet>2996</a>        <span class="kw">async fn </span>store_all_validators(
 <a href=#2997 id=2997 data-nosnippet>2997</a>            <span class="kw-2">&amp;</span><span class="self">self</span>,
 <a href=#2998 id=2998 data-nosnippet>2998</a>            _epoch: EpochNumber,
-<a href=#2999 id=2999 data-nosnippet>2999</a>            _all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;,
+<a href=#2999 id=2999 data-nosnippet>2999</a>            _all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;,
 <a href=#3000 id=3000 data-nosnippet>3000</a>        ) -&gt; anyhow::Result&lt;()&gt; {
 <a href=#3001 id=3001 data-nosnippet>3001</a>            <span class="prelude-val">Ok</span>(())
 <a href=#3002 id=3002 data-nosnippet>3002</a>        }
@@ -3006,7 +3006,7 @@
 <a href=#3006 id=3006 data-nosnippet>3006</a>            _epoch: EpochNumber,
 <a href=#3007 id=3007 data-nosnippet>3007</a>            _offset: u64,
 <a href=#3008 id=3008 data-nosnippet>3008</a>            _limit: u64,
-<a href=#3009 id=3009 data-nosnippet>3009</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;&gt; {
+<a href=#3009 id=3009 data-nosnippet>3009</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;&gt; {
 <a href=#3010 id=3010 data-nosnippet>3010</a>            <span class="prelude-val">Ok</span>(<span class="macro">vec!</span>[])
 <a href=#3011 id=3011 data-nosnippet>3011</a>        }
 <a href=#3012 id=3012 data-nosnippet>3012</a>    }
@@ -3024,7 +3024,7 @@
 <a href=#3024 id=3024 data-nosnippet>3024</a>        <span class="kw">let </span>(<span class="kw">_</span>, staked) = genesis_members();
 <a href=#3025 id=3025 data-nosnippet>3025</a>
 <a href=#3026 id=3026 data-nosnippet>3026</a>        <span class="kw">let </span>stored = AuthenticatedValidator::mock();
-<a href=#3027 id=3027 data-nosnippet>3027</a>        <span class="kw">let </span>stored_key = <span class="kw-2">*</span>stored.stake_table_key();
+<a href=#3027 id=3027 data-nosnippet>3027</a>        <span class="kw">let </span>stored_key = PubKey::from(<span class="kw-2">*</span>stored.stake_table_key());
 <a href=#3028 id=3028 data-nosnippet>3028</a>        <span class="kw">let </span>stored_table: AuthenticatedValidatorMap =
 <a href=#3029 id=3029 data-nosnippet>3029</a>            [(stored.account, stored)].into_iter().collect();
 <a href=#3030 id=3030 data-nosnippet>3030</a>        <span class="kw">let </span>store = LatestStakeStore {
@@ -3104,7 +3104,7 @@
 <a href=#3104 id=3104 data-nosnippet>3104</a>        <span class="kw">let </span>first_epoch = EpochNumber::new(<span class="number">5</span>);
 <a href=#3105 id=3105 data-nosnippet>3105</a>        <span class="kw">let </span>epoch = first_epoch + <span class="number">2</span>;
 <a href=#3106 id=3106 data-nosnippet>3106</a>        <span class="kw">let </span>stored = AuthenticatedValidator::mock();
-<a href=#3107 id=3107 data-nosnippet>3107</a>        <span class="kw">let </span>stored_key = <span class="kw-2">*</span>stored.stake_table_key();
+<a href=#3107 id=3107 data-nosnippet>3107</a>        <span class="kw">let </span>stored_key = PubKey::from(<span class="kw-2">*</span>stored.stake_table_key());
 <a href=#3108 id=3108 data-nosnippet>3108</a>        <span class="kw">let </span>stored_table: AuthenticatedValidatorMap =
 <a href=#3109 id=3109 data-nosnippet>3109</a>            [(stored.account, stored)].into_iter().collect();
 <a href=#3110 id=3110 data-nosnippet>3110</a>        <span class="kw">let </span>store = LatestStakeStore {
@@ -3298,7 +3298,7 @@
 <a href=#3298 id=3298 data-nosnippet>3298</a>        <span class="kw">let </span>(<span class="kw">_</span>, staked) = genesis_members();
 <a href=#3299 id=3299 data-nosnippet>3299</a>
 <a href=#3300 id=3300 data-nosnippet>3300</a>        <span class="kw">let </span>stored = AuthenticatedValidator::mock();
-<a href=#3301 id=3301 data-nosnippet>3301</a>        <span class="kw">let </span>stored_key = <span class="kw-2">*</span>stored.stake_table_key();
+<a href=#3301 id=3301 data-nosnippet>3301</a>        <span class="kw">let </span>stored_key = PubKey::from(<span class="kw-2">*</span>stored.stake_table_key());
 <a href=#3302 id=3302 data-nosnippet>3302</a>        <span class="kw">let </span>stored_table: AuthenticatedValidatorMap =
 <a href=#3303 id=3303 data-nosnippet>3303</a>            [(stored.account, stored)].into_iter().collect();
 <a href=#3304 id=3304 data-nosnippet>3304</a>        <span class="kw">let </span>fetcher = fetcher_with_latest_stake(<span class="macro">vec!</span>[(later, (stored_table, <span class="prelude-val">None</span>), <span class="prelude-val">None</span>)]);
@@ -3954,7 +3954,7 @@
 <a href=#3954 id=3954 data-nosnippet>3954</a>        EpochRoot(u64),
 <a href=#3955 id=3955 data-nosnippet>3955</a>        AllValidators(
 <a href=#3956 id=3956 data-nosnippet>3956</a>            u64,
-<a href=#3957 id=3957 data-nosnippet>3957</a>            IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;,
+<a href=#3957 id=3957 data-nosnippet>3957</a>            IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;,
 <a href=#3958 id=3958 data-nosnippet>3958</a>        ),
 <a href=#3959 id=3959 data-nosnippet>3959</a>        Stake(u64, <span class="prelude-ty">Option</span>&lt;RewardAmount&gt;, <span class="prelude-ty">Option</span>&lt;StakeTableHash&gt;),
 <a href=#3960 id=3960 data-nosnippet>3960</a>    }
@@ -4060,7 +4060,7 @@
 <a href=#4060 id=4060 data-nosnippet>4060</a>        <span class="kw">async fn </span>store_all_validators(
 <a href=#4061 id=4061 data-nosnippet>4061</a>            <span class="kw-2">&amp;</span><span class="self">self</span>,
 <a href=#4062 id=4062 data-nosnippet>4062</a>            epoch: EpochNumber,
-<a href=#4063 id=4063 data-nosnippet>4063</a>            all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;,
+<a href=#4063 id=4063 data-nosnippet>4063</a>            all_validators: IndexMap&lt;Address, <span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;,
 <a href=#4064 id=4064 data-nosnippet>4064</a>        ) -&gt; anyhow::Result&lt;()&gt; {
 <a href=#4065 id=4065 data-nosnippet>4065</a>            <span class="self">self</span>.writes
 <a href=#4066 id=4066 data-nosnippet>4066</a>                .lock()
@@ -4073,7 +4073,7 @@
 <a href=#4073 id=4073 data-nosnippet>4073</a>            _epoch: EpochNumber,
 <a href=#4074 id=4074 data-nosnippet>4074</a>            _offset: u64,
 <a href=#4075 id=4075 data-nosnippet>4075</a>            _limit: u64,
-<a href=#4076 id=4076 data-nosnippet>4076</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;PubKey&gt;&gt;&gt; {
+<a href=#4076 id=4076 data-nosnippet>4076</a>        ) -&gt; anyhow::Result&lt;Vec&lt;<span class="kw">crate</span>::v0_3::RegisteredValidator&lt;BLSPubKey&gt;&gt;&gt; {
 <a href=#4077 id=4077 data-nosnippet>4077</a>            <span class="prelude-val">Ok</span>(<span class="macro">vec!</span>[])
 <a href=#4078 id=4078 data-nosnippet>4078</a>        }
 <a href=#4079 id=4079 data-nosnippet>4079</a>    }

@@ -37,7 +37,7 @@
 <a href=#37 id=37 data-nosnippet>37</a>    },
 <a href=#38 id=38 data-nosnippet>38</a>};
 <a href=#39 id=39 data-nosnippet>39</a><span class="kw">use crate</span>::{
-<a href=#40 id=40 data-nosnippet>40</a>    EpochSnapshot, FeeAccount, SeqTypes,
+<a href=#40 id=40 data-nosnippet>40</a>    EpochSnapshot, FeeAccount, PubKey, SeqTypes,
 <a href=#41 id=41 data-nosnippet>41</a>    eth_signature_key::EthKeyPair,
 <a href=#42 id=42 data-nosnippet>42</a>    v0_3::{
 <a href=#43 id=43 data-nosnippet>43</a>        RewardAccountProofV1, RewardAccountV1, RewardMerkleCommitmentV1, RewardMerkleProofV1,
@@ -978,7 +978,7 @@
 <a href=#978 id=978 data-nosnippet>978</a>
 <a href=#979 id=979 data-nosnippet>979</a>    <span class="kw">let </span>snapshot = membership.snapshot();
 <a href=#980 id=980 data-nosnippet>980</a>
-<a href=#981 id=981 data-nosnippet>981</a>    <span class="kw">let </span>leader: BLSPubKey = snapshot
+<a href=#981 id=981 data-nosnippet>981</a>    <span class="kw">let </span>leader: PubKey = snapshot
 <a href=#982 id=982 data-nosnippet>982</a>        .leader(view)
 <a href=#983 id=983 data-nosnippet>983</a>        .context(<span class="macro">format!</span>(<span class="string">"leader for epoch {epoch:?} not found"</span>))<span class="question-mark">?</span>;
 <a href=#984 id=984 data-nosnippet>984</a>

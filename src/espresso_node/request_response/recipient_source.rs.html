@@ -106,83 +106,81 @@
 <a href=#106 id=106 data-nosnippet>106</a>    <span class="kw">use </span>alloy::primitives::U256;
 <a href=#107 id=107 data-nosnippet>107</a>    <span class="kw">use </span>espresso_types::{EpochCommittees, v0_3::Fetcher};
 <a href=#108 id=108 data-nosnippet>108</a>    <span class="kw">use </span>hotshot_example_types::storage_types::TestStorage;
-<a href=#109 id=109 data-nosnippet>109</a>    <span class="kw">use </span>hotshot_types::{
-<a href=#110 id=110 data-nosnippet>110</a>        PeerConfig, ValidatorConfig, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-<a href=#111 id=111 data-nosnippet>111</a>    };
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="kw">use </span>hotshot_types::{PeerConfig, ValidatorConfig, traits::signature_key::SignatureKey};
+<a href=#110 id=110 data-nosnippet>110</a>
+<a href=#111 id=111 data-nosnippet>111</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
 <a href=#112 id=112 data-nosnippet>112</a>
-<a href=#113 id=113 data-nosnippet>113</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#114 id=114 data-nosnippet>114</a>
-<a href=#115 id=115 data-nosnippet>115</a>    <span class="doccomment">/// Decaf's first epoch, far above the genesis epoch.
-<a href=#116 id=116 data-nosnippet>116</a>    </span><span class="kw">const </span>FIRST_EPOCH: u64 = <span class="number">1054</span>;
+<a href=#113 id=113 data-nosnippet>113</a>    <span class="doccomment">/// Decaf's first epoch, far above the genesis epoch.
+<a href=#114 id=114 data-nosnippet>114</a>    </span><span class="kw">const </span>FIRST_EPOCH: u64 = <span class="number">1054</span>;
+<a href=#115 id=115 data-nosnippet>115</a>
+<a href=#116 id=116 data-nosnippet>116</a>    <span class="kw">const </span>EPOCH_HEIGHT: u64 = <span class="number">100</span>;
 <a href=#117 id=117 data-nosnippet>117</a>
-<a href=#118 id=118 data-nosnippet>118</a>    <span class="kw">const </span>EPOCH_HEIGHT: u64 = <span class="number">100</span>;
+<a href=#118 id=118 data-nosnippet>118</a>    <span class="kw">const </span>STAKERS: u64 = <span class="number">4</span>;
 <a href=#119 id=119 data-nosnippet>119</a>
-<a href=#120 id=120 data-nosnippet>120</a>    <span class="kw">const </span>STAKERS: u64 = <span class="number">4</span>;
-<a href=#121 id=121 data-nosnippet>121</a>
-<a href=#122 id=122 data-nosnippet>122</a>    <span class="kw">fn </span>key(i: u64) -&gt; PubKey {
-<a href=#123 id=123 data-nosnippet>123</a>        BLSPubKey::generated_from_seed_indexed([<span class="number">0</span>; <span class="number">32</span>], i).<span class="number">0
-<a href=#124 id=124 data-nosnippet>124</a>    </span>}
-<a href=#125 id=125 data-nosnippet>125</a>
-<a href=#126 id=126 data-nosnippet>126</a>    <span class="attr">#[test]
-<a href=#127 id=127 data-nosnippet>127</a>    </span><span class="kw">fn </span>responders_union_of_held_without_self() {
-<a href=#128 id=128 data-nosnippet>128</a>        <span class="kw">let </span>own = key(<span class="number">0</span>);
-<a href=#129 id=129 data-nosnippet>129</a>        <span class="kw">let </span>table = [own, key(<span class="number">1</span>), key(<span class="number">2</span>)];
-<a href=#130 id=130 data-nosnippet>130</a>        <span class="kw">let </span>l1_finalized = [key(<span class="number">2</span>), key(<span class="number">3</span>), key(<span class="number">4</span>), own];
-<a href=#131 id=131 data-nosnippet>131</a>        <span class="kw">let </span>held = HashSet::from([key(<span class="number">1</span>), key(<span class="number">3</span>), own]);
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="kw">fn </span>key(i: u64) -&gt; PubKey {
+<a href=#121 id=121 data-nosnippet>121</a>        PubKey::generated_from_seed_indexed([<span class="number">0</span>; <span class="number">32</span>], i).<span class="number">0
+<a href=#122 id=122 data-nosnippet>122</a>    </span>}
+<a href=#123 id=123 data-nosnippet>123</a>
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="attr">#[test]
+<a href=#125 id=125 data-nosnippet>125</a>    </span><span class="kw">fn </span>responders_union_of_held_without_self() {
+<a href=#126 id=126 data-nosnippet>126</a>        <span class="kw">let </span>own = key(<span class="number">0</span>);
+<a href=#127 id=127 data-nosnippet>127</a>        <span class="kw">let </span>table = [own, key(<span class="number">1</span>), key(<span class="number">2</span>)];
+<a href=#128 id=128 data-nosnippet>128</a>        <span class="kw">let </span>l1_finalized = [key(<span class="number">2</span>), key(<span class="number">3</span>), key(<span class="number">4</span>), own];
+<a href=#129 id=129 data-nosnippet>129</a>        <span class="kw">let </span>held = HashSet::from([key(<span class="number">1</span>), key(<span class="number">3</span>), own]);
+<a href=#130 id=130 data-nosnippet>130</a>
+<a href=#131 id=131 data-nosnippet>131</a>        <span class="kw">let </span>out = responders(table.into_iter(), <span class="kw-2">&amp;</span>l1_finalized, <span class="kw-2">&amp;</span>held, <span class="kw-2">&amp;</span>own);
 <a href=#132 id=132 data-nosnippet>132</a>
-<a href=#133 id=133 data-nosnippet>133</a>        <span class="kw">let </span>out = responders(table.into_iter(), <span class="kw-2">&amp;</span>l1_finalized, <span class="kw-2">&amp;</span>held, <span class="kw-2">&amp;</span>own);
-<a href=#134 id=134 data-nosnippet>134</a>
-<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">let </span><span class="kw-2">mut </span>expected = <span class="macro">vec!</span>[key(<span class="number">1</span>), key(<span class="number">3</span>)];
-<a href=#136 id=136 data-nosnippet>136</a>        expected.sort();
-<a href=#137 id=137 data-nosnippet>137</a>        <span class="macro">assert_eq!</span>(out, expected);
-<a href=#138 id=138 data-nosnippet>138</a>    }
-<a href=#139 id=139 data-nosnippet>139</a>
-<a href=#140 id=140 data-nosnippet>140</a>    <span class="doccomment">/// A membership holding the stake tables for `FIRST_EPOCH` and the epoch after it.
-<a href=#141 id=141 data-nosnippet>141</a>    </span><span class="kw">fn </span>memberships() -&gt; EpochMembershipCoordinator&lt;SeqTypes&gt; {
-<a href=#142 id=142 data-nosnippet>142</a>        <span class="kw">let </span>peers: Vec&lt;PeerConfig&lt;SeqTypes&gt;&gt; = (<span class="number">0</span>..STAKERS)
-<a href=#143 id=143 data-nosnippet>143</a>            .map(|i| {
-<a href=#144 id=144 data-nosnippet>144</a>                ValidatorConfig::&lt;SeqTypes&gt;::generated_from_seed_indexed(
-<a href=#145 id=145 data-nosnippet>145</a>                    [<span class="number">7u8</span>; <span class="number">32</span>],
-<a href=#146 id=146 data-nosnippet>146</a>                    i,
-<a href=#147 id=147 data-nosnippet>147</a>                    U256::from(<span class="number">100</span>),
-<a href=#148 id=148 data-nosnippet>148</a>                    <span class="bool-val">true</span>,
-<a href=#149 id=149 data-nosnippet>149</a>                )
-<a href=#150 id=150 data-nosnippet>150</a>                .public_config()
-<a href=#151 id=151 data-nosnippet>151</a>            })
-<a href=#152 id=152 data-nosnippet>152</a>            .collect();
-<a href=#153 id=153 data-nosnippet>153</a>        <span class="kw">let </span>committees = EpochCommittees::new(
-<a href=#154 id=154 data-nosnippet>154</a>            peers.clone(),
-<a href=#155 id=155 data-nosnippet>155</a>            peers,
-<a href=#156 id=156 data-nosnippet>156</a>            <span class="prelude-val">None</span>,
-<a href=#157 id=157 data-nosnippet>157</a>            Fetcher::mock(),
-<a href=#158 id=158 data-nosnippet>158</a>            EPOCH_HEIGHT,
-<a href=#159 id=159 data-nosnippet>159</a>            EpochNumber::new(FIRST_EPOCH),
-<a href=#160 id=160 data-nosnippet>160</a>        )
-<a href=#161 id=161 data-nosnippet>161</a>        .expect(<span class="string">"genesis without duplicate keys"</span>);
-<a href=#162 id=162 data-nosnippet>162</a>        EpochMembershipCoordinator::new(
-<a href=#163 id=163 data-nosnippet>163</a>            committees,
-<a href=#164 id=164 data-nosnippet>164</a>            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
-<a href=#165 id=165 data-nosnippet>165</a>            <span class="kw-2">&amp;</span>TestStorage::default(),
-<a href=#166 id=166 data-nosnippet>166</a>        )
-<a href=#167 id=167 data-nosnippet>167</a>    }
-<a href=#168 id=168 data-nosnippet>168</a>
-<a href=#169 id=169 data-nosnippet>169</a>    <span class="doccomment">/// A node started on an empty database has consensus at the genesis epoch, below the first
-<a href=#170 id=170 data-nosnippet>170</a>    /// epoch, so neither that epoch nor the one before it has a stake table. Its responders must
-<a href=#171 id=171 data-nosnippet>171</a>    /// still come from the stake tables it holds, or every request fails before it is sent.
-<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="attr">#[tokio::test]
-<a href=#173 id=173 data-nosnippet>173</a>    </span><span class="kw">async fn </span>responders_before_the_first_epoch_come_from_the_newest_stake_table() {
-<a href=#174 id=174 data-nosnippet>174</a>        <span class="kw">let </span>membership = responder_membership(<span class="kw-2">&amp;</span>memberships(), EpochNumber::genesis()).unwrap();
-<a href=#175 id=175 data-nosnippet>175</a>
-<a href=#176 id=176 data-nosnippet>176</a>        <span class="macro">assert_eq!</span>(membership.epoch(), EpochNumber::new(FIRST_EPOCH + <span class="number">1</span>));
-<a href=#177 id=177 data-nosnippet>177</a>        <span class="macro">assert_eq!</span>(membership.stake_table().len(), STAKERS <span class="kw">as </span>usize);
-<a href=#178 id=178 data-nosnippet>178</a>    }
-<a href=#179 id=179 data-nosnippet>179</a>
-<a href=#180 id=180 data-nosnippet>180</a>    <span class="attr">#[tokio::test]
-<a href=#181 id=181 data-nosnippet>181</a>    </span><span class="kw">async fn </span>responders_come_from_the_current_epoch_when_its_stake_table_is_held() {
-<a href=#182 id=182 data-nosnippet>182</a>        <span class="kw">let </span>membership =
-<a href=#183 id=183 data-nosnippet>183</a>            responder_membership(<span class="kw-2">&amp;</span>memberships(), EpochNumber::new(FIRST_EPOCH)).unwrap();
-<a href=#184 id=184 data-nosnippet>184</a>
-<a href=#185 id=185 data-nosnippet>185</a>        <span class="macro">assert_eq!</span>(membership.epoch(), EpochNumber::new(FIRST_EPOCH));
-<a href=#186 id=186 data-nosnippet>186</a>    }
-<a href=#187 id=187 data-nosnippet>187</a>}
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="kw">let </span><span class="kw-2">mut </span>expected = <span class="macro">vec!</span>[key(<span class="number">1</span>), key(<span class="number">3</span>)];
+<a href=#134 id=134 data-nosnippet>134</a>        expected.sort();
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="macro">assert_eq!</span>(out, expected);
+<a href=#136 id=136 data-nosnippet>136</a>    }
+<a href=#137 id=137 data-nosnippet>137</a>
+<a href=#138 id=138 data-nosnippet>138</a>    <span class="doccomment">/// A membership holding the stake tables for `FIRST_EPOCH` and the epoch after it.
+<a href=#139 id=139 data-nosnippet>139</a>    </span><span class="kw">fn </span>memberships() -&gt; EpochMembershipCoordinator&lt;SeqTypes&gt; {
+<a href=#140 id=140 data-nosnippet>140</a>        <span class="kw">let </span>peers: Vec&lt;PeerConfig&lt;SeqTypes&gt;&gt; = (<span class="number">0</span>..STAKERS)
+<a href=#141 id=141 data-nosnippet>141</a>            .map(|i| {
+<a href=#142 id=142 data-nosnippet>142</a>                ValidatorConfig::&lt;SeqTypes&gt;::generated_from_seed_indexed(
+<a href=#143 id=143 data-nosnippet>143</a>                    [<span class="number">7u8</span>; <span class="number">32</span>],
+<a href=#144 id=144 data-nosnippet>144</a>                    i,
+<a href=#145 id=145 data-nosnippet>145</a>                    U256::from(<span class="number">100</span>),
+<a href=#146 id=146 data-nosnippet>146</a>                    <span class="bool-val">true</span>,
+<a href=#147 id=147 data-nosnippet>147</a>                )
+<a href=#148 id=148 data-nosnippet>148</a>                .public_config()
+<a href=#149 id=149 data-nosnippet>149</a>            })
+<a href=#150 id=150 data-nosnippet>150</a>            .collect();
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="kw">let </span>committees = EpochCommittees::new(
+<a href=#152 id=152 data-nosnippet>152</a>            peers.clone(),
+<a href=#153 id=153 data-nosnippet>153</a>            peers,
+<a href=#154 id=154 data-nosnippet>154</a>            <span class="prelude-val">None</span>,
+<a href=#155 id=155 data-nosnippet>155</a>            Fetcher::mock(),
+<a href=#156 id=156 data-nosnippet>156</a>            EPOCH_HEIGHT,
+<a href=#157 id=157 data-nosnippet>157</a>            EpochNumber::new(FIRST_EPOCH),
+<a href=#158 id=158 data-nosnippet>158</a>        )
+<a href=#159 id=159 data-nosnippet>159</a>        .expect(<span class="string">"genesis without duplicate keys"</span>);
+<a href=#160 id=160 data-nosnippet>160</a>        EpochMembershipCoordinator::new(
+<a href=#161 id=161 data-nosnippet>161</a>            committees,
+<a href=#162 id=162 data-nosnippet>162</a>            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
+<a href=#163 id=163 data-nosnippet>163</a>            <span class="kw-2">&amp;</span>TestStorage::default(),
+<a href=#164 id=164 data-nosnippet>164</a>        )
+<a href=#165 id=165 data-nosnippet>165</a>    }
+<a href=#166 id=166 data-nosnippet>166</a>
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="doccomment">/// A node started on an empty database has consensus at the genesis epoch, below the first
+<a href=#168 id=168 data-nosnippet>168</a>    /// epoch, so neither that epoch nor the one before it has a stake table. Its responders must
+<a href=#169 id=169 data-nosnippet>169</a>    /// still come from the stake tables it holds, or every request fails before it is sent.
+<a href=#170 id=170 data-nosnippet>170</a>    </span><span class="attr">#[tokio::test]
+<a href=#171 id=171 data-nosnippet>171</a>    </span><span class="kw">async fn </span>responders_before_the_first_epoch_come_from_the_newest_stake_table() {
+<a href=#172 id=172 data-nosnippet>172</a>        <span class="kw">let </span>membership = responder_membership(<span class="kw-2">&amp;</span>memberships(), EpochNumber::genesis()).unwrap();
+<a href=#173 id=173 data-nosnippet>173</a>
+<a href=#174 id=174 data-nosnippet>174</a>        <span class="macro">assert_eq!</span>(membership.epoch(), EpochNumber::new(FIRST_EPOCH + <span class="number">1</span>));
+<a href=#175 id=175 data-nosnippet>175</a>        <span class="macro">assert_eq!</span>(membership.stake_table().len(), STAKERS <span class="kw">as </span>usize);
+<a href=#176 id=176 data-nosnippet>176</a>    }
+<a href=#177 id=177 data-nosnippet>177</a>
+<a href=#178 id=178 data-nosnippet>178</a>    <span class="attr">#[tokio::test]
+<a href=#179 id=179 data-nosnippet>179</a>    </span><span class="kw">async fn </span>responders_come_from_the_current_epoch_when_its_stake_table_is_held() {
+<a href=#180 id=180 data-nosnippet>180</a>        <span class="kw">let </span>membership =
+<a href=#181 id=181 data-nosnippet>181</a>            responder_membership(<span class="kw-2">&amp;</span>memberships(), EpochNumber::new(FIRST_EPOCH)).unwrap();
+<a href=#182 id=182 data-nosnippet>182</a>
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="macro">assert_eq!</span>(membership.epoch(), EpochNumber::new(FIRST_EPOCH));
+<a href=#184 id=184 data-nosnippet>184</a>    }
+<a href=#185 id=185 data-nosnippet>185</a>}
 </code></pre></div></section></main></body></html>
