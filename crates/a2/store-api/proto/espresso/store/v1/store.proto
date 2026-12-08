@@ -30,6 +30,9 @@ service Store {
   // The light client state certificate of the epoch whose root is the block of a height.
   rpc GetStateCert(GetStateCertRequest) returns (GetStateCertResponse);
 
+  // The state after the block of a height, as consensus sent it with the block.
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+
   // The item and parts of a height in the store's own encoding, for passing on unchanged:
   // a format byte, then bincode.
   rpc GetRecord(GetRecordRequest) returns (GetRecordResponse);
@@ -63,15 +66,17 @@ service Store {
   // The progress of the DRB computation of an epoch.
   rpc GetDrbInput(GetDrbInputRequest) returns (GetDrbInputResponse);
 
-  // A payload, or a range of its bytes, by the height of its block or by its VID commitment: the
-  // bytes, or where to fetch them. Not served yet.
-  rpc GetPayload(GetPayloadRequest) returns (GetPayloadResponse);
+  // A payload, or a range of its bytes, by its VID commitment: where to fetch it, or the bytes in
+  // chunks. The stream is empty until the payload is in the store's object store.
+  rpc GetPayload(GetPayloadRequest) returns (stream GetPayloadResponse);
 
-  // Whether the store can serve a payload now, and whether it holds it durably at all. Not served
-  // yet.
+  // Whether the store can serve a payload now, and whether it holds it durably at all.
   rpc GetPayloadStatus(GetPayloadStatusRequest) returns (GetPayloadStatusResponse);
 
-  // The service records of an epoch, or of the latest epoch with records. Not served yet.
+  // The stake table of an epoch, as consensus sent it.
+  rpc GetStakeTable(GetStakeTableRequest) returns (GetStakeTableResponse);
+
+  // The service records of an epoch, or of the latest epoch with records.
   rpc GetServiceRecords(GetServiceRecordsRequest) returns (GetServiceRecordsResponse);
 
   // Stores an item with parts. What is stored already is kept, and nothing is written before the
@@ -80,6 +85,10 @@ service Store {
 
   // Stores parts of a height, each unless the height has it or is before the floor.
   rpc SaveParts(SavePartsRequest) returns (SavePartsResponse);
+
+  // Stores a payload in the object store, sent as a head followed by its chunks. Every height
+  // whose block has the payload gets its info, its index and `PART_PAYLOAD_STORED`.
+  rpc SavePayload(stream SavePayloadRequest) returns (SavePayloadResponse);
 
   // Stores parts of the membership of an epoch, keeping the others, in one commit. A stake table
   // without a block reward or hash keeps those stored.
@@ -114,6 +123,11 @@ enum Part {
 
   PART_PAYLOAD_INFO = 5;
   PART_INDEX = 6;
+
+  // An empty marker that the payload is in the store's object store, which the store sets itself.
+  PART_PAYLOAD_STORED = 7;
+
+  PART_STATE = 8;
 }
 
 // A range of heights, from `start` up to before `end`.
@@ -168,6 +182,14 @@ message GetStateCertResponse {
   optional bytes state_cert = 1;
 }
 
+message GetStateRequest {
+  uint64 height = 1;
+}
+
+message GetStateResponse {
+  optional bytes state = 1;
+}
+
 message GetRecordRequest {
   uint64 height = 1;
 }
@@ -176,7 +198,8 @@ message GetRecordResponse {
   // In the store's own encoding; absent if the height has no item, whatever parts it has.
   optional bytes item = 1;
 
-  // The parts the height has, in `Part` order, without `PART_INDEX`.
+  // The parts the height has, in `Part` order, without `PART_INDEX`, `PART_PAYLOAD_STORED` and
+  // `PART_STATE`.
   repeated PartValue parts = 2;
 }
 
@@ -308,15 +331,11 @@ message GetDrbInputResponse {
 }
 
 message GetPayloadRequest {
-  oneof at {
-    uint64 height = 1;
+  // The payload's VID commitment.
+  bytes commitment = 1;
 
-    // A VID commitment, decided or not.
-    bytes commitment = 2;
-  }
-
-  // Only these bytes, if set.
-  optional ByteRange range = 3;
+  // Only these bytes, if set; cut to the payload.
+  optional ByteRange range = 2;
 }
 
 // A range of bytes, from `start` up to before `end`.
@@ -325,13 +344,16 @@ message ByteRange {
   uint64 end = 2;
 }
 
+// The first message is a URL or a chunk; a URL is the only message.
 message GetPayloadResponse {
-  // Neither if the store cannot serve the payload.
   oneof data {
-    bytes inline = 1;
+    // Where the whole payload is; a range request takes the range from there. It may be valid only
+    // for a short while: use it at once, do not keep it or hand it on for later, and ask again if
+    // fetching from it fails.
+    string url = 1;
 
-    // Where the whole payload is; a range request takes the range from there.
-    string url = 2;
+    // The next bytes; the first chunk may be empty.
+    bytes chunk = 2;
   }
 }
 
@@ -341,11 +363,20 @@ message GetPayloadStatusRequest {
 }
 
 message GetPayloadStatusResponse {
-  // The store can serve the payload now.
-  bool has = 1;
+  // The store holds the payload durably, in the object store or on its way there.
+  bool held = 1;
 
-  // The store holds the payload durably, uploaded or still staged.
-  bool held = 2;
+  // The payload is in the object store, so the store serves it.
+  bool stored = 2;
+}
+
+message GetStakeTableRequest {
+  uint64 epoch = 1;
+}
+
+message GetStakeTableResponse {
+  // The stake table's entries, as consensus sent them.
+  optional bytes table = 1;
 }
 
 message GetServiceRecordsRequest {
@@ -374,6 +405,8 @@ message Parts {
 
   // Whether `cert2` and `state_cert` are known: an absent one means the block has none.
   bool certs_known = 6;
+
+  optional bytes state = 7;
 }
 
 message SaveBlockRequest {
@@ -391,6 +424,27 @@ message SavePartsRequest {
 }
 
 message SavePartsResponse {}
+
+message SavePayloadRequest {
+  oneof event {
+    SavePayloadHead head = 1;
+    bytes chunk = 2;
+  }
+}
+
+// A payload, followed by its chunks.
+message SavePayloadHead {
+  // The payload's VID commitment.
+  bytes commitment = 1;
+
+  // The namespace table of a block with the payload, as the block's header encodes it.
+  bytes ns_table = 2;
+
+  // The payload's size, which its chunks add up to.
+  uint64 size = 3;
+}
+
+message SavePayloadResponse {}
 
 message SaveMembershipRequest {
   uint64 epoch = 1;

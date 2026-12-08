@@ -3,12 +3,13 @@
 //! The store holds one [`Item`] per block height: the proposal of the block and the certificate
 //! that certifies it, which the hash chain fixes. Everything else about a height is kept apart, as
 //! [`Parts`]: what is known of the payload, the VID common data, the `Certificate2` that decided
-//! the block directly and, at an epoch root, the light client state certificate. A height can have
-//! its item without them, and they are filled in later, each when it can be checked. The store also
-//! finds the height of a block by its hash, its header's commitment or its payload's commitment,
-//! and a transaction by its hash.
+//! the block directly, at an epoch root the light client state certificate, and the state after
+//! the block. A height can have its item without them, and they are filled in later, each when it
+//! can be checked. The store also finds the height of a block by its hash, its header's commitment
+//! or its payload's commitment, and a transaction by its hash.
 //!
-//! The payload itself is not stored here.
+//! The payload itself is not stored here but in the [`PayloadStore`](crate::payload::PayloadStore),
+//! which gives each height what it records of the payload.
 //!
 //! Writes are idempotent by height, so writers need not coordinate. Every committed write that
 //! changes something is announced through [`ChainStore::changes`], whichever process made it, so
@@ -33,7 +34,8 @@ use hotshot_types::{
 };
 use serde::de::DeserializeOwned;
 use store_api::{
-    Bounds, Item, Lookup, Missing, Order, Part, Parts, Record, Totals,
+    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
+    Record, Totals,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -45,11 +47,15 @@ mod mem;
 
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+mod sql;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
 #[cfg(test)]
-mod conformance;
+pub(crate) mod conformance;
 
-/// The record of the chain, in memory or in Postgres.
+/// The record of the chain, in memory, in Postgres or in SQLite.
 ///
 /// Clones share it.
 #[derive(Clone)]
@@ -82,6 +88,18 @@ impl ChainStore {
     pub async fn postgres(pool: sqlx::PgPool) -> anyhow::Result<Self> {
         Ok(Self {
             backend: Arc::new(postgres::Postgres::new(pool).await?),
+        })
+    }
+
+    /// A store in the tables `chain_*` of the SQLite database of `pool`; see
+    /// [`crate::sqlite::pool`].
+    ///
+    /// This creates the tables if they do not exist yet. Only this store and its clones may use
+    /// them: open it once per database, and clone it.
+    #[cfg(feature = "sqlite")]
+    pub async fn sqlite(pool: sqlx::SqlitePool) -> anyhow::Result<Self> {
+        Ok(Self {
+            backend: Arc::new(sqlite::Sqlite::new(pool).await?),
         })
     }
 
@@ -142,10 +160,15 @@ impl ChainStore {
         self.decoded_part(height, Part::StateCert).await
     }
 
+    /// The state after the block of `height`, as consensus sent it with the block.
+    pub async fn state(&self, height: BlockNumber) -> anyhow::Result<Option<BlockState>> {
+        self.decoded_part(height, Part::State).await
+    }
+
     /// The item and parts of `height` as the store encodes them.
     ///
     /// A record is meant for passing on to another store unchanged. It leaves out the payload
-    /// index, so the receiving store has to be given the index computed from the payload.
+    /// index, the state and [`Part::PayloadStored`]; see [`Part`].
     pub async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>> {
         let Some((item, parts)) = self.backend.read(height, &RECORD).await? else {
             return Ok(None);
@@ -214,6 +237,32 @@ impl ChainStore {
         self.backend.totals(heights, namespace).await
     }
 
+    /// Stores what the store holds of the payload of `height`, in one commit.
+    ///
+    /// Each part is kept if the height has it already. `stored` is [`Part::PayloadStored`].
+    pub(crate) async fn save_payload_parts(
+        &self,
+        height: BlockNumber,
+        info: Option<&PayloadInfo>,
+        index: Option<&PayloadIndex>,
+        stored: bool,
+    ) -> anyhow::Result<()> {
+        let mut parts = Vec::new();
+        if let Some(info) = info {
+            parts.push((Part::PayloadInfo, encode(info)?));
+        }
+        if let Some(index) = index {
+            parts.push((Part::Index, encode(index)?));
+        }
+        if stored {
+            parts.push((Part::PayloadStored, Bytes::new()));
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        self.backend.put(height, None, parts).await
+    }
+
     /// Deletes everything before `height` and stops accepting writes there.
     pub async fn prune_below(&self, height: BlockNumber) -> anyhow::Result<()> {
         self.backend.prune_below(height).await
@@ -258,9 +307,7 @@ impl ChainStore {
     }
 }
 
-/// The parts of a record.
-///
-/// The index is kept in the form its queries need, so a record leaves it out.
+/// The parts of a record; see [`Part`] for those it leaves out.
 const RECORD: [Part; 5] = [
     Part::VidCommon,
     Part::Cert2,
@@ -289,6 +336,9 @@ fn encoded(parts: &Parts) -> anyhow::Result<Vec<(Part, Bytes)>> {
     }
     if let Some(index) = &parts.payload_index {
         encoded.push((Part::Index, encode(index)?));
+    }
+    if let Some(state) = &parts.state {
+        encoded.push((Part::State, encode(state)?));
     }
     Ok(encoded)
 }

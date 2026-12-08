@@ -5,29 +5,37 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
+use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, SeqTypes, Transaction,
+    NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
-use futures::{StreamExt, stream::BoxStream};
+use futures::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
 use hotshot_types::{
-    data::{BlockNumber, EpochNumber, VidCommon},
+    PeerConfig,
+    data::{BlockNumber, EpochNumber, VidCommitment, VidCommon},
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
+    traits::EncodeBytes,
 };
 use membership::{EpochMembership, StakeEvents};
 use tonic::transport::{Channel, Endpoint};
+use url::Url;
 
 use crate::{
-    Bounds, Item, Lookup, Missing, Order, Parts, Record, Store, Totals,
-    proto::{self, store_client::StoreClient},
+    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus, Record,
+    Store, Totals,
+    proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
-        MAX_MESSAGE_SIZE, decode_json, decode_maybe, encode, encode_json, limit_to, part_from,
-        part_to, parts_to, range_from, range_to,
+        MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
+        part_from, part_to, parts_to, range_from, range_to,
     },
 };
 
@@ -57,7 +65,7 @@ impl RemoteStore {
     ///
     /// It connects on the first request, and again after the connection is lost, so the store
     /// service need not be up yet.
-    pub fn connect(url: &str) -> anyhow::Result<Self> {
+    pub fn connect(url: &Url) -> anyhow::Result<Self> {
         let channel = Endpoint::from_shared(url.to_string())?
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
@@ -123,6 +131,12 @@ impl Store for RemoteStore {
         let request = proto::GetStateCertRequest { height: *height };
         let response = self.client().get_state_cert(request).await?.into_inner();
         decode_maybe(response.state_cert).context("decoding a state certificate")
+    }
+
+    async fn state(&self, height: BlockNumber) -> anyhow::Result<Option<BlockState>> {
+        let request = proto::GetStateRequest { height: *height };
+        let response = self.client().get_state(request).await?.into_inner();
+        decode_maybe(response.state).context("decoding a state")
     }
 
     async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>> {
@@ -264,6 +278,78 @@ impl Store for RemoteStore {
         decode_maybe(response.input).context("decoding DRB progress")
     }
 
+    async fn payload(
+        &self,
+        commitment: &VidCommitment,
+        range: Option<Range<u64>>,
+    ) -> anyhow::Result<Option<PayloadSource>> {
+        let request = proto::GetPayloadRequest {
+            commitment: encode(commitment)?,
+            range: range.map(|range| proto::ByteRange {
+                start: range.start,
+                end: range.end,
+            }),
+        };
+        let mut responses = self.client().get_payload(request).await?.into_inner();
+        let first = match responses.message().await? {
+            None => return Ok(None),
+            Some(proto::GetPayloadResponse { data: Some(data) }) => data,
+            Some(_) => anyhow::bail!("a payload response without data"),
+        };
+        let first = match first {
+            Data::Url(url) => {
+                let url = Url::parse(&url).context("parsing a payload URL")?;
+                return Ok(Some(PayloadSource::Url(url)));
+            },
+            Data::Chunk(chunk) => chunk,
+        };
+        let rest = responses.map(|response| match response?.data {
+            Some(Data::Chunk(chunk)) => Ok(chunk),
+            Some(Data::Url(_)) => Err(anyhow!("a payload URL after its bytes")),
+            None => Err(anyhow!("a payload response without data")),
+        });
+        let chunks = stream::once(async { Ok(first) }).chain(rest);
+        Ok(Some(PayloadSource::Chunks(chunks.boxed())))
+    }
+
+    async fn payload_status(&self, commitment: &VidCommitment) -> anyhow::Result<PayloadStatus> {
+        let request = proto::GetPayloadStatusRequest {
+            commitment: encode(commitment)?,
+        };
+        let response = self
+            .client()
+            .get_payload_status(request)
+            .await?
+            .into_inner();
+        Ok(PayloadStatus {
+            held: response.held,
+            stored: response.stored,
+        })
+    }
+
+    async fn stake_table(
+        &self,
+        epoch: EpochNumber,
+    ) -> anyhow::Result<Option<Vec<PeerConfig<SeqTypes>>>> {
+        let request = proto::GetStakeTableRequest { epoch: *epoch };
+        let response = self.client().get_stake_table(request).await?.into_inner();
+        decode_maybe(response.table).context("decoding a stake table")
+    }
+
+    async fn service_records(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>> {
+        let request = proto::GetServiceRecordsRequest {
+            epoch: epoch.map(|epoch| *epoch),
+        };
+        let response = self.client().get_service_records(request).await?;
+        let response = response.into_inner();
+        Ok(response
+            .epoch
+            .map(|epoch| (EpochNumber::new(epoch), response.records)))
+    }
+
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {
         let mut proposal = item.proposal.clone();
         proposal.unfill_block_payload();
@@ -285,6 +371,24 @@ impl Store for RemoteStore {
             parts: Some(parts_to(parts)?),
         };
         self.client().save_parts(request).await?;
+        Ok(())
+    }
+
+    async fn save_payload(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        payload: Bytes,
+    ) -> anyhow::Result<()> {
+        use proto::save_payload_request::Event;
+        let head = proto::SavePayloadHead {
+            commitment: encode(commitment)?,
+            ns_table: Bytes::copy_from_slice(&ns_table.encode()),
+            size: payload.len() as u64,
+        };
+        let events = std::iter::once(Event::Head(head)).chain(chunks(payload).map(Event::Chunk));
+        let requests = events.map(|event| proto::SavePayloadRequest { event: Some(event) });
+        self.client().save_payload(stream::iter(requests)).await?;
         Ok(())
     }
 

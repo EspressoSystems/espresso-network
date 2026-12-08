@@ -182,6 +182,7 @@ cliquenet-types = { path = "crates/cliquenet-types", features = ["serde"] }
 committable = { git = "https://github.com/EspressoSystems/commit.git", features = [
     "ark-serialize",
 ] }
+consensus-api = { path = "crates/a2/consensus-api" }
 consensus-store = { path = "crates/a2/consensus-store" }
 criterion = "0.8.1"
 csv = "1"
@@ -283,6 +284,7 @@ mnemonic = "1"
 moka = { version = "0.12.12", features = ["future"] }
 num-bigint = "0.4"
 num-traits = "0.2"
+object_store = { version = "0.14", features = ["aws"] }
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
 opentelemetry = "0.32"

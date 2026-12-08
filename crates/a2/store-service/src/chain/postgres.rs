@@ -29,10 +29,13 @@ use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
-    time::sleep,
+    time::{Instant, sleep, sleep_until},
 };
 
-use super::backend::{Backend, Row, seconds_up};
+use super::{
+    backend::{Backend, Row, seconds_up},
+    sql::{ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, block, clamped, id, int, uint},
+};
 
 /// The channel writes are announced on.
 const CHANNEL: &str = "chain_store";
@@ -50,7 +53,7 @@ const MIGRATIONS_TABLE: &str = "chain_migrations";
 /// They must stay quick and touch only the schema: they run before the store can be used.
 const MIGRATIONS: &[(&str, &str)] = &[(
     "V1__init",
-    include_str!("../../migrations/chain/V1__init.sql"),
+    include_str!("../../migrations/postgres/chain/V1__init.sql"),
 )];
 
 /// How long to wait before listening again after listening failed.
@@ -66,18 +69,6 @@ const RENOTIFY_DELAY: Duration = Duration::from_millis(500);
 
 /// How long after a commit that was cut short it is announced again.
 const UNCERTAIN_COMMIT_DELAY: Duration = Duration::from_secs(1);
-
-/// How many heights one transaction of an advance walks at most.
-const ADVANCE_STEPS: i64 = 10_000;
-
-/// How many rows of a table one transaction of a prune deletes.
-const PRUNE_BATCH: i64 = 10_000;
-
-/// The `chain_totals` namespace of a payload's totals across all its namespaces.
-const ALL_NAMESPACES: i64 = -1;
-
-/// The `chain_complete` kind of items; the kind of a part is its [`id`].
-const ITEMS: i16 = -1;
 
 /// Raises the complete height of kind $3 by up to $2 heights.
 ///
@@ -146,6 +137,9 @@ pub(crate) struct Postgres {
     /// Woken after each write, to announce it.
     written: Arc<Notify>,
 
+    /// Woken after a commit that was cut short, to announce it again later.
+    uncertain: Arc<Notify>,
+
     /// The tasks that listen and announce.
     ///
     /// They end with the backend.
@@ -171,13 +165,15 @@ impl Postgres {
         let listener = subscribe(&pool).await?;
         let changes = watch::channel(0).0;
         let written = Arc::new(Notify::new());
+        let uncertain = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
         tasks.spawn(listen(pool.clone(), listener, changes.clone()));
-        tasks.spawn(announce(pool.clone(), written.clone()));
+        tasks.spawn(announce(pool.clone(), written.clone(), uncertain.clone()));
         Ok(Self {
             pool,
             changes,
             written,
+            uncertain,
             _tasks: tasks,
         })
     }
@@ -545,14 +541,8 @@ impl Postgres {
                 // The announcement reaches this backend too, later; readers here need not wait.
                 self.backend.changes.send_modify(|n| *n += 1);
                 self.backend.written.notify_one();
-                if !self.committed
-                    && let Ok(runtime) = tokio::runtime::Handle::try_current()
-                {
-                    let written = self.backend.written.clone();
-                    runtime.spawn(async move {
-                        sleep(UNCERTAIN_COMMIT_DELAY).await;
-                        written.notify_one();
-                    });
+                if !self.committed {
+                    self.backend.uncertain.notify_one();
                 }
             }
         }
@@ -608,14 +598,26 @@ async fn subscribe(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
     Ok(listener)
 }
 
-/// Announces the writes `written` tells of.
+/// Announces the writes `written` tells of, and again [`UNCERTAIN_COMMIT_DELAY`] after the last
+/// commit `uncertain` tells was cut short.
 ///
 /// It announces once per [`NOTIFY_DELAY`] at most, for every write before it, in a transaction of
 /// its own that does not wait for its commit to be flushed. A lost announcement only delays
 /// readers, which take a lost connection for a change too.
-async fn announce(pool: PgPool, written: Arc<Notify>) {
+async fn announce(pool: PgPool, written: Arc<Notify>, uncertain: Arc<Notify>) {
+    // When to announce again for the commits that were cut short, if any were.
+    let mut again: Option<Instant> = None;
     loop {
-        written.notified().await;
+        tokio::select! {
+            () = written.notified() => {},
+            () = uncertain.notified() => {
+                again = Some(Instant::now() + UNCERTAIN_COMMIT_DELAY);
+                continue;
+            },
+            () = sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {
+                again = None;
+            },
+        }
         sleep(NOTIFY_DELAY).await;
         loop {
             let notified = async {
@@ -641,130 +643,23 @@ async fn announce(pool: PgPool, written: Arc<Notify>) {
     }
 }
 
-/// The number that stands for `part` in `chain_parts`.
-///
-/// These numbers are stored: never change one.
-fn id(part: Part) -> i16 {
-    match part {
-        Part::VidCommon => 0,
-        Part::Cert2 => 1,
-        Part::StateCert => 2,
-        Part::CertsKnown => 3,
-        Part::PayloadInfo => 4,
-        Part::Index => 5,
-    }
-}
-
-/// `n` as a `BIGINT`, for a value to store.
-fn int(n: u64) -> anyhow::Result<i64> {
-    i64::try_from(n).with_context(|| format!("{n} does not fit a BIGINT"))
-}
-
-/// `n` as a `BIGINT` bound of a query.
-///
-/// Every stored value fits a `BIGINT`, so a larger bound stands for one past them all.
-fn clamped(n: u64) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
-}
-
-/// A `BIGINT` this crate wrote from a `u64`.
-fn uint(n: i64) -> anyhow::Result<u64> {
-    u64::try_from(n).with_context(|| format!("negative value {n} in a chain table"))
-}
-
-/// A `BIGINT` this crate wrote from a height.
-fn block(n: i64) -> anyhow::Result<BlockNumber> {
-    uint(n).map(BlockNumber::new)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        env,
-        path::PathBuf,
-        process::{Child, Command, Stdio},
-        time::SystemTime,
-    };
+    use std::time::SystemTime;
 
     use super::*;
-    use crate::chain::conformance::{h, index, row, tx};
+    use crate::{
+        chain::conformance::{h, index, row, tx},
+        tmp_postgres::TmpPostgres,
+    };
 
-    /// A Postgres server of its own in a temporary directory, removed on drop.
-    struct TmpPostgres {
-        port: u16,
-        data_dir: PathBuf,
-        server: Child,
+    async fn backend(db: &TmpPostgres) -> Postgres {
+        Postgres::new(db.pool().await).await.unwrap()
     }
 
-    impl TmpPostgres {
-        async fn init() -> Self {
-            let port = test_utils::reserve_tcp_port().expect("a free port");
-            let data_dir = env::temp_dir().join(format!("chain-store-postgres-{port}"));
-            let _ = std::fs::remove_dir_all(&data_dir);
-            let initdb = Command::new("initdb")
-                .arg("-D")
-                .arg(&data_dir)
-                .args(["-U", "postgres", "--auth=trust"])
-                .output()
-                .expect("initdb runs; is Postgres installed?");
-            assert!(
-                initdb.status.success(),
-                "initdb: {}",
-                String::from_utf8_lossy(&initdb.stderr)
-            );
-            let server = Command::new("postgres")
-                .arg("-D")
-                .arg(&data_dir)
-                .args(["-p", &port.to_string(), "-h", "127.0.0.1", "-k"])
-                .arg(&data_dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("postgres starts");
-            let db = Self {
-                port,
-                data_dir,
-                server,
-            };
-            for _ in 0..300 {
-                if PgPool::connect(&db.url()).await.is_ok() {
-                    return db;
-                }
-                sleep(Duration::from_millis(100)).await;
-            }
-            panic!("postgres did not start");
-        }
-
-        fn url(&self) -> String {
-            format!("postgres://postgres@127.0.0.1:{}/postgres", self.port)
-        }
-
-        async fn backend(&self) -> Postgres {
-            Postgres::new(PgPool::connect(&self.url()).await.unwrap())
-                .await
-                .unwrap()
-        }
-
-        /// A backend over a new database `chain_{n}` of the server.
-        async fn fresh(&self, n: u32) -> Postgres {
-            let admin = PgPool::connect(&self.url()).await.unwrap();
-            sqlx::query(&format!("CREATE DATABASE chain_{n}"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            let url = format!("postgres://postgres@127.0.0.1:{}/chain_{n}", self.port);
-            Postgres::new(PgPool::connect(&url).await.unwrap())
-                .await
-                .unwrap()
-        }
-    }
-
-    impl Drop for TmpPostgres {
-        fn drop(&mut self) {
-            let _ = self.server.kill();
-            let _ = self.server.wait();
-            let _ = std::fs::remove_dir_all(&self.data_dir);
-        }
+    /// A backend over a new database of `db`.
+    async fn fresh(db: &TmpPostgres, n: u32) -> Postgres {
+        Postgres::new(db.fresh_pool(n).await).await.unwrap()
     }
 
     #[tokio::test]
@@ -773,7 +668,7 @@ mod tests {
         let mut n = 0;
         crate::chain::conformance::conformance(|| {
             n += 1;
-            db.fresh(n)
+            fresh(&db, n)
         })
         .await;
     }
@@ -784,8 +679,8 @@ mod tests {
     #[tokio::test]
     async fn announces_writes_to_other_backends() {
         let db = TmpPostgres::init().await;
-        let writer = db.backend().await;
-        let reader = db.backend().await;
+        let writer = backend(&db).await;
+        let reader = backend(&db).await;
         let mut changes = reader.changes();
         changes.borrow_and_update();
 
@@ -808,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn reads_ignore_rows_before_the_floor() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         for height in 0..3 {
             let parts = vec![index(&[height as u8], &[(7, 1, 1)])];
             backend
@@ -850,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn complete_heights_follow_the_writes() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         let complete = |kind: i16| complete(&backend, kind);
         let vid = || vec![(Part::VidCommon, Bytes::from_static(b"v"))];
         let put = |height: u64, item: bool, parts: Vec<(Part, Bytes)>| {
@@ -876,7 +771,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_writes_all_count() {
         let db = TmpPostgres::init().await;
-        let (even, odd) = (db.backend().await, db.backend().await);
+        let (even, odd) = (backend(&db).await, backend(&db).await);
         async fn write(backend: &Postgres, first: u64) {
             for height in (first..200).step_by(2) {
                 let parts = vec![(Part::VidCommon, Bytes::from_static(b"v"))];
@@ -908,7 +803,7 @@ mod tests {
     #[tokio::test]
     async fn writes_racing_a_prune_keep_what_is_after_the_floor() {
         let db = TmpPostgres::init().await;
-        let (writer, pruner) = (db.backend().await, db.backend().await);
+        let (writer, pruner) = (backend(&db).await, backend(&db).await);
         let write = async {
             for height in 0..200 {
                 writer
@@ -942,7 +837,7 @@ mod tests {
     #[tokio::test]
     async fn a_lost_listener_connection_is_a_change() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         let mut changes = backend.changes();
         changes.borrow_and_update();
 
@@ -963,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn heights_past_the_stored_range_find_nothing() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         backend
             .put(h(0), Some(row(0, 0)), Vec::new())
             .await
@@ -984,7 +879,7 @@ mod tests {
     #[tokio::test]
     async fn the_index_is_kept_as_given() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         let (part, given) = index(b"ab", &[(7, 2, 9)]);
         backend
             .put(h(0), Some(row(0, 0)), vec![(part, given.clone())])
@@ -1007,7 +902,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_database_from_a_newer_binary() {
         let db = TmpPostgres::init().await;
-        let backend = db.backend().await;
+        let backend = backend(&db).await;
         sqlx::query(&format!(
             "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
              VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"

@@ -73,7 +73,7 @@ fn raw(n: u64) -> [u8; 32] {
 }
 
 /// The commitment to the `n`th payload, which differs for each `n`.
-fn payload_commitment(n: u64) -> VidCommitment {
+pub(crate) fn payload_commitment(n: u64) -> VidCommitment {
     vid_commitment(&n.to_le_bytes(), &[], 1, NEW_PROTOCOL_VERSION)
 }
 
