@@ -284,6 +284,22 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         .await
         .with_context(|| format!("failed to fetch leaf chain at height {height}"))
     }
+
+    /// The cert2 stored at exactly `height`, from the most reliable peer that has one.
+    async fn fetch_cert2(
+        &self,
+        retry: usize,
+        height: u64,
+    ) -> anyhow::Result<Certificate2<SeqTypes>> {
+        self.fetch(retry, |client| async move {
+            client
+                .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(height))
+                .send()
+                .await
+        })
+        .await
+        .with_context(|| format!("failed to fetch cert2 for height {height}"))
+    }
 }
 
 /// `chain` if it is a leaf chain from `height`: not empty, and its first leaf at `height`.
@@ -409,16 +425,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 .last()
                 .ok_or_else(|| anyhow!("empty leaf chain returned for height {height}"))?
                 .height();
-            let cert2 = self
-                .fetch(retry, |client| async move {
-                    let cert2 = client
-                        .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(cert2_height))
-                        .send()
-                        .await?;
-                    anyhow::Ok(cert2)
-                })
-                .await
-                .with_context(|| format!("failed to fetch cert2 for height {cert2_height}"))?;
+            let cert2 = self.fetch_cert2(retry, cert2_height).await?;
 
             verify_new_protocol_leaf_chain_parts(
                 leaf_chain,
@@ -427,6 +434,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 &upgrade_lock,
                 cert2,
                 |from| self.fetch_leaf_chain(retry, from),
+                |height| self.fetch_cert2(retry, height),
             )
             .await
             .with_context(|| format!("failed to verify leaf chain with cert2 at height {height}"))

@@ -22,7 +22,7 @@ use futures::future::Future;
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    QueryError, QueryResult, Resolvable,
+    QueryResult, Resolvable,
     availability::LeafId,
     data_source::{
         VersionedDataSource,
@@ -898,22 +898,38 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
         .saturating_sub(encoded_size(&leaf)?)
         .saturating_sub(encoded_size(&final_leaf)?);
     let mut leaves = vec![leaf];
-    for h in height + 1..final_height {
-        let next = match load_leaf(tx, h).await {
-            Ok(next) => next,
+    let mut next = height + 1;
+    'read: while next < final_height {
+        let end = next.saturating_add(LEAF_READ_WINDOW).min(final_height);
+        let rows = tx
+            .get_leaf_range(next as usize..end as usize)
+            .await
+            .context(format!("loading leaves {next}..{end}"))?;
+        for row in rows {
+            let row = row.context(format!("loading leaves {next}..{end}"))?;
+            let leaf = row.leaf();
             // A leaf this node lacks ends the run, and the requester asks for the rest from there.
-            Err(QueryError::NotFound | QueryError::Missing | QueryError::Pruned { .. }) => break,
-            Err(err) => return Err(err).context(format!("loading leaf {h}")),
-        };
-        let Some(left) = room.checked_sub(encoded_size(&next)?) else {
+            if leaf.height() != next {
+                break 'read;
+            }
+            let Some(left) = room.checked_sub(encoded_size(leaf)?) else {
+                break 'read;
+            };
+            room = left;
+            leaves.push(leaf.clone());
+            next += 1;
+        }
+        if next < end {
             break;
-        };
-        room = left;
-        leaves.push(next);
+        }
     }
     leaves.push(final_leaf);
     Ok(leaves)
 }
+
+/// Heights read with one query while a leaf chain is built. A chain of small leaves then takes few
+/// queries, and a window of SLH-DSA leaves stays a few times the response budget.
+const LEAF_READ_WINDOW: u64 = 32;
 
 /// The 3-chain that decides the legacy `leaf`.
 async fn legacy_leaf_chain<Mode: TransactionMode>(

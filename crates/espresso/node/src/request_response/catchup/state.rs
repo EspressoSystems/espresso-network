@@ -4,8 +4,9 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use committable::{Commitment, Committable};
 use espresso_types::{
-    BackoffParams, BlockMerkleCommitment, BlockMerkleTree, FeeAccount, FeeAccountProof,
-    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, NodeState, SeqTypes,
+    BackoffParams, BlockMerkleCommitment, BlockMerkleTree, Certificate2, FeeAccount,
+    FeeAccountProof, FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, NodeState,
+    SeqTypes,
     traits::{SequencerPersistence, StateCatchup},
     v0_3::{ChainConfig, RewardAccountProofV1, RewardAccountV1, RewardMerkleCommitmentV1},
     v0_4::{
@@ -287,24 +288,7 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 .last()
                 .ok_or_else(|| anyhow::anyhow!("empty leaf chain for height {height}"))?
                 .height();
-            let cert2 = self
-                .request_indefinitely(
-                    Request::Cert2(cert2_height),
-                    move |_request: &Request, response: Response| async move {
-                        let Response::Cert2(cert2) = response else {
-                            return Err(anyhow::anyhow!("expected cert2 response"));
-                        };
-                        if cert2.data.block_number != cert2_height {
-                            return Err(anyhow::anyhow!(
-                                "received cert2 at height {} but expected exactly {cert2_height}",
-                                cert2.data.block_number
-                            ));
-                        }
-                        Ok(cert2)
-                    },
-                )
-                .await
-                .with_context(|| format!("failed to request cert2 at height {cert2_height}"))?;
+            let cert2 = self.request_cert2(cert2_height).await?;
 
             verify_new_protocol_leaf_chain_parts(
                 leaf_chain,
@@ -313,6 +297,15 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 &upgrade_lock,
                 cert2,
                 |from| self.request_leaf_chain(from),
+                // A part can name a leaf that no node holds a cert2 for, so do not wait forever.
+                |height| async move {
+                    timeout(
+                        self.config.request_batch_interval * 3,
+                        self.request_cert2(height),
+                    )
+                    .await
+                    .with_context(|| format!("no cert2 at height {height} in time"))?
+                },
             )
             .await
             .with_context(|| "leaf chain verification with cert2 failed")?
@@ -556,6 +549,27 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         )
         .await
         .with_context(|| "failed to request leaf chain")
+    }
+
+    /// The cert2 stored at exactly `height`, from the first peer that answers with one.
+    async fn request_cert2(&self, height: u64) -> anyhow::Result<Certificate2<SeqTypes>> {
+        self.request_indefinitely(
+            Request::Cert2(height),
+            move |_request: &Request, response: Response| async move {
+                let Response::Cert2(cert2) = response else {
+                    return Err(anyhow::anyhow!("expected cert2 response"));
+                };
+                if cert2.data.block_number != height {
+                    return Err(anyhow::anyhow!(
+                        "received cert2 at height {} but expected exactly {height}",
+                        cert2.data.block_number
+                    ));
+                }
+                Ok(cert2)
+            },
+        )
+        .await
+        .with_context(|| format!("failed to request cert2 at height {height}"))
     }
 }
 
