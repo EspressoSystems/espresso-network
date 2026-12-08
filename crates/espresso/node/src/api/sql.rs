@@ -3640,4 +3640,98 @@ mod tests {
             result.map(|chain| heights(&chain))
         );
     }
+
+    /// The top height of the chain [`long_leaf_chain_storage`] builds: long enough that leaves
+    /// read many heights at a time take more than one read.
+    const LONG_CHAIN_TOP: u64 = 150;
+
+    /// Like [`leaf_chain_storage`] for new-protocol leaves, but the chain runs up to
+    /// [`LONG_CHAIN_TOP`].
+    async fn long_leaf_chain_storage(
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(
+            Config::try_from(&tmp_options(&db)).unwrap(),
+            StorageConnectionType::Query,
+        )
+        .await
+        .unwrap();
+        let leaves = leaf_chain(0..=LONG_CHAIN_TOP, NEW_PROTOCOL_VERSION).await;
+        let mut tx = storage.write().await.unwrap();
+        for height in stored {
+            tx.insert_leaf(&leaves[height as usize]).await.unwrap();
+        }
+        for &height in cert2s {
+            tx.insert_cert2(height, cert2_finalizing(&leaves[height as usize]))
+                .await
+                .unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let leaves = leaves.iter().map(|leaf| leaf.leaf().clone()).collect();
+        (db, storage, leaves)
+    }
+
+    /// The leaves at `run`, then the leaf at `final_height`.
+    fn run_then_final(
+        leaves: &[Leaf2],
+        run: std::ops::RangeInclusive<u64>,
+        final_height: u64,
+    ) -> Vec<Leaf2> {
+        let mut chain: Vec<_> = run.map(|height| leaves[height as usize].clone()).collect();
+        chain.push(leaves[final_height as usize].clone());
+        chain
+    }
+
+    /// A long chain that fits is returned whole, every leaf once and in order.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_reads_past_one_window() {
+        let (_db, storage, leaves) = long_leaf_chain_storage(0..=LONG_CHAIN_TOP, &[140]).await;
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        assert_eq!(heights(&chain), (3..=140).collect::<Vec<_>>());
+        assert_eq!(chain, leaves[3..=140].to_vec());
+    }
+
+    /// A leaf missing far above the requested height ends the run there, and the final leaf
+    /// still ends the chain.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_missing_leaf_in_a_later_window() {
+        let stored = (0..=LONG_CHAIN_TOP).filter(|&height| height != 100);
+        let (_db, storage, leaves) = long_leaf_chain_storage(stored, &[140]).await;
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        let expected = run_then_final(&leaves, 3..=99, 140);
+        assert_eq!(heights(&chain), heights(&expected));
+        assert_eq!(chain, expected);
+    }
+
+    /// A long chain is cut at the byte limit wherever that falls: far above the requested height,
+    /// and next to each height where a read of 64 heights at a time can end.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_cut_in_a_later_window() {
+        let (_db, storage, leaves) = long_leaf_chain_storage(0..=LONG_CHAIN_TOP, &[140]).await;
+
+        for last in [63, 64, 67, 68, 90, 127, 128, 131, 132] {
+            let expected = run_then_final(&leaves, 3..=last, 140);
+            let fits: usize = expected.iter().map(size).sum();
+
+            let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+            assert_eq!(heights(&chain), heights(&expected), "cut after {last}");
+            assert_eq!(chain, expected, "cut after {last}");
+
+            let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+            let expected = run_then_final(&leaves, 3..=last - 1, 140);
+            assert_eq!(
+                heights(&chain),
+                heights(&expected),
+                "one byte short of {last}"
+            );
+            assert_eq!(chain, expected, "one byte short of {last}");
+        }
+    }
 }
