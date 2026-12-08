@@ -101,7 +101,7 @@ impl RegisteredValidatorPreOption {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreSlhDsa {
     pub account: Address,
-    pub stake_table_key: Option<PubKey>,
+    pub stake_table_key: Option<BLSPubKey>,
     pub state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
     pub stake: U256,
     pub commission: u16,
@@ -112,7 +112,7 @@ pub(crate) struct RegisteredValidatorPreSlhDsa {
 }
 
 impl RegisteredValidatorPreSlhDsa {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: self.stake_table_key,
