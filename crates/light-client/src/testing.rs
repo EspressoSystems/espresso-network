@@ -39,7 +39,7 @@ use hotshot_types::{
     },
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
-        block_contents::{BlockPayload as _, EncodeBytes},
+        block_contents::{BlockPayload as _, EncodeBytes, GENESIS_VID_NUM_STORAGE_NODES},
         signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
     utils::{epoch_from_block_number, is_epoch_transition, is_ge_epoch_root},
@@ -794,12 +794,19 @@ impl InnerTestClient {
     }
 
     fn vid_total_weight(&mut self, height: u64, epoch_height: u64) -> usize {
+        if height == 0 {
+            return GENESIS_VID_NUM_STORAGE_NODES;
+        }
         let epoch = epoch_from_block_number(height, epoch_height);
+        let version = self.version_at(height);
         let stakes = self
             .quorum_for_epoch(epoch)
             .iter()
             .map(|(_, validator)| validator.stake);
-        vid_total_weight_of_stakes(stakes, Some(EpochNumber::new(epoch)))
+        vid_total_weight_of_stakes(
+            stakes,
+            (version >= EPOCH_VERSION).then(|| EpochNumber::new(epoch)),
+        )
     }
 
     fn vid_common(&mut self, height: u64, epoch_height: u64) -> VidCommon {

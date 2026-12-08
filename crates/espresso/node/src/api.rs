@@ -3617,13 +3617,16 @@ mod test {
     use hotshot_types::{
         ValidatorConfig,
         addr::NetAddr,
-        data::EpochNumber,
+        data::{EpochNumber, vid_disperse::vid_total_weight},
         epoch_membership::EpochMembershipCoordinator,
         event::LeafInfo,
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
-        traits::{block_contents::BlockHeader, election::Membership},
+        traits::{
+            block_contents::{BlockHeader, GENESIS_VID_NUM_STORAGE_NODES},
+            election::Membership,
+        },
         utils::epoch_from_block_number,
         x25519,
     };
@@ -14995,6 +14998,7 @@ mod test {
     /// use
     async fn check_light_client_proofs(
         client: &Client<ClientErr, StaticVersion<0, 1>>,
+        coordinator: &EpochMembershipCoordinator<SeqTypes>,
         actual_leaves: &[LeafQueryData<SeqTypes>],
         actual_blocks: &[BlockQueryData<SeqTypes>],
         heights: impl IntoIterator<Item = u64>,
@@ -15070,7 +15074,47 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(proof.verify(leaf.header()).unwrap(), *block.payload());
+            let total_weight = if i == 0 {
+                GENESIS_VID_NUM_STORAGE_NODES
+            } else {
+                let epoch = leaf.leaf().epoch(epoch_height);
+                // Before epochs consensus ran on the genesis committee, which the first epoch's
+                // stake table still holds.
+                let stake_table = coordinator
+                    .stake_table_for_epoch(
+                        epoch.unwrap_or_else(|| coordinator.membership().first_epoch()),
+                    )
+                    .unwrap();
+                vid_total_weight(stake_table.stake_table(), epoch)
+            };
+            assert_eq!(
+                proof.verify(leaf.header(), total_weight).unwrap(),
+                *block.payload()
+            );
+        }
+    }
+
+    /// Fetch each block through a light client started from `genesis`, which
+    /// derives the VID weight from its own stake table rather than consensus's.
+    async fn check_light_client_fetches(
+        url: &Url,
+        genesis: Genesis,
+        actual_blocks: &[BlockQueryData<SeqTypes>],
+        heights: impl IntoIterator<Item = u64>,
+    ) {
+        let light_client = LightClient::from_genesis(
+            LightClientDbOptions::default().connect().await.unwrap(),
+            QueryServiceClient::new(url.clone()),
+            genesis,
+        );
+        for i in heights {
+            let block = light_client
+                .fetch_block(hotshot_query_service::availability::BlockId::Number(
+                    i as usize,
+                ))
+                .await
+                .unwrap_or_else(|err| panic!("{i}: light client failed to fetch block: {err:#}"));
+            assert_eq!(block.payload(), actual_blocks[i as usize].payload());
         }
     }
 
@@ -15147,7 +15191,7 @@ mod test {
             .build();
 
         let mut network = TestNetwork::new(config, TEST_UPGRADE).await;
-        let client: Client<ClientErr, StaticVersion<0, 1>> = Client::new(url);
+        let client: Client<ClientErr, StaticVersion<0, 1>> = Client::new(url.clone());
         client.connect(None).await;
 
         // Get a leaf stream so that we can wait for various events. Also keep track of each leaf
@@ -15231,10 +15275,21 @@ mod test {
 
         check_light_client_proofs(
             &client,
+            &network.server.node_state().coordinator,
             &actual_leaves,
             &actual_blocks,
-            heights,
+            heights.clone(),
             EPOCH_HEIGHT,
+        )
+        .await;
+        check_light_client_fetches(
+            &url,
+            light_client_genesis(
+                &network.server.network_config(),
+                network.server.node_state().genesis_chain_config.chain_id,
+            ),
+            &actual_blocks,
+            heights,
         )
         .await;
         check_light_client_stake_table(&client, &*network.server.persistence(), first_epoch).await;
@@ -15275,11 +15330,32 @@ mod test {
             "a header proof needs the block after it"
         );
 
-        let heights = (0..=1)
-            .chain(upgrade_height - 1..=upgrade_height + 1)
+        let light_client_heights = (0..=1).chain(upgrade_height - 1..=upgrade_height + 1);
+        let heights = light_client_heights
+            .clone()
             .chain(epoch_heights[0] - 1..=epoch_heights[0] + 1)
             .chain(epoch_heights[1] - 1..=max_block);
-        check_light_client_proofs(&replay.client, &leaves, &blocks, heights, epoch_height).await;
+        check_light_client_proofs(
+            &replay.client,
+            &replay.node.node_state().coordinator,
+            &leaves,
+            &blocks,
+            heights,
+            epoch_height,
+        )
+        .await;
+        // This chain's 0.3 epoch roots carry no stake table hash, which a light client trusts
+        // only on Decaf, so it cannot follow the chain into the first dynamic epoch.
+        check_light_client_fetches(
+            &replay.url,
+            light_client_genesis(
+                &chain.network_config,
+                replay.node.node_state().genesis_chain_config.chain_id,
+            ),
+            &blocks,
+            light_client_heights,
+        )
+        .await;
         check_light_client_stake_table(&replay.client, &replay.persistence().await?, first_epoch)
             .await;
         Ok(())

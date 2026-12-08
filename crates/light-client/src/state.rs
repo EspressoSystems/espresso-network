@@ -24,6 +24,7 @@ use hotshot_query_service_types::{
 use hotshot_types::{
     data::{EpochNumber, vid_disperse::vid_total_weight_of_stakes},
     stake_table::StakeTableEntry,
+    traits::block_contents::GENESIS_VID_NUM_STORAGE_NODES,
     utils::{epoch_from_block_number, root_block_in_epoch},
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ use crate::{
     client::Client,
     consensus::{
         leaf::LeafProofHint,
+        namespace::NamespaceProof,
         quorum::{Quorum, StakeTable, StakeTablePair, StakeTableQuorum},
     },
     metrics::LightClientMetrics,
@@ -731,8 +733,9 @@ where
         header: Header,
     ) -> Result<(BlockQueryData<SeqTypes>, VidCommonQueryData<SeqTypes>)> {
         let proof = self.server.payload_proof(header.height()).await?;
+        let total_weight = self.vid_total_weight(&header).await?;
         let (payload, vid_common) = proof
-            .verify_with_vid_common(&header)
+            .verify_with_vid_common(&header, total_weight)
             .map_err(|err| self.verification_failure(err))?;
         Ok((
             BlockQueryData::new(header.clone(), payload),
@@ -781,19 +784,18 @@ where
             "server returned wrong number of payload proofs for range {start}..{end} ({})",
             proofs.len(),
         );
-        headers
-            .into_iter()
-            .zip(proofs)
-            .map(|(header, proof)| {
-                let (payload, vid_common) = proof
-                    .verify_with_vid_common(&header)
-                    .map_err(|err| self.verification_failure(err))?;
-                Ok((
-                    BlockQueryData::new(header.clone(), payload),
-                    VidCommonQueryData::new(header, vid_common),
-                ))
-            })
-            .collect()
+        let mut blocks = Vec::with_capacity(proofs.len());
+        for (header, proof) in headers.into_iter().zip(proofs) {
+            let total_weight = self.vid_total_weight(&header).await?;
+            let (payload, vid_common) = proof
+                .verify_with_vid_common(&header, total_weight)
+                .map_err(|err| self.verification_failure(err))?;
+            blocks.push((
+                BlockQueryData::new(header.clone(), payload),
+                VidCommonQueryData::new(header, vid_common),
+            ));
+        }
+        Ok(blocks)
     }
 
     /// Fetch and verify the blocks and VID common data for a set of height ranges.
@@ -833,20 +835,19 @@ where
             leaves.len(),
         );
 
-        leaves
-            .into_iter()
-            .zip(proofs)
-            .map(|(leaf, proof)| {
-                let header = leaf.header().clone();
-                let (payload, vid_common) = proof
-                    .verify_with_vid_common(&header)
-                    .map_err(|err| self.verification_failure(err))?;
-                Ok((
-                    BlockQueryData::new(header.clone(), payload),
-                    VidCommonQueryData::new(header, vid_common),
-                ))
-            })
-            .collect()
+        let mut blocks = Vec::with_capacity(proofs.len());
+        for (leaf, proof) in leaves.into_iter().zip(proofs) {
+            let header = leaf.header().clone();
+            let total_weight = self.vid_total_weight(&header).await?;
+            let (payload, vid_common) = proof
+                .verify_with_vid_common(&header, total_weight)
+                .map_err(|err| self.verification_failure(err))?;
+            blocks.push((
+                BlockQueryData::new(header.clone(), payload),
+                VidCommonQueryData::new(header, vid_common),
+            ));
+        }
+        Ok(blocks)
     }
 
     /// Fetch and verify the transactions in the given namespace of the requested block.
@@ -869,9 +870,11 @@ where
             .server
             .namespace_proof(header.height(), namespace)
             .await?;
-        let vid_total_weight = self.vid_total_weight(header).await?;
+        let total_weight = self
+            .namespace_vid_total_weight(header, std::iter::once(&proof))
+            .await?;
         proof
-            .verify(header, namespace, vid_total_weight)
+            .verify(header, namespace, total_weight)
             .map_err(|err| self.verification_failure(err))
     }
 
@@ -896,13 +899,16 @@ where
             headers.len(),
             proofs.len()
         );
-        let mut namespaces = Vec::with_capacity(headers.len());
+        let mut namespaces = Vec::with_capacity(proofs.len());
         for (proof, header) in proofs.into_iter().zip(&headers) {
-            let vid_total_weight = self.vid_total_weight(header).await?;
-            let transactions = proof
-                .verify(header, namespace, vid_total_weight)
-                .map_err(|err| self.verification_failure(err))?;
-            namespaces.push(transactions);
+            let total_weight = self
+                .namespace_vid_total_weight(header, std::iter::once(&proof))
+                .await?;
+            namespaces.push(
+                proof
+                    .verify(header, namespace, total_weight)
+                    .map_err(|err| self.verification_failure(err))?,
+            );
         }
         Ok(namespaces)
     }
@@ -931,32 +937,61 @@ where
             headers.len(),
             proofs.len()
         );
-        let mut blocks = Vec::with_capacity(headers.len());
+        let mut blocks = Vec::with_capacity(proofs.len());
         for (proofs, header) in proofs.into_iter().zip(&headers) {
-            let vid_total_weight = self.vid_total_weight(header).await?;
+            let total_weight = self
+                .namespace_vid_total_weight(header, proofs.values())
+                .await?;
             blocks.push(
                 proofs
                     .into_iter()
                     .map(|(namespace, proof)| {
-                        let transactions = proof
-                            .verify(header, namespace, vid_total_weight)
-                            .map_err(|err| self.verification_failure(err))?;
-                        Ok((namespace, transactions))
+                        Ok((
+                            namespace,
+                            proof
+                                .verify(header, namespace, total_weight)
+                                .map_err(|err| self.verification_failure(err))?,
+                        ))
                     })
-                    .collect::<Result<HashMap<_, _>>>()?,
+                    .collect::<Result<_>>()?,
             );
         }
         Ok(blocks)
     }
 
+    /// The VID total weight to check `proofs` of namespaces in the block of `header` against, or
+    /// [`None`] when every one of them claims its namespace is absent, so that verifying those
+    /// does not load a stake table.
+    async fn namespace_vid_total_weight<'a>(
+        &self,
+        header: &Header,
+        mut proofs: impl Iterator<Item = &'a NamespaceProof>,
+    ) -> Result<Option<usize>> {
+        if proofs.all(|proof| proof.contents().is_none()) {
+            return Ok(None);
+        }
+        Ok(Some(self.vid_total_weight(header).await?))
+    }
+
+    /// The VID total weight consensus used for the block of `header`, which the proofs for its
+    /// payload are checked against.
     async fn vid_total_weight(&self, header: &Header) -> Result<usize> {
-        let epoch = (header.version() >= EPOCH_VERSION)
-            .then(|| EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height)));
-        let stake_table = match epoch {
-            Some(epoch) => self.quorum_for_epoch(epoch).await?,
-            None => Arc::clone(&self.genesis_stake_table),
-        };
-        Ok(vid_total_weight_of_stakes(stake_table.stakes(), epoch))
+        // Consensus commits the genesis block with a fixed weight, whatever its stake table.
+        if header.height() == 0 {
+            return Ok(GENESIS_VID_NUM_STORAGE_NODES);
+        }
+        if header.version() < EPOCH_VERSION {
+            return Ok(vid_total_weight_of_stakes(
+                self.genesis_stake_table.stakes(),
+                None,
+            ));
+        }
+        let epoch = EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height));
+        let stake_table = self.quorum_for_epoch(epoch).await?;
+        Ok(vid_total_weight_of_stakes(
+            stake_table.stakes(),
+            Some(epoch),
+        ))
     }
 
     /// Fetch and verify the stake table for the requested epoch.
@@ -1354,6 +1389,7 @@ mod test {
         simple_vote::{QuorumData2, VersionedVoteData},
         stake_table::supermajority_threshold,
         traits::signature_key::{SchemeId, SignatureKey, StateSignatureKey},
+        utils::epoch_from_block_number,
         vid::avidm::init_avidm_param,
         vote::Certificate as _,
         x25519,
@@ -1361,8 +1397,8 @@ mod test {
     use itertools::izip;
     use pretty_assertions::assert_eq;
     use versions::{
-        CANONICAL_STAKE_TABLE_ORDER_VERSION, DRB_AND_HEADER_UPGRADE_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        CANONICAL_STAKE_TABLE_ORDER_VERSION, DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION,
+        NEW_PROTOCOL_VERSION, Upgrade,
     };
 
     use super::*;
@@ -1389,7 +1425,9 @@ mod test {
 
         let vid_total_weight = lc.vid_total_weight(&header).await.unwrap();
         let common = VidCommon::V1(init_avidm_param(vid_total_weight).unwrap());
-        PayloadProof::new(payload, common).verify(&header).unwrap();
+        PayloadProof::new(payload, common)
+            .verify(&header, vid_total_weight)
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2529,6 +2567,20 @@ mod test {
             db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
         assert_eq!(cached_epoch, epoch);
         assert_eq!(cached_version, DRB_AND_HEADER_UPGRADE_VERSION);
+    }
+
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_genesis_payload() {
+        let client = TestClient::default();
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+
+        let res = lc.fetch_payload(BlockId::Number(0)).await.unwrap();
+        assert_eq!(res.data(), &client.payload(0).await);
     }
 
     #[tokio::test]

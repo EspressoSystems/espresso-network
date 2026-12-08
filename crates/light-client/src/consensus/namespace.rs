@@ -1,9 +1,9 @@
-use std::borrow::Cow;
-
 use anyhow::{Context, Result, bail, ensure};
 use espresso_types::{Header, NamespaceId, NsProof, Transaction};
-use hotshot_types::{data::VidCommon, vid::avidm::init_avidm_param};
+use hotshot_types::data::VidCommon;
 use serde::{Deserialize, Serialize};
+
+use super::payload::check_vid_param;
 
 /// Information required to verify a payload.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -46,18 +46,16 @@ impl NamespaceProof {
 
     /// Verify a [`NamespaceProof`].
     ///
-    /// If the data in this proof matches the expected `header` and belongs to `namespace`, the list
-    /// of transactions from the namespace is returned.
-    ///
-    /// `vid_total_weight` is the total VID weight consensus dispersed the block with, which
-    /// [`vid_total_weight_of_stakes`](hotshot_types::data::vid_disperse::vid_total_weight_of_stakes)
-    /// computes from the block's stake table. A bad-encoding proof is verified under the VID
-    /// parameter this weight fixes, not under the one the proof came with.
+    /// `total_weight` is the VID total weight of the stake table the block was dispersed with,
+    /// which the light client derives itself rather than taking from the proof. A trivial proof
+    /// needs none, and any other proof is rejected without one. If the data in this proof matches
+    /// the expected `header` and belongs to `namespace`, the list of transactions from the
+    /// namespace is returned.
     pub fn verify(
         &self,
         header: &Header,
         namespace: NamespaceId,
-        vid_total_weight: usize,
+        total_weight: Option<usize>,
     ) -> Result<Vec<Transaction>> {
         let Some(proof) = &self.proof else {
             // A trivial proof is a claim that the requested namespace is not present in the
@@ -71,17 +69,16 @@ impl NamespaceProof {
             return Ok(vec![]);
         };
 
-        // Nothing binds the V1 VID parameter to the commitment, and under a smaller recovery
-        // threshold than consensus used any honest share passes as a bad-encoding proof.
-        let common = match &proof.proof {
-            NsProof::V1IncorrectEncoding(_) => {
-                Cow::Owned(VidCommon::V1(init_avidm_param(vid_total_weight)?))
-            },
-            NsProof::V0(_) | NsProof::V1(_) | NsProof::V2(_) => Cow::Borrowed(&proof.common),
-        };
+        let total_weight =
+            total_weight.context("no VID total weight to check the proof's common against")?;
+        check_vid_param(&proof.common, total_weight)?;
         let (txs, ns) = proof
             .proof
-            .verify(header.ns_table(), &header.payload_commitment(), &common)
+            .verify(
+                header.ns_table(),
+                &header.payload_commitment(),
+                &proof.common,
+            )
             .context("invalid namespace proof")?;
         ensure!(
             ns == namespace,
@@ -93,12 +90,15 @@ impl NamespaceProof {
 
 #[cfg(test)]
 mod test {
-    use espresso_types::{Leaf2, NodeState, NsIndex, v0_3::AvidMIncorrectEncodingNsProof};
+    use espresso_types::{
+        Leaf2, NodeState, NsIndex,
+        v0_3::{AvidMIncorrectEncodingNsProof, AvidMNsProof},
+    };
     use hotshot_query_service_types::availability::TransactionIndex;
     use hotshot_types::{
         data::{VidCommitment, ns_table::parse_ns_table},
-        traits::block_contents::{EncodeBytes, GENESIS_VID_NUM_STORAGE_NODES},
-        vid::avidm::{AvidMScheme, init_avidm_param},
+        traits::block_contents::EncodeBytes,
+        vid::avidm::{AvidMParam, AvidMScheme, init_avidm_param},
     };
     use versions::FEE_VERSION;
 
@@ -119,19 +119,19 @@ mod test {
                 position: 0,
             })
             .unwrap();
-        let vid_total_weight = client.vid_total_weight(1).await;
+        let total_weight = client.vid_total_weight(1).await;
         let proof =
             NamespaceProof::new(NsProof::new(&payload, &0.into(), &common).unwrap(), common);
         assert_eq!(
             proof
-                .verify(leaf.header(), tx.namespace(), vid_total_weight)
+                .verify(leaf.header(), tx.namespace(), Some(total_weight))
                 .unwrap(),
             vec![tx.clone()]
         );
 
         // Check that a trivial proof is not accepted for a non-trivial namespace.
         let err = NamespaceProof::not_present()
-            .verify(leaf.header(), tx.namespace(), vid_total_weight)
+            .verify(leaf.header(), tx.namespace(), Some(total_weight))
             .unwrap_err();
         assert!(
             err.to_string()
@@ -148,11 +148,7 @@ mod test {
 
         assert_eq!(
             proof
-                .verify(
-                    leaf.block_header(),
-                    0u64.into(),
-                    GENESIS_VID_NUM_STORAGE_NODES
-                )
+                .verify(leaf.block_header(), 0u64.into(), None)
                 .unwrap(),
             vec![]
         );
@@ -177,17 +173,78 @@ mod test {
         );
 
         let leaf2 = client.leaf(2).await;
+        let total_weight = client.vid_total_weight(2).await;
         let err = proof
-            .verify(
-                leaf2.header(),
-                tx.namespace(),
-                client.vid_total_weight(2).await,
-            )
+            .verify(leaf2.header(), tx.namespace(), Some(total_weight))
             .unwrap_err();
         assert!(
             err.to_string().contains("invalid namespace proof"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_namespace_proof_invalid_wrong_namespace() {
+        let client = TestClient::default();
+        let leaf = client.leaf(1).await;
+        let payload = client.payload(1).await;
+        let common = client.vid_common(1).await;
+
+        let tx = payload
+            .transaction(&TransactionIndex {
+                ns_index: 0.into(),
+                position: 0,
+            })
+            .unwrap();
+        let proof =
+            NamespaceProof::new(NsProof::new(&payload, &0.into(), &common).unwrap(), common);
+        let err = proof
+            .verify(
+                leaf.header(),
+                NamespaceId::from(u64::from(tx.namespace()) + 1),
+                Some(client.vid_total_weight(1).await),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("proof is for wrong namespace"),
+            "{err:#}"
+        );
+    }
+
+    /// The commitment does not bind the VID parameters a provider sends along with a proof, so
+    /// they are checked against the stake table before they drive any computation.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_namespace_proof_rejects_forged_vid_param() {
+        let client = TestClient::default();
+        let leaf = client.leaf(1).await;
+        let payload = client.payload(1).await;
+        let common = client.vid_common(1).await;
+
+        let tx = payload
+            .transaction(&TransactionIndex {
+                ns_index: 0.into(),
+                position: 0,
+            })
+            .unwrap();
+        let ns_proof = NsProof::new(&payload, &0.into(), &common).unwrap();
+        let VidCommon::V1(param) = common else {
+            panic!("the test client serves AvidM commons");
+        };
+        let forged = VidCommon::V1(AvidMParam {
+            recovery_threshold: 0,
+            ..param
+        });
+
+        let err = NamespaceProof::new(ns_proof, forged)
+            .verify(
+                leaf.header(),
+                tx.namespace(),
+                Some(client.vid_total_weight(1).await),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("stake table"), "{err:#}");
     }
 
     /// Nothing binds the V1 VID parameter to the commitment, so a server can pick one with
@@ -227,38 +284,64 @@ mod test {
         let proof = NamespaceProof::new(NsProof::V1IncorrectEncoding(proof), VidCommon::V1(forged));
 
         proof
-            .verify(&header, namespace, param.total_weights)
+            .verify(&header, namespace, Some(param.total_weights))
             .unwrap_err();
         // the weight is the only thing standing in the way
-        assert_eq!(proof.verify(&header, namespace, 1).unwrap(), vec![]);
+        assert_eq!(proof.verify(&header, namespace, Some(1)).unwrap(), vec![]);
     }
 
+    /// Over the same evaluation points, a polynomial of degree below the recovery threshold `k`
+    /// also has degree below any `k' > k`. So under a param with a larger threshold, a namespace
+    /// payload with zeros spliced in after every `k`-element chunk has the same codewords and
+    /// the same commitment as the real one.
     #[tokio::test]
     #[test_log::test]
-    async fn test_namespace_proof_invalid_wrong_namespace() {
-        let client = TestClient::default();
-        let leaf = client.leaf(1).await;
-        let payload = client.payload(1).await;
-        let common = client.vid_common(1).await;
+    async fn test_namespace_proof_rejects_spliced_payload_under_forged_param() {
+        // Payload bytes AvidM packs into each BN254 field element.
+        const ELEM_BYTES: usize = 31;
 
-        let tx = payload
-            .transaction(&TransactionIndex {
-                ns_index: 0.into(),
-                position: 0,
-            })
-            .unwrap();
-        let proof =
-            NamespaceProof::new(NsProof::new(&payload, &0.into(), &common).unwrap(), common);
+        let client = TestClient::default();
+        let height = 1;
+        let namespace = NamespaceId::from(1u32);
+        let tx = Transaction::new(namespace, vec![7; 20_000]);
+        client.add_block(height, vec![tx.clone()]).await;
+        let header = client.leaf(height).await.header().clone();
+        let payload = client.payload(height).await;
+        let common = client.vid_common(height as u64).await;
+        let VidCommon::V1(param) = &common else {
+            panic!("test harness builds V1 blocks");
+        };
+        let Some(NsProof::V1(AvidMNsProof(mut inner))) =
+            NsProof::new(&payload, &NsIndex::from(0), &common)
+        else {
+            panic!("a V1 block has a V1 proof");
+        };
+
+        let chunk = param.recovery_threshold * ELEM_BYTES;
+        assert!(inner.ns_payload.len() > chunk);
+        let forged = AvidMParam::new(2 * param.recovery_threshold, param.total_weights).unwrap();
+        let mut padded = inner.ns_payload.clone();
+        padded.push(1);
+        padded.resize(padded.len().next_multiple_of(chunk), 0);
+        let mut spliced = Vec::with_capacity(2 * padded.len());
+        for piece in padded.chunks(chunk) {
+            spliced.extend_from_slice(piece);
+            spliced.resize(spliced.len() + chunk, 0);
+        }
+        let end = spliced.iter().rposition(|byte| *byte == 1).unwrap();
+        spliced.truncate(end);
+        inner.ns_payload = spliced;
+        let proof = NamespaceProof::new(NsProof::V1(AvidMNsProof(inner)), VidCommon::V1(forged));
+
+        let (contents, common) = proof.contents().unwrap();
+        let (txs, _) = contents
+            .verify(header.ns_table(), &header.payload_commitment(), common)
+            .expect("the spliced payload matches the commitment under the forged param");
+        assert_ne!(txs, vec![tx]);
+
         let err = proof
-            .verify(
-                leaf.header(),
-                NamespaceId::from(u64::from(tx.namespace()) + 1),
-                client.vid_total_weight(1).await,
-            )
+            .verify(&header, namespace, Some(param.total_weights))
             .unwrap_err();
-        assert!(
-            err.to_string().contains("proof is for wrong namespace"),
-            "{err:#}"
-        );
+        assert!(err.to_string().contains("stake table"), "{err:#}");
     }
 }

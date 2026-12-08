@@ -49,61 +49,94 @@ impl PayloadProof {
 
     /// Verify a [`PayloadProof`].
     ///
-    /// If the data in this proof matches the expected `header`, the full payload data is returned.
-    pub fn verify(self, header: &Header) -> Result<Payload> {
-        Ok(self.verify_with_vid_common(header)?.0)
+    /// `total_weight` is the VID total weight of the stake table the block was dispersed with,
+    /// which the light client derives itself rather than taking from the proof. If the data in
+    /// this proof matches the expected `header`, the full payload data is returned.
+    pub fn verify(self, header: &Header, total_weight: usize) -> Result<Payload> {
+        Ok(self.verify_with_vid_common(header, total_weight)?.0)
     }
 
     /// Verify a [`PayloadProof`] and get the corresponding [`VidCommon`].
     ///
-    /// If the data in this proof matches the expected `header`, the full payload data is returned.
-    pub fn verify_with_vid_common(self, header: &Header) -> Result<(Payload, VidCommon)> {
+    /// Takes the same arguments as [`verify`](Self::verify). If the data in this proof matches
+    /// the expected `header`, the full payload data is returned.
+    pub fn verify_with_vid_common(
+        self,
+        header: &Header,
+        total_weight: usize,
+    ) -> Result<(Payload, VidCommon)> {
         ensure!(
             self.payload.ns_table() == header.ns_table(),
             "namespace table of payload does not match namespace table in header"
         );
-        let commit = match &self.vid_common {
+        check_vid_param(&self.vid_common, total_weight)?;
+        let (commit, vid_common) = match self.vid_common {
             VidCommon::V0(common) => {
-                advz_scheme(ADVZScheme::get_num_storage_nodes(common) as usize)
+                let commit = advz_scheme(ADVZScheme::get_num_storage_nodes(&common) as usize)
                     .commit_only(self.payload.encode())
                     .map(VidCommitment::V0)
-                    .context("computing ADVZ commitment")?
+                    .context("computing ADVZ commitment")?;
+                (commit, VidCommon::V0(common))
             },
             VidCommon::V1(avidm) => {
-                let param = init_avidm_param(avidm.total_weights)?;
                 let bytes = self.payload.encode();
-                AvidMScheme::commit(
-                    &param,
+                let commit = AvidMScheme::commit(
+                    &avidm,
                     &bytes,
                     parse_ns_table(bytes.len(), &header.ns_table().encode()),
                 )
                 .map(VidCommitment::V1)
-                .map_err(|err| anyhow!("computing AvidM commitment: {err:#}"))?
+                .map_err(|err| anyhow!("computing AvidM commitment: {err:#}"))?;
+                (commit, VidCommon::V1(avidm))
             },
+            // The commitment does not bind the namespace lengths a V2 common carries, so return
+            // the common computed from the verified payload rather than the provider's.
             VidCommon::V2(avidm_gf2) => {
-                let param = init_avidm_gf2_param(avidm_gf2.param.total_weights)?;
                 let bytes = self.payload.encode();
-                AvidmGf2Scheme::commit(
-                    &param,
+                let (commit, common) = AvidmGf2Scheme::commit(
+                    &avidm_gf2.param,
                     &bytes,
                     parse_ns_table(bytes.len(), &header.ns_table().encode()),
                 )
-                .map(|(comm, _)| VidCommitment::V2(comm))
-                .map_err(|err| anyhow!("computing AvidM commitment: {err:#}"))?
+                .map_err(|err| anyhow!("computing AvidM commitment: {err:#}"))?;
+                (VidCommitment::V2(commit), VidCommon::V2(common))
             },
         };
         ensure!(
             commit == header.payload_commitment(),
             "commitment of payload does not match commitment in header"
         );
-        Ok((self.payload, self.vid_common))
+        ensure!(
+            vid_common.is_consistent(&commit),
+            "VID common does not match the payload commitment"
+        );
+        Ok((self.payload, vid_common))
     }
+}
+
+/// Check that `common` carries the VID parameters consensus derived from a stake table of
+/// `total_weight`.
+///
+/// The commitment binds the payload but not these parameters, so a provider could otherwise pick
+/// ones that make recomputing the commitment arbitrarily expensive, or that the scheme cannot
+/// encode with at all.
+pub(crate) fn check_vid_param(common: &VidCommon, total_weight: usize) -> Result<()> {
+    let matches = match common {
+        VidCommon::V0(common) => ADVZScheme::get_num_storage_nodes(common) as usize == total_weight,
+        VidCommon::V1(param) => *param == init_avidm_param(total_weight)?,
+        VidCommon::V2(common) => common.param == init_avidm_gf2_param(total_weight)?,
+    };
+    ensure!(
+        matches,
+        "VID common does not match the stake table, whose total weight is {total_weight}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use espresso_types::{NamespaceId, NodeState, Transaction};
-    use hotshot_types::traits::block_contents::BlockPayload;
+    use hotshot_types::{traits::block_contents::BlockPayload, vid::avidm::AvidMParam};
 
     use super::*;
     use crate::testing::TestClient;
@@ -125,9 +158,10 @@ mod tests {
         let header = client.leaf(1).await.header().clone();
         let payload = client.payload(1).await;
         let vid_common = client.vid_common(1).await;
+        let total_weight = client.vid_total_weight(1).await;
 
         let verified = PayloadProof::new(payload.clone(), vid_common.clone())
-            .verify(&header)
+            .verify(&header, total_weight)
             .unwrap();
         assert_eq!(verified.ns_table(), header.ns_table());
 
@@ -142,8 +176,54 @@ mod tests {
         let forged = Payload::from_bytes(payload.raw_payload(), other.ns_table());
 
         let err = PayloadProof::new(forged, vid_common)
-            .verify(&header)
+            .verify(&header, total_weight)
             .unwrap_err();
         assert!(err.to_string().contains("namespace table"), "{err:#}");
+    }
+
+    /// The commitment does not bind the VID parameters a provider sends along with a payload, so
+    /// they are checked against the stake table before they drive any computation.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_verify_rejects_forged_vid_param() {
+        let client = TestClient::default();
+        let header = client.leaf(1).await.header().clone();
+        let payload = client.payload(1).await;
+        let VidCommon::V1(param) = client.vid_common(1).await else {
+            panic!("the test client serves AvidM commons");
+        };
+        let forged = VidCommon::V1(AvidMParam {
+            total_weights: usize::MAX,
+            ..param
+        });
+
+        let err = PayloadProof::new(payload, forged)
+            .verify(&header, client.vid_total_weight(1).await)
+            .unwrap_err();
+        assert!(err.to_string().contains("stake table"), "{err:#}");
+    }
+
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_verify_returns_v2_common_computed_from_payload() {
+        let client = TestClient::default();
+        let mut header = client.leaf(1).await.header().clone();
+        let payload = client.payload(1).await;
+        let total_weight = client.vid_total_weight(1).await;
+        let bytes = payload.encode();
+        let (commit, common) = AvidmGf2Scheme::commit(
+            &init_avidm_gf2_param(total_weight).unwrap(),
+            &bytes,
+            parse_ns_table(bytes.len(), &header.ns_table().encode()),
+        )
+        .unwrap();
+        *header.payload_commitment_mut() = VidCommitment::V2(commit);
+
+        let mut forged = common.clone();
+        forged.ns_lens.push(1);
+        let (_, verified) = PayloadProof::new(payload, VidCommon::V2(forged))
+            .verify_with_vid_common(&header, total_weight)
+            .unwrap();
+        assert_eq!(verified, VidCommon::V2(common));
     }
 }
