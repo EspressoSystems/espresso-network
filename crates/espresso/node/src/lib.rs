@@ -817,6 +817,7 @@ pub mod testing {
     use std::{
         cmp::max,
         collections::{BTreeMap, HashMap, HashSet},
+        marker::PhantomData,
         net::Ipv4Addr,
         time::Duration,
     };
@@ -859,18 +860,23 @@ pub mod testing {
     use hotshot_types::{
         HotShotConfig, PeerConfig, PeerConnectInfo,
         consensus_signature::ConsensusPrivKey,
-        data::EpochNumber,
+        data::{EpochNumber, VidDisperseShare},
         event::LeafInfo,
         light_client::StateKeyPair,
+        message::Proposal,
         new_protocol::CoordinatorEvent,
+        simple_vote::HasEpoch,
         traits::{
-            BlockPayload, EncodeBytes, block_contents::BlockHeader,
-            signature_key::BuilderSignatureKey,
+            BlockPayload, EncodeBytes,
+            block_contents::BlockHeader,
+            signature_key::{BuilderSignatureKey, SchemeId},
         },
         utils::epoch_from_block_number,
+        vote::HasViewNumber,
     };
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha20Rng;
+    use serde::de::DeserializeOwned;
     use staking_cli::demo::{DelegationConfig, StakingKeySet, StakingTransactions};
     use test_utils::reserve_tcp_port;
     use tokio::time::timeout;
@@ -1811,6 +1817,28 @@ pub mod testing {
             last_seen = Some((leaf.height(), epoch));
         }
         panic!("event stream ended before target epoch {target_epoch}, last decide: {last_seen:?}");
+    }
+
+    /// Sign a VID share with BLS over its payload commitment, as a node does
+    /// in an epoch whose stake table holds BLS keys.
+    ///
+    /// Nodes sign shares through a `Signer`, which picks the scheme of the
+    /// share's epoch. This helper is for tests that store shares directly.
+    pub fn bls_signed_vid_share<S>(
+        share: S,
+        private_key: &ConsensusPrivKey,
+    ) -> Proposal<SeqTypes, S>
+    where
+        S: Clone + Into<VidDisperseShare<SeqTypes>> + HasViewNumber + HasEpoch + DeserializeOwned,
+    {
+        let signed: VidDisperseShare<SeqTypes> = share.clone().into();
+        let signature = PubKey::sign(private_key, signed.payload_commitment_ref(), SchemeId::Bls)
+            .expect("BLS signing succeeds");
+        Proposal {
+            data: share,
+            signature,
+            _pd: PhantomData,
+        }
     }
 }
 

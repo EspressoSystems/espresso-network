@@ -37,7 +37,7 @@ use crate::{
         BlockPayload,
         block_contents::EncodeBytes,
         node_implementation::NodeType,
-        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
+        signature_key::{SignatureKey, StakeTableEntryType},
     },
     vid::{
         advz::{ADVZCommitment, ADVZCommon, ADVZScheme, ADVZShare, advz_scheme},
@@ -96,26 +96,6 @@ impl<TYPES: NodeType> HasViewNumber for ADVZDisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> ADVZDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
-    /// epoch whose stake table holds keys of another scheme must be signed
-    /// through a [`Signer`](crate::signer::Signer) instead.
-    pub fn to_proposal(
-        self,
-        private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Option<Proposal<TYPES, Self>> {
-        let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
-        else {
-            tracing::error!("VID: failed to sign dispersal share payload");
-            return None;
-        };
-        Some(Proposal {
-            signature,
-            _pd: PhantomData,
-            data: self,
-        })
-    }
-
     /// Check if vid common is consistent with the commitment.
     pub fn is_consistent(&self) -> bool {
         ADVZScheme::is_consistent(&self.payload_commitment, &self.common).is_ok()
@@ -242,26 +222,6 @@ impl<TYPES: NodeType> HasViewNumber for AvidMDisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> AvidMDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
-    /// epoch whose stake table holds keys of another scheme must be signed
-    /// through a [`Signer`](crate::signer::Signer) instead.
-    pub fn to_proposal(
-        self,
-        private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Option<Proposal<TYPES, Self>> {
-        let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
-        else {
-            tracing::error!("VID: failed to sign dispersal share payload");
-            return None;
-        };
-        Some(Proposal {
-            signature,
-            _pd: PhantomData,
-            data: self,
-        })
-    }
-
     /// Returns the payload length in bytes.
     pub fn payload_byte_len(&self) -> u32 {
         self.share.payload_byte_len() as u32
@@ -519,25 +479,6 @@ impl<TYPES: NodeType> HasViewNumber for AvidmGf2DisperseShare<TYPES> {
 }
 
 impl<TYPES: NodeType> AvidmGf2DisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
-    /// epoch whose stake table holds keys of another scheme must be signed
-    /// through a [`Signer`](crate::signer::Signer) instead.
-    pub fn to_proposal(
-        self,
-        private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Option<Proposal<TYPES, Self>> {
-        let Ok(signature) =
-            TYPES::SignatureKey::sign(private_key, self.payload_commitment.as_ref(), SchemeId::Bls)
-        else {
-            tracing::error!("VID: failed to sign dispersal share payload");
-            return None;
-        };
-        Some(Proposal {
-            signature,
-            _pd: PhantomData,
-            data: self,
-        })
-    }
     /// Returns the payload length in bytes.
     pub fn payload_byte_len(&self) -> u32 {
         self.common.payload_byte_len() as u32

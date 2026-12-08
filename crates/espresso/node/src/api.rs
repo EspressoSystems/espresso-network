@@ -3024,7 +3024,7 @@ mod api_tests {
     use super::{update::ApiEventConsumer, *};
     use crate::{
         persistence::sql::DECIDE_GAP_FILL_HORIZON,
-        testing::{TestConfigBuilder, wait_for_decide_on_handle},
+        testing::{TestConfigBuilder, bls_signed_vid_share, wait_for_decide_on_handle},
     };
 
     #[rstest_reuse::template]
@@ -3327,7 +3327,7 @@ mod api_tests {
             .into();
 
             persistence
-                .append_vid(&share.to_proposal(&privkey).unwrap())
+                .append_vid(&bls_signed_vid_share(share, &privkey))
                 .await
                 .unwrap();
 
