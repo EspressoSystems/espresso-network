@@ -16,6 +16,7 @@ mod key_switch;
 mod liveness;
 mod message_epoch;
 mod node_key_sites;
+mod peer_map_bls_entry;
 mod proposal;
 mod random;
 mod restarts;
