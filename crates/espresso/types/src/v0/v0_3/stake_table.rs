@@ -97,7 +97,6 @@ mod registered_validator_rlp {
     use alloy::primitives::FixedBytes;
     use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
     use anyhow::Context;
-    use hotshot_contract_adapter::stake_table::SLH_DSA_KEY_LENGTH;
 
     use super::*;
 
@@ -120,7 +119,7 @@ mod registered_validator_rlp {
         x25519_key: Option<Vec<u8>>,
         p2p_addr: Option<Vec<u8>>,
         // An RLP string of the 32 bytes L1 stores; decoding rejects any other length.
-        slh_dsa_key: Option<FixedBytes<SLH_DSA_KEY_LENGTH>>,
+        slh_dsa_key: Option<FixedBytes<32>>,
     }
 
     impl<KEY: SignatureKey> TryFrom<&RegisteredValidator<KEY>> for RegisteredValidatorRlp {
@@ -162,9 +161,7 @@ mod registered_validator_rlp {
                     Some(addr) => Some(bincode::serialize(addr).context("serializing p2p2_addr")?),
                     None => None,
                 },
-                slh_dsa_key: v
-                    .slh_dsa_key
-                    .map(|key| FixedBytes(<[u8; SLH_DSA_KEY_LENGTH]>::from(key))),
+                slh_dsa_key: v.slh_dsa_key.map(|key| FixedBytes(<[u8; 32]>::from(key))),
             })
         }
     }
