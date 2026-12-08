@@ -31,10 +31,11 @@ use espresso_types::{
 use hotshot_contract_adapter::light_client::derive_signed_state_digest;
 use hotshot_example_types::{node_types::TEST_VERSIONS, storage_types::TestStorage};
 use hotshot_new_protocol::message::{
-    BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, DedupManifest,
-    EpochChangeMessage, Message as NewProtocolMessage, MessageType, ProposalFetchMessage,
-    ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutVoteMessage,
-    TimeoutVoteMessage3, TransactionMessage, Unchecked, Validated, Vote1,
+    BlockMessage, CatchupEvidence, Certificate1, Certificate2, CertificateId, ConsensusMessage,
+    DedupManifest, EpochChangeMessage, Message as NewProtocolMessage, MessageType,
+    ProposalFetchMessage, ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage,
+    RequestedCertificate, TimeoutVoteMessage, TimeoutVoteMessage3, TransactionMessage, Unchecked,
+    Validated, Vote1,
     fetch::{Request, Response},
     payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
 };
@@ -701,6 +702,14 @@ async fn reference_new_protocol_messages(
         }],
     };
 
+    // Appended after every other message, so the entries before them keep their positions.
+    let certificate_pull_messages = [
+        ConsensusMessage::CertificateNotice(CertificateId::of_cert1(&cert1)),
+        ConsensusMessage::CertificateRequest(CertificateId::of_cert2(&cert2)),
+        ConsensusMessage::CertificateResponse(RequestedCertificate::Certificate1(cert1.clone())),
+        ConsensusMessage::CertificateResponse(RequestedCertificate::Certificate2(cert2.clone())),
+    ];
+
     let consensus_messages = vec![
         ConsensusMessage::Proposal(ProposalMessage::validated(signed_proposal.clone())),
         ConsensusMessage::Vote1(Vote1 {
@@ -791,7 +800,12 @@ async fn reference_new_protocol_messages(
             // External payloads bypass this envelope on the wire, so this entry pins only the
             // encoding of the variant itself.
             MessageType::External(vec![1, 2, 3]),
-        ]);
+        ])
+        .chain(
+            certificate_pull_messages
+                .into_iter()
+                .map(MessageType::Consensus),
+        );
 
     message_types
         .map(|message_type| NewProtocolMessage {
