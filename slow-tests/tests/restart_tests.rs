@@ -51,7 +51,7 @@ use hotshot_orchestrator::run_orchestrator;
 use hotshot_types::{
     PeerConfig, consensus_signature::ConsensusPrivKey, data::EpochNumber, event::LeafInfo,
     light_client::StateKeyPair, network::NetworkConfig, new_protocol::CoordinatorEvent,
-    simple_vote::HasEpoch, traits::signature_key::SignatureKey, x25519,
+    simple_vote::HasEpoch, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey, x25519,
 };
 use http_client::{Client, Url, error::ClientErr};
 use itertools::Itertools;
@@ -239,6 +239,7 @@ struct NodeParams {
     api_port: u16,
     cliquenet_port: u16,
     staking_key: PrivKey,
+    slh_dsa_key: SlhDsaPrivKey,
     state_key: StateKeyPair,
     x25519_key: x25519::Keypair,
     is_da: bool,
@@ -252,6 +253,7 @@ impl NodeParams {
             api_port: reserve_tcp_port()?,
             cliquenet_port: reserve_tcp_port()?,
             staking_key: PubKey::generated_from_seed_indexed([0; 32], i).1,
+            slh_dsa_key: SlhDsaPrivKey::generate()?,
             state_key: StateKeyPair::generate_from_seed_indexed([0; 32], i),
             x25519_key: x25519::Keypair::generated_from_seed_indexed([0; 32], i)?,
             is_da,
@@ -333,6 +335,8 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
                 .to_tagged_base64()
                 .expect("valid tagged-base64")
                 .to_string(),
+            "--private-slh-dsa-key",
+            &node.slh_dsa_key.to_tagged_base64().to_string(),
             "--private-x25519-key",
             &TaggedBase64::try_from(node.x25519_key.secret_key())
                 .expect("valid key")

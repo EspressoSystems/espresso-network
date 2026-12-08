@@ -38,7 +38,6 @@ use super::{
 use crate::{
     BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT, FeeAccount, FeeAmount,
     FeeInfo, FeeMerkleTree, Header, Leaf2, NsTableValidationError, PayloadByteLen, SeqTypes,
-    UpgradeType,
     traits::StateCatchup,
     v0::{
         impls::{StakeTableHash, distribute_block_reward},
@@ -1194,16 +1193,9 @@ impl ValidatedState {
             return;
         };
 
-        let cf = match upgrade.upgrade_type {
-            UpgradeType::Fee { chain_config } => chain_config,
-            UpgradeType::Epoch { chain_config } => chain_config,
-            UpgradeType::DrbAndHeader { chain_config } => chain_config,
-            UpgradeType::NewProtocol { chain_config } => chain_config,
-            UpgradeType::EpochReward { chain_config } => chain_config,
-            UpgradeType::LargeBlock { chain_config } => chain_config,
-        };
-
-        self.chain_config = cf.into();
+        if let Some(chain_config) = upgrade.upgrade_type.chain_config() {
+            self.chain_config = chain_config.into();
+        }
     }
 
     /// Retrieves the `ChainConfig`.
@@ -1352,6 +1344,15 @@ impl HotShotState<SeqTypes> for ValidatedState {
         }
         #[cfg(feature = "node")]
         {
+            // The root header's version determines which key scheme a later committee uses.
+            let header_version = proposed_header.version();
+            if version.max(header_version) >= versions::SLH_DSA_VERSION && header_version != version
+            {
+                return Err(BlockError::InvalidBlockHeader(format!(
+                    "header version {header_version} differs from consensus version {version}"
+                )));
+            }
+
             // Preferably we would do all validation that does not require catchup first, but this
             // would require some refactoring of the header validation code that is out of scope for
             // now. Record the time when validation started to later use it to validate the
@@ -1699,6 +1700,12 @@ mod test {
                     timestamp_millis,
                     ..parent.clone()
                 }),
+                Header::V8(parent) => Header::V8(v0_7::Header {
+                    height: parent.height + 1,
+                    timestamp,
+                    timestamp_millis,
+                    ..parent.clone()
+                }),
             }
         }
         /// Replaces builder signature w/ invalid one.
@@ -1741,6 +1748,11 @@ mod test {
                     ..header.clone()
                 }),
                 Header::V7(header) => Header::V7(v0_7::Header {
+                    fee_info,
+                    builder_signature: Some(sig),
+                    ..header.clone()
+                }),
+                Header::V8(header) => Header::V8(v0_7::Header {
                     fee_info,
                     builder_signature: Some(sig),
                     ..header.clone()
@@ -1795,6 +1807,11 @@ mod test {
                     ..parent.clone()
                 }),
                 Header::V7(parent) => Header::V7(v0_7::Header {
+                    fee_info,
+                    builder_signature,
+                    ..parent.clone()
+                }),
+                Header::V8(parent) => Header::V8(v0_7::Header {
                     fee_info,
                     builder_signature,
                     ..parent.clone()
@@ -2469,6 +2486,11 @@ mod test {
                 fee_info: FeeInfo::new(account, data),
                 ..header
             }),
+            Header::V8(header) => Header::V8(v0_7::Header {
+                builder_signature: Some(sig),
+                fee_info: FeeInfo::new(account, data),
+                ..header
+            }),
         };
 
         let version = header.version();
@@ -2592,6 +2614,30 @@ mod test {
         .unwrap();
     }
 
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn signing_upgrade_binds_the_header_to_the_view_version() {
+        let instance = NodeState::mock_v2();
+        let state = &instance.genesis_state;
+        let parent: Leaf2 = Leaf::genesis(state, &instance, MOCK_UPGRADE.base)
+            .await
+            .into();
+        let v7: Header =
+            serde_json::from_slice(include_bytes!("../../../../../../data/v7/header.json"))
+                .unwrap();
+        let v8: Header =
+            serde_json::from_slice(include_bytes!("../../../../../../data/v8/header.json"))
+                .unwrap();
+
+        for (header, expected) in [(v7, versions::SLH_DSA_VERSION), (v8, v0_7::VERSION)] {
+            let err = state
+                .validate_and_apply_header(&instance, &parent, &header, Some(0), expected, 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BlockError::InvalidBlockHeader(ref reason)
+                if reason == &format!("header version {} differs from consensus version {expected}", header.version())));
+        }
+    }
+
     // Checks that slow catchup does not cause timestamp drift validation to fail.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_validate_and_apply_header_slow_catchup_succeeds() {
@@ -2648,6 +2694,32 @@ mod test {
             )
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn signing_upgrade_preserves_the_decided_chain_config() {
+        let upgrade = crate::Upgrade {
+            mode: UpgradeMode::View(ViewBasedUpgrade {
+                start_voting_view: None,
+                stop_voting_view: None,
+                start_proposing_view: 1,
+                stop_proposing_view: 10,
+            }),
+            upgrade_type: UpgradeType::SlhDsa {},
+        };
+        let instance = NodeState::mock()
+            .with_current_version(versions::version(0, 7))
+            .with_upgrades([(versions::SLH_DSA_VERSION, upgrade)].into());
+        let decided = ChainConfig {
+            max_block_size: 1_234_567.into(),
+            ..instance.chain_config
+        };
+        let mut state = ValidatedState {
+            chain_config: decided.into(),
+            ..Default::default()
+        };
+        state.apply_upgrade(&instance, versions::SLH_DSA_VERSION);
+        assert_eq!(state.chain_config, decided.into());
     }
 
     #[test]

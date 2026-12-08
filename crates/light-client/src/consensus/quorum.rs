@@ -34,10 +34,11 @@ pub trait Quorum: Sync {
                 (0, 5) => self.verify_static::<StaticVersion<0, 5>>(cert).await,
                 (0, 6) => self.verify_static::<StaticVersion<0, 6>>(cert).await,
                 (0, 7) => self.verify_static::<StaticVersion<0, 7>>(cert).await,
+                (0, 8) => self.verify_static::<StaticVersion<0, 8>>(cert).await,
                 _ => {
                     const {
                         assert!(MAX_SUPPORTED_VERSION.major == 0);
-                        assert!(MAX_SUPPORTED_VERSION.minor == 7);
+                        assert!(MAX_SUPPORTED_VERSION.minor == 8);
                     }
                     bail!("unsupported version {version}");
                 },
@@ -66,10 +67,11 @@ pub trait Quorum: Sync {
                 (0, 5) => self.verify_cert2_static::<StaticVersion<0, 5>>(cert2).await,
                 (0, 6) => self.verify_cert2_static::<StaticVersion<0, 6>>(cert2).await,
                 (0, 7) => self.verify_cert2_static::<StaticVersion<0, 7>>(cert2).await,
+                (0, 8) => self.verify_cert2_static::<StaticVersion<0, 8>>(cert2).await,
                 _ => {
                     const {
                         assert!(MAX_SUPPORTED_VERSION.major == 0);
-                        assert!(MAX_SUPPORTED_VERSION.minor == 7);
+                        assert!(MAX_SUPPORTED_VERSION.minor == 8);
                     }
                     bail!("unsupported version {version}");
                 },
@@ -119,10 +121,14 @@ pub trait Quorum: Sync {
                     self.verify_next_epoch_static::<StaticVersion<0, 7>>(cert)
                         .await
                 },
+                (0, 8) => {
+                    self.verify_next_epoch_static::<StaticVersion<0, 8>>(cert)
+                        .await
+                },
                 _ => {
                     const {
                         assert!(MAX_SUPPORTED_VERSION.major == 0);
-                        assert!(MAX_SUPPORTED_VERSION.minor == 7);
+                        assert!(MAX_SUPPORTED_VERSION.minor == 8);
                     }
                     bail!("unsupported version {version}");
                 },
@@ -489,7 +495,7 @@ mod test {
         data::{EpochNumber, ViewNumber},
         simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2},
         simple_vote::{NextEpochQuorumData2, QuorumData2, VersionedVoteData, Vote2Data},
-        traits::signature_key::{SchemeId, SignatureKey},
+        traits::signature_key::SignatureKey,
         vote::Certificate as _,
     };
     use pretty_assertions::assert_eq;
@@ -704,7 +710,8 @@ mod test {
         let pp = PubKey::public_parameter(entries, supermajority_threshold(total));
         let sigs = keys
             .iter()
-            .map(|key| PubKey::sign(key, msg, SchemeId::Bls).unwrap())
+            .zip(entries)
+            .map(|(key, entry)| PubKey::sign(key, msg, entry.stake_key.scheme()).unwrap())
             .enumerate()
             .collect::<BTreeMap<_, _>>();
         PubKey::assemble(&pp, &sigs).unwrap()
@@ -724,6 +731,67 @@ mod test {
         .commit();
         let sig = boundary_signature(commit.as_ref(), quorum);
         QuorumCertificate2::create_signed_certificate(commit, data, sig, view)
+    }
+
+    #[tokio::test]
+    async fn signing_version_verifies_certificates_with_their_epoch_keys() {
+        use hotshot_types::slh_dsa::SlhDsaPrivKey;
+        use versions::SLH_DSA_VERSION;
+
+        let bls = boundary_quorum(0..1);
+        let secret = SlhDsaPrivKey::generate().unwrap();
+        let entry = StakeTableEntry {
+            stake_key: secret.public_key().into(),
+            stake_amount: U256::ONE,
+        };
+        let slh = (
+            vec![PrivKey::new(bls.0[0].bls().clone(), Some(secret))],
+            vec![entry],
+        );
+        let table = |keys: &QuorumKeys| Arc::new(StakeTable::from(keys.1.clone()));
+        let boundary = StakeTableQuorum::new((table(&bls), table(&slh)), BOUNDARY_EPOCH_HEIGHT);
+        let after = StakeTableQuorum::new((table(&slh), table(&slh)), BOUNDARY_EPOCH_HEIGHT);
+        let view = ViewNumber::new(21);
+        let epoch = EpochNumber::new(3);
+        let leaf_commit = Commitment::from_raw([42; 32]);
+        let data = QuorumData2 {
+            leaf_commit,
+            epoch: Some(epoch),
+            block_number: Some(21),
+        };
+        let qc = |keys| {
+            Certificate::non_epoch_change(boundary_signed_qc(data, view, keys, SLH_DSA_VERSION))
+        };
+
+        boundary.verify(&qc(&bls), SLH_DSA_VERSION).await.unwrap();
+        boundary
+            .verify_next_epoch(&qc(&slh), SLH_DSA_VERSION)
+            .await
+            .unwrap();
+        after.verify(&qc(&slh), SLH_DSA_VERSION).await.unwrap();
+        assert!(after.verify(&qc(&bls), SLH_DSA_VERSION).await.is_err());
+        assert!(after.verify(&qc(&slh), version(0, 9)).await.is_err());
+
+        let vote = Vote2Data {
+            leaf_commit,
+            epoch,
+            block_number: 21,
+        };
+        let lock = UpgradeLock::<SeqTypes>::new(Upgrade::trivial(SLH_DSA_VERSION));
+        let commit = VersionedVoteData::new_infallible(vote.clone(), view, &lock).commit();
+        let cert2 = Certificate2::<SeqTypes>::create_signed_certificate(
+            commit,
+            vote,
+            boundary_signature(commit.as_ref(), &slh),
+            view,
+        );
+        after.verify_cert2(&cert2, SLH_DSA_VERSION).await.unwrap();
+        assert!(
+            boundary
+                .verify_cert2(&cert2, SLH_DSA_VERSION)
+                .await
+                .is_err()
+        );
     }
 
     fn boundary_signed_next_epoch_qc(

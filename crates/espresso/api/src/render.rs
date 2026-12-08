@@ -137,6 +137,7 @@ impl From<&Header> for proto::HeaderResponse {
             Header::V5(_) => Shape::V5(header_v5(header)),
             Header::V6(_) => Shape::V6(header_v5(header)),
             Header::V7(_) => Shape::V7(header_v5(header)),
+            Header::V8(_) => Shape::V8(header_v5(header)),
         };
         proto::HeaderResponse {
             header: Some(shape),

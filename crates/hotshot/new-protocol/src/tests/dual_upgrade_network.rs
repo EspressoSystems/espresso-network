@@ -3,8 +3,8 @@
 //! certificate.
 //!
 //! The upgrade is proposed at a view from 5 to 14, decides within 10 views of
-//! its proposal and takes effect 20 views after it, all in BLS epochs: the key
-//! switch is past the end of the run.
+//! its proposal and takes effect 20 views after it. The positive case then
+//! crosses the test membership's key switch and decides with SLH-DSA.
 
 use std::{
     collections::BTreeSet,
@@ -40,8 +40,8 @@ use crate::{
 
 const NUM_NODES: usize = 5;
 const EPOCH_HEIGHT: u64 = 10;
-/// Past the end of the run, so every epoch is BLS.
-const SWITCH_EPOCH: u64 = 100;
+/// The test membership switches at block 51, after protocol 0.8 takes effect.
+const SWITCH_EPOCH: u64 = 6;
 /// Past the view the new version takes effect at, 34 at the latest.
 const TARGET_DECISIONS: usize = 45;
 const MAX_RUNTIME: Duration = Duration::from_secs(300);
@@ -56,7 +56,7 @@ async fn network_upgrades_to_the_signing_version_on_dual_signed_votes() {
         .num_nodes(NUM_NODES)
         .epoch_height(EPOCH_HEIGHT)
         .key_switch_epoch(SWITCH_EPOCH)
-        .target_decisions(TARGET_DECISIONS)
+        .target_decisions(55)
         .max_runtime(MAX_RUNTIME)
         .upgrade(upgrade())
         .upgrade_config(window(5, 15))
@@ -67,6 +67,18 @@ async fn network_upgrades_to_the_signing_version_on_dual_signed_votes() {
     let certificates = assert_upgraded(runner.node_locks(), runner.node_storages()).await;
     for (node, certificate) in certificates.iter().enumerate() {
         assert_dual_certificate(node, certificate);
+        let storage = &runner.node_storages()[node];
+        let first_view = certificate.data.new_version_first_view;
+        assert!(
+            storage.cert2s().await.iter().any(|cert| {
+                cert.view_number >= first_view
+                    && matches!(cert.signatures, Some(ConsensusQc::Bls(..)))
+            }),
+            "node {node} did not certify a BLS block after activation"
+        );
+        let (leaf, qc) = storage.anchor_leaf().await.expect("decided anchor");
+        assert!(leaf.epoch(EPOCH_HEIGHT) >= Some(EpochNumber::new(SWITCH_EPOCH)));
+        assert!(matches!(qc.signatures, Some(ConsensusQc::SlhDsa(_))));
     }
     wire.lock().unwrap().assert_all_dual();
 }
