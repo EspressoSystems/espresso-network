@@ -109,6 +109,16 @@ const EPOCH_CHANGE_LOOKBEHIND: u64 = 1;
 
 pub(crate) const MAX_VIEWS_AHEAD: ViewNumber = ViewNumber::new(30);
 
+/// The part of the view timeout, as its divisor, a node spends in a view
+/// before the `Certificate2` of the view before and the view's proposal are
+/// overdue ([`ConsensusInput::ViewOverdue`]).
+///
+/// Long enough that both come first when on time, which takes more than the
+/// block delay, and short enough that the view's leader, sent the
+/// `Certificate1` it lacked then, can still propose and have its proposal
+/// voted on within the view.
+const VIEW_OVERDUE_DIVISOR: u32 = 4;
+
 #[derive(Builder)]
 pub struct Coordinator<T: NodeType, S> {
     membership_coordinator: EpochMembershipCoordinator<T>,
@@ -144,6 +154,10 @@ pub struct Coordinator<T: NodeType, S> {
     #[builder(default = KeyPrefix::from(consensus.public_key()))]
     node_id: KeyPrefix,
     timer: Timer,
+    /// Fires once per view, part of the view timeout into it. Unlike `timer`
+    /// it is not re-armed within a view.
+    #[builder(skip = timer.fraction(VIEW_OVERDUE_DIVISOR))]
+    view_overdue: Timer,
     #[builder(skip)]
     pending_proposal_fetches: PendingProposalFetches<T>,
     #[builder(skip)]
@@ -579,6 +593,9 @@ where
                         }
                     }
                     return Ok(input)
+                }
+                () = &mut self.view_overdue => {
+                    return Ok(ConsensusInput::ViewOverdue(self.view_overdue.view()))
                 }
                 Some(output) = self.state_manager.next() => {
                     if let Some(input) = self.on_state_manager_output(output) {
@@ -1246,6 +1263,7 @@ where
                 }
                 info!(%node, %view, %epoch, "view changed");
                 self.timer.reset_with(view);
+                self.view_overdue.reset_with(view);
                 self.gc(epoch, GcScope::Local(view))?;
                 let resend = self.block_builder.on_view_changed(view);
                 self.participation.on_view_changed(epoch);
