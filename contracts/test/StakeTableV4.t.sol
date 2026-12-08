@@ -43,7 +43,6 @@ contract StakeTableV4Test is Test {
     RegV3 internal legacyReg;
 
     uint256 public constant DELEGATE_AMOUNT = 2 ether;
-    uint256 internal constant SLH_DSA_KEY_LENGTH = 32;
     uint256 internal constant SLH_DSA_SIG_LENGTH = 17088;
     uint256 internal constant MAX_FUZZ_LENGTH = 20_000;
 
@@ -65,7 +64,7 @@ contract StakeTableV4Test is Test {
         string metadataUri;
         bytes32 x25519Key;
         string p2pAddr;
-        bytes slhDsaVK;
+        bytes32 slhDsaVK;
         bytes slhDsaSig;
     }
 
@@ -73,7 +72,7 @@ contract StakeTableV4Test is Test {
     struct KeysV4 {
         EdOnBN254.EdOnBN254Point schnorrVK;
         bytes schnorrSig;
-        bytes slhDsaVK;
+        bytes32 slhDsaVK;
         bytes slhDsaSig;
     }
 
@@ -198,11 +197,11 @@ contract StakeTableV4Test is Test {
         assertEq(logs[0].topics[1], addressTopic(validator));
     }
 
-    /// The contract does not check the SLH-DSA key or signature, only their lengths.
+    /// The contract does not check the SLH-DSA key or signature, only the signature length.
     function test_RegisterValidatorV4_AnySlhDsaBytes_Success() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
-        r.slhDsaVK = new bytes(SLH_DSA_KEY_LENGTH);
+        r.slhDsaVK = bytes32(0);
         r.slhDsaSig = slhDsaSig(0xab);
 
         expectValidatorRegisteredV4(validator, r);
@@ -231,7 +230,7 @@ contract StakeTableV4Test is Test {
     }
 
     function test_RegisterValidatorV4_SlhDsaKeyFromUpdateSlhDsaKey_Reverts() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
         address validator = makeAddr("validator");
@@ -465,40 +464,17 @@ contract StakeTableV4Test is Test {
         }
     }
 
-    /// Includes the signature length, so a swapped length check fails.
-    function test_RegisterValidatorV4_SlhDsaKeyWrongLength_Reverts() public {
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-
-        uint256[5] memory lengths = [uint256(0), 31, 33, 64, SLH_DSA_SIG_LENGTH];
-        for (uint256 i = 0; i < lengths.length; i++) {
-            r.slhDsaVK = new bytes(lengths[i]);
-            vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-            registerV4(validator, r);
-        }
-    }
-
-    /// Includes the key length, so a swapped length check fails.
     function test_RegisterValidatorV4_SlhDsaSigWrongLength_Reverts() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
 
         uint256[5] memory lengths =
-            [uint256(0), 64, SLH_DSA_KEY_LENGTH, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
+            [uint256(0), 64, 32, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
         for (uint256 i = 0; i < lengths.length; i++) {
             r.slhDsaSig = new bytes(lengths[i]);
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
             registerV4(validator, r);
         }
-    }
-
-    function testFuzz_RegisterValidatorV4_SlhDsaKeyWrongLength_Reverts(uint256 seed) public {
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-        r.slhDsaVK = new bytes(wrongLength(seed, SLH_DSA_KEY_LENGTH));
-
-        vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-        registerV4(validator, r);
     }
 
     function testFuzz_RegisterValidatorV4_SlhDsaSigWrongLength_Reverts(uint256 seed) public {
@@ -562,7 +538,7 @@ contract StakeTableV4Test is Test {
     // ========== updateSlhDsaKey ==========
 
     function test_UpdateSlhDsaKey_LegacyValidator_Success() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0xff);
 
         vm.expectEmit();
@@ -574,7 +550,7 @@ contract StakeTableV4Test is Test {
         address validator = makeAddr("validator");
         registerV4(validator, defaultRegV4(validator, "1"));
 
-        bytes memory key = slhDsaKey("rotated");
+        bytes32 key = slhDsaKey("rotated");
         bytes memory sig = slhDsaSig(0x02);
         vm.expectEmit();
         emit StakeTableV4.SlhDsaKeyUpdated(validator, key, sig);
@@ -582,7 +558,7 @@ contract StakeTableV4Test is Test {
     }
 
     function test_UpdateSlhDsaKey_EmitsOnlySlhDsaKeyUpdated() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x03);
 
         vm.recordLogs();
@@ -593,7 +569,7 @@ contract StakeTableV4Test is Test {
         assertEq(logs[0].emitter, address(proxyV4));
         assertEq(logs[0].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
         assertEq(logs[0].topics[1], addressTopic(legacyValidator));
-        (bytes memory loggedKey, bytes memory loggedSig) = abi.decode(logs[0].data, (bytes, bytes));
+        (bytes32 loggedKey, bytes memory loggedSig) = abi.decode(logs[0].data, (bytes32, bytes));
         assertEq(loggedKey, key);
         assertEq(loggedSig, sig);
     }
@@ -610,7 +586,7 @@ contract StakeTableV4Test is Test {
     }
 
     function test_UpdateSlhDsaKey_SameKeyAgain_Reverts() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
         vm.expectRevert(StakeTableV4.SlhDsaKeyAlreadyUsed.selector);
@@ -646,37 +622,19 @@ contract StakeTableV4Test is Test {
         updateSlhDsaKeyAs(validator, k.slhDsaVK, slhDsaSig(0x01));
     }
 
-    function test_UpdateSlhDsaKey_KeyWrongLength_Reverts() public {
-        bytes memory sig = slhDsaSig(0x01);
-
-        uint256[5] memory lengths = [uint256(0), 31, 33, 64, SLH_DSA_SIG_LENGTH];
-        for (uint256 i = 0; i < lengths.length; i++) {
-            vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-            updateSlhDsaKeyAs(legacyValidator, new bytes(lengths[i]), sig);
-        }
-    }
-
     function test_UpdateSlhDsaKey_SigWrongLength_Reverts() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
 
         uint256[5] memory lengths =
-            [uint256(0), 64, SLH_DSA_KEY_LENGTH, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
+            [uint256(0), 64, 32, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
         for (uint256 i = 0; i < lengths.length; i++) {
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
             updateSlhDsaKeyAs(legacyValidator, key, new bytes(lengths[i]));
         }
     }
 
-    function testFuzz_UpdateSlhDsaKey_KeyWrongLength_Reverts(uint256 seed) public {
-        bytes memory key = new bytes(wrongLength(seed, SLH_DSA_KEY_LENGTH));
-        bytes memory sig = slhDsaSig(0x01);
-
-        vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-        updateSlhDsaKeyAs(legacyValidator, key, sig);
-    }
-
     function testFuzz_UpdateSlhDsaKey_SigWrongLength_Reverts(uint256 seed) public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         bytes memory sig = new bytes(wrongLength(seed, SLH_DSA_SIG_LENGTH));
 
         vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
@@ -685,7 +643,7 @@ contract StakeTableV4Test is Test {
 
     function test_UpdateSlhDsaKey_Unregistered_Reverts() public {
         address nobody = makeAddr("nobody");
-        bytes memory key = slhDsaKey("nobody");
+        bytes32 key = slhDsaKey("nobody");
         bytes memory sig = slhDsaSig(0x01);
 
         vm.expectRevert(S.ValidatorInactive.selector);
@@ -695,7 +653,7 @@ contract StakeTableV4Test is Test {
     function test_UpdateSlhDsaKey_Exited_Reverts() public {
         vm.prank(legacyValidator);
         proxyV4.deregisterValidator();
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x01);
 
         vm.expectRevert(S.ValidatorAlreadyExited.selector);
@@ -703,7 +661,7 @@ contract StakeTableV4Test is Test {
     }
 
     function test_UpdateSlhDsaKey_Paused_Reverts() public {
-        bytes memory key = slhDsaKey("legacy-next");
+        bytes32 key = slhDsaKey("legacy-next");
         bytes memory sig = slhDsaSig(0x01);
         pause();
 
@@ -755,8 +713,8 @@ contract StakeTableV4Test is Test {
         assertEq(logs[1].emitter, address(proxyV4));
         assertEq(logs[1].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
         assertEq(logs[1].topics[1], addressTopic(legacyValidator));
-        (bytes memory loggedSlhDsaVK, bytes memory loggedSlhDsaSig) =
-            abi.decode(logs[1].data, (bytes, bytes));
+        (bytes32 loggedSlhDsaVK, bytes memory loggedSlhDsaSig) =
+            abi.decode(logs[1].data, (bytes32, bytes));
         assertEq(loggedSlhDsaVK, k.slhDsaVK);
         assertEq(loggedSlhDsaSig, k.slhDsaSig);
     }
@@ -854,24 +812,11 @@ contract StakeTableV4Test is Test {
         }
     }
 
-    /// Includes the signature length, so a swapped length check fails.
-    function test_UpdateConsensusKeysV4_SlhDsaKeyWrongLength_Reverts() public {
-        KeysV4 memory k = newKeysV4("70");
-
-        uint256[5] memory lengths = [uint256(0), 31, 33, 64, SLH_DSA_SIG_LENGTH];
-        for (uint256 i = 0; i < lengths.length; i++) {
-            k.slhDsaVK = new bytes(lengths[i]);
-            vm.expectRevert(StakeTableV4.InvalidSlhDsaKey.selector);
-            updateConsensusKeysV4As(legacyValidator, k);
-        }
-    }
-
-    /// Includes the key length, so a swapped length check fails.
     function test_UpdateConsensusKeysV4_SlhDsaSigWrongLength_Reverts() public {
         KeysV4 memory k = newKeysV4("70");
 
         uint256[5] memory lengths =
-            [uint256(0), 64, SLH_DSA_KEY_LENGTH, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
+            [uint256(0), 64, 32, SLH_DSA_SIG_LENGTH - 1, SLH_DSA_SIG_LENGTH + 1];
         for (uint256 i = 0; i < lengths.length; i++) {
             k.slhDsaSig = new bytes(lengths[i]);
             vm.expectRevert(StakeTableV4.InvalidSlhDsaSig.selector);
@@ -902,7 +847,7 @@ contract StakeTableV4Test is Test {
     }
 
     function test_UpdateConsensusKeysV4_SlhDsaKeyFromUpdateSlhDsaKey_Reverts() public {
-        bytes memory used = slhDsaKey("legacy-next");
+        bytes32 used = slhDsaKey("legacy-next");
         updateSlhDsaKeyAs(legacyValidator, used, slhDsaSig(0x01));
         address validator = makeAddr("validator");
         registerV4(validator, defaultRegV4(validator, "1"));
@@ -974,7 +919,7 @@ contract StakeTableV4Test is Test {
 
         vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
         updateConsensusKeysV4As(legacyValidator, k);
-        assertFalse(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+        assertFalse(proxyV4.slhDsaKeys(k.slhDsaVK));
 
         vm.expectEmit();
         emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, k.slhDsaVK, k.slhDsaSig);
@@ -988,36 +933,36 @@ contract StakeTableV4Test is Test {
         registerV4(validator, defaultRegV4(validator, "1"));
         updateSlhDsaKeyAs(legacyValidator, slhDsaKey("legacy-next"), slhDsaSig(0x01));
 
-        assertFalse(proxyV4.slhDsaKeys(keccak256(slhDsaKey("never-used"))));
-        assertFalse(proxyV4.slhDsaKeys(keccak256(new bytes(SLH_DSA_KEY_LENGTH))));
+        assertFalse(proxyV4.slhDsaKeys(slhDsaKey("never-used")));
+        assertFalse(proxyV4.slhDsaKeys(bytes32(0)));
     }
 
     function test_SlhDsaKeys_RegisterValidatorV4_MarksKeyUsed() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
-        assertFalse(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
+        assertFalse(proxyV4.slhDsaKeys(r.slhDsaVK));
 
         registerV4(validator, r);
 
-        assertTrue(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
+        assertTrue(proxyV4.slhDsaKeys(r.slhDsaVK));
     }
 
     function test_SlhDsaKeys_UpdateSlhDsaKey_MarksKeyUsed() public {
-        bytes memory key = slhDsaKey("legacy-next");
-        assertFalse(proxyV4.slhDsaKeys(keccak256(key)));
+        bytes32 key = slhDsaKey("legacy-next");
+        assertFalse(proxyV4.slhDsaKeys(key));
 
         updateSlhDsaKeyAs(legacyValidator, key, slhDsaSig(0x01));
 
-        assertTrue(proxyV4.slhDsaKeys(keccak256(key)));
+        assertTrue(proxyV4.slhDsaKeys(key));
     }
 
     function test_SlhDsaKeys_UpdateConsensusKeysV4_MarksKeyUsed() public {
         KeysV4 memory k = newKeysV4("70");
-        assertFalse(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+        assertFalse(proxyV4.slhDsaKeys(k.slhDsaVK));
 
         updateConsensusKeysV4As(legacyValidator, k);
 
-        assertTrue(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+        assertTrue(proxyV4.slhDsaKeys(k.slhDsaVK));
     }
 
     /// Old keys are never freed: not by a rotation and not by an exit.
@@ -1025,16 +970,16 @@ contract StakeTableV4Test is Test {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
         registerV4(validator, r);
-        bytes memory rotated = slhDsaKey("rotated");
+        bytes32 rotated = slhDsaKey("rotated");
         updateSlhDsaKeyAs(validator, rotated, slhDsaSig(0x01));
         KeysV4 memory k = newKeysV4("70");
         updateConsensusKeysV4As(validator, k);
         vm.prank(validator);
         proxyV4.deregisterValidator();
 
-        assertTrue(proxyV4.slhDsaKeys(keccak256(r.slhDsaVK)));
-        assertTrue(proxyV4.slhDsaKeys(keccak256(rotated)));
-        assertTrue(proxyV4.slhDsaKeys(keccak256(k.slhDsaVK)));
+        assertTrue(proxyV4.slhDsaKeys(r.slhDsaVK));
+        assertTrue(proxyV4.slhDsaKeys(rotated));
+        assertTrue(proxyV4.slhDsaKeys(k.slhDsaVK));
     }
 
     // ========== initializeV4 ==========
@@ -1231,7 +1176,7 @@ contract StakeTableV4Test is Test {
         );
     }
 
-    function updateSlhDsaKeyAs(address validator, bytes memory vk, bytes memory sig) internal {
+    function updateSlhDsaKeyAs(address validator, bytes32 vk, bytes memory sig) internal {
         vm.prank(validator);
         proxyV4.updateSlhDsaKey(vk, sig);
     }
@@ -1319,9 +1264,9 @@ contract StakeTableV4Test is Test {
         return filledBytes(64, 0x5c);
     }
 
-    /// @dev A 32-byte SLH-DSA key derived from `seed`. The contract checks only the length.
-    function slhDsaKey(string memory seed) internal pure returns (bytes memory) {
-        return abi.encodePacked(keccak256(abi.encodePacked("slh-dsa", seed)));
+    /// @dev An SLH-DSA key derived from `seed`.
+    function slhDsaKey(string memory seed) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("slh-dsa", seed));
     }
 
     /// @dev Signature bytes of the right length, every byte `fill`. Not a valid SLH-DSA
