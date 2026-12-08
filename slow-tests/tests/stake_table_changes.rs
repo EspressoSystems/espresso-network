@@ -32,8 +32,11 @@ use futures::future::join_all;
 use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
-    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair,
-    traits::signature_key::SignatureKey, x25519,
+    addr::NetAddr,
+    light_client::StateKeyPair,
+    signature_key::{BLSKeyPair, BLSPubKey},
+    traits::signature_key::SignatureKey,
+    x25519,
 };
 use http_client::{Client, error::ClientErr};
 use staking_cli::{
@@ -713,7 +716,8 @@ async fn rotate_validator(rotation: Rotation) -> anyhow::Result<()> {
             })
         },
         Rotation::ConsensusKeys => {
-            let (new_pub, new_bls) = PubKey::generated_from_seed_indexed([1; 32], ROTATED as u64);
+            let (new_pub, new_bls) =
+                BLSPubKey::generated_from_seed_indexed([1; 32], ROTATED as u64);
             let new_state = StateKeyPair::generate_from_seed_indexed([1; 32], ROTATED as u64);
             let new_x25519 = x25519::Keypair::derive_from::<PubKey>(&new_bls)
                 .expect("x25519 keypair derivation should succeed");
@@ -725,7 +729,7 @@ async fn rotate_validator(rotation: Rotation) -> anyhow::Result<()> {
                 stake_table: net.stake_table,
                 payload: NodeSignatures::create(
                     account,
-                    &BLSKeyPair::from(new_bls.clone()),
+                    &BLSKeyPair::from(new_bls.bls().clone()),
                     &new_state,
                 ),
                 version: StakeTableContractVersion::V3,

@@ -12,10 +12,11 @@ use std::marker::PhantomData;
 use committable::Committable;
 use hotshot_example_types::{block_types::TestTransaction, node_types::TestTypes};
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, UpgradeProposal2, ViewNumber},
     message::Proposal as SignedProposal,
     request_response::ProposalRequestPayload,
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::TimeoutCertificate2,
     simple_vote::{HasEpoch, TimeoutData2},
     traits::signature_key::{SchemeId, SignatureKey},
@@ -49,7 +50,7 @@ fn epoch(n: u64) -> EpochNumber {
 }
 
 /// The key pair of the test node with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 

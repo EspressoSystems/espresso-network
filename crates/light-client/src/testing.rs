@@ -32,7 +32,7 @@ use hotshot_types::{
         vid_commitment,
     },
     message::UpgradeLock,
-    signature_key::SchnorrPubKey,
+    signature_key::{BLSPubKey, SchnorrPubKey},
     simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate},
     simple_vote::{
         NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
@@ -464,7 +464,7 @@ struct InnerTestClient {
     swapped_leaves: HashMap<usize, usize>,
     invalid_payloads: HashSet<usize>,
     omitted_namespace_proofs: HashSet<usize>,
-    quorum: Vec<(PrivKey, AuthenticatedValidator<PubKey>)>,
+    quorum: Vec<(PrivKey, AuthenticatedValidator<BLSPubKey>)>,
     #[derivative(Default(value = "3"))]
     first_epoch_with_dynamic_stake_table: u64,
     missing_quorums: HashSet<u64>,
@@ -501,15 +501,17 @@ impl InnerTestClient {
         }
     }
 
-    fn quorum_for_epoch(&mut self, epoch: u64) -> &[(PrivKey, AuthenticatedValidator<PubKey>)] {
+    fn quorum_for_epoch(&mut self, epoch: u64) -> &[(PrivKey, AuthenticatedValidator<BLSPubKey>)] {
         // For testing purposes, we will say that one new node joins the quorum each epoch. The
         // static stake table used before the first epoch with dynamic stake is the same as the
         // stake table used in that epoch.
         let quorum_size = max(epoch, self.first_epoch_with_dynamic_stake_table) as usize;
 
         while self.quorum.len() < quorum_size {
-            let (stake_table_key, priv_key) =
-                PubKey::generated_from_seed_indexed(Default::default(), self.quorum.len() as u64);
+            let (stake_table_key, priv_key) = BLSPubKey::generated_from_seed_indexed(
+                Default::default(),
+                self.quorum.len() as u64,
+            );
             let (state_ver_key, _) = SchnorrPubKey::generated_from_seed_indexed(
                 Default::default(),
                 self.quorum.len() as u64,
@@ -520,7 +522,7 @@ impl InnerTestClient {
             let index = (self.quorum.len() as u64 + 1).to_be_bytes();
             let mut x25519_key = [1u8; 32];
             x25519_key[..8].copy_from_slice(&index);
-            let validator: AuthenticatedValidator<PubKey> = RegisteredValidator {
+            let validator: AuthenticatedValidator<BLSPubKey> = RegisteredValidator {
                 account: Address::left_padding_from(&index),
                 stake_table_key: Some(stake_table_key),
                 state_ver_key: Some(state_ver_key),
@@ -584,7 +586,7 @@ impl InnerTestClient {
             let mut total_stake = U256::ZERO;
             for validator in &stake_table {
                 stake_entries.push(StakeTableEntry {
-                    stake_key: *validator.stake_table_key(),
+                    stake_key: (*validator.stake_table_key()).into(),
                     stake_amount: validator.stake,
                 });
                 total_stake += validator.stake;
@@ -665,7 +667,7 @@ impl InnerTestClient {
                 let mut next_total = U256::ZERO;
                 for validator in &next_validators {
                     next_entries.push(StakeTableEntry {
-                        stake_key: *validator.stake_table_key(),
+                        stake_key: (*validator.stake_table_key()).into(),
                         stake_amount: validator.stake,
                     });
                     next_total += validator.stake;
@@ -831,7 +833,7 @@ impl TestClient {
                 .quorum_for_epoch(1)
                 .iter()
                 .map(|(_, validator)| StakeTableEntry {
-                    stake_key: *validator.stake_table_key(),
+                    stake_key: (*validator.stake_table_key()).into(),
                     stake_amount: validator.stake,
                 })
                 .collect(),
@@ -904,7 +906,7 @@ impl TestClient {
             .quorum_for_epoch(*epoch)
             .iter()
             .map(|(_, validator)| StakeTableEntry {
-                stake_key: *validator.stake_table_key(),
+                stake_key: (*validator.stake_table_key()).into(),
                 stake_amount: validator.stake,
             })
             .collect()
@@ -1337,7 +1339,7 @@ impl Client for TestClient {
 /// The events that register `validator`, delegate its stake and set its network keys.
 pub fn register_validator_events(
     events: &mut Vec<StakeTableEvent>,
-    validator: &AuthenticatedValidator<PubKey>,
+    validator: &AuthenticatedValidator<BLSPubKey>,
 ) {
     events.push(StakeTableEvent::Register(ValidatorRegistered {
         account: validator.account,
@@ -1366,14 +1368,14 @@ pub fn register_validator_events(
     }
 }
 
-pub fn random_validator() -> AuthenticatedValidator<PubKey> {
+pub fn random_validator() -> AuthenticatedValidator<BLSPubKey> {
     let account = Address::random();
     let mut seed = [0; 32];
     rand::thread_rng().fill_bytes(&mut seed);
     let stake = U256::from(rand::thread_rng().next_u64());
     RegisteredValidator {
         account,
-        stake_table_key: Some(PubKey::generated_from_seed_indexed(seed, 0).0),
+        stake_table_key: Some(BLSPubKey::generated_from_seed_indexed(seed, 0).0),
         state_ver_key: Some(SchnorrPubKey::generated_from_seed_indexed(seed, 0).0),
         stake,
         commission: 1,
