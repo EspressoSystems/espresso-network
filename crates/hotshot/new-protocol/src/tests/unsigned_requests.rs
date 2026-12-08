@@ -119,6 +119,23 @@ fn request_in_an_slh_dsa_epoch_names_the_slh_dsa_key_and_carries_the_placeholder
 
 // Which requests may be answered.
 
+/// A node whose private key holds no SLH-DSA secret has no key to name a request by in an
+/// SLH-DSA epoch. It builds no request there, as before the placeholder: a request named by its
+/// BLS key would carry the placeholder, which no responder accepts.
+#[test]
+fn request_in_an_slh_dsa_epoch_without_an_slh_dsa_secret_is_not_made() {
+    let validator = validator(1);
+    let signer = Signer::new(bls_only(&validator), memberships());
+    assert!(
+        Request::new(VIEW, &signer, FIRST_EPOCH).is_ok(),
+        "setup: the node makes requests in a BLS epoch"
+    );
+
+    for epoch in [SWITCH_EPOCH, LAST_EPOCH] {
+        assert!(Request::new(VIEW, &signer, epoch).is_err(), "epoch {epoch}");
+    }
+}
+
 #[test]
 fn validate_from_accepts_a_placeholder_request_named_by_an_slh_dsa_key_its_source_holds() {
     let validator = validator(1);
