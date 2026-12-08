@@ -291,7 +291,8 @@ async fn assert_delivers(
     let received = timeout(Duration::from_secs(10), to.receive())
         .await
         .unwrap_or_else(|_| panic!("no message arrived for {to_key} in view {view}"))
-        .unwrap();
+        .unwrap()
+        .message;
     assert_eq!(received, message.into_unchecked());
 }
 

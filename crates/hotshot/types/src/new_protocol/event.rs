@@ -26,7 +26,9 @@ pub enum CoordinatorEvent<TYPES: NodeType> {
         sender: TYPES::SignatureKey,
     },
     ExternalMessageReceived {
-        sender: TYPES::SignatureKey,
+        /// The keys the node's peer map binds to the message's transport source: who sent it,
+        /// under every key the node knows for it. The key the message names is not checked.
+        source_keys: Vec<TYPES::SignatureKey>,
         data: Vec<u8>,
     },
     /// Emitted when a node has reconstructed a block payload from VID shares.

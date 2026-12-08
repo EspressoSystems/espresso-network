@@ -38,7 +38,10 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    traits::election::Membership,
+    traits::{
+        election::Membership,
+        signature_key::{SchemeId, SignatureKey},
+    },
     upgrade_config::UpgradeConfig,
     x25519,
 };
@@ -190,7 +193,7 @@ where
             &membership_coordinator,
             &initializer,
             version,
-            pub_key,
+            crate::own_consensus_key(&validator_config, consensus_scheme(version)),
         )
         .await?;
         let network_sender = coordinator_network.sender().clone();
@@ -303,6 +306,10 @@ where
                 memberships: membership_coordinator.clone(),
                 consensus_handle: consensus_handle.clone(),
                 public_key: validator_config.public_key,
+                slh_dsa_key: PubKey::from_private_for(
+                    &validator_config.private_key,
+                    SchemeId::SlhDsa,
+                ),
                 l1_finalized_peers,
                 network: network_sender,
             },
@@ -819,8 +826,11 @@ async fn handle_events<P, C>(
         tracing::debug!(node_id, ?event, "consensus event");
 
         match &event {
-            CoordinatorEvent::ExternalMessageReceived { data, .. } => {
-                if let Err(err) = external_event_handler.handle_event(data).await {
+            CoordinatorEvent::ExternalMessageReceived { source_keys, data } => {
+                if let Err(err) = external_event_handler
+                    .handle_event(source_keys.clone(), data)
+                    .await
+                {
                     tracing::warn!("Failed to handle external message: {:?}", err);
                 }
             },

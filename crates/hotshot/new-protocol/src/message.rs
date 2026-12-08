@@ -19,7 +19,9 @@ use hotshot_types::{
         TimeoutData3, TimeoutLock, TimeoutVote2, TimeoutVote3, UpgradeVote2, Vote2Data,
     },
     traits::{
-        block_contents::BlockHeader, node_implementation::NodeType, signature_key::SignatureKey,
+        block_contents::BlockHeader,
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
     },
     vote::{HasViewNumber, Vote},
 };
@@ -639,27 +641,54 @@ pub struct ProposalFetchRequest<T: NodeType> {
 impl<T: NodeType> ProposalFetchRequest<T> {
     /// Sign a request for the proposal of `view_number`. A request names no
     /// epoch, so it names the requester's key in its current epoch, `epoch`,
-    /// and is signed for that epoch.
+    /// and is signed for that epoch. A request named by an SLH-DSA key carries
+    /// the placeholder of [`SignatureKey::placeholder_signature`] instead.
+    ///
+    /// # Errors
+    /// If the key cannot sign for `epoch`, as in an SLH-DSA epoch when the
+    /// private key holds no SLH-DSA secret.
     pub fn new(
         view_number: ViewNumber,
         signer: &Signer<T>,
         epoch: EpochNumber,
     ) -> Result<Self, SignError<T>> {
         let epoch = Some(epoch);
-        let payload = ProposalRequestPayload {
+        let payload: ProposalRequestPayload<T> = ProposalRequestPayload {
             view_number,
             key: signer.id(epoch).clone(),
         };
-        let signature = signer.sign(epoch, payload.commit().as_ref())?;
+        let signature = match payload.key.scheme() {
+            SchemeId::SlhDsa => T::SignatureKey::placeholder_signature(),
+            SchemeId::Bls => signer.sign(epoch, payload.commit().as_ref())?,
+        };
         Ok(Self { payload, signature })
     }
 
+    /// Whether `sender` is the request's key and the request carries a valid
+    /// signature by it. It rejects the placeholder of
+    /// [`SignatureKey::placeholder_signature`]: a request from the network is
+    /// checked with [`ProposalFetchRequest::validate_from`], which knows the
+    /// keys of the request's transport source.
     pub fn validate_sender(&self, sender: &T::SignatureKey) -> bool {
         &self.payload.key == sender
             && self
                 .payload
                 .key
                 .validate(&self.signature, self.payload.commit().as_ref())
+    }
+
+    /// Whether this request may be answered when it arrived from a transport source that holds
+    /// `source_keys`: that source holds the request's key, and the request carries a valid
+    /// signature by that key, or the placeholder of [`SignatureKey::placeholder_signature`] when
+    /// the key is an SLH-DSA key.
+    pub fn validate_from(&self, source_keys: &[T::SignatureKey]) -> bool {
+        let key = &self.payload.key;
+        source_keys.contains(key)
+            && if T::SignatureKey::is_placeholder(&self.signature) {
+                key.scheme() == SchemeId::SlhDsa
+            } else {
+                key.validate(&self.signature, self.payload.commit().as_ref())
+            }
     }
 }
 
@@ -895,6 +924,7 @@ impl<T: NodeType, S> HasViewNumber for Message<T, S> {
 }
 
 pub struct OpaqueMessage<K> {
-    pub sender: K,
+    /// The keys the peer map binds to the transport source of the message.
+    pub source_keys: Vec<K>,
     pub data: Vec<u8>,
 }
