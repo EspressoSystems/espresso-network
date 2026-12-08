@@ -13,6 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use alloy::primitives::{Address, U256};
@@ -239,6 +240,28 @@ async fn reload_with_a_failing_list_of_stored_epochs_answers_an_slh_dsa_epoch() 
     storage.fail_epoch_list();
 
     let committees = reloaded(&storage).await;
+
+    assert_slh_dsa_epoch_up_to(
+        committees.first_slh_dsa_epoch(),
+        switch_epoch,
+        LOWEST_IN_MEMORY,
+    );
+}
+
+/// When a stake table read below the tables in memory never returns, a restart still finishes
+/// within the storage read timeout and answers an SLH-DSA epoch, at or above the switch epoch and
+/// no higher than the lowest one in memory.
+#[tokio::test]
+async fn reload_with_a_stalled_read_below_memory_finishes_and_answers_an_slh_dsa_epoch() {
+    let switch_epoch = 10;
+    let storage = switched_storage(switch_epoch);
+    storage.stall_stake_reads(0..LOWEST_IN_MEMORY);
+    let mut committees =
+        committees_over(&storage).with_storage_read_timeout(Duration::from_millis(200));
+
+    tokio::time::timeout(Duration::from_secs(10), committees.reload_stake(LIMIT))
+        .await
+        .expect("the restart finishes although a stored stake table read stalls");
 
     assert_slh_dsa_epoch_up_to(
         committees.first_slh_dsa_epoch(),
@@ -503,6 +526,7 @@ struct Storage {
     tables: Arc<Mutex<BTreeMap<EpochNumber, SchemeId>>>,
     failing_stake_reads: Arc<Mutex<BTreeSet<EpochNumber>>>,
     failing_epoch_list: Arc<AtomicBool>,
+    stalled_stake_reads: Arc<Mutex<BTreeSet<EpochNumber>>>,
 }
 
 impl Storage {
@@ -522,6 +546,14 @@ impl Storage {
             .extend(epochs.into_iter().map(EpochNumber::new));
     }
 
+    /// Makes the stake table reads of `epochs` never return.
+    fn stall_stake_reads(&self, epochs: impl IntoIterator<Item = u64>) {
+        self.stalled_stake_reads
+            .lock()
+            .unwrap()
+            .extend(epochs.into_iter().map(EpochNumber::new));
+    }
+
     /// Makes the reads of the list of stored epochs fail.
     fn fail_epoch_list(&self) {
         self.failing_epoch_list.store(true, Ordering::SeqCst);
@@ -535,6 +567,9 @@ impl Storage {
 #[async_trait]
 impl MembershipPersistence for Storage {
     async fn load_stake(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTuple>> {
+        if self.stalled_stake_reads.lock().unwrap().contains(&epoch) {
+            std::future::pending::<()>().await;
+        }
         if self.failing_stake_reads.lock().unwrap().contains(&epoch) {
             return Err(anyhow!("injected read failure of epoch {epoch}"));
         }
