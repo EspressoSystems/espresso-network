@@ -59,7 +59,7 @@ use crate::{
 pub const RECENT_STAKE_TABLES_LIMIT: u64 = 20;
 
 /// Default for how long `load_stake_table` may spend on each of its two
-/// phases.
+/// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
 ///
 /// Catchup calls `load_stake_table` once per epoch it walks and bounds each
 /// call by its own `DEFAULT_CATCHUP_TIMEOUT` (300 s), so this is the tighter
@@ -108,8 +108,11 @@ struct Inner {
     /// Only ever moves forward.
     prune_cutoff: EpochNumber,
 
-    /// The lowest epoch whose committee was put in memory with SLH-DSA keys, or
-    /// whose stored stake table is SLH-DSA by `reload_stake`. Eviction keeps it.
+    /// The lowest epoch whose committee was put in memory with SLH-DSA keys
+    /// through `put_epoch_committee`, or whose stored stake table is SLH-DSA by
+    /// `reload_stake`. Eviction keeps it. The genesis snapshots that `new` puts
+    /// below `first_epoch` do not count, so with an SLH-DSA genesis table it is
+    /// `first_epoch`.
     ///
     /// Only ever moves back.
     first_slh_dsa_epoch: Option<EpochNumber>,
@@ -571,7 +574,8 @@ impl EpochCommittees {
     }
 
     /// Override how long `load_stake_table` may spend on each of its two
-    /// phases. Mostly for tests.
+    /// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
+    /// Mostly for tests.
     pub fn with_storage_read_timeout(mut self, timeout: Duration) -> Self {
         self.storage_read_timeout = timeout;
         self
@@ -1029,7 +1033,9 @@ impl EpochCommittees {
 
     /// The lowest stored epoch whose stake table is SLH-DSA, from the reloaded
     /// tables `reloaded` and, when the oldest of them is already SLH-DSA, from
-    /// the older stored tables.
+    /// the older stored tables. The search of the older tables holds the
+    /// storage lock, so it is bounded by `storage_read_timeout`; when it runs
+    /// out, the answer is the lowest reloaded SLH-DSA epoch.
     #[cfg(feature = "node")]
     async fn first_stored_slh_dsa_epoch(
         &self,
@@ -1044,7 +1050,17 @@ impl EpochCommittees {
         if first_reloaded > oldest {
             return Some(first_reloaded);
         }
-        Some(self.search_stored_slh_dsa_epoch(first_reloaded).await)
+        let search = self.search_stored_slh_dsa_epoch(first_reloaded);
+        match tokio::time::timeout(self.storage_read_timeout, search).await {
+            Ok(first) => Some(first),
+            Err(_) => {
+                warn!(
+                    timeout = ?self.storage_read_timeout,
+                    "the search for the first stored SLH-DSA epoch timed out"
+                );
+                Some(first_reloaded)
+            },
+        }
     }
 
     /// The lowest stored epoch with an SLH-DSA stake table, where the stored
