@@ -488,6 +488,18 @@ where
         self.registered_slh_dsa_keys.get(key).cloned()
     }
 
+    /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
+    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::Bls {
+            return Some(key.clone());
+        }
+        self.registered_slh_dsa_keys
+            .iter()
+            .find_map(|(bls_key, slh_dsa_key)| (slh_dsa_key == key).then(|| bls_key.clone()))
+    }
+
     fn has_stake(&self, key: &T::SignatureKey) -> bool {
         self.stake(key)
             .is_some_and(|x| x.stake_table_entry.stake() > U256::ZERO)
