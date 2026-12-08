@@ -1,15 +1,21 @@
 //! The chain as the store keeps it.
 
-use std::time::SystemTime;
+use std::{fmt, time::SystemTime};
 
 use bytes::Bytes;
 use committable::Commitment;
-use espresso_types::{Header, Leaf2, NamespaceId, SeqTypes, Transaction};
+use espresso_types::{
+    BlockMerkleTree, ChainConfig, Header, Leaf2, NamespaceId, SeqTypes, Transaction,
+    v0_3::RewardAmount, v0_4::RewardAccountV2,
+};
+use futures::stream::BoxStream;
 use hotshot_types::{
     data::{BlockNumber, VidCommitment, VidCommon},
     simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
 };
+use jf_merkle_tree_compat::MerkleTreeScheme;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::encoding::decode;
 
@@ -62,6 +68,59 @@ pub struct Parts {
     /// True for a height from the decide log, or one whose certificates were checked from a peer
     /// that knew them. A height without it may lack certificates it has.
     pub certs_known: bool,
+
+    /// The state after the block, as consensus sent it with the block.
+    pub state: Option<BlockState>,
+}
+
+/// The state after a block as far as its header does not commit to it.
+///
+/// Consensus sends it with each block it validated. The reward balances are those the block
+/// changed, so the state after a block follows from the state before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockState {
+    /// The frontier of the block Merkle tree, unless the tree is empty.
+    pub frontier: Option<BlocksFrontier>,
+
+    pub chain_config: ChainConfig,
+
+    /// The reward balances that differ from those of the state before the block.
+    pub reward_changes: Vec<(RewardAccountV2, RewardAmount)>,
+}
+
+/// The frontier of the block Merkle tree: the path to its newest leaf.
+pub type BlocksFrontier = <BlockMerkleTree as MerkleTreeScheme>::MembershipProof;
+
+/// What the store holds of a payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PayloadStatus {
+    /// The store holds the payload durably, in its object store or still on its way there.
+    pub held: bool,
+
+    /// The payload is in the object store, so the store serves it.
+    pub stored: bool,
+}
+
+/// Where a reader gets a payload from.
+pub enum PayloadSource {
+    /// The URL of the whole payload in the object store, which the reader can reach.
+    ///
+    /// A reader that asked for a range of bytes takes the range from there. The URL may be valid
+    /// only for a short while, such as a signed one: a reader uses it at once, neither keeps it
+    /// nor hands it on for later, and asks the store again if fetching from it fails.
+    Url(Url),
+
+    /// The bytes asked for, in chunks.
+    Chunks(BoxStream<'static, anyhow::Result<Bytes>>),
+}
+
+impl fmt::Debug for PayloadSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(url) => f.debug_tuple("Url").field(url).finish(),
+            Self::Chunks(_) => f.debug_tuple("Chunks").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What readers need to know of a payload without reading it.
@@ -92,7 +151,8 @@ impl Record {
 
     /// The decoded parts.
     ///
-    /// A record leaves out the payload index, so [`Parts::payload_index`] is `None`.
+    /// A record leaves out the payload index and the state, so [`Parts::payload_index`] and
+    /// [`Parts::state`] are `None`.
     pub fn parts(&self) -> anyhow::Result<Parts> {
         let mut decoded = Parts::default();
         for (part, bytes) in &self.parts {
@@ -102,8 +162,8 @@ impl Record {
                 Part::StateCert => decoded.state_cert = Some(decode(bytes)?),
                 Part::CertsKnown => decoded.certs_known = true,
                 Part::PayloadInfo => decoded.payload_info = Some(decode(bytes)?),
-                // Kept in the form its queries need, and not read back.
-                Part::Index => {},
+                // Left out of a record; see `Part`.
+                Part::Index | Part::PayloadStored | Part::State => {},
             }
         }
         Ok(decoded)
@@ -149,17 +209,31 @@ pub enum Part {
     /// The store keeps it in the form the transaction lookup and the totals need. As a part it is
     /// an empty marker that says the height has it, and a record leaves it out.
     Index,
+
+    /// An empty marker that the height's payload is in the store's object store.
+    ///
+    /// The store sets it itself, once the payload is there, so a search for heights missing it
+    /// finds the payloads to fetch. A record leaves it out: the receiving store has to be given
+    /// the payload.
+    PayloadStored,
+
+    /// The height's [`BlockState`].
+    ///
+    /// A record leaves it out, since nothing a receiver holds can check it.
+    State,
 }
 
 impl Part {
     /// Every part, in [`Part`] order.
-    pub const ALL: [Part; 6] = [
+    pub const ALL: [Part; 8] = [
         Self::VidCommon,
         Self::Cert2,
         Self::StateCert,
         Self::CertsKnown,
         Self::PayloadInfo,
         Self::Index,
+        Self::PayloadStored,
+        Self::State,
     ];
 }
 

@@ -8,10 +8,15 @@
 //! The chain is kept per block height: an [`Item`], the proposal of the block and the certificate
 //! that certifies it, and apart from it the [`Parts`], which can come later. A [`Record`] carries
 //! them in the store's own [`encoding`], so that it can be passed on to another store unchanged.
+//! Payloads are kept apart from the heights, by their VID commitment, since blocks share them and
+//! a payload arrives before its block is decided.
+//!
+//! The store services also keep what consensus sends besides the chain: the stake table of each
+//! epoch and the service records the validators signed.
 //!
 //! The proto in `proto/espresso/store/v1/` also declares what the store does not serve yet:
-//! payloads, leases, service records, and clearing the stake tables. Those come with their stores
-//! and callers, and a store service answers them as unimplemented until then.
+//! leases and clearing the stake tables. Those come with their callers, and a store service
+//! answers them as unimplemented until then.
 
 use std::{
     fmt,
@@ -19,15 +24,17 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, SeqTypes, Transaction,
+    NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
 use futures::stream::BoxStream;
 use hotshot_types::{
-    data::{BlockNumber, EpochNumber, VidCommon},
+    PeerConfig,
+    data::{BlockNumber, EpochNumber, VidCommitment, VidCommon},
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
@@ -35,8 +42,8 @@ pub use membership::{EpochMembership, StakeEvents};
 
 pub use crate::{
     chain::{
-        Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo, Record,
-        Totals,
+        BlockState, BlocksFrontier, Bounds, Item, Lookup, Missing, Order, Part, Parts,
+        PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Record, Totals,
     },
     remote::RemoteStore,
 };
@@ -83,10 +90,13 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         height: BlockNumber,
     ) -> anyhow::Result<Option<LightClientStateUpdateCertificateV2<SeqTypes>>>;
 
+    /// The state after the block of `height`, as consensus sent it with the block.
+    async fn state(&self, height: BlockNumber) -> anyhow::Result<Option<BlockState>>;
+
     /// The item and parts of `height` in the store's own encoding.
     ///
     /// A record is meant for passing on to another store unchanged. It leaves out the payload
-    /// index, so the receiving store has to be given the index computed from the payload.
+    /// index, the state and [`Part::PayloadStored`]; see [`Part`].
     async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>>;
 
     /// The height that `lookup` finds.
@@ -163,6 +173,34 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// The progress of the DRB computation of `epoch`.
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>>;
 
+    /// The payload whose VID commitment is `commitment`, or the bytes in `range` of it.
+    ///
+    /// The range is cut to the payload. `None` until the payload is in the store's object store,
+    /// which [`PayloadStatus::stored`] tells. The payload's block need not be decided.
+    async fn payload(
+        &self,
+        commitment: &VidCommitment,
+        range: Option<Range<u64>>,
+    ) -> anyhow::Result<Option<PayloadSource>>;
+
+    /// What the store holds of the payload whose VID commitment is `commitment`.
+    async fn payload_status(&self, commitment: &VidCommitment) -> anyhow::Result<PayloadStatus>;
+
+    /// The stake table of `epoch`, as consensus sent it.
+    async fn stake_table(
+        &self,
+        epoch: EpochNumber,
+    ) -> anyhow::Result<Option<Vec<PeerConfig<SeqTypes>>>>;
+
+    /// The service records of `epoch`, or of the latest epoch with records, with that epoch.
+    ///
+    /// Each is an encoded `SignedServiceRecord`, exactly as signed. The store keeps only the
+    /// records of the latest epochs.
+    async fn service_records(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>>;
+
     /// Stores `item` with `parts`.
     ///
     /// An item or part already stored is kept, so a write fills only what is missing and writers
@@ -174,6 +212,23 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     ///
     /// A part the height has already is kept, and nothing is written before the floor.
     async fn save_parts(&self, height: BlockNumber, parts: &Parts) -> anyhow::Result<()>;
+
+    /// Stores `payload`, whose VID commitment is `commitment`, in the object store.
+    ///
+    /// `ns_table` is the namespace table of a block with the payload, from which the store
+    /// computes the payload's info and index. Every height whose block has the payload gets them,
+    /// and [`Part::PayloadStored`], also one stored later. Storing a payload the store holds
+    /// already does no harm.
+    ///
+    /// The store trusts its callers and does not check `payload` against `commitment`; a payload
+    /// fetched from elsewhere must be verified first. Once stored, a payload is never replaced,
+    /// so a wrong one stays.
+    async fn save_payload(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        payload: Bytes,
+    ) -> anyhow::Result<()>;
 
     /// Stores the parts `update` has of `epoch`, keeping the others, in one commit.
     ///

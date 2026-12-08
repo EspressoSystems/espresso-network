@@ -15,7 +15,10 @@ use crate::{Part, Parts, proto};
 ///
 /// A page of memberships holds every registered validator of each of its epochs, so a client
 /// keeps such pages under it by their limit.
-pub const MAX_MESSAGE_SIZE: usize = 64 << 20;
+pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// The most payload bytes one message carries.
+pub const CHUNK_SIZE: usize = 1024 * 1024;
 
 /// `value` bincode-encoded as consensus nodes exchange it.
 ///
@@ -53,6 +56,8 @@ pub fn part_to(part: Part) -> proto::Part {
         Part::CertsKnown => proto::Part::CertsKnown,
         Part::PayloadInfo => proto::Part::PayloadInfo,
         Part::Index => proto::Part::Index,
+        Part::PayloadStored => proto::Part::PayloadStored,
+        Part::State => proto::Part::State,
     }
 }
 
@@ -65,6 +70,8 @@ pub fn part_from(part: i32) -> anyhow::Result<Part> {
         Ok(proto::Part::CertsKnown) => Ok(Part::CertsKnown),
         Ok(proto::Part::PayloadInfo) => Ok(Part::PayloadInfo),
         Ok(proto::Part::Index) => Ok(Part::Index),
+        Ok(proto::Part::PayloadStored) => Ok(Part::PayloadStored),
+        Ok(proto::Part::State) => Ok(Part::State),
         Ok(proto::Part::Unspecified) | Err(_) => anyhow::bail!("not a part: {part}"),
     }
 }
@@ -78,6 +85,7 @@ pub fn parts_to(parts: &Parts) -> anyhow::Result<proto::Parts> {
         cert2: parts.cert2.as_ref().map(encode).transpose()?,
         state_cert: parts.state_cert.as_ref().map(encode).transpose()?,
         certs_known: parts.certs_known,
+        state: parts.state.as_ref().map(encode).transpose()?,
     })
 }
 
@@ -91,7 +99,20 @@ pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
         cert2: decode_maybe(parts.cert2).context("Certificate2")?,
         state_cert: decode_maybe(parts.state_cert).context("state certificate")?,
         certs_known: parts.certs_known,
+        state: decode_maybe(parts.state).context("state")?,
     })
+}
+
+/// `payload` in chunks of at most [`CHUNK_SIZE`], sharing its bytes.
+///
+/// An empty payload is one empty chunk.
+pub fn chunks(payload: Bytes) -> impl Iterator<Item = Bytes> {
+    let ends = (CHUNK_SIZE..payload.len()).step_by(CHUNK_SIZE);
+    let starts = std::iter::once(0).chain(ends.clone());
+    let ends = ends.chain(std::iter::once(payload.len()));
+    starts
+        .zip(ends)
+        .map(move |(start, end)| payload.slice(start..end))
 }
 
 /// `range` as sent.

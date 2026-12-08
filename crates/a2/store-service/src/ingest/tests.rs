@@ -1,0 +1,436 @@
+//! Ingesting from a decide log that the tests drive.
+
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use committable::Committable;
+use consensus_api::{
+    BODY_FORMAT, DecideLogServer,
+    proto::{
+        AckPayloadRequest, AckRequest, AckResponse, Body, Decided, PayloadChunk, PayloadHead,
+        PayloadOffer, Progress, ServiceRecords, StakeTable, Start, State, SubscribeRequest,
+        SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog, payload_offer,
+        subscribe_response::Event,
+    },
+};
+use espresso_types::{
+    ChainConfig, Leaf2, Payload, SeqTypes, v0_3::RewardAmount, v0_4::RewardAccountV2,
+};
+use futures::{
+    StreamExt, TryStreamExt,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    stream::{self, BoxStream},
+};
+use hotshot_types::{
+    PeerConfig,
+    data::{BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, ViewNumber},
+    traits::{BlockPayload, EncodeBytes},
+};
+use store_api::{BlockState, Item, Missing, Order, Part, PayloadSource, Store, wire};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
+use tonic::{
+    Request, Response, Status,
+    transport::{Server, server::TcpIncoming},
+};
+
+use super::{BadEntry, ChainBroken, payloads};
+use crate::{
+    LocalStore,
+    chain::conformance::payload_commitment,
+    epochs::tests::signed_record,
+    tests::{genesis, memory_store},
+};
+
+/// Decided blocks are stored and acknowledged once final.
+#[tokio::test]
+async fn ingests_decided_blocks() {
+    let (log, entries, _offers) = FakeLog::new();
+    let store = ingesting(&log).await;
+    let items = chain(3).await;
+    entries.unbounded_send(start(2, 0)).unwrap();
+    for item in &items {
+        entries.unbounded_send(entry(item, None)).unwrap();
+    }
+    eventually(async || store.bounds().await.unwrap().newest == Some(BlockNumber::new(2))).await;
+    for item in &items {
+        let stored = store.item(item.height()).await.unwrap();
+        assert_eq!(stored.as_ref(), Some(item));
+    }
+    // Only the block two views behind the newest is final; no payload came for any.
+    eventually(async || log.acked() == vec![(0, 1)]).await;
+
+    entries
+        .unbounded_send(Event::Progress(Progress { newest_view: 4 }))
+        .unwrap();
+    eventually(async || log.acked() == vec![(0, 1), (1, 3)]).await;
+}
+
+/// An offered payload is stored and acknowledged, and the block that has it is acknowledged
+/// before it is final.
+#[tokio::test]
+async fn takes_and_acknowledges_offered_payloads() {
+    let (log, entries, offers) = FakeLog::new();
+    let store = ingesting(&log).await;
+    let items = chain(2).await;
+    let commitment = items[1].proposal.payload_commitment();
+    let encoded = wire::encode(&commitment).unwrap();
+    let payload = Bytes::from(vec![7; store_api::wire::CHUNK_SIZE + 5]);
+    let head = PayloadHead {
+        view: 1,
+        payload_commitment: encoded.clone(),
+        ns_table: Bytes::copy_from_slice(&Payload::empty().1.encode()),
+        size: payload.len() as u64,
+    };
+    offers
+        .unbounded_send(payload_offer::Event::Head(head))
+        .unwrap();
+    for data in [payload.slice(..3), payload.slice(3..)] {
+        let chunk = PayloadChunk { data };
+        offers
+            .unbounded_send(payload_offer::Event::Chunk(chunk))
+            .unwrap();
+    }
+    eventually(async || log.acked_payloads() == vec![(1, encoded.clone())]).await;
+    let Some(PayloadSource::Chunks(chunks)) = store.payload(&commitment, None).await.unwrap()
+    else {
+        panic!("the payload is held");
+    };
+    let chunks: Vec<Bytes> = chunks.try_collect().await.unwrap();
+    assert_eq!(Bytes::from(chunks.concat()), payload);
+
+    entries.unbounded_send(start(20, 0)).unwrap();
+    for item in &items {
+        entries.unbounded_send(entry(item, None)).unwrap();
+    }
+    eventually(async || log.acked() == vec![(1, 2)]).await;
+    // The payload is indexed after it was acknowledged.
+    let indexed = async || {
+        let heights = BlockNumber::new(1)..BlockNumber::new(2);
+        let missing = store.missing(Missing::Part(Part::Index), heights, 1, Order::OldestFirst);
+        missing.await.unwrap().is_empty()
+    };
+    eventually(indexed).await;
+
+    // An empty payload is complete with its head; an empty chunk after it does no harm.
+    let empty = Payload::empty().1;
+    let head = PayloadHead {
+        view: 2,
+        payload_commitment: wire::encode(&payload_commitment(8)).unwrap(),
+        ns_table: Bytes::copy_from_slice(&empty.encode()),
+        size: 0,
+    };
+    let chunk = PayloadChunk { data: Bytes::new() };
+    offers
+        .unbounded_send(payload_offer::Event::Head(head.clone()))
+        .unwrap();
+    offers
+        .unbounded_send(payload_offer::Event::Chunk(chunk))
+        .unwrap();
+    let mut second = head;
+    second.view = 3;
+    second.payload_commitment = wire::encode(&payload_commitment(9)).unwrap();
+    offers
+        .unbounded_send(payload_offer::Event::Head(second))
+        .unwrap();
+    eventually(async || log.acked_payloads().len() == 3).await;
+}
+
+/// The state after a block, the stake tables and the service records are stored, leaving out
+/// what does not decode.
+#[tokio::test]
+async fn stores_the_state_stake_tables_and_records() {
+    let (log, entries, _offers) = FakeLog::new();
+    let store = ingesting(&log).await;
+    let items = chain(1).await;
+    let rewards: Vec<(RewardAccountV2, RewardAmount)> = Vec::new();
+    let state = State {
+        frontier: Bytes::new(),
+        chain_config: wire::encode(&ChainConfig::default()).unwrap(),
+        reward_changes: wire::encode(&rewards).unwrap(),
+    };
+    let table: Vec<PeerConfig<SeqTypes>> = Vec::new();
+    let epoch = EpochNumber::new(3);
+    let record = signed_record(*epoch, 0, 1, "api");
+    let events = [
+        start(20, 0),
+        entry(&items[0], Some(state)),
+        Event::StakeTable(StakeTable {
+            epoch: *epoch,
+            table: wire::encode(&table).unwrap(),
+        }),
+        Event::StakeTable(StakeTable {
+            epoch: *epoch + 1,
+            table: Bytes::from_static(b"garbage"),
+        }),
+        Event::ServiceRecords(ServiceRecords {
+            epoch: *epoch,
+            records: vec![record.clone(), Bytes::from_static(b"garbage")],
+        }),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    let records = Some((epoch, vec![record]));
+    eventually(async || store.service_records(Some(epoch)).await.unwrap() == records).await;
+    assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table));
+    assert_eq!(store.stake_table(epoch + 1).await.unwrap(), None);
+    let state = BlockState {
+        frontier: None,
+        chain_config: ChainConfig::default(),
+        reward_changes: rewards,
+    };
+    let stored = store.state(BlockNumber::new(0)).await.unwrap();
+    assert_eq!(stored, Some(state));
+}
+
+/// A block that differs from the one the store holds at its height stops ingesting, and the
+/// store keeps its block.
+#[tokio::test]
+async fn a_broken_chain_stops_ingesting() {
+    let (log, entries, _offers) = FakeLog::new();
+    let items = chain(2).await;
+    let mut other = items[1].clone();
+    *other.proposal.block_header_mut().payload_commitment_mut() = payload_commitment(99);
+    other.cert1.data.leaf_commit = other.proposal.commit();
+    let events = [
+        start(20, 0),
+        entry(&items[0], None),
+        entry(&items[1], None),
+        entry(&other, None),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    let store = memory_store(None);
+    let err = stopped(&log, &store).await;
+    assert!(err.is::<ChainBroken>(), "{err:#}");
+    let stored = store.item(BlockNumber::new(1)).await.unwrap();
+    assert_eq!(stored.as_ref(), Some(&items[1]));
+}
+
+/// An entry that does not decode, or a stream of bodies of another format, stops ingesting.
+#[tokio::test]
+async fn an_unreadable_entry_stops_ingesting() {
+    let items = chain(1).await;
+    let Event::Decided(mut garbled) = entry(&items[0], None) else {
+        unreachable!()
+    };
+    garbled.body.as_mut().unwrap().proposal = Bytes::from_static(b"garbage");
+    let mut other_format = start(20, 0);
+    let Event::Start(start) = &mut other_format else {
+        unreachable!()
+    };
+    start.body_format = BODY_FORMAT + 1;
+    for events in [
+        vec![self::start(20, 0), Event::Decided(garbled)],
+        vec![other_format],
+    ] {
+        let (log, entries, _offers) = FakeLog::new();
+        for event in events {
+            entries.unbounded_send(event).unwrap();
+        }
+        let store = memory_store(None);
+        let err = stopped(&log, &store).await;
+        assert!(err.is::<BadEntry>(), "{err:#}");
+        assert_eq!(store.bounds().await.unwrap().newest, None);
+    }
+}
+
+/// A decide log that sends what the test gives it to its first subscriptions, and records what
+/// was acknowledged.
+#[derive(Default)]
+struct FakeLog {
+    entries: Mutex<Option<UnboundedReceiver<Event>>>,
+    offers: Mutex<Option<UnboundedReceiver<payload_offer::Event>>>,
+    acked: Mutex<Vec<(u64, u64)>>,
+    acked_payloads: Mutex<Vec<(u64, Bytes)>>,
+}
+
+impl FakeLog {
+    /// The log, and where to send what its first subscriptions to entries and payloads get.
+    fn new() -> (
+        Arc<Self>,
+        UnboundedSender<Event>,
+        UnboundedSender<payload_offer::Event>,
+    ) {
+        let (entries, entries_rx) = unbounded();
+        let (offers, offers_rx) = unbounded();
+        let log = Self {
+            entries: Mutex::new(Some(entries_rx)),
+            offers: Mutex::new(Some(offers_rx)),
+            ..Default::default()
+        };
+        (Arc::new(log), entries, offers)
+    }
+
+    fn acked(&self) -> Vec<(u64, u64)> {
+        self.acked.lock().unwrap().clone()
+    }
+
+    fn acked_payloads(&self) -> Vec<(u64, Bytes)> {
+        self.acked_payloads.lock().unwrap().clone()
+    }
+}
+
+#[tonic::async_trait]
+impl DecideLog for FakeLog {
+    type SubscribeStream = BoxStream<'static, Result<SubscribeResponse, Status>>;
+    type TakePayloadsStream = BoxStream<'static, Result<PayloadOffer, Status>>;
+
+    async fn subscribe(
+        &self,
+        _: Request<SubscribeRequest>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let taken = self.entries.lock().unwrap().take();
+        let events = match taken {
+            Some(events) => events.boxed(),
+            None => stream::pending().boxed(),
+        };
+        let responses = events.map(|event| Ok(SubscribeResponse { event: Some(event) }));
+        Ok(Response::new(responses.boxed()))
+    }
+
+    async fn ack(&self, request: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
+        let ranges = request.into_inner().ranges;
+        let mut acked = self.acked.lock().unwrap();
+        acked.extend(ranges.into_iter().map(|range| (range.start, range.end)));
+        Ok(Response::new(AckResponse {}))
+    }
+
+    async fn take_payloads(
+        &self,
+        _: Request<TakePayloadsRequest>,
+    ) -> Result<Response<Self::TakePayloadsStream>, Status> {
+        let taken = self.offers.lock().unwrap().take();
+        let events = match taken {
+            Some(events) => events.boxed(),
+            None => stream::pending().boxed(),
+        };
+        let offers = events.map(|event| Ok(PayloadOffer { event: Some(event) }));
+        Ok(Response::new(offers.boxed()))
+    }
+
+    async fn ack_payload(
+        &self,
+        request: Request<AckPayloadRequest>,
+    ) -> Result<Response<AckResponse>, Status> {
+        let request = request.into_inner();
+        let mut acked = self.acked_payloads.lock().unwrap();
+        acked.push((request.view, request.payload_commitment));
+        Ok(Response::new(AckResponse {}))
+    }
+}
+
+/// A store in memory that ingests entries and payloads from `log`.
+async fn ingesting(log: &Arc<FakeLog>) -> LocalStore {
+    let addr = serve(log).await;
+    let store = memory_store(None);
+    let ingesting = store.clone();
+    tokio::spawn(async move { super::run(addr, &ingesting).await });
+    let taking = store.clone();
+    tokio::spawn(async move { payloads::run(addr, &taking).await });
+    store
+}
+
+/// Why ingesting from `log` into `store` stopped.
+async fn stopped(log: &Arc<FakeLog>, store: &LocalStore) -> anyhow::Error {
+    let addr = serve(log).await;
+    timeout(Duration::from_secs(10), super::run(addr, store))
+        .await
+        .expect("ingesting stops")
+}
+
+async fn serve(log: &Arc<FakeLog>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        Server::builder()
+            .add_service(DecideLogServer::from_arc(log.clone()))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    addr
+}
+
+/// Waits until `check` holds.
+async fn eventually(mut check: impl AsyncFnMut() -> bool) {
+    let waited = timeout(Duration::from_secs(10), async {
+        while !check().await {
+            sleep(Duration::from_millis(10)).await;
+        }
+    });
+    waited.await.expect("the condition holds in time");
+}
+
+fn start(finality_views: u64, newest_view: u64) -> Event {
+    Event::Start(Start {
+        earliest_height: Some(0),
+        body_format: BODY_FORMAT,
+        finality_views,
+        newest_view,
+    })
+}
+
+/// The decided entry of `item`, with the state after it, if given.
+fn entry(item: &Item, state: Option<State>) -> Event {
+    let proposal = &item.proposal;
+    Event::Decided(Decided {
+        height: proposal.height(),
+        view: *proposal.view_number(),
+        epoch: 0,
+        block_hash: wire::encode(&proposal.commit()).unwrap(),
+        parent_hash: wire::encode(&proposal.parent_commitment()).unwrap(),
+        payload_commitment: wire::encode(&proposal.payload_commitment()).unwrap(),
+        body: Some(Body {
+            format: BODY_FORMAT,
+            proposal: wire::encode(proposal).unwrap(),
+            cert1: wire::encode(&item.cert1).unwrap(),
+            cert2: Bytes::new(),
+            vid_common: Bytes::new(),
+            state_cert: Bytes::new(),
+            state,
+        }),
+    })
+}
+
+/// The first `n` blocks of a chain from genesis, the block at each height decided in the view of
+/// that number, and each certified.
+async fn chain(n: u64) -> Vec<Item> {
+    let genesis = genesis().await;
+    let mut items: Vec<Item> = Vec::new();
+    for height in 0..n {
+        let proposal = match items.last() {
+            None => genesis.proposal.clone(),
+            Some(parent) => {
+                let mut header = genesis.proposal.block_header().clone();
+                *header.height_mut() = height;
+                *header.payload_commitment_mut() = payload_commitment(height);
+                Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
+                    proposal: QuorumProposal2 {
+                        block_header: header,
+                        view_number: ViewNumber::new(height),
+                        epoch: None,
+                        justify_qc: parent.cert1.clone(),
+                        next_epoch_justify_qc: None,
+                        upgrade_certificate: None,
+                        view_change_evidence: None,
+                        next_drb_result: None,
+                        state_cert: None,
+                    },
+                })
+            },
+        };
+        let mut cert1 = genesis.cert1.clone();
+        cert1.data.leaf_commit = proposal.commit();
+        cert1.data.block_number = Some(height);
+        cert1.view_number = ViewNumber::new(height);
+        items.push(Item { proposal, cert1 });
+    }
+    items
+}

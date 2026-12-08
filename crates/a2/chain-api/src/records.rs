@@ -29,8 +29,8 @@ pub fn to_proto(record: Record, skip_vid_common: bool) -> proto::Record {
             Part::StateCert => sent.state_cert = data,
             Part::CertsKnown => sent.certs_known = true,
             Part::PayloadInfo => sent.payload_info = data,
-            // A record leaves it out: the receiver's writer computes it from the payload.
-            Part::Index => {},
+            // A record leaves them out; see `Part`.
+            Part::Index | Part::PayloadStored | Part::State => {},
         }
     }
     sent

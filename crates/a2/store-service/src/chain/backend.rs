@@ -41,9 +41,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// The item of `height` and those of `parts` it has, read together.
     ///
     /// The item is the encoded [`Item`](crate::Item), whose proposal has no payload. The parts come
-    /// in [`Part`] order: nothing for [`Part::CertsKnown`] and [`Part::Index`], whose presence is
-    /// all they tell, and the encoded value for every other part. A height without an item reads
-    /// as `None`, whatever parts it has.
+    /// in [`Part`] order: nothing for [`Part::CertsKnown`], [`Part::Index`] and
+    /// [`Part::PayloadStored`], whose presence is all they tell, and the encoded value for every
+    /// other part. A height without an item reads as `None`, whatever parts it has.
     async fn read(
         &self,
         height: BlockNumber,

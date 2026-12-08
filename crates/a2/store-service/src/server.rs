@@ -5,17 +5,21 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use bytes::BytesMut;
+use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    Item, Lookup, Missing, Order, Store,
-    proto::{self, store_server::StoreServer},
+    Item, Lookup, Missing, Order, PayloadSource, Store,
+    proto::{
+        self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
+    },
     wire::{
         MAX_MESSAGE_SIZE, decode, decode_json, encode, encode_json, limit_from, part_from, part_to,
         parts_from, range_from, range_to,
     },
 };
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 /// The store service over `store`.
 ///
@@ -35,6 +39,7 @@ type Answer<T> = Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl proto::store_server::Store for Service {
     type ChangesStream = BoxStream<'static, Result<proto::ChangesResponse, Status>>;
+    type GetPayloadStream = BoxStream<'static, Result<proto::GetPayloadResponse, Status>>;
 
     async fn changes(&self, _: Request<proto::ChangesRequest>) -> Answer<Self::ChangesStream> {
         let changes = self.store.changes().await.map_err(internal)?;
@@ -102,6 +107,17 @@ impl proto::store_server::Store for Service {
                 .map(encode)
                 .transpose()
                 .map_err(internal)?,
+        }))
+    }
+
+    async fn get_state(
+        &self,
+        request: Request<proto::GetStateRequest>,
+    ) -> Answer<proto::GetStateResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let state = self.store.state(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStateResponse {
+            state: state.as_ref().map(encode).transpose().map_err(internal)?,
         }))
     }
 
@@ -268,23 +284,66 @@ impl proto::store_server::Store for Service {
 
     async fn get_payload(
         &self,
-        _: Request<proto::GetPayloadRequest>,
-    ) -> Answer<proto::GetPayloadResponse> {
-        Err(not_served("GetPayload"))
+        request: Request<proto::GetPayloadRequest>,
+    ) -> Answer<Self::GetPayloadStream> {
+        let request = request.into_inner();
+        let commitment = decode(&request.commitment).map_err(invalid)?;
+        let range = request.range.map(|range| range.start..range.end);
+        let source = self.store.payload(&commitment, range).await;
+        let responses = match source.map_err(internal)? {
+            None => futures::stream::empty().boxed(),
+            Some(PayloadSource::Url(url)) => {
+                let response = proto::GetPayloadResponse {
+                    data: Some(Data::Url(url.into())),
+                };
+                futures::stream::once(async { Ok(response) }).boxed()
+            },
+            Some(PayloadSource::Chunks(chunks)) => chunks
+                .map(|chunk| {
+                    Ok(proto::GetPayloadResponse {
+                        data: Some(Data::Chunk(chunk.map_err(internal)?)),
+                    })
+                })
+                .boxed(),
+        };
+        Ok(Response::new(responses))
     }
 
     async fn get_payload_status(
         &self,
-        _: Request<proto::GetPayloadStatusRequest>,
+        request: Request<proto::GetPayloadStatusRequest>,
     ) -> Answer<proto::GetPayloadStatusResponse> {
-        Err(not_served("GetPayloadStatus"))
+        let commitment = decode(&request.into_inner().commitment).map_err(invalid)?;
+        let status = self.store.payload_status(&commitment).await;
+        let status = status.map_err(internal)?;
+        Ok(Response::new(proto::GetPayloadStatusResponse {
+            held: status.held,
+            stored: status.stored,
+        }))
+    }
+
+    async fn get_stake_table(
+        &self,
+        request: Request<proto::GetStakeTableRequest>,
+    ) -> Answer<proto::GetStakeTableResponse> {
+        let epoch = EpochNumber::new(request.into_inner().epoch);
+        let table = self.store.stake_table(epoch).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStakeTableResponse {
+            table: table.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
     }
 
     async fn get_service_records(
         &self,
-        _: Request<proto::GetServiceRecordsRequest>,
+        request: Request<proto::GetServiceRecordsRequest>,
     ) -> Answer<proto::GetServiceRecordsResponse> {
-        Err(not_served("GetServiceRecords"))
+        let epoch = request.into_inner().epoch.map(EpochNumber::new);
+        let records = self.store.service_records(epoch).await;
+        let (epoch, records) = records.map_err(internal)?.unzip();
+        Ok(Response::new(proto::GetServiceRecordsResponse {
+            epoch: epoch.map(|epoch| *epoch),
+            records: records.unwrap_or_default(),
+        }))
     }
 
     async fn save_block(
@@ -313,6 +372,43 @@ impl proto::store_server::Store for Service {
             .await
             .map_err(internal)?;
         Ok(Response::new(proto::SavePartsResponse {}))
+    }
+
+    async fn save_payload(
+        &self,
+        request: Request<Streaming<proto::SavePayloadRequest>>,
+    ) -> Answer<proto::SavePayloadResponse> {
+        let mut requests = request.into_inner();
+        let Some(Event::Head(head)) = requests.message().await?.and_then(|request| request.event)
+        else {
+            return Err(Status::invalid_argument("a payload without a head"));
+        };
+        let commitment = decode(&head.commitment).map_err(invalid)?;
+        let ns_table = NsTable::from_bytes_unchecked(&head.ns_table);
+        let size = usize::try_from(head.size).map_err(|_| Status::invalid_argument("too large"))?;
+        // The size is the client's word, so it is not trusted with the allocation.
+        let mut payload = BytesMut::with_capacity(size.min(MAX_MESSAGE_SIZE));
+        while let Some(request) = requests.message().await? {
+            let chunk = match request.event {
+                Some(Event::Chunk(chunk)) => chunk,
+                Some(Event::Head(_)) => {
+                    return Err(Status::invalid_argument("a payload head within a payload"));
+                },
+                None => return Err(Status::invalid_argument("a request without an event")),
+            };
+            if payload.len() + chunk.len() > size {
+                return Err(Status::invalid_argument("a payload longer than announced"));
+            }
+            payload.extend_from_slice(&chunk);
+        }
+        if payload.len() != size {
+            return Err(Status::invalid_argument("a payload shorter than announced"));
+        }
+        self.store
+            .save_payload(&commitment, &ns_table, payload.freeze())
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SavePayloadResponse {}))
     }
 
     async fn save_membership(
