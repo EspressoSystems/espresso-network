@@ -108,6 +108,12 @@ struct Inner {
     /// Only ever moves forward.
     prune_cutoff: EpochNumber,
 
+    /// The lowest epoch whose committee was put in memory with SLH-DSA keys, or
+    /// whose stored stake table is SLH-DSA by `reload_stake`. Eviction keeps it.
+    ///
+    /// Only ever moves back.
+    first_slh_dsa_epoch: Option<EpochNumber>,
+
     first_epoch: EpochNumber,
 
     /// Fixed block reward (used only in V3).
@@ -550,6 +556,7 @@ impl EpochCommittees {
                 snapshots,
                 all_validators: BTreeMap::new(),
                 prune_cutoff: EpochNumber::genesis(),
+                first_slh_dsa_epoch: None,
                 first_epoch,
                 fixed_block_reward,
             })),
@@ -994,6 +1001,11 @@ impl EpochCommittees {
             },
         };
 
+        let first_slh_dsa_epoch = self.first_stored_slh_dsa_epoch(&loaded_stake).await;
+        if let Some(epoch) = first_slh_dsa_epoch {
+            self.inner.write().note_slh_dsa_epoch(epoch);
+        }
+
         let first_epoch = self.inner.read().first_epoch;
         for (epoch, (validators, block_reward), stake_table_hash, scheme) in loaded_stake {
             // `new` seeded the epochs up to `first_epoch + 1` with the genesis stake table.
@@ -1013,6 +1025,59 @@ impl EpochCommittees {
                 .write()
                 .put_epoch_committee(epoch, Arc::new(committee));
         }
+    }
+
+    /// The lowest stored epoch whose stake table is SLH-DSA, from the reloaded
+    /// tables `reloaded` and, when the oldest of them is already SLH-DSA, from
+    /// the older stored tables.
+    #[cfg(feature = "node")]
+    async fn first_stored_slh_dsa_epoch(
+        &self,
+        reloaded: &[crate::v0_3::IndexedStake],
+    ) -> Option<EpochNumber> {
+        let oldest = reloaded.iter().map(|(epoch, ..)| *epoch).min()?;
+        let first_reloaded = reloaded
+            .iter()
+            .filter(|(.., scheme)| *scheme == SchemeId::SlhDsa)
+            .map(|(epoch, ..)| *epoch)
+            .min()?;
+        if first_reloaded > oldest {
+            return Some(first_reloaded);
+        }
+        Some(self.search_stored_slh_dsa_epoch(first_reloaded).await)
+    }
+
+    /// The lowest stored epoch with an SLH-DSA stake table, where the stored
+    /// table of `known` is SLH-DSA.
+    ///
+    /// The switch has no way back, so the stored tables are BLS up to some epoch
+    /// and SLH-DSA from it on, and a binary search reads about log2 of their count.
+    /// A failed read ends the search at the lowest SLH-DSA epoch found so far,
+    /// which is never below the real switch.
+    #[cfg(feature = "node")]
+    async fn search_stored_slh_dsa_epoch(&self, known: EpochNumber) -> EpochNumber {
+        let persistence = self.fetcher.persistence.lock().await;
+        let below: Vec<EpochNumber> = match persistence.stored_stake_epochs().await {
+            Ok(stored) => stored.range(..known).copied().collect(),
+            Err(err) => {
+                warn!(%err, "cannot list the stored stake tables below epoch {known}");
+                return known;
+            },
+        };
+        // `below[..low]` is BLS, `below[high..]` and `first` are SLH-DSA.
+        let (mut low, mut high, mut first) = (0, below.len(), known);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match persistence.load_stake(below[middle]).await {
+                Ok(Some((.., SchemeId::SlhDsa))) => (first, high) = (below[middle], middle),
+                Ok(Some(_)) => low = middle + 1,
+                Ok(None) | Err(_) => {
+                    warn!(epoch = %below[middle], "cannot read a stored stake table's scheme");
+                    break;
+                },
+            }
+        }
+        first
     }
 
     /// Get root leaf header for a given epoch
@@ -1422,6 +1487,10 @@ impl Membership<SeqTypes> for EpochCommittees {
         self.inner.read().snapshots.keys().max().copied()
     }
 
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        self.inner.read().first_slh_dsa_epoch
+    }
+
     fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<SeqTypes>>) {
         let indexed_committee: HashMap<PubKey, _> = committee
             .iter()
@@ -1595,6 +1664,9 @@ impl Inner {
     /// Rebuild (or insert) the snapshot for `epoch` carrying forward
     /// `randomized` from any existing snapshot for that epoch.
     fn put_epoch_committee(&mut self, epoch: EpochNumber, committee: Arc<EpochCommittee>) {
+        if committee.scheme == SchemeId::SlhDsa {
+            self.note_slh_dsa_epoch(epoch);
+        }
         let randomized = self
             .snapshots
             .get(&epoch)
@@ -1604,6 +1676,14 @@ impl Inner {
         self.snapshots.insert(
             epoch,
             EpochSnapshot::new(epoch, first_epoch, committee, randomized, da_committee),
+        );
+    }
+
+    /// Lower the first SLH-DSA epoch to `epoch`, if `epoch` is below it.
+    fn note_slh_dsa_epoch(&mut self, epoch: EpochNumber) {
+        self.first_slh_dsa_epoch = Some(
+            self.first_slh_dsa_epoch
+                .map_or(epoch, |first| first.min(epoch)),
         );
     }
 

@@ -18,7 +18,7 @@ use hotshot_types::{
         election::{GenesisStakeTables, Membership, MembershipSnapshot, NoStakeTableHash},
         leaf_fetcher_network::LeafFetcherNetwork,
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     utils::{epoch_from_block_number, root_block_in_epoch, transition_block_for_epoch},
 };
@@ -203,6 +203,24 @@ where
 
     fn highest_known_epoch(&self) -> Option<EpochNumber> {
         self.inner.read().epochs.iter().max().copied()
+    }
+
+    /// Read from the registered epochs on each call, as `add_quorum_committee`
+    /// can change the tables of epochs that are already registered.
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        let inner = self.inner.read();
+        inner
+            .epochs
+            .iter()
+            .copied()
+            .filter(|epoch| {
+                inner
+                    .table
+                    .stake_table(**epoch)
+                    .first()
+                    .is_some_and(|entry| entry.signature_key.scheme() == SchemeId::SlhDsa)
+            })
+            .min()
     }
 
     async fn add_epoch_root(
