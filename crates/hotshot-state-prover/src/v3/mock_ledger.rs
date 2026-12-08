@@ -9,7 +9,7 @@ use ark_std::{
     UniformRand,
     rand::{Rng, RngCore, rngs::StdRng},
 };
-use espresso_types::SeqTypes;
+use espresso_types::{PubKey, SeqTypes};
 use hotshot_contract_adapter::{
     field_to_u256, jellyfish::open_key, light_client::derive_signed_state_digest,
 };
@@ -83,7 +83,7 @@ pub struct MockLedger {
     pub(crate) qc_keys: Vec<BLSVerKey>,
     pub(crate) state_keys: Vec<(SchnorrSignKey, SchnorrVerKey)>,
     pub(crate) auth_root: FixedBytes<32>,
-    key_archive: HashMap<BLSVerKey, SchnorrSignKey>,
+    key_archive: HashMap<PubKey, SchnorrSignKey>,
 }
 
 impl MockLedger {
@@ -94,7 +94,7 @@ impl MockLedger {
         let (qc_keys, state_keys) = key_pairs_for_testing(num_validators, &mut rng);
         let mut key_archive = HashMap::new();
         for i in 0..qc_keys.len() {
-            key_archive.insert(qc_keys[i], state_keys[i].0.clone());
+            key_archive.insert(qc_keys[i].into(), state_keys[i].0.clone());
         }
         let voting_st = stake_table_for_testing(&qc_keys, &state_keys);
         let next_voting_st = voting_st.clone();
@@ -223,9 +223,11 @@ impl MockLedger {
             let exit_idx = self.rng.next_u32() as usize % self.qc_keys.len();
             let exit_qc_key = self.qc_keys[exit_idx];
 
-            st_map.remove(&exit_qc_key).unwrap_or_else(|| {
-                panic!("failed to deregister {exit_idx}-th key");
-            });
+            st_map
+                .remove(&PubKey::from(exit_qc_key))
+                .unwrap_or_else(|| {
+                    panic!("failed to deregister {exit_idx}-th key");
+                });
             self.qc_keys.remove(exit_idx);
             self.state_keys.remove(exit_idx);
         }
@@ -240,17 +242,18 @@ impl MockLedger {
             let amount = U256::from(self.rng.gen_range(1..1000u32));
 
             st_map.insert(
-                bls_key,
+                bls_key.into(),
                 PeerConfig {
                     stake_table_entry: StakeTableEntry {
-                        stake_key: bls_key,
+                        stake_key: bls_key.into(),
                         stake_amount: amount,
                     },
                     state_ver_key: schnorr_key.1.clone(),
                     connect_info: None,
                 },
             );
-            self.key_archive.insert(bls_key, schnorr_key.0.clone());
+            self.key_archive
+                .insert(bls_key.into(), schnorr_key.0.clone());
             self.qc_keys.push(bls_key);
             self.state_keys.push(schnorr_key);
         }
@@ -266,7 +269,7 @@ impl MockLedger {
         let voting_st_state = self.voting_stake_table_state();
         let next_st_state = self.next_stake_table_state();
 
-        let st: Vec<(BLSVerKey, U256, SchnorrVerKey)> = self
+        let st: Vec<(PubKey, U256, SchnorrVerKey)> = self
             .voting_st
             .iter()
             .map(|config| {

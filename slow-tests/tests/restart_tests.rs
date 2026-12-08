@@ -51,7 +51,7 @@ use hotshot_orchestrator::run_orchestrator;
 use hotshot_types::{
     PeerConfig, consensus_signature::ConsensusPrivKey, data::EpochNumber, event::LeafInfo,
     light_client::StateKeyPair, network::NetworkConfig, new_protocol::CoordinatorEvent,
-    signature_key::BLSPubKey, simple_vote::HasEpoch, traits::signature_key::SignatureKey, x25519,
+    simple_vote::HasEpoch, traits::signature_key::SignatureKey, x25519,
 };
 use http_client::{Client, Url, error::ClientErr};
 use itertools::Itertools;
@@ -868,7 +868,7 @@ impl TestNetwork {
         let hss_staking: Vec<PeerConfig<SeqTypes>> = staking_keys
             .iter()
             .map(|(bls, state)| PeerConfig {
-                stake_table_entry: BLSPubKey::from_private(bls).stake_table_entry(U256::from(1)),
+                stake_table_entry: PubKey::from_private(bls).stake_table_entry(U256::from(1)),
                 state_ver_key: state.ver_key(),
                 connect_info: None,
             })

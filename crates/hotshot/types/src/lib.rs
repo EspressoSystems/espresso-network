@@ -27,6 +27,7 @@ use crate::{addr::NetAddr, utils::bincode_opts};
 
 pub mod addr;
 pub mod consensus;
+pub mod consensus_pub_key;
 pub mod consensus_signature;
 pub mod constants;
 pub mod data;
