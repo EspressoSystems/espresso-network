@@ -22,10 +22,11 @@ use hotshot_example_types::{
 };
 use hotshot_types::{
     PeerConfig,
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, VidCommitment},
     drb::DrbResult,
     epoch_membership::{EpochMembershipCoordinator, ResidentEpochReadiness},
-    signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signature_key::{BLSPubKey, SchnorrPubKey},
     signer::Signer,
     traits::{
         election::Membership,
@@ -499,6 +500,6 @@ fn nodes() -> Vec<PeerConfig<TestTypes>> {
 }
 
 /// The key pair of the test node with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }

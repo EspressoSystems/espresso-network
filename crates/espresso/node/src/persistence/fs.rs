@@ -14,8 +14,8 @@ use async_lock::RwLock;
 use async_trait::async_trait;
 use clap::Parser;
 use espresso_types::{
-    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, Payload, PubKey,
-    RegisteredValidatorMap, SeqTypes, StakeTableHash,
+    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, Payload, RegisteredValidatorMap,
+    SeqTypes, StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{
@@ -35,6 +35,7 @@ use hotshot_types::{
     initializer::InitializerEpochInfo,
     message::{Proposal, convert_proposal},
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         CertificatePair, LightClientStateUpdateCertificateV1, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
@@ -1981,7 +1982,7 @@ impl MembershipPersistence for Persistence {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         let inner = self.inner.read().await;
         let dir_path = inner.stake_table_dir_path();
         let validators_dir = dir_path.join("validators");
@@ -1999,7 +2000,7 @@ impl MembershipPersistence for Persistence {
             format!("Failed to deserialize validators at {file_path:?}. epoch = {epoch}")
         })?;
 
-        let mut values: Vec<RegisteredValidator<PubKey>> = map.into_values().collect();
+        let mut values: Vec<RegisteredValidator<BLSPubKey>> = map.into_values().collect();
         values.sort_by_key(|v| v.account);
 
         let start = offset as usize;
