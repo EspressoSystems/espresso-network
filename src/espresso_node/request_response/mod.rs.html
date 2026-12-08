@@ -3,7 +3,7 @@
 <a href=#3 id=3 data-nosnippet>3</a><span class="kw">use </span>data_source::DataSource;
 <a href=#4 id=4 data-nosnippet>4</a><span class="kw">use </span>derive_more::derive::Deref;
 <a href=#5 id=5 data-nosnippet>5</a><span class="kw">use </span>espresso_types::{PubKey, traits::SequencerPersistence};
-<a href=#6 id=6 data-nosnippet>6</a><span class="kw">use </span>hotshot_types::signature_key::BLSPrivKey;
+<a href=#6 id=6 data-nosnippet>6</a><span class="kw">use </span>hotshot_types::consensus_signature::ConsensusPrivKey;
 <a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>network::Sender;
 <a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span>recipient_source::RecipientSource;
 <a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>request::{Request, Response};
@@ -39,7 +39,7 @@
 <a href=#39 id=39 data-nosnippet>39</a>    <span class="doccomment">/// The public key of this node
 <a href=#40 id=40 data-nosnippet>40</a>    </span>public_key: PubKey,
 <a href=#41 id=41 data-nosnippet>41</a>    <span class="doccomment">/// The private key of this node
-<a href=#42 id=42 data-nosnippet>42</a>    </span>private_key: BLSPrivKey,
+<a href=#42 id=42 data-nosnippet>42</a>    </span>private_key: ConsensusPrivKey,
 <a href=#43 id=43 data-nosnippet>43</a>}
 <a href=#44 id=44 data-nosnippet>44</a>
 <a href=#45 id=45 data-nosnippet>45</a><span class="kw">impl</span>&lt;P: SequencerPersistence&gt; RequestResponseProtocol&lt;P&gt; {
@@ -60,7 +60,7 @@
 <a href=#60 id=60 data-nosnippet>60</a>        <span class="comment">// The public key of this node
 <a href=#61 id=61 data-nosnippet>61</a>        </span>public_key: PubKey,
 <a href=#62 id=62 data-nosnippet>62</a>        <span class="comment">// The private key of this node
-<a href=#63 id=63 data-nosnippet>63</a>        </span>private_key: BLSPrivKey,
+<a href=#63 id=63 data-nosnippet>63</a>        </span>private_key: ConsensusPrivKey,
 <a href=#64 id=64 data-nosnippet>64</a>    ) -&gt; <span class="self">Self </span>{
 <a href=#65 id=65 data-nosnippet>65</a>        <span class="self">Self </span>{
 <a href=#66 id=66 data-nosnippet>66</a>            inner: RequestResponse::new(
