@@ -265,35 +265,7 @@ async fn late_nodes_bls_timeout_vote_is_answered_with_catchup_evidence_after_the
     // Taken out of the lock, so a failed assertion leaves no poisoned lock for
     // the networks still running.
     let tap = std::mem::take(&mut *tap.lock().unwrap());
-    let since_start = |at: &Instant| at.duration_since(started);
-    let Some(accepted) = tap.bls_timeout_votes_accepted.iter().min() else {
-        panic!("no live peer accepted a timeout vote named by the late node's BLS key");
-    };
-    let Some((evidence_at, evidence_view)) = tap
-        .evidence
-        .iter()
-        .filter(|(at, _)| at >= accepted)
-        .min_by_key(|(at, _)| *at)
-    else {
-        panic!(
-            "the late node got no catchup evidence after a peer accepted its BLS timeout vote at \
-             {:?}; evidence (time, view): {:?}",
-            since_start(accepted),
-            tap.evidence
-                .iter()
-                .map(|(at, view)| (since_start(at), *view))
-                .collect::<Vec<_>>()
-        );
-    };
-    if let Some(timed_out) = tap.first_led_view_timeout_votes.iter().min() {
-        assert!(
-            evidence_at < timed_out,
-            "the late node got catchup evidence for view {evidence_view} at {:?}, not before the \
-             peers timed out view {FIRST_LED_VIEW} at {:?}",
-            since_start(evidence_at),
-            since_start(timed_out)
-        );
-    }
+    tap.assert_vote_answered_before_timeout(started, FIRST_LED_VIEW);
 }
 
 // Helpers.
@@ -506,6 +478,43 @@ struct CatchupTap {
     /// When the late node accepted a timeout vote from a peer for the first
     /// view it leads.
     first_led_view_timeout_votes: Vec<Instant>,
+}
+
+impl CatchupTap {
+    /// A live peer accepted the late node's BLS-named timeout vote, and the
+    /// late node then got catchup evidence before the peers timed out
+    /// `first_led_view`, if they did. Times are reported from `started`.
+    fn assert_vote_answered_before_timeout(&self, started: Instant, first_led_view: ViewNumber) {
+        let since_start = |at: &Instant| at.duration_since(started);
+        let Some(accepted) = self.bls_timeout_votes_accepted.iter().min() else {
+            panic!("no live peer accepted a timeout vote named by the late node's BLS key");
+        };
+        let Some((evidence_at, evidence_view)) = self
+            .evidence
+            .iter()
+            .filter(|(at, _)| at >= accepted)
+            .min_by_key(|(at, _)| *at)
+        else {
+            panic!(
+                "the late node got no catchup evidence after a peer accepted its BLS timeout vote \
+                 at {:?}; evidence (time, view): {:?}",
+                since_start(accepted),
+                self.evidence
+                    .iter()
+                    .map(|(at, view)| (since_start(at), *view))
+                    .collect::<Vec<_>>()
+            );
+        };
+        if let Some(timed_out) = self.first_led_view_timeout_votes.iter().min() {
+            assert!(
+                evidence_at < timed_out,
+                "the late node got catchup evidence for view {evidence_view} at {:?}, not before \
+                 the peers timed out view {first_led_view} at {:?}",
+                since_start(evidence_at),
+                since_start(timed_out)
+            );
+        }
+    }
 }
 
 /// A drop predicate that drops nothing, and notes in `tap` when the other
