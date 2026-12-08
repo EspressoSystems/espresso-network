@@ -62,7 +62,7 @@ use crate::{
         self, advz_merkle_node::Node, header_response::Header as Shape,
         resolvable_chain_config::ChainConfig,
     },
-    v1::node::StakeTableWithEpochNumber,
+    v1::{node::StakeTableWithEpochNumber, status::NodePublicKeys},
 };
 
 impl From<ResolvableChainConfig> for proto::ResolvableChainConfig {
@@ -314,6 +314,22 @@ impl From<NodeLimits> for proto::NodeLimitsResponse {
     fn from(limits: NodeLimits) -> Self {
         proto::NodeLimitsResponse {
             window_limit: limits.window_limit as u64,
+        }
+    }
+}
+
+impl From<NodePublicKeys> for proto::NodeKeysResponse {
+    fn from(keys: NodePublicKeys) -> Self {
+        proto::NodeKeysResponse {
+            eth_account: keys.eth_account.map(|account| format!("{account:#x}")),
+            consensus_key: Some(proto::BlsPublicKey {
+                key: keys.consensus_key.to_string(),
+            }),
+            state_ver_key: Some(proto::SchnorrPublicKey {
+                key: keys.state_ver_key.to_string(),
+            }),
+            x25519_key: keys.x25519_key.as_ref().map(ToString::to_string),
+            p2p_addr: keys.p2p_addr.as_ref().map(ToString::to_string),
         }
     }
 }
