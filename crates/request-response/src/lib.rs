@@ -651,7 +651,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use hotshot_types::signature_key::{BLSPrivKey, BLSPubKey};
+    use hotshot_types::{consensus_signature::ConsensusPrivKey, signature_key::BLSPubKey};
     use rand::Rng;
     use tokio::{sync::mpsc, task::JoinSet};
 
@@ -754,7 +754,11 @@ mod tests {
     /// Create fully connected test networks with `num_participants` participants
     fn create_participants(
         num: usize,
-    ) -> Vec<(TestSender, mpsc::Receiver<Bytes>, (BLSPubKey, BLSPrivKey))> {
+    ) -> Vec<(
+        TestSender,
+        mpsc::Receiver<Bytes>,
+        (BLSPubKey, ConsensusPrivKey),
+    )> {
         // The entire network
         let mut network = HashMap::new();
 
@@ -1037,7 +1041,7 @@ mod tests {
     fn create_protocols(
         num: usize,
         has_data: bool,
-    ) -> Vec<(TestProtocol, (BLSPubKey, BLSPrivKey))> {
+    ) -> Vec<(TestProtocol, (BLSPubKey, ConsensusPrivKey))> {
         create_participants(num)
             .into_iter()
             .map(|(sender, receiver, keypair)| {

@@ -5388,6 +5388,7 @@ mod tests {
         use committable::Commitment;
         use espresso_types::PubKey;
         use hotshot_types::{
+            consensus_signature::ConsensusSignature,
             data::{EpochNumber, ViewChangeEvidence2, ViewNumber},
             simple_certificate::{
                 TimeoutCertificate2, UpgradeCertificate, ViewSyncFinalizeCertificate2,
@@ -5398,7 +5399,11 @@ mod tests {
         use proto::view_change_evidence2::Evidence;
 
         let (_, private_key) = PubKey::generated_from_seed_indexed([7; 32], 0);
-        let signature = PubKey::sign(&private_key, b"vote", SchemeId::Bls).unwrap();
+        let ConsensusSignature::Bls(signature) =
+            PubKey::sign(&private_key, b"vote", SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
         let mut signers = bitvec::vec::BitVec::<usize, bitvec::order::Lsb0>::repeat(false, 4);
         signers.set(1, true);
         signers.set(3, true);
@@ -5410,7 +5415,7 @@ mod tests {
             },
             Commitment::from_raw([1; 32]),
             ViewNumber::new(9),
-            Some((signature.clone(), signers)),
+            Some((signature.clone(), signers).into()),
             PhantomData,
         );
         let Some(Evidence::Timeout(converted)) =

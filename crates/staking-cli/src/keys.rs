@@ -113,7 +113,7 @@ impl fmt::Debug for EspressoKeyArgs {
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey as _};
+    use hotshot_types::signature_key::BLSPubKey;
 
     use super::*;
     use crate::DEV_MNEMONIC;
@@ -151,7 +151,7 @@ mod tests {
 
         assert_eq!(
             BLSPubKey::from(consensus.ver_key()),
-            BLSPubKey::from_private(&keyset.staking)
+            BLSPubKey::from(&keyset.staking)
         );
         assert_eq!(
             state.ver_key(),

@@ -28,11 +28,12 @@ use hotshot_example_types::{
     storage_types::TestStorage,
 };
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, Leaf2, VidCommitment, VidDisperse2, VidDisperseShare2, ViewNumber},
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
         HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data,
@@ -106,7 +107,7 @@ pub struct Cache {
     /// By view, epoch and lock, the anchor's being `None`.
     timeout_certs: BTreeMap<(u64, u64, Option<CertKey>), TimeoutCertificate3<TestTypes>>,
     /// Each node's keys, by its number less one.
-    keys: Vec<(BLSPubKey, BLSPrivKey)>,
+    keys: Vec<(BLSPubKey, ConsensusPrivKey)>,
     /// The DRB result computed from an epoch root, by the root's leaf
     /// commitment and the epoch the result is for.
     drbs: BTreeMap<(Commitment<Leaf2<TestTypes>>, u64), DrbResult>,
@@ -123,9 +124,9 @@ pub struct World {
     epoch_height: u64,
     membership: EpochMembershipCoordinator<TestTypes>,
     committees: Committees,
-    keys: BTreeMap<BLSPubKey, BLSPrivKey>,
+    keys: BTreeMap<BLSPubKey, ConsensusPrivKey>,
     /// Each node's keys, by its number less one.
-    node_keys: Vec<(BLSPubKey, BLSPrivKey)>,
+    node_keys: Vec<(BLSPubKey, ConsensusPrivKey)>,
     genesis: Leaf2<TestTypes>,
     genesis_cert: Certificate1<TestTypes>,
     defs: HashMap<u64, format::Block>,
@@ -191,12 +192,12 @@ impl World {
     }
 
     /// Node `node`'s keys; nodes are numbered from 1.
-    pub fn key(&self, node: u64) -> (BLSPubKey, BLSPrivKey) {
+    pub fn key(&self, node: u64) -> (BLSPubKey, ConsensusPrivKey) {
         self.node_keys[(node - 1) as usize].clone()
     }
 
     /// The leader of `view` in `epoch`, with its private key.
-    pub fn leader(&self, epoch: u64, view: u64) -> (BLSPubKey, BLSPrivKey) {
+    pub fn leader(&self, epoch: u64, view: u64) -> (BLSPubKey, ConsensusPrivKey) {
         let leader = self
             .membership
             .membership_for_epoch(EpochNumber::new(epoch))

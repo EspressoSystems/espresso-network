@@ -138,7 +138,12 @@ impl TryFrom<KeySetOptions> for KeySet {
             let index = opt.index.unwrap_or_default();
             if staking.is_none() {
                 let seed = blake3::derive_key("espresso staking key", &entropy[..]);
-                staking = Some(BLSPubKey::generated_from_seed_indexed(seed, index).1);
+                staking = Some(
+                    BLSPubKey::generated_from_seed_indexed(seed, index)
+                        .1
+                        .bls()
+                        .clone(),
+                );
             }
             if state.is_none() {
                 let seed = blake3::derive_key("espresso state key", &entropy[..]);
@@ -254,7 +259,7 @@ mod tests {
     /// The public staking, state and x25519 keys of `keys`.
     fn public_keys(keys: &KeySet) -> [String; 3] {
         [
-            BLSPubKey::from_private(&keys.staking).to_string(),
+            BLSPubKey::from(&keys.staking).to_string(),
             StateKeyPair::from_sign_key(keys.state.clone())
                 .ver_key()
                 .to_string(),
