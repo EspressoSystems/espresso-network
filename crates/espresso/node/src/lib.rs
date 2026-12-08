@@ -298,11 +298,8 @@ where
                 .unwrap_or_default(),
         ]);
 
-    // Stick our public key in `metrics` so it is easily accessible via the status API.
     let pub_key = PubKey::from(BLSPubKey::from(&network_params.private_staking_key));
-    metrics
-        .text_family("node".into(), vec!["key".into()])
-        .create(vec![pub_key.to_string()]);
+    publish_node_keys(&*metrics, &pub_key);
 
     // Orchestrator client
     let orchestrator_client = OrchestratorClient::new(network_params.orchestrator_url);
@@ -455,6 +452,15 @@ where
     }
 
     Ok(ctx)
+}
+
+/// Puts the node's public key in `metrics`, as `consensus_node{key="BLS_VER_KEY~..."} 1`, so it is
+/// easily accessible via the status API. `staking-cli` and `node-metrics` read the node's identity
+/// from that line.
+fn publish_node_keys(metrics: &dyn Metrics, bls_key: &PubKey) {
+    metrics
+        .text_family("node".into(), vec!["key".into()])
+        .create(vec![bls_key.to_string()]);
 }
 
 /// This node's own validator config, which `status/keys` reports.
@@ -2227,6 +2233,35 @@ mod test {
 
         fn slh_dsa_secret() -> SlhDsaPrivKey {
             SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+    }
+
+    /// The node's keys as `status/metrics` serves them.
+    mod node_key_metrics {
+        use hotshot_metrics::prometheus::PrometheusMetrics;
+
+        use super::*;
+
+        #[test]
+        fn names_the_bls_key() {
+            let bls_key = PubKey::from(BLSPubKey::from(&test_keys().staking));
+
+            let text = export(|metrics| publish_node_keys(metrics, &bls_key));
+
+            assert_eq!(
+                text,
+                format!(
+                    "# HELP consensus_node node\n# TYPE consensus_node \
+                     gauge\nconsensus_node{{key=\"{bls_key}\"}} 1\n"
+                )
+            );
+        }
+
+        /// The text `status/metrics` serves once `publish` has written to the node's metrics.
+        fn export(publish: impl FnOnce(&dyn Metrics)) -> String {
+            let registry = PrometheusMetrics::default();
+            publish(&*registry.subgroup("consensus".into()));
+            registry.export().unwrap()
         }
     }
 }
