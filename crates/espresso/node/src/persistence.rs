@@ -13,10 +13,8 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_trait::async_trait;
-use espresso_types::{
-    PubKey,
-    v0_3::{ChainConfig, RegisteredValidator},
-};
+use espresso_types::v0_3::{ChainConfig, RegisteredValidator};
+use hotshot_types::signature_key::BLSPubKey;
 
 pub mod fs;
 pub mod no_storage;
@@ -40,7 +38,7 @@ pub(crate) mod storage_probe;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorNoX25519 {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -49,7 +47,7 @@ pub(crate) struct RegisteredValidatorNoX25519 {
 }
 
 impl RegisteredValidatorNoX25519 {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -70,7 +68,7 @@ impl RegisteredValidatorNoX25519 {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreOption {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -81,7 +79,7 @@ pub(crate) struct RegisteredValidatorPreOption {
 }
 
 impl RegisteredValidatorPreOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -137,7 +135,7 @@ impl RegisteredValidatorPreSlhDsa {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreSchnorrOption {
     pub account: Address,
-    pub stake_table_key: Option<PubKey>,
+    pub stake_table_key: Option<BLSPubKey>,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -148,7 +146,7 @@ pub(crate) struct RegisteredValidatorPreSchnorrOption {
 }
 
 impl RegisteredValidatorPreSchnorrOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: self.stake_table_key,
@@ -815,7 +813,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
@@ -1398,7 +1396,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -1617,7 +1615,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -2099,7 +2097,7 @@ mod tests {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -3417,7 +3415,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,

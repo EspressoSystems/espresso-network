@@ -7,6 +7,7 @@ use ark_ec::{AffineRepr, CurveGroup as _};
 use ark_ed_on_bn254::EdwardsConfig;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hotshot_types::{
+    consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
     traits::signature_key::SignatureKey,
@@ -181,7 +182,7 @@ pub fn authenticate_bls_sig(
     bls_sig: &BLSSignature,
 ) -> Result<(), StakeTableSolError> {
     let msg = address.abi_encode();
-    if !bls_vk.validate(bls_sig, &msg) {
+    if !bls_vk.validate(&ConsensusSignature::Bls(bls_sig.clone()), &msg) {
         return Err(StakeTableSolError::InvalidBlsSignature);
     }
     Ok(())

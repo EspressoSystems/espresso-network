@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
 use espresso_types::{
-    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload, PubKey,
+    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload,
     RegisteredValidatorMap, StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0::traits::{
@@ -46,6 +46,7 @@ use hotshot_types::{
     initializer::InitializerEpochInfo,
     message::{Proposal, convert_proposal},
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         CertificatePair, LightClientStateUpdateCertificateV1, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
@@ -2282,7 +2283,7 @@ impl MembershipPersistence for Persistence {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         let mut tx = self.db.read().await?;
 
         // Use LOWER(address) in ORDER BY to ensure consistent ordering for SQlite and Postgres.
@@ -2303,7 +2304,7 @@ impl MembershipPersistence for Persistence {
         rows.into_iter()
             .map(|row| {
                 let validator_json: serde_json::Value = row.try_get("validator")?;
-                serde_json::from_value::<RegisteredValidator<PubKey>>(validator_json)
+                serde_json::from_value::<RegisteredValidator<BLSPubKey>>(validator_json)
                     .map_err(Into::into)
             })
             .collect()
@@ -2757,7 +2758,7 @@ mod test {
         let (payload_commitment, shares) =
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -2892,7 +2893,7 @@ mod test {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: data_view,

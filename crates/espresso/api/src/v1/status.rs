@@ -5,13 +5,14 @@
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
-use hotshot_types::{addr::NetAddr, light_client::StateVerKey, signature_key::BLSPubKey, x25519};
+use espresso_types::PubKey;
+use hotshot_types::{addr::NetAddr, light_client::StateVerKey, x25519};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePublicKeys {
     pub eth_account: Option<Address>,
-    pub consensus_key: BLSPubKey,
+    pub consensus_key: PubKey,
     pub state_ver_key: StateVerKey,
     #[serde(with = "x25519_tagged")]
     pub x25519_key: Option<x25519::PublicKey>,

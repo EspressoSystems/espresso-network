@@ -19,6 +19,7 @@ use hotshot_query_service_types::{
 use hotshot_types::{
     PeerConfig,
     data::{EpochNumber, VidShare},
+    signature_key::BLSPubKey,
     traits::node_implementation::NodeType,
 };
 use indexmap::IndexMap;
@@ -83,13 +84,13 @@ pub trait NodeApi {
     async fn get_validators(
         &self,
         epoch: u64,
-    ) -> anyhow::Result<IndexMap<Address, AuthenticatedValidator<PubKey>>>;
+    ) -> anyhow::Result<IndexMap<Address, AuthenticatedValidator<BLSPubKey>>>;
     async fn get_all_validators(
         &self,
         epoch: u64,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>>;
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>;
 
     async fn current_proposal_participation(&self) -> anyhow::Result<HashMap<PubKey, f64>>;
     async fn proposal_participation(&self, epoch: u64) -> anyhow::Result<HashMap<PubKey, f64>>;

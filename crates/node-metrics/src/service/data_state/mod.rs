@@ -7,7 +7,7 @@ use alloy::primitives::Address;
 use async_lock::RwLock;
 use bitvec::vec::BitVec;
 use circular_buffer::FixedCircularBuffer;
-use espresso_types::{Header, Payload, SeqTypes, v0_3::AuthenticatedValidator};
+use espresso_types::{Header, Payload, PubKey, SeqTypes, v0_3::AuthenticatedValidator};
 use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc::SendError};
 use hotshot_query_service::{
     Resolvable,
@@ -106,7 +106,7 @@ impl DataState {
         &self,
         old_stake_table: &[PeerConfig<SeqTypes>],
         stake_table: &[PeerConfig<SeqTypes>],
-    ) -> (Vec<BLSPubKey>, Vec<BLSPubKey>) {
+    ) -> (Vec<PubKey>, Vec<PubKey>) {
         let old_stake_table_set = old_stake_table
             .iter()
             .map(|config| config.stake_table_entry.stake_key)
@@ -456,7 +456,7 @@ where
     // We shouldn't ever have a BitVec that is empty, with the possible
     // exception of the genesis block.
     let stake_table_voters_bit_vec = signatures.map_or(Default::default(), |signatures| {
-        BLSPubKey::signer_bits(signatures).to_bitvec()
+        PubKey::signer_bits(signatures).to_bitvec()
     });
 
     // This BitVec should be in the same order as the Stake Table.
@@ -503,7 +503,7 @@ where
             entry.stake_table_entry.stake_key
         });
 
-    let voters_set: HashSet<BLSPubKey> = stake_table_keys_that_voted.collect();
+    let voters_set: HashSet<PubKey> = stake_table_keys_that_voted.collect();
 
     let voters_bitvec = data_state_write_lock_guard.node_identity.iter().fold(
         BitVec::with_capacity(data_state_write_lock_guard.node_identity.len()),
@@ -834,7 +834,7 @@ mod tests {
 
     use async_lock::RwLock;
     use espresso_types::{
-        BlockMerkleTree, FeeMerkleTree, NodeState, ValidatedState,
+        BlockMerkleTree, FeeMerkleTree, NodeState, PubKey, ValidatedState,
         v0_3::{ChainConfig, RewardMerkleTreeV1},
         v0_4::RewardMerkleTreeV2,
     };
@@ -844,9 +844,7 @@ mod tests {
         availability::{BlockQueryData, Leaf1QueryData},
         testing::mocks::MOCK_UPGRADE,
     };
-    use hotshot_types::{
-        data::Leaf2, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-    };
+    use hotshot_types::{data::Leaf2, traits::signature_key::SignatureKey};
     use tokio::time::timeout;
     use url::Url;
 
@@ -994,7 +992,7 @@ mod tests {
         }
 
         // Send a node update to the Stream
-        let public_key_1 = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+        let public_key_1 = PubKey::generated_from_seed_indexed([0; 32], 0).0;
         let node_identity_1 = NodeIdentity::from_public_key(public_key_1);
 
         let mut node_identity_sender_1 = node_identity_sender_1;
@@ -1071,7 +1069,7 @@ mod tests {
         // If we send a new node identity, it should result in a new node
         // identity
 
-        let public_key_2 = BLSPubKey::generated_from_seed_indexed([0; 32], 1).0;
+        let public_key_2 = PubKey::generated_from_seed_indexed([0; 32], 1).0;
         let node_identity_2 = NodeIdentity::from_public_key(public_key_2);
 
         assert_eq!(
