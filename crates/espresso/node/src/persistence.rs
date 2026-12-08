@@ -299,7 +299,7 @@ mod tests {
         legacy_chain::LegacyChain,
         persistence::sql::DECIDE_GAP_FILL_HORIZON,
         prefetch_stake_table_events,
-        testing::{TestConfigBuilder, staking_priv_keys},
+        testing::{TestConfigBuilder, bls_signed_vid_share, staking_priv_keys},
     };
 
     #[async_trait]
@@ -811,7 +811,7 @@ mod tests {
             _pd: Default::default(),
         };
 
-        let vid_share0 = convert_proposal(vid.clone().to_proposal(&privkey).unwrap().clone());
+        let vid_share0 = convert_proposal(bls_signed_vid_share(vid.clone(), &privkey));
 
         storage.append_vid(&vid_share0).await.unwrap();
 
@@ -822,7 +822,7 @@ mod tests {
 
         vid.view_number = ViewNumber::new(1);
 
-        let vid_share1 = convert_proposal(vid.clone().to_proposal(&privkey).unwrap().clone());
+        let vid_share1 = convert_proposal(bls_signed_vid_share(vid.clone(), &privkey));
         storage.append_vid(&vid_share1).await.unwrap();
 
         assert_eq!(
@@ -832,7 +832,7 @@ mod tests {
 
         vid.view_number = ViewNumber::new(2);
 
-        let vid_share2 = convert_proposal(vid.clone().to_proposal(&privkey).unwrap().clone());
+        let vid_share2 = convert_proposal(bls_signed_vid_share(vid.clone(), &privkey));
         storage.append_vid(&vid_share2).await.unwrap();
 
         assert_eq!(
@@ -842,7 +842,7 @@ mod tests {
 
         vid.view_number = ViewNumber::new(3);
 
-        let vid_share3 = convert_proposal(vid.clone().to_proposal(&privkey).unwrap().clone());
+        let vid_share3 = convert_proposal(bls_signed_vid_share(vid.clone(), &privkey));
         storage.append_vid(&vid_share3).await.unwrap();
 
         assert_eq!(
@@ -1361,18 +1361,18 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
-            view_number: ViewNumber::new(0),
-            payload_commitment,
-            share: shares[0].clone(),
-            recipient_key: pubkey,
-            epoch: Some(EpochNumber::new(0)),
-            target_epoch: Some(EpochNumber::new(0)),
-            common,
-        }
-        .to_proposal(&privkey)
-        .unwrap()
-        .clone();
+        let mut vid = bls_signed_vid_share(
+            AvidmGf2DisperseShare::<SeqTypes> {
+                view_number: ViewNumber::new(0),
+                payload_commitment,
+                share: shares[0].clone(),
+                recipient_key: pubkey,
+                epoch: Some(EpochNumber::new(0)),
+                target_epoch: Some(EpochNumber::new(0)),
+                common,
+            },
+            &privkey,
+        );
         let mut quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 block_header: leaf.block_header().clone(),
@@ -1580,18 +1580,18 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
-            view_number: ViewNumber::new(0),
-            payload_commitment,
-            share: shares[0].clone(),
-            recipient_key: pubkey,
-            epoch: Some(EpochNumber::new(0)),
-            target_epoch: Some(EpochNumber::new(0)),
-            common,
-        }
-        .to_proposal(&privkey)
-        .unwrap()
-        .clone();
+        let mut vid = bls_signed_vid_share(
+            AvidmGf2DisperseShare::<SeqTypes> {
+                view_number: ViewNumber::new(0),
+                payload_commitment,
+                share: shares[0].clone(),
+                recipient_key: pubkey,
+                epoch: Some(EpochNumber::new(0)),
+                target_epoch: Some(EpochNumber::new(0)),
+                common,
+            },
+            &privkey,
+        );
         let mut quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 block_header: leaf.block_header().clone(),
@@ -2062,7 +2062,7 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let vid_share = convert_proposal(
+        let vid_share = convert_proposal(bls_signed_vid_share(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
                 payload_commitment,
@@ -2071,11 +2071,9 @@ mod tests {
                 epoch: None,
                 target_epoch: None,
                 common: avidm_param,
-            }
-            .to_proposal(&privkey)
-            .unwrap()
-            .clone(),
-        );
+            },
+            &privkey,
+        ));
 
         let quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
@@ -3260,17 +3258,18 @@ mod tests {
                 .unwrap();
 
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
-            view_number: ViewNumber::new(0),
-            payload_commitment,
-            share: shares[0].clone(),
-            recipient_key: pubkey,
-            epoch: Some(EpochNumber::new(0)),
-            target_epoch: Some(EpochNumber::new(0)),
-            common,
-        }
-        .to_proposal(&privkey)
-        .unwrap();
+        let mut vid = bls_signed_vid_share(
+            AvidmGf2DisperseShare::<SeqTypes> {
+                view_number: ViewNumber::new(0),
+                payload_commitment,
+                share: shares[0].clone(),
+                recipient_key: pubkey,
+                epoch: Some(EpochNumber::new(0)),
+                target_epoch: Some(EpochNumber::new(0)),
+                common,
+            },
+            &privkey,
+        );
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
