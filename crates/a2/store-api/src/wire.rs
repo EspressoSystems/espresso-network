@@ -1,0 +1,118 @@
+//! Conversions between the store's types and the proto messages.
+//!
+//! A client and a server of the store protocol share them.
+
+use std::ops::Range;
+
+use anyhow::Context;
+use bytes::Bytes;
+use hotshot_types::data::BlockNumber;
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{Part, Parts, proto};
+
+/// The largest message the client and the server send or accept.
+///
+/// A page of memberships holds every registered validator of each of its epochs, so a client
+/// keeps such pages under it by their limit.
+pub const MAX_MESSAGE_SIZE: usize = 64 << 20;
+
+/// `value` bincode-encoded as consensus nodes exchange it.
+///
+/// It has no format byte, unlike the store's own [`encoding`](crate::encoding).
+pub fn encode<T: Serialize>(value: &T) -> anyhow::Result<Bytes> {
+    Ok(bincode::serialize(value)?.into())
+}
+
+/// The value `bytes` bincode-encodes, as [`encode`] writes it.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    Ok(bincode::deserialize(bytes)?)
+}
+
+/// `value` JSON-encoded, as membership values are sent.
+pub fn encode_json<T: Serialize>(value: &T) -> anyhow::Result<Bytes> {
+    Ok(serde_json::to_vec(value)?.into())
+}
+
+/// The value `bytes` JSON-encodes.
+pub fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// The value `bytes` bincode-encodes, if there are bytes.
+pub fn decode_maybe<T: DeserializeOwned>(bytes: Option<Bytes>) -> anyhow::Result<Option<T>> {
+    bytes.map(|bytes| decode(&bytes)).transpose()
+}
+
+/// `part` as the proto names it.
+pub fn part_to(part: Part) -> proto::Part {
+    match part {
+        Part::VidCommon => proto::Part::VidCommon,
+        Part::Cert2 => proto::Part::Cert2,
+        Part::StateCert => proto::Part::StateCert,
+        Part::CertsKnown => proto::Part::CertsKnown,
+        Part::PayloadInfo => proto::Part::PayloadInfo,
+        Part::Index => proto::Part::Index,
+    }
+}
+
+/// The part the proto value `part` names; an error for an unknown part.
+pub fn part_from(part: i32) -> anyhow::Result<Part> {
+    match proto::Part::try_from(part) {
+        Ok(proto::Part::VidCommon) => Ok(Part::VidCommon),
+        Ok(proto::Part::Cert2) => Ok(Part::Cert2),
+        Ok(proto::Part::StateCert) => Ok(Part::StateCert),
+        Ok(proto::Part::CertsKnown) => Ok(Part::CertsKnown),
+        Ok(proto::Part::PayloadInfo) => Ok(Part::PayloadInfo),
+        Ok(proto::Part::Index) => Ok(Part::Index),
+        Ok(proto::Part::Unspecified) | Err(_) => anyhow::bail!("not a part: {part}"),
+    }
+}
+
+/// `parts` as sent, each bincode-encoded.
+pub fn parts_to(parts: &Parts) -> anyhow::Result<proto::Parts> {
+    Ok(proto::Parts {
+        payload_info: parts.payload_info.as_ref().map(encode).transpose()?,
+        payload_index: parts.payload_index.as_ref().map(encode).transpose()?,
+        vid_common: parts.vid_common.as_ref().map(encode).transpose()?,
+        cert2: parts.cert2.as_ref().map(encode).transpose()?,
+        state_cert: parts.state_cert.as_ref().map(encode).transpose()?,
+        certs_known: parts.certs_known,
+    })
+}
+
+/// The parts as received; none if absent.
+pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
+    let parts = parts.unwrap_or_default();
+    Ok(Parts {
+        payload_info: decode_maybe(parts.payload_info).context("payload info")?,
+        payload_index: decode_maybe(parts.payload_index).context("payload index")?,
+        vid_common: decode_maybe(parts.vid_common).context("VID common data")?,
+        cert2: decode_maybe(parts.cert2).context("Certificate2")?,
+        state_cert: decode_maybe(parts.state_cert).context("state certificate")?,
+        certs_known: parts.certs_known,
+    })
+}
+
+/// `range` as sent.
+pub fn range_to(range: &Range<BlockNumber>) -> proto::HeightRange {
+    proto::HeightRange {
+        start: *range.start,
+        end: *range.end,
+    }
+}
+
+/// The range as received.
+pub fn range_from(range: proto::HeightRange) -> Range<BlockNumber> {
+    BlockNumber::new(range.start)..BlockNumber::new(range.end)
+}
+
+/// `limit` as sent, at most `u32::MAX`.
+pub fn limit_to(limit: usize) -> u32 {
+    u32::try_from(limit).unwrap_or(u32::MAX)
+}
+
+/// The limit as received.
+pub fn limit_from(limit: u32) -> usize {
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
