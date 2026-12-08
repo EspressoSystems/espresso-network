@@ -2917,12 +2917,12 @@ mod tests {
         Ok(())
     }
 
-    /// `RegisteredValidator<PubKey>` as stored before the SLH-DSA key: the same fields in the same
+    /// `RegisteredValidator<BLSPubKey>` as stored before the SLH-DSA key: the same fields in the same
     /// order, as bincode is order-sensitive.
     #[derive(serde::Serialize)]
     pub struct ValidatorWithoutSlhDsaKey {
         account: Address,
-        stake_table_key: Option<PubKey>,
+        stake_table_key: Option<BLSPubKey>,
         state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
         stake: alloy::primitives::U256,
         commission: u16,
@@ -2932,8 +2932,8 @@ mod tests {
         p2p_addr: Option<hotshot_types::addr::NetAddr>,
     }
 
-    impl From<&RegisteredValidator<PubKey>> for ValidatorWithoutSlhDsaKey {
-        fn from(v: &RegisteredValidator<PubKey>) -> Self {
+    impl From<&RegisteredValidator<BLSPubKey>> for ValidatorWithoutSlhDsaKey {
+        fn from(v: &RegisteredValidator<BLSPubKey>) -> Self {
             Self {
                 account: v.account,
                 stake_table_key: v.stake_table_key,
@@ -2950,7 +2950,7 @@ mod tests {
 
     /// Two validators with every field set: one with a hostname and one with an IP address.
     /// They have no SLH-DSA key.
-    pub fn slh_dsa_test_validators() -> [RegisteredValidator<PubKey>; 2] {
+    pub fn slh_dsa_test_validators() -> [RegisteredValidator<BLSPubKey>; 2] {
         [
             slh_dsa_test_validator(
                 1,
@@ -2963,7 +2963,7 @@ mod tests {
     fn slh_dsa_test_validator(
         seed: u8,
         p2p_addr: hotshot_types::addr::NetAddr,
-    ) -> RegisteredValidator<PubKey> {
+    ) -> RegisteredValidator<BLSPubKey> {
         use alloy::primitives::U256;
         use hotshot_types::{
             light_client::StateVerKey, traits::signature_key::StateSignatureKey, x25519,
@@ -2999,7 +2999,7 @@ mod tests {
     }
 
     pub fn authenticated_map(
-        validators: impl IntoIterator<Item = RegisteredValidator<PubKey>>,
+        validators: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
     ) -> espresso_types::AuthenticatedValidatorMap {
         validators
             .into_iter()
