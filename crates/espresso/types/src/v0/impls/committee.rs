@@ -2160,6 +2160,55 @@ mod tests {
         assert!(!inner.snapshots.contains_key(&EpochNumber::new(5)));
     }
 
+    // Evicting the snapshots of every SLH-DSA epoch from the first one on, as the tip advances,
+    // neither clears nor raises the first SLH-DSA epoch the membership knows.
+    #[tokio::test]
+    async fn eviction_keeps_the_first_slh_dsa_epoch() {
+        let mut validator = crate::v0_3::RegisteredValidator::mock();
+        validator.slh_dsa_key = Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+            [0x5a; 32],
+        ));
+        let validator =
+            AuthenticatedValidator::try_from(validator).expect("an authenticated validator");
+        let table: AuthenticatedValidatorMap =
+            [(validator.account, validator)].into_iter().collect();
+        let first_slh_dsa = EpochNumber::new(3);
+        let newest = EpochNumber::new(10);
+        let stakes = (*first_slh_dsa..=*newest)
+            .map(|epoch| {
+                let epoch = EpochNumber::new(epoch);
+                (epoch, (table.clone(), None), None, SchemeId::SlhDsa)
+            })
+            .collect();
+        let mut committees =
+            committees_from_first_epoch(EpochNumber::new(1), fetcher_with_latest_stake(stakes));
+        committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
+        assert_eq!(
+            committees.first_slh_dsa_epoch(),
+            Some(first_slh_dsa),
+            "setup: after the restart"
+        );
+
+        let tip = newest + RECENT_STAKE_TABLES_LIMIT + 1;
+        {
+            let mut inner = committees.inner.write();
+            let committee = inner
+                .epoch_committee(newest)
+                .expect("setup: the newest stored table is in memory")
+                .clone();
+            inner.put_epoch_committee(tip, committee);
+            inner.prune_epochs(tip);
+        }
+        for epoch in *first_slh_dsa..=*newest {
+            assert!(
+                committees.snapshot(EpochNumber::new(epoch)).is_none(),
+                "setup: epoch {epoch} is evicted"
+            );
+        }
+
+        assert_eq!(committees.first_slh_dsa_epoch(), Some(first_slh_dsa));
+    }
+
     // Concurrent reads must not panic or deadlock while a writer drives
     // real mutations on the same `Inner` lock.
     //
