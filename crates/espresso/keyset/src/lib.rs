@@ -254,7 +254,7 @@ mod tests {
     /// The public staking, state and x25519 keys of `keys`.
     fn public_keys(keys: &KeySet) -> [String; 3] {
         [
-            BLSPubKey::from_private(&keys.staking).to_string(),
+            BLSPubKey::from(&keys.staking).to_string(),
             StateKeyPair::from_sign_key(keys.state.clone())
                 .ver_key()
                 .to_string(),
