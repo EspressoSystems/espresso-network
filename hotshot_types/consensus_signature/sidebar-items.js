@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ConsensusDecodeError","ConsensusQc","ConsensusSignature"],"fn":["malformed"],"struct":["ConsensusPrivKey"]};
