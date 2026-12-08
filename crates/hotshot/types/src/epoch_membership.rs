@@ -1032,6 +1032,12 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
         self.snapshot.registered_slh_dsa_key(key)
     }
 
+    /// The BLS key registered for the validator that `key` names in this epoch's stake table.
+    /// See [`MembershipSnapshot::registered_bls_key`].
+    pub fn registered_bls_key(&self, key: &TYPES::SignatureKey) -> Option<TYPES::SignatureKey> {
+        self.snapshot.registered_bls_key(key)
+    }
+
     pub fn has_da_stake(&self, key: &TYPES::SignatureKey) -> bool {
         self.snapshot.has_da_stake(key)
     }
