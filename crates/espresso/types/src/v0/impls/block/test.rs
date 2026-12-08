@@ -26,7 +26,8 @@ async fn basic_correctness() {
     let mut rng = jf_utils::test_rng();
     let valid_tests = ValidTest::many_from_tx_lengths(test_cases, &mut rng);
 
-    let mut vid = advz_scheme(10);
+    const NUM_STORAGE_NODES: usize = 10;
+    let mut vid = advz_scheme(NUM_STORAGE_NODES);
 
     for mut test in valid_tests {
         let mut all_txs = test.all_txs();
@@ -72,7 +73,20 @@ async fn basic_correctness() {
                 assert_eq!(tx, tx2);
                 tx_proof
             };
-            assert!(tx_proof2.verify(block.ns_table(), &tx, &vid_commit, &vid_common));
+            assert!(tx_proof2.verify(
+                block.ns_table(),
+                &tx,
+                &vid_commit,
+                &vid_common,
+                NUM_STORAGE_NODES
+            ));
+            assert!(!tx_proof2.verify(
+                block.ns_table(),
+                &tx,
+                &vid_commit,
+                &vid_common,
+                NUM_STORAGE_NODES + 1
+            ));
         }
         assert!(
             all_txs.is_empty(),
@@ -93,8 +107,23 @@ async fn basic_correctness() {
                 .expect("namespace_with_proof should succeed");
 
             let (ns_proof_txs, ns_proof_ns_id) = ns_proof
-                .verify(block.ns_table(), &vid_commit, &vid_common)
+                .verify(
+                    block.ns_table(),
+                    &vid_commit,
+                    &vid_common,
+                    NUM_STORAGE_NODES,
+                )
                 .unwrap_or_else(|| panic!("namespace {ns_id} proof verification failure"));
+            assert!(
+                ns_proof
+                    .verify(
+                        block.ns_table(),
+                        &vid_commit,
+                        &vid_common,
+                        NUM_STORAGE_NODES + 1
+                    )
+                    .is_none()
+            );
 
             assert_eq!(ns_proof_ns_id, ns_id);
             assert_eq!(ns_proof_txs, txs);
