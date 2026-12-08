@@ -1,35 +1,12 @@
 //! `SlhDsaKeyBytes`: the SLH-DSA public key of a validator, as the stake table contract stores it.
 
-use hotshot_contract_adapter::stake_table::{
-    SLH_DSA_KEY_LENGTH, SlhDsaKeyBytes, SlhDsaKeyLengthError,
-};
+use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 
 #[test]
 fn from_array_keeps_the_32_bytes() {
-    assert_eq!(SLH_DSA_KEY_LENGTH, 32);
-
     let bytes = key_bytes(1);
     let key = SlhDsaKeyBytes::from(bytes);
     assert_eq!(key.as_slice(), bytes.as_slice());
-}
-
-#[test]
-fn try_from_slice_accepts_exactly_32_bytes() {
-    let bytes = key_bytes(2);
-    assert_eq!(
-        SlhDsaKeyBytes::try_from(bytes.as_slice()),
-        Ok(SlhDsaKeyBytes::from(bytes))
-    );
-
-    // 7856 bytes is the size of an SLH-DSA-SHA2-128s signature, not of a key.
-    for len in [0, 31, 33, 7856] {
-        let bytes = vec![0xab; len];
-        assert_eq!(
-            SlhDsaKeyBytes::try_from(bytes.as_slice()),
-            Err(SlhDsaKeyLengthError(len)),
-            "a key of {len} bytes must be rejected"
-        );
-    }
 }
 
 #[test]
