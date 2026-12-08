@@ -1,0 +1,259 @@
+//! The chain in memory.
+
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    ops::{Range, RangeInclusive},
+    sync::Mutex,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use committable::Commitment;
+use espresso_types::{NamespaceId, Transaction};
+use hotshot_types::data::BlockNumber;
+use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
+use tokio::sync::watch;
+
+use super::backend::{Backend, Row, seconds_up};
+
+#[derive(Debug)]
+pub(crate) struct Mem {
+    state: Mutex<State>,
+    changes: watch::Sender<u64>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    rows: BTreeMap<BlockNumber, Row>,
+    parts: BTreeMap<(BlockNumber, Part), Bytes>,
+
+    /// The [`Part::Index`] of each height that has one.
+    ///
+    /// `parts` holds it as an empty marker.
+    indexes: BTreeMap<BlockNumber, PayloadIndex>,
+
+    floor: BlockNumber,
+}
+
+impl Default for Mem {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changes: watch::channel(0).0,
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for Mem {
+    async fn put(
+        &self,
+        height: BlockNumber,
+        row: Option<Row>,
+        parts: Vec<(Part, Bytes)>,
+    ) -> anyhow::Result<()> {
+        self.write(|state| {
+            if height < state.floor {
+                return Ok(false);
+            }
+            // Decoded before anything is written, so that a write fails whole.
+            let mut index = None;
+            for (part, data) in &parts {
+                if *part == Part::Index && !state.parts.contains_key(&(height, Part::Index)) {
+                    index = Some(store_api::encoding::decode::<PayloadIndex>(data)?);
+                }
+            }
+            let mut changed = false;
+            if let Some(row) = row
+                && let Entry::Vacant(entry) = state.rows.entry(height)
+            {
+                entry.insert(row);
+                changed = true;
+            }
+            for (part, data) in parts {
+                let data = if part == Part::Index {
+                    Bytes::new()
+                } else {
+                    data
+                };
+                if let Entry::Vacant(entry) = state.parts.entry((height, part)) {
+                    entry.insert(data);
+                    changed = true;
+                }
+            }
+            if let Some(index) = index {
+                state.indexes.insert(height, index);
+            }
+            Ok(changed)
+        })
+    }
+
+    async fn prune_below(&self, height: BlockNumber) -> anyhow::Result<()> {
+        self.write(|state| {
+            if height <= state.floor {
+                return Ok(false);
+            }
+            state.floor = height;
+            state.rows = state.rows.split_off(&height);
+            state.parts = state.parts.split_off(&(height, Part::ALL[0]));
+            state.indexes = state.indexes.split_off(&height);
+            Ok(true)
+        })
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    async fn read(
+        &self,
+        height: BlockNumber,
+        parts: &[Part],
+    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>> {
+        Ok(self.read_state(|state| {
+            let item = state.rows.get(&height)?.item.clone();
+            let found = Part::ALL
+                .into_iter()
+                .filter(|part| parts.contains(part))
+                .filter_map(|part| Some((part, state.parts.get(&(height, part))?.clone())))
+                .collect();
+            Some((item, found))
+        }))
+    }
+
+    async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
+        Ok(self.read_state(|state| {
+            let mut rows = state.rows.iter();
+            let found = match *lookup {
+                Lookup::BlockHash(hash) => rows.find(|(_, row)| row.block_hash == hash),
+                Lookup::Header(header) => rows.find(|(_, row)| row.header == header),
+                Lookup::Payload(payload) => rows.find(|(_, row)| row.payload == payload),
+                Lookup::Before(time) => {
+                    let time = seconds_up(time);
+                    rows.rev().find(|(_, row)| row.time < time)
+                },
+            };
+            found.map(|(&height, _)| height)
+        }))
+    }
+
+    async fn bounds(&self) -> anyhow::Result<Bounds> {
+        Ok(self.read_state(|state| Bounds {
+            floor: state.floor,
+            newest: state.rows.keys().next_back().copied(),
+        }))
+    }
+
+    async fn missing(
+        &self,
+        what: Missing,
+        within: Range<BlockNumber>,
+        limit: usize,
+        order: Order,
+    ) -> anyhow::Result<Vec<Range<BlockNumber>>> {
+        Ok(self.read_state(|state| {
+            let start = within.start.max(state.floor);
+            let mut runs = match what {
+                Missing::Item => {
+                    let newest = state.rows.keys().next_back().copied();
+                    let end = within.end.min(newest.unwrap_or(start)).max(start);
+                    let mut runs = Vec::new();
+                    let mut next = start;
+                    for &height in state.rows.range(start..end).map(|(height, _)| height) {
+                        if height > next {
+                            runs.push(next..height);
+                        }
+                        next = height + 1;
+                    }
+                    if next < end {
+                        runs.push(next..end);
+                    }
+                    runs
+                },
+                Missing::Part(part) => {
+                    let end = within.end.max(start);
+                    let mut runs: Vec<Range<BlockNumber>> = Vec::new();
+                    for (&height, _) in state.rows.range(start..end) {
+                        if state.parts.contains_key(&(height, part)) {
+                            continue;
+                        }
+                        match runs.last_mut() {
+                            Some(run) if run.end == height => run.end = height + 1,
+                            _ => runs.push(height..height + 1),
+                        }
+                    }
+                    runs
+                },
+            };
+            if order == Order::NewestFirst {
+                runs.reverse();
+            }
+            runs.truncate(limit);
+            runs
+        }))
+    }
+
+    async fn find_transaction(
+        &self,
+        hash: Commitment<Transaction>,
+    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+        Ok(self.read_state(|state| {
+            state.indexes.iter().find_map(|(&height, index)| {
+                state.rows.get(&height)?;
+                let position = index.transactions.iter().position(|tx| *tx == hash)?;
+                Some((height, position as u64))
+            })
+        }))
+    }
+
+    async fn totals(
+        &self,
+        heights: RangeInclusive<BlockNumber>,
+        namespace: Option<NamespaceId>,
+    ) -> anyhow::Result<Totals> {
+        Ok(self.read_state(|state| {
+            let mut totals = Totals::default();
+            if heights.is_empty() {
+                return totals;
+            }
+            let indexes = state.indexes.range(heights);
+            for (_, index) in indexes.filter(|(height, _)| state.rows.contains_key(height)) {
+                match namespace {
+                    Some(namespace) => {
+                        let of = index.namespaces.iter().find(|(id, _)| *id == namespace);
+                        if let Some((_, of)) = of {
+                            totals += *of;
+                        }
+                    },
+                    None => totals += index.total,
+                }
+            }
+            totals
+        }))
+    }
+}
+
+impl Mem {
+    /// Applies `f`, which tells whether it changed anything, and announces a change.
+    fn write(&self, f: impl FnOnce(&mut State) -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        let changed = f(&mut self.state.lock().unwrap())?;
+        if changed {
+            self.changes.send_modify(|n| *n += 1);
+        }
+        Ok(())
+    }
+
+    fn read_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        f(&self.state.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn conforms() {
+        crate::chain::conformance::conformance(|| async { Mem::default() }).await;
+    }
+}

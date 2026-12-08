@@ -1,0 +1,1035 @@
+//! The chain in Postgres, which several processes can share.
+//!
+//! Every process `LISTEN`s, and announces its writes with a `NOTIFY`, so a write by any process
+//! reaches the [`changes`](Backend::changes) of all of them. The announcement is not part of the
+//! write: a transaction that notifies holds a lock of the whole server while its commit is
+//! flushed, so every notifying commit on the server would wait for the others. A task sends one
+//! announcement after the writes that happened meanwhile, without waiting for the flush, so a
+//! reader learns of a write a moment after it is committed. A write whose commit was cut short is
+//! announced again a while later, in case it landed after the first announcement.
+//!
+//! For items and for each part, the store keeps a height below which nothing is missing, so that a
+//! search for what is missing starts there. The search advances it first, so writers do not wait
+//! for each other.
+
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::Context;
+use async_trait::async_trait;
+use bytes::Bytes;
+use committable::Commitment;
+use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
+use hotshot_types::data::BlockNumber;
+use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
+use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinSet,
+    time::sleep,
+};
+
+use super::backend::{Backend, Row, seconds_up};
+
+/// The channel writes are announced on.
+const CHANNEL: &str = "chain_store";
+
+/// The advisory lock that orders the migrations of processes that start together.
+///
+/// It is `chain` in ASCII, in the space of 64-bit keys.
+const LOCK: i64 = 0x63_6861_696e;
+
+/// The table in which refinery records the migrations applied.
+const MIGRATIONS_TABLE: &str = "chain_migrations";
+
+/// The migrations of the tables, in order.
+///
+/// They must stay quick and touch only the schema: they run before the store can be used.
+const MIGRATIONS: &[(&str, &str)] = &[(
+    "V1__init",
+    include_str!("../../migrations/chain/V1__init.sql"),
+)];
+
+/// How long to wait before listening again after listening failed.
+const RELISTEN_DELAY: Duration = Duration::from_secs(1);
+
+/// How long the announcer waits after a write.
+///
+/// One announcement then covers the writes that come close together.
+const NOTIFY_DELAY: Duration = Duration::from_millis(5);
+
+/// How long to wait before announcing again after announcing failed.
+const RENOTIFY_DELAY: Duration = Duration::from_millis(500);
+
+/// How long after a commit that was cut short it is announced again.
+const UNCERTAIN_COMMIT_DELAY: Duration = Duration::from_secs(1);
+
+/// How many heights one transaction of an advance walks at most.
+const ADVANCE_STEPS: i64 = 10_000;
+
+/// How many rows of a table one transaction of a prune deletes.
+const PRUNE_BATCH: i64 = 10_000;
+
+/// The `chain_totals` namespace of a payload's totals across all its namespaces.
+const ALL_NAMESPACES: i64 = -1;
+
+/// The `chain_complete` kind of items; the kind of a part is its [`id`].
+const ITEMS: i16 = -1;
+
+/// Raises the complete height of kind $3 by up to $2 heights.
+///
+/// A height has kind $1, [`ITEMS`], if it has an item, and the kind of a part if it has an item and
+/// that part. Every height from the floor up to the complete height of a kind has the kind, so a
+/// search for what misses it starts there. This walks on from the old complete height, one height
+/// at a time.
+const ADVANCE: &str = "
+WITH RECURSIVE
+  s AS (SELECT kind, GREATEST(height, (SELECT height FROM chain_floor)) AS lo
+          FROM chain_complete WHERE kind = $3),
+  r (kind, lo, height) AS (
+      SELECT kind, lo, lo FROM s
+       WHERE EXISTS (SELECT 1 FROM chain_items i WHERE i.height = s.lo)
+         AND (s.kind = $1 OR EXISTS (SELECT 1 FROM chain_parts p
+                                      WHERE p.height = s.lo AND p.part = s.kind))
+      UNION ALL
+      SELECT kind, lo, height + 1 FROM r
+       WHERE r.height + 1 < r.lo + $2
+         AND EXISTS (SELECT 1 FROM chain_items i WHERE i.height = r.height + 1)
+         AND (r.kind = $1 OR EXISTS (SELECT 1 FROM chain_parts p
+                                      WHERE p.height = r.height + 1 AND p.part = r.kind))),
+  n AS (SELECT s.kind, COALESCE(m.top + 1, s.lo) AS height
+          FROM s LEFT JOIN (SELECT kind, max(height) AS top FROM r GROUP BY kind) m USING (kind))
+UPDATE chain_complete c SET height = n.height FROM n WHERE c.kind = n.kind AND n.height > c.height";
+
+/// Up to $3 ranges of heights without an item in [$1, $2).
+///
+/// Only heights before the newest item count, and the search starts at the complete height of
+/// kind $5, [`ITEMS`]. The heights before and after the window stand in for items, so a gap at
+/// either end counts. $4 is 1 for the oldest first and -1 for the newest first.
+const MISSING_ITEMS: &str = "
+WITH l AS (SELECT f.height AS floor, GREATEST($1::BIGINT, f.height, c.height) AS lo
+             FROM chain_floor f, chain_complete c WHERE c.kind = $5),
+     b AS (SELECT lo, GREATEST(lo, LEAST($2::BIGINT, COALESCE(
+                  (SELECT max(height) FROM chain_items WHERE height >= l.floor), 0))) AS hi
+             FROM l),
+     h AS (SELECT i.height FROM chain_items i, b WHERE i.height >= b.lo AND i.height < b.hi
+           UNION ALL SELECT lo - 1 FROM b
+           UNION ALL SELECT hi FROM b)
+SELECT height + 1 AS start, next AS end
+  FROM (SELECT height, lead(height) OVER (ORDER BY height) AS next FROM h) t
+ WHERE next - height > 1
+ ORDER BY height * $4 LIMIT $3";
+
+/// Up to $3 runs of heights in [$1, $2) with an item but without part $5.
+///
+/// The search starts at the complete height of the part. The heights of a run less their rank
+/// among the missing heights are one number. $4 is 1 for the oldest first and -1 for the newest
+/// first.
+const MISSING_PARTS: &str = "
+WITH m AS (SELECT i.height FROM chain_items i
+             LEFT JOIN chain_parts p ON p.height = i.height AND p.part = $5
+            WHERE i.height >= GREATEST($1::BIGINT, (SELECT height FROM chain_floor),
+                                       (SELECT height FROM chain_complete WHERE kind = $5))
+              AND i.height < $2 AND p.height IS NULL)
+SELECT min(height) AS start, max(height) + 1 AS end
+  FROM (SELECT height, height - row_number() OVER (ORDER BY height) AS run FROM m) r
+ GROUP BY run ORDER BY min(height) * $4 LIMIT $3";
+
+#[derive(Debug)]
+pub(crate) struct Postgres {
+    pool: PgPool,
+    changes: watch::Sender<u64>,
+
+    /// Woken after each write, to announce it.
+    written: Arc<Notify>,
+
+    /// The tasks that listen and announce.
+    ///
+    /// They end with the backend.
+    _tasks: JoinSet<()>,
+}
+
+impl Postgres {
+    /// The chain in the database of `pool`.
+    ///
+    /// This applies the [`MIGRATIONS`] the database lacks. A database with migrations this
+    /// binary does not know is refused.
+    pub(crate) async fn new(pool: PgPool) -> anyhow::Result<Self> {
+        sqlx_refinery::migrate(&pool, LOCK, MIGRATIONS_TABLE, MIGRATIONS).await?;
+        // A kind added since the last start gets its row here.
+        let kinds: Vec<i16> = [ITEMS].into_iter().chain(Part::ALL.map(id)).collect();
+        sqlx::query(
+            "INSERT INTO chain_complete (kind, height) SELECT unnest($1::SMALLINT[]), 0
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&kinds)
+        .execute(&pool)
+        .await?;
+        let listener = subscribe(&pool).await?;
+        let changes = watch::channel(0).0;
+        let written = Arc::new(Notify::new());
+        let mut tasks = JoinSet::new();
+        tasks.spawn(listen(pool.clone(), listener, changes.clone()));
+        tasks.spawn(announce(pool.clone(), written.clone()));
+        Ok(Self {
+            pool,
+            changes,
+            written,
+            _tasks: tasks,
+        })
+    }
+}
+
+#[async_trait]
+impl Backend for Postgres {
+    async fn put(
+        &self,
+        height: BlockNumber,
+        row: Option<Row>,
+        parts: Vec<(Part, Bytes)>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // Locked against pruning until `tx` ends.
+        let floor: i64 = sqlx::query_scalar("SELECT height FROM chain_floor FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+        if height < block(floor)? {
+            return Ok(());
+        }
+        let height = int(*height)?;
+        let mut changed = false;
+        if let Some(row) = row {
+            let inserted = sqlx::query(
+                "INSERT INTO chain_items (height, block_hash, header, payload, time, item)
+                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+            )
+            .bind(height)
+            .bind(AsRef::<[u8]>::as_ref(&row.block_hash))
+            .bind(AsRef::<[u8]>::as_ref(&row.header))
+            .bind(AsRef::<[u8]>::as_ref(&row.payload))
+            .bind(int(row.time)?)
+            .bind(&row.item[..])
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            changed = inserted > 0;
+        }
+        for (part, data) in parts {
+            // The index also goes to the tables its queries read. It is kept as given too, so that
+            // a migration can rebuild them.
+            let inserted: Option<i32> = sqlx::query_scalar(
+                "INSERT INTO chain_parts (height, part, data) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING RETURNING 1",
+            )
+            .bind(height)
+            .bind(id(part))
+            .bind(&data[..])
+            .fetch_optional(&mut *tx)
+            .await?;
+            if inserted.is_none() {
+                continue;
+            }
+            changed = true;
+            if part == Part::Index {
+                let index: PayloadIndex = store_api::encoding::decode(&data)?;
+                let positions = (0..index.transactions.len())
+                    .map(|position| int(position as u64))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let hashes: Vec<&[u8]> = index.transactions.iter().map(AsRef::as_ref).collect();
+                sqlx::query(
+                    "INSERT INTO chain_transactions (hash, height, position)
+                     SELECT hash, $2, position
+                       FROM UNNEST($1::BYTEA[], $3::BIGINT[]) AS t (hash, position)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(hashes)
+                .bind(height)
+                .bind(&positions)
+                .execute(&mut *tx)
+                .await?;
+                let mut namespaces = vec![ALL_NAMESPACES];
+                let mut transactions = vec![int(index.total.transactions)?];
+                let mut bytes = vec![int(index.total.bytes)?];
+                for (namespace, totals) in &index.namespaces {
+                    namespaces.push(int(namespace.0)?);
+                    transactions.push(int(totals.transactions)?);
+                    bytes.push(int(totals.bytes)?);
+                }
+                sqlx::query(
+                    "INSERT INTO chain_totals (height, namespace, transactions, bytes)
+                     SELECT $1, namespace, transactions, bytes
+                       FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[])
+                         AS t (namespace, transactions, bytes)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(height)
+                .bind(&namespaces)
+                .bind(&transactions)
+                .bind(&bytes)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.commit(tx).await
+    }
+
+    /// Raises the floor in a transaction of its own, then deletes in small ones.
+    ///
+    /// Writers wait for the floor only while it is raised, not while the rows are deleted. Reads
+    /// ignore the rows before the floor that are not deleted yet. A prune cut short leaves them
+    /// for the next prune to delete.
+    async fn prune_below(&self, height: BlockNumber) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let raised = sqlx::query("UPDATE chain_floor SET height = $1 WHERE height < $1")
+            .bind(clamped(*height))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if raised > 0 {
+            self.commit(tx).await?;
+        } else {
+            tx.commit().await?;
+        }
+        let floor: i64 = sqlx::query_scalar("SELECT height FROM chain_floor")
+            .fetch_one(&self.pool)
+            .await?;
+        for sql in [
+            "DELETE FROM chain_items WHERE ctid = ANY(ARRAY(
+                 SELECT ctid FROM chain_items WHERE height < $1 LIMIT $2
+                    FOR UPDATE SKIP LOCKED))",
+            "DELETE FROM chain_parts WHERE ctid = ANY(ARRAY(
+                 SELECT ctid FROM chain_parts WHERE height < $1 LIMIT $2
+                    FOR UPDATE SKIP LOCKED))",
+            "DELETE FROM chain_transactions WHERE ctid = ANY(ARRAY(
+                 SELECT ctid FROM chain_transactions WHERE height < $1 LIMIT $2
+                    FOR UPDATE SKIP LOCKED))",
+            "DELETE FROM chain_totals WHERE ctid = ANY(ARRAY(
+                 SELECT ctid FROM chain_totals WHERE height < $1 LIMIT $2
+                    FOR UPDATE SKIP LOCKED))",
+        ] {
+            loop {
+                let query = sqlx::query(sql).bind(floor).bind(PRUNE_BATCH);
+                if query.execute(&self.pool).await?.rows_affected() == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    async fn read(
+        &self,
+        height: BlockNumber,
+        parts: &[Part],
+    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>> {
+        let Ok(height) = i64::try_from(*height) else {
+            return Ok(None);
+        };
+        let ids: Vec<i16> = parts.iter().map(|part| id(*part)).collect();
+        let rows = sqlx::query(
+            "SELECT i.item, p.part, CASE WHEN p.part = $3 THEN ''::BYTEA ELSE p.data END AS data
+               FROM chain_items i
+             LEFT JOIN chain_parts p ON p.height = i.height AND p.part = ANY($2)
+             WHERE i.height = $1 AND i.height >= (SELECT height FROM chain_floor)",
+        )
+        .bind(height)
+        .bind(&ids)
+        .bind(id(Part::Index))
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let item: Vec<u8> = first.try_get("item")?;
+        let mut found = Vec::new();
+        for row in &rows {
+            let Some(stored) = row.try_get::<Option<i16>, _>("part")? else {
+                continue;
+            };
+            let part = parts
+                .iter()
+                .copied()
+                .find(|part| id(*part) == stored)
+                .context("a part that was not asked for")?;
+            let data: Vec<u8> = row.try_get("data")?;
+            found.push((part, data.into()));
+        }
+        found.sort_by_key(|(part, _)| *part);
+        Ok(Some((item.into(), found)))
+    }
+
+    async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
+        let (sql, value): (_, [u8; 32]) = match *lookup {
+            Lookup::BlockHash(commit) => (
+                "SELECT height FROM chain_items
+                  WHERE block_hash = $1 AND height >= (SELECT height FROM chain_floor)
+                  ORDER BY height LIMIT 1",
+                commit.into(),
+            ),
+            Lookup::Header(commit) => (
+                "SELECT height FROM chain_items
+                  WHERE header = $1 AND height >= (SELECT height FROM chain_floor)
+                  ORDER BY height LIMIT 1",
+                commit.into(),
+            ),
+            Lookup::Payload(commit) => (
+                "SELECT height FROM chain_items
+                  WHERE payload = $1 AND height >= (SELECT height FROM chain_floor)
+                  ORDER BY height LIMIT 1",
+                *commit.as_ref(),
+            ),
+            Lookup::Before(time) => {
+                let height: Option<i64> = sqlx::query_scalar(
+                    "SELECT max(height) FROM chain_items
+                      WHERE time < $1 AND height >= (SELECT height FROM chain_floor)",
+                )
+                .bind(clamped(seconds_up(time)))
+                .fetch_one(&self.pool)
+                .await?;
+                return height.map(block).transpose();
+            },
+        };
+        let height: Option<i64> = sqlx::query_scalar(sql)
+            .bind(&value[..])
+            .fetch_optional(&self.pool)
+            .await?;
+        height.map(block).transpose()
+    }
+
+    async fn bounds(&self) -> anyhow::Result<Bounds> {
+        let (floor, newest): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT f.height, (SELECT max(height) FROM chain_items WHERE height >= f.height)
+                   FROM chain_floor f",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Bounds {
+            floor: block(floor)?,
+            newest: newest.map(block).transpose()?,
+        })
+    }
+
+    async fn missing(
+        &self,
+        what: Missing,
+        within: Range<BlockNumber>,
+        limit: usize,
+        order: Order,
+    ) -> anyhow::Result<Vec<Range<BlockNumber>>> {
+        let kind = match what {
+            Missing::Item => ITEMS,
+            Missing::Part(part) => id(part),
+        };
+        // Another search that advances the kind meanwhile has this one start earlier, not wrongly.
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let locked: Option<i16> = sqlx::query_scalar(
+                "SELECT kind FROM chain_complete WHERE kind = $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(kind)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if locked.is_none() {
+                break;
+            }
+            // A lost advance is only done again, so its commit need not wait for the flush.
+            sqlx::query("SET LOCAL synchronous_commit = off")
+                .execute(&mut *tx)
+                .await?;
+            // A statement of its own, so that it sees every write committed before the lock.
+            let advanced = sqlx::query(ADVANCE)
+                .bind(ITEMS)
+                .bind(ADVANCE_STEPS)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            if advanced == 0 {
+                break;
+            }
+        }
+        let query = match what {
+            Missing::Item => sqlx::query(MISSING_ITEMS),
+            Missing::Part(_) => sqlx::query(MISSING_PARTS),
+        };
+        let direction: i64 = match order {
+            Order::OldestFirst => 1,
+            Order::NewestFirst => -1,
+        };
+        let query = query
+            .bind(clamped(*within.start))
+            .bind(clamped(*within.end))
+            .bind(clamped(limit as u64))
+            .bind(direction);
+        let query = query.bind(kind);
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| Ok(block(row.try_get("start")?)?..block(row.try_get("end")?)?))
+            .collect()
+    }
+
+    async fn find_transaction(
+        &self,
+        hash: Commitment<EspressoTransaction>,
+    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+        let position: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT t.height, t.position FROM chain_transactions t
+             JOIN chain_items i ON i.height = t.height
+             WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
+             ORDER BY t.height, t.position LIMIT 1",
+        )
+        .bind(AsRef::<[u8]>::as_ref(&hash))
+        .fetch_optional(&self.pool)
+        .await?;
+        position
+            .map(|(height, position)| Ok((block(height)?, uint(position)?)))
+            .transpose()
+    }
+
+    async fn totals(
+        &self,
+        heights: RangeInclusive<BlockNumber>,
+        namespace: Option<NamespaceId>,
+    ) -> anyhow::Result<Totals> {
+        let namespace = match namespace {
+            None => ALL_NAMESPACES,
+            Some(namespace) => match i64::try_from(namespace.0) {
+                Ok(namespace) => namespace,
+                // Every stored namespace fits a `BIGINT`, so none is stored under it.
+                Err(_) => return Ok(Totals::default()),
+            },
+        };
+        let (transactions, bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(t.transactions), 0)::BIGINT, COALESCE(SUM(t.bytes), 0)::BIGINT
+               FROM chain_totals t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.namespace = $1 AND t.height <= $3
+                AND t.height >= GREATEST($2, (SELECT height FROM chain_floor))",
+        )
+        .bind(namespace)
+        .bind(clamped(**heights.start()))
+        .bind(clamped(**heights.end()))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Totals {
+            transactions: uint(transactions)?,
+            bytes: uint(bytes)?,
+        })
+    }
+}
+
+impl Postgres {
+    /// Commits `tx`, a write, and has it announced.
+    ///
+    /// A commit that fails or is cut short may still land, so it is announced too, and again a
+    /// while later; a needless announcement only wakes readers.
+    async fn commit(&self, tx: Transaction<'_, Pg>) -> anyhow::Result<()> {
+        struct Announce<'a> {
+            backend: &'a Postgres,
+            committed: bool,
+        }
+
+        impl Drop for Announce<'_> {
+            fn drop(&mut self) {
+                // The announcement reaches this backend too, later; readers here need not wait.
+                self.backend.changes.send_modify(|n| *n += 1);
+                self.backend.written.notify_one();
+                if !self.committed
+                    && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                {
+                    let written = self.backend.written.clone();
+                    runtime.spawn(async move {
+                        sleep(UNCERTAIN_COMMIT_DELAY).await;
+                        written.notify_one();
+                    });
+                }
+            }
+        }
+
+        let mut announce = Announce {
+            backend: self,
+            committed: false,
+        };
+        tx.commit().await?;
+        announce.committed = true;
+        Ok(())
+    }
+}
+
+/// Turns announcements into changes.
+///
+/// A lost connection is followed by a change, since writes announced while it was down are missed.
+/// The change comes once the store listens again, so that no write falls between the two.
+async fn listen(pool: PgPool, mut listener: PgListener, changes: watch::Sender<u64>) {
+    loop {
+        // `try_recv`, unlike `recv`, reports a lost connection instead of reconnecting silently.
+        match listener.try_recv().await {
+            Ok(Some(_)) => changes.send_modify(|n| *n += 1),
+            // sqlx has reconnected and listens again before it returns this.
+            Ok(None) => {
+                tracing::warn!("lost the connection listening for chain store writes; reconnected");
+                changes.send_modify(|n| *n += 1);
+            },
+            // The pool's owner closed it: the store is no longer used.
+            Err(sqlx::Error::PoolClosed) => return,
+            // sqlx keeps a connection it does not take for lost, so a new listener replaces it.
+            Err(err) => {
+                tracing::warn!("listening for chain store writes failed; listening again: {err:#}");
+                listener = loop {
+                    // Also before the first try, so that a recurring error is not retried at once.
+                    sleep(RELISTEN_DELAY).await;
+                    match subscribe(&pool).await {
+                        Ok(listener) => break listener,
+                        Err(sqlx::Error::PoolClosed) => return,
+                        Err(err) => tracing::debug!("listening again failed: {err:#}"),
+                    }
+                };
+                changes.send_modify(|n| *n += 1);
+            },
+        }
+    }
+}
+
+/// A listener on a connection of its own from `pool`, listening on [`CHANNEL`].
+async fn subscribe(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    listener.listen(CHANNEL).await?;
+    Ok(listener)
+}
+
+/// Announces the writes `written` tells of.
+///
+/// It announces once per [`NOTIFY_DELAY`] at most, for every write before it, in a transaction of
+/// its own that does not wait for its commit to be flushed. A lost announcement only delays
+/// readers, which take a lost connection for a change too.
+async fn announce(pool: PgPool, written: Arc<Notify>) {
+    loop {
+        written.notified().await;
+        sleep(NOTIFY_DELAY).await;
+        loop {
+            let notified = async {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SET LOCAL synchronous_commit = off")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_notify($1, '')")
+                    .bind(CHANNEL)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            };
+            let Err(err) = notified.await else {
+                break;
+            };
+            if matches!(err, sqlx::Error::PoolClosed) {
+                return;
+            }
+            tracing::warn!("announcing chain store writes failed; trying again: {err:#}");
+            sleep(RENOTIFY_DELAY).await;
+        }
+    }
+}
+
+/// The number that stands for `part` in `chain_parts`.
+///
+/// These numbers are stored: never change one.
+fn id(part: Part) -> i16 {
+    match part {
+        Part::VidCommon => 0,
+        Part::Cert2 => 1,
+        Part::StateCert => 2,
+        Part::CertsKnown => 3,
+        Part::PayloadInfo => 4,
+        Part::Index => 5,
+    }
+}
+
+/// `n` as a `BIGINT`, for a value to store.
+fn int(n: u64) -> anyhow::Result<i64> {
+    i64::try_from(n).with_context(|| format!("{n} does not fit a BIGINT"))
+}
+
+/// `n` as a `BIGINT` bound of a query.
+///
+/// Every stored value fits a `BIGINT`, so a larger bound stands for one past them all.
+fn clamped(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// A `BIGINT` this crate wrote from a `u64`.
+fn uint(n: i64) -> anyhow::Result<u64> {
+    u64::try_from(n).with_context(|| format!("negative value {n} in a chain table"))
+}
+
+/// A `BIGINT` this crate wrote from a height.
+fn block(n: i64) -> anyhow::Result<BlockNumber> {
+    uint(n).map(BlockNumber::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        time::SystemTime,
+    };
+
+    use super::*;
+    use crate::chain::conformance::{h, index, row, tx};
+
+    /// A Postgres server of its own in a temporary directory, removed on drop.
+    struct TmpPostgres {
+        port: u16,
+        data_dir: PathBuf,
+        server: Child,
+    }
+
+    impl TmpPostgres {
+        async fn init() -> Self {
+            let port = test_utils::reserve_tcp_port().expect("a free port");
+            let data_dir = env::temp_dir().join(format!("chain-store-postgres-{port}"));
+            let _ = std::fs::remove_dir_all(&data_dir);
+            let initdb = Command::new("initdb")
+                .arg("-D")
+                .arg(&data_dir)
+                .args(["-U", "postgres", "--auth=trust"])
+                .output()
+                .expect("initdb runs; is Postgres installed?");
+            assert!(
+                initdb.status.success(),
+                "initdb: {}",
+                String::from_utf8_lossy(&initdb.stderr)
+            );
+            let server = Command::new("postgres")
+                .arg("-D")
+                .arg(&data_dir)
+                .args(["-p", &port.to_string(), "-h", "127.0.0.1", "-k"])
+                .arg(&data_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("postgres starts");
+            let db = Self {
+                port,
+                data_dir,
+                server,
+            };
+            for _ in 0..300 {
+                if PgPool::connect(&db.url()).await.is_ok() {
+                    return db;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            panic!("postgres did not start");
+        }
+
+        fn url(&self) -> String {
+            format!("postgres://postgres@127.0.0.1:{}/postgres", self.port)
+        }
+
+        async fn backend(&self) -> Postgres {
+            Postgres::new(PgPool::connect(&self.url()).await.unwrap())
+                .await
+                .unwrap()
+        }
+
+        /// A backend over a new database `chain_{n}` of the server.
+        async fn fresh(&self, n: u32) -> Postgres {
+            let admin = PgPool::connect(&self.url()).await.unwrap();
+            sqlx::query(&format!("CREATE DATABASE chain_{n}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let url = format!("postgres://postgres@127.0.0.1:{}/chain_{n}", self.port);
+            Postgres::new(PgPool::connect(&url).await.unwrap())
+                .await
+                .unwrap()
+        }
+    }
+
+    impl Drop for TmpPostgres {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn conforms() {
+        let db = TmpPostgres::init().await;
+        let mut n = 0;
+        crate::chain::conformance::conformance(|| {
+            n += 1;
+            db.fresh(n)
+        })
+        .await;
+    }
+
+    /// A write by one process reaches the readers of another.
+    ///
+    /// A write that changes nothing is not announced.
+    #[tokio::test]
+    async fn announces_writes_to_other_backends() {
+        let db = TmpPostgres::init().await;
+        let writer = db.backend().await;
+        let reader = db.backend().await;
+        let mut changes = reader.changes();
+        changes.borrow_and_update();
+
+        writer.put(h(0), Some(row(0, 0)), Vec::new()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), changes.changed())
+            .await
+            .expect("the reader hears of the write")
+            .unwrap();
+        assert!(reader.read(h(0), &[]).await.unwrap().is_some());
+
+        writer.put(h(0), Some(row(0, 0)), Vec::new()).await.unwrap();
+        writer.prune_below(h(0)).await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+        assert!(!changes.has_changed().unwrap(), "nothing changed");
+    }
+
+    /// Rows before the floor that a prune has not deleted yet are not read.
+    ///
+    /// The next prune deletes them.
+    #[tokio::test]
+    async fn reads_ignore_rows_before_the_floor() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        for height in 0..3 {
+            let parts = vec![index(&[height as u8], &[(7, 1, 1)])];
+            backend
+                .put(h(height), Some(row(height, height)), parts)
+                .await
+                .unwrap();
+        }
+        // A prune cut short after it raised the floor.
+        sqlx::query("UPDATE chain_floor SET height = 2")
+            .execute(&backend.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(backend.read(h(1), &Part::ALL).await.unwrap(), None);
+        let lookup = Lookup::BlockHash(row(1, 1).block_hash);
+        assert_eq!(backend.find(&lookup).await.unwrap(), None);
+        let before = Lookup::Before(SystemTime::UNIX_EPOCH + Duration::from_secs(2));
+        assert_eq!(backend.find(&before).await.unwrap(), None);
+        assert_eq!(
+            backend.bounds().await.unwrap(),
+            Bounds {
+                floor: h(2),
+                newest: Some(h(2)),
+            }
+        );
+        assert_eq!(backend.find_transaction(tx(1)).await.unwrap(), None);
+        let totals = backend.totals(h(0)..=h(9), None).await.unwrap();
+        assert_eq!(totals.transactions, 1);
+
+        backend.prune_below(h(2)).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chain_items WHERE height < 2")
+            .fetch_one(&backend.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A search advances its kind's complete height to the first height without it.
+    #[tokio::test]
+    async fn complete_heights_follow_the_writes() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        let complete = |kind: i16| complete(&backend, kind);
+        let vid = || vec![(Part::VidCommon, Bytes::from_static(b"v"))];
+        let put = |height: u64, item: bool, parts: Vec<(Part, Bytes)>| {
+            backend.put(h(height), item.then(|| row(height, 0)), parts)
+        };
+        put(0, true, Vec::new()).await.unwrap();
+        put(2, true, Vec::new()).await.unwrap();
+        put(1, false, vid()).await.unwrap();
+        assert_eq!(complete(ITEMS).await.unwrap(), 1);
+        assert_eq!(complete(id(Part::VidCommon)).await.unwrap(), 0);
+
+        put(1, true, Vec::new()).await.unwrap();
+        assert_eq!(complete(ITEMS).await.unwrap(), 3);
+        put(0, false, vid()).await.unwrap();
+        assert_eq!(complete(id(Part::VidCommon)).await.unwrap(), 2);
+
+        backend.prune_below(h(5)).await.unwrap();
+        put(5, true, Vec::new()).await.unwrap();
+        assert_eq!(complete(ITEMS).await.unwrap(), 6, "counted from the floor");
+    }
+
+    /// Heights that writers in two processes fill concurrently all count once advanced.
+    #[tokio::test]
+    async fn concurrent_writes_all_count() {
+        let db = TmpPostgres::init().await;
+        let (even, odd) = (db.backend().await, db.backend().await);
+        async fn write(backend: &Postgres, first: u64) {
+            for height in (first..200).step_by(2) {
+                let parts = vec![(Part::VidCommon, Bytes::from_static(b"v"))];
+                backend
+                    .put(h(height), Some(row(height, 0)), parts)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        tokio::join!(write(&even, 0), write(&odd, 1));
+        let vid = Missing::Part(Part::VidCommon);
+        let all = || h(0)..h(u64::MAX);
+        let (items, vids) = tokio::join!(
+            even.missing(Missing::Item, all(), 10, Order::OldestFirst),
+            odd.missing(vid, all(), 10, Order::OldestFirst),
+        );
+        assert!(items.unwrap().is_empty());
+        assert!(vids.unwrap().is_empty());
+        assert_eq!(complete(&even, ITEMS).await.unwrap(), 200);
+        assert_eq!(complete(&odd, id(Part::VidCommon)).await.unwrap(), 200);
+        let certs = complete(&even, id(Part::CertsKnown)).await.unwrap();
+        assert_eq!(certs, 0, "no height has it");
+    }
+
+    /// Writes racing a prune lose nothing from the floor on.
+    ///
+    /// Once the prune is done, nothing before the floor is left.
+    #[tokio::test]
+    async fn writes_racing_a_prune_keep_what_is_after_the_floor() {
+        let db = TmpPostgres::init().await;
+        let (writer, pruner) = (db.backend().await, db.backend().await);
+        let write = async {
+            for height in 0..200 {
+                writer
+                    .put(h(height), Some(row(height, 0)), Vec::new())
+                    .await
+                    .unwrap();
+            }
+        };
+        let prune = async {
+            for floor in [50, 100] {
+                sleep(Duration::from_millis(20)).await;
+                pruner.prune_below(h(floor)).await.unwrap();
+            }
+        };
+        tokio::join!(write, prune);
+        let floor = *pruner.bounds().await.unwrap().floor;
+        assert_eq!(floor, 100);
+        let (before, after): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE height < 100), count(*) FILTER (WHERE height >= 100)
+               FROM chain_items",
+        )
+        .fetch_one(&pruner.pool)
+        .await
+        .unwrap();
+        assert_eq!((before, after), (0, 100));
+    }
+
+    /// A lost listener connection counts as a change.
+    ///
+    /// Writes announced while the connection is down are missed.
+    #[tokio::test]
+    async fn a_lost_listener_connection_is_a_change() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        let mut changes = backend.changes();
+        changes.borrow_and_update();
+
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE query LIKE 'LISTEN%' AND pid <> pg_backend_pid()",
+        )
+        .execute(&backend.pool)
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), changes.changed())
+            .await
+            .expect("the lost connection is a change")
+            .unwrap();
+    }
+
+    /// Heights past what a `BIGINT` holds find nothing, rather than fail.
+    #[tokio::test]
+    async fn heights_past_the_stored_range_find_nothing() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        backend
+            .put(h(0), Some(row(0, 0)), Vec::new())
+            .await
+            .unwrap();
+        let past = h(u64::MAX);
+        assert_eq!(backend.read(past, &Part::ALL).await.unwrap(), None);
+        for what in [Missing::Item, Missing::Part(Part::VidCommon)] {
+            let missing = backend.missing(what, past..past, 10, Order::OldestFirst);
+            assert!(missing.await.unwrap().is_empty());
+        }
+        assert_eq!(
+            backend.totals(h(0)..=h(u64::MAX), None).await.unwrap(),
+            Totals::default()
+        );
+    }
+
+    /// The index is kept as given, so that a migration can rebuild its tables.
+    #[tokio::test]
+    async fn the_index_is_kept_as_given() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        let (part, given) = index(b"ab", &[(7, 2, 9)]);
+        backend
+            .put(h(0), Some(row(0, 0)), vec![(part, given.clone())])
+            .await
+            .unwrap();
+        let kept: Vec<u8> = sqlx::query_scalar("SELECT data FROM chain_parts WHERE part = $1")
+            .bind(id(Part::Index))
+            .fetch_one(&backend.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, given);
+        let read = backend.read(h(0), &[Part::Index]).await.unwrap();
+        assert_eq!(
+            read,
+            Some((row(0, 0).item, vec![(Part::Index, Bytes::new())]))
+        );
+    }
+
+    /// A database with a migration this binary does not know is refused.
+    #[tokio::test]
+    async fn refuses_a_database_from_a_newer_binary() {
+        let db = TmpPostgres::init().await;
+        let backend = db.backend().await;
+        sqlx::query(&format!(
+            "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
+             VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"
+        ))
+        .execute(&backend.pool)
+        .await
+        .unwrap();
+        let pool = PgPool::connect(&db.url()).await.unwrap();
+        assert!(Postgres::new(pool).await.is_err());
+    }
+
+    /// The complete height of `kind`, once a search has advanced it.
+    async fn complete(backend: &Postgres, kind: i16) -> sqlx::Result<i64> {
+        let what = match Part::ALL.into_iter().find(|part| id(*part) == kind) {
+            Some(part) => Missing::Part(part),
+            None => Missing::Item,
+        };
+        let missing = backend.missing(what, h(0)..h(1), 1, Order::OldestFirst);
+        missing.await.unwrap();
+        sqlx::query_scalar("SELECT height FROM chain_complete WHERE kind = $1")
+            .bind(kind)
+            .fetch_one(&backend.pool)
+            .await
+    }
+}
