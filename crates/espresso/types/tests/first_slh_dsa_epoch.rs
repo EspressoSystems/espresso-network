@@ -407,7 +407,7 @@ fn coordinator_for(committees: EpochCommittees) -> EpochMembershipCoordinator<Se
 /// A private key with a BLS secret and an SLH-DSA secret, its BLS key and its SLH-DSA key.
 fn signer_keys() -> (ConsensusPrivKey, PubKey, PubKey) {
     let (bls_key, bls_private_key) = BLSPubKey::generated_from_seed_indexed([60; 32], 0);
-    let slh_dsa = SlhDsaPrivKey::from_seed(&vec![61; ConsensusParameterSet::SEED_LEN])
+    let slh_dsa = SlhDsaPrivKey::from_seed(&[61; ConsensusParameterSet::SEED_LEN])
         .expect("an SLH-DSA key from a seed");
     let slh_dsa_key = PubKey::SlhDsa(slh_dsa.public_key());
     let private_key = ConsensusPrivKey::new(bls_private_key.bls().clone(), Some(slh_dsa));
