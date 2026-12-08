@@ -641,22 +641,34 @@ pub struct ProposalFetchRequest<T: NodeType> {
 impl<T: NodeType> ProposalFetchRequest<T> {
     /// Sign a request for the proposal of `view_number`. A request names no
     /// epoch, so it names the requester's key in its current epoch, `epoch`,
-    /// and is signed for that epoch; in an SLH-DSA epoch it carries the
-    /// placeholder instead (see [`Signer::sign_or_placeholder`]).
+    /// and is signed for that epoch. A request named by an SLH-DSA key carries
+    /// the placeholder of [`SignatureKey::placeholder_signature`] instead.
+    ///
+    /// # Errors
+    /// If the key cannot sign for `epoch`, as in an SLH-DSA epoch when the
+    /// private key holds no SLH-DSA secret.
     pub fn new(
         view_number: ViewNumber,
         signer: &Signer<T>,
         epoch: EpochNumber,
     ) -> Result<Self, SignError<T>> {
         let epoch = Some(epoch);
-        let payload = ProposalRequestPayload {
+        let payload: ProposalRequestPayload<T> = ProposalRequestPayload {
             view_number,
             key: signer.id(epoch).clone(),
         };
-        let signature = signer.sign_or_placeholder(epoch, payload.commit().as_ref())?;
+        let signature = match payload.key.scheme() {
+            SchemeId::SlhDsa => T::SignatureKey::placeholder_signature(),
+            SchemeId::Bls => signer.sign(epoch, payload.commit().as_ref())?,
+        };
         Ok(Self { payload, signature })
     }
 
+    /// Whether `sender` is the request's key and the request carries a valid
+    /// signature by it. It rejects the placeholder of
+    /// [`SignatureKey::placeholder_signature`]: a request from the network is
+    /// checked with [`ProposalFetchRequest::validate_from`], which knows the
+    /// keys of the request's transport source.
     pub fn validate_sender(&self, sender: &T::SignatureKey) -> bool {
         &self.payload.key == sender
             && self

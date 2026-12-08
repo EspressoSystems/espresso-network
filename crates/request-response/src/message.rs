@@ -135,7 +135,9 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
     }
 
     /// Validate the [`RequestMessage`], checking the signature and the timestamp and
-    /// calling the request's application-specific validation function
+    /// calling the request's application-specific validation function. It rejects the
+    /// placeholder of [`SignatureKey::placeholder_signature`]: a request from the network is
+    /// checked with [`RequestMessage::validate_from`], which knows its sender's keys.
     ///
     /// # Errors
     /// - If the request's signature is invalid

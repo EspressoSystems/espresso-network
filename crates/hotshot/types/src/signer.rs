@@ -76,8 +76,8 @@ impl<T: NodeType> Signer<T> {
     }
 
     /// Signs `data` as [`Signer::sign`] does in a BLS epoch, and gives the placeholder of
-    /// [`SignatureKey::placeholder_signature`] in an SLH-DSA epoch, where requests and stored
-    /// records carry no signature.
+    /// [`SignatureKey::placeholder_signature`] in an SLH-DSA epoch, where stored records carry no
+    /// signature. It needs no SLH-DSA secret.
     ///
     /// # Errors
     /// If the key cannot sign `data` in a BLS epoch.
