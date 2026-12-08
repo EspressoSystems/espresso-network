@@ -12,6 +12,7 @@ members = [
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
     "crates/a2/sqlx-refinery",
+    "crates/a2/store-api",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -71,6 +72,7 @@ default-members = [
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
     "crates/a2/sqlx-refinery",
+    "crates/a2/store-api",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -271,6 +273,7 @@ light-client = { path = "crates/light-client", features = ["clap"] }
 log = { version = "0.4" }
 log-panics = { version = "2.0", features = ["with-backtrace"] }
 lru = "0.18.2"
+membership = { path = "crates/a2/membership" }
 memoize = { version = "0.4", features = ["full"] }
 mnemonic = "1"
 moka = { version = "0.12.12", features = ["future"] }

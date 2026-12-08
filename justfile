@@ -98,7 +98,8 @@ proto-check $base="origin/main":
     # buf's own `.git#ref=` input cannot read a git worktree, so compare against an export.
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    for root in crates/espresso/api/proto crates/a2/consensus-api/proto; do
+    for root in crates/espresso/api/proto crates/a2/consensus-api/proto \
+        crates/a2/store-api/proto; do
         buf format --diff --exit-code "$root"
         # `buf.yaml` too, so a PR that only loosens the rules is still checked under them.
         if git diff --quiet "$merge_base" -- "$root/*.proto" "$root/buf.yaml"; then
