@@ -3744,4 +3744,65 @@ mod tests {
             assert_eq!(chain, expected, "one byte short of {last}");
         }
     }
+
+    /// With room for exactly the requested leaf and the final leaf, the chain is those two.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_room_for_requested_and_final_only() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8]).await;
+
+        let fits = size(&leaves[3]) + size(&leaves[8]);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(heights(&chain), [3, 8]);
+        assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// A requested leaf larger than the leaves after it does not move the cut: the run keeps
+    /// every leaf that fits, wherever the byte limit falls.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_cut_after_a_larger_requested_leaf() {
+        let (_db, storage, _) = long_leaf_chain_storage([], &[]).await;
+        // The DRB result makes the requested leaf at 3 larger than the leaves after it.
+        let chain = light_client::testing::custom_leaf_chain(
+            Upgrade::trivial(NEW_PROTOCOL_VERSION),
+            0..=LONG_CHAIN_TOP,
+            |proposal| {
+                proposal.next_drb_result = (proposal.block_header.height() == 3).then_some([1; 32]);
+            },
+        )
+        .await;
+        let mut tx = storage.write().await.unwrap();
+        for leaf in &chain {
+            tx.insert_leaf(leaf).await.unwrap();
+        }
+        tx.insert_cert2(140, cert2_finalizing(&chain[140]))
+            .await
+            .unwrap();
+        Transaction::commit(tx).await.unwrap();
+        let leaves: Vec<Leaf2> = chain.iter().map(|leaf| leaf.leaf().clone()).collect();
+        assert!(
+            size(&leaves[3]) > size(&leaves[4]),
+            "the requested leaf is not larger"
+        );
+
+        for last in 4..140 {
+            let expected = run_then_final(&leaves, 3..=last, 140);
+            let fits: usize = expected.iter().map(size).sum();
+
+            let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+            assert_eq!(heights(&chain), heights(&expected), "cut after {last}");
+            assert_eq!(chain, expected, "cut after {last}");
+
+            let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+            let expected = run_then_final(&leaves, 3..=last - 1, 140);
+            assert_eq!(
+                heights(&chain),
+                heights(&expected),
+                "one byte short of {last}"
+            );
+            assert_eq!(chain, expected, "one byte short of {last}");
+        }
+    }
 }
