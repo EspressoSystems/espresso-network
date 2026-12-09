@@ -137,8 +137,12 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
 /// A part that names a nearer finalized leaf ends the fetch early, so the cap matters only for a
 /// long run with no cert2 stored anywhere, or for parts from a lying peer. Each part is at most one
 /// message, so the cap also bounds the leaves one attempt holds. A chain that needs more fails the
-/// attempt, and the next attempt can start from another node.
+/// attempt; whether a retry reaches another node depends on how the caller picks peers.
 pub const MAX_LEAF_CHAIN_PARTS: usize = 32;
+
+/// The most times [`verify_new_protocol_leaf_chain_parts`] tries to finish a cut chain at a
+/// nearer final leaf.
+pub const MAX_NEARER_CERT2_TRIES: usize = 2;
 
 /// Verify a new-protocol leaf chain that may arrive in parts.
 ///
@@ -153,15 +157,16 @@ pub const MAX_LEAF_CHAIN_PARTS: usize = 32;
 ///
 /// A part that runs whole from `h` to a leaf below the final leaf comes from a node that holds a
 /// cert2 for that leaf. Then `fetch_cert2` asks for it, and if the chain so far plus the part
-/// verifies with it, that is the result. Otherwise the part is used as above.
+/// verifies with it, that is the result. Otherwise the part is used as above. This switch is tried
+/// at most [`MAX_NEARER_CERT2_TRIES`] times, because each try verifies the whole chain so far.
 pub async fn verify_new_protocol_leaf_chain_parts<T, F, Fut, C, CFut>(
     mut first_part: Vec<Leaf2<T>>,
     coordinator: &EpochMembershipCoordinator<T>,
     expected_height: u64,
     upgrade_lock: &UpgradeLock<T>,
     cert2: Certificate2<T>,
-    mut fetch_part: F,
-    mut fetch_cert2: C,
+    fetch_part: F,
+    fetch_cert2: C,
 ) -> anyhow::Result<Leaf2<T>>
 where
     T: NodeType,
@@ -185,21 +190,59 @@ where
     let final_leaf = first_part
         .pop()
         .expect("a cut chain ends with its final leaf");
-    let final_height = final_leaf.height();
     // The first responder picks the final leaf, so check it before asking for parts up to it.
     verify_new_protocol_leaf_chain(
         vec![final_leaf.clone()],
         coordinator,
-        final_height,
+        final_leaf.height(),
         upgrade_lock,
         cert2.clone(),
     )
     .await
     .context("cert2 does not finalize the last leaf of the cut leaf chain")?;
 
+    first_part.truncate(run);
     let mut chain = first_part;
-    chain.truncate(run);
+    if let Some(leaf) = fetch_missing_parts(
+        &mut chain,
+        final_leaf.height(),
+        coordinator,
+        expected_height,
+        upgrade_lock,
+        fetch_part,
+        fetch_cert2,
+    )
+    .await?
+    {
+        return Ok(leaf);
+    }
+    chain.push(final_leaf);
+
+    verify_new_protocol_leaf_chain(chain, coordinator, expected_height, upgrade_lock, cert2).await
+}
+
+/// Fetches the parts of a cut chain from the height after `chain` up to `final_height`, at most
+/// [`MAX_LEAF_CHAIN_PARTS`] of them, and adds the leaves that continue `chain`. Returns the leaf at
+/// `expected_height` when a part names a nearer final leaf the chain verifies with; that is tried
+/// at most [`MAX_NEARER_CERT2_TRIES`] times.
+async fn fetch_missing_parts<T, F, Fut, C, CFut>(
+    chain: &mut Vec<Leaf2<T>>,
+    final_height: u64,
+    coordinator: &EpochMembershipCoordinator<T>,
+    expected_height: u64,
+    upgrade_lock: &UpgradeLock<T>,
+    mut fetch_part: F,
+    mut fetch_cert2: C,
+) -> anyhow::Result<Option<Leaf2<T>>>
+where
+    T: NodeType,
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
+    C: FnMut(u64) -> CFut,
+    CFut: Future<Output = anyhow::Result<Certificate2<T>>>,
+{
     let mut parts = 0;
+    let mut nearer_tries = 0;
     while let Some(next) = chain
         .last()
         .and_then(|leaf| leaf.height().checked_add(1))
@@ -214,9 +257,12 @@ where
         let part = fetch_part(next)
             .await
             .with_context(|| format!("failed to fetch the leaf chain from height {next}"))?;
-        if let Some(nearer) = whole_part_end(&part, next).filter(|&end| end < final_height)
-            && let Some(leaf) = finish_at_nearer_leaf(
-                &chain,
+        if nearer_tries < MAX_NEARER_CERT2_TRIES
+            && let Some(nearer) = whole_part_end(&part, next).filter(|&end| end < final_height)
+        {
+            nearer_tries += 1;
+            if let Some(leaf) = finish_at_nearer_leaf(
+                chain,
                 &part,
                 nearer,
                 coordinator,
@@ -225,24 +271,34 @@ where
                 &mut fetch_cert2,
             )
             .await
-        {
-            return Ok(leaf);
+            {
+                return Ok(Some(leaf));
+            }
         }
-        let len = chain.len();
-        chain.extend(
-            part.into_iter()
-                .zip(next..final_height)
-                .take_while(|(leaf, height)| leaf.height() == *height)
-                .map(|(leaf, _)| leaf),
-        );
-        ensure!(
-            chain.len() > len,
-            "the leaf chain from height {next} does not continue the chain"
-        );
+        extend_run(chain, part, next, final_height)?;
     }
-    chain.push(final_leaf);
+    Ok(None)
+}
 
-    verify_new_protocol_leaf_chain(chain, coordinator, expected_height, upgrade_lock, cert2).await
+/// Adds the leaves of `part` that continue `chain` from `next`, below `final_height`.
+fn extend_run<T: NodeType>(
+    chain: &mut Vec<Leaf2<T>>,
+    part: Vec<Leaf2<T>>,
+    next: u64,
+    final_height: u64,
+) -> anyhow::Result<()> {
+    let len = chain.len();
+    chain.extend(
+        part.into_iter()
+            .zip(next..final_height)
+            .take_while(|(leaf, height)| leaf.height() == *height)
+            .map(|(leaf, _)| leaf),
+    );
+    ensure!(
+        chain.len() > len,
+        "the leaf chain from height {next} does not continue the chain"
+    );
+    Ok(())
 }
 
 /// The leaf at `expected_height` when `fetch_cert2` gives a cert2 for the leaf at `nearer`, the

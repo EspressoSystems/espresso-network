@@ -297,10 +297,11 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 &upgrade_lock,
                 cert2,
                 |from| self.request_leaf_chain(from),
-                // A part can name a leaf that no node holds a cert2 for, so do not wait forever.
+                // A part can name a leaf that no node holds a cert2 for. Wait one batch, so an
+                // attempt bounded by `try_fetch_leaf` still has time to go on without it.
                 |height| async move {
                     timeout(
-                        self.config.request_batch_interval * 3,
+                        self.config.request_batch_interval,
                         self.request_cert2(height),
                     )
                     .await
