@@ -3,11 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use alloy::primitives::Address;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use espresso_types::{
-    AuthenticatedValidatorMap, Header, PubKey, RegisteredValidatorMap, SeqTypes, StakeTableHash,
+    AuthenticatedValidatorMap, Header, RegisteredValidatorMap, SeqTypes, StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0_3::{EventKey, IndexedStake, RegisteredValidator, RewardAmount, StakeTableEvent},
 };
@@ -19,10 +18,10 @@ use hotshot_types::{
     drb::{DrbInput, DrbResult},
     event::HotShotAction,
     message::Proposal,
+    signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     traits::storage::Storage,
 };
-use indexmap::IndexMap;
 
 use crate::{EpochMembership, MembershipStore, store::Part};
 
@@ -148,7 +147,7 @@ impl MembershipPersistence for MembershipStore {
     async fn store_all_validators(
         &self,
         epoch: EpochNumber,
-        all_validators: IndexMap<Address, RegisteredValidator<PubKey>>,
+        all_validators: RegisteredValidatorMap,
     ) -> anyhow::Result<()> {
         let update = EpochMembership {
             validators: Some(all_validators),
@@ -162,7 +161,7 @@ impl MembershipPersistence for MembershipStore {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         let Some(map): Option<RegisteredValidatorMap> =
             self.get_part(Part::Validators, epoch).await?
         else {
