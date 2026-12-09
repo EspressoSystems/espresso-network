@@ -17,8 +17,8 @@ use async_once_cell::Lazy;
 use async_trait::async_trait;
 use committable::Commitment;
 use data_source::{
-    CatchupDataSource, RequestResponseDataSource, StakeTableDataSource, StateCertDataSource,
-    StateCertFetchingDataSource, SubmitDataSource,
+    CatchupDataSource, RequestResponseDataSource, StakeTableAccounts, StakeTableDataSource,
+    StateCertDataSource, StateCertFetchingDataSource, SubmitDataSource,
 };
 use derivative::Derivative;
 use espresso_api::{
@@ -200,16 +200,16 @@ impl<D: Send + Sync> SubmitDataSource for StorageState<D> {
 }
 
 impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table(epoch).await
     }
 
-    /// Get the stake table for the current epoch if not provided
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
+    /// Get the stake table for the current epoch, with its accounts
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table_current().await
     }
 
@@ -234,10 +234,6 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         epoch: EpochNumber,
     ) -> anyhow::Result<AuthenticatedValidatorMap> {
         self.as_ref().get_validators(epoch).await
-    }
-
-    async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
-        self.as_ref().validator_accounts(epoch).await
     }
 
     async fn get_block_reward(
@@ -329,11 +325,11 @@ impl TokenDataSource<SeqTypes> for ApiState {
 }
 
 impl StakeTableDataSource<SeqTypes> for ApiState {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         let handle = self.consensus().await;
         let first_epoch = handle
             .membership_coordinator()
@@ -357,23 +353,36 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .await
             .stake_table_for_epoch(epoch)?;
 
-        Ok(mem.stake_table().cloned().collect())
+        // `mem` holds one snapshot of the epoch, so an eviction cannot separate the table from its
+        // accounts.
+        Ok(StakeTableAccounts {
+            table: StakeTableWithEpochNumber {
+                epoch: Some(epoch),
+                stake_table: mem.stake_table().cloned().collect(),
+            },
+            accounts: mem.snapshot().accounts().clone(),
+        })
     }
 
     /// Get the stake table for the current epoch and return it along with the epoch number
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
-        let epoch = self.consensus().await.current_epoch().await;
-        let stake_table = match epoch {
-            Some(epoch) => self.get_stake_table(epoch).await?,
-            None => self
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
+        let Some(epoch) = self.consensus().await.current_epoch().await else {
+            // Before the first epoch the stake table is the configured one.
+            let stake_table = self
                 .genesis_stake_tables()
                 .await
                 .stake_table()
                 .cloned()
-                .collect(),
+                .collect();
+            return Ok(StakeTableAccounts {
+                table: StakeTableWithEpochNumber {
+                    epoch: None,
+                    stake_table,
+                },
+                accounts: HashMap::new(),
+            });
         };
-
-        Ok(StakeTableWithEpochNumber { epoch, stake_table })
+        self.get_stake_table(epoch).await
     }
 
     /// Get the DA stake table for a given epoch
@@ -436,11 +445,6 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .clone())
     }
 
-    async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
-        let coordinator = self.consensus().await.membership_coordinator().await;
-        epoch_accounts(coordinator.membership(), epoch).await
-    }
-
     /// Get the current proposal participation.
     async fn current_proposal_participation(&self) -> HashMap<PubKey, f64> {
         self.consensus()
@@ -465,13 +469,16 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     }
 
     async fn participation_accounts(&self, epoch: Option<EpochNumber>) -> HashMap<PubKey, Address> {
+        let consensus = self.consensus().await;
+        let coordinator = consensus.membership_coordinator().await;
+        let membership = coordinator.membership();
         if let Some(epoch) = epoch {
-            return self.validator_accounts(epoch).await;
+            return epoch_accounts(membership, epoch).await;
         }
-        let Some(current) = self.consensus().await.current_epoch().await else {
+        let Some(current) = consensus.current_epoch().await else {
             return HashMap::new();
         };
-        current_participation_accounts(current, |epoch| self.validator_accounts(epoch)).await
+        current_participation_accounts(current, |epoch| epoch_accounts(membership, epoch)).await
     }
 
     async fn get_all_validators(

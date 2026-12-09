@@ -69,9 +69,9 @@ use super::{
     RewardMerkleTreeDataSource, RewardMerkleTreeV2Data as InternalRewardTreeData,
     data_source::{
         CatchupDataSource, DatabaseMetadataSource, HotShotConfigDataSource, NodeKeysDataSource,
-        NodeStateDataSource, PruningDataSource, RequestResponseDataSource, StakeTableDataSource,
-        StateCertDataSource, StateCertFetchingDataSource, StateSignatureDataSource,
-        SubmitDataSource, TokenDataSource,
+        NodeStateDataSource, PruningDataSource, RequestResponseDataSource, StakeTableAccounts,
+        StakeTableDataSource, StateCertDataSource, StateCertFetchingDataSource,
+        StateSignatureDataSource, SubmitDataSource, TokenDataSource,
     },
 };
 use crate::state_cert::StateCertFetchError;
@@ -1825,13 +1825,13 @@ where
         epoch: u64,
     ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
         let ds = &*self.data_source;
-        ds.get_stake_table(hotshot_types::data::EpochNumber::new(epoch))
-            .await
+        let epoch = hotshot_types::data::EpochNumber::new(epoch);
+        Ok(ds.get_stake_table(epoch).await?.table.stake_table)
     }
 
     async fn stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
         let ds = &*self.data_source;
-        ds.get_stake_table_current().await
+        Ok(ds.get_stake_table_current().await?.table)
     }
 
     async fn da_stake_table(
@@ -2077,22 +2077,15 @@ where
         &self,
         request: tonic::Request<proto::GetStakeTableRequest>,
     ) -> Result<tonic::Response<proto::StakeTableResponse>, tonic::Status> {
-        let table = match request.into_inner().epoch {
-            Some(epoch) => StakeTableWithEpochNumber {
-                epoch: Some(EpochNumber::new(epoch)),
-                stake_table: <Self as v1::NodeApi>::stake_table(self, epoch)
+        let StakeTableAccounts { table, accounts } = match request.into_inner().epoch {
+            Some(epoch) => {
+                self.data_source
+                    .get_stake_table(EpochNumber::new(epoch))
                     .await
-                    .map_err(to_status)?,
             },
-            None => <Self as v1::NodeApi>::stake_table_current(self)
-                .await
-                .map_err(to_status)?,
-        };
-        let accounts = match table.epoch {
-            Some(epoch) => self.data_source.validator_accounts(epoch).await,
-            // Before the first epoch the stake table is the configured one.
-            None => HashMap::new(),
-        };
+            None => self.data_source.get_stake_table_current().await,
+        }
+        .map_err(to_status)?;
         Ok(tonic::Response::new((table, &accounts).into()))
     }
 
