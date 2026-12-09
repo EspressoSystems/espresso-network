@@ -43,7 +43,7 @@ use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
-    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
+    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS, PayloadMode},
     coordinator::{
         error::{CoordinatorError, ErrorSource, Severity},
         restored::Restored,
@@ -207,6 +207,9 @@ where
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
         /// Where payloads missing from memory are asked for besides peers.
         payload_source: Option<Arc<dyn PayloadSource>>,
+        /// What this node's votes wait for of the payloads they vote on.
+        #[builder(default)]
+        payload_mode: PayloadMode,
     ) -> Self {
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
@@ -218,6 +221,7 @@ where
             membership_coordinator.epoch_length(),
         );
         consensus.set_tracer(leader_tracer.clone());
+        consensus.set_payload_mode(payload_mode);
 
         let anchor_leaf = initializer.anchor_leaf();
         let anchor_view = anchor_leaf.view_number();
@@ -274,9 +278,11 @@ where
         );
         // The anchor leaf and persisted proposals are blocks this node had
         // reconstructed before it went down, so treat them as reconstructed on
-        // restart
-        let reconstructed_blocks: Vec<_> =
-            std::iter::once((anchor_view, anchor_leaf.block_header()))
+        // restart. Under `PayloadMode::Stored` a vote on a block or a child of it waits until a
+        // store holds the payload, so only the payloads a store acknowledged count; the node
+        // fetches the others when it starts.
+        let reconstructed_blocks: Vec<_> = match payload_mode {
+            PayloadMode::Share => std::iter::once((anchor_view, anchor_leaf.block_header()))
                 .chain(
                     restored
                         .all_proposals()
@@ -286,7 +292,13 @@ where
                     VidCommitment::V2(commitment) => Some((view, commitment)),
                     _ => None,
                 })
-                .collect();
+                .collect(),
+            PayloadMode::Stored => {
+                let stored = restored.stored_payloads;
+                consensus.seed_stored_payloads(stored.iter().copied());
+                stored
+            },
+        };
         // Seed every persisted proposal before `seed_parent` so its authoritative anchor wins.
         consensus.seed_signed_proposals(restored.proposals);
         consensus.seed_proposals(restored.unservable);
@@ -478,6 +490,9 @@ where
 
         self.outbox
             .push_back(ConsensusOutput::ViewChanged(view, epoch));
+        if self.consensus.payload_mode() == PayloadMode::Stored {
+            self.consensus.request_restored_payloads(&mut self.outbox);
+        }
 
         if let Some(leader) = self.leader(view, epoch)
             && leader == *self.consensus.signer().id(Some(epoch))

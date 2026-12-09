@@ -31,7 +31,9 @@ use super::common::{
 };
 use crate::{
     cert_verifier::ValidCert,
-    consensus::{CertificateRelay, ConsensusInput, ConsensusOutput, recorded::HeldKind},
+    consensus::{
+        CertificateRelay, ConsensusInput, ConsensusOutput, PayloadMode, recorded::HeldKind,
+    },
     coordinator::GcScope,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     leader_trace::LeaderEvent,
@@ -3825,6 +3827,168 @@ async fn test_vote2_gated_on_vid_storage() {
         1,
         "vote1 and vote2 share one action record per view"
     );
+}
+
+/// Under `PayloadMode::Stored` the vote2 waits until a store holds the block's payload, not for
+/// the node's VID share: the `Certificate2` counts this node among the payload's holders.
+#[tokio::test]
+async fn test_vote2_gated_on_stored_payload() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    let block = &test_data.views[0];
+    let view = block.view_number;
+    let commit = proposal_commitment(&block.proposal.data);
+    let consensus = &mut harness.consensus;
+    consensus.set_payload_mode(PayloadMode::Stored);
+    let mut outbox = Outbox::new();
+
+    let (proposal_input, vid_share_input) = block.proposal_input_consensus(&node_key);
+    consensus.apply(proposal_input, &mut outbox);
+    consensus.apply(vid_share_input, &mut outbox);
+    consensus.apply(
+        state_verified_input(&block.proposal.data, view),
+        &mut outbox,
+    );
+    for stored in [
+        StorageOutput::Action(view, ActionKind::Vote),
+        StorageOutput::Proposal(view, commit),
+    ] {
+        consensus.apply(ConsensusInput::Stored(stored), &mut outbox);
+    }
+    consensus.apply(block.block_reconstructed_input(), &mut outbox);
+    consensus.apply(block.cert1_input(), &mut outbox);
+    for stored in [
+        StorageOutput::Vid(view),
+        StorageOutput::HighQc(LockView::of(&block.cert1)),
+    ] {
+        consensus.apply(ConsensusInput::Stored(stored), &mut outbox);
+    }
+    assert!(
+        !any(&outbox, is_vote2),
+        "vote2 must wait for the stored payload"
+    );
+
+    consensus.apply(
+        ConsensusInput::Stored(StorageOutput::Payload(view, block.vid_commitment())),
+        &mut outbox,
+    );
+    assert_eq!(count_matching(&outbox, is_vote2), 1);
+}
+
+/// Under `PayloadMode::Stored` a vote1 on a child counts this node among the holders of the
+/// parent's payload, so it waits until a store holds that payload, not only until it is
+/// reconstructed.
+#[tokio::test]
+async fn test_vote1_gated_on_stored_parent_payload() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    let (parent, child) = (&test_data.views[0], &test_data.views[1]);
+    let view = child.view_number;
+    let commit = proposal_commitment(&child.proposal.data);
+    let consensus = &mut harness.consensus;
+    consensus.set_payload_mode(PayloadMode::Stored);
+    let mut outbox = Outbox::new();
+
+    let (proposal, share) = parent.proposal_input_consensus(&node_key);
+    consensus.apply(proposal, &mut outbox);
+    consensus.apply(share, &mut outbox);
+    consensus.apply(parent.block_reconstructed_input(), &mut outbox);
+    let (proposal, share) = child.proposal_input_consensus(&node_key);
+    consensus.apply(proposal, &mut outbox);
+    consensus.apply(share, &mut outbox);
+    consensus.apply(
+        state_verified_input(&child.proposal.data, view),
+        &mut outbox,
+    );
+    for stored in [
+        StorageOutput::Action(view, ActionKind::Vote),
+        StorageOutput::Proposal(view, commit),
+    ] {
+        consensus.apply(ConsensusInput::Stored(stored), &mut outbox);
+    }
+    assert!(
+        !any(&outbox, |o| is_vote1_for_view(o, *view)),
+        "vote1 must wait for the parent's payload to be stored"
+    );
+
+    consensus.apply(
+        ConsensusInput::Stored(StorageOutput::Payload(
+            parent.view_number,
+            parent.vid_commitment(),
+        )),
+        &mut outbox,
+    );
+    assert_eq!(count_matching(&outbox, |o| is_vote1_for_view(o, *view)), 1);
+}
+
+/// Under `PayloadMode::Stored` a node restarted with its lock but without the locked block's
+/// payload holds its vote1 on a child of the block, and asks for the payload once the view times
+/// out, which a lock alone no longer stands in for.
+#[tokio::test]
+async fn test_restored_lock_without_stored_payload_fetches_it() {
+    let test_data = TestData::new(3).await;
+    let (parent, child) = (&test_data.views[0], &test_data.views[1]);
+    let epoch = parent.epoch_number;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    let mut harness =
+        ConsensusHarness::new_with_upgrade_lock(0, 10, test_timeout_epoch_lock()).await;
+    harness.consensus.set_payload_mode(PayloadMode::Stored);
+    harness.seed_proposals([parent.proposal.data.clone()]);
+    harness.consensus.seed_locked_cert(parent.cert1.clone());
+
+    harness
+        .apply_pair(child.proposal_input_consensus(&node_key))
+        .await;
+    assert!(
+        !any(harness.outputs(), |o| is_vote1_for_view(
+            o,
+            *child.view_number
+        )),
+        "the vote1 waits for the parent's payload"
+    );
+    assert_eq!(payload_requests(&harness, parent.view_number), 0);
+
+    let tc = timeout_cert_of(
+        &harness,
+        epoch,
+        ViewNumber::new(3),
+        Some(parent.cert1.clone()),
+    );
+    harness.apply(timeout_cert_input(tc)).await;
+
+    assert!(payload_requests(&harness, parent.view_number) > 0);
+}
+
+/// A starting node asks for the payload of each block it holds without it, but not for one it
+/// has.
+#[tokio::test]
+async fn test_requests_the_payloads_of_held_blocks() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(3).await;
+    for view in &test_data.views {
+        harness.force_set_proposal(view.view_number, view.proposal.data.clone());
+    }
+    let mut outbox = Outbox::new();
+    harness
+        .consensus
+        .apply(test_data.views[0].block_reconstructed_input(), &mut outbox);
+
+    let mut outbox = Outbox::new();
+    harness.consensus.request_restored_payloads(&mut outbox);
+    let requested: Vec<_> = outbox
+        .iter()
+        .filter_map(|output| match output {
+            ConsensusOutput::RequestMissingPayload { view, .. } => Some(*view),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = test_data.views[1..]
+        .iter()
+        .map(|view| view.view_number)
+        .collect();
+    assert_eq!(requested, expected);
 }
 
 /// A pending vote1 is dropped if its view times out before the storage
