@@ -1,5 +1,5 @@
 use alloy::{
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, FixedBytes},
     sol_types::SolValue,
 };
 use ark_bn254::G2Affine;
@@ -7,6 +7,7 @@ use ark_ec::{AffineRepr, CurveGroup as _};
 use ark_ed_on_bn254::EdwardsConfig;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hotshot_types::{
+    consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
     traits::signature_key::SignatureKey,
@@ -16,6 +17,7 @@ use jf_signature::{
     constants::{CS_ID_BLS_BN254, CS_ID_SCHNORR},
     schnorr,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     field_to_u256,
@@ -26,6 +28,33 @@ use crate::{
 // Allows us to implement From on existing Bytes type
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSignatureSol(pub Bytes);
+
+/// An SLH-DSA public key as the stake table contract stores it: 32 raw bytes, not parsed.
+///
+/// `StakeTableV4` takes the key as a `bytes32`: every 128-bit SLH-DSA parameter set has a 32-byte
+/// public key, and any 32 bytes are a well-formed key. JSON shows the key as a 0x hex string, like
+/// other L1 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SlhDsaKeyBytes(FixedBytes<32>);
+
+impl SlhDsaKeyBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<[u8; 32]> for SlhDsaKeyBytes {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(FixedBytes(bytes))
+    }
+}
+
+impl From<SlhDsaKeyBytes> for [u8; 32] {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        key.0.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
@@ -153,7 +182,7 @@ pub fn authenticate_bls_sig(
     bls_sig: &BLSSignature,
 ) -> Result<(), StakeTableSolError> {
     let msg = address.abi_encode();
-    if !bls_vk.validate(bls_sig, &msg) {
+    if !bls_vk.validate(&ConsensusSignature::Bls(bls_sig.clone()), &msg) {
         return Err(StakeTableSolError::InvalidBlsSignature);
     }
     Ok(())

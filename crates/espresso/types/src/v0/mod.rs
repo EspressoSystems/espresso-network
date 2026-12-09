@@ -1,8 +1,9 @@
-pub use hotshot_types::{new_protocol::Proposal as NewProposal, simple_certificate::Certificate2};
 use hotshot_types::{
-    signature_key::{BLSPubKey, SchnorrPubKey},
+    consensus_pub_key::ConsensusPubKey,
+    signature_key::SchnorrPubKey,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
 };
+pub use hotshot_types::{new_protocol::Proposal as NewProposal, simple_certificate::Certificate2};
 use serde::{Deserialize, Serialize};
 
 pub mod config;
@@ -171,7 +172,7 @@ pub type EpochRewardVersion = StaticVersion<0, 5>;
 pub type Leaf = hotshot_types::data::Leaf<SeqTypes>;
 pub type Leaf2 = hotshot_types::data::Leaf2<SeqTypes>;
 
-pub type PubKey = BLSPubKey;
+pub type PubKey = ConsensusPubKey;
 pub type PrivKey = <PubKey as SignatureKey>::PrivateKey;
 
 pub type NetworkConfig = hotshot_types::network::NetworkConfig<SeqTypes>;

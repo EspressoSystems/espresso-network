@@ -7,13 +7,14 @@ use hotshot_example_types::{
     state_types::{TestInstanceState, TestValidatedState},
 };
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{
         EpochNumber, Leaf2, QuorumProposal2, QuorumProposalWrapper, VidCommitment, VidDisperse2,
         ViewNumber, vid_commitment,
     },
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
     message::{Proposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::QuorumCertificate2,
     simple_vote::{QuorumData2, QuorumVote2},
     traits::{
@@ -219,7 +220,7 @@ impl TestViewGenerator {
         &self,
         membership: &EpochMembership<TestTypes>,
         view_number: ViewNumber,
-    ) -> (BLSPrivKey, BLSPubKey) {
+    ) -> (ConsensusPrivKey, BLSPubKey) {
         let leader = membership
             .leader(view_number)
             .expect("expected Membership::leader to succeed");

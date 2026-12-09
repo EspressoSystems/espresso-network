@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
 use espresso_types::{
-    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload, PubKey,
+    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload,
     RegisteredValidatorMap, StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0::traits::{
@@ -46,6 +46,7 @@ use hotshot_types::{
     initializer::InitializerEpochInfo,
     message::{Proposal, convert_proposal},
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         CertificatePair, LightClientStateUpdateCertificateV1, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
@@ -1805,6 +1806,21 @@ fn deserialize_authenticated_validator_map(
         return Ok(map);
     }
 
+    // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
+    if let Ok(pre_slh_dsa) = bincode::deserialize::<
+        IndexMap<Address, crate::persistence::RegisteredValidatorPreSlhDsa>,
+    >(bytes)
+    {
+        return pre_slh_dsa
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect();
+    }
+
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
     if let Ok(pre_schnorr) = bincode::deserialize::<
         IndexMap<Address, crate::persistence::RegisteredValidatorPreSchnorrOption>,
@@ -2267,7 +2283,7 @@ impl MembershipPersistence for Persistence {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         let mut tx = self.db.read().await?;
 
         // Use LOWER(address) in ORDER BY to ensure consistent ordering for SQlite and Postgres.
@@ -2288,7 +2304,7 @@ impl MembershipPersistence for Persistence {
         rows.into_iter()
             .map(|row| {
                 let validator_json: serde_json::Value = row.try_get("validator")?;
-                serde_json::from_value::<RegisteredValidator<PubKey>>(validator_json)
+                serde_json::from_value::<RegisteredValidator<BLSPubKey>>(validator_json)
                     .map_err(Into::into)
             })
             .collect()
@@ -2439,7 +2455,13 @@ mod test {
     };
 
     use super::*;
-    use crate::{BLSPubKey, persistence::tests::TestablePersistence as _};
+    use crate::{
+        BLSPubKey,
+        persistence::tests::{
+            TestablePersistence as _, ValidatorWithoutSlhDsaKey, authenticated_map,
+            slh_dsa_test_validators,
+        },
+    };
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_quorum_proposals_leaf_hash_migration() {
@@ -2651,6 +2673,7 @@ mod test {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         // Create an unauthenticated validator
@@ -2664,6 +2687,7 @@ mod test {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let mut validators: IndexMap<Address, RegisteredValidator<BLSPubKey>> = IndexMap::new();
@@ -2734,7 +2758,7 @@ mod test {
         let (payload_commitment, shares) =
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -2869,7 +2893,7 @@ mod test {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: data_view,
@@ -3103,6 +3127,91 @@ mod test {
         assert_eq!(
             storage.load_processed_view().await.unwrap(),
             Some(ViewNumber::new(10))
+        );
+    }
+
+    /// A stake table stored before validators had an SLH-DSA key still loads.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let validators = slh_dsa_test_validators();
+        let stored: IndexMap<Address, ValidatorWithoutSlhDsaKey> = validators
+            .iter()
+            .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(v)))
+            .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let expected = authenticated_map(validators);
+        let loaded = persistence
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, (expected.clone(), Some(reward), Some(hash)));
+
+        let latest = persistence.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(
+            latest,
+            vec![(EpochNumber::new(3), (expected, Some(reward)), Some(hash))]
+        );
+    }
+
+    /// A one-validator stake table stored before the SLH-DSA key still loads: the new layout
+    /// runs out of input, and the old layout is tried.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let [validator, _] = slh_dsa_test_validators();
+        let stored: IndexMap<Address, ValidatorWithoutSlhDsaKey> = [(
+            validator.account,
+            ValidatorWithoutSlhDsaKey::from(&validator),
+        )]
+        .into_iter()
+        .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let loaded = persistence
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded,
+            (authenticated_map([validator]), Some(reward), Some(hash))
         );
     }
 }
