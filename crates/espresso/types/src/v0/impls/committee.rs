@@ -1919,6 +1919,84 @@ mod tests {
             .expect("genesis without duplicate keys")
     }
 
+    /// Keep the registered records fixed across the upgrade. Only the root version
+    /// selects the key, and each root may install only its R+2 committee.
+    #[tokio::test]
+    async fn signing_roots_select_the_committee_two_epochs_later() {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::{addr::NetAddr, slh_dsa::SlhDsaPubKey, x25519};
+
+        use crate::v0_3::RegisteredValidator;
+
+        let slh_bytes = [7u8; 32];
+        let validator = RegisteredValidator {
+            slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_bytes)),
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([5; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(NetAddr::named("validator.test".to_owned(), 9000)),
+            ..RegisteredValidator::<BLSPubKey>::mock()
+        };
+        let bls = PubKey::Bls(validator.stake_table_key.unwrap());
+        let slh = PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_bytes.as_slice()).unwrap());
+        let state = StakeTableState::new(
+            [(validator.account, validator)].into_iter().collect(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let hash = state.commit();
+        let mut fetcher = Fetcher::mock();
+        fetcher.replayed_state = Some(Arc::new(state));
+        *fetcher.initial_supply.write().await = Some(U256::from(1_000_000_000u64));
+        let committees = build_committees_with_fetcher(1, fetcher, EpochNumber::new(1));
+        let coordinator = EpochMembershipCoordinator::<SeqTypes>::new(
+            committees.clone(),
+            std::num::NonZeroU64::new(100).unwrap(),
+            &hotshot_example_types::storage_types::TestStorage::default(),
+        );
+
+        for (json, height, selected_epoch, expected_key) in [
+            (
+                include_str!("../../../../../../data/v7/header.json"),
+                95,
+                3,
+                bls,
+            ),
+            (
+                include_str!("../../../../../../data/v8/header.json"),
+                195,
+                4,
+                slh,
+            ),
+        ] {
+            let mut root: Header = serde_json::from_str(json).unwrap();
+            *root.height_mut() = height;
+            root.set_next_stake_table_hash(hash);
+            coordinator.add_epoch_root(root).await.unwrap();
+            let epoch = EpochNumber::new(selected_epoch);
+            let membership = coordinator.stake_table_for_epoch(epoch).unwrap();
+            assert_eq!(
+                membership
+                    .stake_table()
+                    .map(|peer| peer.stake_table_entry.stake_key)
+                    .collect::<Vec<_>>(),
+                [expected_key]
+            );
+            assert!(committees.snapshot(epoch + 1).is_none());
+        }
+        assert!(
+            coordinator
+                .stake_table_for_epoch(EpochNumber::new(3))
+                .unwrap()
+                .stake(&bls)
+                .is_some()
+        );
+    }
+
     /// Persistence stub holding stake tables for epochs 7 and 8, plus a DRB
     /// result and an epoch root header for epoch 7 only. `stored_headers`
     /// records headers written via `store_epoch_root`, independent of

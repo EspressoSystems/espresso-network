@@ -3,16 +3,17 @@
 //! certificate.
 //!
 //! The upgrade is proposed at a view from 5 to 14, decides within 10 views of
-//! its proposal and takes effect 20 views after it. The positive case then
-//! crosses the test membership's key switch and decides with SLH-DSA.
+//! its proposal and takes effect 20 views after it. Decided epoch roots select
+//! subsequent committees.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use alloy::primitives::U256;
+use committable::Committable;
 use hotshot_example_types::{
     dual_key::{dual_key_validator, switching_membership},
     node_stake::TestNodeStakes,
@@ -23,27 +24,27 @@ use hotshot_types::{
     ValidatorConfig,
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusQc, ConsensusSignature},
-    data::EpochNumber,
+    data::{EpochNumber, Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
-    simple_certificate::UpgradeCertificate,
+    simple_certificate::{Certificate2, UpgradeCertificate},
     stake_table::upgrade_threshold,
     traits::signature_key::{SchemeId, SignatureKey},
     upgrade_config::UpgradeConfig,
+    utils::is_epoch_root,
 };
 use versions::{Upgrade, version};
 
 use crate::{
     message::{ConsensusMessage, MessageType},
-    tests::common::runner::{DropInbound, MembershipHook, NetworkRunner},
+    tests::common::runner::{DropInbound, MembershipHook, NetworkRunner, NodeAction, NodeChange},
+    utils::verify_new_protocol_leaf_chain,
 };
 
 const NUM_NODES: usize = 5;
 const EPOCH_HEIGHT: u64 = 10;
-/// The test membership switches at block 51, after protocol 0.8 takes effect.
-const SWITCH_EPOCH: u64 = 6;
-/// Past the view the new version takes effect at, 34 at the latest.
-const TARGET_DECISIONS: usize = 45;
+/// Past the first possible SLH-DSA epoch even for a proposal at the end of the window.
+const TARGET_DECISIONS: usize = 55;
 const MAX_RUNTIME: Duration = Duration::from_secs(300);
 
 /// Every node decides the upgrade to the signing version on a dual
@@ -51,36 +52,142 @@ const MAX_RUNTIME: Duration = Duration::from_secs(300);
 /// wire is dual-signed, and the nodes run the new version from its first view.
 #[tokio::test(flavor = "multi_thread")]
 async fn network_upgrades_to_the_signing_version_on_dual_signed_votes() {
+    const RESTART_NODE: usize = 4;
+    // Even the last proposal in the window activates before the root at height 35.
+    const RESTART_VIEW: u64 = 54;
     let wire = Arc::new(Mutex::new(UpgradeVotes::default()));
+    let memberships = Arc::new(Mutex::new(Vec::new()));
+    let restarted = Arc::clone(&memberships);
     let mut runner = NetworkRunner::<TestTypesDualKey>::builder()
         .num_nodes(NUM_NODES)
         .epoch_height(EPOCH_HEIGHT)
-        .key_switch_epoch(SWITCH_EPOCH)
-        .target_decisions(55)
+        .target_decisions(60)
         .max_runtime(MAX_RUNTIME)
         .upgrade(upgrade())
         .upgrade_config(window(5, 15))
         .drop_inbound(wire_tap(Arc::clone(&wire)))
+        .persistent_storage(true)
+        .node_changes(vec![(
+            RESTART_VIEW,
+            vec![NodeChange {
+                idx: RESTART_NODE,
+                action: NodeAction::Restart,
+            }],
+        )])
+        .membership_hook(Arc::new(move |idx, membership| {
+            if idx == RESTART_NODE {
+                restarted.lock().unwrap().push(membership.clone());
+            }
+        }))
         .build();
     runner.run().await.unwrap();
 
     let certificates = assert_upgraded(runner.node_locks(), runner.node_storages()).await;
     for (node, certificate) in certificates.iter().enumerate() {
         assert_dual_certificate(node, certificate);
-        let storage = &runner.node_storages()[node];
-        let first_view = certificate.data.new_version_first_view;
-        assert!(
-            storage.cert2s().await.iter().any(|cert| {
-                cert.view_number >= first_view
-                    && matches!(cert.signatures, Some(ConsensusQc::Bls(..)))
-            }),
-            "node {node} did not certify a BLS block after activation"
-        );
-        let (leaf, qc) = storage.anchor_leaf().await.expect("decided anchor");
-        assert!(leaf.epoch(EPOCH_HEIGHT) >= Some(EpochNumber::new(SWITCH_EPOCH)));
-        assert!(matches!(qc.signatures, Some(ConsensusQc::SlhDsa(_))));
     }
+    let [_, recovered] = std::mem::take(&mut *memberships.lock().unwrap())
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected the initial and restarted memberships"));
+    let lock = runner.node_locks()[RESTART_NODE].as_ref().unwrap();
+    let (anchor, _) = runner.node_storages()[RESTART_NODE]
+        .anchor_leaf()
+        .await
+        .unwrap();
+    assert!(anchor.view_number() > ViewNumber::new(RESTART_VIEW));
+    verify_switch_from_peer(
+        &runner.node_storages()[0],
+        &recovered,
+        lock,
+        ViewNumber::new(RESTART_VIEW),
+    )
+    .await;
     wire.lock().unwrap().assert_all_dual();
+}
+
+/// Locate R on the certified chain, independently of how the membership installs its tables.
+async fn verify_switch_from_peer(
+    peer: &TestStorage<TestTypesDualKey>,
+    recovered: &EpochMembershipCoordinator<TestTypesDualKey>,
+    lock: &UpgradeLock<TestTypesDualKey>,
+    restart_view: ViewNumber,
+) {
+    let (chain, cert) = certified_chain(peer).await;
+    let root = chain
+        .iter()
+        .find(|leaf| {
+            is_epoch_root(leaf.height(), EPOCH_HEIGHT)
+                && leaf.block_header().version == versions::SLH_DSA_VERSION
+        })
+        .expect("first decided 0.8 root");
+    let signing_epoch = root.epoch(EPOCH_HEIGHT).unwrap() + 2;
+    let first_slh = *recovered.epoch_length().first_block(signing_epoch).unwrap();
+    let first = chain
+        .iter()
+        .find(|leaf| leaf.height() == first_slh)
+        .unwrap();
+    assert!(first.view_number() < restart_view);
+    for pair in chain.windows(2) {
+        let (parent, child) = (&pair[0], &pair[1]);
+        assert_eq!(
+            parent.block_header().version,
+            lock.version(parent.view_number()).unwrap()
+        );
+        let expected = if parent.height() < first_slh {
+            SchemeId::Bls
+        } else {
+            SchemeId::SlhDsa
+        };
+        let scheme = match &child.justify_qc().signatures {
+            Some(ConsensusQc::Bls(..)) => SchemeId::Bls,
+            Some(ConsensusQc::SlhDsa(_)) => SchemeId::SlhDsa,
+            other => panic!("unexpected QC on block {}: {other:?}", parent.height()),
+        };
+        assert_eq!(
+            scheme,
+            expected,
+            "block {}, first SLH-DSA epoch {signing_epoch}",
+            parent.height()
+        );
+    }
+    let last_bls = first_slh - 1;
+    let expected_leaf = first.parent_commitment();
+    let verified = verify_new_protocol_leaf_chain(chain, recovered, last_bls, lock, cert)
+        .await
+        .expect("restarted node verifies ancestry across the signing boundary");
+    assert_eq!(verified.commit(), expected_leaf);
+}
+
+/// Follow the certified tip's ancestry, including blocks decided by a descendant's Cert2.
+async fn certified_chain(
+    peer: &TestStorage<TestTypesDualKey>,
+) -> (Vec<Leaf2<TestTypesDualKey>>, Certificate2<TestTypesDualKey>) {
+    let cert = peer
+        .cert2s()
+        .await
+        .into_iter()
+        .max_by_key(|cert| cert.data.block_number)
+        .unwrap();
+    let mut leaves: BTreeMap<_, _> = peer
+        .proposals_cloned()
+        .await
+        .into_values()
+        .map(|proposal| Leaf2::from(proposal.data))
+        .map(|leaf| (leaf.commit(), leaf))
+        .collect();
+    let mut tip = cert.data.leaf_commit;
+    let mut chain = Vec::new();
+    loop {
+        let leaf = leaves.remove(&tip).expect("certified ancestor is stored");
+        let height = leaf.height();
+        tip = leaf.parent_commitment();
+        chain.push(leaf);
+        if height == 1 {
+            break;
+        }
+    }
+    chain.reverse();
+    (chain, cert)
 }
 
 /// With two of the five nodes registered under SLH-DSA keys they do not hold,
@@ -107,9 +214,11 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
             )
         })
         .collect();
-    let hook: MembershipHook<TestTypesDualKey> = Arc::new(move |membership| {
+    let hook: MembershipHook<TestTypesDualKey> = Arc::new(move |_, coordinator| {
         for (bls_key, slh_dsa_key) in &wrong_keys {
-            membership.register_slh_dsa_key(*bls_key, *slh_dsa_key);
+            coordinator
+                .membership()
+                .register_slh_dsa_key(*bls_key, *slh_dsa_key);
         }
     });
 
@@ -122,7 +231,6 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
     let mut runner = NetworkRunner::<TestTypesDualKey>::builder()
         .num_nodes(NUM_NODES)
         .epoch_height(EPOCH_HEIGHT)
-        .key_switch_epoch(SWITCH_EPOCH)
         .target_decisions(TARGET_DECISIONS)
         .max_runtime(MAX_RUNTIME)
         .upgrade(upgrade())
@@ -132,6 +240,9 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
         .build();
     runner.run().await.unwrap();
 
+    let (anchor, qc) = runner.node_storages()[0].anchor_leaf().await.unwrap();
+    assert_eq!(anchor.block_header().version, upgrade().base);
+    assert!(matches!(qc.signatures, Some(ConsensusQc::Bls(..))));
     let wire = wire.lock().unwrap();
     wire.assert_all_dual();
     assert_eq!(
@@ -267,7 +378,7 @@ fn bls_stake_table(
         validators,
         EPOCH_HEIGHT,
         EpochNumber::genesis(),
-        EpochNumber::new(SWITCH_EPOCH),
+        None,
     );
     let coordinator = EpochMembershipCoordinator::new(
         membership,

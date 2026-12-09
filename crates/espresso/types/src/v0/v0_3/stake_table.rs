@@ -509,6 +509,9 @@ pub type IndexedStake = (
 
 #[derive(Clone, derive_more::derive::Debug)]
 pub struct Fetcher {
+    /// Post-replay validator records supplied by committee tests.
+    #[cfg(all(test, feature = "node"))]
+    pub(crate) replayed_state: Option<Arc<crate::StakeTableState>>,
     /// Peers for catching up the stake table
     #[debug(skip)]
     pub(crate) peers: Arc<dyn StateCatchup>,

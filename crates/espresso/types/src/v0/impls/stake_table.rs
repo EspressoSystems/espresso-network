@@ -1256,6 +1256,8 @@ impl Fetcher {
             persistence,
             l1_client,
             chain_config: Arc::new(AsyncMutex::new(chain_config)),
+            #[cfg(test)]
+            replayed_state: None,
             update_task: StakeTableUpdateTask(AsyncMutex::new(None)).into(),
             initial_supply: Arc::new(AsyncRwLock::new(None)),
             lc_contract_address: Arc::default(),
@@ -1949,6 +1951,10 @@ impl Fetcher {
         l1_block: u64,
         version: Version,
     ) -> anyhow::Result<ValidatorSet> {
+        #[cfg(test)]
+        if let Some(state) = &self.replayed_state {
+            return Ok(ValidatorSet::from_state(state, version)?);
+        }
         let chain_config = *self.chain_config.lock().await;
         let Some(address) = chain_config.stake_table_contract else {
             bail!("No stake table contract address found in Chain config");

@@ -18,6 +18,7 @@ use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
     data::{EpochNumber, ViewNumber},
+    epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     simple_certificate::TimeoutEvidence,
     simple_vote::HasEpoch,
@@ -56,9 +57,8 @@ pub type DropInbound<T = TestTypes> =
     std::sync::Arc<dyn Fn(usize, &Message<T, Unchecked>) -> bool + Send + Sync>;
 
 /// Extra setup of every node's membership, run on it once it is built.
-pub type MembershipHook<T = TestTypes> = std::sync::Arc<
-    dyn Fn(&<T as hotshot_types::traits::node_implementation::NodeType>::Membership) + Send + Sync,
->;
+pub type MembershipHook<T = TestTypes> =
+    std::sync::Arc<dyn Fn(usize, &EpochMembershipCoordinator<T>) + Send + Sync>;
 
 /// Action to apply to a node at a specific view.
 #[derive(Clone, Debug)]
@@ -151,8 +151,7 @@ pub struct NetworkRunner<T: RunnerTypes> {
     stake_table_schedule: Option<StakeTableSchedule>,
 
     /// The epoch from which a dual-key network names validators by their
-    /// SLH-DSA keys. Required for `TestTypesDualKey`; must be unset for
-    /// `TestTypes`.
+    /// SLH-DSA keys. Without an override, dual-key nodes follow decided root versions.
     key_switch_epoch: Option<u64>,
 
     /// Pairs of nodes that cannot connect to each other: both sides get an
@@ -435,8 +434,8 @@ impl<T: RunnerTypes> NetworkRunner<T> {
     /// Build a node's membership, honoring the stake table schedule if set.
     fn make_membership(
         &self,
+        idx: usize,
         public_key: T::SignatureKey,
-        storage: TestStorage<T>,
         connect_infos: &[PeerConnectInfo],
     ) -> NodeMembership<T> {
         let setup = MembershipSetup {
@@ -446,9 +445,9 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             connect_infos,
             key_switch_epoch: self.key_switch_epoch.map(EpochNumber::new),
         };
-        let membership = T::membership(&setup, public_key, storage);
+        let membership = T::membership(&setup, public_key, self.node_storages[idx].clone());
         if let Some(hook) = &self.membership_hook {
-            hook(membership.0.membership());
+            hook(idx, &membership.0);
         }
         membership
     }
@@ -465,11 +464,6 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             self.stake_table_schedule.is_none() || self.blocked_pairs.is_empty(),
             "stake table schedules are incompatible with blocked_pairs: scheduled connect infos \
              are applied at epoch changes and would heal the partition"
-        );
-        assert!(
-            self.key_switch_epoch.is_none() || self.blocked_pairs.is_empty(),
-            "a dual-key network is incompatible with blocked_pairs: every validator's connect \
-             info carries its real address, so the first epoch change would heal the partition"
         );
 
         self.node_storages = (0..self.num_nodes)
@@ -501,6 +495,12 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                 (keypair, keys, addr)
             })
             .collect::<Vec<_>>();
+        assert!(
+            self.blocked_pairs.is_empty()
+                || parties.iter().all(|(_, keys, _)| keys.all_keys.len() == 1),
+            "a dual-key network is incompatible with blocked_pairs: every validator's connect \
+             info carries its real address, so the first epoch change would heal the partition"
+        );
         let connect_infos: Vec<PeerConnectInfo> = parties
             .iter()
             .map(|(kp, _, addr)| PeerConnectInfo {
@@ -540,7 +540,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             .await;
 
             let (membership, storage, client, external_events_tx) =
-                self.make_membership(public_key, self.node_storages[i].clone(), &connect_infos);
+                self.make_membership(i, public_key, &connect_infos);
             clients.push(client.handle().clone());
 
             let (external_tx, external_rx) = mpsc::unbounded_channel();
@@ -679,8 +679,8 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                 .await;
                                 let (membership, storage, client, external_events_tx) = self
                                     .make_membership(
+                                        change.idx,
                                         parties[change.idx].1.genesis_key.clone(),
-                                        self.node_storages[change.idx].clone(),
                                         &connect_infos,
                                     );
                                 let (external_tx, external_rx) = mpsc::unbounded_channel();

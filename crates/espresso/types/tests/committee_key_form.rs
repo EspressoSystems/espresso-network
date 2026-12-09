@@ -4,9 +4,7 @@
 //! The tests cover the scheme of a protocol version, the validators that may lack a BLS key, the
 //! committees that `EpochCommittees` builds from stored and configured tables, and the rule that
 //! a configured table holds keys of one scheme.
-//!
-//! No block header can carry `SLH_DSA_VERSION` yet, so the committees are built from stored
-//! stake tables and configured tables, not from epoch root headers.
+//! Root-driven selection is covered by `signing_roots_select_the_committee_two_epochs_later`.
 
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
 
