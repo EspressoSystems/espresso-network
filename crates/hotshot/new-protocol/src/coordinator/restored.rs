@@ -1,6 +1,6 @@
 use committable::Committable;
 use hotshot_types::{
-    data::{Leaf2, QuorumProposalWrapper, ViewNumber},
+    data::{Leaf2, QuorumProposalWrapper, VidCommitment2, ViewNumber},
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
@@ -45,6 +45,12 @@ pub struct Restored<T: NodeType> {
 
     /// The state certificate of the latest decided epoch root.
     pub state_cert: Option<LightClientStateUpdateCertificateV2<T>>,
+
+    /// The payloads a store acknowledged holding, by the view and commitment of their block.
+    ///
+    /// Under [`PayloadMode::Stored`](crate::consensus::PayloadMode::Stored) these are the
+    /// payloads the node counts as reconstructed and stored after a restart.
+    pub stored_payloads: Vec<(ViewNumber, VidCommitment2)>,
 }
 
 impl<T: NodeType> Restored<T> {
@@ -76,6 +82,7 @@ impl<T: NodeType> Restored<T> {
             start_view: initializer.start_view(),
             acted_view: initializer.last_actioned_view(),
             state_cert: initializer.state_cert().cloned(),
+            stored_payloads: Vec::new(),
         }
     }
 

@@ -309,6 +309,13 @@ private def stored (w : Write) (line : Nat) : DroppedAt := ⟨.stored w, [], 3, 
 #guard !confirms (.lock ⟨4⟩ ⟨2⟩) (.lock ⟨5⟩ ⟨2⟩)
 #guard !confirms (.share ⟨5⟩) (.lock ⟨5⟩ ⟨2⟩)
 
+-- A store's acknowledgement of a payload confirms that payload only.
+#guard confirms (.payload ⟨5⟩ ⟨7⟩) (.payload ⟨5⟩ ⟨7⟩)
+#guard !confirms (.payload ⟨5⟩ ⟨8⟩) (.payload ⟨5⟩ ⟨7⟩)
+
+-- A payload write reads back as written, as the recorder writes it.
+#guard roundTrips [Write.payload ⟨1⟩ ⟨2 ^ 250 + 7⟩, .share ⟨1⟩]
+
 /-- How a run stopped owing the vote1 it owed after step 3, if it did. -/
 private def ending (es : List Event) (held : List HeldAt := []) :
     Option Ending :=

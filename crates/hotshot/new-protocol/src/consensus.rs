@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     marker::PhantomData,
     num::NonZeroU64,
+    ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
 
@@ -251,7 +252,26 @@ impl CertificateRelay {
     }
 }
 
+/// What this node's votes wait for of the payloads they vote on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PayloadMode {
+    /// A vote2 waits until this node's VID share of its block is persisted, and a vote1 until
+    /// the parent's payload is reconstructed in memory.
+    #[default]
+    Share,
+
+    /// Every vote waits until a store holds the payload a certificate counts this node among
+    /// the holders of, as [`StorageOutput::Payload`] reports: a vote2 its block's, a vote1 its
+    /// parent's.
+    ///
+    /// It needs a storage writer that reports stored payloads and restores them after a
+    /// restart. A restarted node counts only those as reconstructed, and fetches the payloads
+    /// of the other blocks it holds.
+    Stored,
+}
+
 pub struct Consensus<T: NodeType> {
+    payload_mode: PayloadMode,
     proposals: Proposals<T>,
     signed_proposals: BTreeMap<ProposalKey<T>, SignedProposal<T, Proposal<T>>>,
     proposed_views: BTreeSet<ViewEpoch>,
@@ -290,6 +310,7 @@ pub struct Consensus<T: NodeType> {
     /// Storage confirmations; sends are gated on these facts.
     stored_proposals: BTreeMap<ViewNumber, Vec<Commitment<Leaf2<T>>>>,
     stored_vids: BTreeSet<ViewNumber>,
+    stored_payloads: BTreeSet<(ViewNumber, VidCommitment2)>,
     stored_actions: BTreeSet<(ViewNumber, ActionKind)>,
     requested_actions: BTreeSet<(ViewNumber, ActionKind)>,
     /// Highest locked QC confirmed persisted; gates release of phase-2 votes.
@@ -298,7 +319,7 @@ pub struct Consensus<T: NodeType> {
     /// Messages constructed and accounted for in `voted_*_views` /
     /// `proposed_views`, awaiting their storage confirmations. A pending vote2
     /// also records the locked-QC view it must see persisted before release.
-    pending_vote1: BTreeMap<ViewEpoch, Vote1<T>>,
+    pending_vote1: BTreeMap<ViewEpoch, PendingVote1<T>>,
     pending_vote2: BTreeMap<ViewEpoch, PendingVote2<T>>,
     pending_proposal: BTreeMap<ViewEpoch, SignedProposal<T, Proposal<T>>>,
     pending_revote: BTreeMap<ViewEpoch, ReVoteMessage<T, Validated>>,
@@ -390,6 +411,14 @@ enum RevoteFetch {
     Payload,
 }
 
+/// A vote1 awaiting its storage confirmations.
+struct PendingVote1<T: NodeType> {
+    vote: Vote1<T>,
+    /// The parent block, by its view and payload commitment, whose payload a store must hold
+    /// first under [`PayloadMode::Stored`].
+    parent_payload: Option<(ViewNumber, VidCommitment2)>,
+}
+
 /// A vote2 awaiting its storage confirmations.
 struct PendingVote2<T: NodeType> {
     vote: Vote2<T>,
@@ -397,6 +426,8 @@ struct PendingVote2<T: NodeType> {
     lock: LockView,
     /// The view the voted block was proposed at; a re-vote's is earlier.
     block_view: ViewNumber,
+    /// The voted block's payload commitment.
+    block_commitment: VidCommitment2,
 }
 
 /// A timeout vote awaiting its storage confirmation.
@@ -449,6 +480,7 @@ impl<T: NodeType> Consensus<T> {
     ) -> Self {
         let last_decided_view = genesis_leaf.view_number();
         Self {
+            payload_mode: PayloadMode::default(),
             proposals: Proposals::new(),
             signed_proposals: BTreeMap::new(),
             proposed_views: BTreeSet::new(),
@@ -480,6 +512,7 @@ impl<T: NodeType> Consensus<T> {
             vote1_parent: BTreeMap::new(),
             stored_proposals: BTreeMap::new(),
             stored_vids: BTreeSet::new(),
+            stored_payloads: BTreeSet::new(),
             stored_actions: BTreeSet::new(),
             requested_actions: BTreeSet::new(),
             stored_high_qc: None,
@@ -522,6 +555,39 @@ impl<T: NodeType> Consensus<T> {
     }
     pub fn set_tracer(&mut self, tracer: Option<crate::leader_trace::LeaderTracerHandle>) {
         self.tracer = tracer;
+    }
+
+    pub fn set_payload_mode(&mut self, mode: PayloadMode) {
+        self.payload_mode = mode;
+    }
+
+    pub fn payload_mode(&self) -> PayloadMode {
+        self.payload_mode
+    }
+
+    /// Asks for the payload of each block this node holds without it, from the last decided
+    /// one on.
+    ///
+    /// Under [`PayloadMode::Stored`] a vote on such a block, or a vote1 on a child of it, waits
+    /// until a store holds its payload, which needs the payload first. A restarted node asks
+    /// for these when it starts: the payloads no store acknowledged before it went down.
+    pub fn request_restored_payloads(&self, outbox: &mut Outbox<ConsensusOutput<T>>) {
+        for proposal in self.proposals.range(self.last_decided_view..) {
+            let VidCommitment::V2(payload_commitment) = proposal.block_header.payload_commitment()
+            else {
+                continue;
+            };
+            let view = proposal.view_number;
+            if !self
+                .blocks_reconstructed
+                .contains(&(view, payload_commitment))
+            {
+                outbox.push_back(ConsensusOutput::RequestMissingPayload {
+                    view,
+                    payload_commitment,
+                });
+            }
+        }
     }
 
     /// Seed a parent certificate and proposal so the leader of the *next* view
@@ -631,6 +697,14 @@ impl<T: NodeType> Consensus<T> {
         if cert2.data.leaf_commit == self.last_decided_leaf.commit() {
             self.insert_cert2(cert2);
         }
+    }
+
+    /// Seed the payloads a store acknowledged holding before a restart.
+    pub fn seed_stored_payloads(
+        &mut self,
+        payloads: impl IntoIterator<Item = (ViewNumber, VidCommitment2)>,
+    ) {
+        self.stored_payloads.extend(payloads);
     }
 
     /// Ask storage to persist `cert1` as the boundary certificate, unless one
@@ -1452,6 +1526,9 @@ impl<T: NodeType> Consensus<T> {
                 self.vid_shares = self.vid_shares.split_off(&view);
                 self.stored_proposals = self.stored_proposals.split_off(&view);
                 self.stored_vids = self.stored_vids.split_off(&view);
+                self.stored_payloads = self
+                    .stored_payloads
+                    .split_off(&(view, VidCommitment2::default()));
                 self.stored_actions = self.stored_actions.split_off(&(view, ActionKind::Vote));
                 self.requested_actions =
                     self.requested_actions.split_off(&(view, ActionKind::Vote));
@@ -2034,17 +2111,23 @@ impl<T: NodeType> Consensus<T> {
     /// missed the view's votes and the certificate broadcast that followed
     /// them.
     ///
-    /// Views at or earlier than the lock cannot be what blocks us: safety
-    /// pins the justify_qc of any proposal we may still vote for at or later
-    /// than the lock, and a parent equal to the lock counts as reconstructed.
-    /// Later than `current_view - GC_MARGIN_VIEWS` a missing share broadcast
-    /// may still arrive on its own, and fetching would race it for a whole
-    /// payload.
+    /// Views earlier than the lock cannot be what blocks us: safety pins the
+    /// justify_qc of any proposal we may still vote for at or later than the
+    /// lock. Under [`PayloadMode::Share`] neither can the lock's own view,
+    /// since a parent equal to the lock counts as reconstructed. Under
+    /// [`PayloadMode::Stored`] it can: a vote1 on a child of the locked block
+    /// waits until a store holds the block's payload, which a node restarted
+    /// without it has to fetch. Later than `current_view - GC_MARGIN_VIEWS` a
+    /// missing share broadcast may still arrive on its own, and fetching would
+    /// race it for a whole payload.
     fn request_missing_payloads(&self, outbox: &mut Outbox<ConsensusOutput<T>>) {
-        let earliest = self
+        let lock = self
             .lock_view()
-            .map_or_else(ViewNumber::genesis, |lock| lock.view)
-            + 1;
+            .map_or_else(ViewNumber::genesis, |lock| lock.view);
+        let earliest = match self.payload_mode {
+            PayloadMode::Share => lock + 1,
+            PayloadMode::Stored => lock,
+        };
         let latest = ViewNumber::from(self.current_view.saturating_sub(GC_MARGIN_VIEWS.get()));
 
         let Some(child) = self.proposals.last() else {
@@ -3487,6 +3570,34 @@ impl<T: NodeType> Consensus<T> {
             StorageOutput::Vid(view) => {
                 self.stored_vids.insert(view);
             },
+            StorageOutput::Payload(view, commitment) => {
+                let payload = (view, commitment);
+                self.stored_payloads.insert(payload);
+                // Only the votes waiting on this payload can be released by it: vote1s on a
+                // child of the block, and vote2s on the block, re-votes included. A release may
+                // keep its entry, so the search resumes after it.
+                let mut after = Unbounded;
+                while let Some(key) = self
+                    .pending_vote1
+                    .range((after, Unbounded))
+                    .find(|(_, pending)| pending.parent_payload == Some(payload))
+                    .map(|(key, _)| *key)
+                {
+                    self.release_vote1_at(key, outbox);
+                    after = Excluded(key);
+                }
+                let mut after = Unbounded;
+                while let Some(key) = self
+                    .pending_vote2
+                    .range((after, Unbounded))
+                    .find(|(_, pending)| (pending.block_view, pending.block_commitment) == payload)
+                    .map(|(key, _)| *key)
+                {
+                    self.release_vote2_at(key, outbox);
+                    after = Excluded(key);
+                }
+                return;
+            },
             StorageOutput::Action(view, kind) => {
                 self.stored_actions.insert((view, kind));
             },
@@ -3519,19 +3630,22 @@ impl<T: NodeType> Consensus<T> {
 
     fn release_vote1_at(&mut self, key: ViewEpoch, outbox: &mut Outbox<ConsensusOutput<T>>) {
         let ViewEpoch(view, epoch) = key;
-        let Some(vote1) = self.pending_vote1.get(&key) else {
+        let Some(pending) = self.pending_vote1.get(&key) else {
             return;
         };
+        let commit = pending.vote.vote.data.leaf_commit;
         // A re-vote's block was proposed, and stored, at an earlier view.
-        let is_revote = self.revotes.get(&view).is_some_and(|revote| {
-            revote.epoch == epoch && revote.cert1.data.leaf_commit == vote1.vote.data.leaf_commit
-        });
+        let is_revote = self
+            .revotes
+            .get(&view)
+            .is_some_and(|revote| revote.epoch == epoch && revote.cert1.data.leaf_commit == commit);
         if !self.stored_actions.contains(&(view, ActionKind::Vote))
-            || (!is_revote && !self.is_proposal_stored(view, &vote1.vote.data.leaf_commit))
+            || (!is_revote && !self.is_proposal_stored(view, &commit))
+            || !self.payload_stored(pending.parent_payload)
         {
             return;
         }
-        let vote1 = self.pending_vote1.remove(&key).expect("checked above");
+        let vote1 = self.pending_vote1.remove(&key).expect("checked above").vote;
         if self.upgrade_lock.certificate_rule(view) && epoch < self.current_epoch {
             debug!(%view, %epoch, "dropping pending vote1 of an epoch this node has left");
             return;
@@ -3571,7 +3685,8 @@ impl<T: NodeType> Consensus<T> {
             self.pending_vote2.remove(&key);
             return;
         }
-        if !self.vote2_persisted(view, pending.block_view) || !self.high_qc_persisted(pending.lock)
+        if !self.vote2_persisted(view, pending.block_view, pending.block_commitment)
+            || !self.high_qc_persisted(pending.lock)
         {
             return;
         }
@@ -3591,14 +3706,40 @@ impl<T: NodeType> Consensus<T> {
         outbox.push_back(ConsensusOutput::SendVote2(pending.vote));
     }
 
-    /// Whether the view's Vote action and VID share are persisted, gating the
-    /// phase-2 vote. A restart-barred view persisted both before the crash:
-    /// its vote is re-cast, but its Vote action is never re-recorded. A
-    /// re-vote disperses nothing, so it has no share of its own to wait for.
-    fn vote2_persisted(&self, view: ViewNumber, block_view: ViewNumber) -> bool {
-        view <= self.restart_barred_view
-            || (self.stored_actions.contains(&(view, ActionKind::Vote))
-                && (block_view != view || self.stored_vids.contains(&view)))
+    /// Whether everything a vote2 at `view` depends on is persisted.
+    ///
+    /// Under [`PayloadMode::Share`] that is the view's Vote action and VID share. A
+    /// restart-barred view persisted both before the crash: its vote is re-cast, but its Vote
+    /// action is never re-recorded. A re-vote disperses nothing, so it has no share of its own
+    /// to wait for.
+    ///
+    /// Under [`PayloadMode::Stored`] it is the Vote action and the voted block's payload in a
+    /// store. The payload is what a `Certificate2` counts this node among the holders of, so
+    /// every vote2 waits for it, a re-vote and one re-cast after a restart included.
+    fn vote2_persisted(
+        &self,
+        view: ViewNumber,
+        block_view: ViewNumber,
+        block_commitment: VidCommitment2,
+    ) -> bool {
+        match self.payload_mode {
+            PayloadMode::Share => {
+                view <= self.restart_barred_view
+                    || (self.stored_actions.contains(&(view, ActionKind::Vote))
+                        && (block_view != view || self.stored_vids.contains(&view)))
+            },
+            PayloadMode::Stored => {
+                self.stored_payloads
+                    .contains(&(block_view, block_commitment))
+                    && (view <= self.restart_barred_view
+                        || self.stored_actions.contains(&(view, ActionKind::Vote)))
+            },
+        }
+    }
+
+    /// Whether the payload `payload` names, if any, is held by a store.
+    fn payload_stored(&self, payload: Option<(ViewNumber, VidCommitment2)>) -> bool {
+        payload.is_none_or(|key| self.stored_payloads.contains(&key))
     }
 
     /// See [`Self::timeout_vote_bar`].
@@ -3803,6 +3944,7 @@ impl<T: NodeType> Consensus<T> {
 
         // Verify parent chain unless justify_qc is the genesis QC
         let parent_view = proposal.justify_qc.view_number();
+        let mut parent_payload = None;
 
         if parent_view != ViewNumber::genesis()
             && !self
@@ -3842,6 +3984,11 @@ impl<T: NodeType> Consensus<T> {
                     "no reconstructed block matching the parent block commitment"
                 );
                 return;
+            }
+            // The vote counts this node among the holders of the parent's payload, as a vote2
+            // does for its own block's.
+            if self.payload_mode == PayloadMode::Stored {
+                parent_payload = Some((parent_view, prev_block_commitment));
             }
         }
 
@@ -3885,7 +4032,8 @@ impl<T: NodeType> Consensus<T> {
             state_vote,
         };
         let can_send = self.stored_actions.contains(&(view, ActionKind::Vote))
-            && self.is_proposal_stored(view, &proposal_commit);
+            && self.is_proposal_stored(view, &proposal_commit)
+            && self.payload_stored(parent_payload);
         let vid_share = can_send.then(|| vid_share.clone());
         self.voted_1_views.insert(ViewEpoch(view, epoch));
         self.vote1_parent.insert(view, qc_view);
@@ -3894,7 +4042,13 @@ impl<T: NodeType> Consensus<T> {
             outbox.push_back(ConsensusOutput::BroadcastVidShare(vid_share));
         } else {
             self.request_action(view, ActionKind::Vote, outbox);
-            self.pending_vote1.insert(ViewEpoch(view, epoch), vote);
+            self.pending_vote1.insert(
+                ViewEpoch(view, epoch),
+                PendingVote1 {
+                    vote,
+                    parent_payload,
+                },
+            );
         }
     }
 
@@ -4064,7 +4218,9 @@ impl<T: NodeType> Consensus<T> {
         let required = self
             .lock_view()
             .expect("locked_cert is set before voting in phase 2");
-        if self.vote2_persisted(view, block_view) && self.high_qc_persisted(required) {
+        if self.vote2_persisted(view, block_view, proposal_block_commitment)
+            && self.high_qc_persisted(required)
+        {
             outbox.push_back(ConsensusOutput::SendVote2(vote));
         } else {
             if view > self.restart_barred_view {
@@ -4076,6 +4232,7 @@ impl<T: NodeType> Consensus<T> {
                     vote,
                     lock: required,
                     block_view,
+                    block_commitment: proposal_block_commitment,
                 },
             );
         }
@@ -4225,7 +4382,15 @@ impl<T: NodeType> Consensus<T> {
             outbox.push_back(ConsensusOutput::SendVote1(vote));
         } else {
             self.request_action(view, ActionKind::Vote, outbox);
-            self.pending_vote1.insert(ViewEpoch(view, epoch), vote);
+            // The block is the last of its epoch, decided by a `Certificate2` of its own, whose
+            // vote2s wait for its payload.
+            self.pending_vote1.insert(
+                ViewEpoch(view, epoch),
+                PendingVote1 {
+                    vote,
+                    parent_payload: None,
+                },
+            );
         }
     }
 

@@ -9,8 +9,8 @@ use hotshot_example_types::storage_types::TestStorage;
 use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::{
     data::{
-        DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidDisperseShare,
-        VidDisperseShare2, ViewNumber,
+        DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidCommitment2,
+        VidDisperseShare, VidDisperseShare2, ViewNumber,
     },
     event::HotShotAction,
     message::Proposal as SignedProposal,
@@ -84,6 +84,8 @@ impl From<ActionKind> for HotShotAction {
 pub enum StorageOutput<T: NodeType> {
     Proposal(ViewNumber, Commitment<Leaf2<T>>),
     Vid(ViewNumber),
+    /// A store holds the payload of the block proposed in the view, with this commitment.
+    Payload(ViewNumber, VidCommitment2),
     Action(ViewNumber, ActionKind),
     /// The locked QC at the given lock position has been durably persisted.
     HighQc(LockView),
@@ -92,7 +94,10 @@ pub enum StorageOutput<T: NodeType> {
 impl<T: NodeType> StorageOutput<T> {
     pub fn view_number(&self) -> ViewNumber {
         match self {
-            Self::Proposal(view, _) | Self::Vid(view) | Self::Action(view, _) => *view,
+            Self::Proposal(view, _)
+            | Self::Vid(view)
+            | Self::Payload(view, _)
+            | Self::Action(view, _) => *view,
             Self::HighQc(lock) => lock.view,
         }
     }

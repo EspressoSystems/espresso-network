@@ -982,6 +982,10 @@ fn write_json<T: NodeType>(write: &StorageOutput<T>) -> String {
             obj(&[("v", view_json(*view)), ("c", ident(commit))]),
         ),
         StorageOutput::Vid(view) => tagged("share", obj(&[("v", view_json(*view))])),
+        StorageOutput::Payload(view, commitment) => tagged(
+            "payload",
+            obj(&[("v", view_json(*view)), ("c", ident(commitment))]),
+        ),
         StorageOutput::Action(view, kind) => {
             let kind = match kind {
                 ActionKind::Vote => "vote",
