@@ -197,7 +197,7 @@ trait Backend: Send + Sync + 'static {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use hotshot_types::signature_key::BLSPubKey;
+    use espresso_types::PubKey;
 
     use super::*;
 
@@ -211,7 +211,7 @@ pub(crate) mod tests {
     /// The service record of `epoch` that validator `validator` signed with `sequence`, naming
     /// `host`.
     pub(crate) fn signed_record(epoch: u64, validator: u64, sequence: u64, host: &str) -> Bytes {
-        let (public, private) = BLSPubKey::generated_from_seed_indexed([0; 32], validator);
+        let (public, private) = PubKey::generated_from_seed_indexed([0; 32], validator);
         let record = ServiceRecord {
             epoch: EpochNumber::new(epoch),
             api_url: format!("http://{host}/").parse().unwrap(),
