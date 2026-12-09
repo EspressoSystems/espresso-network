@@ -72,25 +72,26 @@
 <a href=#72 id=72 data-nosnippet>72</a>        }
 <a href=#73 id=73 data-nosnippet>73</a>    }
 <a href=#74 id=74 data-nosnippet>74</a>
-<a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// The scheme of the stake table of `epoch`, or of the genesis stake table
-<a href=#76 id=76 data-nosnippet>76</a>    /// for no epoch. It reads memory only, so it never starts a catchup.
-<a href=#77 id=77 data-nosnippet>77</a>    ///
-<a href=#78 id=78 data-nosnippet>78</a>    /// An epoch whose stake table is not in memory signs with BLS, the scheme of
-<a href=#79 id=79 data-nosnippet>79</a>    /// every key until a stake table can hold keys of another scheme.
-<a href=#80 id=80 data-nosnippet>80</a>    </span><span class="kw">fn </span>scheme(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: <span class="prelude-ty">Option</span>&lt;EpochNumber&gt;) -&gt; SchemeId {
-<a href=#81 id=81 data-nosnippet>81</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(epoch) = epoch <span class="kw">else </span>{
-<a href=#82 id=82 data-nosnippet>82</a>            <span class="kw">let </span>genesis = <span class="self">self</span>.memberships.membership().genesis_stake_tables();
-<a href=#83 id=83 data-nosnippet>83</a>            <span class="kw">return </span>stake_table_scheme(genesis.stake_table());
-<a href=#84 id=84 data-nosnippet>84</a>        };
-<a href=#85 id=85 data-nosnippet>85</a>        <span class="self">self</span>.memberships
-<a href=#86 id=86 data-nosnippet>86</a>            .epoch_membership(epoch)
-<a href=#87 id=87 data-nosnippet>87</a>            .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
-<a href=#88 id=88 data-nosnippet>88</a>    }
-<a href=#89 id=89 data-nosnippet>89</a>}
-<a href=#90 id=90 data-nosnippet>90</a>
-<a href=#91 id=91 data-nosnippet>91</a><span class="kw">impl</span>&lt;T: NodeType&gt; fmt::Debug <span class="kw">for </span>Signer&lt;T&gt; {
-<a href=#92 id=92 data-nosnippet>92</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
-<a href=#93 id=93 data-nosnippet>93</a>        f.debug_struct(<span class="string">"Signer"</span>).finish_non_exhaustive()
-<a href=#94 id=94 data-nosnippet>94</a>    }
-<a href=#95 id=95 data-nosnippet>95</a>}
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// The scheme [`Signer::sign`] signs a message of `epoch` with: that of the
+<a href=#76 id=76 data-nosnippet>76</a>    /// stake table of `epoch`, or of the genesis stake table for no epoch. It
+<a href=#77 id=77 data-nosnippet>77</a>    /// reads memory only, so it never starts a catchup.
+<a href=#78 id=78 data-nosnippet>78</a>    ///
+<a href=#79 id=79 data-nosnippet>79</a>    /// An epoch whose stake table is not in memory signs with BLS, the scheme of
+<a href=#80 id=80 data-nosnippet>80</a>    /// every key until a stake table can hold keys of another scheme.
+<a href=#81 id=81 data-nosnippet>81</a>    </span><span class="kw">pub fn </span>scheme(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: <span class="prelude-ty">Option</span>&lt;EpochNumber&gt;) -&gt; SchemeId {
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(epoch) = epoch <span class="kw">else </span>{
+<a href=#83 id=83 data-nosnippet>83</a>            <span class="kw">let </span>genesis = <span class="self">self</span>.memberships.membership().genesis_stake_tables();
+<a href=#84 id=84 data-nosnippet>84</a>            <span class="kw">return </span>stake_table_scheme(genesis.stake_table());
+<a href=#85 id=85 data-nosnippet>85</a>        };
+<a href=#86 id=86 data-nosnippet>86</a>        <span class="self">self</span>.memberships
+<a href=#87 id=87 data-nosnippet>87</a>            .epoch_membership(epoch)
+<a href=#88 id=88 data-nosnippet>88</a>            .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
+<a href=#89 id=89 data-nosnippet>89</a>    }
+<a href=#90 id=90 data-nosnippet>90</a>}
+<a href=#91 id=91 data-nosnippet>91</a>
+<a href=#92 id=92 data-nosnippet>92</a><span class="kw">impl</span>&lt;T: NodeType&gt; fmt::Debug <span class="kw">for </span>Signer&lt;T&gt; {
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#94 id=94 data-nosnippet>94</a>        f.debug_struct(<span class="string">"Signer"</span>).finish_non_exhaustive()
+<a href=#95 id=95 data-nosnippet>95</a>    }
+<a href=#96 id=96 data-nosnippet>96</a>}
 </code></pre></div></section></main></body></html>
