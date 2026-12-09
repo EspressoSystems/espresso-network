@@ -40,11 +40,12 @@ use crate::{
     cert_verifier::ValidCert,
     client::ClientApi,
     consensus::{ConsensusInput, ConsensusOutput},
-    coordinator::{Coordinator, error::Severity},
+    coordinator::error::Severity,
     message::{ConsensusMessage, Message, MessageType, OpaqueMessage, Unchecked},
     network::Cliquenet,
     tests::common::{
         coordinator_builder::{UpgradeSetup, build_test_coordinator},
+        mock::MockCoordinator,
         runner_types::{MembershipSetup, NodeKeys, NodeMembership, RunnerTypes},
         utils::StakeTableSchedule,
     },
@@ -982,7 +983,7 @@ async fn submit_transactions<T: RunnerTypes>(clients: Vec<ClientApi<T>>, count: 
 
 #[allow(clippy::too_many_arguments)]
 async fn run_node<T: RunnerTypes>(
-    mut coord: Coordinator<T, TestStorage<T>>,
+    mut coord: MockCoordinator<T>,
     mut external_rx: mpsc::UnboundedReceiver<OpaqueMessage<T::SignatureKey>>,
     storage: TestStorage<T>,
     output_tx: UnboundedSender<TaggedEvent>,

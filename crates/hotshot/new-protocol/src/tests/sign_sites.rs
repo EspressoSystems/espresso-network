@@ -34,6 +34,7 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::{Proposal as SignedProposal, UpgradeLock},
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     simple_vote::{LockView, VersionedVoteData, Voteable},
     traits::{
@@ -67,7 +68,7 @@ use crate::{
         Unchecked,
     },
     network::Cliquenet,
-    storage::{NewProtocolStorage, Storage, StorageOutput},
+    storage::{ConsensusStorage, NewProtocolStorage, Storage, StorageOutput},
     tests::common::signing::test_signer,
 };
 
@@ -532,7 +533,7 @@ async fn stored_vid_share_is_signed_with_the_node_key() {
 
     storage.append_vid(share.clone());
 
-    assert_eq!(storage.next().await, Some(StorageOutput::Vid(view)));
+    assert_eq!(storage.next().await.unwrap(), StorageOutput::Vid(view));
     let stored = inner
         .vids_cloned()
         .await
@@ -607,19 +608,20 @@ async fn genesis_da_proposal_is_stored_signed_with_the_node_key() {
     .unwrap();
     let recorder = DaRecorder::default();
 
+    let signer = Signer::new(private_key.clone(), membership.clone());
     let restored = Restored::from_initializer(&initializer, &membership, None, None, None);
     let mut coordinator = Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .private_key(private_key.clone())
+        .signer(signer.clone())
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
         .timeout_duration(Duration::from_secs(30))
         .empty_block_delay(Duration::from_secs(1))
         .block_sizes(BTreeMap::new())
-        .storage(recorder.clone())
+        .storage(Storage::new(recorder.clone(), signer))
         .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))

@@ -25,10 +25,8 @@ use hotshot_types::{
     },
     simple_vote::{HasEpoch, QuorumVote2, TimeoutVote2},
     traits::{
-        BlockPayload,
-        block_contents::BlockHeader,
-        node_implementation::NodeType,
-        signature_key::{SignatureKey, StateSignatureKey},
+        BlockPayload, block_contents::BlockHeader, node_implementation::NodeType,
+        signature_key::StateSignatureKey,
     },
     upgrade_config::UpgradeConfig,
     vote::{HasViewNumber, Vote},
@@ -66,7 +64,7 @@ use crate::{
     proposal::{ProposalValidator, VidShareValidator},
     serve::Server,
     state::{HeaderRequest, StateEntry, StateManager, StateManagerOutput},
-    storage::{NewProtocolStorage, Storage},
+    storage::ConsensusStorage,
     upgrade::UpgradeProtocol,
     vid::{
         BuiltDispersal, ObtainedPayload, PinnedBy, VidDisperseRequest, VidDisperser,
@@ -134,7 +132,7 @@ pub struct Coordinator<T: NodeType, S> {
     block_builder: BlockBuilder<T>,
     proposal_validator: ProposalValidator<T>,
     share_validator: VidShareValidator<T>,
-    storage: Storage<T, S>,
+    storage: S,
     #[builder(default)]
     outbox: Outbox<ConsensusOutput<T>>,
     /// Forwards external messages on arrival, independent of consensus inputs.
@@ -180,7 +178,7 @@ pub struct Coordinator<T: NodeType, S> {
 impl<T, S> Coordinator<T, S>
 where
     T: NodeType,
-    S: NewProtocolStorage<T>,
+    S: ConsensusStorage<T>,
 {
     #[builder(builder_type = CoordinatorMaker, finish_fn = make)]
     #[allow(clippy::too_many_arguments)]
@@ -189,7 +187,7 @@ where
         network: Cliquenet<T>,
         initializer: &HotShotInitializer<T>,
         upgrade_lock: UpgradeLock<T>,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         timeout_duration: Duration,
@@ -203,7 +201,6 @@ where
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
     ) -> Self {
-        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
             signer.clone(),
@@ -423,7 +420,7 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, signer).with_metrics(metrics))
+            .storage(storage)
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .maybe_metrics(coordinator_metrics)
@@ -735,7 +732,11 @@ where
                     self.vid_reconstructor.retire_view(out.view);
                     return Ok(self.on_payload_obtained(out))
                 },
-                Some(stored) = self.storage.next() => {
+                stored = self.storage.next() => {
+                    let stored = stored.map_err(|err| {
+                        CoordinatorError::critical(ErrorSource::Message(format!("{err:#}")))
+                            .context("storage")
+                    })?;
                     return Ok(ConsensusInput::Stored(stored))
                 },
                 Some(result) = self.epoch_manager.next() => match result {

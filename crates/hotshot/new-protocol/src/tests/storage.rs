@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use super::common::utils::{build_cert1, mock_membership};
 use crate::{
-    storage::{ActionKind, Storage, StorageOutput},
+    storage::{ActionKind, ConsensusStorage, Storage, StorageOutput},
     tests::common::signing::test_signer,
 };
 
@@ -27,6 +27,16 @@ fn test_storage() -> (
     )
 }
 
+/// No write completes within a short while.
+async fn assert_no_completion(storage: &mut Storage<TestTypes, TestStorage<TestTypes>>) {
+    assert!(
+        timeout(Duration::from_millis(100), storage.next())
+            .await
+            .is_err(),
+        "no write completes"
+    );
+}
+
 /// A successful write surfaces exactly one completion through `next()`.
 #[tokio::test]
 async fn test_record_action_completion() {
@@ -35,11 +45,11 @@ async fn test_record_action_completion() {
 
     storage.record_action(view, ActionKind::Vote);
 
-    let stored = storage.next().await.expect("completion");
+    let stored = storage.next().await.unwrap();
     assert_eq!(stored, StorageOutput::Action(view, ActionKind::Vote));
     assert_eq!(inner.last_actioned_view().await, view);
     assert_eq!(inner.restart_view().await, view + 1);
-    assert!(storage.next().await.is_none());
+    assert_no_completion(&mut storage).await;
 }
 
 /// A failing write retries until it succeeds and only then completes.
@@ -61,9 +71,9 @@ async fn test_record_action_retries_until_success() {
     let stored = timeout(Duration::from_secs(5), storage.next())
         .await
         .expect("completes once the write succeeds")
-        .expect("completion");
+        .unwrap();
     assert_eq!(stored, StorageOutput::Action(view, ActionKind::Propose));
-    assert!(storage.next().await.is_none());
+    assert_no_completion(&mut storage).await;
 }
 
 /// gc aborts in-flight writes below the given view; no completion fires.
@@ -76,7 +86,7 @@ async fn test_gc_aborts_pending_writes() {
     storage.gc(ViewNumber::new(5));
     inner.should_return_err.store(false, Ordering::Relaxed);
 
-    assert!(storage.next().await.is_none());
+    assert_no_completion(&mut storage).await;
 }
 
 /// The boundary certificate is written however long storage fails, even after
