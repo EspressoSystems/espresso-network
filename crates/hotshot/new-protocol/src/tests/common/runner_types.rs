@@ -83,8 +83,7 @@ pub struct MembershipSetup<'a> {
     pub schedule: Option<&'a StakeTableSchedule>,
     /// Every node's connect info, by node index.
     pub connect_infos: &'a [PeerConnectInfo],
-    /// The epoch from which a dual-key network names validators by their
-    /// SLH-DSA keys.
+    /// Override the decided-root switch with a fixed epoch in tests without a version upgrade.
     pub key_switch_epoch: Option<EpochNumber>,
 }
 
@@ -147,9 +146,6 @@ impl RunnerTypes for TestTypesDualKey {
             setup.schedule.is_none(),
             "stake table schedules are not supported for TestTypesDualKey"
         );
-        let switch_epoch = setup
-            .key_switch_epoch
-            .expect("a dual-key network needs key_switch_epoch");
         let validators: Vec<_> = (0..setup.num_nodes)
             .map(|index| {
                 with_connect_info(dual_key_test_validator(index), &setup.connect_infos[index])
@@ -160,7 +156,7 @@ impl RunnerTypes for TestTypesDualKey {
             &validators,
             setup.epoch_height,
             EpochNumber::genesis(),
-            switch_epoch,
+            setup.key_switch_epoch,
         );
         let fetcher_key = slh_dsa_key_of(&validators, &own_key);
         dual_key_membership_coordinator(membership, setup.epoch_height, fetcher_key, storage)

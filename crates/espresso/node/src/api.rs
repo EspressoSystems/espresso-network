@@ -5825,7 +5825,8 @@ mod test {
         // `max_block_size`.
         let upgrade_chain_config = test_config
             .get_upgrade_map()
-            .chain_config(LARGE_BLOCK_VERSION);
+            .chain_config(LARGE_BLOCK_VERSION)
+            .expect("large block upgrade sets the chain config");
         let genesis_chain_config = ChainConfig {
             max_block_size: ChainConfig::default().max_block_size,
             ..upgrade_chain_config

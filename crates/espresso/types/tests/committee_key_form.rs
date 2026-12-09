@@ -4,9 +4,7 @@
 //! The tests cover the scheme of a protocol version, the validators that may lack a BLS key, the
 //! committees that `EpochCommittees` builds from stored and configured tables, and the rule that
 //! a configured table holds keys of one scheme.
-//!
-//! No block header can carry `SLH_DSA_VERSION` yet, so the committees are built from stored
-//! stake tables and configured tables, not from epoch root headers.
+//! Root-driven selection is covered by `signing_roots_select_the_committee_two_epochs_later`.
 
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
 
@@ -41,7 +39,7 @@ use hotshot_types::{
     x25519,
 };
 use indexmap::IndexMap;
-use versions::{MAX_SUPPORTED_VERSION, NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, Version, version};
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION, Version, version};
 
 /// Blocks per epoch, as in the other `EpochCommittees` tests.
 const EPOCH_HEIGHT: u64 = 100;
@@ -71,7 +69,7 @@ fn consensus_scheme_is_slh_dsa_from_slh_dsa_version() {
 
 #[test]
 fn consensus_scheme_is_bls_below_slh_dsa_version() {
-    for protocol_version in [version(0, 3), NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION] {
+    for protocol_version in [version(0, 3), NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION] {
         assert_eq!(
             consensus_scheme(protocol_version),
             SchemeId::Bls,
@@ -214,7 +212,7 @@ fn ensure_eligible_without_bls_key_is_missing_bls_key_below_slh_dsa_version() {
         version(0, 3),
         version(0, 5),
         NEW_PROTOCOL_VERSION,
-        MAX_SUPPORTED_VERSION,
+        TIMEOUT_EPOCH_VERSION,
     ] {
         let result = v.ensure_eligible(protocol_version);
         assert!(
@@ -243,7 +241,7 @@ fn ensure_eligible_with_both_keys_is_ok_at_every_version() {
         version(0, 3),
         version(0, 5),
         NEW_PROTOCOL_VERSION,
-        MAX_SUPPORTED_VERSION,
+        TIMEOUT_EPOCH_VERSION,
         SLH_DSA_VERSION,
     ] {
         let result = v.ensure_eligible(protocol_version);
@@ -260,7 +258,7 @@ fn active_set_excludes_validator_without_bls_key_below_slh_dsa_version() {
     let state = state_of(with_both.iter().chain([&without_bls]));
     let expected: BTreeSet<_> = with_both.iter().map(|v| v.account).collect();
 
-    for protocol_version in [NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION] {
+    for protocol_version in [NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION] {
         assert_eq!(
             active_accounts(&state, protocol_version),
             expected,
@@ -288,7 +286,7 @@ fn validator_without_bls_key_leaves_stakes_and_order_of_others_below_slh_dsa_ver
     let with_it = state_of(with_both.iter().chain([&without_bls]));
     let without_it = state_of(with_both.iter());
 
-    for protocol_version in [NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION] {
+    for protocol_version in [NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION] {
         assert_eq!(
             active_stakes(&with_it, protocol_version),
             active_stakes(&without_it, protocol_version),

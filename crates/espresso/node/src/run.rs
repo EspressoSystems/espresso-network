@@ -537,6 +537,11 @@ mod test {
                 .to_tagged_base64()
                 .expect("valid key")
                 .to_string(),
+            "--private-slh-dsa-key",
+            &hotshot_types::slh_dsa::SlhDsaPrivKey::generate()
+                .unwrap()
+                .to_tagged_base64()
+                .to_string(),
             "--private-x25519-key",
             &TaggedBase64::try_from(x25519_kp.secret_key())
                 .expect("valid key")

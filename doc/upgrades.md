@@ -132,6 +132,25 @@ parameters
 The `upgrade.fee.chain_config` table contains the complete set of chain config parameters, which can be used, for
 example, to enable protocol fees or modify other parameters.
 
+## Consensus signing upgrade (0.7 to 0.8)
+
+Before opening the proposing window, deploy StakeTableV4 and check that the epoch snapshot used for voting contains
+verified SLH-DSA keys for the upgrade threshold (90% of stake). Allow two to three epochs for registrations to appear in
+the voting snapshot. Install the signing-capable release with both consensus secrets loaded.
+
+Set `base_version = "0.7"` and `upgrade_version = "0.8"` for a network already on 0.7. The
+[local example](../data/genesis/demo-signing-upgrade.toml) schedules a view window with `[upgrade.slh_dsa]`. This
+upgrade inherits the decided chain configuration. Each public network needs its own scheduled window.
+
+1. The validators vote with both keys. The same signers must supply the upgrade threshold under both schemes.
+2. Once the carrying leaf finalizes, protocol 0.8 starts 20 views after the upgrade proposal. The current committee
+   continues signing with BLS.
+3. Record the first epoch **R** whose root header reports 0.8. The committee selected at that root begins signing with
+   SLH-DSA in **R+2**. Historical certificates are verified with their own epoch's keys.
+
+Rehearse the full transition on Decaf, including restarting a node and fetching a leaf chain spanning both schemes,
+before setting the mainnet window. If the voting window expires without a certificate, the network continues at 0.7.
+
 ## Fee upgrade
 
 A successful Hotshot upgrade results in a new version, which allows us to update the `ChainConfig` and execute the

@@ -2996,7 +2996,7 @@ mod test {
     /// validator has an SLH-DSA key.
     #[test]
     fn test_quorum_below_slh_dsa_version_names_members_by_bls_key() {
-        use versions::MAX_SUPPORTED_VERSION;
+        use versions::TIMEOUT_EPOCH_VERSION;
 
         let validators = [1, 2, 3].map(validator_with_slh_dsa_key);
         let state = state_of(validators.clone());
@@ -3011,7 +3011,7 @@ mod test {
         for version in [
             DRB_AND_HEADER_UPGRADE_VERSION,
             NEW_PROTOCOL_VERSION,
-            MAX_SUPPORTED_VERSION,
+            TIMEOUT_EPOCH_VERSION,
         ] {
             let quorum: Vec<StakeTableEntry<PubKey>> =
                 stake_table_state_to_quorum(&state, version).unwrap().into();
@@ -3023,7 +3023,7 @@ mod test {
     /// is in the quorum from `SLH_DSA_VERSION` on, named by its SLH-DSA key.
     #[test]
     fn test_quorum_at_slh_dsa_version_includes_validator_without_bls_key() {
-        use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION};
+        use versions::{SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION};
 
         let without_bls_key = RegisteredValidator {
             stake_table_key: None,
@@ -3033,7 +3033,7 @@ mod test {
         let state = state_of([without_bls_key.clone(), with_both_keys.clone()]);
 
         let quorum: Vec<StakeTableEntry<PubKey>> =
-            stake_table_state_to_quorum(&state, MAX_SUPPORTED_VERSION)
+            stake_table_state_to_quorum(&state, TIMEOUT_EPOCH_VERSION)
                 .unwrap()
                 .into();
         assert_eq!(

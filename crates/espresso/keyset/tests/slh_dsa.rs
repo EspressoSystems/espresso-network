@@ -8,7 +8,7 @@ use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use espresso_keyset::{KeySet, KeySetOptions, slh_dsa_secret_required};
 use hotshot_types::{slh_dsa::SlhDsaPrivKey, traits::signature_key::PrivateSignatureKey};
 use tagged_base64::TaggedBase64;
-use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION, version};
+use versions::{SLH_DSA_VERSION, version};
 
 const PHRASE: &str = "test test test test test test test test test test test junk";
 const OTHER_PHRASE: &str =
@@ -181,24 +181,34 @@ fn key_file_with_a_bls_key_in_the_slh_dsa_entry_fails() {
 }
 
 #[test]
-fn key_file_without_slh_dsa_entry_loads_until_the_secret_is_required() {
+fn signing_release_rejects_key_file_without_slh_dsa_entry() {
     let base = base_keys();
     let file = key_file(&base, None);
 
     let result = KeySet::try_from(key_file_options(file.path().to_path_buf()));
 
-    assert_loads_without_slh_dsa_secret_until_required(result);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("no SLH-DSA key provided")
+    );
 }
 
 // e. No SLH-DSA key anywhere.
 
 #[test]
-fn explicit_keys_without_slh_dsa_key_load_until_the_secret_is_required() {
+fn signing_release_rejects_explicit_keys_without_slh_dsa_key() {
     let base = base_keys();
 
     let result = KeySet::try_from(explicit_options(&base));
 
-    assert_loads_without_slh_dsa_secret_until_required(result);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("no SLH-DSA key provided")
+    );
 }
 
 // f. When the SLH-DSA secret is required.
@@ -258,20 +268,6 @@ fn mnemonic_derivation_gives_pinned_slh_dsa_keys() {
     ] {
         let public_key = derived_slh_dsa(PHRASE, Some(index)).public_key();
         assert_eq!(public_key.to_string(), expected, "index {index}");
-    }
-}
-
-/// A key set without an SLH-DSA secret loads, holding none, while this binary cannot run the
-/// signing version; from the release that can, it fails. Either side of that release passes.
-fn assert_loads_without_slh_dsa_secret_until_required(result: anyhow::Result<KeySet>) {
-    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
-        let err = result.expect_err("a key set without an SLH-DSA secret loaded");
-        assert!(
-            err.to_string().contains("SLH-DSA"),
-            "unexpected error: {err:#}"
-        );
-    } else {
-        assert!(result.unwrap().slh_dsa.is_none());
     }
 }
 

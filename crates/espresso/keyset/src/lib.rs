@@ -44,7 +44,7 @@ pub struct KeySetOptions {
     /// * ESPRESSO_NODE_PRIVATE_STAKING_KEY
     /// * ESPRESSO_NODE_PRIVATE_STATE_KEY
     /// * ESPRESSO_NODE_PRIVATE_X25519_KEY (optional)
-    /// * ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY (optional)
+    /// * ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY
     ///
     /// Appropriate key files can be generated with the `keygen` utility program.
     #[clap(
@@ -367,7 +367,7 @@ mod tests {
             private_staking_key: Some(staking_tb64(&keys)),
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: None,
-            private_slh_dsa_key: None,
+            private_slh_dsa_key: Some(keys.slh_dsa.as_ref().unwrap().to_tagged_base64()),
         };
         KeySet::try_from(opts).unwrap();
     }
@@ -382,7 +382,7 @@ mod tests {
             private_staking_key: Some(staking_tb64(&keys)),
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: Some(x25519_tb64(&keys)),
-            private_slh_dsa_key: None,
+            private_slh_dsa_key: Some(keys.slh_dsa.as_ref().unwrap().to_tagged_base64()),
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.x25519, keys.x25519);
@@ -394,6 +394,10 @@ mod tests {
         let f = write_key_file(&[
             format!("ESPRESSO_NODE_PRIVATE_STAKING_KEY={}", staking_tb64(&keys)),
             format!("ESPRESSO_NODE_PRIVATE_STATE_KEY={}", state_tb64(&keys)),
+            format!(
+                "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY={}",
+                keys.slh_dsa.as_ref().unwrap().to_tagged_base64()
+            ),
         ]);
         let opts = KeySetOptions {
             mnemonic: None,
@@ -413,6 +417,10 @@ mod tests {
         let f = write_key_file(&[
             format!("ESPRESSO_NODE_PRIVATE_STAKING_KEY={}", staking_tb64(&keys)),
             format!("ESPRESSO_NODE_PRIVATE_STATE_KEY={}", state_tb64(&keys)),
+            format!(
+                "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY={}",
+                keys.slh_dsa.as_ref().unwrap().to_tagged_base64()
+            ),
             format!("ESPRESSO_NODE_PRIVATE_X25519_KEY={}", x25519_tb64(&keys)),
         ]);
         let opts = KeySetOptions {
@@ -434,6 +442,10 @@ mod tests {
         let f = write_key_file(&[
             format!("ESPRESSO_NODE_PRIVATE_STAKING_KEY={}", staking_tb64(&keys)),
             format!("ESPRESSO_NODE_PRIVATE_STATE_KEY={}", state_tb64(&keys)),
+            format!(
+                "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY={}",
+                keys.slh_dsa.as_ref().unwrap().to_tagged_base64()
+            ),
             "ESPRESSO_NODE_PRIVATE_X25519_KEY=not-a-valid-key".to_string(),
         ]);
         let opts = KeySetOptions {
@@ -462,6 +474,10 @@ mod tests {
                 staking_tb64(&keys)
             ),
             format!("ESPRESSO_SEQUENCER_PRIVATE_STATE_KEY={}", state_tb64(&keys)),
+            format!(
+                "ESPRESSO_SEQUENCER_PRIVATE_SLH_DSA_KEY={}",
+                keys.slh_dsa.as_ref().unwrap().to_tagged_base64()
+            ),
             format!(
                 "ESPRESSO_SEQUENCER_PRIVATE_X25519_KEY={}",
                 x25519_tb64(&keys)

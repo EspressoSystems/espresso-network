@@ -21,7 +21,7 @@ use hotshot_types::{
     traits::signature_key::{SignatureKey, StateSignatureKey},
     x25519,
 };
-use versions::{MAX_SUPPORTED_VERSION, NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, Version, version};
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION, Version, version};
 
 /// RLP of `RegisteredValidator`s from before the key existed, as the reference tests pin them.
 const REFERENCE_RLP: [&str; 2] = [
@@ -136,7 +136,7 @@ fn ensure_eligible_requires_slh_dsa_key_from_slh_dsa_version() {
 
 #[test]
 fn ensure_eligible_below_slh_dsa_version_needs_no_slh_dsa_key() {
-    let versions = [NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION];
+    let versions = [NEW_PROTOCOL_VERSION, TIMEOUT_EPOCH_VERSION];
     for protocol_version in versions {
         let result = authenticated(validator(9)).ensure_eligible(protocol_version);
         assert!(
@@ -227,7 +227,7 @@ fn active_set_needs_slh_dsa_key_only_from_slh_dsa_version() {
         HashSet::from([with_key.account])
     );
     assert_eq!(
-        active_accounts(&state, MAX_SUPPORTED_VERSION),
+        active_accounts(&state, TIMEOUT_EPOCH_VERSION),
         HashSet::from([with_key.account, without_key.account])
     );
 }
