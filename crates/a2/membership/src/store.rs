@@ -867,6 +867,7 @@ pub(crate) mod tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         let validators: RegisteredValidatorMap = [(account, validator.clone())].into();
         let stake: StakeTuple = (
