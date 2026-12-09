@@ -16,10 +16,10 @@ use espresso_types::v0_3::EventKey;
 use hotshot_types::data::EpochNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction};
 
-use crate::store::{Backend, Part, Write};
-
-/// The key of how far the events go in `membership_meta`.
-const EVENTS_UNTIL: &str = "events_until";
+use crate::{
+    sql::{EVENTS_UNTIL, code, int, last_before, start, uint},
+    store::{Backend, Part, Write},
+};
 
 /// How many events one statement inserts.
 const EVENTS_PER_INSERT: usize = 1000;
@@ -33,7 +33,10 @@ const LOCK: i64 = 0x6d65_6d62_6572_7368;
 const MIGRATIONS_TABLE: &str = "membership_migrations";
 
 /// The migrations of the tables, in order.
-const MIGRATIONS: &[(&str, &str)] = &[("V1__init", include_str!("../migrations/V1__init.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[(
+    "V1__init",
+    include_str!("../migrations/postgres/V1__init.sql"),
+)];
 
 pub(crate) struct Postgres {
     pool: PgPool,
@@ -276,49 +279,6 @@ async fn events_until(conn: &mut sqlx::PgConnection) -> anyhow::Result<Option<u6
         .await?;
     row.map(|row| key::decode_u64(&row.get::<Vec<u8>, _>(0)).context("malformed event mark"))
         .transpose()
-}
-
-/// The number that stands for `part` in `membership_epochs`. Stored: never change one.
-fn code(part: Part) -> i16 {
-    match part {
-        Part::Stake => 0,
-        Part::Validators => 1,
-        Part::DrbResult => 2,
-        Part::DrbInput => 3,
-        Part::Root => 4,
-    }
-}
-
-/// The latest epoch before `before` as a `BIGINT`, the latest of all without `before`; none
-/// before epoch 0. Every stored epoch fits a `BIGINT`, so a later one stands for all.
-fn last_before(before: Option<EpochNumber>) -> Option<i64> {
-    match before {
-        None => Some(i64::MAX),
-        Some(epoch) => epoch
-            .u64()
-            .checked_sub(1)
-            .map(|last| i64::try_from(last).unwrap_or(i64::MAX)),
-    }
-}
-
-/// The first event key that can be stored, as `BIGINT`s, at or after `from`; none if no stored
-/// key comes at or after it.
-fn start(from: EventKey) -> Option<(i64, i64)> {
-    let block = i64::try_from(from.0).ok()?;
-    match i64::try_from(from.1) {
-        Ok(index) => Some((block, index)),
-        Err(_) => Some((block.checked_add(1)?, 0)),
-    }
-}
-
-/// `n` as a `BIGINT`.
-fn int(n: u64) -> anyhow::Result<i64> {
-    i64::try_from(n).with_context(|| format!("{n} does not fit a BIGINT"))
-}
-
-/// A `BIGINT` this crate wrote from a `u64`.
-fn uint(n: i64) -> anyhow::Result<u64> {
-    u64::try_from(n).with_context(|| format!("negative value {n} in a membership table"))
 }
 
 #[cfg(test)]

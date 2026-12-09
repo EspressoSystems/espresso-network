@@ -1,9 +1,12 @@
 [package]
 name        = "sqlx-refinery"
-description = "Refinery migrations over sqlx, for the tables of a store in a shared Postgres database"
+description = "Refinery migrations over sqlx, for the tables of a store in Postgres or SQLite"
 version     = { workspace = true }
 authors     = { workspace = true }
 edition     = { workspace = true }
+
+[features]
+sqlite = ["sqlx/sqlite"]
 
 [dependencies]
 anyhow        = { workspace = true }

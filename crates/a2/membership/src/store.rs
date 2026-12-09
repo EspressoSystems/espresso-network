@@ -60,7 +60,7 @@ pub struct StakeEvents {
     pub events: Vec<(EventKey, StakeTableEvent)>,
 }
 
-/// Membership as a store keeps it: in a consensus store, or in Postgres.
+/// Membership as a store keeps it: in a consensus store, in Postgres or in SQLite.
 #[derive(Clone)]
 pub struct MembershipStore {
     backend: Arc<dyn Backend>,
@@ -87,6 +87,20 @@ impl MembershipStore {
     pub async fn postgres(pool: sqlx::PgPool) -> anyhow::Result<Self> {
         Ok(Self {
             backend: Arc::new(crate::postgres::Postgres::new(pool).await?),
+            retained: None,
+        })
+    }
+
+    /// Membership in the tables `membership_*` of the SQLite database of `pool`.
+    ///
+    /// It keeps every epoch, as [`Self::postgres`] does. Only one process may use the database;
+    /// its pool should use WAL and wait for the write lock, as the deployment in one process opens
+    /// it. This applies the migrations of the tables that the database lacks, and refuses a
+    /// database with migrations this binary does not know.
+    #[cfg(feature = "sqlite")]
+    pub async fn sqlite(pool: sqlx::SqlitePool) -> anyhow::Result<Self> {
+        Ok(Self {
+            backend: Arc::new(crate::sqlite::Sqlite::new(pool).await?),
             retained: None,
         })
     }

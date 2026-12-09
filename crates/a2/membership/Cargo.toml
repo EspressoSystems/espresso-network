@@ -5,8 +5,13 @@ version     = { workspace = true }
 authors     = { workspace = true }
 edition     = { workspace = true }
 
+# Only the `postgres` tests use it.
+[package.metadata.cargo-udeps.ignore]
+development = ["test-utils"]
+
 [features]
 postgres = ["dep:sqlx", "dep:sqlx-refinery"]
+sqlite   = ["dep:sqlx", "dep:sqlx-refinery", "sqlx/sqlite", "sqlx-refinery/sqlite"]
 
 [dependencies]
 alloy            = { workspace = true }
@@ -28,14 +33,12 @@ tracing          = { workspace = true }
 [dev-dependencies]
 consensus-store = { workspace = true, features = ["testing"] }
 espresso-types  = { workspace = true, features = ["testing"] }
+futures         = { workspace = true }
 hotshot-contract-adapter = { workspace = true }
+tempfile        = { workspace = true }
 test-utils      = { workspace = true }
 tokio           = { workspace = true, features = ["macros", "rt-multi-thread"] }
 versions        = { workspace = true }
-
-# Only the `postgres` tests use it.
-[package.metadata.cargo-udeps.ignore]
-development = ["test-utils"]
 
 [lints]
 workspace = true
