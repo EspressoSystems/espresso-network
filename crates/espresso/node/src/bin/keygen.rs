@@ -11,10 +11,7 @@ use clap::{Parser, ValueEnum};
 use derive_more::Display;
 use espresso_node::keyset::{KeySet, KeySetOptions};
 use espresso_utils::logging;
-use hotshot_types::{
-    light_client::StateKeyPair, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-    x25519,
-};
+use hotshot_types::{light_client::StateKeyPair, signature_key::BLSPubKey, x25519};
 use rand::{Rng as _, SeedableRng, rngs::StdRng};
 use tagged_base64::TaggedBase64;
 use tracing::info_span;
@@ -42,7 +39,7 @@ impl Scheme {
             },
             Self::Bls => {
                 let priv_key = &keys.staking;
-                let pub_key = BLSPubKey::from_private(priv_key);
+                let pub_key = BLSPubKey::from(priv_key);
                 let priv_key = priv_key.to_tagged_base64()?;
                 writeln!(output, "ESPRESSO_NODE_PUBLIC_STAKING_KEY={pub_key}")?;
                 writeln!(output, "ESPRESSO_NODE_PRIVATE_STAKING_KEY={priv_key}")?;

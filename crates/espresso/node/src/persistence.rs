@@ -13,10 +13,8 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_trait::async_trait;
-use espresso_types::{
-    PubKey,
-    v0_3::{ChainConfig, RegisteredValidator},
-};
+use espresso_types::v0_3::{ChainConfig, RegisteredValidator};
+use hotshot_types::signature_key::BLSPubKey;
 
 pub mod fs;
 pub mod no_storage;
@@ -40,7 +38,7 @@ pub(crate) mod storage_probe;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorNoX25519 {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -49,7 +47,7 @@ pub(crate) struct RegisteredValidatorNoX25519 {
 }
 
 impl RegisteredValidatorNoX25519 {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -60,6 +58,7 @@ impl RegisteredValidatorNoX25519 {
             authenticated: self.authenticated,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         }
     }
 }
@@ -69,7 +68,7 @@ impl RegisteredValidatorNoX25519 {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreOption {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -80,7 +79,7 @@ pub(crate) struct RegisteredValidatorPreOption {
 }
 
 impl RegisteredValidatorPreOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -91,6 +90,40 @@ impl RegisteredValidatorPreOption {
             authenticated: self.authenticated,
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
+        }
+    }
+}
+
+// TODO: replace with a proper data migration if it is ever deemed worthwhile.
+// Layout written before the SLH-DSA key: both keys as Option, no slh_dsa_key.
+// Field order must match exactly (bincode is order-sensitive).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegisteredValidatorPreSlhDsa {
+    pub account: Address,
+    pub stake_table_key: Option<BLSPubKey>,
+    pub state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+    pub stake: U256,
+    pub commission: u16,
+    pub delegators: HashMap<Address, U256>,
+    pub authenticated: bool,
+    pub x25519_key: Option<hotshot_types::x25519::PublicKey>,
+    pub p2p_addr: Option<hotshot_types::addr::NetAddr>,
+}
+
+impl RegisteredValidatorPreSlhDsa {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
+        RegisteredValidator {
+            account: self.account,
+            stake_table_key: self.stake_table_key,
+            state_ver_key: self.state_ver_key,
+            stake: self.stake,
+            commission: self.commission,
+            delegators: self.delegators,
+            authenticated: self.authenticated,
+            x25519_key: self.x25519_key,
+            p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
         }
     }
 }
@@ -102,7 +135,7 @@ impl RegisteredValidatorPreOption {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreSchnorrOption {
     pub account: Address,
-    pub stake_table_key: Option<PubKey>,
+    pub stake_table_key: Option<BLSPubKey>,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -113,7 +146,7 @@ pub(crate) struct RegisteredValidatorPreSchnorrOption {
 }
 
 impl RegisteredValidatorPreSchnorrOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: self.stake_table_key,
@@ -124,6 +157,7 @@ impl RegisteredValidatorPreSchnorrOption {
             authenticated: self.authenticated,
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
         }
     }
 }
@@ -779,7 +813,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
@@ -1362,7 +1396,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -1581,7 +1615,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
@@ -2063,7 +2097,7 @@ mod tests {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -2889,6 +2923,126 @@ mod tests {
         Ok(())
     }
 
+    /// A stake table whose validators have SLH-DSA keys keeps them, with its reward and hash.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_slh_dsa_keys<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let validators = slh_dsa_test_validators().map(|v| RegisteredValidator {
+            slh_dsa_key: Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+                [v.account[0]; 32],
+            )),
+            ..v
+        });
+        let stake = authenticated_map(validators);
+        let reward = Some(RewardAmount(U256::from(54_321)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        storage
+            .store_stake(EpochNumber::new(4), stake.clone(), reward, hash)
+            .await?;
+
+        let loaded = storage.load_stake(EpochNumber::new(4)).await?.unwrap();
+        assert!(loaded.0.values().all(|v| v.slh_dsa_key.is_some()));
+        assert_eq!(loaded, (stake.clone(), reward, hash));
+
+        let latest = storage.load_latest_stake(10).await?.unwrap();
+        assert_eq!(latest, vec![(EpochNumber::new(4), (stake, reward), hash)]);
+        Ok(())
+    }
+
+    /// `RegisteredValidator<BLSPubKey>` as stored before the SLH-DSA key: the same fields in the same
+    /// order, as bincode is order-sensitive.
+    #[derive(serde::Serialize)]
+    pub struct ValidatorWithoutSlhDsaKey {
+        account: Address,
+        stake_table_key: Option<BLSPubKey>,
+        state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+        stake: alloy::primitives::U256,
+        commission: u16,
+        delegators: std::collections::HashMap<Address, alloy::primitives::U256>,
+        authenticated: bool,
+        x25519_key: Option<hotshot_types::x25519::PublicKey>,
+        p2p_addr: Option<hotshot_types::addr::NetAddr>,
+    }
+
+    impl From<&RegisteredValidator<BLSPubKey>> for ValidatorWithoutSlhDsaKey {
+        fn from(v: &RegisteredValidator<BLSPubKey>) -> Self {
+            Self {
+                account: v.account,
+                stake_table_key: v.stake_table_key,
+                state_ver_key: v.state_ver_key.clone(),
+                stake: v.stake,
+                commission: v.commission,
+                delegators: v.delegators.clone(),
+                authenticated: v.authenticated,
+                x25519_key: v.x25519_key,
+                p2p_addr: v.p2p_addr.clone(),
+            }
+        }
+    }
+
+    /// Two validators with every field set: one with a hostname and one with an IP address.
+    /// They have no SLH-DSA key.
+    pub fn slh_dsa_test_validators() -> [RegisteredValidator<BLSPubKey>; 2] {
+        [
+            slh_dsa_test_validator(
+                1,
+                hotshot_types::addr::NetAddr::named("validator-1.example.com", 9000),
+            ),
+            slh_dsa_test_validator(2, "203.0.113.2:9001".parse().unwrap()),
+        ]
+    }
+
+    fn slh_dsa_test_validator(
+        seed: u8,
+        p2p_addr: hotshot_types::addr::NetAddr,
+    ) -> RegisteredValidator<BLSPubKey> {
+        use alloy::primitives::U256;
+        use hotshot_types::{
+            light_client::StateVerKey, traits::signature_key::StateSignatureKey, x25519,
+        };
+
+        RegisteredValidator {
+            account: Address::repeat_byte(seed),
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            state_ver_key: Some(StateVerKey::generated_from_seed_indexed([seed; 32], 0).0),
+            stake: U256::from(100 * u64::from(seed)),
+            commission: 100 + u16::from(seed),
+            delegators: [
+                (
+                    Address::repeat_byte(seed + 100),
+                    U256::from(70 * u64::from(seed)),
+                ),
+                (
+                    Address::repeat_byte(seed + 200),
+                    U256::from(30 * u64::from(seed)),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            authenticated: true,
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([seed; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(p2p_addr),
+            slh_dsa_key: None,
+        }
+    }
+
+    pub fn authenticated_map(
+        validators: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+    ) -> espresso_types::AuthenticatedValidatorMap {
+        validators
+            .into_iter()
+            .map(|v| (v.account, AuthenticatedValidator::try_from(v).unwrap()))
+            .collect()
+    }
+
     // Epoch data is stored piecemeal: `store_drb_result`, `store_epoch_root`
     // and `store_stake` each write only their part (one row in SQL, separate
     // files in FS). A loader must report data another writer created the
@@ -3261,7 +3415,7 @@ mod tests {
             AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,

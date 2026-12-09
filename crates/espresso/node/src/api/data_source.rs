@@ -174,30 +174,28 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
         epoch: Option<EpochNumber>,
     ) -> impl Send + Future<Output = anyhow::Result<Option<RewardAmount>>>;
     /// Get the current proposal participation.
-    fn current_proposal_participation(
-        &self,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    fn current_proposal_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
     /// Get the proposal participation for a given epoch.
     fn proposal_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
     /// Get the current vote participation.
-    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
     /// Get the vote participation for a given epoch.
     fn vote_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
     fn get_all_validators(
         &self,
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<PubKey>>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>>;
 
     /// Get stake table events from L1 blocks `from_l1_block..=to_l1_block`.
     fn stake_table_events(
@@ -512,9 +510,7 @@ where
         async move { (*this).get_block_reward(epoch).await }
     }
 
-    fn current_proposal_participation(
-        &self,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    fn current_proposal_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).current_proposal_participation().await }
     }
@@ -522,12 +518,12 @@ where
     fn proposal_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).proposal_participation(epoch).await }
     }
 
-    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).current_vote_participation().await }
     }
@@ -535,7 +531,7 @@ where
     fn vote_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).vote_participation(epoch).await }
     }
@@ -545,7 +541,7 @@ where
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<PubKey>>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>> {
         let this = self.clone();
         async move { (*this).get_all_validators(epoch, offset, limit).await }
     }
@@ -604,12 +600,13 @@ mod test {
             authenticated: true,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr.clone()),
+            slh_dsa_key: None,
         })
         .unwrap();
 
         let keys = serde_json::to_value(NodePublicKeys {
             eth_account: Some(account),
-            consensus_key,
+            consensus_key: consensus_key.into(),
             state_ver_key,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr),

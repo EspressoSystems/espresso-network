@@ -524,7 +524,11 @@ mod test {
         let opt = Options::parse_from([
             "sequencer",
             "--private-staking-key",
-            &priv_key.to_tagged_base64().expect("valid key").to_string(),
+            &priv_key
+                .bls()
+                .to_tagged_base64()
+                .expect("valid key")
+                .to_string(),
             "--private-state-key",
             &state_key
                 .sign_key_ref()
