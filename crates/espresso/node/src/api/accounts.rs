@@ -45,16 +45,21 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, future::ready, sync::Arc};
 
+    use alloy::primitives::Address;
     use async_lock::Mutex;
     use espresso_types::{
-        AuthenticatedValidatorMap, L1Client,
+        AuthenticatedValidatorMap, L1Client, PubKey,
         traits::{MembershipPersistence, PersistenceOptions},
         v0_3::{ChainConfig, Fetcher, RegisteredValidator},
     };
     use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
-    use hotshot_types::traits::signature_key::SchemeId;
+    use hotshot_types::{
+        signature_key::BLSPubKey,
+        slh_dsa::SlhDsaPubKey,
+        traits::signature_key::{SchemeId, SignatureKey},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -103,6 +108,41 @@ mod tests {
         );
     }
 
+    /// The epoch before the switch names validators by BLS key and the epoch of the switch by
+    /// SLH-DSA key. The current participation of either names an account.
+    #[tokio::test]
+    async fn current_participation_at_the_switch_has_the_accounts_of_both_schemes() {
+        let (last_bls, first_slh_dsa) = (EpochNumber::new(11), EpochNumber::new(12));
+        let (stays, leaves, joins) = (
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+        );
+        let tables = HashMap::from([
+            (
+                last_bls,
+                ValidatorAccounts::from([(bls_key(0), stays), (bls_key(1), leaves)]),
+            ),
+            (
+                first_slh_dsa,
+                ValidatorAccounts::from([(slh_dsa_key(0), stays), (slh_dsa_key(2), joins)]),
+            ),
+        ]);
+        let accounts_of = |epoch| ready(tables.get(&epoch).cloned().unwrap_or_default());
+
+        let accounts = current_participation_accounts(first_slh_dsa, accounts_of).await;
+
+        assert_eq!(
+            accounts,
+            ValidatorAccounts::from([
+                (bls_key(0), stays),
+                (bls_key(1), leaves),
+                (slh_dsa_key(0), stays),
+                (slh_dsa_key(2), joins),
+            ])
+        );
+    }
+
     /// Validators as they are at the switch, each with the BLS key it signed with and the SLH-DSA
     /// key it registered.
     fn validators_with_a_key_of_each_scheme() -> AuthenticatedValidatorMap {
@@ -124,5 +164,15 @@ mod tests {
             ChainConfig::default(),
         );
         EpochCommittees::new(vec![], vec![], None, fetcher, 10, EpochNumber::new(1)).unwrap()
+    }
+
+    fn bls_key(index: u64) -> PubKey {
+        BLSPubKey::generated_from_seed_indexed([1; 32], index)
+            .0
+            .into()
+    }
+
+    fn slh_dsa_key(byte: u8) -> PubKey {
+        SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap().into()
     }
 }
