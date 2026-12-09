@@ -14,7 +14,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use espresso_types::{BackoffParams, SeqTypes, v0_3::AuthenticatedValidator};
+use espresso_types::{BackoffParams, PubKey, SeqTypes, v0_3::AuthenticatedValidator};
 use futures::{
     FutureExt, Sink, SinkExt, Stream, StreamExt,
     channel::mpsc::{self, SendError, Sender},
@@ -936,8 +936,8 @@ pub fn populate_node_identity_from_scrape(node_identity: &mut NodeIdentity, scra
 
         let public_key_string = node_sample.labels.get("key");
 
-        let public_key_from_scrape: BLSPubKey = if let Some(public_key_string) = public_key_string {
-            match BLSPubKey::from_str(public_key_string) {
+        let public_key_from_scrape: PubKey = if let Some(public_key_string) = public_key_string {
+            match PubKey::from_str(public_key_string) {
                 Ok(public_key) => public_key,
                 Err(err) => {
                     // We couldn't parse the public key, so we can't create a NodeIdentity.
@@ -1028,7 +1028,7 @@ pub fn node_identity_from_scrape(scrape: Scrape) -> Option<NodeIdentity> {
 
     let public_key_string = node_sample.labels.get("key")?;
 
-    let public_key = match BLSPubKey::from_str(public_key_string) {
+    let public_key = match PubKey::from_str(public_key_string) {
         Ok(public_key) => public_key,
         Err(err) => {
             tracing::info!("parsing public key failed: {}", err);

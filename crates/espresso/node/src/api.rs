@@ -1,7 +1,12 @@
-use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use ::light_client::{
-    LightClient,
+    LightClient, LightClientMetrics,
     client::{FallbackClient, QueryServiceClient},
     state::{Genesis, LightClientOptions},
     storage::LightClientDbOptions,
@@ -12,11 +17,18 @@ use async_once_cell::Lazy;
 use async_trait::async_trait;
 use committable::Commitment;
 use data_source::{
-    CatchupDataSource, RequestResponseDataSource, StakeTableDataSource, StakeTableWithEpochNumber,
-    StateCertDataSource, StateCertFetchingDataSource, SubmitDataSource,
+    CatchupDataSource, RequestResponseDataSource, StakeTableDataSource, StateCertDataSource,
+    StateCertFetchingDataSource, SubmitDataSource,
 };
 use derivative::Derivative;
-use espresso_api::error::SubmitError;
+use espresso_api::{
+    error::SubmitError,
+    v1::{
+        database::{MigrationStatus, TableSize},
+        node::StakeTableWithEpochNumber,
+        status::NodePublicKeys,
+    },
+};
 use espresso_types::{
     AccountQueryData, AuthenticatedValidatorMap, BlockMerkleTree, ChainId, FeeAccount,
     FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction,
@@ -34,6 +46,7 @@ use espresso_types::{
 };
 use futures::future::{BoxFuture, Future, FutureExt};
 use hotshot_contract_adapter::sol_types::EspToken;
+use hotshot_metrics::Metrics;
 use hotshot_query_service::{
     availability::VidCommonQueryData,
     data_source::ExtensibleDataSource,
@@ -44,14 +57,13 @@ use hotshot_types::{
     data::{EpochNumber, VidCommitment, VidCommon, VidShare, ViewNumber},
     light_client::LCV3StateSignatureRequestBody,
     network::NetworkConfig,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
-    traits::election::{Membership, MembershipSnapshot, NonEpochMembershipSnapshot},
+    traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
     utils::epoch_from_block_number,
     vid::avidm::{AvidMScheme, init_avidm_param},
-    vote::HasViewNumber,
 };
-use itertools::Itertools;
 use jf_merkle_tree_compat::MerkleTreeScheme;
 use moka::future::Cache;
 use rand::Rng;
@@ -61,8 +73,7 @@ use url::Url;
 use vbs::version::Version;
 
 use self::data_source::{
-    HotShotConfigDataSource, NodeKeysDataSource, NodePublicKeys, NodeStateDataSource,
-    StateSignatureDataSource,
+    HotShotConfigDataSource, NodeKeysDataSource, NodeStateDataSource, StateSignatureDataSource,
 };
 use crate::{
     SeqTypes,
@@ -74,13 +85,13 @@ use crate::{
         CatchupStorage, add_fee_accounts_to_state, add_v1_reward_accounts_to_state,
         add_v2_reward_accounts_to_state,
     },
-    context::ConsensusNode,
     request_response::{
         RequestResponseProtocol,
         data_source::{retain_v1_reward_accounts, retain_v2_reward_accounts},
         request::{Request, Response},
     },
-    state_cert::{StateCertFetchError, validate_state_cert},
+    state::reward_proof_boundary,
+    state_cert::{StateCertFetchError, ensure_cert_can_exist, validate_state_cert},
 };
 #[cfg(any(test, feature = "testing"))]
 use crate::{SequencerApiVersion, SequencerContext};
@@ -150,6 +161,16 @@ impl ApiState {
     async fn network_config(&self) -> NetworkConfig<SeqTypes> {
         self.context().await.network_config()
     }
+
+    /// The stake tables of the views before the first epoch.
+    async fn genesis_stake_tables(&self) -> GenesisStakeTables<SeqTypes> {
+        self.consensus()
+            .await
+            .membership_coordinator()
+            .await
+            .membership()
+            .genesis_stake_tables()
+    }
 }
 
 type StorageState<D> = ExtensibleDataSource<D, ApiState>;
@@ -178,7 +199,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
     /// Get the stake table for a given epoch
     async fn get_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         self.as_ref().get_stake_table(epoch).await
     }
@@ -191,7 +212,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
     /// Get the DA stake table for a given epoch
     async fn get_da_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         self.as_ref().get_da_stake_table(epoch).await
     }
@@ -239,7 +260,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.as_ref().get_all_validators(epoch, offset, limit).await
     }
 
@@ -299,28 +320,23 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the stake table for a given epoch
     async fn get_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         let handle = self.consensus().await;
-        if let Some(requested) = epoch {
-            let first_epoch = handle
-                .membership_coordinator()
-                .await
-                .membership()
-                .first_epoch();
-            if let Some(first_epoch) = first_epoch
-                && requested < first_epoch
-            {
-                return Err(anyhow::anyhow!(
-                    "requested stake table for epoch {requested:?} is below the first epoch \
-                     {first_epoch:?}"
-                ));
-            }
+        let first_epoch = handle
+            .membership_coordinator()
+            .await
+            .membership()
+            .first_epoch();
+        if epoch < first_epoch {
+            return Err(anyhow::anyhow!(
+                "requested stake table for epoch {epoch} is below the first epoch {first_epoch}"
+            ));
         }
         let highest_epoch = handle.current_epoch().await.map(|e| e + 1);
-        if epoch > highest_epoch {
+        if Some(epoch) > highest_epoch {
             return Err(anyhow::anyhow!(
-                "requested stake table for epoch {epoch:?} is beyond the current epoch + 1 \
+                "requested stake table for epoch {epoch} is beyond the current epoch + 1 \
                  {highest_epoch:?}"
             ));
         }
@@ -335,32 +351,30 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the stake table for the current epoch and return it along with the epoch number
     async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
         let epoch = self.consensus().await.current_epoch().await;
+        let stake_table = match epoch {
+            Some(epoch) => self.get_stake_table(epoch).await?,
+            None => self
+                .genesis_stake_tables()
+                .await
+                .stake_table()
+                .cloned()
+                .collect(),
+        };
 
-        Ok(StakeTableWithEpochNumber {
-            epoch,
-            stake_table: self.get_stake_table(epoch).await?,
-        })
+        Ok(StakeTableWithEpochNumber { epoch, stake_table })
     }
 
     /// Get the DA stake table for a given epoch
     async fn get_da_stake_table(
         &self,
-        epoch: Option<EpochNumber>,
+        epoch: EpochNumber,
     ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
         let coordinator = self.consensus().await.membership_coordinator().await;
-        Ok(match epoch {
-            Some(e) => coordinator
-                .membership()
-                .snapshot(e)
-                .map(|s| s.da_stake_table().cloned().collect())
-                .unwrap_or_default(),
-            None => coordinator
-                .membership()
-                .non_epoch_snapshot()
-                .da_stake_table()
-                .cloned()
-                .collect(),
-        })
+        Ok(coordinator
+            .membership()
+            .snapshot(epoch)
+            .map(|s| s.da_stake_table().cloned().collect())
+            .unwrap_or_default())
     }
 
     /// Get the DA stake table for the current epoch and return it along with the epoch number
@@ -368,11 +382,17 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         &self,
     ) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
         let epoch = self.consensus().await.current_epoch().await;
+        let stake_table = match epoch {
+            Some(epoch) => self.get_da_stake_table(epoch).await?,
+            None => self
+                .genesis_stake_tables()
+                .await
+                .da_stake_table()
+                .cloned()
+                .collect(),
+        };
 
-        Ok(StakeTableWithEpochNumber {
-            epoch,
-            stake_table: self.get_da_stake_table(epoch).await?,
-        })
+        Ok(StakeTableWithEpochNumber { epoch, stake_table })
     }
 
     async fn get_block_reward(
@@ -397,10 +417,9 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .await
             .membership_coordinator()
             .await
-            .membership_for_epoch(Some(e))
+            .membership_for_epoch(e)
             .context("membership not found")?
             .snapshot()
-            .with_context(|| format!("no committee for epoch={e}"))?
             .validators()
             .clone())
     }
@@ -433,7 +452,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.membership()
             .await
             .load_all_validators(epoch, offset, limit)
@@ -496,7 +515,7 @@ impl RequestResponseDataSource<SeqTypes> for ApiState {
 }
 
 pub(super) fn request_vid_shares<P>(
-    request_response_protocol: RequestResponseProtocol<ConsensusNode<P>, P>,
+    request_response_protocol: RequestResponseProtocol<P>,
     block_number: u64,
     vid_common_data: VidCommonQueryData<SeqTypes>,
     duration: Duration,
@@ -578,25 +597,20 @@ impl StateCertFetchingDataSource<SeqTypes> for ApiState {
         epoch: u64,
         timeout: Duration,
     ) -> Result<LightClientStateUpdateCertificateV2<SeqTypes>, StateCertFetchError> {
-        tracing::info!("fetching state certificate for epoch={epoch}");
         let handle = self.consensus().await;
-
-        let current_epoch = handle.current_epoch().await;
-
-        // The highest epoch we can have a state certificate for is current_epoch + 1
-        // Check if requested epoch is beyond the highest possible epoch
-        let highest_epoch = current_epoch.map(|e| e.u64() + 1);
-
-        if Some(epoch) > highest_epoch {
-            return Err(StateCertFetchError::Other(anyhow::anyhow!(
-                "requested state certificate for epoch {epoch} is beyond the highest possible \
-                 epoch {highest_epoch:?}"
-            )));
-        }
-
-        // Get the stake table for validation
         let coordinator = handle.membership_coordinator().await;
-        if let Err(err) = coordinator.stake_table_for_epoch(Some(EpochNumber::new(epoch))) {
+        let epoch_height = *coordinator.epoch_height();
+        let decided = handle.decided_leaf().await;
+        ensure_cert_can_exist(
+            EpochNumber::new(epoch),
+            coordinator.membership().first_epoch(),
+            epoch_height,
+            decided.epoch(epoch_height).map(|_| decided.height()),
+            handle.current_epoch().await,
+        )?;
+
+        tracing::info!("fetching state certificate for epoch={epoch}");
+        if let Err(err) = coordinator.stake_table_for_epoch(EpochNumber::new(epoch)) {
             tracing::warn!(
                 "Failed to get membership for epoch {epoch}: {err:#}. Waiting for catchup"
             );
@@ -613,7 +627,7 @@ impl StateCertFetchingDataSource<SeqTypes> for ApiState {
         }
 
         let membership = coordinator
-            .stake_table_for_epoch(Some(EpochNumber::new(epoch)))
+            .stake_table_for_epoch(EpochNumber::new(epoch))
             .map_err(|e| {
                 StateCertFetchError::Other(
                     anyhow::Error::new(e)
@@ -637,20 +651,18 @@ impl StateCertFetchingDataSource<SeqTypes> for ApiState {
                     &cert,
                     &stake_table,
                     EpochNumber::new(epoch),
-                    *coordinator.epoch_height(),
+                    epoch_height,
                     &handle.upgrade_lock().await,
                 )
                 .map_err(|e| {
-                    StateCertFetchError::ValidationError(e.context(format!(
-                        "state certificate validation failed for epoch={epoch}"
-                    )))
+                    StateCertFetchError::ValidationError(e.context(format!("epoch={epoch}")))
                 })?;
 
                 tracing::info!("fetched and validated state certificate for epoch {epoch}");
                 Ok(cert)
             },
             Ok(Err(e)) => Err(StateCertFetchError::FetchError(
-                e.context(format!("failed to fetch state cert for epoch {epoch}")),
+                e.context(format!("epoch={epoch}")),
             )),
         }
     }
@@ -744,11 +756,11 @@ impl<D: CatchupStorage + Send + Sync> data_source::DatabaseMetadataSource for St
 where
     D: data_source::DatabaseMetadataSource + Send + Sync,
 {
-    async fn get_table_sizes(&self) -> anyhow::Result<Vec<data_source::TableSize>> {
+    async fn get_table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
         self.inner().get_table_sizes().await
     }
 
-    async fn get_migration_status(&self) -> anyhow::Result<Vec<data_source::MigrationStatus>> {
+    async fn get_migration_status(&self) -> anyhow::Result<Vec<MigrationStatus>> {
         self.inner().get_migration_status().await
     }
 }
@@ -846,15 +858,6 @@ impl<D: CatchupStorage + Send + Sync> CatchupDataSource for StorageState<D> {
         self.inner().get_chain_config(commitment).await
     }
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        // Check if we have the desired state in memory.
-        match self.as_ref().get_leaf_chain(height).await {
-            Ok(cf) => return Ok(cf),
-            Err(err) => {
-                tracing::info!("leaf chain is not in memory, trying storage: {err:#}");
-            },
-        }
-
-        // Try storage.
         self.inner().get_leaf_chain(height).await
     }
 
@@ -1028,42 +1031,6 @@ impl CatchupDataSource for ApiState {
         } else {
             bail!("chain config not found")
         }
-    }
-
-    async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        // Builds a legacy 3-chain from undecided leaves in memory. New-protocol heights fall
-        // through to the storage path.
-        let mut leaves = self.consensus().await.undecided_leaves().await;
-        leaves.sort_by_key(|l| l.view_number());
-        let (position, mut last_leaf) = leaves
-            .iter()
-            .find_position(|l| l.height() == height)
-            .context(format!("leaf chain not available for {height}"))?;
-        let mut chain = vec![last_leaf.clone()];
-        for leaf in leaves.iter().skip(position + 1) {
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-            } else {
-                continue;
-            }
-            if leaf.view_number() == last_leaf.view_number() + 1 {
-                // one away from decide
-                last_leaf = leaf;
-                break;
-            }
-            last_leaf = leaf;
-        }
-        // Make sure we got one more leaf to confirm the decide
-        for leaf in leaves
-            .iter()
-            .skip_while(|l| l.view_number() <= last_leaf.view_number())
-        {
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-                return Ok(chain);
-            }
-        }
-        bail!(format!("leaf chain not available for {height}"))
     }
 
     #[tracing::instrument(skip(self, _instance))]
@@ -1242,38 +1209,11 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
                 },
             };
 
-            // trees at heights strictly less than the gc height are deleted
-            //
-            // keep recent epochs reward trees
-            //   - staking-api-service at startup calls `reward-amounts` at
-            //     `epoch_start - 1`, which needs the previous epoch's last-block
-            //     tree on disk.
-            //   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
-            //     reads the previous epoch's last block tree to compute the next
-            //     epoch's rewards.
-            //
-            // `finalized_hotshot_height`:  Reward claims
-            //   (`reward-claim-input`) target the LightClient L1 finalization
-            //   exactly.
-
             let epoch_height = node_state
                 .epoch_height
                 .context("reward tree gc requires an epoch height")?;
-            // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
-            // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
-            // every block, so 1 epoch is already epoch_height trees; keeping more
-            // would be expensive. We only need 1 epoch for both, but the extra
-            // trees are cheap for V5+ so it doesn't make much of a difference.
-            let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
-                5
-            } else {
-                1
-            };
-            let current_epoch = epoch_from_block_number(height, epoch_height);
-            // First block of the oldest epoch we still want to retain.
-            let epoch_start_block = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
-
-            let gc_height = epoch_start_block.min(finalized_hotshot_height);
+            let gc_height =
+                reward_tree_gc_height(height, finalized_hotshot_height, epoch_height, version);
 
             if let Err(err) = self.garbage_collect(gc_height).await {
                 tracing::info!(gc_height, "failed to garbage collect: {err:#}");
@@ -1412,6 +1352,47 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
 
     /// garbage collects merkle tree data for blocks strictly older than `height`
     fn garbage_collect(&self, height: u64) -> impl Send + Future<Output = anyhow::Result<()>>;
+}
+
+/// The height below which reward tree GC deletes trees and proofs, after the state loop stored the
+/// tree at `height` of protocol `version`, while the L1 light client has finalized `finalized`.
+///
+/// keep recent epochs reward trees
+///   - staking-api-service at startup calls `reward-amounts` at
+///     `epoch_start - 1`, which needs the previous epoch's last-block
+///     tree on disk.
+///   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
+///     reads the previous epoch's last block tree to compute the next
+///     epoch's rewards.
+///
+/// keep the tree that reward claims (`reward-claim-input`) at `finalized` read
+///   - EPOCH_REWARD_VERSION+: the epoch boundary at or below `finalized`, as in
+///     `persist_reward_proofs`. It lies below `finalized`, so GC must keep it
+///     however far the light client lags behind `height`.
+///   - Earlier versions: the tree at `finalized` itself.
+fn reward_tree_gc_height(height: u64, finalized: u64, epoch_height: u64, version: Version) -> u64 {
+    // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
+    // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
+    // every block, so 1 epoch is already epoch_height trees; keeping more
+    // would be expensive. We only need 1 epoch for both, but the extra
+    // trees are cheap for V5+ so it doesn't make much of a difference.
+    let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
+        5
+    } else {
+        1
+    };
+    let current_epoch = epoch_from_block_number(height, epoch_height);
+    // The last block of epoch `current_epoch - epochs_to_retain`.
+    let oldest_retained_boundary = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
+
+    let claim_tree = if version >= versions::EPOCH_REWARD_VERSION {
+        // Before the first boundary no proofs exist yet; keeping every tree from `finalized` up
+        // keeps the first boundary, which a later claim reads.
+        reward_proof_boundary(finalized, epoch_height).unwrap_or(finalized)
+    } else {
+        finalized
+    };
+    oldest_retained_boundary.min(claim_tree)
 }
 
 impl RewardMerkleTreeDataSource for hotshot_query_service::data_source::MetricsDataSource {
@@ -1738,6 +1719,7 @@ pub(crate) struct LightClientProvider {
     light_client: OnceCell<Arc<NodeLightClient>>,
     state: ApiState,
     client: FallbackClient<QueryServiceClient>,
+    metrics: OnceLock<Box<dyn Metrics>>,
     opt: LightClientOptions,
     db_opt: LightClientDbOptions,
 }
@@ -1754,9 +1736,17 @@ impl LightClientProvider {
             light_client: OnceCell::new(),
             state,
             client,
+            metrics: OnceLock::new(),
             opt,
             db_opt,
         })
+    }
+
+    /// The registry is created with the query data source, which needs this provider first.
+    /// The light client is built on the first fetch, after the node context exists, and the
+    /// context is created after this is called.
+    pub(crate) fn set_metrics(&self, metrics: Box<dyn Metrics>) {
+        self.metrics.set(metrics).ok();
     }
 
     pub(crate) async fn light_client(&self) -> Option<&Arc<NodeLightClient>> {
@@ -1782,14 +1772,23 @@ impl LightClientProvider {
             .connect()
             .await
             .context("opening the light client database")?;
+        // Registered after the database opens, since an init retried after a failed open would
+        // register the same metrics again and panic.
+        let metrics = match self.metrics.get() {
+            Some(metrics) => LightClientMetrics::new(&**metrics),
+            None => LightClientMetrics::default(),
+        };
         let chain_id = ctx.node_state().genesis_chain_config.chain_id;
         let genesis = light_client_genesis(&ctx.network_config(), chain_id);
-        Ok(Arc::new(LightClient::from_genesis_with_options(
-            db,
-            self.client.clone(),
-            genesis,
-            self.opt.clone(),
-        )))
+        Ok(Arc::new(
+            LightClient::from_genesis_with_options(
+                db,
+                self.client.clone(),
+                genesis,
+                self.opt.clone(),
+            )
+            .with_metrics(metrics),
+        ))
     }
 }
 
@@ -1833,9 +1832,10 @@ pub mod test_helpers {
         stream::{Stream, StreamExt},
     };
     use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
-        new_protocol::CoordinatorEvent, traits::metrics::NoMetrics,
+        new_protocol::CoordinatorEvent,
     };
     use http_client::{Client, error::ClientErr};
     use itertools::izip;
@@ -2200,7 +2200,7 @@ pub mod test_helpers {
                         let upgrades_map = cfg.upgrades();
                         async move {
                             if i == 0 {
-                                opt.serve(|metrics, consumer, storage| {
+                                opt.serve(|metrics, consumer, storage, _| {
                                     let cfg = cfg.clone();
                                     async move {
                                         Ok(cfg
@@ -3005,7 +3005,10 @@ mod api_tests {
         event::LeafInfo,
         message::Proposal,
         simple_certificate::{CertificatePair, QuorumCertificate2},
-        traits::{EncodeBytes, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
     };
@@ -3026,9 +3029,9 @@ mod api_tests {
 
     #[rstest_reuse::template]
     #[rstest::rstest]
-    #[case(PhantomData::<crate::api::sql::postgres::DataSource>)]
-    #[case(PhantomData::<crate::api::sql::sqlite::DataSource>)]
-    #[case(PhantomData::<crate::api::fs::DataSource>)]
+    #[case::postgres(PhantomData::<crate::api::sql::postgres::DataSource>)]
+    #[case::sqlite(PhantomData::<crate::api::sql::sqlite::DataSource>)]
+    #[case::fs(PhantomData::<crate::api::fs::DataSource>)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub fn testable_sequencer_data_source<D: TestableSequencerDataSource>(
         #[case] _d: PhantomData<D>,
@@ -3296,9 +3299,12 @@ mod api_tests {
             chain1.push((leaf.clone(), CertificatePair::non_epoch_change(qc.clone())));
 
             // Include a quorum proposal for each leaf.
-            let quorum_proposal_signature =
-                PubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                    .expect("Failed to sign quorum_proposal");
+            let quorum_proposal_signature = PubKey::sign(
+                &privkey,
+                &bincode::serialize(&quorum_proposal).unwrap(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign quorum_proposal");
             persistence
                 .append_quorum_proposal2(&Proposal {
                     data: quorum_proposal.clone(),
@@ -3326,8 +3332,8 @@ mod api_tests {
                 .unwrap();
 
             // Include payload information for each leaf.
-            let block_payload_signature =
-                PubKey::sign(&privkey, &payload_bytes_arc).expect("Failed to sign block payload");
+            let block_payload_signature = PubKey::sign(&privkey, &payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
             let da_proposal_inner = DaProposal2::<SeqTypes> {
                 encoded_transactions: payload_bytes_arc.clone(),
                 metadata: payload.ns_table().clone(),
@@ -3549,6 +3555,7 @@ mod api_tests {
 mod test {
     use std::{
         collections::{BTreeSet, HashMap, HashSet},
+        marker::PhantomData,
         time::{Duration, Instant},
     };
 
@@ -3556,6 +3563,7 @@ mod test {
         consensus::{
             header::HeaderProof,
             leaf::{LeafProof, LeafProofHint},
+            namespace::NamespaceProof,
             payload::PayloadProof,
         },
         testing::EpochChangeQuorum,
@@ -3573,9 +3581,10 @@ mod test {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        FeeAmount, Header, L1ClientOptions, NamespaceId, NamespaceProofQueryData, NsProof,
-        RegisteredValidatorMap, RewardDistributor, StakeTableState, StateCertQueryDataV1,
-        StateCertQueryDataV2, TEST_UPGRADE, ValidatedState, ValidatorLeaderCounts,
+        BackoffParams, FeeAmount, Header, L1ClientOptions, LcContractFinalizedState, NamespaceId,
+        NamespaceProofQueryData, NsProof, RegisteredValidatorMap, RewardDistributor,
+        StakeTableState, StateCertQueryDataV1, StateCertQueryDataV2, TEST_UPGRADE, ValidatedState,
+        ValidatorLeaderCounts,
         config::PublicHotShotConfig,
         traits::{NullEventConsumer, PersistenceOptions},
         v0_3::{AuthenticatedValidator, COMMISSION_BASIS_POINTS, Fetcher, RewardAmount},
@@ -3592,6 +3601,7 @@ mod test {
         sol_types::{EspToken, StakeTableV3},
         stake_table::StakeTableContractVersion,
     };
+    use hotshot_metrics::{NoMetrics, prometheus::PrometheusMetrics};
     use hotshot_query_service::{
         availability::{
             BlockQueryData, BlockSummaryQueryData, LeafQueryData, TransactionQueryData,
@@ -3599,16 +3609,10 @@ mod test {
         },
         data_source::{
             Transaction as _, VersionedDataSource,
-            sql::postgres::{Config, SqlStorage},
-            storage::{
-                MerklizedStateHeightStorage, NodeStorage, SerializableRetry, StorageConnectionType,
-                UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
-            },
+            storage::{StorageConnectionType, UpdateAvailabilityStorage},
         },
         explorer::TransactionSummariesResponse,
-        merklized_state::UpdateStateData,
-        node::{NodeDataSource as _, SyncStatus, SyncStatusQueryData},
-        serializable_retry,
+        node::{SyncStatus, SyncStatusQueryData},
         types::HeightIndexed,
     };
     use hotshot_types::{
@@ -3618,7 +3622,9 @@ mod test {
         epoch_membership::EpochMembershipCoordinator,
         event::LeafInfo,
         new_protocol::CoordinatorEvent,
-        traits::{block_contents::BlockHeader, election::Membership, metrics::NoMetrics},
+        simple_certificate::UpgradeCertificate,
+        simple_vote::UpgradeProposalData,
+        traits::{block_contents::BlockHeader, election::Membership},
         utils::epoch_from_block_number,
         x25519,
     };
@@ -3634,6 +3640,7 @@ mod test {
     use pretty_assertions::assert_matches;
     use rand::seq::SliceRandom;
     use rstest::rstest;
+    use rstest_reuse::apply;
     use staking_cli::{
         Transaction as StakingTransaction, demo::DelegationConfig, fetch_commission,
         update_commission, update_network_config,
@@ -3649,15 +3656,28 @@ mod test {
     };
     use vbs::version::StaticVersion;
     use versions::{
-        DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION, LARGE_BLOCK_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, LARGE_BLOCK_VERSION,
+        MAX_SUPPORTED_VERSION, NEW_PROTOCOL_VERSION, Upgrade,
     };
 
-    use self::{
-        data_source::{SequencerDataSource, testing::TestableSequencerDataSource},
-        sql::postgres::DataSource as SqlDataSource,
+    use self::data_source::{
+        DataSourceOptions,
+        testing::{DeferredMigration, TestableSequencerDataSource, TestableSqlDataSource},
     };
     use super::*;
+
+    type Postgres = sql::postgres::DataSource;
+    type Sqlite = sql::sqlite::DataSource;
+
+    #[rstest_reuse::template]
+    #[rstest::rstest]
+    #[case::postgres(std::marker::PhantomData::<crate::api::sql::postgres::DataSource>)]
+    #[case::sqlite(std::marker::PhantomData::<crate::api::sql::sqlite::DataSource>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub(crate) fn sql_data_sources<D: TestableSqlDataSource>(
+        #[case] _d: std::marker::PhantomData<D>,
+    ) {
+    }
 
     async fn wait_until_block_height(
         client: &Client<ClientErr, StaticVersion<0, 1>>,
@@ -3681,11 +3701,7 @@ mod test {
 
     use crate::{
         CatchupParams, L1Params,
-        api::{
-            options::Query,
-            sql::postgres::{impl_testable_data_source::tmp_options, reconstruct_state},
-            test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST,
-        },
+        api::{options::Query, test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST},
         catchup::{NullStateCatchup, StatePeers},
         follower::{FollowerContext, FollowerOptions, FollowerParams, init_follower_node},
         genesis::{Genesis as NodeGenesis, L1Finalized, StakeTableConfig},
@@ -3737,13 +3753,12 @@ mod test {
         catchup_test_helper(|opt| opt).await
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_leaf_only_data_source() {
+    #[apply(sql_data_sources)]
+    async fn test_leaf_only_data_source<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
-        let storage = SqlDataSource::create_storage().await;
-        let options =
-            SqlDataSource::leaf_only_ds_options(&storage, Options::with_port(port)).unwrap();
+        let storage = D::create_storage().await;
+        let options = D::leaf_only_ds_options(&storage, Options::with_port(port)).unwrap();
 
         let network_config = TestConfigBuilder::default().build();
         let config = TestNetworkConfigBuilder::default()
@@ -3824,12 +3839,12 @@ mod test {
             .unwrap_err();
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_database_metadata_endpoints() {
+    #[apply(sql_data_sources)]
+    async fn test_database_metadata_endpoints<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
-        let storage = SqlDataSource::create_storage().await;
-        let options = SqlDataSource::options(&storage, Options::with_port(port));
+        let storage = D::create_storage().await;
+        let options = D::options(&storage, Options::with_port(port));
 
         let network_config = TestConfigBuilder::default().build();
         let config = TestNetworkConfigBuilder::default()
@@ -3842,7 +3857,7 @@ mod test {
         client.connect(Some(Duration::from_secs(15))).await;
 
         let table_sizes = client
-            .get::<Vec<data_source::TableSize>>("database/table-sizes")
+            .get::<Vec<TableSize>>("database/table-sizes")
             .send()
             .await
             .unwrap();
@@ -3851,7 +3866,7 @@ mod test {
         // Deferred backfill migrations register tracking rows at node startup, so the list may
         // be non-empty; just check the entries are well-formed.
         let migration_status = client
-            .get::<Vec<data_source::MigrationStatus>>("database/migration-status")
+            .get::<Vec<MigrationStatus>>("database/migration-status")
             .send()
             .await
             .unwrap();
@@ -3860,11 +3875,13 @@ mod test {
 
     /// A namespace proof range ahead of the chain tip gives up like the other range endpoints,
     /// instead of holding one of the server's request slots until the chain gets there.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_namespace_proof_range_ahead_of_tip_is_not_found() {
+    #[apply(sql_data_sources)]
+    async fn test_namespace_proof_range_ahead_of_tip_is_not_found<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let storage = SqlDataSource::create_storage().await;
-        let options = SqlDataSource::options(&storage, Options::with_port(port));
+        let storage = D::create_storage().await;
+        let options = D::options(&storage, Options::with_port(port));
         let config = TestNetworkConfigBuilder::default()
             .api_config(options)
             .network_config(TestConfigBuilder::default().build())
@@ -3889,13 +3906,63 @@ mod test {
         }
     }
 
-    /// Typed light client errors reach the HTTP client with their own status, not as a 500.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_light_client_proof_errors_keep_their_status() {
+    /// A pruned node keeps no totals from genesis, so every route that serves them is a 404 on v1
+    /// and v2, even for a range of blocks the node stores.
+    #[apply(sql_data_sources)]
+    async fn test_pruned_node_totals_are_not_found<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let storage = SqlDataSource::create_storage().await;
+        let storage = D::create_storage().await;
+        let mut db_opt = D::tmp_options(&storage);
+        db_opt.prune = true;
         let config = TestNetworkConfigBuilder::default()
-            .api_config(SqlDataSource::options(&storage, Options::with_port(port)))
+            .api_config(Options::with_port(port).query_sql(Query::default(), db_opt))
+            .network_config(TestConfigBuilder::default().build())
+            .build();
+        let _network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let client: Client<ClientErr, StaticVersion<0, 1>> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        assert!(client.connect(Some(Duration::from_secs(60))).await);
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            wait_until_block_height(&client, "status/block-height", 2),
+        )
+        .await
+        .expect("network did not reach block height 2");
+
+        for route in [
+            "node/transactions/count",
+            "node/transactions/count/0/1",
+            "node/transactions/count/namespace/0",
+            "node/payloads/size",
+            "node/payloads/size/0/1",
+            "node/payloads/size/namespace/0",
+            "explorer/explorer-summary",
+            "v2/node/transaction-count",
+            "v2/node/transaction-count?from=0&to=1",
+            "v2/node/transaction-count?namespace=0",
+            "v2/node/payload-size",
+            "v2/node/payload-size?from=0&to=1",
+            "v2/node/payload-size?namespace=0",
+            "v2/explorer/summary",
+        ] {
+            let err = client
+                .get::<serde_json::Value>(route)
+                .send()
+                .await
+                .expect_err(route);
+            assert_eq!(err.status, StatusCode::NOT_FOUND, "{route}");
+        }
+    }
+
+    /// Typed light client errors reach the HTTP client with their own status, not as a 500.
+    #[apply(sql_data_sources)]
+    async fn test_light_client_proof_errors_keep_their_status<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let storage = D::create_storage().await;
+        let config = TestNetworkConfigBuilder::default()
+            .api_config(D::options(&storage, Options::with_port(port)))
             .network_config(TestConfigBuilder::default().build())
             .build();
         let _network = TestNetwork::new(config, TEST_UPGRADE).await;
@@ -3934,7 +4001,7 @@ mod test {
         }
     }
 
-    async fn run_catchup_test(url_suffix: &str) {
+    async fn run_catchup_test<D: TestableSqlDataSource>(url_suffix: &str) {
         // Start a sequencer network, using the query service for catchup. Node 0 keeps merklized
         // state in SQL: in memory it holds only the states from its decided view up, and a node
         // restarted under load handles proposals behind the network, so by the time it asks for
@@ -3942,14 +4009,14 @@ mod test {
         // retries forever.
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         const NUM_NODES: usize = 5;
-        let storage = SqlDataSource::create_storage().await;
+        let storage = D::create_storage().await;
 
         let url: url::Url = format!("http://localhost:{port}{url_suffix}")
             .parse()
             .unwrap();
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(&storage, Options::with_port(port)))
+            .api_config(D::options(&storage, Options::with_port(port)))
             .network_config(TestConfigBuilder::default().build())
             .without_api_catchup()
             .catchups(std::array::from_fn(|_| {
@@ -4056,19 +4123,19 @@ mod test {
         decided
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_catchup() {
-        run_catchup_test("").await;
+    #[apply(sql_data_sources)]
+    async fn test_catchup<D: TestableSqlDataSource>(_d: PhantomData<D>) {
+        run_catchup_test::<D>("").await;
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_catchup_v0() {
-        run_catchup_test("/v0").await;
+    #[apply(sql_data_sources)]
+    async fn test_catchup_v0<D: TestableSqlDataSource>(_d: PhantomData<D>) {
+        run_catchup_test::<D>("/v0").await;
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_catchup_v1() {
-        run_catchup_test("/v1").await;
+    #[apply(sql_data_sources)]
+    async fn test_catchup_v1<D: TestableSqlDataSource>(_d: PhantomData<D>) {
+        run_catchup_test::<D>("/v1").await;
     }
 
     /// Without HTTP state peers, a node restarted from genesis seeds a stub for its first decided
@@ -4089,6 +4156,167 @@ mod test {
         .await;
     }
 
+    /// A five-node network with node 0's SQL API on `port`, and the databases that stop with it.
+    struct SqlNetwork<D: TestableSqlDataSource> {
+        network: TestNetwork<D::Options, 5>,
+        port: u16,
+        client: Client<ClientErr, SequencerApiVersion>,
+        _dbs: Vec<<D as TestableSequencerDataSource>::Storage>,
+    }
+
+    impl<D: TestableSqlDataSource> SqlNetwork<D> {
+        /// Starts the network and waits until it has decided past block `root + 1`.
+        async fn decided_past(root: u64) -> Self {
+            let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+            let dbs = join_all((0..5).map(|_| D::create_storage())).await;
+            let persistence: [_; 5] = dbs
+                .iter()
+                .map(<D as TestableSequencerDataSource>::persistence_options)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let config = TestNetworkConfigBuilder::<5, _, _>::with_num_nodes()
+                .api_config(D::options(&dbs[0], Options::with_port(port)))
+                .persistences(persistence)
+                .network_config(TestConfigBuilder::default().build())
+                .build();
+            let network = TestNetwork::new(config, TEST_UPGRADE).await;
+
+            let mut decided = network.server.event_stream().filter_map(|event| {
+                future::ready(match event {
+                    CoordinatorEvent::NewDecide { leaf_infos, .. } => {
+                        Some(leaf_infos[0].leaf.clone())
+                    },
+                    _ => None,
+                })
+            });
+            tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    let leaf = decided.next().await.unwrap();
+                    if leaf.height() >= root + 2 {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("network did not decide enough blocks");
+            drop(decided);
+            let client = Client::new(format!("http://localhost:{port}").parse().unwrap());
+            Self {
+                network,
+                port,
+                client,
+                _dbs: dbs,
+            }
+        }
+
+        /// The header at `height` from node 0's availability API.
+        async fn header(&self, height: u64) -> Header {
+            self.client
+                .get(&format!("availability/header/{height}"))
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+
+    /// The SQL node answers `Request::HeaderProof` over request-response with a proof that
+    /// verifies against the block Merkle root of the requested snapshot.
+    #[apply(sql_data_sources)]
+    async fn test_header_proof_over_request_response<D>(_d: PhantomData<D>)
+    where
+        D: TestableSqlDataSource,
+    {
+        const ROOT: u64 = 5;
+        const HEIGHT: u64 = 3;
+        let sql = SqlNetwork::<D>::decided_past(ROOT).await;
+        let root_header = sql.header(ROOT).await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(60),
+            sql.network.peers[0]
+                .request_response_protocol
+                .request_indefinitely(
+                    Request::HeaderProof {
+                        root: ROOT,
+                        height: HEIGHT,
+                    },
+                    |_request, response| async move { Ok(response) },
+                ),
+        )
+        .await
+        .expect("no peer answered")
+        .unwrap();
+        let Response::HeaderProof(proof) = response else {
+            panic!("expected a header proof, got {response:?}");
+        };
+        let header = proof
+            .verify_at_height(root_header.block_merkle_tree_root(), HEIGHT)
+            .unwrap();
+        assert_eq!(header.height(), HEIGHT);
+    }
+
+    /// State peers answer the two LC contract seed requests over HTTP, move on from an
+    /// unreachable first peer, and reject a root the contract does not commit to.
+    #[apply(sql_data_sources)]
+    async fn test_state_peers_serve_lc_contract_seed_requests<D>(_d: PhantomData<D>)
+    where
+        D: TestableSqlDataSource,
+    {
+        const ROOT: u64 = 5;
+        const HEIGHT: u64 = 3;
+        let sql = SqlNetwork::<D>::decided_past(ROOT).await;
+        let root_header = sql.header(ROOT).await;
+        let other_header = sql.header(HEIGHT).await;
+        let lc_contract_state = |header: &Header| LcContractFinalizedState {
+            height: ROOT,
+            block_comm_root: header
+                .get_light_client_state(ViewNumber::new(0))
+                .unwrap()
+                .block_comm_root,
+        };
+
+        let dead_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let dead_url: Url = format!("http://127.0.0.1:{dead_port}").parse().unwrap();
+        let metrics = PrometheusMetrics::default();
+        let peers = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![
+                dead_url.clone(),
+                format!("http://localhost:{}", sql.port).parse().unwrap(),
+            ],
+            BackoffParams::default(),
+            Duration::from_secs(5),
+            &metrics,
+        );
+
+        let root = peers
+            .try_fetch_lc_contract_block_merkle_root(0, &lc_contract_state(&root_header))
+            .await
+            .unwrap();
+        assert_eq!(root, root_header.block_merkle_tree_root());
+        let header = peers
+            .try_fetch_proven_header(0, ROOT, root, HEIGHT)
+            .await
+            .unwrap();
+        assert_eq!(header, other_header);
+        let export = metrics.export().unwrap();
+        let failures = format!("catchup_request_failures{{peer=\"{dead_url}\"}}");
+        assert_eq!(
+            metric_value(&export, &failures),
+            Some(1.0),
+            "the unreachable peer was not tried first:\n{export}"
+        );
+
+        peers
+            .try_fetch_lc_contract_block_merkle_root(0, &lc_contract_state(&other_header))
+            .await
+            .unwrap_err();
+        peers
+            .try_fetch_proven_header(0, ROOT, other_header.block_merkle_tree_root(), HEIGHT)
+            .await
+            .unwrap_err();
+    }
+
     /// A query node with a gap must fill it from a peer over the path production runs: the
     /// proactive scanner, `LightClientProvider`, the light-client HTTP client and the peer's
     /// endpoints. One node takes part in consensus while the chain is built, then is shut down and
@@ -4102,8 +4330,12 @@ mod test {
     /// fetches by hash. Both are bounded and neither uses a ranges request, so they cost the test
     /// its claim on the route rather than its result;
     /// `test_scanner_backfills_over_ranges_endpoints_only` is what covers the route.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_query_service_catchup_from_peer() {
+    #[apply(sql_data_sources)]
+    async fn test_query_service_catchup_from_peer<D>(_d: PhantomData<D>)
+    where
+        D: TestableSqlDataSource,
+        for<'a> <D as VersionedDataSource>::Transaction<'a>: UpdateAvailabilityStorage<SeqTypes>,
+    {
         const NUM_NODES: usize = 5;
         const LATE: usize = NUM_NODES - 1;
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
@@ -4118,15 +4350,15 @@ mod test {
             )
         };
 
-        let dbs = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let dbs = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
         let persistence: [_; NUM_NODES] = dbs
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(&dbs[0], Options::with_port(port)))
+            .api_config(D::options(&dbs[0], Options::with_port(port)))
             .persistences(persistence)
             .catchups(std::array::from_fn(|_| state_peers()))
             .network_config(TestConfigBuilder::default().build())
@@ -4217,15 +4449,11 @@ mod test {
         {
             // No proactive fetching: this handle only seeds, and a scanner of its own would race
             // the late node for the same database.
-            let mut opt = tmp_options(&dbs[LATE]);
+            let mut opt = D::tmp_options(&dbs[LATE]);
             opt.disable_proactive_fetching = true;
-            let ds = SqlDataSource::create(
-                persistence::sql::postgres::Options::try_from(opt).unwrap(),
-                Default::default(),
-                false,
-            )
-            .await
-            .unwrap();
+            let ds = D::create(D::sql_persistence_options(opt), Default::default(), false)
+                .await
+                .unwrap();
             let mut tx = ds.write().await.unwrap();
             for leaf in &leaves {
                 tx.insert_leaf(leaf).await.unwrap();
@@ -4258,7 +4486,7 @@ mod test {
         // Back as a query node whose service fetches from node 0 the way a production node fetches
         // from its configured peers. Consensus is not restarted: a decided leaf would have the node
         // chase parents one at a time, and that is not the path under test.
-        let mut late_db = tmp_options(&dbs[LATE]);
+        let mut late_db = D::tmp_options(&dbs[LATE]);
         late_db.proactive_scan_interval = Some(Duration::from_secs(1));
         // A ranges request that cannot be served costs this much before the per-chunk fallback, and the
         // 120 second default would not fit in the budget below.
@@ -4277,11 +4505,10 @@ mod test {
         );
         let cfg = network.cfg.clone();
         let upgrades_map = cfg.upgrades();
-        let persistence =
-            <SqlDataSource as TestableSequencerDataSource>::persistence_options(&dbs[LATE]);
+        let persistence = <D as TestableSequencerDataSource>::persistence_options(&dbs[LATE]);
         let catchup = state_peers();
         let _late = api
-            .serve(|metrics, consumer, storage| {
+            .serve(|metrics, consumer, storage, _| {
                 async move {
                     Ok(cfg
                         .init_node(
@@ -4349,6 +4576,18 @@ mod test {
             .unwrap();
             assert_eq!(ours, theirs);
         }
+
+        let export = reqwest::get(format!("http://localhost:{late_port}/v1/status/metrics"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            metric_value(&export, "light_client_verification_failures"),
+            Some(0.0),
+            "{export}"
+        );
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -4446,6 +4685,48 @@ mod test {
         );
     }
 
+    /// While the current epoch is unknown, the `current` stake table endpoints serve the genesis
+    /// tables with no epoch. A dead coordinator is one way a node loses its current epoch.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_current_stake_tables_serve_genesis_without_current_epoch() {
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let (storage, persistence) = node_storage::<Sqlite, 2>().await;
+        let config = TestNetworkConfigBuilder::with_num_nodes()
+            .api_config(Sqlite::options(&storage[0], Options::with_port(port)))
+            .network_config(TestConfigBuilder::default().build())
+            .persistences(persistence)
+            .build();
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
+        // The kill does nothing until the coordinator runs, which a decided leaf proves.
+        while network.server.decided_leaf().await.height() < 1 {
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        let handle = network.server.consensus_handle();
+        handle.kill_coordinator();
+        timeout(Duration::from_secs(10), handle.stopped())
+            .await
+            .expect("the coordinator did not stop after it was killed");
+        assert_eq!(handle.current_epoch().await, None, "current epoch");
+
+        let client: Client<ClientErr, StaticVersion<0, 1>> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        // Every genesis member has stake, so the genesis tables are the configured ones.
+        let genesis = network.cfg.hotshot_config();
+        for (route, expected) in [
+            ("node/stake-table/current", &genesis.known_nodes_with_stake),
+            ("node/da-stake-table/current", &genesis.known_da_nodes),
+        ] {
+            let current: StakeTableWithEpochNumber<SeqTypes> = client
+                .get(route)
+                .send()
+                .await
+                .unwrap_or_else(|err| panic!("{route}: {err}"));
+            assert_eq!(current.epoch, None, "{route}: epoch");
+            assert_eq!(&current.stake_table, expected, "{route}: stake table");
+        }
+    }
+
     /// After shutdown the readers serve the coordinator's last decide, not the anchor the node
     /// started from, and the leaf and state they serve belong to the same block.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -4524,23 +4805,116 @@ mod test {
         );
     }
 
+    /// A genesis file whose base version predates the new protocol, as a custom genesis left at
+    /// the previous base is.
+    const PRE_NEW_PROTOCOL_UPGRADE: Upgrade =
+        Upgrade::new(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION);
+
+    /// Initializes a node from `persistence` with [`PRE_NEW_PROTOCOL_UPGRADE`], without starting
+    /// its consensus. The network is returned with the result because it owns the L1 the node
+    /// talks to.
+    async fn try_init_pre_new_protocol_node<P: PersistenceOptions>(
+        persistence: P,
+    ) -> (
+        TestNetwork<no_storage::Options, 2>,
+        anyhow::Result<SequencerContext<P::Persistence>>,
+    ) {
+        const NUM_NODES: usize = 2;
+        const LATE: usize = NUM_NODES - 1;
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
+            .api_config(Options::with_port(port))
+            .network_config(TestConfigBuilder::default().build())
+            .deferred_start(&[LATE])
+            .build();
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let node = network
+            .cfg
+            .try_init_node(
+                LATE,
+                network.genesis_state(LATE),
+                persistence,
+                Some(NullStateCatchup::default()),
+                None,
+                &NoMetrics,
+                STAKE_TABLE_CAPACITY_FOR_TEST,
+                NullEventConsumer,
+                PRE_NEW_PROTOCOL_UPGRADE,
+                network.cfg.upgrades(),
+            )
+            .await;
+        (network, node)
+    }
+
+    /// With no decided upgrade, a chain at a base version before the new protocol is refused:
+    /// this node runs no other consensus.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    pub(crate) async fn test_restart() {
+    async fn test_init_refuses_undecided_pre_new_protocol_base() {
+        let (_network, node) = try_init_pre_new_protocol_node(no_storage::Options).await;
+        let err = node.expect_err("a chain before the new protocol started");
+        assert!(
+            format!("{err:#}").contains("predates the new protocol"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// The gate checks the version the chain decided, not the configured base: storage holding
+    /// the decided upgrade to the new protocol starts even though genesis still says the old base.
+    #[apply(sql_data_sources)]
+    async fn test_init_starts_decided_new_protocol_from_older_base<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let storage = D::create_storage().await;
+        let mut persistence = <D as TestableSequencerDataSource>::persistence_options(&storage);
+        let decided = {
+            let data = UpgradeProposalData {
+                old_version: PRE_NEW_PROTOCOL_UPGRADE.base,
+                new_version: PRE_NEW_PROTOCOL_UPGRADE.target,
+                decide_by: ViewNumber::genesis(),
+                new_version_hash: Default::default(),
+                old_version_last_view: ViewNumber::genesis(),
+                new_version_first_view: ViewNumber::genesis(),
+            };
+            UpgradeCertificate::<SeqTypes>::new(
+                data.clone(),
+                data.commit(),
+                ViewNumber::genesis(),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        persistence
+            .create()
+            .await
+            .unwrap()
+            .store_upgrade_certificate(Some(decided.clone()))
+            .await
+            .unwrap();
+
+        let (_network, node) = try_init_pre_new_protocol_node(persistence).await;
+        let node = node.expect("a decided upgrade to the new protocol starts");
+        assert_eq!(
+            node.upgrade_lock().decided_upgrade_cert(),
+            Some(decided),
+            "the restored lock lost the decided upgrade"
+        );
+        node.shutdown_consensus().await;
+    }
+
+    #[apply(sql_data_sources)]
+    pub(crate) async fn test_restart<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const NUM_NODES: usize = 5;
         // Initialize nodes.
-        let storage = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let storage = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
         let persistence: [_; NUM_NODES] = storage
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         let config = TestNetworkConfigBuilder::default()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .persistences(persistence.clone())
             .network_config(TestConfigBuilder::default().build())
             .build();
@@ -4598,10 +4972,7 @@ mod test {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
         let config = TestNetworkConfigBuilder::default()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .persistences(persistence)
             .catchups(std::array::from_fn(|_| {
                 // Catchup using node 0 as a peer. Node 0 was running the archival state service
@@ -4695,8 +5066,10 @@ mod test {
         );
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_pos_rewards_basic() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_pos_rewards_basic<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // A single validator that is also its only delegator leads every block, so the rewards
         // for an epoch, applied at the last block of the next one, all go to it.
         const EPOCH_HEIGHT: u64 = 10;
@@ -4706,13 +5079,10 @@ mod test {
             .epoch_height(EPOCH_HEIGHT)
             .build();
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence.clone())
             .pos_hook(
@@ -4755,8 +5125,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_cumulative_pos_rewards() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_cumulative_pos_rewards<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // Five validators with several delegators each, one of which is also a validator. Across
         // every account, the balances grow only at an epoch's last block, and there by exactly
         // the previous epoch's total: its block reward for each of its blocks.
@@ -4767,13 +5139,10 @@ mod test {
             .epoch_height(EPOCH_HEIGHT)
             .build();
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -4811,8 +5180,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_rewards_per_account() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_epoch_rewards_per_account<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // Every account's balance matches the epoch's rewards computed from the leader counts
         // in the header of the epoch's last block: each leader gets its count times the block
         // reward, split between its commission and its delegators by stake. Also checks that
@@ -4825,13 +5196,10 @@ mod test {
             .epoch_height(EPOCH_HEIGHT)
             .build();
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -4915,8 +5283,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_stake_table_duplicate_events_from_contract() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_stake_table_duplicate_events_from_contract<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // TODO(abdul): This test currently uses TestNetwork only for contract deployment and for L1 block number.
         // Once the stake table deployment logic is refactored and isolated, TestNetwork here will be unnecessary
 
@@ -4930,14 +5300,11 @@ mod test {
 
         const NUM_NODES: usize = 5;
         // Initialize nodes.
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let l1_url = network_config.l1_url();
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -5049,10 +5416,12 @@ mod test {
 
     /// From 0.3 to 0.5 every block paid its leader's commission and delegators, which only legacy
     /// consensus produced; the v4 chain's commissions change in epoch 2.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_block_rewards() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_legacy_block_rewards<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load("v4")?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let client = &replay.client;
         let epoch_height = chain.epoch_height();
         let coordinator = replay.node.node_state().coordinator;
@@ -5120,7 +5489,7 @@ mod test {
     /// `distributed_before` is the chain's total before this block, as the parent header has it.
     fn pay_block_reward(
         balances: &mut HashMap<Address, U256>,
-        leader: &AuthenticatedValidator<PubKey>,
+        leader: &AuthenticatedValidator<BLSPubKey>,
         block_reward: RewardAmount,
         distributed_before: RewardAmount,
     ) -> anyhow::Result<()> {
@@ -5178,10 +5547,12 @@ mod test {
     }
 
     /// Stakers claim rewards earned before 0.5 with proofs against those blocks' v2 reward roots.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_reward_queries() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_legacy_reward_queries<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load("v4")?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let client = &replay.client;
         let tip = chain.tip();
         let root = chain
@@ -5267,8 +5638,10 @@ mod test {
         Ok(stakers)
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_reward_distribution_basic() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_epoch_reward_distribution_basic<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 5;
 
@@ -5278,13 +5651,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -5351,8 +5721,10 @@ mod test {
 
     /// Run a `TestNetwork` based directly on the new protocol version (V0_6,
     /// no upgrade/cutover) and verify it produces blocks from genesis.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_new_protocol_produces_blocks() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_produces_blocks<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 100;
         const NUM_NODES: usize = 5;
         const TARGET_BLOCK_HEIGHT: u64 = 100;
@@ -5364,13 +5736,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence)
             .build();
@@ -5418,8 +5787,10 @@ mod test {
     /// Run a network on the new protocol from genesis (V0_6) through the
     /// LargeBlock (V0_7) upgrade, whose chain config takes effect with the
     /// version bump.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_new_protocol_large_block_upgrade() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_large_block_upgrade<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 5;
         const UPGRADE_START_PROPOSING_VIEW: u64 = 30;
@@ -5461,13 +5832,10 @@ mod test {
             ..Default::default()
         };
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .persistences(persistence)
             .states(std::array::from_fn(|_| genesis_state.clone()))
             .catchups(std::array::from_fn(|_| {
@@ -5560,8 +5928,10 @@ mod test {
     /// `hotshot-new-protocol/src/tests/stake_table_changes.rs` mock out:
     /// L1 event fetching, `select_active_validator_set`, and epoch-root-driven
     /// membership updates.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_new_protocol_validator_exit_at_epoch_boundary() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_validator_exit_at_epoch_boundary<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 5;
         const EPOCH_HEIGHT: u64 = 10;
         /// How many epochs after the exit transaction we allow for the event
@@ -5575,13 +5945,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence)
             .build();
@@ -5673,11 +6040,18 @@ mod test {
     /// Node 0 is the follower's only upstream. The query service only stores new heights through
     /// the follow loop, so the follower's archive reaching the validators' tip proves it follows
     /// live; then the endpoints a staked query node serves are compared with node 0's.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_light_client_follower_query_node() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_light_client_follower_query_node<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 5;
         const EPOCH_HEIGHT: u64 = 10;
-        const EPOCHS_TO_FOLLOW: u64 = 4;
+        const EPOCHS_TO_FOLLOW: u64 = 12;
+        /// Inside epoch 10, which starts at height 91. The seed installs epochs 7 to 11.
+        const LC_CONTRACT_HEIGHT: u64 = 92;
+        const EPOCHS_BEFORE_START: u64 = 10;
+        /// The backfilled epoch whose block reward reads the root below its own.
+        const BACKFILLED_EPOCH_WITH_PRECEDING_ROOT: u64 = 6;
         const NEW_PROTOCOL: Upgrade = Upgrade::trivial(NEW_PROTOCOL_VERSION);
 
         let network_config = TestConfigBuilder::default()
@@ -5688,14 +6062,14 @@ mod test {
         let api_port = reserve_tcp_port().expect("No ports free for query service");
         let api_url: Url = format!("http://localhost:{api_port}").parse()?;
 
-        let storage = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let storage = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
         let persistence: [_; NUM_NODES] = storage
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let follower_storage = SqlDataSource::create_storage().await;
+        let follower_storage = D::create_storage().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
             .api_config(
@@ -5703,7 +6077,7 @@ mod test {
                     .catchup(Default::default())
                     .config(Default::default())
                     .submit(Default::default())
-                    .query_sql(Query::default(), tmp_options(&storage[0])),
+                    .query_sql(Query::default(), D::tmp_options(&storage[0])),
             )
             .network_config(network_config)
             .persistences(persistence)
@@ -5731,9 +6105,24 @@ mod test {
             "node 0 query API did not come up"
         );
 
-        // Let the validators decide the first epoch before the follower bootstraps from them.
+        // The mock LC contract is finalized in epoch 10 while the follower holds only the genesis pair.
         let mut events = network.server.event_stream();
-        wait_for_epochs(&mut events, EPOCH_HEIGHT, 1).await;
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, EPOCHS_BEFORE_START).await;
+        let lc_contract_header: Header = api_client
+            .get(&format!("availability/header/{LC_CONTRACT_HEIGHT}"))
+            .send()
+            .await?;
+        network
+            .cfg
+            .set_lc_contract_finalized_state(
+                network
+                    .contracts
+                    .as_ref()
+                    .expect("the network deploys contracts"),
+                &lc_contract_header,
+                &lc_contract_header,
+            )
+            .await?;
 
         let genesis = follower_genesis(&network.cfg, &genesis_state, NEW_PROTOCOL);
         let params = FollowerParams {
@@ -5759,17 +6148,82 @@ mod test {
             urls: vec![network.cfg.l1_url()],
             options: network.cfg.l1_opt(),
         };
-        let (mut follower, follower_client) = start_follower(
+        let follower_port = reserve_tcp_port().expect("No ports free for query service");
+        let (mut follower, follower_client) = start_follower::<D>(
             &follower_storage,
+            follower_port,
             genesis.clone(),
             params.clone(),
             l1_params(),
         )
         .await?;
 
+        let init_export = reqwest::get(format!(
+            "http://localhost:{follower_port}/v1/status/metrics"
+        ))
+        .await?
+        .text()
+        .await?;
+        // `start_follower` returns after init, so the seed ran at init, not in a later poll.
+        assert!(
+            metric_value(&init_export, "consensus_catchup_lc_contract_seeds") >= Some(1.0),
+            "{init_export}"
+        );
+
         wait_for_epochs(&mut events, EPOCH_HEIGHT, EPOCHS_TO_FOLLOW).await;
         let tip = network.server.decided_leaf().await.height();
         assert_follows_to(&follower, &follower_client, tip).await?;
+
+        let export = reqwest::get(format!(
+            "http://localhost:{follower_port}/v1/status/metrics"
+        ))
+        .await?
+        .text()
+        .await?;
+        assert!(
+            metric_value(&export, "light_client_follower_block_height") > Some(tip as f64),
+            "{export}"
+        );
+        assert!(
+            metric_value(&export, "light_client_latest_stake_table_epoch")
+                >= Some(epoch_from_block_number(tip, EPOCH_HEIGHT) as f64),
+            "{export}"
+        );
+        assert_eq!(
+            metric_value(&export, "light_client_verification_failures"),
+            Some(0.0),
+            "{export}"
+        );
+
+        // The seed skipped the epochs below its window; the backfill stores them.
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let export = reqwest::get(format!(
+                    "http://localhost:{follower_port}/v1/status/metrics"
+                ))
+                .await?
+                .text()
+                .await?;
+                if metric_value(&export, "consensus_catchup_stake_table_backfill_stored")
+                    >= Some(4.0)
+                    && metric_value(
+                        &export,
+                        "consensus_catchup_stake_table_backfill_missing_epochs",
+                    ) == Some(0.0)
+                {
+                    return anyhow::Ok(());
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .context("the stake table backfill did not store the skipped epochs")??;
+        assert_same_stored_stake(
+            &*network.server.persistence(),
+            &*follower.handle().membership(),
+            EpochNumber::new(BACKFILLED_EPOCH_WITH_PRECEDING_ROOT),
+        )
+        .await?;
 
         let finalized_height = latest_cert2_height(&api_client, tip)
             .await
@@ -5826,8 +6280,14 @@ mod test {
         // starts.
         follower.shut_down().await;
         drop(follower);
-        let (_follower, follower_client) =
-            start_follower(&follower_storage, genesis, params, l1_params()).await?;
+        let (_follower, follower_client) = start_follower::<D>(
+            &follower_storage,
+            reserve_tcp_port().expect("No ports free for query service"),
+            genesis,
+            params,
+            l1_params(),
+        )
+        .await?;
         wait_for_epochs(&mut events, EPOCH_HEIGHT, EPOCHS_TO_FOLLOW + 1).await;
         let tip = network.server.decided_leaf().await.height();
         timeout(
@@ -5880,32 +6340,48 @@ mod test {
         }
     }
 
-    async fn start_follower(
-        storage: &<SqlDataSource as TestableSequencerDataSource>::Storage,
+    /// The value of `series`, a metric name with its labels if any, in a `status/metrics` export.
+    fn metric_value(export: &str, series: &str) -> Option<f64> {
+        export
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+    }
+
+    async fn start_follower<D: TestableSqlDataSource>(
+        storage: &<D as TestableSequencerDataSource>::Storage,
+        port: u16,
         genesis: NodeGenesis,
         params: FollowerParams,
         l1_params: L1Params,
     ) -> anyhow::Result<(
-        FollowerContext<persistence::sql::postgres::Persistence>,
+        FollowerContext<<D::Options as PersistenceOptions>::Persistence>,
         Client<ClientErr, SequencerApiVersion>,
     )> {
-        let port = reserve_tcp_port().expect("No ports free for query service");
-        let mut db = persistence::sql::postgres::Options::try_from(tmp_options(storage))?;
+        let mut db = D::persistence_options(storage);
         let persistence = db.create().await?;
-        let handle = Options::with_port(port)
-            .query_sql(
+        let handle = db
+            .enable_query_module(
+                Options::with_port(port),
                 Query {
                     peers: params.upstreams.clone(),
                     ..Default::default()
                 },
-                db.into_inner(),
             )
             .catchup(Default::default())
             .config(Default::default())
             .submit(Default::default())
-            .serve(move |metrics, sink, _| {
+            .serve(move |metrics, sink, _, registry| {
                 async move {
-                    init_follower_node(genesis, params, metrics, persistence, l1_params, sink).await
+                    init_follower_node(
+                        genesis,
+                        params,
+                        metrics,
+                        LightClientMetrics::new(&*registry),
+                        persistence,
+                        l1_params,
+                        sink,
+                    )
+                    .await
                 }
                 .boxed()
             })
@@ -5922,8 +6398,8 @@ mod test {
         Ok((follower, client))
     }
 
-    async fn assert_follows_to(
-        follower: &FollowerContext<persistence::sql::postgres::Persistence>,
+    async fn assert_follows_to<P: SequencerPersistence>(
+        follower: &FollowerContext<P>,
         follower_client: &Client<ClientErr, SequencerApiVersion>,
         tip: u64,
     ) -> anyhow::Result<()> {
@@ -6002,6 +6478,32 @@ mod test {
                 assert_same_response(api_client, follower_client, &state_cert).await?;
             }
         }
+        Ok(())
+    }
+
+    /// The stored stake table of `epoch`, with its block reward and hash, is the same in both
+    /// storages.
+    async fn assert_same_stored_stake(
+        validator: &dyn MembershipPersistence,
+        follower: &dyn MembershipPersistence,
+        epoch: EpochNumber,
+    ) -> anyhow::Result<()> {
+        let expected = validator
+            .load_stake(epoch)
+            .await?
+            .with_context(|| format!("node 0 stores no stake table for epoch {epoch}"))?;
+        let actual = follower
+            .load_stake(epoch)
+            .await?
+            .with_context(|| format!("follower stores no stake table for epoch {epoch}"))?;
+        ensure!(
+            expected.1.is_some(),
+            "node 0 stores no block reward for epoch {epoch}"
+        );
+        ensure!(
+            actual == expected,
+            "epoch {epoch}: follower stored {actual:?}, node 0 stored {expected:?}"
+        );
         Ok(())
     }
 
@@ -6112,8 +6614,10 @@ mod test {
     /// it has to bootstrap its stake-table window, resync consensus, backfill
     /// the chain it lost from node 0 (including the new protocol's cert2
     /// finality certificates), and resume proposing.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_new_protocol_query_node_restart_with_fresh_storage() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_query_node_restart_with_fresh_storage<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 6;
         const EPOCH_HEIGHT: u64 = 10;
         const EPOCHS_BEFORE_RESTART: u64 = 7;
@@ -6131,7 +6635,7 @@ mod test {
         let api_url: Url = format!("http://localhost:{api_port}").parse()?;
         let query_url: Url = format!("http://localhost:{query_port}").parse()?;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         // Both query nodes need the catchup and light client modules: state
         // catchup is served over the former, and the query service validates
@@ -6147,7 +6651,7 @@ mod test {
                             peers: vec![query_url.clone()],
                             ..Default::default()
                         },
-                        tmp_options(&storage[0]),
+                        D::tmp_options(&storage[0]),
                     ),
             )
             .network_config(network_config)
@@ -6176,7 +6680,7 @@ mod test {
             serve_query_node(
                 cfg.clone(),
                 genesis_state.clone(),
-                persistence::sql::postgres::Options::try_from(db.clone()).unwrap(),
+                D::sql_persistence_options(db.clone()),
                 db,
                 Options::with_port(query_port).catchup(Default::default()),
                 vec![peer_url.clone()],
@@ -6184,7 +6688,7 @@ mod test {
             )
         };
 
-        let mut query_node = start_query_node(tmp_options(&storage[1])).await;
+        let mut query_node = start_query_node(D::tmp_options(&storage[1])).await;
 
         let api_client: Client<ClientErr, SequencerApiVersion> = Client::new(api_url);
         let query_client: Client<ClientErr, SequencerApiVersion> = Client::new(query_url);
@@ -6263,8 +6767,8 @@ mod test {
         .await
         .context("shut-down node did not release its ports")?;
 
-        let fresh_storage = SqlDataSource::create_storage().await;
-        let query_node = start_query_node(tmp_options(&fresh_storage)).await;
+        let fresh_storage = D::create_storage().await;
+        let query_node = start_query_node(D::tmp_options(&fresh_storage)).await;
         assert!(
             query_client.connect(Some(Duration::from_secs(60))).await,
             "restarted query API did not come up"
@@ -6381,18 +6885,20 @@ mod test {
                     if leaf.height() <= height_before_restart {
                         continue;
                     }
-                    let membership =
-                        match coordinator.membership_for_epoch(leaf.epoch(EPOCH_HEIGHT)) {
-                            Ok(membership) => membership,
-                            Err(err) => {
-                                tracing::warn!(
-                                    height = leaf.height(),
-                                    %err,
-                                    "no membership for epoch",
-                                );
-                                continue;
-                            },
-                        };
+                    let membership = match coordinator.membership_for_epoch(
+                        leaf.epoch(EPOCH_HEIGHT)
+                            .expect("new-protocol leaves have an epoch"),
+                    ) {
+                        Ok(membership) => membership,
+                        Err(err) => {
+                            tracing::warn!(
+                                height = leaf.height(),
+                                %err,
+                                "no membership for epoch",
+                            );
+                            continue;
+                        },
+                    };
                     match membership.leader(leaf.view_number()) {
                         Ok(leader) if leader == node_1_key => return Some(leaf.height()),
                         Ok(_) => {},
@@ -6412,8 +6918,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_reward_total_distributed_rewards() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_epoch_reward_total_distributed_rewards<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // Epochs 1-3: No rewards distributed (total_reward_distributed = 0)
         // Epoch 4: Rewards only distributed in the LAST block
         // Epoch 5: All blocks before last have same total as epoch 4 last block,
@@ -6427,13 +6935,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -6514,8 +7019,10 @@ mod test {
 
     // test actual rewards
     // todo: test each account rewards by querying merklized state api
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_reward_state_v2_epoch_distribution() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_reward_state_v2_epoch_distribution<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 5;
         const NUM_EPOCHS: u64 = 6;
@@ -6526,13 +7033,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -6554,8 +7058,10 @@ mod test {
     }
 
     /// Verifies that the `leader_counts` array in V5+ headers is correct.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_leader_counts() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_epoch_leader_counts<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 5;
         const NUM_EPOCHS: u64 = 6;
@@ -6566,13 +7072,10 @@ mod test {
 
         let api_port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -6595,10 +7098,12 @@ mod test {
 
     /// Mainnet's 0.5 blocks were produced by legacy consensus, so a replayed 0.5 chain is what
     /// keeps checking their reward totals and leader counts.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_epoch_rewards_and_leader_counts() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_legacy_epoch_rewards_and_leader_counts<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load("v5")?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let epoch_height = chain.epoch_height();
         let coordinator = replay.node.node_state().coordinator;
 
@@ -6720,8 +7225,8 @@ mod test {
         }
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_node_stake_table_api() {
+    #[apply(sql_data_sources)]
+    async fn test_node_stake_table_api<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let epoch_height = 20;
 
         let network_config = TestConfigBuilder::default()
@@ -6732,13 +7237,10 @@ mod test {
 
         const NUM_NODES: usize = 2;
         // Initialize nodes.
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -6774,8 +7276,309 @@ mod test {
             .expect("failed to get stake table");
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_stake_table_catchup() {
+    /// Where the mock LC contract is finalized when the validator starts.
+    enum LcContractAt {
+        /// A fixed block height, with the network run to `network_epoch`.
+        Height { height: u64, network_epoch: u64 },
+        /// The newest block the network decided.
+        NetworkTip,
+        /// Finalized at `height` with the commitment of the header at `height - 1`, which no
+        /// header at `height` matches: every seed attempt fails and the validator walks.
+        MismatchedCommitment { height: u64, network_epoch: u64 },
+    }
+
+    /// A validator that starts with the LC contract finalized at `lc_contract_height` while the
+    /// network is at the network epoch (`TIP_NETWORK_EPOCH` for `NetworkTip`), is seeded by its
+    /// post-start catchup and votes.
+    ///
+    /// Six validators run to `STOPPED_AT_EPOCH`, node 1 is stopped, the network runs on to
+    /// the network epoch, the mock LC contract is set to the header at `lc_contract_height`, and
+    /// node 1 starts again from `storage`: empty, or its own stale storage. It has no HTTP state
+    /// peers.
+    async fn validator_joins_over_cliquenet<D: TestableSqlDataSource>(
+        lc_contract: LcContractAt,
+        fresh_storage: bool,
+    ) {
+        const EPOCH_HEIGHT: u64 = 10;
+        const NUM_NODES: usize = 6;
+        const STOPPED_AT_EPOCH: u64 = 2;
+        // One more epoch below the tip, so that epochs lie between the genesis pair and the window.
+        const TIP_NETWORK_EPOCH: u64 = 8;
+        const JOIN_TIMEOUT: Duration = Duration::from_secs(240);
+
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let network_config = TestConfigBuilder::default()
+            .epoch_height(EPOCH_HEIGHT)
+            .build();
+        let (storage, persistence_options) = node_storage::<D, NUM_NODES>().await;
+        let catchup_peers = std::array::from_fn(|_| {
+            StatePeers::<StaticVersion<0, 1>>::from_urls(
+                vec![format!("http://localhost:{port}").parse().unwrap()],
+                Default::default(),
+                Duration::from_secs(2),
+                &NoMetrics,
+            )
+        });
+        let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
+            .api_config(D::options(&storage[0], Options::with_port(port)))
+            .network_config(network_config)
+            .persistences(persistence_options.clone())
+            .catchups(catchup_peers)
+            .build();
+        let mut network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let state = network.genesis_state(0);
+
+        let mut events = network.peers[0].event_stream();
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, STOPPED_AT_EPOCH).await;
+        network.peers.remove(0);
+
+        let mut events = network.server.event_stream();
+        let network_epoch = match lc_contract {
+            LcContractAt::Height { network_epoch, .. }
+            | LcContractAt::MismatchedCommitment { network_epoch, .. } => network_epoch,
+            LcContractAt::NetworkTip => TIP_NETWORK_EPOCH,
+        };
+        wait_for_epochs(&mut events, EPOCH_HEIGHT, network_epoch).await;
+
+        let client: Client<ClientErr, SequencerApiVersion> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        let header: Header = match lc_contract {
+            LcContractAt::Height { height, .. }
+            | LcContractAt::MismatchedCommitment { height, .. } => client
+                .get(&format!("availability/header/{height}"))
+                .send()
+                .await
+                .unwrap(),
+            LcContractAt::NetworkTip => network.server.decided_leaf().await.block_header().clone(),
+        };
+        let commitment_header: Header = match lc_contract {
+            LcContractAt::MismatchedCommitment { height, .. } => client
+                .get(&format!("availability/header/{}", height - 1))
+                .send()
+                .await
+                .unwrap(),
+            LcContractAt::Height { .. } | LcContractAt::NetworkTip => header.clone(),
+        };
+        let lc_contract_height = header.height();
+        network
+            .cfg
+            .set_lc_contract_finalized_state(
+                network
+                    .contracts
+                    .as_ref()
+                    .expect("the network deploys contracts"),
+                &header,
+                &commitment_header,
+            )
+            .await
+            .unwrap();
+
+        let metrics = PrometheusMetrics::default();
+        // Dropping it stops the temporary database, so it lives to the end of the test.
+        let fresh_db = if fresh_storage {
+            Some(D::create_storage().await)
+        } else {
+            None
+        };
+        let options = match &fresh_db {
+            Some(storage) => <D as TestableSequencerDataSource>::persistence_options(storage),
+            None => persistence_options[1].clone(),
+        };
+        let node = network
+            .cfg
+            .init_node(
+                1,
+                state,
+                options,
+                None::<NullStateCatchup>,
+                None,
+                &metrics,
+                test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST,
+                NullEventConsumer,
+                TEST_UPGRADE,
+                Default::default(),
+            )
+            .await;
+
+        // The post-start catchup seeds the window from the LC contract.
+        let mut events = node.event_stream();
+        node.start_consensus().await;
+        let seed_epoch = epoch_from_block_number(lc_contract_height, EPOCH_HEIGHT);
+        // Past the end of the seed epoch and of the next one, where block rewards are read.
+        let height = network
+            .server
+            .decided_leaf()
+            .await
+            .height()
+            .max((seed_epoch + 1) * EPOCH_HEIGHT);
+        timeout(JOIN_TIMEOUT, async {
+            while let Some(event) = events.next().await {
+                if let CoordinatorEvent::NewDecide { leaf_infos, .. } = event
+                    && leaf_infos[0].leaf.height() > height
+                {
+                    return;
+                }
+            }
+            panic!("event stream ended before the node decided past height {height}");
+        })
+        .await
+        .expect("the joined node did not decide with the network");
+
+        let export = metrics.export().unwrap();
+        let seeds = metric_value(&export, "catchup_lc_contract_seeds");
+        match lc_contract {
+            LcContractAt::MismatchedCommitment { .. } => {
+                assert_eq!(seeds, Some(0.0), "a seed succeeded:\n{export}")
+            },
+            LcContractAt::Height { .. } | LcContractAt::NetworkTip => {
+                assert!(seeds >= Some(1.0), "no seed ran:\n{export}")
+            },
+        }
+
+        // A fresh node holds only the seeded window; the backfill stores the epochs below it.
+        if fresh_storage && seeds >= Some(1.0) && seed_epoch > 7 {
+            timeout(Duration::from_secs(60), async {
+                loop {
+                    let export = metrics.export().unwrap();
+                    if metric_value(&export, "catchup_stake_table_backfill_stored") >= Some(1.0)
+                        && metric_value(&export, "catchup_stake_table_backfill_missing_epochs")
+                            == Some(0.0)
+                    {
+                        return;
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("the stake table backfill did not store the skipped epochs");
+        }
+
+        let coordinator = node.node_state().coordinator;
+        // A fresh node's whole window has rewards; a stale one holds older epochs it already had.
+        let first_rewarded = if fresh_storage {
+            seed_epoch.saturating_sub(3).max(3)
+        } else {
+            seed_epoch - 1
+        };
+        for epoch in first_rewarded..=seed_epoch + 1 {
+            assert!(
+                coordinator
+                    .membership()
+                    .snapshot(EpochNumber::new(epoch))
+                    .and_then(|snapshot| snapshot.epoch_block_reward())
+                    .is_some(),
+                "no block reward for epoch {epoch}"
+            );
+        }
+
+        // A fresh node holds the seeded window only, which starts at most 4 epochs below its top:
+        // the epochs below it stay empty until something asks for one, which is a second seed that
+        // follows its target and leaves the window held.
+        let skipped = EpochNumber::new(seed_epoch.saturating_sub(5));
+        if fresh_storage && *skipped > 2 {
+            assert!(
+                coordinator.membership().snapshot(skipped).is_none(),
+                "epoch {skipped} below the seeded window was walked"
+            );
+            assert!(
+                coordinator.membership_for_epoch(skipped).is_err(),
+                "epoch {skipped} below the seeded window is held"
+            );
+            coordinator
+                .wait_for_catchup(skipped)
+                .await
+                .expect("catchup below the seeded window");
+            for epoch in (seed_epoch - 3..=seed_epoch + 1).chain([*skipped]) {
+                assert!(
+                    coordinator
+                        .membership()
+                        .snapshot(EpochNumber::new(epoch))
+                        .is_some(),
+                    "epoch {epoch} is not held after catching up to epoch {skipped}"
+                );
+            }
+        }
+    }
+
+    /// Covers `TEST:fresh-validator-joins-over-cliquenet-ok`: fresh storage, LC contract at height
+    /// 82 in epoch 9 while the network is past it, in epoch 10. The window is epochs 6 to 10, so
+    /// the block reward of epoch 6 reads the preceding root, the root of epoch 3.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_over_cliquenet<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 82,
+                network_epoch: 10,
+            },
+            true,
+        )
+        .await;
+    }
+
+    /// The LC contract is in the network's current epoch: the node crosses the end of that epoch
+    /// and of the next one, where it reads block rewards.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_at_epoch_boundary<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(LcContractAt::NetworkTip, true).await;
+    }
+
+    /// Prover lag: the LC contract is at height 35 (the root of epoch 4) while the network is at
+    /// epoch 7, so the seed at epoch 4 is followed by the walk.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_fresh_validator_joins_with_prover_lag<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 35,
+                network_epoch: 7,
+            },
+            true,
+        )
+        .await;
+    }
+
+    /// `TEST:restart-more-than-lookahead-behind-reaches-current-ok`: stored anchor in epoch 2, the
+    /// network in epoch 7: the restart is seeded and reaches the current epoch.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_restart_more_than_lookahead_behind_reaches_current<
+        D: TestableSqlDataSource,
+    >(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::Height {
+                height: 62,
+                network_epoch: 7,
+            },
+            false,
+        )
+        .await;
+    }
+
+    /// The LC contract commits to another header than the one at its height, so every seed attempt
+    /// fails. Stored anchor in epoch 2, the network in epoch 7: the restart walks to the current
+    /// epoch, 5 epochs, above the 2 that trigger a seed.
+    #[apply(sql_data_sources)]
+    async fn test_new_protocol_validator_walks_when_the_seed_fails<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        validator_joins_over_cliquenet::<D>(
+            LcContractAt::MismatchedCommitment {
+                height: 62,
+                network_epoch: 7,
+            },
+            false,
+        )
+        .await;
+    }
+
+    #[apply(sql_data_sources)]
+    async fn test_epoch_stake_table_catchup<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 6;
 
@@ -6786,7 +7589,7 @@ mod test {
             .build();
 
         // Initialize storage for each node
-        let (storage, persistence_options) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence_options) = node_storage::<D, NUM_NODES>().await;
 
         // setup catchup peers
         let catchup_peers = std::array::from_fn(|_| {
@@ -6798,10 +7601,7 @@ mod test {
             )
         });
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .network_config(network_config)
             .persistences(persistence_options.clone())
             .catchups(catchup_peers)
@@ -6845,8 +7645,8 @@ mod test {
         }
 
         // add node 1 to the network with fresh storage
-        let storage = SqlDataSource::create_storage().await;
-        let options = <SqlDataSource as TestableSequencerDataSource>::persistence_options(&storage);
+        let storage = D::create_storage().await;
+        let options = <D as TestableSequencerDataSource>::persistence_options(&storage);
         tracing::info!("Restarting peer 0");
         let node = network
             .cfg
@@ -6875,11 +7675,11 @@ mod test {
         // Verify that the restarted node catches up for each epoch
         for epoch_num in 1..=7 {
             let epoch = EpochNumber::new(epoch_num);
-            let node_em = match coordinator.membership_for_epoch(Some(epoch)) {
+            let node_em = match coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
-            let server_em = match server_coordinator.membership_for_epoch(Some(epoch)) {
+            let server_em = match server_coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => server_coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
@@ -6897,8 +7697,8 @@ mod test {
         }
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_epoch_stake_table_catchup_stress() {
+    #[apply(sql_data_sources)]
+    async fn test_epoch_stake_table_catchup_stress<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 6;
 
@@ -6909,7 +7709,7 @@ mod test {
             .build();
 
         // Initialize storage for each node
-        let (storage, persistence_options) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence_options) = node_storage::<D, NUM_NODES>().await;
 
         // setup catchup peers
         let catchup_peers = std::array::from_fn(|_| {
@@ -6921,10 +7721,7 @@ mod test {
             )
         });
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .network_config(network_config)
             .persistences(persistence_options.clone())
             .catchups(catchup_peers)
@@ -6970,8 +7767,8 @@ mod test {
         }
 
         // add node 1 to the network with fresh storage
-        let storage = SqlDataSource::create_storage().await;
-        let options = <SqlDataSource as TestableSequencerDataSource>::persistence_options(&storage);
+        let storage = D::create_storage().await;
+        let options = <D as TestableSequencerDataSource>::persistence_options(&storage);
 
         tracing::info!("Restarting peer 0");
         let node = network
@@ -7006,7 +7803,7 @@ mod test {
         println!("trigger catchup in this order: {rand_epochs:?}");
         for epoch_num in rand_epochs {
             let epoch = EpochNumber::new(epoch_num);
-            let _ = coordinator.membership_for_epoch(Some(epoch));
+            let _ = coordinator.membership_for_epoch(epoch);
         }
 
         // Verify that the restarted node catches up for each epoch
@@ -7014,7 +7811,7 @@ mod test {
             println!("getting stake table for epoch = {epoch_num}");
             let epoch = EpochNumber::new(epoch_num);
             let node_em = coordinator.wait_for_catchup(epoch).await.unwrap();
-            let server_em = match server_coordinator.membership_for_epoch(Some(epoch)) {
+            let server_em = match server_coordinator.membership_for_epoch(epoch) {
                 Ok(em) => em,
                 Err(_) => server_coordinator.wait_for_catchup(epoch).await.unwrap(),
             };
@@ -7033,8 +7830,10 @@ mod test {
         }
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_merklized_state_catchup_on_restart() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_merklized_state_catchup_on_restart<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // This test verifies that a query node can catch up on
         // merklized state after being offline for multiple epochs.
         //
@@ -7059,7 +7858,7 @@ mod test {
         tracing::info!("API PORT = {api_port}");
         const NUM_NODES: usize = 5;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         // The light client skips epoch-root stake-table-hash verification for pre-DRB headers only
         // on the Decaf chain id, so use it to keep the V3->V4 catchup path covered. The stake
@@ -7074,7 +7873,7 @@ mod test {
         };
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -7101,13 +7900,13 @@ mod test {
                 peers: vec![format!("http://localhost:{api_port}").parse().unwrap()],
                 ..Default::default()
             },
-            tmp_options(node_0_storage),
+            D::tmp_options(node_0_storage),
         );
 
         // start the query node so that it builds the merklized state
         let mut node_0 = opt
             .clone()
-            .serve(|metrics, consumer, storage| {
+            .serve(|metrics, consumer, storage, _| {
                 let cfg = network.cfg.clone();
                 let node_0_persistence = node_0_persistence.clone();
                 let state = state.clone();
@@ -7152,7 +7951,7 @@ mod test {
         // start the node again.
         tracing::info!("restarting node");
         let node_0 = opt
-            .serve(|metrics, consumer, storage| {
+            .serve(|metrics, consumer, storage, _| {
                 let cfg = network.cfg.clone();
                 async move {
                     Ok(cfg
@@ -7267,20 +8066,22 @@ mod test {
     /// an unbounded pruner run has already stamped past its state head, and check that the loop
     /// still resumes and reaches the tip, and that every pruner run from then on stamps below the
     /// state head.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_state_pruner_stays_below_state_head() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_state_pruner_stays_below_state_head<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 5;
         // Blocks the chain moves on by while the query node is down, and the margin by which the
         // loop has to get past the stale pruned height before the check ends.
         const GAP: u64 = 10;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         let api_url: Url = format!("http://localhost:{api_port}").parse().unwrap();
         // The query node fetches what it missed from the API node, so the API node serves catchup
         // and light client proofs.
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -7297,7 +8098,7 @@ mod test {
         network.peers[0].shut_down().await;
         network.peers.remove(0);
         let query_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let mut db_opt = tmp_options(&storage[1]);
+        let mut db_opt = D::tmp_options(&storage[1]);
         db_opt.prune = true;
         db_opt.pruning = <persistence::sql::PruningOptions as clap::Parser>::parse_from([
             "pruning",
@@ -7347,9 +8148,8 @@ mod test {
         })
         .await
         .context("shut-down query node did not release its port")?;
-        let db =
-            SqlStorage::connect(Config::try_from(&db_opt)?, StorageConnectionType::Query).await?;
-        let (_, head_at_shutdown) = state_heights(&db).await;
+        let db = D::connect(&db_opt, StorageConnectionType::Query).await?;
+        let (_, head_at_shutdown) = D::state_heights(&db).await?;
         wait_until_block_height(&api_client, "status/block-height", head_at_shutdown + GAP).await;
         // `status/block-height` counts blocks, so the tip is one below it.
         let stale_cursor = api_client.get::<u64>("status/block-height").send().await? - 1;
@@ -7360,21 +8160,10 @@ mod test {
         );
 
         // A pruner from before the state pruner was bounded by the state head could have stamped
-        // past the loop while it was behind. Stamp the tip as such a run would have; id 2 is the
-        // state cursor.
-        {
-            let mut tx = db.write().await?;
-            tx.upsert(
-                "pruned_height",
-                ["id", "last_height"],
-                ["id"],
-                [(2i32, stale_cursor as i64)],
-            )
-            .await?;
-            tx.commit().await?;
-        }
+        // past the loop while it was behind. Stamp the tip as such a run would have.
+        D::stamp_state_pruned_height(&db, stale_cursor).await?;
         ensure!(
-            state_heights(&db).await.0 == Some(stale_cursor),
+            D::state_heights(&db).await?.0 == Some(stale_cursor),
             "the stale cursor was not stamped"
         );
 
@@ -7383,7 +8172,7 @@ mod test {
         let _query_node = start_query_node().await;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            let (pruned, head) = state_heights(&db).await;
+            let (pruned, head) = D::state_heights(&db).await?;
             let pruned = pruned.context("state pruned height is stamped")?;
             tracing::info!(pruned, head, stale_cursor, "state loop progress");
             if pruned > stale_cursor {
@@ -7406,7 +8195,7 @@ mod test {
         // The head snapshot is served. The loop and the pruner keep moving, so a head read just
         // before a pruner run can be below the cursor by the time the query runs; read it again.
         for attempt in 1.. {
-            let (_, head) = state_heights(&db).await;
+            let (_, head) = D::state_heights(&db).await?;
             let frontier = query_client
                 .get::<MerkleProof<Commitment<Header>, u64, Sha3Node, 3>>(&format!(
                     "block-state/{head}/{}",
@@ -7449,7 +8238,9 @@ mod test {
     #[case::before_restart(DataPruned::BeforeRestart)]
     #[case::while_waiting(DataPruned::WhileWaiting)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_state_loop_fetches_pruned_leaves_from_peers(
+    async fn test_state_loop_fetches_pruned_leaves_from_peers<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
+
         #[case] pruned_when: DataPruned,
     ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 5;
@@ -7461,10 +8252,10 @@ mod test {
         const GAP: u64 = 10;
         const BEHIND: u64 = 2;
 
-        let storage = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let storage = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
         let persistence: [_; NUM_NODES] = storage
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
@@ -7472,7 +8263,7 @@ mod test {
         let api_url: Url = format!("http://localhost:{api_port}").parse().unwrap();
         // The API node is the peer the query node fetches leaves from.
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -7505,7 +8296,7 @@ mod test {
         network.peers[0].shut_down().await;
         network.peers.remove(0);
         let query_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
-        let db_opt = tmp_options(&storage[1]);
+        let db_opt = D::tmp_options(&storage[1]);
         let start_query_node = {
             let cfg = network.cfg.clone();
             let node_persistence = persistence[1].clone();
@@ -7544,10 +8335,9 @@ mod test {
         })
         .await
         .context("shut-down query node did not release its port")?;
-        let db =
-            SqlStorage::connect(Config::try_from(&db_opt)?, StorageConnectionType::Query).await?;
-        let (_, head_at_shutdown) = state_heights(&db).await;
-        let local_tip = local_block_height(&db).await? - 1;
+        let db = D::connect(&db_opt, StorageConnectionType::Query).await?;
+        let (_, head_at_shutdown) = D::state_heights(&db).await?;
+        let local_tip = D::local_block_height(&db).await? - 1;
 
         let _restarted;
         let pruned = match pruned_when {
@@ -7563,10 +8353,8 @@ mod test {
                     .get::<LeafQueryData<SeqTypes>>(&format!("availability/leaf/{synced_tip}"))
                     .send()
                     .await?;
-                let mut tx = db.write().await?;
-                tx.insert_leaf(&synced_leaf).await?;
-                tx.commit().await?;
-                prune_data_to(&db, pruned).await?;
+                D::insert_leaf(&db, &synced_leaf).await?;
+                D::prune_data_to(&db, pruned).await?;
                 _restarted = start_query_node(vec![api_url.clone()]).await;
                 pruned
             },
@@ -7577,21 +8365,13 @@ mod test {
                 // for the leaf above its head while consensus moves the tip on.
                 let proxy_port =
                     reserve_tcp_port().expect("OS should have ephemeral ports available");
-                {
-                    let mut tx = db.write().await?;
-                    UpdateStateData::<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>::set_last_state_height(
-                        &mut tx,
-                        BEHIND as usize,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                }
-                delete_data_between(&db, BEHIND, head_at_shutdown).await?;
+                D::set_last_state_height(&db, BEHIND).await?;
+                D::delete_data_between(&db, BEHIND, head_at_shutdown).await?;
                 _restarted =
                     start_query_node(vec![format!("http://localhost:{proxy_port}").parse()?]).await;
                 let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
-                    if local_block_height(&db).await? > local_tip + GAP {
+                    if D::local_block_height(&db).await? > local_tip + GAP {
                         break;
                     }
                     ensure!(
@@ -7601,7 +8381,7 @@ mod test {
                     );
                     sleep(Duration::from_millis(200)).await;
                 }
-                let (_, head) = state_heights(&db).await;
+                let (_, head) = D::state_heights(&db).await?;
                 ensure!(
                     head == BEHIND,
                     "the loop moved to {head} without the leaf above {BEHIND}"
@@ -7610,7 +8390,7 @@ mod test {
                 // the tip as a real run leaves it, and let the peers through. The fetcher no
                 // longer asks them for heights at or below the stamp, so the loop has to.
                 let pruned = head_at_shutdown;
-                prune_data_to(&db, pruned).await?;
+                D::prune_data_to(&db, pruned).await?;
                 tokio::spawn(forward_tcp(proxy_port, api_port));
                 pruned
             },
@@ -7620,7 +8400,7 @@ mod test {
         // the local stream.
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
-            let (_, head) = state_heights(&db).await;
+            let (_, head) = D::state_heights(&db).await?;
             if head > pruned + GAP {
                 break;
             }
@@ -7634,11 +8414,7 @@ mod test {
 
         // The leaves the loop fetched from peers were not stored: the pruner would only delete
         // them again.
-        let mut tx = db.read().await?;
-        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM leaf2 WHERE height <= $1")
-            .bind(pruned as i64)
-            .fetch_one(tx.as_mut())
-            .await?;
+        let stored = D::count_leaves_up_to(&db, pruned).await?;
         ensure!(
             stored == 0,
             "{stored} leaves at or below the data pruned height {pruned} were stored"
@@ -7651,7 +8427,8 @@ mod test {
     /// chain from genesis. The loop gets past the next boundary only if the reward tree it fetched
     /// is whole. The snapshot has no fee accounts, and from V0.6 on no block reads one, so the node
     /// answers that the fee state is missing from the boundary on, and pruned below it. A
-    /// brand-new database, which the data pruner has not stamped yet, starts from a boundary too.
+    /// brand-new database, which the data pruner has not stamped yet, starts from a boundary too,
+    /// and marks the blocks below its first block as pruned, so it never fetches them.
     /// A node without a pruner, here one that pruned before and has turned pruning off, still
     /// replays from genesis, on leaves from peers up to the data pruned height.
     #[rstest]
@@ -7659,11 +8436,12 @@ mod test {
     #[case::fresh_database(EmptyStateStart::RecentBoundary, false)]
     #[case::genesis(EmptyStateStart::Genesis, true)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_state_loop_starts_on_pruned_data(
+    async fn test_state_loop_starts_on_pruned_data<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
         #[case] expected: EmptyStateStart,
         #[case] stamp_pruned_height: bool,
     ) -> anyhow::Result<()> {
-        let network = PrunedStartNetwork::start().await?;
+        let network = PrunedStartNetwork::<D>::start().await?;
         // Let the chain run an epoch past the data pruned height stamped below, so a recent
         // boundary lies above it.
         let stamp = 3 * PRUNED_START_EPOCH_HEIGHT + PRUNED_START_EPOCH_HEIGHT / 2;
@@ -7677,7 +8455,7 @@ mod test {
         // Unless the database is brand new, stamp a data pruned height on it, as if the data
         // pruner had run before the loop started.
         let pruned = if stamp_pruned_height {
-            prune_data_to(&db, stamp).await?;
+            D::prune_data_to(&db, stamp).await?;
             stamp
         } else {
             0
@@ -7689,15 +8467,43 @@ mod test {
             .send()
             .await?
             - 1;
+        // The node reads the L1-finalized height when its state starts, so set it first.
+        if expected == EmptyStateStart::RecentBoundary {
+            let header: Header = network
+                .api_client
+                .get(&format!(
+                    "availability/header/{PRUNED_START_L1_FINALIZED_HEIGHT}"
+                ))
+                .send()
+                .await?;
+            let contracts = network
+                .network
+                .contracts
+                .as_ref()
+                .context("the network deploys contracts")?;
+            network
+                .network
+                .cfg
+                .set_lc_contract_finalized_state(contracts, &header, &header)
+                .await?;
+        }
         let (_query_node, query_client) = network.start_query_node(db_opt).await;
 
         let deadline = Instant::now() + Duration::from_secs(180);
-        let start = wait_for_state_start(&db, deadline).await?;
-        let state_start = db.read().await?.load_state_start_height().await?;
+        let start = wait_for_state_start::<D>(&db, deadline).await?;
+        let state_start = D::state_start_height(&db).await?;
         check_state_start(expected, start, state_start, pruned, tip)?;
+        if expected == EmptyStateStart::RecentBoundary && !stamp_pruned_height {
+            let (first_pruned, first_block) = D::data_heights(&db).await?;
+            ensure!(
+                first_pruned.is_some() && first_pruned == first_block.map(|height| height - 1),
+                "a fresh pruned database marked {first_pruned:?} as pruned, but its first block \
+                 is {first_block:?}"
+            );
+        }
         let past = start.max(pruned) + PRUNED_START_EPOCH_HEIGHT;
-        wait_for_state_head_above(&db, past, start, deadline).await?;
-        let lowest = lowest_block_tree_node(&db).await?;
+        wait_for_state_head_above::<D>(&db, past, start, deadline).await?;
+        let lowest = D::lowest_block_tree_node(&db).await?;
         ensure!(
             lowest == start,
             "state below the start {start} was computed, from {lowest}"
@@ -7714,39 +8520,147 @@ mod test {
                 assert_same_response(&network.api_client, &query_client, &fee_state).await?;
             },
         }
+        if expected == EmptyStateStart::RecentBoundary {
+            check_reward_trees_below_start(&network.api_client, &query_client, start).await?;
+        }
         Ok(())
     }
 
     /// The epoch height of the network in [`test_state_loop_starts_on_pruned_data`].
     const PRUNED_START_EPOCH_HEIGHT: u64 = 10;
 
+    /// The HotShot height the L1 light client has finalized when the query node of
+    /// [`test_state_loop_starts_on_pruned_data`] starts from a boundary: in the second epoch, so
+    /// reward proofs go at the first boundary, which lies below the start, and more than 5 epochs
+    /// below it when the start is above 60.
+    const PRUNED_START_L1_FINALIZED_HEIGHT: u64 =
+        PRUNED_START_EPOCH_HEIGHT + PRUNED_START_EPOCH_HEIGHT / 2;
+
+    /// Check that a query node whose state started from the boundary `start` serves, through
+    /// `actual`, the reward trees it needs to store reward proofs for the L1-finalized height
+    /// [`PRUNED_START_L1_FINALIZED_HEIGHT`]: the same as node 0 (`expected`) serves at each
+    /// boundary from the finalized one up to `start`, and none below.
+    async fn check_reward_trees_below_start(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        start: u64,
+    ) -> anyhow::Result<()> {
+        let epoch = PRUNED_START_EPOCH_HEIGHT;
+        let proof_boundary = l1_finalized_proof_boundary(PRUNED_START_L1_FINALIZED_HEIGHT, epoch);
+        let context = || {
+            format!(
+                "L1-finalized height {PRUNED_START_L1_FINALIZED_HEIGHT}, its boundary \
+                 {proof_boundary}, state start {start}"
+            )
+        };
+        // The tree at `start` is the snapshot's, fetched from node 0, so the trees of the two
+        // nodes compare equal byte for byte.
+        check_same_reward_tree(expected, actual, start)
+            .await
+            .with_context(|| format!("setup: the snapshot's reward tree, {}", context()))?;
+        let needed = (proof_boundary..start)
+            .step_by(epoch as usize)
+            .collect::<Vec<_>>();
+        for &height in &needed {
+            check_same_reward_tree(expected, actual, height)
+                .await
+                .with_context(context)?;
+        }
+        for height in (epoch..proof_boundary).step_by(epoch as usize) {
+            check_no_reward_tree(actual, height)
+                .await
+                .with_context(context)?;
+        }
+        Ok(())
+    }
+
+    /// The boundary whose reward tree a node needs to store reward proofs when the L1 light client
+    /// has finalized `finalized`: the newest epoch boundary at or below it.
+    fn l1_finalized_proof_boundary(finalized: u64, epoch_height: u64) -> u64 {
+        if hotshot_types::utils::is_last_block(finalized, epoch_height) {
+            finalized
+        } else {
+            (epoch_from_block_number(finalized, epoch_height) - 1) * epoch_height
+        }
+    }
+
+    /// The route that serves a node's reward tree at `height` from its own storage.
+    fn reward_tree_path(height: u64) -> String {
+        espresso_api::routes::v1::reward_merkle_tree_v2(height)
+    }
+
+    /// Check that `actual` serves the same reward tree at `height` as `expected`, node 0.
+    async fn check_same_reward_tree(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let expected = expected
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .with_context(|| format!("setup: node 0 has no reward tree at {height}"))?;
+        match actual.get::<Vec<u8>>(&path).send().await {
+            Ok(actual) => ensure!(
+                actual == expected,
+                "the query node's reward tree at {height} differs from node 0's"
+            ),
+            Err(err) => bail!(
+                "the query node has no reward tree at {height}: {path} answered {}",
+                err.status
+            ),
+        }
+        Ok(())
+    }
+
+    /// Check that `client` has no reward tree at `height`.
+    async fn check_no_reward_tree(
+        client: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let answer = client
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|err| err.status);
+        ensure!(
+            answer == Err(StatusCode::NOT_FOUND),
+            "the query node has a reward tree at {height}, which it should not: {path} answered \
+             {answer:?}"
+        );
+        Ok(())
+    }
+
     /// The network of [`test_state_loop_starts_on_pruned_data`]. Node 0 is the API node, the only
     /// peer the query node fetches the snapshot, leaves and accounts from. Node 1 is shut down, to
     /// come back as the query node on its own database, with no query data.
-    struct PrunedStartNetwork {
-        network: TestNetwork<persistence::sql::postgres::Options, 5>,
-        storage: Vec<<SqlDataSource as TestableSequencerDataSource>::Storage>,
+    struct PrunedStartNetwork<D: TestableSqlDataSource> {
+        network: TestNetwork<D::Options, 5>,
+        storage: Vec<D::Storage>,
         /// Node 1's consensus persistence.
-        persistence: persistence::sql::postgres::Options,
+        persistence: D::Options,
         api_url: Url,
         api_client: Client<ClientErr, StaticVersion<0, 1>>,
         genesis_state: ValidatedState,
         fee_recipient: FeeAccount,
     }
 
-    impl PrunedStartNetwork {
+    impl<D: TestableSqlDataSource> PrunedStartNetwork<D> {
         async fn start() -> anyhow::Result<Self> {
-            let storage = join_all((0..5).map(|_| SqlDataSource::create_storage())).await;
+            let storage = join_all((0..5).map(|_| D::create_storage())).await;
             let persistence: [_; 5] = storage
                 .iter()
-                .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+                .map(D::persistence_options)
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
             let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
             let api_url: Url = format!("http://localhost:{api_port}").parse().unwrap();
             let config = TestNetworkConfigBuilder::with_num_nodes()
-                .api_config(SqlDataSource::options(
+                .api_config(D::options(
                     &storage[0],
                     Options::with_port(api_port).catchup(Default::default()),
                 ))
@@ -7791,10 +8705,10 @@ mod test {
         async fn query_database(
             &self,
             expected: EmptyStateStart,
-        ) -> anyhow::Result<(persistence::sql::Options, SqlStorage)> {
+        ) -> anyhow::Result<(persistence::sql::Options, D::SqlStorage)> {
             // When pruning is on, the pruner never runs within the test.
             const RETENTION: &str = "1000000s";
-            let mut db_opt = tmp_options(&self.storage[1]);
+            let mut db_opt = D::tmp_options(&self.storage[1]);
             db_opt.prune = expected == EmptyStateStart::RecentBoundary;
             db_opt.pruning = <persistence::sql::PruningOptions as clap::Parser>::parse_from([
                 "pruning",
@@ -7805,8 +8719,7 @@ mod test {
                 "--interval",
                 "3600s",
             ]);
-            let db = SqlStorage::connect(Config::try_from(&db_opt)?, StorageConnectionType::Query)
-                .await?;
+            let db = D::connect(&db_opt, StorageConnectionType::Query).await?;
             Ok((db_opt, db))
         }
 
@@ -7815,9 +8728,7 @@ mod test {
             &self,
             db_opt: persistence::sql::Options,
         ) -> (
-            SequencerContext<
-                <persistence::sql::postgres::Options as PersistenceOptions>::Persistence,
-            >,
+            SequencerContext<<D::Options as PersistenceOptions>::Persistence>,
             Client<ClientErr, StaticVersion<0, 1>>,
         ) {
             let query_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
@@ -7840,16 +8751,15 @@ mod test {
     /// Start node 1 of the network `cfg` as a query node on `db_opt`. It serves the API `api`, plus
     /// the query module. Its availability fetcher asks `availability_peers`, and its state catchup
     /// the API node at `api_url` alone.
-    async fn serve_query_node<const N: usize>(
+    async fn serve_query_node<const N: usize, P: PersistenceOptions>(
         cfg: TestConfig<N>,
         genesis_state: ValidatedState,
-        node_persistence: persistence::sql::postgres::Options,
+        node_persistence: P,
         db_opt: persistence::sql::Options,
         api: Options,
         availability_peers: Vec<Url>,
         api_url: Url,
-    ) -> SequencerContext<<persistence::sql::postgres::Options as PersistenceOptions>::Persistence>
-    {
+    ) -> SequencerContext<P::Persistence> {
         let opt = api.query_sql(
             Query {
                 peers: availability_peers,
@@ -7859,7 +8769,7 @@ mod test {
         );
         let state_peers = api_state_peers(&api_url);
         let query_node = opt
-            .serve(move |metrics, consumer, storage| {
+            .serve(move |metrics, consumer, storage, _| {
                 async move {
                     Ok(cfg
                         .init_node(
@@ -7896,12 +8806,15 @@ mod test {
 
     /// The height the state loop started from, once it has stored its first snapshot, which holds
     /// the lowest block tree nodes.
-    async fn wait_for_state_start(db: &SqlStorage, deadline: Instant) -> anyhow::Result<u64> {
-        while state_heights(db).await.1 == 0 {
+    async fn wait_for_state_start<D: TestableSqlDataSource>(
+        db: &D::SqlStorage,
+        deadline: Instant,
+    ) -> anyhow::Result<u64> {
+        while D::state_heights(db).await?.1 == 0 {
             ensure!(Instant::now() < deadline, "state loop did not start");
             sleep(Duration::from_millis(200)).await;
         }
-        lowest_block_tree_node(db).await
+        D::lowest_block_tree_node(db).await
     }
 
     /// Check that the state loop started where `expected` says, given the data pruned height and
@@ -7936,14 +8849,14 @@ mod test {
         Ok(())
     }
 
-    async fn wait_for_state_head_above(
-        db: &SqlStorage,
+    async fn wait_for_state_head_above<D: TestableSqlDataSource>(
+        db: &D::SqlStorage,
         past: u64,
         start: u64,
         deadline: Instant,
     ) -> anyhow::Result<()> {
         loop {
-            let (_, head) = state_heights(db).await;
+            let (_, head) = D::state_heights(db).await?;
             if head > past {
                 return Ok(());
             }
@@ -7988,17 +8901,6 @@ mod test {
         Ok(())
     }
 
-    /// The lowest height with a block tree node, which is the first snapshot the state loop stored.
-    async fn lowest_block_tree_node(db: &SqlStorage) -> anyhow::Result<u64> {
-        let mut tx = db.read().await?;
-        let lowest: Option<i64> = sqlx::query_scalar("SELECT min(created) FROM block_merkle_tree")
-            .fetch_one(tx.as_mut())
-            .await?;
-        lowest
-            .map(|height| height as u64)
-            .context("no block tree nodes")
-    }
-
     /// Forward connections on `port` to `target`, so a peer's URL is dead until this runs and
     /// reachable from then on.
     async fn forward_tcp(port: u16, target: u16) {
@@ -8012,70 +8914,10 @@ mod test {
         }
     }
 
-    /// The number of blocks in the node's own availability storage.
-    async fn local_block_height(db: &SqlStorage) -> anyhow::Result<u64> {
-        let mut tx = db.read().await?;
-        Ok(NodeStorage::<SeqTypes>::block_height(&mut tx).await? as u64)
-    }
-
-    /// Prune consensus data to `pruned` as a pruner batch would: stamp the data cursor, id 1,
-    /// then delete what `delete_batch` deletes. The node may be writing new blocks meanwhile, so
-    /// a serialization conflict is retried.
-    async fn prune_data_to(db: &SqlStorage, pruned: u64) -> anyhow::Result<()> {
-        serializable_retry!(db, || async {
-            let mut tx = db.write().await?;
-            tx.upsert(
-                "pruned_height",
-                ["id", "last_height"],
-                ["id"],
-                [(1i32, pruned as i64)],
-            )
-            .await?;
-            for statement in [
-                "DELETE FROM transactions WHERE block_height <= $1",
-                "DELETE FROM leaf2 WHERE height <= $1",
-                "DELETE FROM header WHERE height <= $1",
-            ] {
-                sqlx::query(statement)
-                    .bind(pruned as i64)
-                    .execute(tx.as_mut())
-                    .await?;
-            }
-            tx.commit().await
-        })
-        .await
-    }
-
-    /// Delete consensus data above `from` up to and including `to` without moving the data
-    /// cursor, as if the node had never had it.
-    async fn delete_data_between(db: &SqlStorage, from: u64, to: u64) -> anyhow::Result<()> {
-        let mut tx = db.write().await?;
-        for statement in [
-            "DELETE FROM transactions WHERE block_height > $1 AND block_height <= $2",
-            "DELETE FROM leaf2 WHERE height > $1 AND height <= $2",
-            "DELETE FROM header WHERE height > $1 AND height <= $2",
-        ] {
-            sqlx::query(statement)
-                .bind(from as i64)
-                .bind(to as i64)
-                .execute(tx.as_mut())
-                .await?;
-        }
-        tx.commit().await
-    }
-
-    /// The state pruned height, then the state head. Read in that order: every move of the
-    /// cursor, up by a batch or down by the startup repair, lands below the head, and the head
-    /// only grows, so a head read after the cursor is always above it.
-    async fn state_heights(db: &SqlStorage) -> (Option<u64>, u64) {
-        let mut tx = db.read().await.unwrap();
-        let pruned = tx.load_state_pruned_height().await.unwrap();
-        let head = tx.get_last_state_height().await.unwrap() as u64;
-        (pruned, head)
-    }
-
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_state_reconstruction() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_state_reconstruction<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // This test verifies that a query node can successfully reconstruct its state
         // after being shut down from the database
         //
@@ -8102,13 +8944,10 @@ mod test {
         tracing::info!("API PORT = {api_port}");
         const NUM_NODES: usize = 5;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -8132,11 +8971,11 @@ mod test {
                 peers: vec![format!("http://localhost:{api_port}").parse().unwrap()],
                 ..Query::test()
             },
-            tmp_options(node_0_storage),
+            D::tmp_options(node_0_storage),
         );
         let node_0 = opt
             .clone()
-            .serve(|metrics, consumer, storage| {
+            .serve(|metrics, consumer, storage, _| {
                 let cfg = network.cfg.clone();
                 let node_0_persistence = node_0_persistence.clone();
                 let state = state.clone();
@@ -8245,18 +9084,16 @@ mod test {
         // separate loop writes after the block is indexed.
         wait_until_block_height(&client, "fee-state/block-height", from_height).await;
 
-        let ds = SqlStorage::connect(
-            Config::try_from(&*node_0_persistence).unwrap(),
+        let ds = D::connect(
+            &D::tmp_options(node_0_storage),
             StorageConnectionType::Sequencer,
         )
         .await
         .unwrap();
-        let mut tx = ds.read().await?;
 
-        let (state, leaf) =
-            reconstruct_state(&instance, &ds, &mut tx, from_height, to_view, &[], &[])
-                .await
-                .unwrap();
+        let (state, leaf) = D::reconstruct_state(&ds, &instance, from_height, to_view, &[], &[])
+            .await
+            .unwrap();
         assert_eq!(leaf.view_number(), to_view);
         assert!(
             state
@@ -8268,17 +9105,10 @@ mod test {
         );
 
         // Reconstruct fee state
-        let (state, leaf) = reconstruct_state(
-            &instance,
-            &ds,
-            &mut tx,
-            from_height,
-            to_view,
-            &fee_accounts,
-            &[],
-        )
-        .await
-        .unwrap();
+        let (state, leaf) =
+            D::reconstruct_state(&ds, &instance, from_height, to_view, &fee_accounts, &[])
+                .await
+                .unwrap();
 
         assert_eq!(leaf.view_number(), to_view);
         assert!(
@@ -8296,17 +9126,10 @@ mod test {
 
         // Reconstruct reward state
 
-        let (state, leaf) = reconstruct_state(
-            &instance,
-            &ds,
-            &mut tx,
-            from_height,
-            to_view,
-            &[],
-            &reward_accounts,
-        )
-        .await
-        .unwrap();
+        let (state, leaf) =
+            D::reconstruct_state(&ds, &instance, from_height, to_view, &[], &reward_accounts)
+                .await
+                .unwrap();
 
         for account in &reward_accounts {
             state
@@ -8327,10 +9150,9 @@ mod test {
         );
         // Reconstruct reward and fee state
 
-        let (state, leaf) = reconstruct_state(
-            &instance,
+        let (state, leaf) = D::reconstruct_state(
             &ds,
-            &mut tx,
+            &instance,
             from_height,
             to_view,
             &fee_accounts,
@@ -8364,8 +9186,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_block_reward_api() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_block_reward_api<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let epoch_height = 10;
 
         let network_config = TestConfigBuilder::default()
@@ -8376,13 +9200,10 @@ mod test {
 
         const NUM_NODES: usize = 1;
         // Initialize nodes.
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence.clone())
             .pos_hook(
@@ -8590,7 +9411,10 @@ mod test {
     #[case(None)]
     #[case(Some(1u64))]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_token_supply_api(#[case] chain_id: Option<u64>) -> anyhow::Result<()> {
+    async fn test_token_supply_api<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
+        #[case] chain_id: Option<u64>,
+    ) -> anyhow::Result<()> {
         use alloy::primitives::utils::parse_ether;
         use espresso_types::v0_3::ChainConfig;
 
@@ -8602,7 +9426,7 @@ mod test {
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
         const NUM_NODES: usize = 1;
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         // Use the real initial supply (3.59B tokens) so the unlock schedule
         // produces realistic locked/unlocked values in the supply calculations.
@@ -8610,10 +9434,7 @@ mod test {
         let initial_supply_wei = parse_ether("3590000000").unwrap();
 
         let mut builder = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence.clone())
             .initial_token_supply(initial_supply_tokens);
@@ -8690,8 +9511,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_scanning_token_contract_initialized_event() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_scanning_token_contract_initialized_event<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         use espresso_types::v0_3::ChainConfig;
 
         let blocks_per_epoch = 10;
@@ -8742,14 +9565,14 @@ mod test {
 
         let l1_url = network_config.l1_url().clone();
 
-        let storage = SqlDataSource::create_storage().await;
-        let mut opt = <SqlDataSource as TestableSequencerDataSource>::persistence_options(&storage);
+        let storage = D::create_storage().await;
+        let mut opt = <D as TestableSequencerDataSource>::persistence_options(&storage);
         let persistence = opt.create().await.unwrap();
 
         let l1_client = L1ClientOptions {
             stake_table_update_interval: Duration::from_secs(7),
             l1_retry_delay: Duration::from_millis(10),
-            l1_events_max_block_range: 10000,
+            l1_events_max_block_range: std::num::NonZeroU64::new(10000).unwrap(),
             ..Default::default()
         }
         .connect(vec![l1_url])
@@ -8818,18 +9641,18 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_tx_metadata() {
+    #[apply(sql_data_sources)]
+    async fn test_tx_metadata<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
         let url = format!("http://localhost:{port}").parse().unwrap();
         let client: Client<ClientErr, StaticVersion<0, 1>> = Client::new(url);
 
-        let storage = SqlDataSource::create_storage().await;
+        let storage = D::create_storage().await;
         let network_config = TestConfigBuilder::default().build();
         let config = TestNetworkConfigBuilder::default()
             .api_config(
-                SqlDataSource::options(&storage, Options::with_port(port))
+                D::options(&storage, Options::with_port(port))
                     .submit(Default::default())
                     .explorer(Default::default()),
             )
@@ -8906,8 +9729,8 @@ mod test {
 
     /// The v2 endpoints adapt the v1 handlers, so on one node both versions must report the same
     /// values, with v2's query parameters selecting what v1's path parameters do.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_v2_api_agrees_with_v1() {
+    #[apply(sql_data_sources)]
+    async fn test_v2_api_agrees_with_v1<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
         let url = format!("http://localhost:{port}").parse().unwrap();
@@ -8915,9 +9738,9 @@ mod test {
 
         // At 0.6 the query service gets decided payloads from the DA proposals in consensus
         // storage, and proactive fetching is off, so the nodes need real persistence.
-        let (storage, persistence) = node_storage::<SqlDataSource, 5>().await;
+        let (storage, persistence) = node_storage::<D, 5>().await;
         let network_config = TestConfigBuilder::default().build();
-        let mut ds_opts = tmp_options(&storage[0]);
+        let mut ds_opts = D::tmp_options(&storage[0]);
         ds_opts.disable_proactive_fetching = true;
         let config = TestNetworkConfigBuilder::default()
             .api_config(
@@ -10329,6 +11152,13 @@ mod test {
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{route} {body}");
         }
 
+        assert_v2_light_client_agrees_with_v1(
+            &client,
+            last_block,
+            u64::from(namespace_counts[1].0),
+        )
+        .await;
+
         let v1_config = client
             .get::<espresso_types::config::PublicNetworkConfig>("config/hotshot")
             .send()
@@ -10464,8 +11294,7 @@ mod test {
             .unwrap_err();
         assert_eq!(err.status, StatusCode::NOT_FOUND);
 
-        let v1_tables: Vec<crate::api::data_source::TableSize> =
-            client.get("database/table-sizes").send().await.unwrap();
+        let v1_tables: Vec<TableSize> = client.get("database/table-sizes").send().await.unwrap();
         let v2_tables: espresso_api::proto::TableSizesResponse =
             client.get("v2/database/table-sizes").send().await.unwrap();
         // Names are stable; row counts and byte sizes are not, since the network keeps deciding
@@ -10509,11 +11338,9 @@ mod test {
         // Nothing in the repository runs a deferred migration yet, so without these rows both
         // versions report an empty list and agree vacuously.
         {
-            let cfg = Config::try_from(&tmp_options(&storage[0])).unwrap();
-            let db = SqlStorage::connect(cfg, StorageConnectionType::Query)
+            let db = D::connect(&D::tmp_options(&storage[0]), StorageConnectionType::Query)
                 .await
                 .unwrap();
-            let mut tx = db.write().await.unwrap();
             for (name, started_at, completed_at, last_offset) in [
                 (
                     "backfill_done",
@@ -10528,21 +11355,14 @@ mod test {
                         .unwrap()
                         .with_timezone(&chrono::Utc)
                 };
-                sqlx::query(
-                    "INSERT INTO deferred_migrations (name, started_at, completed_at, last_offset)
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(name)
-                .bind(parse(started_at))
-                .bind(completed_at.map(parse))
-                .bind(last_offset)
-                .execute(tx.as_mut())
-                .await
-                .unwrap();
+                let migration = DeferredMigration {
+                    name,
+                    started_at: parse(started_at),
+                    completed_at: completed_at.map(parse),
+                    last_offset,
+                };
+                D::insert_deferred_migration(&db, migration).await.unwrap();
             }
-            hotshot_query_service::data_source::Transaction::commit(tx)
-                .await
-                .unwrap();
         }
 
         // As raw JSON, so the timestamp strings are compared as v1 actually serves them.
@@ -10899,18 +11719,23 @@ mod test {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_selector}");
         }
 
-        // No state certificate or cert2 exists for an epoch or height the network never reaches,
-        // and a block this network built has no bad encoding to prove. These only show both
-        // versions refusing alike. The conversions are covered by the reference-vector tests.
+        for route in [
+            "availability/state-cert/1000000",
+            "v2/availability/state-cert?epoch=1000000",
+            "availability/state-cert-v2/1000000",
+            "v2/availability/state-cert-v2?epoch=1000000",
+        ] {
+            assert_eq!(
+                error_status(client, route).await,
+                StatusCode::NOT_FOUND,
+                "{route}"
+            );
+        }
+
+        // No cert2 exists for a height the network never reaches, and a block this network built
+        // has no bad encoding to prove. These only show both versions refusing alike. The
+        // conversions are covered by the reference-vector tests.
         for (v1, v2) in [
-            (
-                "availability/state-cert/1000000".to_string(),
-                "v2/availability/state-cert?epoch=1000000".to_string(),
-            ),
-            (
-                "availability/state-cert-v2/1000000".to_string(),
-                "v2/availability/state-cert-v2?epoch=1000000".to_string(),
-            ),
             (
                 format!("availability/incorrect-encoding-proof/{last_block}/102"),
                 format!(
@@ -11386,10 +12211,250 @@ mod test {
         }
     }
 
+    /// Asks both versions for each light-client proof of the block at `height`, where `namespace`
+    /// has transactions, and holds every v2 response to the v1 proof re-encoded.
+    async fn assert_v2_light_client_agrees_with_v1(
+        client: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+        namespace: u64,
+    ) {
+        use espresso_api::proto;
+
+        let payloads_to_proto = |proofs: &[PayloadProof]| {
+            proofs
+                .iter()
+                .map(|proof| proto::LightClientPayloadProofResponse::try_from(proof).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let v1_leaf: LeafProof = client
+            .get(&format!("light-client/leaf/{height}"))
+            .send()
+            .await
+            .unwrap();
+        let v2_leaf: proto::LightClientLeafProofResponse = client
+            .get(&format!("v2/light-client/leaf?height={height}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v2_leaf, (&v1_leaf).into());
+
+        let root = height + 1;
+        let v1_assumed: LeafProof = client
+            .get(&format!("light-client/leaf/{height}/{root}"))
+            .send()
+            .await
+            .unwrap();
+        let v2_assumed: proto::LightClientLeafProofResponse = client
+            .get(&format!(
+                "v2/light-client/leaf?height={height}&finalized={root}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v2_assumed, (&v1_assumed).into());
+
+        let v1_header: HeaderProof = client
+            .get(&format!("light-client/header/{root}/{height}"))
+            .send()
+            .await
+            .unwrap();
+        let v2_header: proto::LightClientHeaderProofResponse = client
+            .get(&format!(
+                "v2/light-client/header?root={root}&height={height}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            v2_header,
+            proto::LightClientHeaderProofResponse {
+                header: Some(v1_header.header().into()),
+                proof: Some(v1_header.proof().into()),
+            }
+        );
+
+        let v1_payload: PayloadProof = client
+            .get(&format!("light-client/payload/{height}"))
+            .send()
+            .await
+            .unwrap();
+        let v2_payload: proto::LightClientPayloadProofResponse = client
+            .get(&format!("v2/light-client/payload?height={height}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v2_payload, (&v1_payload).try_into().unwrap());
+
+        let v1_payloads: Vec<PayloadProof> = client
+            .get(&format!("light-client/payload/{height}/{root}"))
+            .send()
+            .await
+            .unwrap();
+        let v2_payloads: proto::LightClientPayloadProofRangeResponse = client
+            .get(&format!(
+                "v2/light-client/payload-range?from={height}&until={root}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v2_payloads.proofs, payloads_to_proto(&v1_payloads));
+
+        let v1_batch: Vec<PayloadProof> = client
+            .post("light-client/payload/ranges")
+            .body_json(&std::iter::once(height..root).collect::<Vec<_>>())
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let v2_batch: proto::LightClientPayloadProofRangeResponse = client
+            .post("v2/light-client/payload-ranges")
+            .body_json(&proto::GetLightClientPayloadProofRangesRequest {
+                ranges: vec![proto::HeightRange {
+                    from: Some(height),
+                    until: Some(root),
+                }],
+            })
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v2_batch.proofs, payloads_to_proto(&v1_batch));
+
+        let absent = 999;
+        for ns in [namespace, absent] {
+            let v1_ns: NamespaceProof = client
+                .get(&format!("light-client/namespace/{height}/{ns}"))
+                .send()
+                .await
+                .unwrap();
+            let v2_ns: proto::LightClientNamespaceProofResponse = client
+                .get(&format!(
+                    "v2/light-client/namespace?height={height}&namespace={ns}"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(v1_ns.contents().is_some(), ns == namespace, "{ns}");
+            assert_eq!(v2_ns, (&v1_ns).try_into().unwrap(), "{ns}");
+        }
+
+        let v1_range: Vec<NamespaceProof> = client
+            .get(&format!(
+                "light-client/namespace/{height}/{root}/{namespace}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let v2_range: proto::LightClientNamespaceProofRangeResponse = client
+            .get(&format!(
+                "v2/light-client/namespace-range?from={height}&until={root}&namespace={namespace}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            v2_range.proofs,
+            v1_range
+                .iter()
+                .map(|proof| proto::LightClientNamespaceProofResponse::try_from(proof).unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        let encoded = tagged_base64::TaggedBase64::new(
+            ::light_client::client::NAMESPACES_PARAM_TAG,
+            &serde_json::to_vec(&[namespace, absent]).unwrap(),
+        )
+        .unwrap();
+        let v1_blocks: Vec<std::collections::HashMap<u64, NamespaceProof>> = client
+            .get(&format!(
+                "light-client/namespaces/{height}/{root}/{encoded}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let v2_blocks: proto::LightClientNamespacesProofRangeResponse = client
+            .post("v2/light-client/namespaces-range")
+            .body_json(&proto::GetLightClientNamespacesProofRangeRequest {
+                from: Some(height),
+                until: Some(root),
+                namespaces: Vec::from([namespace, absent]),
+            })
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            v2_blocks.blocks,
+            v1_blocks
+                .iter()
+                .map(|block| proto::LightClientNamespacesProof {
+                    proofs: block
+                        .iter()
+                        .filter_map(|(ns, proof)| {
+                            Some((*ns, proof.contents()?.try_into().unwrap()))
+                        })
+                        .collect(),
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        for query in [
+            format!("light-client/namespace/{}/{namespace}", u64::MAX),
+            format!(
+                "v2/light-client/namespace?height={}&namespace={namespace}",
+                u64::MAX
+            ),
+        ] {
+            let err = client
+                .get::<serde_json::Value>(&query)
+                .send()
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::NOT_FOUND, "{query}");
+        }
+
+        for query in [
+            "v2/light-client/leaf".to_owned(),
+            format!("v2/light-client/leaf?height={height}&block_hash=BLOCK~AA"),
+            format!("v2/light-client/header?height={height}"),
+            format!("v2/light-client/header?root={root}"),
+            "v2/light-client/stake-table".to_owned(),
+            format!("v2/light-client/namespace?height={height}"),
+            format!("v2/light-client/payload-range?from={height}"),
+            format!("v2/light-client/payload-range?from={root}&until={height}"),
+            format!("v2/light-client/namespace?height={height}&namespace=4294967296"),
+        ] {
+            let err = client
+                .get::<serde_json::Value>(&query)
+                .send()
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{query}");
+        }
+
+        for namespaces in [(0..=100).collect::<Vec<u64>>(), vec![1 << 32]] {
+            let err = client
+                .post::<serde_json::Value>("v2/light-client/namespaces-range")
+                .body_json(
+                    &espresso_api::proto::GetLightClientNamespacesProofRangeRequest {
+                        from: Some(height),
+                        until: Some(root),
+                        namespaces,
+                    },
+                )
+                .unwrap()
+                .send()
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+    }
+
     use rand::thread_rng;
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_aggregator_namespace_endpoints() {
+    #[apply(sql_data_sources)]
+    async fn test_aggregator_namespace_endpoints<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         let mut rng = thread_rng();
 
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
@@ -11401,11 +12466,11 @@ mod test {
         let options = Options::with_port(port).submit(Default::default());
         const NUM_NODES: usize = 2;
         // Initialize storage for each node
-        let storage = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let storage = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
 
         let persistence_options: [_; NUM_NODES] = storage
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
@@ -11413,7 +12478,7 @@ mod test {
         let network_config = TestConfigBuilder::default().build();
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(&storage[0], options))
+            .api_config(D::options(&storage[0], options))
             .network_config(network_config)
             .persistences(persistence_options.clone())
             .build();
@@ -11585,8 +12650,8 @@ mod test {
         );
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_stream_transactions_endpoint() {
+    #[apply(sql_data_sources)]
+    async fn test_stream_transactions_endpoint<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         // This test submits transactions to a sequencer for multiple namespaces,
         // waits for them to be decided, and then verifies that:
         // 1. All transactions appear in the transaction stream.
@@ -11603,11 +12668,11 @@ mod test {
         let options = Options::with_port(port).submit(Default::default());
         const NUM_NODES: usize = 2;
         // Initialize storage for each node
-        let storage = join_all((0..NUM_NODES).map(|_| SqlDataSource::create_storage())).await;
+        let storage = join_all((0..NUM_NODES).map(|_| D::create_storage())).await;
 
         let persistence_options: [_; NUM_NODES] = storage
             .iter()
-            .map(<SqlDataSource as TestableSequencerDataSource>::persistence_options)
+            .map(<D as TestableSequencerDataSource>::persistence_options)
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
@@ -11615,7 +12680,7 @@ mod test {
         let network_config = TestConfigBuilder::default().build();
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(&storage[0], options))
+            .api_config(D::options(&storage[0], options))
             .network_config(network_config)
             .persistences(persistence_options.clone())
             .build();
@@ -11711,12 +12776,14 @@ mod test {
     #[case::v3("v3", false)]
     #[case::v4("v4", true)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_reward_tree_updates(
+    async fn test_legacy_reward_tree_updates<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
+
         #[case] chain: &str,
         #[case] fills_v2: bool,
     ) -> anyhow::Result<()> {
         let chain = LegacyChain::load(chain)?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let client = &replay.client;
         let tip = chain.tip();
 
@@ -11764,8 +12831,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_only_v2_reward_tree_updates() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_only_v2_reward_tree_updates<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // Rewards accrue in the v2 reward Merkle tree, and the v1 tree stays empty.
         const EPOCH_HEIGHT: u64 = 10;
 
@@ -11778,10 +12847,10 @@ mod test {
         tracing::info!("API PORT = {api_port}");
         const NUM_NODES: usize = 5;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -11807,8 +12876,8 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    pub(crate) async fn test_state_cert_query() {
+    #[apply(sql_data_sources)]
+    pub(crate) async fn test_state_cert_query<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const TEST_EPOCH_HEIGHT: u64 = 10;
         const TEST_EPOCHS: u64 = 5;
 
@@ -11821,10 +12890,10 @@ mod test {
         tracing::info!("API PORT = {api_port}");
         const NUM_NODES: usize = 2;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -11866,6 +12935,28 @@ mod test {
         client.connect(Some(Duration::from_secs(10))).await;
 
         assert_state_certs(&client, 3..=TEST_EPOCHS, TEST_EPOCH_HEIGHT).await;
+
+        // The root gate runs only after a storage miss, so a stored cert is served whatever
+        // this node has decided.
+        const UNDECIDED_EPOCH: u64 = 1_000_000;
+        let persistence = network.server.persistence();
+        let cert = persistence
+            .get_state_cert_by_epoch(TEST_EPOCHS)
+            .await
+            .unwrap()
+            .expect("the query above stored this cert");
+        persistence
+            .insert_state_cert(UNDECIDED_EPOCH, cert.clone())
+            .await
+            .unwrap();
+        let served = client
+            .get::<StateCertQueryDataV2<SeqTypes>>(&format!(
+                "availability/state-cert-v2/{UNDECIDED_EPOCH}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(served.0, cert);
     }
 
     /// Light client provers and catching-up nodes still fetch the state certificates of
@@ -11874,9 +12965,12 @@ mod test {
     #[case::v3("v3")]
     #[case::v4("v4")]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_state_certs(#[case] chain: &str) -> anyhow::Result<()> {
+    async fn test_legacy_state_certs<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
+        #[case] chain: &str,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load(chain)?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let (last_epoch, _) = chain.state_certs.last().unwrap();
         assert_state_certs(&replay.client, 3..=*last_epoch, chain.epoch_height()).await;
 
@@ -11950,8 +13044,8 @@ mod test {
     /// to catch up. This test starts a 5-node network with epoch height 10, waits for 3 epochs to
     /// pass, then removes and restarts node 0 with a fresh storage. The
     /// restarted node catches up for the missing state certificates.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    pub(crate) async fn test_state_cert_catchup() {
+    #[apply(sql_data_sources)]
+    pub(crate) async fn test_state_cert_catchup<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const EPOCH_HEIGHT: u64 = 10;
 
         let network_config = TestConfigBuilder::default()
@@ -11963,13 +13057,10 @@ mod test {
         tracing::info!("API PORT = {api_port}");
         const NUM_NODES: usize = 5;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -11988,10 +13079,8 @@ mod test {
         // port before the replacement node binds the same address.
         network.peers.remove(0).shut_down().await;
 
-        let new_storage: hotshot_query_service::data_source::sql::postgres::testing::TmpDb =
-            SqlDataSource::create_storage().await;
-        let new_persistence: persistence::sql::postgres::Options =
-            <SqlDataSource as TestableSequencerDataSource>::persistence_options(&new_storage);
+        let new_storage = D::create_storage().await;
+        let new_persistence = <D as TestableSequencerDataSource>::persistence_options(&new_storage);
 
         let node_0_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         tracing::info!("node_0_port {node_0_port}");
@@ -12000,11 +13089,11 @@ mod test {
                 peers: vec![format!("http://localhost:{api_port}").parse().unwrap()],
                 ..Query::test()
             },
-            tmp_options(&new_storage),
+            D::tmp_options(&new_storage),
         );
         let node_0 = opt
             .clone()
-            .serve(|metrics, consumer, storage| {
+            .serve(|metrics, consumer, storage, _| {
                 let cfg = network.cfg.clone();
                 let new_persistence = new_persistence.clone();
                 let state = state.clone();
@@ -12055,8 +13144,10 @@ mod test {
         }
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_integration_commission_updates() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_integration_commission_updates<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const NUM_NODES: usize = 3;
         const EPOCH_HEIGHT: u64 = 10;
 
@@ -12065,7 +13156,7 @@ mod test {
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
         // Initialize storage for nodes
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         // Configure test network with epochs
         let network_config = TestConfigBuilder::default()
@@ -12075,10 +13166,7 @@ mod test {
         // At 0.6 only validators with a registered x25519 key and p2p address are eligible, and
         // only the V3 contract registers them.
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence.clone())
             .pos_hook(
@@ -12199,26 +13287,27 @@ mod test {
 
     /// Call `updateNetworkConfig` on one validator and verify the indexer surfaces the new x25519
     /// key and p2p address in the validator map.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_integration_update_fast_finality_network_config() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_integration_update_fast_finality_network_config<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         // Peers switch to a validator's new key and address as soon as the update lands, and none
         // can reach the updated one at its made-up address, so the others must keep a quorum.
+        // The updated validator is cut off from then on, so it is the last node: the test reads
+        // the API of node 0 and the events of node 1.
         const NUM_NODES: usize = 4;
         const EPOCH_HEIGHT: u64 = 10;
 
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let network_config = TestConfigBuilder::default()
             .epoch_height(EPOCH_HEIGHT)
             .build();
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config.clone())
             .persistences(persistence.clone())
             .pos_hook(
@@ -12237,7 +13326,7 @@ mod test {
         let (validator, validator_provider) = network_config
             .validator_providers()
             .into_iter()
-            .next()
+            .next_back()
             .unwrap();
         let x25519_key = x25519::Keypair::generate().unwrap().public_key();
         let p2p_addr: NetAddr = "127.0.0.1:9000".parse().unwrap();
@@ -12271,14 +13360,16 @@ mod test {
 
     /// Mainnet's validators set their x25519 keys and p2p addresses with the V3 stake table
     /// contract, after epochs run on V1 and V2.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_network_config_update() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_legacy_network_config_update<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load("v4")?;
         let update = chain
             .network_config_update
             .clone()
             .context("the v4 recording registered a network config")?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let last_epoch = chain.last_epoch();
         let validators = |epoch: u64| {
             let client = replay.client.clone();
@@ -12526,8 +13617,11 @@ mod test {
         Ok(())
     }
 
+    #[rstest]
+    #[case::postgres(PhantomData::<Postgres>)]
+    #[case::sqlite(PhantomData::<Sqlite>)]
     #[test_log::test]
-    fn test_reward_proof_endpoint() {
+    fn test_reward_proof_endpoint<D: TestableSqlDataSource>(#[case] _d: PhantomData<D>) {
         let test = async move {
             const EPOCH_HEIGHT: u64 = 10;
             const NUM_NODES: usize = 5;
@@ -12539,7 +13633,7 @@ mod test {
             let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
             println!("API PORT = {api_port}");
 
-            let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+            let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
             let api_opts = Options::with_port(api_port)
                 .catchup(Default::default())
@@ -12547,7 +13641,7 @@ mod test {
                 .explorer(Default::default());
 
             let config = TestNetworkConfigBuilder::with_num_nodes()
-                .api_config(SqlDataSource::options(&storage[0], api_opts))
+                .api_config(D::options(&storage[0], api_opts))
                 .network_config(network_config.clone())
                 .persistences(persistence.clone())
                 .build();
@@ -13537,8 +14631,10 @@ mod test {
             .unwrap()
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_all_validators_endpoint() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_all_validators_endpoint<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 20;
 
         let network_config = TestConfigBuilder::default()
@@ -13549,13 +14645,10 @@ mod test {
 
         const NUM_NODES: usize = 5;
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(api_port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(api_port)))
             .network_config(network_config)
             .persistences(persistence.clone())
             .build();
@@ -13565,7 +14658,7 @@ mod test {
             Client::new(format!("http://localhost:{api_port}").parse().unwrap());
 
         let err = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/1001")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/1001")
             .header("Accept", "application/json")
             .send()
             .await
@@ -13583,14 +14676,14 @@ mod test {
         // Verify that there are no validators for epoch # 1 and epoch # 2
         {
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/100")
                 .send()
                 .await
                 .unwrap()
                 .is_empty();
 
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/2/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/2/0/100")
                 .send()
                 .await
                 .unwrap()
@@ -13599,7 +14692,7 @@ mod test {
 
         // Get the epoch # 3 validators
         let validators = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/3/0/100")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/3/0/100")
             .send()
             .await
             .expect("validators");
@@ -13609,8 +14702,10 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_reward_accounts_catchup_endpoint() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_reward_accounts_catchup_endpoint<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 3;
 
@@ -13621,10 +14716,10 @@ mod test {
         let api_port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         println!("API PORT = {api_port}");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
+            .api_config(D::options(
                 &storage[0],
                 Options::with_port(api_port).catchup(Default::default()),
             ))
@@ -13690,8 +14785,8 @@ mod test {
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_namespace_query_compat() {
+    #[apply(sql_data_sources)]
+    async fn test_namespace_query_compat<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         // Number of nodes running in the test network.
         const NUM_NODES: usize = 5;
 
@@ -13700,14 +14795,11 @@ mod test {
 
         // At 0.6 the query service gets decided payloads and VID from the DA proposals and VID
         // shares in consensus storage, so the nodes need real persistence.
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let test_config = TestConfigBuilder::default().build();
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .persistences(persistence)
             .catchups(std::array::from_fn(|_| {
                 StatePeers::<SequencerApiVersion>::from_urls(
@@ -13820,9 +14912,12 @@ mod test {
     #[case::v4("v4")]
     #[case::v5("v5")]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_namespace_proofs(#[case] chain: &str) -> anyhow::Result<()> {
+    async fn test_legacy_namespace_proofs<D: TestableSqlDataSource>(
+        #[values(PhantomData::<Postgres>, PhantomData::<Sqlite>)] _d: PhantomData<D>,
+        #[case] chain: &str,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load(chain)?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let versions = chain.blocks[1..]
             .iter()
             .map(|block| block.leaf.header().version())
@@ -14017,8 +15112,8 @@ mod test {
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_light_client_completeness() {
+    #[apply(sql_data_sources)]
+    async fn test_light_client_completeness<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         // Run through two epoch changes, then check that we are able to get a correct light client
         // proof for every finalized leaf.
 
@@ -14036,13 +15131,10 @@ mod test {
             .builder_timeout(Duration::from_millis(250))
             .build();
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .persistences(persistence.clone())
             .catchups(std::array::from_fn(|_| {
                 StatePeers::<SequencerApiVersion>::from_urls(
@@ -14151,10 +15243,12 @@ mod test {
 
     /// Light clients still prove mainnet's leaves from before its 0.3 upgrade, across it and across
     /// the first epoch on the stake table, all produced by legacy consensus.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_legacy_light_client_completeness() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_legacy_light_client_completeness<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         let chain = LegacyChain::load("v2-v3")?;
-        let replay = chain.replay().await?;
+        let replay = chain.replay::<D>().await?;
         let epoch_height = chain.epoch_height();
         let leaves: Vec<_> = chain.blocks.iter().map(|b| b.leaf.clone()).collect();
         let blocks: Vec<_> = chain.blocks.iter().map(|b| b.block.clone()).collect();
@@ -14193,8 +15287,10 @@ mod test {
     }
 
     /// Test that `fetch_leaf` returns a leaf with exactly the requested block height.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_fetch_leaf_returns_exact_height() -> anyhow::Result<()> {
+    #[apply(sql_data_sources)]
+    async fn test_fetch_leaf_returns_exact_height<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
         const EPOCH_HEIGHT: u64 = 10;
         const NUM_NODES: usize = 5;
         const TARGET_HEIGHT: u64 = EPOCH_HEIGHT * 3 + 2;
@@ -14205,7 +15301,7 @@ mod test {
 
         let port = reserve_tcp_port().expect("No ports free for query service");
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let catchup_peers = std::array::from_fn(|_| {
             StatePeers::<StaticVersion<0, 1>>::from_urls(
@@ -14217,10 +15313,7 @@ mod test {
         });
 
         let config = TestNetworkConfigBuilder::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .network_config(network_config)
             .persistences(persistence)
             .catchups(catchup_peers)
@@ -14256,8 +15349,8 @@ mod test {
 
     /// Start a network at V5 from genesis, restart ALL nodes just before an epoch transition block
     /// (`boundary - 3`), and confirm the chain keeps producing blocks afterward.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_v5_restart_before_epoch_boundary() {
+    #[apply(sql_data_sources)]
+    async fn test_v5_restart_before_epoch_boundary<D: TestableSqlDataSource>(_d: PhantomData<D>) {
         const NUM_NODES: usize = 3;
         const EPOCH_HEIGHT: u64 = 10;
         // Rewards start in epoch 4. Restart 3 blocks before the boundary that closes epoch 4, so
@@ -14279,13 +15372,10 @@ mod test {
             .next_view_timeout(Duration::from_secs(10))
             .build();
 
-        let (storage, persistence) = node_storage::<SqlDataSource, NUM_NODES>().await;
+        let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
 
         let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port)))
             .persistences(persistence.clone())
             .network_config(network_config)
             .build();
@@ -14339,10 +15429,7 @@ mod test {
         // Rebuild reusing the same persistence so nodes resume from stored state.
         let port2 = reserve_tcp_port().expect("OS should have ephemeral ports available");
         let config2 = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
-            .api_config(SqlDataSource::options(
-                &storage[0],
-                Options::with_port(port2),
-            ))
+            .api_config(D::options(&storage[0], Options::with_port(port2)))
             .persistences(persistence)
             .network_config(saved_cfg)
             .states(genesis_states)
@@ -14371,6 +15458,158 @@ mod test {
                          the epoch boundary (target height was {target_height})."
                     );
                 }
+            }
+        }
+    }
+
+    /// The L1 light client lags behind the stored tree, with its finalized height inside an epoch
+    /// (the decaf incident of 2026-11-17). Claims at that height read the tree at the epoch
+    /// boundary below it, so GC must keep that tree.
+    #[rstest]
+    #[case::decaf_incident(23_715_000, 23_699_812, 3000, 23_697_000)]
+    #[case::finalized_one_past_boundary(23_715_000, 23_697_001, 3000, 23_697_000)]
+    #[case::finalized_one_below_boundary(23_715_000, 23_699_999, 3000, 23_697_000)]
+    #[case::finalized_past_first_boundary(200, 11, 10, 10)]
+    #[case::water_devnet_lag(1_554_000, 1_537_500, 3000, 1_536_000)]
+    #[case::mainnet_lag_five_epochs(31_920_000, 31_700_000, 40_000, 31_680_000)]
+    #[case::mainnet_lag_many_epochs(32_400_000, 31_700_000, 40_000, 31_680_000)]
+    fn reward_tree_gc_height_keeps_claim_boundary_of_lagging_light_client(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}: claims read the tree at {expected}"
+        );
+    }
+
+    /// Reward trees only at epoch boundaries, in cases without the claim bug: GC keeps the five
+    /// newest boundary trees and the boundary tree claims read, and deletes all trees below both.
+    #[rstest]
+    #[case::decaf_one_epoch_earlier(23_712_000, 23_699_812, 3000, 23_697_000)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_700_000)]
+    #[case::light_client_at_tip(23_715_000, 23_715_000, 3000, 23_700_000)]
+    #[case::finalized_at_boundary_large_lag(23_715_000, 23_697_000, 3000, 23_697_000)]
+    #[case::finalized_at_first_boundary(23_715_000, 3000, 3000, 3000)]
+    #[case::state_loop_behind_light_client(23_715_000, 23_800_000, 3000, 23_700_000)]
+    #[case::mainnet_light_client_current(31_920_000, 31_910_000, 40_000, 31_720_000)]
+    #[case::first_epoch_past_retention(18_000, 17_000, 3000, 3000)]
+    #[case::early_chain_fifth_epoch(15_000, 14_500, 3000, 0)]
+    #[case::early_chain_second_epoch(4_000, 3_500, 3000, 0)]
+    #[case::genesis(0, 0, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    // No claims in the first epoch: GC keeps everything from the finalized height up.
+    #[case::finalized_in_first_epoch(23_715_000, 2_999, 3000, 2_999)]
+    #[case::epoch_height_one_lag(100, 50, 1, 50)]
+    #[case::epoch_height_one_current(100, 99, 1, 95)]
+    fn reward_tree_gc_height_epoch_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}"
+        );
+    }
+
+    /// A reward tree at every block (V4), where claims read the tree at the finalized height
+    /// itself: GC keeps the current epoch and the finalized height. The epoch boundary rule must
+    /// not apply, as it would keep up to a whole epoch of extra trees.
+    #[rstest]
+    #[case::large_lag(23_715_000, 23_699_812, 3000, 23_699_812)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_712_000)]
+    #[case::height_inside_epoch(23_713_000, 23_712_500, 3000, 23_712_000)]
+    #[case::mainnet_lag(31_920_000, 31_700_000, 40_000, 31_700_000)]
+    #[case::first_epoch(2_000, 1_500, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    fn reward_tree_gc_height_per_block_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(
+                height,
+                finalized,
+                epoch_height,
+                DRB_AND_HEADER_UPGRADE_VERSION
+            ),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height {epoch_height}"
+        );
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[rstest]
+    #[case::epoch_reward(EPOCH_REWARD_VERSION)]
+    #[case::new_protocol(NEW_PROTOCOL_VERSION)]
+    #[case::max_supported(MAX_SUPPORTED_VERSION)]
+    fn reward_tree_gc_height_sweep_epoch_reward_trees(#[case] version: Version) {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let five_newest_boundaries =
+                epoch_from_block_number(height, epoch_height).saturating_sub(5) * epoch_height;
+            for finalized in 0..=height {
+                let gc_height = reward_tree_gc_height(height, finalized, epoch_height, version);
+                // The tree the claims path reads.
+                let claim_boundary = reward_proof_boundary(finalized, epoch_height);
+                let context = format!(
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}, version {version}"
+                );
+                if let Some(boundary) = claim_boundary {
+                    assert!(
+                        gc_height <= boundary,
+                        "{context}: GC height {gc_height} deletes the tree at {boundary} that \
+                         claims read"
+                    );
+                }
+                assert!(
+                    gc_height <= five_newest_boundaries,
+                    "{context}: GC height {gc_height} deletes one of the five newest boundary \
+                     trees, which start at {five_newest_boundaries}"
+                );
+                assert_eq!(
+                    gc_height,
+                    five_newest_boundaries.min(claim_boundary.unwrap_or(finalized)),
+                    "{context}: GC keeps more than it must"
+                );
+            }
+        }
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[test]
+    fn reward_tree_gc_height_sweep_per_block_reward_trees() {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let current_epoch_start =
+                epoch_from_block_number(height, epoch_height).saturating_sub(1) * epoch_height;
+            for finalized in 0..=height {
+                assert_eq!(
+                    reward_tree_gc_height(
+                        height,
+                        finalized,
+                        epoch_height,
+                        DRB_AND_HEADER_UPGRADE_VERSION
+                    ),
+                    current_epoch_start.min(finalized),
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}"
+                );
             }
         }
     }

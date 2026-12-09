@@ -1,6 +1,6 @@
-use std::env;
+use std::{env, str::FromStr};
 
-use hotshot_types::{signature_key::BLSPubKey, utils::mnemonic};
+use hotshot_types::{consensus_pub_key::ConsensusPubKey, utils::mnemonic};
 
 pub fn main() {
     let args: Vec<String> = env::args().collect();
@@ -16,9 +16,8 @@ pub fn main() {
     println!("\nMnemonics:\n");
 
     for key in keys {
-        let mnemonic = mnemonic(
-            BLSPubKey::try_from(&tagged_base64::TaggedBase64::parse(&key).unwrap()).unwrap(),
-        );
+        // A key of either form hashes as its bare key, so a BLS key keeps the name logs give it.
+        let mnemonic = mnemonic(ConsensusPubKey::from_str(&key).unwrap());
 
         println!("{mnemonic}");
     }

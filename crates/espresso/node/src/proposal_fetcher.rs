@@ -7,24 +7,18 @@ use committable::Commitment;
 use derivative::Derivative;
 use espresso_types::{ValidatedState, parse_duration, v0::traits::SequencerPersistence};
 use futures::stream::StreamExt;
+use hotshot_metrics::{Counter, Gauge, Metrics};
 use hotshot_types::{
     data::{Leaf2, QuorumProposalWrapper, ViewNumber},
     message::Proposal,
     new_protocol::CoordinatorEvent,
-    traits::{
-        ValidatedState as _,
-        metrics::{Counter, Gauge, Metrics},
-    },
+    traits::ValidatedState as _,
 };
 use serde::Serialize;
 use tokio::time::{sleep, timeout};
 use tracing::Instrument;
 
-use crate::{
-    SeqTypes,
-    consensus_handle::ConsensusHandle,
-    context::{ConsensusNode, TaskList},
-};
+use crate::{SeqTypes, consensus_handle::ConsensusHandle, context::TaskList};
 
 #[derive(Clone, Copy, Debug, Parser, Serialize)]
 pub struct ProposalFetcherConfig {
@@ -54,7 +48,7 @@ impl ProposalFetcherConfig {
     pub(crate) fn spawn<P>(
         self,
         tasks: &mut TaskList,
-        consensus_handle: Arc<ConsensusHandle<SeqTypes, ConsensusNode<P>>>,
+        consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
         persistence: Arc<P>,
         metrics: &(impl Metrics + ?Sized),
     ) where
@@ -115,7 +109,7 @@ where
 {
     sender: Sender<Request>,
     #[derivative(Debug = "ignore")]
-    consensus_handle: Arc<ConsensusHandle<SeqTypes, ConsensusNode<P>>>,
+    consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
     #[derivative(Debug = "ignore")]
     persistence: Arc<P>,
     cfg: ProposalFetcherConfig,

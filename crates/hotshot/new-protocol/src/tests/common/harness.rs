@@ -3,20 +3,27 @@ use std::{sync::Arc, time::Duration};
 use hotshot_example_types::{
     node_types::{TEST_VERSIONS, TestTypes},
     state_types::{TestInstanceState, TestValidatedState},
+    storage_types::TestStorage,
 };
+use hotshot_metrics::NoMetrics;
 use hotshot_types::{
+    PeerConnectInfo,
     data::{EpochNumber, Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     signature_key::BLSPubKey,
-    traits::{metrics::NoMetrics, signature_key::SignatureKey},
+    signer::Signer,
+    traits::signature_key::SignatureKey,
     upgrade_config::UpgradeConfig,
 };
 use tokio::sync::mpsc;
 
 use super::{
     coordinator_builder::{build_genesis_cert1, build_genesis_proposal},
-    utils::{mock_membership_with_num_nodes, record_leader},
+    utils::{
+        epoch_length, mock_membership_with_num_nodes, record_fallback_anchor, record_leader,
+        record_output_leaders,
+    },
 };
 use crate::{
     block::{BlockBuilder, BlockBuilderConfig},
@@ -27,7 +34,7 @@ use crate::{
     helpers::test_upgrade_lock,
     logging::KeyPrefix,
     message::{Certificate1, Message},
-    network::Cliquenet,
+    network::{Cliquenet, Role},
     outbox::Outbox,
     proposal::{ProposalValidator, VidShareValidator},
     state::StateManager,
@@ -49,7 +56,9 @@ const PROCESS_DEADLINE: Duration = Duration::from_secs(60);
 /// helpers to send events and collect results.
 pub(crate) struct TestHarness {
     coordinator: MockCoordinator,
+    connect_info: PeerConnectInfo,
     membership: EpochMembershipCoordinator<TestTypes>,
+    storage: TestStorage<TestTypes>,
     outputs: Outbox<ConsensusOutput<TestTypes>>,
     /// Records this run when `NP_TRACE_DIR` is set; inert otherwise
     trace: trace::Recorder,
@@ -93,7 +102,7 @@ impl TestHarness {
         let (membership, storage, client) =
             mock_membership_with_num_nodes(HARNESS_NUM_NODES, HARNESS_EPOCH_HEIGHT, public_key);
 
-        let epoch_manager = EpochManager::new(10, membership.clone());
+        let epoch_manager = EpochManager::new(epoch_length(10), membership.clone());
 
         let vote1_collector = VoteCollector::new(membership.clone(), upgrade_lock.clone());
         let vote2_collector = VoteCollector::new(membership.clone(), upgrade_lock.clone());
@@ -111,13 +120,12 @@ impl TestHarness {
 
         let consensus = Consensus::new(
             membership.clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
             state_private_key,
             10,
             upgrade_lock.clone(),
             genesis_leaf.clone(),
-            epoch_height,
+            epoch_length(epoch_height),
         );
 
         let vid_reconstruction_task = VidReconstructor::new();
@@ -139,18 +147,25 @@ impl TestHarness {
 
         let proposal_validator = ProposalValidator::new(
             membership.clone(),
-            epoch_height,
+            epoch_length(epoch_height),
             upgrade_lock.clone(),
             Some(&genesis_qc),
         );
-        let share_validator =
-            VidShareValidator::new(membership.clone(), epoch_height, upgrade_lock.clone());
+        let share_validator = VidShareValidator::new(
+            membership.clone(),
+            epoch_length(epoch_height),
+            upgrade_lock.clone(),
+        );
 
         let keypair = hotshot_types::x25519::Keypair::derive_from::<BLSPubKey>(&private_key)
             .expect("keypair derivation should succeed");
         let port =
             test_utils::reserve_tcp_port().expect("OS should have ephemeral ports available");
         let addr = hotshot_types::addr::NetAddr::Inet(std::net::Ipv4Addr::LOCALHOST.into(), port);
+        let connect_info = PeerConnectInfo {
+            x25519_key: keypair.public_key(),
+            p2p_addr: addr.clone(),
+        };
         let network = Cliquenet::create(
             "test-harness",
             public_key,
@@ -167,11 +182,11 @@ impl TestHarness {
         let vid_disperse_task = VidDisperser::new(
             membership.clone(),
             network.sender().clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
         );
 
         let membership_handle = membership.clone();
+        let storage_handle = storage.clone();
         let coordinator = MockCoordinator::builder()
             .consensus(consensus)
             .vid_fragment_accumulator(VidFragmentAccumulator::new(
@@ -193,8 +208,7 @@ impl TestHarness {
             .upgrade_protocol(UpgradeProtocol::new(
                 UpgradeConfig::default(),
                 upgrade_lock.clone(),
-                public_key,
-                private_key.clone(),
+                Signer::new(private_key.clone(), membership.clone()),
             ))
             .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
             .vid_disperser(vid_disperse_task)
@@ -203,18 +217,22 @@ impl TestHarness {
             .block_builder(block_builder)
             .proposal_validator(proposal_validator)
             .share_validator(share_validator)
-            .storage(crate::storage::Storage::new(storage, private_key))
+            .storage(crate::storage::Storage::new(
+                storage,
+                Signer::new(private_key, membership.clone()),
+            ))
             .client(client)
             .membership_coordinator(membership)
             .outbox(Outbox::new())
             .external_tx(mpsc::unbounded_channel().0)
             .timer(Timer::new(timer_duration, ViewNumber::genesis() + 1))
-            .public_key(public_key)
             .node_id(KeyPrefix::from(&public_key))
             .build();
         Self {
             coordinator,
+            connect_info,
             membership: membership_handle,
+            storage: storage_handle,
             outputs: Outbox::new(),
             trace: trace::Recorder::for_current_test(),
         }
@@ -232,13 +250,25 @@ impl TestHarness {
             consensus.public_key(),
             consensus.last_decided_leaf(),
             consensus.cert1_at(ViewNumber::genesis()),
-            *consensus.epoch_height,
+            consensus.epoch_length.get(),
         );
         record_leader(&mut self.trace, consensus, &input);
+        record_fallback_anchor(&mut self.trace, consensus);
+        let before = self.trace.before(consensus, &input);
         self.coordinator.apply_consensus(input.clone());
+        record_output_leaders(
+            &mut self.trace,
+            self.coordinator.consensus(),
+            self.coordinator.outbox().iter(),
+        );
         // The outbox was drained at the end of the previous call, so it now holds
         // exactly what this input drew — which is what a trace step is.
-        self.trace.record(&input, self.coordinator.outbox().iter());
+        self.trace.record(
+            self.coordinator.consensus(),
+            before,
+            &input,
+            self.coordinator.outbox().iter(),
+        );
         self.outputs
             .extend(self.coordinator.outbox().iter().cloned());
         for out in self.coordinator.outbox_mut().take() {
@@ -359,7 +389,7 @@ impl TestHarness {
         let consensus = self.coordinator.consensus_mut();
         let genesis_leaf = consensus.last_decided_leaf().clone();
         let genesis_cert1 = build_genesis_cert1(&genesis_leaf);
-        let genesis_proposal = build_genesis_proposal(&genesis_leaf, &genesis_cert1);
+        let genesis_proposal = build_genesis_proposal(&genesis_leaf);
         consensus.seed_parent(genesis_cert1.clone(), genesis_proposal, std::iter::empty());
         genesis_cert1
     }
@@ -383,10 +413,30 @@ impl TestHarness {
             consensus.public_key(),
             consensus.last_decided_leaf(),
             consensus.cert1_at(ViewNumber::genesis()),
-            *consensus.epoch_height,
+            consensus.epoch_length.get(),
         );
         self.trace.placed(view, epoch);
         self.coordinator.consensus_mut().set_view(view, epoch);
+    }
+
+    /// This node's key and how a peer reaches it over the network.
+    pub fn connect_info(&self) -> (BLSPubKey, PeerConnectInfo) {
+        (
+            *self.coordinator.consensus().public_key(),
+            self.connect_info.clone(),
+        )
+    }
+
+    /// Add a peer that receives this node's broadcasts. The harness starts
+    /// with none, so by default nothing it sends leaves the node.
+    pub fn add_peer(&mut self, key: BLSPubKey, info: PeerConnectInfo) {
+        self.coordinator
+            .network_mut()
+            .add_peers(
+                Role::Active,
+                vec![(key, (info.x25519_key.into(), info.p2p_addr))],
+            )
+            .expect("network should accept the peer");
     }
 
     /// The membership this harness's coordinator resolves epochs through.
@@ -396,5 +446,10 @@ impl TestHarness {
     /// buffered rather than judged, which hides the checks that judge it.
     pub fn membership(&self) -> &EpochMembershipCoordinator<TestTypes> {
         &self.membership
+    }
+
+    /// What this harness's coordinator has persisted, as a restart loads it.
+    pub fn storage(&self) -> &TestStorage<TestTypes> {
+        &self.storage
     }
 }
