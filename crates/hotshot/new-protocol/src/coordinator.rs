@@ -50,7 +50,10 @@ use crate::{
         timer::Timer,
     },
     epoch::{EpochManager, EpochRootResult},
-    fetch::{Fetcher, Retry},
+    fetch::{
+        Fetcher, Retry,
+        source::{PayloadSource, SourceFetcher},
+    },
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     leader_trace::LeaderTracerHandle,
     logging::KeyPrefix,
@@ -147,6 +150,8 @@ pub struct Coordinator<T: NodeType, S> {
     requested_missing_proposals: HashMap<ProposalFetchKey<T>, ViewNumber>,
     #[builder(default = Fetcher::new(consensus.signer().clone()))]
     fetcher: Fetcher<T>,
+    #[builder(default = SourceFetcher::new(None))]
+    source_fetcher: SourceFetcher<T>,
     #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
     #[builder(skip)]
@@ -200,6 +205,8 @@ where
         upgrade_config: UpgradeConfig,
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
+        /// Where payloads missing from memory are asked for besides peers.
+        payload_source: Option<Arc<dyn PayloadSource>>,
     ) -> Self {
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
@@ -421,6 +428,7 @@ where
                 upgrade_lock,
             ))
             .storage(storage)
+            .source_fetcher(SourceFetcher::new(payload_source))
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .maybe_metrics(coordinator_metrics)
@@ -515,6 +523,9 @@ where
                     // the vote is re-sent every timeout period until the
                     // view advances.
                     self.timer.reset();
+                    // Consensus asks again for the payloads it still needs when it handles the
+                    // timeout.
+                    self.source_fetcher.view_timed_out();
                     let stats = self.vote1_collector.stats(view);
                     if stats.is_empty() {
                         warn!(%view, %epoch, "timeout: no vote1 received for this view");
@@ -732,6 +743,13 @@ where
                     self.vid_reconstructor.retire_view(out.view);
                     return Ok(self.on_payload_obtained(out))
                 },
+                Some(out) = self.source_fetcher.next() => {
+                    if self.consensus.is_reconstructed(out.view, out.payload_commitment) {
+                        continue
+                    }
+                    self.vid_reconstructor.retire_view(out.view);
+                    return Ok(self.on_payload_obtained(out))
+                },
                 stored = self.storage.next() => {
                     let stored = stored.map_err(|err| {
                         CoordinatorError::critical(ErrorSource::Message(format!("{err:#}")))
@@ -769,6 +787,8 @@ where
     }
 
     fn on_payload_obtained(&mut self, out: ObtainedPayload<T>) -> ConsensusInput<T> {
+        self.source_fetcher
+            .obtained(out.view, out.payload_commitment);
         self.server
             .retain(out.view, out.epoch, out.payload_commitment, &out.payload);
         self.payload_txn_bytes
@@ -905,6 +925,12 @@ where
                 payload_commitment,
             } => {
                 debug!(%node, %view, "request missing payload");
+                self.source_fetcher.request(
+                    view,
+                    payload_commitment,
+                    &self.consensus,
+                    &self.membership_coordinator,
+                );
                 if let Some((peer, request)) = self.fetcher.request(
                     view,
                     payload_commitment,
@@ -2329,6 +2355,7 @@ where
                 self.requested_missing_proposals
                     .retain(|key, _| key.view > view);
                 self.fetcher.gc(view);
+                self.source_fetcher.gc(view);
                 self.state_manager.gc(view);
                 self.storage
                     .gc(view.saturating_sub(STORAGE_GC_MARGIN).into());
