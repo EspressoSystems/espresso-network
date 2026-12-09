@@ -894,13 +894,16 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
         .await
         .context(format!("finalizing leaf {final_height} not available"))?;
 
+    let mut leaf_size = encoded_size(&leaf)?;
     let mut room = max_bytes
-        .saturating_sub(encoded_size(&leaf)?)
+        .saturating_sub(leaf_size)
         .saturating_sub(encoded_size(&final_leaf)?);
     let mut leaves = vec![leaf];
     let mut next = height + 1;
     'read: while next < final_height {
-        let end = next.saturating_add(LEAF_READ_WINDOW).min(final_height);
+        let end = next
+            .saturating_add(read_window(room, leaf_size))
+            .min(final_height);
         let rows = tx
             .get_leaf_range(next as usize..end as usize)
             .await
@@ -912,7 +915,8 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
             if leaf.height() != next {
                 break 'read;
             }
-            let Some(left) = room.checked_sub(encoded_size(leaf)?) else {
+            leaf_size = encoded_size(leaf)?;
+            let Some(left) = room.checked_sub(leaf_size) else {
                 break 'read;
             };
             room = left;
@@ -927,9 +931,17 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
     Ok(leaves)
 }
 
-/// Heights read with one query while a leaf chain is built. A chain of small leaves then takes few
-/// queries, and a window of SLH-DSA leaves stays a few times the response budget.
+/// The most heights read with one query while a leaf chain is built, so a chain of small leaves
+/// takes few queries.
 const LEAF_READ_WINDOW: u64 = 32;
+
+/// Heights to read next: [`LEAF_READ_WINDOW`] at most, and one more than `room` holds at
+/// `leaf_size`, the size of the last leaf read. A read of large leaves then stays close to what
+/// can still be sent, and a read is never empty.
+fn read_window(room: usize, leaf_size: usize) -> u64 {
+    let fit = u64::try_from(room / leaf_size.max(1)).unwrap_or(u64::MAX);
+    LEAF_READ_WINDOW.min(fit.saturating_add(1))
+}
 
 /// The 3-chain that decides the legacy `leaf`.
 async fn legacy_leaf_chain<Mode: TransactionMode>(
