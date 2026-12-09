@@ -10,7 +10,7 @@ use std::{
 };
 
 use bon::{Builder, bon};
-use committable::Commitment;
+use committable::{Commitment, Committable};
 use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
@@ -876,7 +876,12 @@ where
                 debug!(%node, %epoch, "request drb result");
                 self.epoch_manager.request_drb_result(epoch);
             },
-            ConsensusOutput::LeafDecided { leaves, cert1, .. } => {
+            ConsensusOutput::LeafDecided {
+                leaves,
+                cert1,
+                cert2,
+                vid_shares,
+            } => {
                 info!(
                     %node,
                     view = %cert1.view_number(),
@@ -893,6 +898,13 @@ where
                             VidCommitment::V0(_) | VidCommitment::V1(_) => None,
                         }
                     }));
+                // Before gc, which drops the states of the decided leaves.
+                let states: Vec<_> = leaves
+                    .iter()
+                    .map(|leaf| self.state_manager.state_of(leaf.commit()))
+                    .collect();
+                self.storage
+                    .append_decided(&leaves, &cert1, cert2.as_ref(), &vid_shares, &states);
                 // `leaves` is ordered newest first.
                 //  Garbage collect the data for views < decided view
                 if let Some(newest) = leaves.first() {
