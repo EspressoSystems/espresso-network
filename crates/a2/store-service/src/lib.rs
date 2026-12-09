@@ -22,3 +22,19 @@ mod tmp_postgres;
 
 pub use local::LocalStore;
 pub use server::server;
+
+/// `err` with its causes on one line, as `{:#}` formats an [`anyhow::Error`], for the `err` field
+/// of a log record.
+///
+/// `%err` would format an [`anyhow::Error`] without its causes, and `?err` over several lines.
+pub fn with_causes<E: std::fmt::Display + ?Sized>(err: &E) -> impl std::fmt::Display + '_ {
+    struct WithCauses<'a, E: ?Sized>(&'a E);
+
+    impl<E: std::fmt::Display + ?Sized> std::fmt::Display for WithCauses<'_, E> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:#}", self.0)
+        }
+    }
+
+    WithCauses(err)
+}

@@ -214,8 +214,9 @@ impl proto::store_server::Store for Service {
             .await
             .map_err(internal)?;
         Ok(Response::new(proto::GetTotalsResponse {
-            transactions: totals.transactions,
-            bytes: totals.bytes,
+            transactions: totals.totals.transactions,
+            bytes: totals.totals.bytes,
+            refused: totals.refused,
         }))
     }
 

@@ -94,29 +94,6 @@ impl Records for Mem {
         Ok(())
     }
 
-    async fn unindexed(
-        &self,
-        after: Option<&VidCommitment>,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(VidCommitment, BlockNumber)>> {
-        let state = self.state.lock().await;
-        let mut found: Vec<(VidCommitment, BlockNumber)> = Vec::new();
-        for (commitment, height) in &state.waiting {
-            let unindexed = matches!(
-                state.records.get(commitment),
-                Some((_, record)) if record.stored && record.index.is_none()
-            );
-            let new = found.last().is_none_or(|(last, _)| last != commitment);
-            if unindexed && new && after.is_none_or(|after| commitment > after) {
-                found.push((*commitment, *height));
-            }
-            if found.len() == limit {
-                break;
-            }
-        }
-        Ok(found)
-    }
-
     async fn unused(&self, time: u64, limit: usize) -> anyhow::Result<Vec<VidCommitment>> {
         let state = self.state.lock().await;
         let mut unused: Vec<_> = state

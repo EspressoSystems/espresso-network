@@ -42,8 +42,9 @@ pub use membership::{EpochMembership, StakeEvents};
 
 pub use crate::{
     chain::{
-        BlockState, BlocksFrontier, Bounds, Item, Lookup, Missing, Order, Part, Parts,
-        PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Record, Totals,
+        BlockState, BlocksFrontier, Bounds, IndexRefusal, Item, Lookup, Missing, Order, Part,
+        Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals, Record,
+        Totals,
     },
     remote::RemoteStore,
 };
@@ -133,12 +134,13 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// The transactions and payload bytes of the heights in `heights`.
     ///
     /// Only heights with both an item and a payload index count, and of those only the
-    /// transactions and bytes of `namespace`, if given.
+    /// transactions and bytes of `namespace`, if given. Heights whose payload the store refused to
+    /// index are counted apart, whatever the namespace.
     async fn totals(
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals>;
+    ) -> anyhow::Result<RangeTotals>;
 
     /// What the store keeps of `epoch`.
     ///

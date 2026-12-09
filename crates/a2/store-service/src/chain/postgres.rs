@@ -25,7 +25,7 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
+use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -36,6 +36,7 @@ use super::{
     backend::{Backend, Row, seconds_up},
     sql::{ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, block, clamped, id, int, uint},
 };
+use crate::with_causes;
 
 /// The channel writes are announced on.
 const CHANNEL: &str = "chain_store";
@@ -249,22 +250,25 @@ impl Backend for Postgres {
                 let mut namespaces = vec![ALL_NAMESPACES];
                 let mut transactions = vec![int(index.total.transactions)?];
                 let mut bytes = vec![int(index.total.bytes)?];
+                let mut refused = vec![index.refused.is_some()];
                 for (namespace, totals) in &index.namespaces {
                     namespaces.push(int(namespace.0)?);
                     transactions.push(int(totals.transactions)?);
                     bytes.push(int(totals.bytes)?);
+                    refused.push(false);
                 }
                 sqlx::query(
-                    "INSERT INTO chain_totals (height, namespace, transactions, bytes)
-                     SELECT $1, namespace, transactions, bytes
-                       FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[])
-                         AS t (namespace, transactions, bytes)
+                    "INSERT INTO chain_totals (height, namespace, transactions, bytes, refused)
+                     SELECT $1, namespace, transactions, bytes, refused
+                       FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BOOLEAN[])
+                         AS t (namespace, transactions, bytes, refused)
                      ON CONFLICT DO NOTHING",
                 )
                 .bind(height)
                 .bind(&namespaces)
                 .bind(&transactions)
                 .bind(&bytes)
+                .bind(&refused)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -497,30 +501,33 @@ impl Backend for Postgres {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
+        // Every stored namespace fits a `BIGINT`, so none is stored under one that does not.
         let namespace = match namespace {
-            None => ALL_NAMESPACES,
-            Some(namespace) => match i64::try_from(namespace.0) {
-                Ok(namespace) => namespace,
-                // Every stored namespace fits a `BIGINT`, so none is stored under it.
-                Err(_) => return Ok(Totals::default()),
-            },
+            None => Some(ALL_NAMESPACES),
+            Some(namespace) => i64::try_from(namespace.0).ok(),
         };
-        let (transactions, bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(t.transactions), 0)::BIGINT, COALESCE(SUM(t.bytes), 0)::BIGINT
+        let (transactions, bytes, refused): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(t.transactions) FILTER (WHERE t.namespace = $1), 0)::BIGINT,
+                    COALESCE(SUM(t.bytes) FILTER (WHERE t.namespace = $1), 0)::BIGINT,
+                    COUNT(*) FILTER (WHERE t.namespace = $4 AND t.refused)
                FROM chain_totals t
                JOIN chain_items i ON i.height = t.height
-              WHERE t.namespace = $1 AND t.height <= $3
+              WHERE t.namespace IN ($1, $4) AND t.height <= $3
                 AND t.height >= GREATEST($2, (SELECT height FROM chain_floor))",
         )
         .bind(namespace)
         .bind(clamped(**heights.start()))
         .bind(clamped(**heights.end()))
+        .bind(ALL_NAMESPACES)
         .fetch_one(&self.pool)
         .await?;
-        Ok(Totals {
-            transactions: uint(transactions)?,
-            bytes: uint(bytes)?,
+        Ok(RangeTotals {
+            totals: Totals {
+                transactions: uint(transactions)?,
+                bytes: uint(bytes)?,
+            },
+            refused: uint(refused)?,
         })
     }
 }
@@ -575,14 +582,19 @@ async fn listen(pool: PgPool, mut listener: PgListener, changes: watch::Sender<u
             Err(sqlx::Error::PoolClosed) => return,
             // sqlx keeps a connection it does not take for lost, so a new listener replaces it.
             Err(err) => {
-                tracing::warn!("listening for chain store writes failed; listening again: {err:#}");
+                tracing::warn!(
+                    err = %with_causes(&err),
+                    "listening for chain store writes failed; listening again",
+                );
                 listener = loop {
                     // Also before the first try, so that a recurring error is not retried at once.
                     sleep(RELISTEN_DELAY).await;
                     match subscribe(&pool).await {
                         Ok(listener) => break listener,
                         Err(sqlx::Error::PoolClosed) => return,
-                        Err(err) => tracing::debug!("listening again failed: {err:#}"),
+                        Err(err) => {
+                            tracing::debug!(err = %with_causes(&err), "listening again failed")
+                        },
                     }
                 };
                 changes.send_modify(|n| *n += 1);
@@ -637,7 +649,10 @@ async fn announce(pool: PgPool, written: Arc<Notify>, uncertain: Arc<Notify>) {
             if matches!(err, sqlx::Error::PoolClosed) {
                 return;
             }
-            tracing::warn!("announcing chain store writes failed; trying again: {err:#}");
+            tracing::warn!(
+                err = %with_causes(&err),
+                "announcing chain store writes failed; trying again",
+            );
             sleep(RENOTIFY_DELAY).await;
         }
     }
@@ -731,7 +746,7 @@ mod tests {
         );
         assert_eq!(backend.find_transaction(tx(1)).await.unwrap(), None);
         let totals = backend.totals(h(0)..=h(9), None).await.unwrap();
-        assert_eq!(totals.transactions, 1);
+        assert_eq!(totals.totals.transactions, 1);
 
         backend.prune_below(h(2)).await.unwrap();
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chain_items WHERE height < 2")
@@ -871,7 +886,7 @@ mod tests {
         }
         assert_eq!(
             backend.totals(h(0)..=h(u64::MAX), None).await.unwrap(),
-            Totals::default()
+            RangeTotals::default()
         );
     }
 

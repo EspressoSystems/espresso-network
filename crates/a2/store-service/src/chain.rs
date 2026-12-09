@@ -35,7 +35,7 @@ use hotshot_types::{
 use serde::de::DeserializeOwned;
 use store_api::{
     BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    Record, Totals,
+    RangeTotals, Record,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -228,12 +228,13 @@ impl ChainStore {
     /// The transactions and payload bytes of the heights in `heights`.
     ///
     /// Only heights with both an item and a payload index count, and of those only the transactions
-    /// and bytes of `namespace`, if given.
+    /// and bytes of `namespace`, if given. Heights whose payload the store refused to index count
+    /// apart, whatever the namespace.
     pub async fn totals(
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
         self.backend.totals(heights, namespace).await
     }
 
@@ -347,7 +348,7 @@ fn encoded(parts: &Parts) -> anyhow::Result<Vec<(Part, Bytes)>> {
 mod tests {
     use espresso_types::{Leaf2, NodeState, ValidatedState};
     use hotshot_types::simple_certificate::QuorumCertificate2;
-    use store_api::{PayloadIndex, PayloadInfo};
+    use store_api::{PayloadIndex, PayloadInfo, Totals};
     use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
     use super::*;
@@ -418,6 +419,7 @@ mod tests {
             transactions: vec![Commitment::from_raw([2; 32])],
             namespaces: vec![(NamespaceId(5), total)],
             total,
+            refused: None,
         };
         let parts = Parts {
             payload_info: Some(info),
@@ -446,7 +448,7 @@ mod tests {
             Some((height, 0))
         );
         let totals = store.totals(height..=height, Some(NamespaceId(5)));
-        assert_eq!(totals.await.unwrap(), total);
+        assert_eq!(totals.await.unwrap().totals, total);
     }
 
     /// Heights older than the retention go, but never the newest `keep`.

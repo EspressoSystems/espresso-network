@@ -17,12 +17,14 @@ use hotshot_types::{
     traits::BlockPayload,
 };
 use object_store::memory::InMemory;
-use store_api::{Item, Missing, Order, Part, Parts, PayloadSource, PayloadStatus, Totals};
+use store_api::{
+    IndexRefusal, Item, Missing, Order, Part, Parts, PayloadSource, PayloadStatus, Totals,
+};
 use tokio::time::{sleep, timeout};
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use super::{
-    Objects, PayloadStore, index_of, info_of,
+    Objects, PayloadStore, Scan,
     records::{PayloadRecord, Records},
 };
 use crate::chain::{ChainStore, conformance::h};
@@ -39,7 +41,7 @@ where
     stores_and_reads_payloads(store(fresh().await)).await;
     a_block_gets_its_payload_whichever_comes_first(store(fresh().await)).await;
     saving_again_fills_what_a_stopped_write_left(store(fresh().await)).await;
-    indexes_stored_payloads_heights_wait_for(store(fresh().await)).await;
+    a_payload_that_cannot_be_indexed_is_marked(store(fresh().await)).await;
     uploads_staged_payloads_also_after_a_restart(store(fresh().await)).await;
     prunes_only_payloads_no_block_has(store(fresh().await)).await;
 }
@@ -98,14 +100,7 @@ async fn a_block_gets_its_payload_whichever_comes_first(store: PayloadStore) {
     // The first block comes before the payload, the second after it.
     save(&store, &first).await;
     assert_eq!(missing(&store, Part::PayloadInfo).await, vec![h(0)..h(1)]);
-    store
-        .hold(&commitment, &ns_table, payload.clone())
-        .await
-        .unwrap();
-    store
-        .index(&commitment, &ns_table, payload.clone())
-        .await
-        .unwrap();
+    hold(&store, &commitment, &ns_table, payload.clone()).await;
     save(&store, &second).await;
 
     let chain = &store.chain;
@@ -117,13 +112,12 @@ async fn a_block_gets_its_payload_whichever_comes_first(store: PayloadStore) {
     assert_eq!(info.size, payload.len() as u64);
     assert_eq!(info.num_transactions, 2);
     let totals = chain.totals(h(0)..=h(1), None).await.unwrap();
-    assert_eq!(
-        totals,
-        Totals {
-            transactions: 4,
-            bytes: 2 * payload.len() as u64,
-        }
-    );
+    let both = Totals {
+        transactions: 4,
+        bytes: 2 * payload.len() as u64,
+    };
+    assert_eq!(totals.totals, both);
+    assert_eq!(totals.refused, 0);
     let (hash, _) = transactions();
     assert_eq!(
         chain.find_transaction(&hash).await.unwrap(),
@@ -139,18 +133,18 @@ async fn saving_again_fills_what_a_stopped_write_left(store: PayloadStore) {
     let (payload, ns_table) = payload_with_transactions();
     let commitment = commitment(6);
     save(&store, &item(0, commitment).await).await;
+    let mut scan = Scan::new(&ns_table, payload.len() as u64).unwrap();
+    scan.update(&payload).unwrap();
+    let (info, index) = scan.finish().unwrap();
     let recorded = PayloadRecord {
-        info: Some(info_of(&payload, &ns_table)),
-        index: Some(index_of(&payload, &ns_table)),
+        info: Some(info),
+        index: Some(index),
         stored: false,
     };
     store.records.touch(&commitment, &recorded).await.unwrap();
     assert_eq!(missing(&store, Part::Index).await, vec![h(0)..h(1)]);
 
-    store
-        .index(&commitment, &ns_table, payload.clone())
-        .await
-        .unwrap();
+    hold(&store, &commitment, &ns_table, payload.clone()).await;
     assert_eq!(missing(&store, Part::PayloadInfo).await, vec![]);
     assert_eq!(missing(&store, Part::Index).await, vec![]);
 
@@ -170,47 +164,40 @@ async fn saving_again_fills_what_a_stopped_write_left(store: PayloadStore) {
     assert!(store.records.waiting(&commitment).await.unwrap().is_empty());
 }
 
-/// A payload stored without its index, as when indexing it was skipped, is indexed from the
-/// object store once a height waits for it; an empty one too.
-async fn indexes_stored_payloads_heights_wait_for(store: PayloadStore) {
+/// A payload the store refuses to index gets an index that says so, which completes its height and
+/// which the totals count apart; one whose chunks fall short of its size is not kept.
+async fn a_payload_that_cannot_be_indexed_is_marked(store: PayloadStore) {
     let (payload, ns_table) = payload_with_transactions();
-    let (full, empty, unused) = (commitment(7), commitment(8), commitment(9));
-    // The catch-up takes the namespace table from the block, so it is the payload's.
-    let mut block = item(0, full).await;
-    *block.proposal.block_header_mut().ns_table_mut() = ns_table.clone();
-    block.cert1.data.leaf_commit = committable::Committable::commit(&block.proposal);
-    save(&store, &block).await;
-    save(&store, &item(1, empty).await).await;
-    let uploads = [
-        (full, payload.clone(), ns_table.clone()),
-        (empty, Bytes::new(), empty_ns_table()),
-        (unused, payload, ns_table),
-    ];
-    for (commitment, payload, ns_table) in uploads {
-        store.upload(&commitment, &ns_table, payload).await.unwrap();
-    }
-    assert_eq!(missing(&store, Part::Index).await, vec![h(0)..h(2)]);
-
-    assert_eq!(store.index_missing().await.unwrap(), 2);
+    let (refused, short) = (commitment(7), commitment(8));
+    save(&store, &item(0, refused).await).await;
+    // The empty namespace table does not fit a payload with bytes.
+    let empty = empty_ns_table();
+    store
+        .upload(&refused, &empty, payload.clone())
+        .await
+        .unwrap();
     assert_eq!(missing(&store, Part::Index).await, vec![]);
-    for part in [Part::PayloadInfo, Part::PayloadStored] {
-        assert_eq!(missing(&store, part).await, vec![], "{part:?}");
-    }
-    let (hash, _) = transactions();
-    let found = store.chain.find_transaction(&hash).await.unwrap();
-    assert_eq!(found, Some((h(0), 0)));
-    // A payload no height waits for is left, and nothing is left to index.
-    assert!(
-        store
-            .records
-            .record(&unused)
-            .await
-            .unwrap()
-            .unwrap()
-            .index
-            .is_none()
+    let record = store.records.record(&refused).await.unwrap().unwrap();
+    let index = record.index.unwrap();
+    assert_eq!(index.refused, Some(IndexRefusal::NamespaceTable));
+    assert!(index.transactions.is_empty());
+    let totals = store.chain.totals(h(0)..=h(0), None).await.unwrap();
+    assert_eq!(totals.totals, Totals::default());
+    assert_eq!(totals.refused, 1);
+    let of_namespace = store
+        .chain
+        .totals(h(0)..=h(0), Some(NamespaceId::from(1u32)));
+    assert_eq!(of_namespace.await.unwrap().refused, 1);
+
+    let size = payload.len() as u64 + 1;
+    let chunks = futures::stream::once(async { Ok(payload) });
+    let held = store.hold(&short, &ns_table, size, chunks).await;
+    assert!(held.is_err());
+    assert_eq!(
+        store.status(&short).await.unwrap(),
+        PayloadStatus::default()
     );
-    assert_eq!(store.index_missing().await.unwrap(), 0);
+    assert!(store.read(&short, None).await.unwrap().is_none());
 }
 
 async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
@@ -221,10 +208,7 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
 
     // The first run stages the payload and stops before uploading it.
     let (staged, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
-    staged
-        .hold(&commitment, &ns_table, payload.clone())
-        .await
-        .unwrap();
+    hold(&staged, &commitment, &ns_table, payload.clone()).await;
     drop(uploader);
     let held = PayloadStatus {
         held: true,
@@ -280,6 +264,22 @@ async fn prunes_only_payloads_no_block_has(store: PayloadStore) {
     assert!(store.read(&unused, None).await.unwrap().is_none());
     // The payload of the block is in use again, so it is not looked at again soon.
     assert_eq!(store.prune(SystemTime::now()).await.unwrap(), 0);
+}
+
+/// Holds `payload` as ingest does, in chunks of a few bytes.
+async fn hold(
+    store: &PayloadStore,
+    commitment: &VidCommitment,
+    ns_table: &NsTable,
+    payload: Bytes,
+) {
+    let chunks: Vec<_> = (0..payload.len())
+        .step_by(5)
+        .map(|start| Ok(payload.slice(start..(start + 5).min(payload.len()))))
+        .collect();
+    let size = payload.len() as u64;
+    let held = store.hold(commitment, ns_table, size, futures::stream::iter(chunks));
+    held.await.unwrap();
 }
 
 /// Saves `item` as [`LocalStore`](crate::LocalStore) does.

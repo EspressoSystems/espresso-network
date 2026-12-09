@@ -16,7 +16,7 @@ use store_service::{
     epochs::EpochStore,
     ingest,
     payload::{Objects, PayloadStore},
-    server,
+    server, with_causes,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
 use tonic::transport::{Server, server::TcpIncoming};
@@ -25,9 +25,6 @@ use url::Url;
 
 /// How often the store prunes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-
-/// How often to index the stored payloads whose index was skipped or lost.
-const INDEX_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The fewest heights the store keeps, however old.
 ///
@@ -125,17 +122,6 @@ async fn main() -> anyhow::Result<()> {
     let epochs = EpochStore::postgres(pool.clone()).await?;
     let membership = MembershipStore::postgres(pool).await?;
     let store = LocalStore::new(payloads, epochs, membership);
-    let indexer = store.clone();
-    tasks.spawn(async move {
-        loop {
-            match indexer.index_missing().await {
-                Ok(0) => {},
-                Ok(indexed) => tracing::info!(indexed, "indexed payloads that lacked an index"),
-                Err(err) => tracing::warn!("indexing payloads that lack an index failed: {err:#}"),
-            }
-            sleep(INDEX_INTERVAL).await;
-        }
-    });
     if let Some(retention) = options.retention {
         let store = store.clone();
         tasks.spawn(async move {
@@ -143,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
                 match store.prune(retention.into(), MIN_KEEP_HEIGHTS).await {
                     Ok(0) => {},
                     Ok(expired) => tracing::info!(expired, "deleted expired payloads"),
-                    Err(err) => tracing::warn!("pruning failed: {err:#}"),
+                    Err(err) => tracing::warn!(err = %with_causes(&err), "pruning failed"),
                 }
                 sleep(PRUNE_INTERVAL).await;
             }

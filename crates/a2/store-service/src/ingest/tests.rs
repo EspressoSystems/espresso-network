@@ -110,13 +110,13 @@ async fn takes_and_acknowledges_offered_payloads() {
         entries.unbounded_send(entry(item, None)).unwrap();
     }
     eventually(async || log.acked() == vec![(1, 2)]).await;
-    // The payload is indexed after it was acknowledged.
-    let indexed = async || {
-        let heights = BlockNumber::new(1)..BlockNumber::new(2);
-        let missing = store.missing(Missing::Part(Part::Index), heights, 1, Order::OldestFirst);
-        missing.await.unwrap().is_empty()
-    };
-    eventually(indexed).await;
+    // The payload came with its index. The empty namespace table does not fit the payload, so the
+    // index is one that was refused.
+    let heights = BlockNumber::new(1)..BlockNumber::new(2);
+    let missing = store.missing(Missing::Part(Part::Index), heights, 1, Order::OldestFirst);
+    assert_eq!(missing.await.unwrap(), vec![]);
+    let totals = store.totals(BlockNumber::new(1)..=BlockNumber::new(1), None);
+    assert_eq!(totals.await.unwrap().refused, 1);
 
     // An empty payload is complete with its head; an empty chunk after it does no harm.
     let empty = Payload::empty().1;

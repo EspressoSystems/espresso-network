@@ -46,7 +46,7 @@ use store_api::{BlockState, Item, Parts, Store, wire};
 use tokio::time::{interval, sleep};
 use tonic::transport::Channel;
 
-use crate::LocalStore;
+use crate::{LocalStore, with_causes};
 
 pub mod payloads;
 #[cfg(test)]
@@ -73,10 +73,12 @@ pub async fn run(addr: SocketAddr, store: &LocalStore) -> anyhow::Error {
         match ingested.await {
             Ok(()) => tracing::warn!(%addr, "decide log stream ended; reconnecting"),
             Err(err) if err.is::<ChainBroken>() || err.is::<BadEntry>() => {
-                tracing::error!(%addr, "stopped ingesting: {err:#}");
+                tracing::error!(%addr, err = %with_causes(&err), "stopped ingesting");
                 return err;
             },
-            Err(err) => tracing::warn!(%addr, "ingesting failed; reconnecting: {err:#}"),
+            Err(err) => {
+                tracing::warn!(%addr, err = %with_causes(&err), "ingesting failed; reconnecting")
+            },
         }
         sleep(RECONNECT_DELAY).await;
     }
@@ -189,7 +191,8 @@ async fn save_stake_table(store: &LocalStore, table: StakeTable) -> anyhow::Resu
         Err(err) => {
             tracing::warn!(
                 epoch,
-                "ignoring a stake table that does not decode: {err:#}"
+                err = %with_causes(&err),
+                "ignoring a stake table that does not decode",
             );
             Ok(())
         },
@@ -368,13 +371,22 @@ fn finish(entry: Entry) -> anyhow::Result<(Item, Parts)> {
     if vid_common.is_none() && entry.proposal.view_number() == ViewNumber::genesis() {
         match genesis_vid_common(&entry.proposal) {
             Ok(common) => vid_common = Some(common),
-            Err(err) => tracing::warn!("failed to compute the genesis VID common data: {err:#}"),
+            Err(err) => {
+                tracing::warn!(
+                    err = %with_causes(&err),
+                    "failed to compute the genesis VID common data",
+                )
+            },
         }
     }
     let state = entry.state.and_then(|state| {
         block_state(&state)
             .inspect_err(|err| {
-                tracing::warn!(height, "ignoring a state that does not decode: {err:#}")
+                tracing::warn!(
+                    height,
+                    err = %with_causes(&err),
+                    "ignoring a state that does not decode",
+                )
             })
             .ok()
     });

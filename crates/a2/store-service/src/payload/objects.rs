@@ -4,13 +4,15 @@ use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context, ensure};
 use bytes::Bytes;
-use futures::{
-    StreamExt, TryStreamExt,
-    stream::{self, BoxStream},
-};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use hotshot_types::data::VidCommitment;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, path::Path};
+use object_store::{
+    GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path,
+};
+use tokio::task::JoinSet;
 use url::Url;
+
+use crate::with_causes;
 
 /// The size of each part of a payload uploaded in parts, but the last.
 ///
@@ -93,44 +95,43 @@ impl Objects {
         }
     }
 
-    /// Stores `payload` under `commitment`; storing it again does no harm.
+    /// A writer of the payload `commitment`, of `size` bytes, for its bytes in order.
     ///
-    /// A payload of more than one [`PART_SIZE`] goes up in parts, [`PARALLEL_PARTS`] at a time,
-    /// and appears once all are up.
+    /// The payload appears once the writer finishes. Writing it again does no harm.
+    pub(crate) async fn writer(
+        &self,
+        commitment: &VidCommitment,
+        size: u64,
+    ) -> anyhow::Result<ObjectWriter> {
+        let key = self.key(commitment);
+        let parts = if size > PART_SIZE as u64 {
+            Some(Parts {
+                upload: self.store.put_multipart(&key).await?,
+                uploading: JoinSet::new(),
+            })
+        } else {
+            None
+        };
+        Ok(ObjectWriter {
+            store: self.store.clone(),
+            key,
+            commitment: *commitment,
+            part: Vec::new(),
+            part_len: 0,
+            parts,
+        })
+    }
+
+    /// Stores `payload` under `commitment`; storing it again does no harm.
+    #[cfg(test)]
     pub(crate) async fn put(
         &self,
         commitment: &VidCommitment,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        let key = self.key(commitment);
-        if payload.len() <= PART_SIZE {
-            self.store
-                .put(&key, PutPayload::from_bytes(payload))
-                .await?;
-            return Ok(());
-        }
-        let mut upload = self.store.put_multipart(&key).await?;
-        // Each part starts uploading when it is polled, not when it is made.
-        let parts: Vec<_> = (0..payload.len())
-            .step_by(PART_SIZE)
-            .map(|start| {
-                let part = payload.slice(start..(start + PART_SIZE).min(payload.len()));
-                upload.put_part(PutPayload::from_bytes(part))
-            })
-            .collect();
-        let uploaded = stream::iter(parts)
-            .buffer_unordered(PARALLEL_PARTS)
-            .try_collect::<()>()
-            .await;
-        if let Err(err) = uploaded {
-            // The parts would otherwise be kept, and paid for, until the store expires them.
-            if let Err(err) = upload.abort().await {
-                tracing::warn!(%commitment, "aborting a failed upload failed: {err:#}");
-            }
-            return Err(err.into());
-        }
-        upload.complete().await?;
-        Ok(())
+        let mut writer = self.writer(commitment, payload.len() as u64).await?;
+        writer.write(payload).await?;
+        writer.finish().await
     }
 
     /// Deletes the payload `commitment`, if it is there.
@@ -152,6 +153,112 @@ impl Objects {
     }
 }
 
+/// Writes a payload to the object store as its bytes come.
+///
+/// A payload of more than one [`PART_SIZE`] goes up in parts, each as soon as it is full and
+/// [`PARALLEL_PARTS`] at a time; a smaller one goes up whole at the end.
+pub(crate) struct ObjectWriter {
+    store: Arc<dyn ObjectStore>,
+    key: Path,
+    commitment: VidCommitment,
+
+    /// The bytes of the part not uploaded yet, as they came.
+    part: Vec<Bytes>,
+    part_len: usize,
+
+    /// The upload in parts, of a payload of more than one part.
+    parts: Option<Parts>,
+}
+
+/// An upload in parts under way.
+struct Parts {
+    upload: Box<dyn MultipartUpload>,
+    uploading: JoinSet<object_store::Result<()>>,
+}
+
+impl ObjectWriter {
+    /// Writes the next `bytes` of the payload.
+    pub(crate) async fn write(&mut self, mut bytes: Bytes) -> anyhow::Result<()> {
+        let Some(parts) = &mut self.parts else {
+            self.part_len += bytes.len();
+            self.part.push(bytes);
+            return Ok(());
+        };
+        while !bytes.is_empty() {
+            let take = bytes.len().min(PART_SIZE - self.part_len);
+            self.part_len += take;
+            self.part.push(bytes.split_to(take));
+            if self.part_len < PART_SIZE {
+                continue;
+            }
+            while parts.uploading.len() >= PARALLEL_PARTS {
+                joined(parts.uploading.join_next().await)?;
+            }
+            let part = PutPayload::from_iter(std::mem::take(&mut self.part));
+            self.part_len = 0;
+            parts.uploading.spawn(parts.upload.put_part(part));
+        }
+        Ok(())
+    }
+
+    /// Makes the written payload appear in the object store.
+    ///
+    /// A writer that fails aborts its upload, as [`Self::abort`] does.
+    pub(crate) async fn finish(mut self) -> anyhow::Result<()> {
+        let part = PutPayload::from_iter(std::mem::take(&mut self.part));
+        let Some(parts) = &mut self.parts else {
+            self.store.put(&self.key, part).await?;
+            return Ok(());
+        };
+        let uploaded = async {
+            if self.part_len > 0 {
+                parts.uploading.spawn(parts.upload.put_part(part));
+            }
+            while let Some(done) = parts.uploading.join_next().await {
+                joined(Some(done))?;
+            }
+            parts.upload.complete().await?;
+            anyhow::Ok(())
+        };
+        if let Err(err) = uploaded.await {
+            self.abort().await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Gives up the payload, and the parts uploaded of it.
+    ///
+    /// Parts not aborted would be kept, and paid for, until the object store expires them; a
+    /// writer dropped without finishing or aborting leaves them.
+    pub(crate) async fn abort(mut self) {
+        let Some(mut parts) = self.parts.take() else {
+            return;
+        };
+        parts.uploading.abort_all();
+        // A part still being sent could otherwise land after the abort, and be kept.
+        while parts.uploading.join_next().await.is_some() {}
+        if let Err(err) = parts.upload.abort().await {
+            let commitment = self.commitment;
+            tracing::warn!(
+                %commitment,
+                err = %with_causes(&err),
+                "aborting a failed upload failed",
+            );
+        }
+    }
+}
+
+/// The result of an uploaded part that [`JoinSet::join_next`] gave.
+fn joined(
+    done: Option<Result<object_store::Result<()>, tokio::task::JoinError>>,
+) -> anyhow::Result<()> {
+    match done {
+        Some(done) => Ok(done??),
+        None => Ok(()),
+    }
+}
+
 /// `url` as the base of the objects' URLs, with a `/` after its path so that keys join after it.
 fn base(mut url: Url) -> anyhow::Result<Url> {
     ensure!(
@@ -170,24 +277,49 @@ mod tests {
 
     use super::*;
 
-    /// A payload larger than a part reads back whole, and in ranges across parts.
+    /// A payload larger than a part, written in pieces that straddle the parts, reads back whole,
+    /// and in ranges across parts; also one that ends with a whole part.
     #[tokio::test]
     async fn a_large_payload_goes_up_in_parts() {
         let objects = Objects::new(Arc::new(InMemory::new()), "p", None).unwrap();
-        let commitment = crate::chain::conformance::payload_commitment(1);
-        let len = 5 * PART_SIZE / 2;
-        let payload = Bytes::from((0..len).map(|n| n as u8).collect::<Vec<_>>());
-        objects.put(&commitment, payload.clone()).await.unwrap();
-        for range in [0..len as u64, PART_SIZE as u64 - 3..PART_SIZE as u64 + 3] {
-            let chunks = objects
-                .get(&commitment, range.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            let read: Vec<Bytes> = chunks.try_collect().await.unwrap();
-            let expected = payload.slice(range.start as usize..range.end as usize);
-            assert_eq!(Bytes::from(read.concat()), expected);
+        for (n, len) in [5 * PART_SIZE / 2, 2 * PART_SIZE].into_iter().enumerate() {
+            let commitment = crate::chain::conformance::payload_commitment(n as u64);
+            let payload = Bytes::from((0..len).map(|n| n as u8).collect::<Vec<_>>());
+            let mut writer = objects.writer(&commitment, len as u64).await.unwrap();
+            let piece = 3 * PART_SIZE / 4 + 1;
+            for start in (0..len).step_by(piece) {
+                let end = (start + piece).min(len);
+                writer.write(payload.slice(start..end)).await.unwrap();
+            }
+            writer.finish().await.unwrap();
+            for range in [0..len as u64, PART_SIZE as u64 - 3..PART_SIZE as u64 + 3] {
+                let chunks = objects
+                    .get(&commitment, range.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let read: Vec<Bytes> = chunks.try_collect().await.unwrap();
+                let expected = payload.slice(range.start as usize..range.end as usize);
+                assert_eq!(Bytes::from(read.concat()), expected);
+            }
         }
+    }
+
+    /// A payload given up leaves nothing behind.
+    #[tokio::test]
+    async fn an_aborted_payload_is_not_there() {
+        let objects = Objects::new(Arc::new(InMemory::new()), "p", None).unwrap();
+        let commitment = crate::chain::conformance::payload_commitment(1);
+        let mut writer = objects
+            .writer(&commitment, 3 * PART_SIZE as u64)
+            .await
+            .unwrap();
+        writer
+            .write(Bytes::from(vec![1; PART_SIZE + 1]))
+            .await
+            .unwrap();
+        writer.abort().await;
+        assert!(objects.get(&commitment, 0..1).await.unwrap().is_none());
     }
 
     /// Readers fetch payloads over HTTP, so a public URL of any other scheme is refused.

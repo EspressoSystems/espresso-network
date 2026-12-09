@@ -56,17 +56,6 @@ pub(crate) trait Records: Send + Sync + 'static {
     /// Forgets the waiting heights before `height`.
     async fn unwait_below(&self, height: BlockNumber) -> anyhow::Result<()>;
 
-    /// Up to `limit` payloads in the object store without an index that heights wait for, each
-    /// with one of those heights.
-    ///
-    /// They come in an order of their commitments that this kind of records keeps, and only those
-    /// after `after` in it.
-    async fn unindexed(
-        &self,
-        after: Option<&VidCommitment>,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(VidCommitment, BlockNumber)>>;
-
     /// Up to `limit` commitments of payloads last in use before `time`, least recently used first.
     async fn unused(&self, time: u64, limit: usize) -> anyhow::Result<Vec<VidCommitment>>;
 

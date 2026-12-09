@@ -30,8 +30,8 @@ use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
 use crate::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus, Record,
-    Store, Totals,
+    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
+    RangeTotals, Record, Store, Totals,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
@@ -216,16 +216,19 @@ impl Store for RemoteStore {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
         let request = proto::GetTotalsRequest {
             first: **heights.start(),
             last: **heights.end(),
             namespace: namespace.map(|namespace| namespace.0),
         };
         let response = self.client().get_totals(request).await?.into_inner();
-        Ok(Totals {
-            transactions: response.transactions,
-            bytes: response.bytes,
+        Ok(RangeTotals {
+            totals: Totals {
+                transactions: response.transactions,
+                bytes: response.bytes,
+            },
+            refused: response.refused,
         })
     }
 

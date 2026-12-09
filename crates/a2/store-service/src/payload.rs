@@ -13,34 +13,31 @@
 use std::{
     ops::Range,
     path::PathBuf,
+    pin::pin,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use bytes::{Bytes, BytesMut};
-use committable::Committable;
-use espresso_types::{NsTable, Payload, SeqTypes};
+use bytes::Bytes;
+use espresso_types::{NsTable, PayloadScan};
 use futures::{
-    StreamExt, TryStreamExt,
+    Stream, StreamExt, TryStreamExt,
     future::{self, Either},
     stream,
 };
-use hotshot_query_service_types::availability::QueryablePayload;
-use hotshot_types::{
-    data::{BlockNumber, VidCommitment},
-    traits::{BlockPayload, block_contents::BlockHeader},
-};
+use hotshot_types::data::{BlockNumber, VidCommitment};
 use store_api::{
-    Lookup, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Totals,
+    IndexRefusal, Lookup, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Totals,
     wire::{CHUNK_SIZE, chunks},
 };
 
-pub use self::{objects::Objects, staging::Uploader};
 use self::{
+    objects::ObjectWriter,
     records::{PayloadRecord, Records},
-    staging::Staging,
+    staging::{StagedWriter, Staging},
 };
-use crate::chain::ChainStore;
+pub use self::{objects::Objects, staging::Uploader};
+use crate::{chain::ChainStore, with_causes};
 
 #[cfg(test)]
 mod conformance;
@@ -55,9 +52,6 @@ mod staging;
 
 /// How many payloads [`PayloadStore::prune`] asks the records for at a time.
 const EXPIRE_PAGE: usize = 256;
-
-/// How many payloads [`PayloadStore::index_missing`] asks the records for at a time.
-const INDEX_PAGE: usize = 256;
 
 /// The payloads of the chain in an object store, with what the store records of them.
 ///
@@ -187,21 +181,24 @@ impl PayloadStore {
         Ok(Some(PayloadSource::Chunks(chunked.boxed())))
     }
 
-    /// Makes `payload`, whose VID commitment is `commitment`, durable.
+    /// Makes the payload `commitment` of `size` bytes, which `chunks` gives in order, durable.
     ///
     /// A store that stages payloads stages it, and uploads it later; any other uploads it now.
-    /// `ns_table` is the namespace table of a block with the payload. A payload the store holds
-    /// already is not written again.
+    /// `ns_table` is the namespace table of a block with the payload. The payload's info and index
+    /// are read from its bytes as they pass, so that the store never holds it whole. A payload the
+    /// store holds already is not written again, and `chunks` is read to its end all the same.
     pub async fn hold(
         &self,
         commitment: &VidCommitment,
         ns_table: &NsTable,
-        payload: Bytes,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
     ) -> anyhow::Result<()> {
-        self.keep(commitment, ns_table, payload, true).await
+        self.keep(commitment, ns_table, size, chunks, true).await
     }
 
-    /// Stores `payload`, whose VID commitment is `commitment`, in the object store now.
+    /// Stores `payload`, whose VID commitment is `commitment`, in the object store now, with its
+    /// info and index.
     ///
     /// `ns_table` is the namespace table of a block with the payload. A payload in the object store
     /// already is not written again.
@@ -211,37 +208,9 @@ impl PayloadStore {
         ns_table: &NsTable,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        self.keep(commitment, ns_table, payload, false).await
-    }
-
-    /// Records the index of `payload`, whose VID commitment is `commitment`.
-    ///
-    /// It is apart from [`Self::hold`], since a payload is reported durable without waiting for
-    /// its index, which hashes every transaction.
-    pub async fn index(
-        &self,
-        commitment: &VidCommitment,
-        ns_table: &NsTable,
-        payload: Bytes,
-    ) -> anyhow::Result<()> {
-        // Before the record is read, so that the index is not written after the payload expired,
-        // with nothing to delete it.
-        self.records
-            .touch(commitment, &PayloadRecord::default())
-            .await?;
-        let record = self.records.record(commitment).await?.unwrap_or_default();
-        if record.index.is_some() {
-            // A write that stopped before it filled the heights left them waiting.
-            return self.fill(commitment).await;
-        }
-        let ns_table = ns_table.clone();
-        let index = tokio::task::spawn_blocking(move || index_of(&payload, &ns_table)).await?;
-        let update = PayloadRecord {
-            index: Some(index),
-            ..Default::default()
-        };
-        self.records.touch(commitment, &update).await?;
-        self.fill(commitment).await
+        let size = payload.len() as u64;
+        let chunks = stream::once(future::ready(Ok(payload)));
+        self.keep(commitment, ns_table, size, chunks, false).await
     }
 
     /// Records the payload `commitment` in use by a block about to be stored.
@@ -276,52 +245,6 @@ impl PayloadStore {
         Ok(())
     }
 
-    /// Indexes the payloads in the object store that heights wait for and that have no index.
-    ///
-    /// The index of a held payload is computed after it is reported durable, and can be skipped,
-    /// fail or be lost to a restart; this computes it from the object store. Returns how many
-    /// payloads it indexed. A payload that fails is left for the next run.
-    pub async fn index_missing(&self) -> anyhow::Result<usize> {
-        let mut after = None;
-        let mut indexed = 0;
-        loop {
-            let page = self.records.unindexed(after.as_ref(), INDEX_PAGE).await?;
-            for (commitment, height) in &page {
-                // The namespace table comes from a block with the payload.
-                let index = async {
-                    let Some(item) = self.chain.item(*height).await? else {
-                        return Ok(false);
-                    };
-                    let ns_table = item.proposal.block_header().metadata().clone();
-                    let record = self.records.record(commitment).await?;
-                    let Some(info) = record.and_then(|record| record.info) else {
-                        return Ok(false);
-                    };
-                    let mut payload = BytesMut::new();
-                    if info.size > 0 {
-                        let Some(mut chunks) = self.objects.get(commitment, 0..info.size).await?
-                        else {
-                            return Ok(false);
-                        };
-                        while let Some(chunk) = chunks.try_next().await? {
-                            payload.extend_from_slice(&chunk);
-                        }
-                    }
-                    self.index(commitment, &ns_table, payload.freeze()).await?;
-                    anyhow::Ok(true)
-                };
-                match index.await {
-                    Ok(done) => indexed += usize::from(done),
-                    Err(err) => tracing::warn!(%commitment, "indexing a payload failed: {err:#}"),
-                }
-            }
-            if page.len() < INDEX_PAGE {
-                return Ok(indexed);
-            }
-            after = page.last().map(|(commitment, _)| *commitment);
-        }
-    }
-
     /// Deletes the payloads that no stored block has and that were last in use before `time`.
     ///
     /// Returns how many it deleted. A payload that fails to expire is left for the next prune.
@@ -354,7 +277,13 @@ impl PayloadStore {
                         expired += usize::from(deleted);
                         settled += 1;
                     },
-                    Err(err) => tracing::warn!(%commitment, "expiring a payload failed: {err:#}"),
+                    Err(err) => {
+                        tracing::warn!(
+                            %commitment,
+                            err = %with_causes(&err),
+                            "expiring a payload failed",
+                        )
+                    },
                 }
             }
             if unused.len() < EXPIRE_PAGE || settled == 0 {
@@ -363,15 +292,17 @@ impl PayloadStore {
         }
     }
 
-    /// Writes `payload` unless the store has it: staged if `stage` and the store stages, else
-    /// uploaded.
+    /// Writes the payload `chunks` gives unless the store has it: staged if `stage` and the store
+    /// stages, else uploaded.
     async fn keep(
         &self,
         commitment: &VidCommitment,
         ns_table: &NsTable,
-        payload: Bytes,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
         stage: bool,
     ) -> anyhow::Result<()> {
+        let mut chunks = pin!(chunks);
         // Before the record is read, so that an expiry of the payload under way ends first, and a
         // later one finds it in use.
         self.records
@@ -379,29 +310,46 @@ impl PayloadStore {
             .await?;
         let record = self.records.record(commitment).await?.unwrap_or_default();
         if record.stored || (stage && record.info.is_some()) {
+            while chunks.try_next().await?.is_some() {}
             // A write that stopped before it filled the heights left them waiting.
             return self.fill(commitment).await;
         }
-        let ns_table = ns_table.clone();
-        let described = payload.clone();
-        let info = tokio::task::spawn_blocking(move || info_of(&described, &ns_table)).await?;
+        let mut scan = Scan::new(ns_table, size)?;
         let staging = self.staging.as_ref().filter(|_| stage);
-        let staged = match staging {
-            Some(staging) => Some(staging.stage(commitment, &payload).await?),
-            None => {
-                self.objects.put(commitment, payload).await?;
-                None
+        let mut writer = match staging {
+            Some(staging) => Writer::Staged(staging.writer(commitment).await?),
+            None => Writer::Object(self.objects.writer(commitment, size).await?),
+        };
+        let written = async {
+            while let Some(chunk) = chunks.try_next().await? {
+                scan.update(&chunk)?;
+                writer.write(chunk).await?;
+            }
+            scan.finish()
+        };
+        let (info, index) = match written.await {
+            Ok(read) => read,
+            Err(err) => {
+                writer.abort().await;
+                return Err(err);
             },
         };
+        let staged = writer.finish().await?;
         let update = PayloadRecord {
             info: Some(info),
-            index: None,
+            index: Some(index),
             stored: staged.is_none(),
         };
-        self.records.touch(commitment, &update).await?;
+        let recorded = self.records.touch(commitment, &update).await;
         if let (Some(staging), Some(staged)) = (staging, staged) {
-            staging.queue(staged);
+            // A staged payload without a record would be uploaded only to be deleted.
+            if recorded.is_err() {
+                staging.discard(&staged).await;
+            } else {
+                staging.queue(staged);
+            }
         }
+        recorded?;
         self.fill(commitment).await
     }
 
@@ -430,45 +378,107 @@ impl PayloadStore {
     }
 }
 
-/// The info of `payload`, whose namespace table is `ns_table`.
-fn info_of(payload: &[u8], ns_table: &NsTable) -> PayloadInfo {
-    let decoded = Payload::from_bytes(payload, ns_table);
-    PayloadInfo {
-        blake3: *blake3::hash(payload).as_bytes(),
-        size: payload.len() as u64,
-        num_transactions: decoded.num_transactions(ns_table) as u64,
+/// Where [`PayloadStore::keep`] writes a payload.
+enum Writer {
+    Staged(StagedWriter),
+    Object(ObjectWriter),
+}
+
+impl Writer {
+    async fn write(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+        match self {
+            Self::Staged(writer) => writer.write(&bytes).await,
+            Self::Object(writer) => writer.write(bytes).await,
+        }
+    }
+
+    /// Makes the written payload durable; returns the name of the staged file, if staged.
+    async fn finish(self) -> anyhow::Result<Option<String>> {
+        match self {
+            Self::Staged(writer) => writer.finish().await.map(Some),
+            Self::Object(writer) => writer.finish().await.map(|()| None),
+        }
+    }
+
+    async fn abort(self) {
+        match self {
+            Self::Staged(writer) => writer.abort().await,
+            Self::Object(writer) => writer.abort().await,
+        }
     }
 }
 
-/// The index of `payload`, whose namespace table is `ns_table`.
-///
-/// It counts as main's query service counts: a namespace's bytes are its range of the payload,
-/// and a namespace is listed once it has a transaction.
-fn index_of(payload: &[u8], ns_table: &NsTable) -> PayloadIndex {
-    let decoded = Payload::from_bytes(payload, ns_table);
-    let byte_len = decoded.byte_len();
-    let mut index = PayloadIndex {
-        total: Totals {
-            transactions: 0,
-            bytes: payload.len() as u64,
-        },
-        ..Default::default()
-    };
-    for (position, transaction) in QueryablePayload::<SeqTypes>::enumerate(&decoded, ns_table) {
-        index.transactions.push(transaction.commit());
-        index.total.transactions += 1;
-        let namespace = transaction.namespace();
-        match index.namespaces.iter_mut().find(|(id, _)| *id == namespace) {
-            Some((_, totals)) => totals.transactions += 1,
-            None => {
-                let range = ns_table.ns_range(&position.ns_index, &byte_len);
-                let totals = Totals {
-                    transactions: 1,
-                    bytes: range.as_block_range().len() as u64,
-                };
-                index.namespaces.push((namespace, totals));
-            },
-        }
+/// What the store reads from a payload as its bytes pass: its info and its index.
+struct Scan {
+    size: u64,
+    blake3: blake3::Hasher,
+    payload: PayloadScan,
+}
+
+impl Scan {
+    /// A scan of a payload of `size` bytes whose namespace table is `ns_table`.
+    fn new(ns_table: &NsTable, size: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            size,
+            blake3: blake3::Hasher::new(),
+            payload: PayloadScan::new(ns_table, usize::try_from(size)?),
+        })
     }
-    index
+
+    /// Reads the next `bytes` of the payload.
+    fn update(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.payload.update(bytes)?;
+        self.blake3.update(bytes);
+        Ok(())
+    }
+
+    /// The payload's info and index, once the whole payload is read.
+    ///
+    /// The index counts as main's query service counts: a namespace's bytes are its range of the
+    /// payload, and a namespace is listed once it has a transaction.
+    fn finish(self) -> anyhow::Result<(PayloadInfo, PayloadIndex)> {
+        let scanned = self.payload.finish()?;
+        let info = PayloadInfo {
+            blake3: *self.blake3.finalize().as_bytes(),
+            size: self.size,
+            num_transactions: scanned.num_transactions as u64,
+        };
+        let namespaces = match scanned.index {
+            Ok(namespaces) => namespaces,
+            Err(refusal) => {
+                let refused = match refusal {
+                    espresso_types::IndexRefusal::NamespaceTable(_) => IndexRefusal::NamespaceTable,
+                    espresso_types::IndexRefusal::OverlappingTransactions => {
+                        IndexRefusal::OverlappingTransactions
+                    },
+                };
+                let index = PayloadIndex {
+                    refused: Some(refused),
+                    ..Default::default()
+                };
+                return Ok((info, index));
+            },
+        };
+        let mut index = PayloadIndex {
+            total: Totals {
+                transactions: 0,
+                bytes: self.size,
+            },
+            ..Default::default()
+        };
+        for namespace in namespaces {
+            let transactions = namespace.transactions.len() as u64;
+            if transactions == 0 {
+                continue;
+            }
+            index.total.transactions += transactions;
+            let totals = Totals {
+                transactions,
+                bytes: namespace.byte_len as u64,
+            };
+            index.namespaces.push((namespace.id, totals));
+            index.transactions.extend(namespace.transactions);
+        }
+        Ok((info, index))
+    }
 }

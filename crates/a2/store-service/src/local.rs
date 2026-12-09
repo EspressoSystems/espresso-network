@@ -15,7 +15,7 @@ use espresso_types::{
     v0_3::{EventKey, StakeTableEvent},
 };
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use hotshot_types::{
@@ -26,8 +26,8 @@ use hotshot_types::{
 };
 use membership::{EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus, Record,
-    Store, Totals,
+    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
+    RangeTotals, Record, Store,
 };
 
 use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore};
@@ -54,25 +54,16 @@ impl LocalStore {
         }
     }
 
-    /// Makes `payload`, whose VID commitment is `commitment`, durable, staged if the payload store
-    /// stages; see [`PayloadStore::hold`].
+    /// Makes the payload `commitment` of `size` bytes, which `chunks` gives in order, durable,
+    /// staged if the payload store stages; see [`PayloadStore::hold`].
     pub async fn hold_payload(
         &self,
         commitment: &VidCommitment,
         ns_table: &NsTable,
-        payload: Bytes,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
     ) -> anyhow::Result<()> {
-        self.payloads.hold(commitment, ns_table, payload).await
-    }
-
-    /// Records the index of `payload`; see [`PayloadStore::index`].
-    pub async fn index_payload(
-        &self,
-        commitment: &VidCommitment,
-        ns_table: &NsTable,
-        payload: Bytes,
-    ) -> anyhow::Result<()> {
-        self.payloads.index(commitment, ns_table, payload).await
+        self.payloads.hold(commitment, ns_table, size, chunks).await
     }
 
     /// Stores the stake table of `epoch` as consensus sent it.
@@ -94,12 +85,6 @@ impl LocalStore {
         records: Vec<Bytes>,
     ) -> anyhow::Result<()> {
         self.epochs.save_service_records(epoch, records).await
-    }
-
-    /// Indexes the stored payloads that heights wait for and that have no index; see
-    /// [`PayloadStore::index_missing`].
-    pub async fn index_missing(&self) -> anyhow::Result<usize> {
-        self.payloads.index_missing().await
     }
 
     /// Forgets the heights whose blocks are older than `retention`, but never the newest `keep`,
@@ -189,7 +174,7 @@ impl Store for LocalStore {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
         self.chain.totals(heights, namespace).await
     }
 
@@ -264,10 +249,7 @@ impl Store for LocalStore {
         ns_table: &NsTable,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        self.payloads
-            .upload(commitment, ns_table, payload.clone())
-            .await?;
-        self.payloads.index(commitment, ns_table, payload).await
+        self.payloads.upload(commitment, ns_table, payload).await
     }
 
     async fn save_membership(

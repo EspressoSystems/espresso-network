@@ -11,7 +11,7 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
+use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals};
 use tokio::sync::watch;
 
 use super::backend::{Backend, Row, seconds_up};
@@ -210,25 +210,27 @@ impl Backend for Mem {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
         Ok(self.read_state(|state| {
-            let mut totals = Totals::default();
+            let mut range = RangeTotals::default();
             if heights.is_empty() {
-                return totals;
+                return range;
             }
+            let totals = &mut range.totals;
             let indexes = state.indexes.range(heights);
             for (_, index) in indexes.filter(|(height, _)| state.rows.contains_key(height)) {
+                range.refused += u64::from(index.refused.is_some());
                 match namespace {
                     Some(namespace) => {
                         let of = index.namespaces.iter().find(|(id, _)| *id == namespace);
                         if let Some((_, of)) = of {
-                            totals += *of;
+                            *totals += *of;
                         }
                     },
-                    None => totals += index.total,
+                    None => *totals += index.total,
                 }
             }
-            totals
+            range
         }))
     }
 }
