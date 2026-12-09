@@ -10,6 +10,7 @@
 #![forbid(clippy::little_endian_bytes)]
 
 use std::{
+    collections::BTreeMap,
     fmt::{Debug, Display},
     hash::Hash,
 };
@@ -17,19 +18,27 @@ use std::{
 use alloy_primitives::U256;
 use ark_serialize::SerializationError;
 use bitvec::prelude::*;
-use committable::Committable;
 use jf_signature::SignatureError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tagged_base64::{TaggedBase64, Tb64Error};
 
 use super::EncodeBytes;
 use crate::{
-    bundle::Bundle,
     data::VidCommitment,
     light_client::{CircuitField, LightClientState, StakeTableState, ToFieldsLightClientCompat},
-    traits::node_implementation::NodeType,
-    utils::BuilderCommitment,
 };
+
+/// The signature scheme of a consensus key.
+///
+/// A stake table holds keys of one scheme, and an epoch signs with the scheme of
+/// its stake table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SchemeId {
+    /// BLS over BN254.
+    Bls,
+    /// SLH-DSA (FIPS 205).
+    SlhDsa,
+}
 
 /// Type representing stake table entries in a `StakeTable`
 pub trait StakeTableEntryType<K> {
@@ -135,16 +144,24 @@ pub trait SignatureKey:
     /// Validate a signature
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool;
 
-    /// Produce a signature
+    /// The signature scheme this key verifies.
+    fn scheme(&self) -> SchemeId;
+
+    /// Sign `data` with the secret of `scheme` in `private_key`.
     /// # Errors
-    /// If unable to sign the data with the key
+    /// If `private_key` holds no secret of `scheme`, or cannot sign the data.
     fn sign(
         private_key: &Self::PrivateKey,
         data: &[u8],
+        scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
     /// Produce a public key from a private key
     fn from_private(private_key: &Self::PrivateKey) -> Self;
+
+    /// The public key of `scheme` for `private_key`, or `None` if the private key
+    /// holds no secret of that scheme.
+    fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self>;
     /// Serialize a public key to bytes
     fn to_bytes(&self) -> Vec<u8>;
     /// Deserialize a public key from bytes
@@ -187,15 +204,34 @@ pub trait SignatureKey:
         qc: &Self::QcType,
     ) -> Result<Vec<Self::VerificationKeyType>, SignatureError>;
 
-    /// get the assembled signature and the `BitVec` separately from the assembled signature
-    fn sig_proof(signature: &Self::QcType) -> (Self::PureAssembledSignatureType, BitVec);
+    /// Which stake table entries signed `qc`, one bit per entry.
+    fn signer_bits(qc: &Self::QcType) -> &BitSlice;
 
-    /// assemble the signature from the partial signature and the indication of signers in `BitVec`
+    /// The bytes a certificate commitment covers for `qc`.
+    ///
+    /// They reach every leaf commitment, so they are a consensus rule and must not change for a
+    /// certificate that already exists.
+    ///
+    /// Each commitment of a certificate copies and hashes them. A scheme whose certificate is
+    /// large returns a digest of its signatures here, not the signatures.
+    fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
+
+    /// Assemble a certificate from `signatures`, each under its signer's index in the stake
+    /// table of `real_qc_pp`.
+    ///
+    /// A scheme that does not aggregate lists its signatures in index order, and a verifier
+    /// pairs each one with the key at its index. Taking them by index leaves no order for a
+    /// caller to get wrong.
+    ///
+    /// # Errors
+    /// Every implementation returns an error if an index is outside the stake table, or if the
+    /// stake of the signers is below the threshold of `real_qc_pp`. Signers that are not a
+    /// quorum on their own, as one group of a `TimeoutCertificate3` is, are assembled with
+    /// parameters built for a zero threshold.
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
-        signers: &BitSlice,
-        sigs: &[Self::PureAssembledSignatureType],
-    ) -> Self::QcType;
+        signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
+    ) -> Result<Self::QcType, SignatureError>;
 
     /// generates the genesis public key. Meant to be dummy/filler
     #[must_use]
@@ -267,48 +303,6 @@ pub trait BuilderSignatureKey:
         )
     }
 
-    /// validate signature over sequencing fee information
-    /// with the builder's public key (marketplace version)
-    fn validate_sequencing_fee_signature_marketplace(
-        &self,
-        signature: &Self::BuilderSignature,
-        fee_amount: u64,
-        view_number: u64,
-    ) -> bool {
-        self.validate_builder_signature(
-            signature,
-            &aggregate_fee_data_marketplace(fee_amount, view_number),
-        )
-    }
-
-    /// validate the bundle's signature using the builder's public key
-    fn validate_bundle_signature<TYPES: NodeType<BuilderSignatureKey = Self>>(
-        &self,
-        bundle: Bundle<TYPES>,
-    ) -> bool where {
-        let commitments = bundle
-            .transactions
-            .iter()
-            .flat_map(|txn| <[u8; 32]>::from(txn.commit()))
-            .collect::<Vec<u8>>();
-
-        self.validate_builder_signature(&bundle.signature, &commitments)
-    }
-
-    /// validate signature over block information with the builder's public key
-    fn validate_block_info_signature(
-        &self,
-        signature: &Self::BuilderSignature,
-        block_size: u64,
-        fee_amount: u64,
-        payload_commitment: &BuilderCommitment,
-    ) -> bool {
-        self.validate_builder_signature(
-            signature,
-            &aggregate_block_info_data(block_size, fee_amount, payload_commitment),
-        )
-    }
-
     /// sign the message with the builder's private key
     /// # Errors
     /// If unable to sign the data with the key
@@ -326,51 +320,6 @@ pub trait BuilderSignatureKey:
         metadata: &Metadata,
     ) -> Result<Self::BuilderSignature, Self::SignError> {
         Self::sign_builder_message(private_key, &aggregate_fee_data(fee_amount, metadata))
-    }
-
-    /// sign sequencing fee offer, with the payload commitment included
-    /// # Errors
-    /// If unable to sign the data with the key
-    fn sign_fee_with_vid_commitment<Metadata: EncodeBytes>(
-        private_key: &Self::BuilderPrivateKey,
-        fee_amount: u64,
-        metadata: &Metadata,
-        vid_commitment: &VidCommitment,
-    ) -> Result<Self::BuilderSignature, Self::SignError> {
-        Self::sign_builder_message(
-            private_key,
-            &aggregate_fee_data_with_vid_commitment(fee_amount, metadata, vid_commitment),
-        )
-    }
-
-    /// sign transactions (marketplace version)
-    /// # Errors
-    /// If unable to sign the data with the key
-    fn sign_bundle<TYPES: NodeType>(
-        private_key: &Self::BuilderPrivateKey,
-        transactions: &[TYPES::Transaction],
-    ) -> Result<Self::BuilderSignature, Self::SignError> {
-        let commitments = transactions
-            .iter()
-            .flat_map(|txn| <[u8; 32]>::from(txn.commit()))
-            .collect::<Vec<u8>>();
-
-        Self::sign_builder_message(private_key, &commitments)
-    }
-
-    /// sign information about offered block
-    /// # Errors
-    /// If unable to sign the data with the key
-    fn sign_block_info(
-        private_key: &Self::BuilderPrivateKey,
-        block_size: u64,
-        fee_amount: u64,
-        payload_commitment: &BuilderCommitment,
-    ) -> Result<Self::BuilderSignature, Self::SignError> {
-        Self::sign_builder_message(
-            private_key,
-            &aggregate_block_info_data(block_size, fee_amount, payload_commitment),
-        )
     }
 
     /// Generate a new key pair
@@ -400,27 +349,6 @@ fn aggregate_fee_data_with_vid_commitment<Metadata: EncodeBytes>(
     fee_info.extend_from_slice(vid_commitment.as_ref());
 
     fee_info
-}
-
-/// Aggregate all inputs used for signature over fee data
-fn aggregate_fee_data_marketplace(fee_amount: u64, view_number: u64) -> Vec<u8> {
-    let mut fee_info = Vec::new();
-    fee_info.extend_from_slice(fee_amount.to_be_bytes().as_ref());
-    fee_info.extend_from_slice(view_number.to_be_bytes().as_ref());
-    fee_info
-}
-
-/// Aggregate all inputs used for signature over block info
-fn aggregate_block_info_data(
-    block_size: u64,
-    fee_amount: u64,
-    payload_commitment: &BuilderCommitment,
-) -> Vec<u8> {
-    let mut block_info = Vec::new();
-    block_info.extend_from_slice(block_size.to_be_bytes().as_ref());
-    block_info.extend_from_slice(fee_amount.to_be_bytes().as_ref());
-    block_info.extend_from_slice(payload_commitment.as_ref());
-    block_info
 }
 
 /// Light client state signature key with minimal requirements

@@ -10,19 +10,20 @@ use bon::Builder;
 use cliquenet::noise::Protocol;
 use committable::{Commitment, Committable};
 use hotshot_example_types::{
-    block_types::TestTransaction, node_types::TestTypes, storage_types::TestStorage,
+    block_types::TestTransaction, membership::fetcher::ExternalMessage, node_types::TestTypes,
+    storage_types::TestStorage,
 };
+use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
-    data::ViewNumber,
+    data::{EpochNumber, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
-    event::{Event, EventType},
     message::UpgradeLock,
     signature_key::BLSPubKey,
     simple_certificate::TimeoutEvidence,
     simple_vote::HasEpoch,
-    traits::{metrics::NoMetrics, signature_key::SignatureKey},
+    traits::signature_key::SignatureKey,
     vote::HasViewNumber,
     x25519::Keypair,
 };
@@ -202,7 +203,7 @@ pub struct TestRunner {
     decided_transactions: BTreeMap<ViewNumber, Vec<Commitment<TestTransaction>>>,
 
     /// The version upgrade every node is configured for. Trivial by default.
-    #[builder(default = versions::Upgrade::trivial(versions::NEW_PROTOCOL_VERSION))]
+    #[builder(default = versions::Upgrade::trivial(crate::helpers::test_version()))]
     upgrade: versions::Upgrade,
 
     /// Windows for the upgrade sub-protocol. Disabled by default.
@@ -213,10 +214,20 @@ pub struct TestRunner {
     /// network, combined with `starved_of_shares`.
     drop_inbound: Option<DropInbound>,
 
+    /// The first epoch whose certificates no node relays. Every epoch's are
+    /// relayed by default.
+    withhold_certificates_from: Option<EpochNumber>,
+
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
     #[builder(skip)]
     node_locks: Vec<Option<UpgradeLock<TestTypes>>>,
+
+    /// The views each node timed out in, exposed so tests can assert that a
+    /// node kept up: a run passes with one node behind, as long as a quorum
+    /// decides every view.
+    #[builder(skip)]
+    node_timeouts: Vec<BTreeSet<ViewNumber>>,
 }
 
 #[derive(Debug)]
@@ -379,6 +390,10 @@ impl TestRunner {
         &self.decided_transactions
     }
 
+    pub fn node_timeouts(&self) -> &[BTreeSet<ViewNumber>] {
+        &self.node_timeouts
+    }
+
     pub fn node_locks(&self) -> &[Option<UpgradeLock<TestTypes>>] {
         &self.node_locks
     }
@@ -430,7 +445,7 @@ impl TestRunner {
         EpochMembershipCoordinator<TestTypes>,
         TestStorage<TestTypes>,
         CoordinatorClient<TestTypes>,
-        Sender<Event<TestTypes>>,
+        Sender<ExternalMessage>,
     ) {
         match &self.stake_table_schedule {
             Some(schedule) => mock_membership_with_client_and_schedule(
@@ -546,6 +561,7 @@ impl TestRunner {
                     lock: upgrade_lock,
                     config: self.upgrade_config.clone(),
                 },
+                self.withhold_certificates_from,
                 external_tx,
             )
             .await;
@@ -647,7 +663,9 @@ impl TestRunner {
                                 // Create a fresh coordinator; it resumes
                                 // from the persisted anchor when storage is
                                 // persistent, from genesis otherwise.
-                                if !self.persistent_storage {
+                                if self.persistent_storage {
+                                    self.node_storages[change.idx].mark_restart().await;
+                                } else {
                                     self.node_storages[change.idx] = TestStorage::default();
                                 }
                                 let upgrade_lock = self.make_upgrade_lock(change.idx).await;
@@ -683,6 +701,7 @@ impl TestRunner {
                                         lock: upgrade_lock,
                                         config: self.upgrade_config.clone(),
                                     },
+                                    self.withhold_certificates_from,
                                     external_tx,
                                 )
                                 .await;
@@ -764,9 +783,10 @@ impl TestRunner {
             }
         }
 
+        self.node_timeouts = node_timeouts;
         Self::verify_correctness(
             &node_commits,
-            &node_timeouts,
+            &self.node_timeouts,
             &all_expected_failures,
             &self.tolerated_failed_views,
             self.target_decisions,
@@ -937,7 +957,7 @@ async fn run_node(
     output_tx: UnboundedSender<TaggedEvent>,
     idx: usize,
     generation: u64,
-    external_events_tx: Sender<Event<TestTypes>>,
+    external_events_tx: Sender<ExternalMessage>,
     mut cancel: oneshot::Receiver<oneshot::Sender<()>>,
 ) {
     let mut commits: BTreeMap<ViewNumber, [u8; 32]> = BTreeMap::new();
@@ -945,13 +965,10 @@ async fn run_node(
     let _forward = AbortOnDropHandle::new(tokio::spawn(async move {
         while let Some(m) = external_rx.recv().await {
             let _ = external_events_tx
-                .broadcast_direct(Event {
-                    // The test leaf fetcher ignores the view.
+                .broadcast_direct(ExternalMessage {
+                    // The external channel does not carry a consensus view.
                     view_number: ViewNumber::genesis(),
-                    event: EventType::ExternalMessageReceived {
-                        sender: m.sender,
-                        data: m.data,
-                    },
+                    data: m.data,
                 })
                 .await;
         }
@@ -995,7 +1012,9 @@ async fn run_node(
                 // from this anchor.
                 if let Some(newest) = leaves.first() {
                     if let Some(cert2) = cert2 {
-                        storage.insert_cert2(cert2.view_number, cert2.clone()).await;
+                        storage
+                            .insert_cert2(newest.view_number(), cert2.clone())
+                            .await;
                     }
                     storage
                         .update_anchor_leaf(newest.clone(), cert1.clone())

@@ -29,14 +29,10 @@ use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
 use futures::future::Future;
+use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_types::{
     data::VidShare,
-    traits::{
-        EncodeBytes,
-        block_contents::BlockHeader,
-        metrics::{Counter, Gauge, Histogram, Metrics},
-        node_implementation::NodeType,
-    },
+    traits::{EncodeBytes, block_contents::BlockHeader, node_implementation::NodeType},
 };
 use itertools::Itertools;
 use jf_merkle_tree_compat::prelude::MerkleProof;
@@ -517,8 +513,14 @@ impl Transaction<Prune> {
     /// and re-evaluates with a fresh snapshot after the insert commits. If the payload was
     /// already deleted, the inserting SERIALIZABLE transaction gets a serialization error
     /// and retries, recreating the payload.
+    ///
+    /// Deletes at most `cert2_limit` cert2s at or below `height`, the lowest first.
     #[instrument(skip(self))]
-    pub(super) async fn delete_batch(&mut self, height: u64) -> anyhow::Result<()> {
+    pub(super) async fn delete_batch(
+        &mut self,
+        height: u64,
+        cert2_limit: u64,
+    ) -> anyhow::Result<()> {
         let res = query("DELETE FROM transactions WHERE block_height <= $1")
             .bind(height as i64)
             .execute(self.as_mut())
@@ -532,6 +534,8 @@ impl Transaction<Prune> {
             .await
             .context("deleting leaf2")?;
         tracing::debug!(rows_affected = res.rows_affected(), "pruned leaf2");
+
+        self.delete_cert2s(height, cert2_limit).await?;
 
         let res = query("DELETE FROM header WHERE height <= $1")
             .bind(height as i64)
@@ -578,6 +582,27 @@ impl Transaction<Prune> {
             "garbage collected VID common"
         );
 
+        Ok(())
+    }
+
+    /// Delete the lowest `limit` cert2s at or below `height`.
+    ///
+    /// Every reader of a cert2 needs the leaf at its height too, so cert2s are pruned with the
+    /// leaves. The limit keeps a batch small on a node that has a backlog of cert2s from versions
+    /// that did not prune them.
+    async fn delete_cert2s(&mut self, height: u64, limit: u64) -> anyhow::Result<()> {
+        // Neither backend has a portable `DELETE ... LIMIT`.
+        let res = query(
+            "DELETE FROM cert2 WHERE height IN (
+                SELECT height FROM cert2 WHERE height <= $1 ORDER BY height LIMIT $2
+             )",
+        )
+        .bind(height as i64)
+        .bind(limit as i64)
+        .execute(self.as_mut())
+        .await
+        .context("deleting cert2")?;
+        tracing::debug!(rows_affected = res.rows_affected(), "pruned cert2");
         Ok(())
     }
 
@@ -679,23 +704,44 @@ impl Transaction<Prune> {
 }
 
 impl<Mode> Transaction<Mode> {
-    pub(super) const PRUNED_HEIGHT_ID: i32 = 1;
-    pub(super) const STATE_PRUNED_HEIGHT_ID: i32 = 2;
+    pub const PRUNED_HEIGHT_ID: i32 = 1;
+    pub const STATE_PRUNED_HEIGHT_ID: i32 = 2;
     pub(super) const STATE_START_HEIGHT_ID: i32 = 3;
 }
 
 /// Query service specific mutations.
 impl Transaction<Write> {
-    /// Record the height of the latest pruned header.
-    pub(crate) async fn save_pruned_height(&mut self, height: u64) -> anyhow::Result<()> {
-        self.upsert(
-            "pruned_height",
-            ["id", "last_height"],
-            ["id"],
-            [(Self::PRUNED_HEIGHT_ID, height as i64)],
-        )
-        .await
-        .context("updating pruned height")
+    /// Record the height of the latest pruned header, and return the height now stored.
+    ///
+    /// A lower height than the stored one leaves it as is. The pruner and a fresh pruned start both
+    /// write it, and a pruner run reads its starting height long before it writes. If a fresh
+    /// pruned start saves its height in between, a plain overwrite would move the height back down,
+    /// and the fetches of missing parents would then download the whole history. The plain
+    /// `upsert` helper can neither keep the larger value nor return the stored one.
+    pub(crate) async fn save_pruned_height(&mut self, height: u64) -> anyhow::Result<u64> {
+        let stmt = format!(
+            "INSERT INTO pruned_height (id, last_height) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET last_height = {MAX_FN}(pruned_height.last_height, \
+             excluded.last_height)
+             RETURNING last_height",
+            MAX_FN = Db::MAX_FN,
+        );
+        let (stored,) = query_as::<(i64,)>(&stmt)
+            .bind(Self::PRUNED_HEIGHT_ID)
+            .bind(height as i64)
+            .fetch_one(self.as_mut())
+            .await
+            .context("updating pruned height")?;
+        Ok(stored as u64)
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl crate::testing::consensus::SavePrunedHeight for Transaction<Write> {
+    async fn save_pruned_height(&mut self, height: u64) -> anyhow::Result<()> {
+        Transaction::<Write>::save_pruned_height(self, height).await?;
+        Ok(())
     }
 }
 

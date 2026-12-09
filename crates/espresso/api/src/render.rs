@@ -33,15 +33,17 @@ use hotshot_query_service_types::{
 };
 use hotshot_types::{
     HotShotConfig, PeerConfig,
+    consensus_signature::ConsensusQc,
     data::{Leaf2, VidCommon, VidShare, ViewChangeEvidence2},
     light_client::LCV3StateSignatureRequestBody,
     network::BuilderType,
+    signature_key::BLSPubKey,
     simple_certificate::{
         Certificate2, CertificatePair, SimpleCertificate, SuccessThreshold, Threshold,
         TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
     },
-    simple_vote::{QuorumData2, Voteable},
-    traits::EncodeBytes as _,
+    simple_vote::{LockView, QuorumData2, Voteable},
+    traits::{EncodeBytes as _, signature_key::SignatureKey},
     vid::advz::{LargeRangeProofType, SmallRangeProofType},
 };
 use jf_merkle_tree_compat::{
@@ -55,9 +57,12 @@ use light_client::consensus::{
 };
 use tagged_base64::TaggedBase64;
 
-use crate::proto::{
-    self, advz_merkle_node::Node, header_response::Header as Shape,
-    resolvable_chain_config::ChainConfig,
+use crate::{
+    proto::{
+        self, advz_merkle_node::Node, header_response::Header as Shape,
+        resolvable_chain_config::ChainConfig,
+    },
+    v1::node::StakeTableWithEpochNumber,
 };
 
 impl From<ResolvableChainConfig> for proto::ResolvableChainConfig {
@@ -333,8 +338,17 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
     }
 }
 
-impl From<RegisteredValidator<PubKey>> for proto::Validator {
-    fn from(registered: RegisteredValidator<PubKey>) -> Self {
+impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
+    fn from(table: StakeTableWithEpochNumber<SeqTypes>) -> Self {
+        Self {
+            epoch: table.epoch.map(|epoch| *epoch),
+            stake_table: table.stake_table.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
+    fn from(registered: RegisteredValidator<BLSPubKey>) -> Self {
         let mut delegators: Vec<_> = registered
             .delegators
             .into_iter()
@@ -833,13 +847,22 @@ where
     V: Voteable<SeqTypes>,
     T: Threshold<SeqTypes>,
 {
+    cert.signatures.as_ref().map(qc_signatures)
+}
+
+/// An aggregate signature and who signed it.
+fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatures {
+    // `SignatureKey` has no accessor for the aggregate, which only a scheme that aggregates has.
+    let signature = match qc {
+        ConsensusQc::Bls(signature, _) => signature.to_string(),
+        // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
+        ConsensusQc::SlhDsa(_) => String::new(),
+    };
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
-    cert.signatures
-        .as_ref()
-        .map(|(signature, signers)| proto::QuorumSignatures {
-            signature: signature.to_string(),
-            signers: signers.iter().by_vals().collect(),
-        })
+    proto::QuorumSignatures {
+        signature,
+        signers: PubKey::signer_bits(qc).iter().by_vals().collect(),
+    }
 }
 
 impl From<&QuorumData2<SeqTypes>> for proto::QuorumData2 {
@@ -949,14 +972,23 @@ impl From<&TimeoutCertificate2<SeqTypes>> for proto::TimeoutCertificate2 {
 
 impl From<&TimeoutCertificate3<SeqTypes>> for proto::TimeoutCertificate3 {
     fn from(cert: &TimeoutCertificate3<SeqTypes>) -> Self {
+        let lock_view = |lock: &LockView| proto::LockView {
+            epoch: lock.epoch.u64(),
+            view: lock.view.u64(),
+        };
         proto::TimeoutCertificate3 {
-            data: Some(proto::TimeoutData3 {
-                view: cert.data.view.u64(),
-                epoch: cert.data.epoch.u64(),
-            }),
-            vote_commitment: cert.vote_commitment().to_string(),
             view_number: cert.view_number.u64(),
-            signatures: quorum_signatures(cert),
+            epoch: cert.epoch.u64(),
+            lock_cert: cert.lock_cert().map(Into::into),
+            signatures: Some(qc_signatures(&cert.latest.signatures)),
+            earlier: cert
+                .earlier
+                .iter()
+                .map(|group| proto::TimeoutSignatures {
+                    lock: group.lock.as_ref().map(lock_view),
+                    signatures: Some(qc_signatures(&group.signatures)),
+                })
+                .collect(),
         }
     }
 }
@@ -1118,9 +1150,11 @@ impl From<&FinalityProof> for proto::FinalityProof {
             FinalityProof::HotStuff2 {
                 committing_qc,
                 deciding_qc,
+                deciding_leaf,
             } => Proof::HotStuff2(proto::HotStuff2Finality {
                 committing_qc: Some(committing_qc.as_ref().into()),
                 deciding_qc: Some(deciding_qc.as_ref().into()),
+                deciding_leaf: Some(deciding_leaf.as_ref().into()),
             }),
             FinalityProof::NewProtocol { cert2, leaf_qc } => {
                 Proof::NewProtocol(proto::NewProtocolFinality {
@@ -1132,10 +1166,14 @@ impl From<&FinalityProof> for proto::FinalityProof {
                 precommit_qc,
                 committing_qc,
                 deciding_qc,
+                committing_leaf,
+                deciding_leaf,
             } => Proof::HotStuff(proto::HotStuffFinality {
                 precommit_qc: Some(precommit_qc.as_ref().into()),
                 committing_qc: Some(committing_qc.as_ref().into()),
                 deciding_qc: Some(deciding_qc.as_ref().into()),
+                committing_leaf: Some(committing_leaf.as_ref().into()),
+                deciding_leaf: Some(deciding_leaf.as_ref().into()),
             }),
         };
         proto::FinalityProof { proof: Some(arm) }
