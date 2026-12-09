@@ -18,7 +18,8 @@ pub type Signature<T> = <<T as NodeType>::SignatureKey as SignatureKey>::PureAss
 /// Why a [`Signer`] could not sign.
 #[derive(Debug, thiserror::Error)]
 pub enum SignError<T: NodeType> {
-    /// The stake table of the message's epoch is not in memory.
+    /// The stake table of the message's epoch is not in memory, and the epoch
+    /// is below the first SLH-DSA epoch the membership knows, or it knows none.
     #[error("no stake table in memory for epoch {0}")]
     NoStakeTable(EpochNumber),
     /// The key could not sign.
@@ -59,8 +60,8 @@ impl<T: NodeType> Signer<T> {
     /// stake table.
     ///
     /// # Errors
-    /// If the stake table of `epoch` is not in memory, or the key cannot sign
-    /// `data`.
+    /// If the scheme of `epoch` is not known (see [`Signer::id`]), or the key
+    /// cannot sign `data`.
     pub fn sign(
         &self,
         epoch: Option<EpochNumber>,
@@ -72,8 +73,12 @@ impl<T: NodeType> Signer<T> {
 
     /// This node's public key for a message of `epoch`, or of no epoch (`None`):
     /// its key of the scheme of that epoch's stake table. That is the BLS key
-    /// when the private key holds no secret of that scheme, or when the stake
-    /// table is not in memory.
+    /// when the private key holds no secret of that scheme.
+    ///
+    /// For an epoch whose stake table is not in memory, the scheme is SLH-DSA
+    /// from the membership's first SLH-DSA epoch on, as the switch has no way
+    /// back. Below that epoch, or when the membership knows none, the scheme is
+    /// not known and the key is the BLS key.
     ///
     /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
     pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
@@ -90,10 +95,13 @@ impl<T: NodeType> Signer<T> {
             let genesis = self.memberships.membership().genesis_stake_tables();
             return Ok(stake_table_scheme(genesis.stake_table()));
         };
-        self.memberships
-            .epoch_membership(epoch)
-            .map(|membership| membership.signature_scheme())
-            .ok_or(SignError::NoStakeTable(epoch))
+        if let Some(membership) = self.memberships.epoch_membership(epoch) {
+            return Ok(membership.signature_scheme());
+        }
+        match self.memberships.membership().first_slh_dsa_epoch() {
+            Some(first) if first <= epoch => Ok(SchemeId::SlhDsa),
+            _ => Err(SignError::NoStakeTable(epoch)),
+        }
     }
 }
 
