@@ -32,7 +32,8 @@ use tracing::{error, info, warn};
 use crate::{
     coordinator::metrics::{Measurement, finish_measurement},
     helpers::proposal_commitment,
-    message::{Certificate1, Proposal},
+    message::{Certificate1, Certificate2, Proposal},
+    state::StateEntry,
 };
 
 const RETRY_DELAY: Duration = Duration::from_millis(300);
@@ -149,6 +150,19 @@ pub trait ConsensusStorage<T: NodeType>: Send {
 
     /// Records that this node acted in `view`; reports [`StorageOutput::Action`].
     fn record_action(&mut self, view: ViewNumber, kind: ActionKind);
+
+    /// Records a decide: `leaves` newest first, the certificates that decided the newest, and
+    /// this node's VID share and the state of each leaf, where it has them.
+    ///
+    /// Called before the states of the decided leaves are dropped.
+    fn append_decided(
+        &mut self,
+        leaves: &[Leaf2<T>],
+        cert1: &Certificate1<T>,
+        cert2: Option<&Certificate2<T>>,
+        vid_shares: &[Option<VidDisperseShare2<T>>],
+        states: &[Option<&StateEntry<T>>],
+    );
 
     /// The next completed write that consensus waits on; pending while there is none.
     fn next(&mut self) -> impl Future<Output = Result<StorageOutput<T>, Self::Error>> + Send;
@@ -443,6 +457,18 @@ impl<T: NodeType, S: NewProtocolStorage<T>> ConsensusStorage<T> for Storage<T, S
             }
         });
         self.handles.entry(view).or_default().push(handle);
+    }
+
+    fn append_decided(
+        &mut self,
+        _leaves: &[Leaf2<T>],
+        _cert1: &Certificate1<T>,
+        _cert2: Option<&Certificate2<T>>,
+        _vid_shares: &[Option<VidDisperseShare2<T>>],
+        _states: &[Option<&StateEntry<T>>],
+    ) {
+        // The node stores decides from the decide events it builds from the same consensus
+        // output.
     }
 
     async fn next(&mut self) -> Result<StorageOutput<T>, Infallible> {
