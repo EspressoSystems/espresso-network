@@ -5130,6 +5130,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "bon",
+ "bytes",
  "cliquenet",
  "committable",
  "futures",
