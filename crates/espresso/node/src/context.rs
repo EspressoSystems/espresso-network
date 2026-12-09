@@ -24,6 +24,7 @@ use hotshot_new_protocol::{
     coordinator::{Coordinator, restored::Restored},
     leader_trace::{CsvLeaderTracer, LeaderTracerHandle},
     network::{Cliquenet, NetworkError, Role},
+    storage::Storage,
 };
 use hotshot_orchestrator::client::OrchestratorClient;
 use hotshot_types::{
@@ -38,6 +39,7 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
+    signer::Signer,
     traits::election::Membership,
     upgrade_config::UpgradeConfig,
     x25519,
@@ -222,19 +224,23 @@ where
             })
             .transpose()?;
 
+        let signer = Signer::new(
+            validator_config.private_key.clone(),
+            membership_coordinator.clone(),
+        );
         let (external_tx, external_rx) = unbounded_channel();
         let coordinator = Coordinator::maker()
             .membership_coordinator(membership_coordinator.clone())
             .network(coordinator_network)
             .initializer(&initializer)
             .upgrade_lock(upgrade_lock.clone())
-            .private_key(validator_config.private_key.clone())
+            .signer(signer.clone())
             .state_private_key(validator_config.state_private_key.clone())
             .stake_table_capacity(stake_table_capacity)
             .timeout_duration(Duration::from_secs(10))
             .empty_block_delay(empty_block_delay)
             .block_sizes(block_sizes)
-            .storage(Arc::clone(&persistence))
+            .storage(Storage::new(Arc::clone(&persistence), signer).with_metrics(metrics))
             .restored(Restored::from_initializer(
                 &initializer,
                 &membership_coordinator,

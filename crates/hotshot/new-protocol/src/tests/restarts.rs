@@ -16,6 +16,7 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
+    signer::Signer,
     traits::{
         signature_key::{SchemeId, SignatureKey},
         storage::Storage as _,
@@ -35,6 +36,7 @@ use crate::{
     helpers::{proposal_commitment, test_upgrade_lock},
     message::{Message, MessageType, Proposal, ProposalFetchMessage, Validated},
     network::Cliquenet,
+    storage::Storage,
     tests::common::{
         assertions::{any, is_proposal_paired},
         harness::TestHarness,
@@ -651,19 +653,20 @@ async fn restart_at(
     .await
     .unwrap();
 
+    let signer = Signer::new(private_key.clone(), membership.clone());
     let restored = Restored::from_initializer(&initializer, &membership, None, None, anchor_cert2);
     Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .private_key(private_key)
+        .signer(signer.clone())
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
         .timeout_duration(Duration::from_secs(30))
         .empty_block_delay(Duration::from_secs(1))
         .block_sizes(BTreeMap::new())
-        .storage(storage)
+        .storage(Storage::new(storage, signer))
         .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))

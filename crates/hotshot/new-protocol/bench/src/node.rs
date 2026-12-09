@@ -21,6 +21,7 @@ use hotshot_new_protocol::{
     outbox::Outbox,
     proposal::{ProposalValidator, VidShareValidator},
     state::StateManager,
+    storage::Storage,
     upgrade::UpgradeProtocol,
     vid::{VidDisperser, VidReconstructor},
     vote::VoteCollector,
@@ -43,7 +44,7 @@ use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use crate::{config::NodeConfig, membership::make_membership, metrics::MetricsCollector};
 
-type BenchCoordinator = Coordinator<TestTypes, TestStorage<TestTypes>>;
+type BenchCoordinator = Coordinator<TestTypes, Storage<TestTypes, TestStorage<TestTypes>>>;
 
 /// Build and run a single benchmark node.
 pub async fn run(cfg: NodeConfig) -> Result<()> {
@@ -246,10 +247,7 @@ async fn build_coordinator(
         .block_builder(block_builder)
         .proposal_validator(proposal_validator)
         .share_validator(share_validator)
-        .storage(hotshot_new_protocol::storage::Storage::new(
-            TestStorage::default(),
-            signer,
-        ))
+        .storage(Storage::new(TestStorage::default(), signer))
         .client(client)
         .membership_coordinator(membership)
         .outbox(Outbox::new())
