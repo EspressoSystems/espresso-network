@@ -6,7 +6,6 @@ use alloy::{
         utils::{format_ether, parse_ether},
     },
     providers::Provider as _,
-    signers::local::coins_bip39::{English, Mnemonic},
 };
 use anyhow::{Context as _, Result};
 use common::{MetadataCommand, Signer, TestSystemExt, base_cmd};
@@ -17,10 +16,7 @@ use espresso_types::{
     v0_3::{Fetcher, RegisteredValidator},
 };
 use hotshot_contract_adapter::{sol_types::StakeTableV3, stake_table::StakeTableContractVersion};
-use hotshot_types::{
-    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey,
-    traits::signature_key::SignatureKey as _, x25519,
-};
+use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey, x25519};
 use predicates::{prelude::PredicateBooleanExt, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use serde::Deserialize;
@@ -49,12 +45,6 @@ struct TestSignerConfig {
     account_index: Option<u32>,
     #[serde(default)]
     ledger: bool,
-}
-
-fn random_mnemonic() -> String {
-    Mnemonic::<English>::new(&mut rand::thread_rng())
-        .to_phrase()
-        .to_string()
 }
 
 mod common;
@@ -139,7 +129,7 @@ async fn test_cli_private_key_without_account_index() -> Result<()> {
 fn test_cli_create_and_remove_config_file_mnemonic() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     assert!(!config_path.exists());
 
@@ -2595,7 +2585,7 @@ async fn test_cli_export_calldata_all_operations_manual_inspect() -> Result<()> 
 fn test_cli_init_network_mainnet() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2628,7 +2618,7 @@ fn test_cli_init_network_mainnet() -> anyhow::Result<()> {
 fn test_cli_init_network_decaf() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2661,7 +2651,7 @@ fn test_cli_init_network_decaf() -> anyhow::Result<()> {
 fn test_cli_init_network_required() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2677,7 +2667,7 @@ fn test_cli_init_network_required() -> anyhow::Result<()> {
 
 #[test_log::test]
 fn test_cli_init_network_invalid() -> anyhow::Result<()> {
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("init")
@@ -2694,7 +2684,7 @@ fn test_cli_init_network_invalid() -> anyhow::Result<()> {
 fn test_cli_init_network_local() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -3729,7 +3719,7 @@ async fn test_cli_register_validator_with_espresso_mnemonic() -> Result<()> {
     let validator = fetch_validator(&system).await?;
     assert_eq!(
         validator.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
     assert_eq!(
         validator.state_ver_key,
@@ -3760,7 +3750,7 @@ async fn test_cli_register_validator_with_espresso_mnemonic_env() -> Result<()> 
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
     assert_eq!(
         fetch_validator(&system).await?.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
 
     Ok(())
@@ -3781,7 +3771,7 @@ async fn test_cli_espresso_mnemonic_defaults_to_index_zero() -> Result<()> {
     let validator = fetch_validator(&system).await?;
     assert_eq!(
         validator.stake_table_key,
-        Some(BLSPubKey::from_private(&espresso_keys(0).staking))
+        Some(BLSPubKey::from(&espresso_keys(0).staking))
     );
     // V2 does not record an x25519 key, so the mnemonic must not supply one.
     assert_eq!(validator.x25519_key, None);
@@ -3807,7 +3797,7 @@ async fn test_cli_update_consensus_keys_with_espresso_mnemonic(
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
     assert_eq!(
         fetch_validator(&system).await?.stake_table_key,
-        Some(BLSPubKey::from_private(&keys.staking))
+        Some(BLSPubKey::from(&keys.staking))
     );
 
     Ok(())

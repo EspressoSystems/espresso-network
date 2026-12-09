@@ -37,7 +37,7 @@ use super::{
     },
 };
 use crate::{
-    EpochSnapshot, FeeAccount, SeqTypes,
+    EpochSnapshot, FeeAccount, PubKey, SeqTypes,
     eth_signature_key::EthKeyPair,
     v0_3::{
         RewardAccountProofV1, RewardAccountV1, RewardMerkleCommitmentV1, RewardMerkleProofV1,
@@ -978,7 +978,7 @@ pub async fn get_leader_and_fetch_missing_rewards(
 
     let snapshot = membership.snapshot();
 
-    let leader: BLSPubKey = snapshot
+    let leader: PubKey = snapshot
         .leader(view)
         .context(format!("leader for epoch {epoch:?} not found"))?;
 

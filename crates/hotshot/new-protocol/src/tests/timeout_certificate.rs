@@ -9,6 +9,7 @@ use alloy::primitives::U256;
 use committable::RawCommitmentBuilder;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
+    consensus_signature::ConsensusQc,
     data::{EpochNumber, ViewNumber},
     epoch_membership::EpochMembership,
     signature_key::BLSPubKey,
@@ -89,7 +90,9 @@ async fn a_signer_in_two_groups_is_refused() {
     let setup = Setup::new().await;
     let mut cert = setup.certificate();
     let twice = UNLOCKED[0] as usize;
-    let (_, signers) = &mut cert.earlier[1].signatures;
+    let ConsensusQc::Bls(_, signers) = &mut cert.earlier[1].signatures else {
+        panic!("a BLS certificate");
+    };
     signers.set(twice, true);
     setup.assert_refused(&cert, "in two groups");
 }
@@ -98,7 +101,9 @@ async fn a_signer_in_two_groups_is_refused() {
 async fn a_group_with_no_signer_is_refused() {
     let setup = Setup::new().await;
     let mut cert = setup.certificate();
-    let (_, signers) = &mut cert.earlier[0].signatures;
+    let ConsensusQc::Bls(_, signers) = &mut cert.earlier[0].signatures else {
+        panic!("a BLS certificate");
+    };
     signers.fill(false);
     setup.assert_refused(&cert, "has no signer");
 }
@@ -107,7 +112,9 @@ async fn a_group_with_no_signer_is_refused() {
 async fn a_signer_vector_of_another_length_is_refused() {
     let setup = Setup::new().await;
     let mut cert = setup.certificate();
-    let (_, signers) = &mut cert.earlier[0].signatures;
+    let ConsensusQc::Bls(_, signers) = &mut cert.earlier[0].signatures else {
+        panic!("a BLS certificate");
+    };
     signers.push(false);
     setup.assert_refused(&cert, "does not match the stake table");
 }

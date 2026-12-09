@@ -1,11 +1,13 @@
 //! `SignatureKey::sign` and `SignatureKey::from_private_for` take the
 //! signature scheme to use.
 //!
-//! A BLS private key holds a BLS secret only. So for `SchemeId::Bls` it signs
-//! and has a public key, as before, and for `SchemeId::SlhDsa` it has neither.
+//! A `BLSPubKey` signs and has a public key only for `SchemeId::Bls`, as
+//! before. For `SchemeId::SlhDsa` it has neither, even when its private key
+//! holds an SLH-DSA secret.
 
 use hotshot_types::{
-    signature_key::{BLSPrivKey, BLSPubKey},
+    consensus_signature::ConsensusPrivKey,
+    signature_key::BLSPubKey,
     traits::signature_key::{SchemeId, SignatureKey},
 };
 
@@ -65,7 +67,7 @@ fn bls_signature_verifies_only_under_its_key_and_over_its_data() {
 #[test]
 fn bls_scheme_gives_the_same_signature_for_the_same_key_and_data() {
     let pairs = key_pairs();
-    let sign = |private_key: &BLSPrivKey, data: &[u8]| {
+    let sign = |private_key: &ConsensusPrivKey, data: &[u8]| {
         BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the BLS key signs")
     };
     for (i, (public_key, private_key)) in pairs.iter().enumerate() {
@@ -86,8 +88,8 @@ fn bls_scheme_gives_the_same_signature_for_the_same_key_and_data() {
     }
 }
 
-/// A BLS private key holds no SLH-DSA secret, so the SLH-DSA scheme fails to
-/// sign with it, also for empty data.
+/// A `BLSPubKey` never signs with the SLH-DSA scheme, so signing fails, also
+/// for empty data.
 #[test]
 fn slh_dsa_scheme_fails_to_sign_with_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
@@ -118,7 +120,7 @@ fn from_private_for_bls_is_the_public_key_of_the_pair() {
     }
 }
 
-/// A BLS private key has no SLH-DSA public key.
+/// A `BLSPubKey` is never an SLH-DSA key, so it has no SLH-DSA public key.
 #[test]
 fn from_private_for_slh_dsa_is_none_for_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
@@ -156,7 +158,7 @@ fn a_key_signs_with_a_scheme_exactly_when_it_has_a_public_key_of_it() {
 }
 
 /// Key pairs from several seeds, and several indices of each seed.
-fn key_pairs() -> Vec<(BLSPubKey, BLSPrivKey)> {
+fn key_pairs() -> Vec<(BLSPubKey, ConsensusPrivKey)> {
     [[0u8; 32], [1; 32], [42; 32]]
         .into_iter()
         .flat_map(|seed| {

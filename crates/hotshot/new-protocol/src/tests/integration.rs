@@ -6,9 +6,10 @@ use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, VidCommitment2, ViewNumber},
     epoch_membership::EpochMembership,
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, QuorumData2},
     stake_table::StakeTableEntries,
@@ -651,7 +652,7 @@ fn timeout_cert_naming(
     epoch: EpochNumber,
     membership: &EpochMembership<TestTypes>,
     public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutCertificate3<TestTypes> {
     let _ = (public_key, private_key);
     let mut cert = build_timeout_cert3_with_lock(named, epoch, None, membership);

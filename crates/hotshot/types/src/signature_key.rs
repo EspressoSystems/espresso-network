@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::U256;
 use ark_serialize::SerializationError;
-use bincode::Options;
 use bitvec::{bitvec, slice::BitSlice, vec::BitVec};
 use generic_array::GenericArray;
 use jf_signature::{
@@ -22,6 +21,7 @@ use rand_chacha::ChaCha20Rng;
 use tracing::instrument;
 
 use crate::{
+    consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     light_client::{CircuitField, LightClientState, StakeTableState},
     qc::{BitVectorQc, QcParams},
     stake_table::StakeTableEntry,
@@ -32,7 +32,6 @@ use crate::{
             LCV3StateSignatureKey, PrivateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
-    utils::bincode_opts,
 };
 
 /// BLS private key used to sign a consensus message
@@ -60,24 +59,30 @@ impl PrivateSignatureKey for BLSPrivKey {
     }
 }
 
+/// A BLS key verifies only the BLS forms of the consensus signature and certificate, and signs
+/// only with the BLS secret of its private key.
 impl SignatureKey for BLSPubKey {
-    type PrivateKey = BLSPrivKey;
+    type PrivateKey = ConsensusPrivKey;
     type StakeTableEntry = StakeTableEntry<VerKey>;
     type QcParams<'a> = QcParams<
         'a,
         BLSPubKey,
         <BLSOverBN254CurveSignatureScheme as SignatureScheme>::PublicParameter,
     >;
-    type PureAssembledSignatureType =
-        <BLSOverBN254CurveSignatureScheme as SignatureScheme>::Signature;
+    type PureAssembledSignatureType = ConsensusSignature;
     type VerificationKeyType = Self;
-    type QcType = (Self::PureAssembledSignatureType, BitVec);
+    type QcType = ConsensusQc;
     type SignError = SignatureError;
 
     #[instrument(skip(self))]
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
-        // This is the validation for QC partial signature before append().
-        BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
+        match signature {
+            // This is the validation for QC partial signature before append().
+            ConsensusSignature::Bls(signature) => {
+                BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
+            },
+            ConsensusSignature::SlhDsa(_) => false,
+        }
     }
 
     fn scheme(&self) -> SchemeId {
@@ -92,18 +97,19 @@ impl SignatureKey for BLSPubKey {
         match scheme {
             SchemeId::Bls => BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
                 &(),
-                sk,
+                sk.bls(),
                 data,
                 &mut rand::thread_rng(),
-            ),
+            )
+            .map(ConsensusSignature::Bls),
             SchemeId::SlhDsa => Err(SignatureError::ParameterError(
-                "a BLS private key holds no SLH-DSA secret".to_string(),
+                "a BLS key signs only with its BLS secret".to_string(),
             )),
         }
     }
 
     fn from_private(private_key: &Self::PrivateKey) -> Self {
-        BLSPubKey::from(private_key)
+        BLSPubKey::from(private_key.bls())
     }
 
     fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self> {
@@ -130,7 +136,7 @@ impl SignatureKey for BLSPubKey {
         hasher.update(&index.to_le_bytes());
         let new_seed = *hasher.finalize().as_bytes();
         let kp = KeyPair::generate(&mut ChaCha20Rng::from_seed(new_seed));
-        (kp.ver_key(), kp.sign_key_ref().clone())
+        (kp.ver_key(), kp.sign_key_ref().clone().into())
     }
 
     fn stake_table_entry(&self, stake: U256) -> Self::StakeTableEntry {
@@ -161,35 +167,23 @@ impl SignatureKey for BLSPubKey {
         qc: &Self::QcType,
     ) -> Result<(), SignatureError> {
         let msg = GenericArray::from_slice(data);
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, qc).map(|_| ())
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, &bls_pair(qc)?)
+            .map(|_| ())
     }
 
     fn signers(
         real_qc_pp: &Self::QcParams<'_>,
         qc: &Self::QcType,
     ) -> Result<Vec<Self>, SignatureError> {
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::signers(real_qc_pp, qc)
+        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::signers(real_qc_pp, &bls_pair(qc)?)
     }
 
-    fn signer_bits((_, signers): &Self::QcType) -> &BitSlice {
-        signers
+    fn signer_bits(qc: &Self::QcType) -> &BitSlice {
+        qc.signer_bits()
     }
 
-    fn commitment_bytes((signature, signers): &Self::QcType) -> Vec<u8> {
-        let mut bytes = vec![];
-        bytes.extend("Yes".as_bytes());
-
-        let signers_bytes = bincode_opts()
-            .serialize(&signers.as_bitslice())
-            .expect("This serialization shouldn't be able to fail");
-        bytes.extend("bitvec proof".as_bytes());
-        bytes.extend(signers_bytes.as_slice());
-        let signature_bytes = bincode_opts()
-            .serialize(signature)
-            .expect("This serialization shouldn't be able to fail");
-        bytes.extend("aggregated signature".as_bytes());
-        bytes.extend(signature_bytes.as_slice());
-        bytes
+    fn commitment_bytes(qc: &Self::QcType) -> Vec<u8> {
+        qc.commitment_bytes()
     }
 
     fn assemble(
@@ -206,8 +200,15 @@ impl SignatureKey for BLSPubKey {
             }
             signers.set(index, true);
         }
-        let sigs: Vec<_> = signatures.values().cloned().collect();
+        let sigs = signatures
+            .values()
+            .map(|signature| match signature {
+                ConsensusSignature::Bls(signature) => Ok(signature.clone()),
+                ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
+            .map(ConsensusQc::from)
     }
 
     fn genesis_proposer_pk() -> Self {
@@ -218,6 +219,18 @@ impl SignatureKey for BLSPubKey {
     fn to_verification_key(&self) -> Self::VerificationKeyType {
         *self
     }
+}
+
+/// The bare pair a BLS certificate is, which the BLS quorum certificate scheme checks.
+fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> {
+    match qc {
+        ConsensusQc::Bls(signature, signers) => Ok((signature.clone(), signers.clone())),
+        ConsensusQc::SlhDsa(_) => Err(not_bls("an SLH-DSA certificate")),
+    }
+}
+
+fn not_bls(what: &str) -> SignatureError {
+    SignatureError::ParameterError(format!("a BLS key cannot use {what}"))
 }
 
 // Currently implement builder signature key for BLS
@@ -367,7 +380,7 @@ mod tests {
     use bitvec::prelude::*;
     use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
 
-    use super::{BLSPrivKey, BLSPubKey};
+    use super::{BLSPubKey, ConsensusPrivKey, ConsensusSignature};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
@@ -431,7 +444,7 @@ mod tests {
             &[sig1, sig2],
         )
         .unwrap();
-        let result = BLSPubKey::signers(&qc_pp, &qc).unwrap();
+        let result = BLSPubKey::signers(&qc_pp, &qc.into()).unwrap();
         assert_eq!(result, vec![kp1.ver_key(), kp2.ver_key()]);
     }
 
@@ -479,8 +492,12 @@ mod tests {
 
         assert!(BLSPubKey::assemble(&no_threshold, &BTreeMap::new()).is_err());
 
-        let signature = BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap();
-        let empty = (signature, bitvec![0; entries.len()]);
+        let ConsensusSignature::Bls(signature) =
+            BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
+        let empty = (signature, bitvec![0; entries.len()]).into();
         assert!(BLSPubKey::check(&no_threshold, &MSG, &empty).is_err());
     }
 
@@ -506,7 +523,7 @@ mod tests {
     const MSG: [u8; 32] = [55; 32];
 
     /// The private keys and unit-stake entries of three members, in stake table order.
-    fn committee_of_three() -> (Vec<BLSPrivKey>, Vec<StakeTableEntry<BLSPubKey>>) {
+    fn committee_of_three() -> (Vec<ConsensusPrivKey>, Vec<StakeTableEntry<BLSPubKey>>) {
         (0..3)
             .map(|index| {
                 let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], index);
@@ -517,7 +534,7 @@ mod tests {
 
     /// The signatures over [`MSG`] of the members at `signers`, by stake table index.
     fn signatures(
-        keys: &[BLSPrivKey],
+        keys: &[ConsensusPrivKey],
         signers: &[usize],
     ) -> BTreeMap<usize, <BLSPubKey as SignatureKey>::PureAssembledSignatureType> {
         signers
@@ -563,7 +580,7 @@ mod tests {
         )
         .unwrap();
         let qc_bad = (sig, wrong_bv);
-        let result = BLSPubKey::signers(&qc_pp, &qc_bad);
+        let result = BLSPubKey::signers(&qc_pp, &qc_bad.into());
         assert!(result.is_err());
     }
 }
