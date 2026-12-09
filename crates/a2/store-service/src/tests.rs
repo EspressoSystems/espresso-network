@@ -55,6 +55,7 @@ async fn a_block_reads_back_as_written() {
         transactions: vec![Commitment::from_raw([2; 32])],
         namespaces: vec![(NamespaceId(5), total)],
         total,
+        refused: None,
     };
     let parts = Parts {
         payload_info: Some(PayloadInfo {
@@ -130,8 +131,11 @@ async fn a_block_reads_back_as_written() {
         let unknown = Commitment::from_raw([8; 32]);
         assert_eq!(store.find_transaction(&unknown).await.unwrap(), None);
         let totals = store.totals(height..=height, Some(NamespaceId(5))).await;
-        assert_eq!(totals.unwrap(), total);
-        assert_eq!(store.totals(height..=height, None).await.unwrap(), total);
+        assert_eq!(totals.unwrap().totals, total);
+        assert_eq!(
+            store.totals(height..=height, None).await.unwrap().totals,
+            total
+        );
     }
 }
 

@@ -23,6 +23,8 @@ use hotshot_types::{PeerConfig, data::EpochNumber, traits::signature_key::Signat
 use membership::RETAINED_EPOCHS;
 use store_api::encoding::{decode, encode};
 
+use crate::with_causes;
+
 mod mem;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -135,7 +137,8 @@ fn merge(epoch: u64, held: Vec<Bytes>, new: Vec<Bytes>) -> Vec<Bytes> {
             Err(err) => {
                 tracing::warn!(
                     epoch,
-                    "ignoring a service record that does not decode: {err}"
+                    err = %with_causes(&err),
+                    "ignoring a service record that does not decode",
                 );
                 continue;
             },

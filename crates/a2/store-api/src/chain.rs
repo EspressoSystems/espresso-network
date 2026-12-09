@@ -251,6 +251,15 @@ impl std::ops::AddAssign for Totals {
     }
 }
 
+/// How many transactions, and how many payload bytes, a range of heights holds, and how many of
+/// its heights have a payload the store refused to index, whose transactions and bytes it does not
+/// count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RangeTotals {
+    pub totals: Totals,
+    pub refused: u64,
+}
+
 /// The first height the store keeps and the newest height it has an item of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bounds {
@@ -280,7 +289,8 @@ pub enum Order {
 /// What the transaction lookup and the totals take from a payload.
 ///
 /// It holds the hash of each transaction, in block order, and how many transactions and bytes each
-/// namespace and the whole payload hold.
+/// namespace and the whole payload hold. The index of a payload the store refused to index holds
+/// nothing but why: its height counts as indexed, and the totals count it apart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayloadIndex {
     /// Each transaction's hash, at its position in the block.
@@ -292,6 +302,23 @@ pub struct PayloadIndex {
 
     /// The whole payload.
     pub total: Totals,
+
+    /// Why the store did not index the payload, if it did not.
+    pub refused: Option<IndexRefusal>,
+}
+
+/// Why the store did not index a payload.
+///
+/// Neither happens to a payload an honest leader built, since consensus checks the namespace table
+/// and not the transaction tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexRefusal {
+    /// The namespace table is invalid for the payload.
+    NamespaceTable,
+
+    /// The transactions together span more bytes than the payload has, which only transactions
+    /// that overlap do.
+    OverlappingTransactions,
 }
 
 /// Serializes commitments as their 32 bytes each.

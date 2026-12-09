@@ -11,10 +11,10 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment, vid_commitment};
 use store_api::{
-    Bounds, Lookup, Missing,
+    Bounds, IndexRefusal, Lookup, Missing,
     Order::{NewestFirst, OldestFirst},
     Part::{self, Cert2, CertsKnown, Index, StateCert, VidCommon},
-    PayloadIndex, Totals,
+    PayloadIndex, RangeTotals, Totals,
 };
 use versions::NEW_PROTOCOL_VERSION;
 
@@ -42,6 +42,7 @@ where
     the_index_is_an_empty_part(&fresh().await).await;
     the_index_finds_transactions_and_counts_them(&fresh().await).await;
     an_index_counts_once_its_item_comes(&fresh().await).await;
+    a_refused_index_counts_apart(&fresh().await).await;
     a_write_with_a_bad_index_writes_nothing(&fresh().await).await;
 }
 
@@ -373,9 +374,12 @@ async fn the_index_finds_transactions_and_counts_them(backend: &dyn Backend) {
     let totals = |from, to, namespace: Option<u64>| {
         backend.totals(h(from)..=h(to), namespace.map(NamespaceId))
     };
-    let of = |transactions, bytes| Totals {
-        transactions,
-        bytes,
+    let of = |transactions, bytes| RangeTotals {
+        totals: Totals {
+            transactions,
+            bytes,
+        },
+        refused: 0,
     };
     assert_eq!(totals(10, 12, None).await.unwrap(), of(5, 37));
     assert_eq!(totals(11, 12, Some(7)).await.unwrap(), of(1, 8));
@@ -399,17 +403,51 @@ async fn an_index_counts_once_its_item_comes(backend: &dyn Backend) {
     let position = || backend.find_transaction(tx(b'a'));
     let totals = |namespace: Option<u64>| backend.totals(h(0)..=h(9), namespace.map(NamespaceId));
     assert_eq!(position().await.unwrap(), None);
-    assert_eq!(totals(None).await.unwrap(), Totals::default());
-    assert_eq!(totals(Some(7)).await.unwrap(), Totals::default());
+    assert_eq!(totals(None).await.unwrap(), RangeTotals::default());
+    assert_eq!(totals(Some(7)).await.unwrap(), RangeTotals::default());
 
     put(backend, 1, 0, &[]).await;
     assert_eq!(position().await.unwrap(), Some((h(1), 0)));
-    let of = Totals {
-        transactions: 1,
-        bytes: 3,
+    let of = RangeTotals {
+        totals: Totals {
+            transactions: 1,
+            bytes: 3,
+        },
+        refused: 0,
     };
     assert_eq!(totals(None).await.unwrap(), of);
     assert_eq!(totals(Some(7)).await.unwrap(), of);
+}
+
+/// A refused index completes its height and counts apart in the totals of any namespace.
+async fn a_refused_index_counts_apart(backend: &dyn Backend) {
+    let refused = PayloadIndex {
+        refused: Some(IndexRefusal::OverlappingTransactions),
+        ..Default::default()
+    };
+    let refused = (Index, store_api::encoding::encode(&refused).unwrap());
+    backend
+        .put(h(1), Some(row(1, 0)), vec![refused])
+        .await
+        .unwrap();
+    let parts = vec![index(b"a", &[(7, 1, 3)])];
+    backend.put(h(2), Some(row(2, 1)), parts).await.unwrap();
+    let missing = backend.missing(Missing::Part(Index), h(0)..h(9), 10, OldestFirst);
+    assert_eq!(missing.await.unwrap(), vec![]);
+    let totals = |namespace: Option<u64>| backend.totals(h(0)..=h(9), namespace.map(NamespaceId));
+    let counted = |transactions, bytes| RangeTotals {
+        totals: Totals {
+            transactions,
+            bytes,
+        },
+        refused: 1,
+    };
+    assert_eq!(totals(None).await.unwrap(), counted(1, 3));
+    assert_eq!(totals(Some(7)).await.unwrap(), counted(1, 3));
+    assert_eq!(totals(Some(8)).await.unwrap(), counted(0, 0));
+    assert_eq!(totals(Some(u64::MAX)).await.unwrap(), counted(0, 0));
+    let only_second = backend.totals(h(2)..=h(2), None).await.unwrap();
+    assert_eq!(only_second.refused, 0);
 }
 
 /// A write with an index that does not decode writes nothing.
@@ -468,6 +506,7 @@ pub(crate) fn index(transactions: &[u8], namespaces: &[(u64, u64, u64)]) -> (Par
             transactions: transactions.len() as u64,
             bytes: namespaces.iter().map(|&(_, _, bytes)| bytes).sum(),
         },
+        refused: None,
     };
     (Index, store_api::encoding::encode(&index).unwrap())
 }

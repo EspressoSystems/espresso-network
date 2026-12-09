@@ -28,6 +28,7 @@ CREATE TABLE chain_totals (
     namespace    INTEGER NOT NULL,
     transactions INTEGER NOT NULL,
     bytes        INTEGER NOT NULL,
+    refused      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (namespace, height)
 );
 CREATE INDEX chain_totals_height ON chain_totals (height);

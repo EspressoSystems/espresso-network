@@ -151,34 +151,6 @@ impl Records for Sqlite {
         Ok(())
     }
 
-    async fn unindexed(
-        &self,
-        after: Option<&VidCommitment>,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(VidCommitment, BlockNumber)>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT r.commitment, min(w.height)
-               FROM payload_records r JOIN payload_waiting w ON w.commitment = r.commitment
-              WHERE r.stored AND r.payload_index IS NULL
-                AND ($1 IS NULL OR r.commitment > $1)
-              GROUP BY r.commitment
-              ORDER BY r.commitment
-              LIMIT $2",
-        )
-        .bind(after.map(ToString::to_string))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|(commitment, height)| {
-                Ok((
-                    commitment.parse()?,
-                    BlockNumber::new(u64::try_from(height)?),
-                ))
-            })
-            .collect()
-    }
-
     async fn unused(&self, time: u64, limit: usize) -> anyhow::Result<Vec<VidCommitment>> {
         let commitments: Vec<String> = sqlx::query_scalar(
             "SELECT commitment FROM payload_records WHERE used < $1 ORDER BY used LIMIT $2",

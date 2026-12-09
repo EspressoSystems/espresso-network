@@ -16,7 +16,7 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{QueryBuilder, Row as _, Sqlite as Lite, SqlitePool, Transaction};
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, Totals};
+use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals};
 use tokio::sync::watch;
 
 use super::{
@@ -395,30 +395,33 @@ impl Backend for Sqlite {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
+        // Every stored namespace fits a 64-bit integer, so none is stored under one that does not.
         let namespace = match namespace {
-            None => ALL_NAMESPACES,
-            Some(namespace) => match i64::try_from(namespace.0) {
-                Ok(namespace) => namespace,
-                // Every stored namespace fits a 64-bit integer, so none is stored under it.
-                Err(_) => return Ok(Totals::default()),
-            },
+            None => Some(ALL_NAMESPACES),
+            Some(namespace) => i64::try_from(namespace.0).ok(),
         };
-        let (transactions, bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(t.transactions), 0), COALESCE(SUM(t.bytes), 0)
+        let (transactions, bytes, refused): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(CASE WHEN t.namespace = $1 THEN t.transactions END), 0),
+                    COALESCE(SUM(CASE WHEN t.namespace = $1 THEN t.bytes END), 0),
+                    COUNT(CASE WHEN t.namespace = $4 AND t.refused THEN 1 END)
                FROM chain_totals t
                JOIN chain_items i ON i.height = t.height
-              WHERE t.namespace = $1 AND t.height <= $3
+              WHERE t.namespace IN ($1, $4) AND t.height <= $3
                 AND t.height >= max($2, (SELECT height FROM chain_floor))",
         )
         .bind(namespace)
         .bind(clamped(**heights.start()))
         .bind(clamped(**heights.end()))
+        .bind(ALL_NAMESPACES)
         .fetch_one(&self.pool)
         .await?;
-        Ok(Totals {
-            transactions: uint(transactions)?,
-            bytes: uint(bytes)?,
+        Ok(RangeTotals {
+            totals: Totals {
+                transactions: uint(transactions)?,
+                bytes: uint(bytes)?,
+            },
+            refused: uint(refused)?,
         })
     }
 }
@@ -452,19 +455,20 @@ async fn put_index(
         insert.push(" ON CONFLICT DO NOTHING");
         insert.build().execute(&mut **tx).await?;
     }
-    let mut totals = vec![(ALL_NAMESPACES, index.total)];
+    let mut totals = vec![(ALL_NAMESPACES, index.total, index.refused.is_some())];
     for (namespace, total) in &index.namespaces {
-        totals.push((int(namespace.0)?, *total));
+        totals.push((int(namespace.0)?, *total, false));
     }
-    for (namespace, total) in totals {
+    for (namespace, total, refused) in totals {
         sqlx::query(
-            "INSERT INTO chain_totals (height, namespace, transactions, bytes)
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            "INSERT INTO chain_totals (height, namespace, transactions, bytes, refused)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(height)
         .bind(namespace)
         .bind(int(total.transactions)?)
         .bind(int(total.bytes)?)
+        .bind(refused)
         .execute(&mut **tx)
         .await?;
     }
@@ -527,7 +531,7 @@ mod tests {
         assert_eq!(backend.bounds().await.unwrap(), bounds);
         assert_eq!(backend.find_transaction(tx(1)).await.unwrap(), None);
         let totals = backend.totals(h(0)..=h(9), None).await.unwrap();
-        assert_eq!(totals.transactions, 1);
+        assert_eq!(totals.totals.transactions, 1);
 
         backend.prune_below(h(2)).await.unwrap();
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chain_transactions")

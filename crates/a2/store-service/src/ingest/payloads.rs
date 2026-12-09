@@ -1,86 +1,51 @@
 //! The payloads consensus offers before their blocks are decided.
 //!
 //! This service takes its share, makes each durable in the store by its commitment, and
-//! acknowledges it, which lets consensus vote on the block. It indexes the payload's transactions
-//! after, one payload at a time. Consensus never waits for that: a payload that finds
-//! [`INDEX_QUEUE`] payloads waiting for the index is left unindexed, for
-//! [`PayloadStore::index_missing`](crate::payload::PayloadStore::index_missing) to catch up on.
+//! acknowledges it, which lets consensus vote on the block. Each payload's chunks go to the store
+//! as they arrive, and the store reads the payload's info and index from them on the way, so that
+//! this service never holds a payload whole.
 
 use std::net::SocketAddr;
 
-use anyhow::{Context, anyhow, ensure};
-use bytes::{Bytes, BytesMut};
+use anyhow::{Context, anyhow, bail, ensure};
+use bytes::Bytes;
 use consensus_api::{
     DecideLogClient,
-    proto::{AckPayloadRequest, PayloadHead, TakePayloadsRequest, payload_offer::Event},
+    proto::{AckPayloadRequest, PayloadOffer, TakePayloadsRequest, payload_offer::Event},
 };
 use espresso_types::NsTable;
-use futures::StreamExt;
+use futures::{Stream, StreamExt, stream};
 use hotshot_types::data::VidCommitment;
 use store_api::wire;
-use tokio::{
-    sync::mpsc::{self, error::TrySendError},
-    time::sleep,
-};
+use tokio::time::sleep;
+use tonic::Streaming;
 
 use super::RECONNECT_DELAY;
-use crate::LocalStore;
-
-/// How many held payloads wait for their index at most.
-///
-/// Each waits in memory, so this bounds what indexing that falls behind costs.
-const INDEX_QUEUE: usize = 2;
-
-/// A held payload to index: its commitment, its namespace table and its bytes.
-type Held = (VidCommitment, NsTable, Bytes);
+use crate::{LocalStore, with_causes};
 
 /// Takes payloads from the decide log at `addr` into `store`, reconnecting whenever the connection
-/// fails, and indexes them.
+/// fails, until taking them fails for good, which it never does.
 pub async fn run(addr: SocketAddr, store: &LocalStore) -> anyhow::Error {
-    let (queue, queued) = mpsc::channel(INDEX_QUEUE);
-    tokio::select! {
-        err = take_all(addr, store, &queue) => err,
-        () = index(store, queued) => anyhow!("the payload indexer stopped"),
-    }
-}
-
-/// Takes payloads until taking them fails for good, which it never does.
-async fn take_all(
-    addr: SocketAddr,
-    store: &LocalStore,
-    queue: &mpsc::Sender<Held>,
-) -> anyhow::Error {
     loop {
-        match take(addr, store, queue).await {
+        match take(addr, store).await {
             Ok(()) => tracing::warn!(%addr, "payload stream ended; reconnecting"),
-            Err(err) => tracing::warn!(%addr, "taking payloads failed; reconnecting: {err:#}"),
+            Err(err) => {
+                tracing::warn!(
+                    %addr,
+                    err = %with_causes(&err),
+                    "taking payloads failed; reconnecting",
+                )
+            },
         }
         sleep(RECONNECT_DELAY).await;
     }
 }
 
-/// Indexes the payloads `queued` holds, one at a time, until the queue closes.
-///
-/// A payload that fails is left for the catch-up.
-async fn index(store: &LocalStore, mut queued: mpsc::Receiver<Held>) {
-    while let Some((commitment, ns_table, payload)) = queued.recv().await {
-        let indexed = store.index_payload(&commitment, &ns_table, payload).await;
-        if let Err(err) = indexed {
-            tracing::warn!(%commitment, "indexing a payload failed: {err:#}");
-        }
-    }
-}
-
-/// Takes payloads until the stream ends or fails, and queues each held one to be indexed if there
-/// is room.
+/// Takes payloads until the stream ends or fails.
 ///
 /// Each payload comes as a head and then its chunks. A payload taken and not acknowledged goes to
 /// another subscription, or to this one after it reconnects.
-async fn take(
-    addr: SocketAddr,
-    store: &LocalStore,
-    queue: &mpsc::Sender<Held>,
-) -> anyhow::Result<()> {
+async fn take(addr: SocketAddr, store: &LocalStore) -> anyhow::Result<()> {
     let mut client = DecideLogClient::connect(format!("http://{addr}"))
         .await
         .context("connecting to the decide log")?;
@@ -88,58 +53,51 @@ async fn take(
         .take_payloads(TakePayloadsRequest {})
         .await?
         .into_inner();
-    let mut receiving: Option<(PayloadHead, BytesMut)> = None;
     while let Some(offer) = offers.next().await {
-        let event = offer?
-            .event
-            .ok_or_else(|| anyhow!("a payload offer without an event"))?;
-        match (event, receiving.as_mut()) {
-            (Event::Head(head), None) => {
-                // The size is the node's word, so it is not trusted with the allocation.
-                let capacity = usize::try_from(head.size)?.min(wire::MAX_MESSAGE_SIZE);
-                receiving = Some((head, BytesMut::with_capacity(capacity)));
-            },
-            (Event::Chunk(chunk), Some((head, payload))) => {
-                payload.extend_from_slice(&chunk.data);
-                ensure!(
-                    payload.len() as u64 <= head.size,
-                    "a payload longer than announced"
-                );
-            },
-            (Event::Head(_), Some(_)) => anyhow::bail!("a payload ended early"),
+        let head = match offer?.event {
+            Some(Event::Head(head)) => head,
             // An empty payload is complete with its head, whether or not an empty chunk follows.
-            (Event::Chunk(chunk), None) if chunk.data.is_empty() => continue,
-            (Event::Chunk(_), None) => anyhow::bail!("a payload chunk without a head"),
-        }
-        let Some((head, payload)) =
-            receiving.take_if(|(head, payload)| payload.len() as u64 == head.size)
-        else {
-            continue;
+            Some(Event::Chunk(chunk)) if chunk.data.is_empty() => continue,
+            Some(Event::Chunk(_)) => bail!("a payload chunk without a head"),
+            None => bail!("a payload offer without an event"),
         };
         let commitment: VidCommitment =
             wire::decode(&head.payload_commitment).context("decoding a payload commitment")?;
         let ns_table = NsTable::from_bytes_unchecked(&head.ns_table);
-        let payload = payload.freeze();
+        let chunks = chunks(&mut offers, head.size);
         store
-            .hold_payload(&commitment, &ns_table, payload.clone())
+            .hold_payload(&commitment, &ns_table, head.size, chunks)
             .await?;
         let ack = AckPayloadRequest {
             view: head.view,
             payload_commitment: head.payload_commitment,
         };
         client.ack_payload(ack).await?;
-        // Consensus waits for the acknowledgement and not for the index.
-        match queue.try_send((commitment, ns_table, payload)) {
-            Ok(()) => {},
-            Err(TrySendError::Full(_)) => {
-                tracing::debug!(%commitment, "indexing is behind; leaving a payload unindexed");
-            },
-            Err(TrySendError::Closed(_)) => anyhow::bail!("the payload indexer stopped"),
-        }
     }
-    ensure!(
-        receiving.is_none(),
-        "the payload stream ended within a payload"
-    );
     Ok(())
+}
+
+/// The chunks of a payload of `size` bytes, which `offers` gives next, up to its last byte.
+fn chunks(
+    offers: &mut Streaming<PayloadOffer>,
+    size: u64,
+) -> impl Stream<Item = anyhow::Result<Bytes>> {
+    stream::try_unfold((offers, size), async |(offers, left)| {
+        if left == 0 {
+            return Ok(None);
+        }
+        let offer = offers
+            .next()
+            .await
+            .ok_or_else(|| anyhow!("the payload stream ended within a payload"))??;
+        match offer.event {
+            Some(Event::Chunk(chunk)) => {
+                let len = chunk.data.len() as u64;
+                ensure!(len <= left, "a payload longer than announced");
+                Ok(Some((chunk.data, (offers, left - len))))
+            },
+            Some(Event::Head(_)) => bail!("a payload ended early"),
+            None => bail!("a payload offer without an event"),
+        }
+    })
 }

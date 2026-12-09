@@ -15,11 +15,18 @@ use std::{
 };
 
 use anyhow::Context;
-use bytes::Bytes;
+use bytes::BytesMut;
 use hotshot_types::data::VidCommitment;
-use tokio::{fs, io::AsyncWriteExt, sync::mpsc, time::sleep};
+use store_api::wire::CHUNK_SIZE;
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+    time::sleep,
+};
 
 use super::{PayloadStore, records::PayloadRecord};
+use crate::with_causes;
 
 /// How long the uploader waits after a failed upload at first.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -74,23 +81,23 @@ impl Staging {
         Ok((staging, uploader))
     }
 
-    /// Writes `payload`, whose VID commitment is `commitment`, to the staging directory, durably.
-    ///
-    /// Returns the name of the staged file, for [`Self::queue`].
-    pub(crate) async fn stage(
-        &self,
-        commitment: &VidCommitment,
-        payload: &[u8],
-    ) -> anyhow::Result<String> {
+    /// A writer of the payload `commitment` to the staging directory, for its bytes in order.
+    pub(crate) async fn writer(&self, commitment: &VidCommitment) -> anyhow::Result<StagedWriter> {
         let write = self.writes.fetch_add(1, Ordering::Relaxed);
         let name = format!("{commitment}.{write}");
         let partial = self.dir.join(format!(".{name}"));
-        let mut file = fs::File::create(&partial).await?;
-        file.write_all(payload).await?;
-        file.sync_all().await?;
-        fs::rename(&partial, self.dir.join(&name)).await?;
-        fs::File::open(&self.dir).await?.sync_all().await?;
-        Ok(name)
+        let file = fs::File::create(&partial).await?;
+        Ok(StagedWriter {
+            dir: self.dir.clone(),
+            name,
+            partial,
+            file,
+        })
+    }
+
+    /// Removes the staged file `name`, which is not to be uploaded.
+    pub(crate) async fn discard(&self, name: &str) {
+        remove(&self.dir.join(name)).await;
     }
 
     /// Queues the staged file `name` for upload.
@@ -98,6 +105,59 @@ impl Staging {
     /// The payload's record says it is held before this, so that the uploader finds the record.
     pub(crate) fn queue(&self, name: String) {
         let _ = self.uploads.send(name);
+    }
+}
+
+/// Writes a payload to a file of its own in the staging directory as its bytes come.
+///
+/// The file is staged, under its name, only once the writer finishes; until then it is a partial
+/// write, which a restart removes.
+pub(crate) struct StagedWriter {
+    dir: PathBuf,
+    name: String,
+    partial: PathBuf,
+    file: fs::File,
+}
+
+impl StagedWriter {
+    /// Writes the next `bytes` of the payload.
+    pub(crate) async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.file.write_all(bytes).await?;
+        Ok(())
+    }
+
+    /// Stages the written payload durably.
+    ///
+    /// Returns the name of the staged file, for [`Staging::queue`].
+    ///
+    /// A writer that fails removes what it wrote.
+    pub(crate) async fn finish(self) -> anyhow::Result<String> {
+        if let Err(err) = self.file.sync_all().await {
+            remove(&self.partial).await;
+            return Err(err.into());
+        }
+        let staged = self.dir.join(&self.name);
+        fs::rename(&self.partial, &staged).await?;
+        let synced = async { fs::File::open(&self.dir).await?.sync_all().await };
+        if let Err(err) = synced.await {
+            remove(&staged).await;
+            return Err(err.into());
+        }
+        Ok(self.name)
+    }
+
+    /// Gives up the payload, removing what was written of it.
+    pub(crate) async fn abort(self) {
+        drop(self.file);
+        remove(&self.partial).await;
+    }
+}
+
+/// Removes the staged or partial file at `path`, which no upload is to find.
+async fn remove(path: &Path) {
+    if let Err(err) = fs::remove_file(path).await {
+        let path = path.display();
+        tracing::warn!(%path, err = %with_causes(&err), "removing a staged file failed");
     }
 }
 
@@ -129,7 +189,11 @@ impl Uploader {
             match self.try_upload(name).await {
                 Ok(()) => return,
                 Err(err) => {
-                    tracing::warn!(name, "uploading a staged payload failed: {err:#}");
+                    tracing::warn!(
+                        name,
+                        err = %with_causes(&err),
+                        "uploading a staged payload failed",
+                    );
                     sleep(delay).await;
                     delay = (delay * 2).min(MAX_RETRY_DELAY);
                 },
@@ -150,8 +214,8 @@ impl Uploader {
             tracing::warn!(name, "leaving a staged file that names no payload");
             return Ok(());
         };
-        let payload = match fs::read(&path).await {
-            Ok(payload) => Bytes::from(payload),
+        let mut file = match fs::File::open(&path).await {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err.into()),
         };
@@ -171,7 +235,22 @@ impl Uploader {
             fs::remove_file(&path).await?;
             return Ok(());
         }
-        self.payloads.objects.put(&commitment, payload).await?;
+        let size = file.metadata().await?.len();
+        let mut writer = self.payloads.objects.writer(&commitment, size).await?;
+        let copied = async {
+            loop {
+                let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
+                if file.read_buf(&mut chunk).await? == 0 {
+                    return anyhow::Ok(());
+                }
+                writer.write(chunk.freeze()).await?;
+            }
+        };
+        if let Err(err) = copied.await {
+            writer.abort().await;
+            return Err(err);
+        }
+        writer.finish().await?;
         let stored = PayloadRecord {
             stored: true,
             ..Default::default()

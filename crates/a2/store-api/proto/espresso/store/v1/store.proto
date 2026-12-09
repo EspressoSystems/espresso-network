@@ -270,6 +270,9 @@ message GetTotalsRequest {
 message GetTotalsResponse {
   uint64 transactions = 1;
   uint64 bytes = 2;
+
+  // The heights whose payload the store refused to index, which the counts leave out.
+  uint64 refused = 3;
 }
 
 message GetMembershipRequest {

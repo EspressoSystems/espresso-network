@@ -13,6 +13,7 @@ mod stake_table;
 mod state;
 mod transaction;
 
+pub use block::{IndexRefusal, PayloadScan, ScanError, ScannedNamespace, ScannedPayload};
 #[cfg(feature = "node")]
 pub use committee::StakeTableStoreOutcome;
 pub use committee::{

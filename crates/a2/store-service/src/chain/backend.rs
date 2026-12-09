@@ -12,7 +12,7 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
-use store_api::{Bounds, Lookup, Missing, Order, Part, Totals};
+use store_api::{Bounds, Lookup, Missing, Order, Part, RangeTotals};
 use tokio::sync::watch;
 
 /// Where a [`ChainStore`](super::ChainStore) keeps its data.
@@ -79,12 +79,12 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// The transactions and payload bytes of the heights in `heights`.
     ///
     /// Only those of `namespace` count, if given. The totals come from the [`Part::Index`] of the
-    /// heights that have an item.
+    /// heights that have an item; a refused index counts apart, whatever the namespace.
     async fn totals(
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals>;
+    ) -> anyhow::Result<RangeTotals>;
 }
 
 /// An item as a backend stores it, by its height.
