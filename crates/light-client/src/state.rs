@@ -2952,6 +2952,7 @@ mod test {
                 authenticated: true,
                 x25519_key: Some(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
                 p2p_addr: Some("127.0.0.1:9000".parse::<NetAddr>().unwrap()),
+                slh_dsa_key: None,
             }
             .try_into()
             .unwrap();
