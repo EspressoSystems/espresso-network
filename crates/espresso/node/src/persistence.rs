@@ -13,15 +13,24 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_trait::async_trait;
-use espresso_types::{
-    PubKey,
-    v0_3::{ChainConfig, RegisteredValidator},
-};
+use espresso_types::v0_3::{ChainConfig, RegisteredValidator};
+use hotshot_types::signature_key::BLSPubKey;
 
 pub mod fs;
 pub mod no_storage;
 mod persistence_metrics;
-pub mod sql;
+/// Persistence backed by a SQL database, with one module per backend.
+///
+/// [`postgres`](sql::postgres) and [`sqlite`](sql::sqlite) compile the same code against their own
+/// database. [`sql::Options::embedded_db`] picks one, and the options are shared by both.
+pub mod sql {
+    mod options;
+
+    pub use options::*;
+
+    pub mod postgres;
+    pub mod sqlite;
+}
 pub(crate) mod storage_probe;
 
 /// RegisteredValidator without x25519_key/p2p_addr fields.
@@ -29,7 +38,7 @@ pub(crate) mod storage_probe;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorNoX25519 {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -38,7 +47,7 @@ pub(crate) struct RegisteredValidatorNoX25519 {
 }
 
 impl RegisteredValidatorNoX25519 {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -49,6 +58,7 @@ impl RegisteredValidatorNoX25519 {
             authenticated: self.authenticated,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         }
     }
 }
@@ -58,7 +68,7 @@ impl RegisteredValidatorNoX25519 {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreOption {
     pub account: Address,
-    pub stake_table_key: PubKey,
+    pub stake_table_key: BLSPubKey,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -69,7 +79,7 @@ pub(crate) struct RegisteredValidatorPreOption {
 }
 
 impl RegisteredValidatorPreOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: Some(self.stake_table_key),
@@ -80,6 +90,40 @@ impl RegisteredValidatorPreOption {
             authenticated: self.authenticated,
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
+        }
+    }
+}
+
+// TODO: replace with a proper data migration if it is ever deemed worthwhile.
+// Layout written before the SLH-DSA key: both keys as Option, no slh_dsa_key.
+// Field order must match exactly (bincode is order-sensitive).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegisteredValidatorPreSlhDsa {
+    pub account: Address,
+    pub stake_table_key: Option<BLSPubKey>,
+    pub state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+    pub stake: U256,
+    pub commission: u16,
+    pub delegators: HashMap<Address, U256>,
+    pub authenticated: bool,
+    pub x25519_key: Option<hotshot_types::x25519::PublicKey>,
+    pub p2p_addr: Option<hotshot_types::addr::NetAddr>,
+}
+
+impl RegisteredValidatorPreSlhDsa {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
+        RegisteredValidator {
+            account: self.account,
+            stake_table_key: self.stake_table_key,
+            state_ver_key: self.state_ver_key,
+            stake: self.stake,
+            commission: self.commission,
+            delegators: self.delegators,
+            authenticated: self.authenticated,
+            x25519_key: self.x25519_key,
+            p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
         }
     }
 }
@@ -91,7 +135,7 @@ impl RegisteredValidatorPreOption {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegisteredValidatorPreSchnorrOption {
     pub account: Address,
-    pub stake_table_key: Option<PubKey>,
+    pub stake_table_key: Option<BLSPubKey>,
     pub state_ver_key: hotshot_types::light_client::StateVerKey,
     pub stake: U256,
     pub commission: u16,
@@ -102,7 +146,7 @@ pub(crate) struct RegisteredValidatorPreSchnorrOption {
 }
 
 impl RegisteredValidatorPreSchnorrOption {
-    pub fn migrate(self) -> RegisteredValidator<PubKey> {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
         RegisteredValidator {
             account: self.account,
             stake_table_key: self.stake_table_key,
@@ -113,6 +157,7 @@ impl RegisteredValidatorPreSchnorrOption {
             authenticated: self.authenticated,
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
+            slh_dsa_key: None,
         }
     }
 }
@@ -198,14 +243,20 @@ pub trait ChainConfigPersistence: Sized + Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use std::{cmp::max, collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
+    use std::{
+        cmp::max,
+        collections::{BTreeMap, BTreeSet},
+        marker::PhantomData,
+        sync::Arc,
+        time::Duration,
+    };
 
     use alloy::{
         network::EthereumWallet,
         primitives::{Address, U256},
         providers::{Provider, ProviderBuilder, ext::AnvilApi},
     };
-    use anyhow::bail;
+    use anyhow::{bail, ensure};
     use async_lock::{Mutex, RwLock};
     use async_trait::async_trait;
     use committable::{Commitment, Committable};
@@ -214,19 +265,18 @@ mod tests {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        Event, L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, PubKey, SeqTypes, TEST_UPGRADE,
+        L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, PubKey, SeqTypes, TEST_UPGRADE,
         ValidatedState,
         traits::{
             EventConsumer, EventsPersistenceRead, MembershipPersistence, NullEventConsumer,
             PersistenceOptions, SequencerPersistence,
         },
-        v0_3::{AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, StakeTableEvent},
+        v0_3::{
+            AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, RewardAmount,
+            StakeTableEvent,
+        },
     };
     use futures::{StreamExt, TryStreamExt, future::join_all};
-    use hotshot::{
-        InitializerEpochInfo,
-        types::{BLSPubKey, SignatureKey},
-    };
     use hotshot_contract_adapter::{
         sol_types::StakeTableV3::Delegated, stake_table::StakeTableContractVersion,
     };
@@ -236,12 +286,17 @@ mod tests {
     use hotshot_types::{
         data::{
             DaProposal2, EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment,
-            ViewNumber, ns_table::parse_ns_table, vid_commitment, vid_disperse::AvidMDisperseShare,
+            ViewNumber,
+            ns_table::parse_ns_table,
+            vid_commitment,
+            vid_disperse::{AvidMDisperseShare, AvidmGf2DisperseShare},
         },
-        event::{EventType, HotShotAction, LeafInfo},
+        event::{HotShotAction, LeafInfo},
+        initializer::InitializerEpochInfo,
         light_client::{LightClientState, StakeTableState, StateKeyPair},
         message::{Proposal, UpgradeLock, convert_proposal},
         new_protocol::CoordinatorEvent,
+        signature_key::BLSPubKey,
         simple_certificate::{
             CertificatePair, LightClientStateUpdateCertificateV2, NextEpochQuorumCertificate2,
             QuorumCertificate, QuorumCertificate2, UpgradeCertificate,
@@ -249,9 +304,16 @@ mod tests {
         simple_vote::{
             NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
         },
-        traits::{EncodeBytes, block_contents::BlockHeader},
+        traits::{
+            EncodeBytes,
+            block_contents::BlockHeader,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
-        vid::avidm::{AvidMScheme, init_avidm_param},
+        vid::{
+            avidm::{AvidMScheme, init_avidm_param},
+            avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
+        },
         vote::HasViewNumber,
     };
     use http_client::{Client, error::ClientErr};
@@ -266,9 +328,12 @@ mod tests {
         RECENT_STAKE_TABLES_LIMIT, SequencerApiVersion,
         api::{
             Options,
+            data_source::testing::TestableSqlDataSource,
             test_helpers::{STAKE_TABLE_CAPACITY_FOR_TEST, TestNetwork, TestNetworkConfigBuilder},
         },
         catchup::NullStateCatchup,
+        legacy_chain::LegacyChain,
+        persistence::sql::DECIDE_GAP_FILL_HORIZON,
         prefetch_stake_table_events,
         testing::{TestConfigBuilder, staking_priv_keys},
     };
@@ -278,6 +343,13 @@ mod tests {
         type Storage: Sync;
 
         async fn tmp_storage() -> Self::Storage;
+
+        /// Seed the historical eQC format without depending on a production writer.
+        async fn insert_legacy_eqc(
+            &self,
+            high_qc: &QuorumCertificate2<SeqTypes>,
+            next_epoch_qc: &NextEpochQuorumCertificate2<SeqTypes>,
+        ) -> anyhow::Result<()>;
         fn options(storage: &Self::Storage) -> impl PersistenceOptions<Persistence = Self>;
 
         async fn connect(storage: &Self::Storage) -> Self {
@@ -287,27 +359,29 @@ mod tests {
 
     #[rstest_reuse::template]
     #[rstest::rstest]
-    #[case(PhantomData::<crate::persistence::sql::Persistence>)]
-    #[case(PhantomData::<crate::persistence::fs::Persistence>)]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
+    #[case::fs(PhantomData::<crate::persistence::fs::Persistence>)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub fn persistence_types<P: TestablePersistence>(#[case] _p: PhantomData<P>) {}
 
     #[derive(Clone, Debug, Default)]
     struct EventCollector {
-        events: Arc<RwLock<Vec<Event>>>,
+        events: Arc<RwLock<Vec<CoordinatorEvent<SeqTypes>>>>,
     }
 
     impl EventCollector {
+        /// The leaves of every decide event received so far, oldest first.
         async fn leaf_chain(&self) -> Vec<LeafInfo<SeqTypes>> {
             self.events
                 .read()
                 .await
                 .iter()
                 .flat_map(|event| {
-                    let EventType::Decide { leaf_chain, .. } = &event.event else {
+                    let CoordinatorEvent::NewDecide { leaf_infos, .. } = event else {
                         panic!("expected decide event, got {event:?}");
                     };
-                    leaf_chain.iter().cloned().rev()
+                    leaf_infos.iter().cloned().rev()
                 })
                 .collect::<Vec<_>>()
         }
@@ -316,9 +390,7 @@ mod tests {
     #[async_trait]
     impl EventConsumer for EventCollector {
         async fn handle_event(&self, event: &CoordinatorEvent<SeqTypes>) -> anyhow::Result<()> {
-            if let CoordinatorEvent::LegacyEvent(event) = event {
-                self.events.write().await.push(event.clone());
-            }
+            self.events.write().await.push(event.clone());
             Ok(())
         }
     }
@@ -344,7 +416,7 @@ mod tests {
         // Store a view.
         let view1 = ViewNumber::genesis();
         storage
-            .record_action(view1, None, HotShotAction::Vote)
+            .record_action(view1, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -355,7 +427,7 @@ mod tests {
         // Store a newer view, make sure storage gets updated.
         let view2 = view1 + 1;
         storage
-            .record_action(view2, None, HotShotAction::Vote)
+            .record_action(view2, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -365,7 +437,7 @@ mod tests {
 
         // Store an old view, make sure storage is unchanged.
         storage
-            .record_action(view1, None, HotShotAction::Vote)
+            .record_action(view1, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -413,6 +485,82 @@ mod tests {
             storage.load_high_qc2().await.unwrap().unwrap().view_number,
             ViewNumber::new(6)
         );
+
+        // Locks order by epoch first: a later epoch at an earlier view replaces
+        // the stored lock, and an earlier epoch at a later view does not.
+        let epoch = qc.data.epoch.unwrap_or_else(EpochNumber::genesis);
+        let at = |qc: &QuorumCertificate2<SeqTypes>| (qc.data.epoch, qc.view_number);
+        qc.data.epoch = Some(epoch + 1);
+        qc.view_number = ViewNumber::new(5);
+        storage.append_high_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_high_qc2().await.unwrap().unwrap()),
+            (Some(epoch + 1), ViewNumber::new(5))
+        );
+        qc.data.epoch = Some(epoch);
+        qc.view_number = ViewNumber::new(9);
+        storage.append_high_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_high_qc2().await.unwrap().unwrap()),
+            (Some(epoch + 1), ViewNumber::new(5))
+        );
+    }
+
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_boundary_qc2_monotonic<P: TestablePersistence>(_p: PhantomData<P>) {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        assert_eq!(storage.load_boundary_qc2().await.unwrap(), None);
+
+        let mut qc = QuorumCertificate2::genesis(
+            &ValidatedState::default(),
+            &NodeState::mock(),
+            TEST_VERSIONS.test,
+        )
+        .await;
+        let at = |qc: &QuorumCertificate2<SeqTypes>| (qc.data.epoch, qc.view_number);
+
+        // Epoch 2, view 5.
+        qc.data.epoch = Some(EpochNumber::new(2));
+        qc.view_number = ViewNumber::new(5);
+        storage.append_boundary_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_boundary_qc2().await.unwrap().unwrap()),
+            (Some(EpochNumber::new(2)), ViewNumber::new(5))
+        );
+
+        // An earlier epoch at a later view is older: locks order by epoch first.
+        qc.data.epoch = Some(EpochNumber::new(1));
+        qc.view_number = ViewNumber::new(9);
+        storage.append_boundary_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_boundary_qc2().await.unwrap().unwrap()),
+            (Some(EpochNumber::new(2)), ViewNumber::new(5))
+        );
+
+        // A later epoch replaces it.
+        qc.data.epoch = Some(EpochNumber::new(3));
+        qc.view_number = ViewNumber::new(4);
+        storage.append_boundary_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_boundary_qc2().await.unwrap().unwrap()),
+            (Some(EpochNumber::new(3)), ViewNumber::new(4))
+        );
+
+        // Within an epoch, a later view replaces it and an earlier one does not.
+        qc.view_number = ViewNumber::new(6);
+        storage.append_boundary_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_boundary_qc2().await.unwrap().unwrap()),
+            (Some(EpochNumber::new(3)), ViewNumber::new(6))
+        );
+        qc.view_number = ViewNumber::new(5);
+        storage.append_boundary_qc2(qc.clone()).await.unwrap();
+        assert_eq!(
+            at(&storage.load_boundary_qc2().await.unwrap().unwrap()),
+            (Some(EpochNumber::new(3)), ViewNumber::new(6))
+        );
     }
 
     #[rstest_reuse::apply(persistence_types)]
@@ -426,7 +574,7 @@ mod tests {
         // Store a view.
         let view1 = ViewNumber::genesis();
         storage
-            .record_action(view1, None, HotShotAction::Vote)
+            .record_action(view1, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -437,7 +585,7 @@ mod tests {
         // Store a newer view, make sure storage gets updated.
         let view2 = view1 + 1;
         storage
-            .record_action(view2, None, HotShotAction::Vote)
+            .record_action(view2, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -447,7 +595,7 @@ mod tests {
 
         // Store an old view, make sure storage is unchanged.
         storage
-            .record_action(view1, None, HotShotAction::Vote)
+            .record_action(view1, HotShotAction::Vote)
             .await
             .unwrap();
         assert_eq!(
@@ -457,7 +605,7 @@ mod tests {
 
         // store a higher proposed view, make sure storage is unchanged.
         storage
-            .record_action(view2 + 1, None, HotShotAction::Propose)
+            .record_action(view2 + 1, HotShotAction::Propose)
             .await
             .unwrap();
         assert_eq!(
@@ -467,7 +615,7 @@ mod tests {
 
         // store a higher timeout vote view, make sure storage is unchanged.
         storage
-            .record_action(view2 + 1, None, HotShotAction::TimeoutVote)
+            .record_action(view2 + 1, HotShotAction::TimeoutVote)
             .await
             .unwrap();
         assert_eq!(
@@ -648,36 +796,33 @@ mod tests {
             None
         );
 
-        let leaf: Leaf2 = Leaf2::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            TEST_VERSIONS.test.base,
-        )
-        .await;
+        let node_state = NodeState::mock().with_genesis_version(versions::NEW_PROTOCOL_VERSION);
+        let leaf: Leaf2 =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
         let leaf_payload = leaf.block_payload().unwrap();
         let leaf_payload_bytes_arc = leaf_payload.encode();
 
-        let avidm_param = init_avidm_param(2).unwrap();
+        let avidm_param = init_avidm_gf2_param(2).unwrap();
         let weights = vec![1u32; 2];
 
         let ns_table = parse_ns_table(
             leaf_payload.byte_len().as_usize(),
             &leaf_payload.ns_table().encode(),
         );
-        let (payload_commitment, shares) =
-            AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
+        let (payload_commitment, common, shares) =
+            AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let signature = PubKey::sign(&privkey, &[]).unwrap();
-        let mut vid = AvidMDisperseShare::<SeqTypes> {
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let signature = PubKey::sign(&privkey, &[], SchemeId::Bls).unwrap();
+        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
             share: shares[0].clone(),
             recipient_key: pubkey,
             epoch: Some(EpochNumber::new(0)),
             target_epoch: Some(EpochNumber::new(0)),
-            common: avidm_param,
+            common,
         };
         let mut quorum_proposal = Proposal {
             data: QuorumProposalWrapper::<SeqTypes> {
@@ -687,8 +832,8 @@ mod tests {
                     view_number: ViewNumber::genesis(),
                     justify_qc: QuorumCertificate2::genesis(
                         &ValidatedState::default(),
-                        &NodeState::mock(),
-                        TEST_VERSIONS.test,
+                        &node_state,
+                        TEST_UPGRADE,
                     )
                     .await,
                     upgrade_certificate: None,
@@ -741,8 +886,9 @@ mod tests {
             Some(vid_share3.clone())
         );
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
 
         let da_proposal_inner = DaProposal2::<SeqTypes> {
             encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -762,7 +908,7 @@ mod tests {
             &leaf_payload_bytes_arc,
             &leaf.block_header().metadata().encode(),
             2,
-            TEST_VERSIONS.test.base,
+            TEST_UPGRADE.base,
         );
 
         storage
@@ -919,7 +1065,6 @@ mod tests {
             .append_decided_leaves(
                 ViewNumber::new(2),
                 leaf_chain.iter().map(|(leaf, qc)| (leaf, (*qc).clone())),
-                None,
                 &consumer,
             )
             .await
@@ -981,7 +1126,6 @@ mod tests {
             .append_decided_leaves(
                 ViewNumber::new(3),
                 vec![(&leaf_info(leaves[3].clone()), qcs[3].clone())],
-                None,
                 &consumer,
             )
             .await
@@ -994,19 +1138,17 @@ mod tests {
         // A decide event should have been processed.
         let events = consumer.events.read().await;
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].view_number, ViewNumber::new(3));
-        let EventType::Decide {
-            committing_qc,
-            leaf_chain,
-            ..
-        } = &events[0].event
+        let CoordinatorEvent::NewDecide {
+            leaf_infos, cert1, ..
+        } = &events[0]
         else {
             panic!("expected decide event, got {:?}", events[0]);
         };
-        assert_eq!(**committing_qc, qcs[3]);
-        assert_eq!(leaf_chain.len(), 1);
-        let info = &leaf_chain[0];
+        assert_eq!(cert1, qcs[3].qc());
+        assert_eq!(leaf_infos.len(), 1);
+        let info = &leaf_infos[0];
         assert_eq!(info.leaf, leaves[3]);
+        assert_eq!(info.leaf.view_number(), ViewNumber::new(3));
 
         // The remaining data should have been GCed.
         assert_eq!(
@@ -1071,165 +1213,17 @@ mod tests {
         assert_eq!(view_number, new_view_number_for_certificate);
     }
 
+    /// The `NewProtocolStorage` impl on `Arc<P>` (the object the coordinator actually holds) is the
+    /// persist-before-vote hook. It must durably route to the `high_qc2` table and stay monotonic.
     #[rstest_reuse::apply(persistence_types)]
-    pub async fn test_next_epoch_quorum_certificate<P: TestablePersistence>(_p: PhantomData<P>) {
-        let tmp = P::tmp_storage().await;
-        let storage = P::connect(&tmp).await;
-
-        //  test that next epoch qc2 does not exist
-        assert_eq!(
-            storage.load_next_epoch_quorum_certificate().await.unwrap(),
-            None
-        );
-
-        let upgrade_lock = UpgradeLock::<SeqTypes>::new(TEST_VERSIONS.test);
-
-        let genesis_view = ViewNumber::genesis();
-
-        let leaf = Leaf2::genesis(
-            &ValidatedState::default(),
-            &NodeState::default(),
-            TEST_VERSIONS.test.base,
-        )
-        .await;
-        let data: NextEpochQuorumData2<SeqTypes> = QuorumData2 {
-            leaf_commit: leaf.commit(),
-            epoch: Some(EpochNumber::new(1)),
-            block_number: Some(leaf.height()),
-        }
-        .into();
-
-        let versioned_data =
-            VersionedVoteData::new_infallible(data.clone(), genesis_view, &upgrade_lock);
-
-        let bytes: [u8; 32] = versioned_data.commit().into();
-
-        let next_epoch_qc = NextEpochQuorumCertificate2::new(
-            data,
-            Commitment::from_raw(bytes),
-            genesis_view,
-            None,
-            PhantomData,
-        );
-
-        let res = storage
-            .append_next_epoch_high_qc2(next_epoch_qc.clone())
-            .await;
-        assert!(res.is_ok());
-
-        let res = storage.load_next_epoch_quorum_certificate().await.unwrap();
-        let view_number = res.unwrap().view_number;
-        assert_eq!(view_number, ViewNumber::genesis());
-
-        let new_view_number_for_qc = ViewNumber::new(50);
-        let mut new_qc = next_epoch_qc.clone();
-        new_qc.view_number = new_view_number_for_qc;
-
-        let res = storage.append_next_epoch_high_qc2(new_qc.clone()).await;
-        assert!(res.is_ok());
-
-        let res = storage.load_next_epoch_quorum_certificate().await.unwrap();
-        let view_number = res.unwrap().view_number;
-        assert_eq!(view_number, new_view_number_for_qc);
-    }
-
-    /// `append_next_epoch_high_qc2` must apply an atomic monotonic compare-and-set (like
-    /// `append_high_qc2`): a stale (older-view) write is a no-op and never regresses the stored view.
-    #[rstest_reuse::apply(persistence_types)]
-    pub async fn test_append_next_epoch_high_qc2_monotonic<P: TestablePersistence>(
+    pub async fn test_arc_storage_append_high_qc2_persists<P: TestablePersistence>(
         _p: PhantomData<P>,
     ) {
-        let tmp = P::tmp_storage().await;
-        let storage = P::connect(&tmp).await;
-
-        assert_eq!(
-            storage.load_next_epoch_quorum_certificate().await.unwrap(),
-            None
-        );
-
-        let upgrade_lock = UpgradeLock::<SeqTypes>::new(TEST_VERSIONS.test);
-        let leaf = Leaf2::genesis(
-            &ValidatedState::default(),
-            &NodeState::default(),
-            TEST_VERSIONS.test.base,
-        )
-        .await;
-        let data: NextEpochQuorumData2<SeqTypes> = QuorumData2 {
-            leaf_commit: leaf.commit(),
-            epoch: Some(EpochNumber::new(1)),
-            block_number: Some(leaf.height()),
-        }
-        .into();
-        let versioned_data =
-            VersionedVoteData::new_infallible(data.clone(), ViewNumber::genesis(), &upgrade_lock);
-        let bytes: [u8; 32] = versioned_data.commit().into();
-        let mut qc = NextEpochQuorumCertificate2::new(
-            data,
-            Commitment::from_raw(bytes),
-            ViewNumber::genesis(),
-            None,
-            PhantomData,
-        );
-
-        // Persist at view 5, then advance to 6.
-        qc.view_number = ViewNumber::new(5);
-        storage
-            .append_next_epoch_high_qc2(qc.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .load_next_epoch_quorum_certificate()
-                .await
-                .unwrap()
-                .unwrap()
-                .view_number,
-            ViewNumber::new(5)
-        );
-
-        qc.view_number = ViewNumber::new(6);
-        storage
-            .append_next_epoch_high_qc2(qc.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .load_next_epoch_quorum_certificate()
-                .await
-                .unwrap()
-                .unwrap()
-                .view_number,
-            ViewNumber::new(6)
-        );
-
-        // A stale (older) write is a no-op: the compare-and-set never regresses the stored view.
-        qc.view_number = ViewNumber::new(4);
-        storage
-            .append_next_epoch_high_qc2(qc.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .load_next_epoch_quorum_certificate()
-                .await
-                .unwrap()
-                .unwrap()
-                .view_number,
-            ViewNumber::new(6)
-        );
-    }
-
-    /// The `Storage<SeqTypes>` impl on `Arc<P>` (the object the consensus tasks actually hold) used
-    /// to no-op `update_high_qc2` / `update_next_epoch_high_qc2` — the persist-before-vote hook.
-    /// They must now durably route to the `high_qc2` / `next_epoch_quorum_certificate` tables, and
-    /// `update_high_qc2` must stay monotonic.
-    #[rstest_reuse::apply(persistence_types)]
-    pub async fn test_storage_update_high_qc2_persists<P: TestablePersistence>(_p: PhantomData<P>) {
-        use hotshot_types::traits::storage::Storage;
+        use hotshot_new_protocol::storage::NewProtocolStorage;
 
         let tmp = P::tmp_storage().await;
         let storage = P::connect(&tmp).await;
-        // Production wraps the persistence as `Arc<P>`; that is the `Storage<SeqTypes>` impl we fixed.
+        // Production wraps the persistence as `Arc<P>`; that is the impl under test.
         let arc = Arc::new(storage.clone());
 
         assert_eq!(storage.load_high_qc2().await.unwrap(), None);
@@ -1241,7 +1235,7 @@ mod tests {
         )
         .await;
         high_qc.view_number = ViewNumber::new(7);
-        Storage::update_high_qc2(&arc, high_qc.clone())
+        NewProtocolStorage::append_high_qc2(&arc, high_qc.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -1249,54 +1243,19 @@ mod tests {
             ViewNumber::new(7)
         );
 
-        // A stale write through the Storage trait must not regress the persisted view.
+        // A stale write through the wrapper must not regress the persisted view.
         let mut stale = high_qc.clone();
         stale.view_number = ViewNumber::new(3);
-        Storage::update_high_qc2(&arc, stale).await.unwrap();
-        assert_eq!(
-            storage.load_high_qc2().await.unwrap().unwrap().view_number,
-            ViewNumber::new(7)
-        );
-
-        // The next-epoch high QC round-trips through update_next_epoch_high_qc2 as well.
-        let upgrade_lock = UpgradeLock::<SeqTypes>::new(TEST_VERSIONS.test);
-        let leaf = Leaf2::genesis(
-            &ValidatedState::default(),
-            &NodeState::default(),
-            TEST_VERSIONS.test.base,
-        )
-        .await;
-        let data: NextEpochQuorumData2<SeqTypes> = QuorumData2 {
-            leaf_commit: leaf.commit(),
-            epoch: Some(EpochNumber::new(1)),
-            block_number: Some(leaf.height()),
-        }
-        .into();
-        let versioned_data =
-            VersionedVoteData::new_infallible(data.clone(), ViewNumber::new(7), &upgrade_lock);
-        let bytes: [u8; 32] = versioned_data.commit().into();
-        let next_epoch_qc = NextEpochQuorumCertificate2::new(
-            data,
-            Commitment::from_raw(bytes),
-            ViewNumber::new(7),
-            None,
-            PhantomData,
-        );
-        Storage::update_next_epoch_high_qc2(&arc, next_epoch_qc)
+        NewProtocolStorage::append_high_qc2(&arc, stale)
             .await
             .unwrap();
         assert_eq!(
-            storage
-                .load_next_epoch_quorum_certificate()
-                .await
-                .unwrap()
-                .unwrap()
-                .view_number,
+            storage.load_high_qc2().await.unwrap().unwrap().view_number,
             ViewNumber::new(7)
         );
     }
 
-    /// `load_consensus_state` must fold the running high QC persisted via `update_high_qc2` back into
+    /// `load_consensus_state` must fold the running high QC persisted via `append_high_qc2` back into
     /// the recovered `high_qc` (which `Consensus::new` then uses to restore `locked_view` past the
     /// decided anchor). With no decided anchor, recovery starts from the genesis QC at view 0 and
     /// must pick up a persisted high QC at a higher view.
@@ -1328,11 +1287,10 @@ mod tests {
         assert_eq!(initializer.high_qc().view_number, ViewNumber::new(9));
     }
 
-    /// Recovery must not hand `Consensus::new` a mismatched (high QC, next-epoch QC) pair: when a
-    /// newer running high QC is adopted, a persisted next-epoch QC that does not correspond to it
-    /// (`verify_next_epoch_qc`) is dropped to `None` instead of being recovered alongside it.
+    /// `load_consensus_state` adopts the running high QC persisted via `append_high_qc2` over an
+    /// older eQC checkpoint.
     #[rstest_reuse::apply(persistence_types)]
-    pub async fn test_load_consensus_state_drops_noncorresponding_next_epoch_qc<
+    pub async fn test_load_consensus_state_prefers_running_high_qc_over_eqc<
         P: TestablePersistence,
     >(
         _p: PhantomData<P>,
@@ -1374,39 +1332,43 @@ mod tests {
         .await;
         eqc_high_qc.view_number = ViewNumber::new(5);
         storage
-            .store_eqc(eqc_high_qc.clone(), next_epoch_qc.clone())
+            .insert_legacy_eqc(&eqc_high_qc, &next_epoch_qc)
             .await
             .unwrap();
 
-        // A newer running high QC (view 9) — recovery adopts it...
+        let storage = P::connect(&tmp).await;
+        assert_eq!(
+            storage.load_eqc().await,
+            Some((eqc_high_qc.clone(), next_epoch_qc))
+        );
+        let epoch_height = 10;
+        let (initializer, _) = storage
+            .load_consensus_state(
+                NodeState::mock().with_epoch_height(epoch_height),
+                Upgrade::trivial(versions::EPOCH_REWARD_VERSION),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initializer.high_qc().view_number, ViewNumber::new(5));
+
+        // A newer running high QC (view 9): recovery adopts it over the eQC checkpoint.
         let mut running_high_qc = eqc_high_qc.clone();
         running_high_qc.view_number = ViewNumber::new(9);
-        storage.append_high_qc2(running_high_qc).await.unwrap();
-
-        // ...and a standalone next-epoch QC (view 3) in its table. Neither it nor the eQC's view-5
-        // next-epoch QC corresponds to the recovered high QC at view 9.
-        let mut other_next_epoch_qc = next_epoch_qc.clone();
-        other_next_epoch_qc.view_number = ViewNumber::new(3);
+        running_high_qc.data.block_number = Some(epoch_height);
         storage
-            .append_next_epoch_high_qc2(other_next_epoch_qc)
+            .append_high_qc2(running_high_qc.clone())
             .await
             .unwrap();
 
         let (initializer, _anchor_view) = storage
             .load_consensus_state(
-                NodeState::mock(),
+                NodeState::mock().with_epoch_height(epoch_height),
                 Upgrade::trivial(versions::EPOCH_REWARD_VERSION),
             )
             .await
             .unwrap();
 
         assert_eq!(initializer.high_qc().view_number, ViewNumber::new(9));
-        // The recovered high QC corresponds to neither persisted next-epoch QC, so the pair is left
-        // without one rather than recovering a mismatched (high QC, next-epoch QC) pair.
-        assert!(
-            initializer.next_epoch_high_qc().is_none(),
-            "a next-epoch QC that does not correspond to the recovered high QC must be dropped"
-        );
     }
 
     #[rstest_reuse::apply(persistence_types)]
@@ -1419,34 +1381,30 @@ mod tests {
         // Create a short blockchain.
         let mut chain = vec![];
 
-        let leaf: Leaf2 = Leaf::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            MOCK_UPGRADE.base,
-        )
-        .await
-        .into();
+        let node_state = NodeState::mock().with_genesis_version(versions::NEW_PROTOCOL_VERSION);
+        let leaf: Leaf2 =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
         let leaf_payload = leaf.block_payload().unwrap();
         let leaf_payload_bytes_arc = leaf_payload.encode();
-        let avidm_param = init_avidm_param(2).unwrap();
+        let avidm_param = init_avidm_gf2_param(2).unwrap();
         let weights = vec![1u32; 2];
         let ns_table = parse_ns_table(
             leaf_payload.byte_len().as_usize(),
             &leaf_payload.ns_table().encode(),
         );
-        let (payload_commitment, shares) =
-            AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
+        let (payload_commitment, common, shares) =
+            AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidMDisperseShare::<SeqTypes> {
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
             share: shares[0].clone(),
             recipient_key: pubkey,
             epoch: Some(EpochNumber::new(0)),
             target_epoch: Some(EpochNumber::new(0)),
-            common: avidm_param,
+            common,
         }
         .to_proposal(&privkey)
         .unwrap()
@@ -1455,13 +1413,12 @@ mod tests {
             proposal: QuorumProposal2::<SeqTypes> {
                 block_header: leaf.block_header().clone(),
                 view_number: ViewNumber::genesis(),
-                justify_qc: QuorumCertificate::genesis(
+                justify_qc: QuorumCertificate2::genesis(
                     &ValidatedState::default(),
-                    &NodeState::mock(),
-                    TEST_VERSIONS.test,
+                    &node_state,
+                    TEST_UPGRADE,
                 )
-                .await
-                .to_qc2(),
+                .await,
                 upgrade_certificate: None,
                 view_change_evidence: None,
                 next_drb_result: None,
@@ -1470,15 +1427,13 @@ mod tests {
                 state_cert: None,
             },
         };
-        let mut qc = QuorumCertificate2::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            TEST_VERSIONS.test,
-        )
-        .await;
+        let mut qc =
+            QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
+                .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1495,7 +1450,7 @@ mod tests {
             &leaf_payload_bytes_arc,
             &leaf.block_header().metadata().encode(),
             2,
-            TEST_VERSIONS.test.base,
+            TEST_UPGRADE.base,
         );
 
         for i in 0..4 {
@@ -1531,7 +1486,6 @@ mod tests {
                 leaf_chain
                     .iter()
                     .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                None,
                 &FailConsumer,
             )
             .await
@@ -1585,7 +1539,6 @@ mod tests {
                 leaf_chain
                     .iter()
                     .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                None,
                 &consumer,
             )
             .await
@@ -1647,34 +1600,30 @@ mod tests {
         // Create a short blockchain (same setup as `test_decide_with_failing_event_consumer`).
         let mut chain = vec![];
 
-        let leaf: Leaf2 = Leaf::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            MOCK_UPGRADE.base,
-        )
-        .await
-        .into();
+        let node_state = NodeState::mock().with_genesis_version(versions::NEW_PROTOCOL_VERSION);
+        let leaf: Leaf2 =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
         let leaf_payload = leaf.block_payload().unwrap();
         let leaf_payload_bytes_arc = leaf_payload.encode();
-        let avidm_param = init_avidm_param(2).unwrap();
+        let avidm_param = init_avidm_gf2_param(2).unwrap();
         let weights = vec![1u32; 2];
         let ns_table = parse_ns_table(
             leaf_payload.byte_len().as_usize(),
             &leaf_payload.ns_table().encode(),
         );
-        let (payload_commitment, shares) =
-            AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
+        let (payload_commitment, common, shares) =
+            AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidMDisperseShare::<SeqTypes> {
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
             share: shares[0].clone(),
             recipient_key: pubkey,
             epoch: Some(EpochNumber::new(0)),
             target_epoch: Some(EpochNumber::new(0)),
-            common: avidm_param,
+            common,
         }
         .to_proposal(&privkey)
         .unwrap()
@@ -1683,13 +1632,12 @@ mod tests {
             proposal: QuorumProposal2::<SeqTypes> {
                 block_header: leaf.block_header().clone(),
                 view_number: ViewNumber::genesis(),
-                justify_qc: QuorumCertificate::genesis(
+                justify_qc: QuorumCertificate2::genesis(
                     &ValidatedState::default(),
-                    &NodeState::mock(),
-                    TEST_VERSIONS.test,
+                    &node_state,
+                    TEST_UPGRADE,
                 )
-                .await
-                .to_qc2(),
+                .await,
                 upgrade_certificate: None,
                 view_change_evidence: None,
                 next_drb_result: None,
@@ -1698,15 +1646,13 @@ mod tests {
                 state_cert: None,
             },
         };
-        let mut qc = QuorumCertificate2::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            TEST_VERSIONS.test,
-        )
-        .await;
+        let mut qc =
+            QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
+                .await;
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let mut da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc.clone(),
@@ -1723,7 +1669,7 @@ mod tests {
             &leaf_payload_bytes_arc,
             &leaf.block_header().metadata().encode(),
             2,
-            TEST_VERSIONS.test.base,
+            TEST_UPGRADE.base,
         );
 
         for i in 0..4 {
@@ -1748,7 +1694,7 @@ mod tests {
         let consumer = EventCollector::default();
 
         // Two decides with no processing in between (a lagging/coalescing processor): {0,1}, {2,3}.
-        for (from, to, view) in [(0usize, 2usize, 1u64), (2, 4, 3)] {
+        for (from, to) in [(0usize, 2usize), (2, 4)] {
             let leaf_chain = chain
                 .iter()
                 .take(to)
@@ -1757,11 +1703,9 @@ mod tests {
                 .collect::<Vec<_>>();
             storage
                 .persist_decided_leaves(
-                    ViewNumber::new(view),
                     leaf_chain
                         .iter()
                         .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                    None,
                     None,
                     &consumer,
                 )
@@ -1801,7 +1745,7 @@ mod tests {
         // A failing consumer propagates the error and leaves the cursor un-advanced: nothing is
         // GC'd and the range is retried below.
         storage
-            .process_decided_events(ViewNumber::new(3), None, &FailConsumer)
+            .process_decided_events(ViewNumber::new(3), &FailConsumer)
             .await
             .unwrap_err();
         for i in 0..4 {
@@ -1818,7 +1762,7 @@ mod tests {
         // One process pass at the latest view drains the whole backlog, runs GC, and reports the
         // cursor it advanced to.
         let processed = storage
-            .process_decided_events(ViewNumber::new(3), None, &consumer)
+            .process_decided_events(ViewNumber::new(3), &consumer)
             .await
             .unwrap();
         assert_eq!(
@@ -1860,7 +1804,7 @@ mod tests {
         // Re-processing with nothing new is a no-op.
         let consumer2 = EventCollector::default();
         storage
-            .process_decided_events(ViewNumber::new(3), None, &consumer2)
+            .process_decided_events(ViewNumber::new(3), &consumer2)
             .await
             .unwrap();
         assert!(
@@ -1938,7 +1882,6 @@ mod tests {
                 leaf_chain
                     .iter()
                     .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                None,
                 consumer,
             )
             .await
@@ -1954,25 +1897,14 @@ mod tests {
     #[async_trait]
     impl EventConsumer for DecideViewCollector {
         async fn handle_event(&self, event: &CoordinatorEvent<SeqTypes>) -> anyhow::Result<()> {
-            let mut views = self.views.write().await;
-            match event {
-                // Decide events carry their leaves newest first.
-                CoordinatorEvent::NewDecide { leaf_infos, .. } => views.extend(
+            // Decide events carry their leaves newest first.
+            if let CoordinatorEvent::NewDecide { leaf_infos, .. } = event {
+                self.views.write().await.extend(
                     leaf_infos
                         .iter()
                         .rev()
                         .map(|info| info.leaf.view_number().u64()),
-                ),
-                CoordinatorEvent::LegacyEvent(Event {
-                    event: EventType::Decide { leaf_chain, .. },
-                    ..
-                }) => views.extend(
-                    leaf_chain
-                        .iter()
-                        .rev()
-                        .map(|info| info.leaf.view_number().u64()),
-                ),
-                _ => {},
+                );
             }
             Ok(())
         }
@@ -1988,7 +1920,8 @@ mod tests {
     /// sql-only: the fs backend keeps the pop-oldest cursor and skips gaps (the consumer
     /// re-fetches missing blocks), trading gap-fill delivery for cheap decide passes.
     #[rstest::rstest]
-    #[case(PhantomData::<crate::persistence::sql::Persistence>)]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub async fn test_decide_gap_holds_events<P: TestablePersistence>(#[case] _p: PhantomData<P>) {
         let tmp = P::tmp_storage().await;
@@ -2021,7 +1954,7 @@ mod tests {
 
         // ...and re-processing neither skips the gap nor emits duplicates.
         storage
-            .process_decided_events(ViewNumber::new(4), None, &consumer)
+            .process_decided_events(ViewNumber::new(4), &consumer)
             .await
             .unwrap();
         assert_eq!(received_views(&consumer).await, vec![0, 1]);
@@ -2032,7 +1965,8 @@ mod tests {
     ///
     /// sql-only: see [`test_decide_gap_holds_events`].
     #[rstest::rstest]
-    #[case(PhantomData::<crate::persistence::sql::Persistence>)]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub async fn test_decide_gap_fill_delivers_all<P: TestablePersistence>(
         #[case] _p: PhantomData<P>,
@@ -2050,7 +1984,7 @@ mod tests {
         decide_range(&storage, &chain, 2..3, &consumer).await;
         // A re-process pass at the watermark must not skip or duplicate anything.
         storage
-            .process_decided_events(ViewNumber::new(4), None, &consumer)
+            .process_decided_events(ViewNumber::new(4), &consumer)
             .await
             .unwrap();
 
@@ -2125,7 +2059,7 @@ mod tests {
 
         let consumer = Cert2Collector::default();
         storage
-            .process_decided_events(newest.view_number(), None, &consumer)
+            .process_decided_events(newest.view_number(), &consumer)
             .await
             .unwrap();
 
@@ -2163,7 +2097,7 @@ mod tests {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let vid_share = convert_proposal(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
@@ -2198,17 +2132,21 @@ mod tests {
                 state_cert: None,
             },
         };
-        let quorum_proposal_signature =
-            BLSPubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                .expect("Failed to sign quorum proposal");
+        let quorum_proposal_signature = BLSPubKey::sign(
+            &privkey,
+            &bincode::serialize(&quorum_proposal).unwrap(),
+            SchemeId::Bls,
+        )
+        .expect("Failed to sign quorum proposal");
         let quorum_proposal = Proposal {
             data: quorum_proposal,
             signature: quorum_proposal_signature,
             _pd: Default::default(),
         };
 
-        let block_payload_signature = BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc)
-            .expect("Failed to sign block payload");
+        let block_payload_signature =
+            BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
         let da_proposal = Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions: leaf_payload_bytes_arc,
@@ -2251,7 +2189,7 @@ mod tests {
 
         // Decide a newer view, view 1.
         storage
-            .append_decided_leaves(ViewNumber::new(1), [], None, &NullEventConsumer)
+            .append_decided_leaves(ViewNumber::new(1), [], &NullEventConsumer)
             .await
             .unwrap();
 
@@ -2290,7 +2228,7 @@ mod tests {
 
         // Decide an even newer view, triggering GC of the old data.
         storage
-            .append_decided_leaves(ViewNumber::new(2), [], None, &NullEventConsumer)
+            .append_decided_leaves(ViewNumber::new(2), [], &NullEventConsumer)
             .await
             .unwrap();
         assert!(
@@ -2472,6 +2410,51 @@ mod tests {
         Ok(())
     }
 
+    /// Nodes still read the whole event history of mainnet's stake table contract, which went from
+    /// V1 to V2 to V3 as the v4 chain's did.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::api::sql::postgres::DataSource>)]
+    #[case::sqlite(PhantomData::<crate::api::sql::sqlite::DataSource>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_legacy_stake_table_events<D>(#[case] _d: PhantomData<D>) -> anyhow::Result<()>
+    where
+        D: TestableSqlDataSource,
+        <D::Options as PersistenceOptions>::Persistence: TestablePersistence,
+    {
+        let chain = LegacyChain::load("v4")?;
+        let replay = chain.replay::<D>().await?;
+        let node_state = replay.node.node_state();
+        let contract = node_state.chain_config.stake_table_contract.unwrap();
+        let l1_client = L1Client::new(vec![replay.l1.endpoint_url()])?;
+        let block = l1_client.provider.get_block_number().await?;
+        let membership = node_state.coordinator.membership();
+
+        assert_events_eq(
+            &replay.persistence().await?,
+            block,
+            membership.fetcher(),
+            &l1_client,
+            contract,
+        )
+        .await?;
+
+        let (_, events) = replay.persistence().await?.load_events(0, block).await?;
+        let has = |f: fn(&StakeTableEvent) -> bool| events.iter().any(|(_, event)| f(event));
+        ensure!(
+            has(|e| matches!(e, StakeTableEvent::Register(_))),
+            "V1 registrations"
+        );
+        ensure!(
+            has(|e| matches!(e, StakeTableEvent::CommissionUpdate(_))),
+            "V2 commissions"
+        );
+        ensure!(
+            has(|e| matches!(e, StakeTableEvent::X25519KeyUpdate(_))),
+            "V3 network config"
+        );
+        Ok(())
+    }
+
     #[rstest_reuse::apply(persistence_types)]
     pub async fn test_stake_table_background_fetching<P: TestablePersistence>(
         #[values(
@@ -2598,7 +2581,7 @@ mod tests {
         let l1_client = L1ClientOptions {
             stake_table_update_interval: Duration::from_secs(7),
             l1_retry_delay: Duration::from_millis(10),
-            l1_events_max_block_range: 10000,
+            l1_events_max_block_range: std::num::NonZeroU64::new(10000).unwrap(),
             ..Default::default()
         }
         .connect(vec![l1_url])
@@ -2865,6 +2848,201 @@ mod tests {
         Ok(())
     }
 
+    /// Epochs with only a DRB result or an epoch root are not listed; those with a stake table are.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_stored_stake_epochs<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        assert!(storage.stored_stake_epochs().await?.is_empty());
+
+        let validator = AuthenticatedValidator::mock();
+        let mut stake = IndexMap::new();
+        stake.insert(validator.account, validator);
+
+        storage
+            .store_drb_result(EpochNumber::new(1), [1; 32])
+            .await?;
+        let instance_state = NodeState::mock();
+        let validated_state = hotshot_types::traits::ValidatedState::genesis(&instance_state).0;
+        let leaf: Leaf2 = Leaf::genesis(&validated_state, &instance_state, MOCK_UPGRADE.base)
+            .await
+            .into();
+        storage
+            .store_epoch_root(EpochNumber::new(9), leaf.block_header().clone())
+            .await?;
+        for epoch in [7, 3, 5] {
+            storage
+                .store_stake(EpochNumber::new(epoch), stake.clone(), None, None)
+                .await?;
+        }
+
+        let expected: BTreeSet<_> = [3, 5, 7].into_iter().map(EpochNumber::new).collect();
+        assert_eq!(storage.stored_stake_epochs().await?, expected);
+        Ok(())
+    }
+
+    /// A write without a block reward or stake table hash keeps the stored one; `Some` replaces it.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_block_reward_and_hash<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let validator = AuthenticatedValidator::mock();
+        let mut stake = IndexMap::new();
+        stake.insert(validator.account, validator);
+        let reward = RewardAmount::from(7u64);
+        let hash = Commitment::from_raw([7; 32]);
+        let epoch = EpochNumber::new(4);
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None)
+            .await?;
+        storage
+            .store_stake(epoch, stake.clone(), Some(reward), Some(hash))
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None)
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
+
+        let new_reward = RewardAmount::from(9u64);
+        let new_hash = Commitment::from_raw([9; 32]);
+        storage
+            .store_stake(epoch, stake.clone(), Some(new_reward), Some(new_hash))
+            .await?;
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert_eq!((loaded.1, loaded.2), (Some(new_reward), Some(new_hash)));
+        Ok(())
+    }
+
+    /// A stake table whose validators have SLH-DSA keys keeps them, with its reward and hash.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_slh_dsa_keys<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let validators = slh_dsa_test_validators().map(|v| RegisteredValidator {
+            slh_dsa_key: Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+                [v.account[0]; 32],
+            )),
+            ..v
+        });
+        let stake = authenticated_map(validators);
+        let reward = Some(RewardAmount(U256::from(54_321)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        storage
+            .store_stake(EpochNumber::new(4), stake.clone(), reward, hash)
+            .await?;
+
+        let loaded = storage.load_stake(EpochNumber::new(4)).await?.unwrap();
+        assert!(loaded.0.values().all(|v| v.slh_dsa_key.is_some()));
+        assert_eq!(loaded, (stake.clone(), reward, hash));
+
+        let latest = storage.load_latest_stake(10).await?.unwrap();
+        assert_eq!(latest, vec![(EpochNumber::new(4), (stake, reward), hash)]);
+        Ok(())
+    }
+
+    /// `RegisteredValidator<BLSPubKey>` as stored before the SLH-DSA key: the same fields in the same
+    /// order, as bincode is order-sensitive.
+    #[derive(serde::Serialize)]
+    pub struct ValidatorWithoutSlhDsaKey {
+        account: Address,
+        stake_table_key: Option<BLSPubKey>,
+        state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+        stake: alloy::primitives::U256,
+        commission: u16,
+        delegators: std::collections::HashMap<Address, alloy::primitives::U256>,
+        authenticated: bool,
+        x25519_key: Option<hotshot_types::x25519::PublicKey>,
+        p2p_addr: Option<hotshot_types::addr::NetAddr>,
+    }
+
+    impl From<&RegisteredValidator<BLSPubKey>> for ValidatorWithoutSlhDsaKey {
+        fn from(v: &RegisteredValidator<BLSPubKey>) -> Self {
+            Self {
+                account: v.account,
+                stake_table_key: v.stake_table_key,
+                state_ver_key: v.state_ver_key.clone(),
+                stake: v.stake,
+                commission: v.commission,
+                delegators: v.delegators.clone(),
+                authenticated: v.authenticated,
+                x25519_key: v.x25519_key,
+                p2p_addr: v.p2p_addr.clone(),
+            }
+        }
+    }
+
+    /// Two validators with every field set: one with a hostname and one with an IP address.
+    /// They have no SLH-DSA key.
+    pub fn slh_dsa_test_validators() -> [RegisteredValidator<BLSPubKey>; 2] {
+        [
+            slh_dsa_test_validator(
+                1,
+                hotshot_types::addr::NetAddr::named("validator-1.example.com", 9000),
+            ),
+            slh_dsa_test_validator(2, "203.0.113.2:9001".parse().unwrap()),
+        ]
+    }
+
+    fn slh_dsa_test_validator(
+        seed: u8,
+        p2p_addr: hotshot_types::addr::NetAddr,
+    ) -> RegisteredValidator<BLSPubKey> {
+        use alloy::primitives::U256;
+        use hotshot_types::{
+            light_client::StateVerKey, traits::signature_key::StateSignatureKey, x25519,
+        };
+
+        RegisteredValidator {
+            account: Address::repeat_byte(seed),
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            state_ver_key: Some(StateVerKey::generated_from_seed_indexed([seed; 32], 0).0),
+            stake: U256::from(100 * u64::from(seed)),
+            commission: 100 + u16::from(seed),
+            delegators: [
+                (
+                    Address::repeat_byte(seed + 100),
+                    U256::from(70 * u64::from(seed)),
+                ),
+                (
+                    Address::repeat_byte(seed + 200),
+                    U256::from(30 * u64::from(seed)),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            authenticated: true,
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([seed; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(p2p_addr),
+            slh_dsa_key: None,
+        }
+    }
+
+    pub fn authenticated_map(
+        validators: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+    ) -> espresso_types::AuthenticatedValidatorMap {
+        validators
+            .into_iter()
+            .map(|v| (v.account, AuthenticatedValidator::try_from(v).unwrap()))
+            .collect()
+    }
+
     // Epoch data is stored piecemeal: `store_drb_result`, `store_epoch_root`
     // and `store_stake` each write only their part (one row in SQL, separate
     // files in FS). A loader must report data another writer created the
@@ -3078,17 +3256,16 @@ mod tests {
         Ok(())
     }
 
+    /// Non-consecutive decided leaves are delivered as separate events, and only the event of the
+    /// directly finalized leaf carries its cert2.
     #[rstest_reuse::apply(persistence_types)]
     pub async fn test_non_consecutive_decide<P: TestablePersistence>(_p: PhantomData<P>) {
         let tmp = P::tmp_storage().await;
         let storage = P::connect(&tmp).await;
 
-        let genesis_leaf: Leaf2 = Leaf2::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            TEST_VERSIONS.test.base,
-        )
-        .await;
+        let node_state = NodeState::mock().with_genesis_version(versions::NEW_PROTOCOL_VERSION);
+        let genesis_leaf: Leaf2 =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
         let mut quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 epoch: None,
@@ -3096,8 +3273,8 @@ mod tests {
                 view_number: genesis_leaf.view_number(),
                 justify_qc: QuorumCertificate2::genesis(
                     &ValidatedState::default(),
-                    &NodeState::mock(),
-                    TEST_VERSIONS.test,
+                    &node_state,
+                    TEST_UPGRADE,
                 )
                 .await,
                 upgrade_certificate: None,
@@ -3115,6 +3292,11 @@ mod tests {
         quorum_proposal.proposal.justify_qc.view_number = ViewNumber::new(1);
         let leaf2 = Leaf2::from_quorum_proposal(&quorum_proposal);
 
+        let newest_view = ViewNumber::new(2 + DECIDE_GAP_FILL_HORIZON);
+        quorum_proposal.proposal.view_number = newest_view;
+        *quorum_proposal.proposal.block_header.height_mut() = newest_view.u64();
+        let newest_leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
+
         let mut qc0 = leaf0.justify_qc().clone();
         qc0.data.leaf_commit = Committable::commit(&leaf0);
 
@@ -3122,8 +3304,24 @@ mod tests {
         qc2.view_number += 1;
         qc2.data.leaf_commit = Committable::commit(&leaf2);
 
-        let mut deciding_qc = qc2.clone();
-        deciding_qc.view_number += 1;
+        let mut newest_qc = newest_leaf.justify_qc().clone();
+        newest_qc.view_number = newest_view;
+        newest_qc.data.leaf_commit = Committable::commit(&newest_leaf);
+
+        let cert2 = {
+            let data = Vote2Data {
+                leaf_commit: Committable::commit(&leaf2),
+                epoch: EpochNumber::new(1),
+                block_number: leaf2.height(),
+            };
+            Certificate2::new(
+                data.clone(),
+                data.commit(),
+                leaf2.view_number(),
+                None,
+                PhantomData,
+            )
+        };
 
         // Decide the first leaf, but fail to generate a decide event.
         storage
@@ -3133,15 +3331,28 @@ mod tests {
                     &leaf_info(leaf0.clone()),
                     CertificatePair::non_epoch_change(qc0),
                 )],
-                None,
                 &FailConsumer,
             )
             .await
             .unwrap();
 
-        // Later, decide a new leaf, but skipping some leaf in the middle. This should generate
-        // decide events for both the leaves, correctly separating into two events since the leaves
-        // are non-consecutive, and correctly applying `deciding_qc` only to the last event.
+        // Far enough ahead that the gap below `leaf2` falls outside `DECIDE_GAP_FILL_HORIZON`, so
+        // `leaf2` is delivered rather than held for a gap-fill decide.
+        storage
+            .persist_decided_leaves(
+                [(
+                    &leaf_info(newest_leaf),
+                    CertificatePair::non_epoch_change(newest_qc),
+                )],
+                None,
+                &NullEventConsumer,
+            )
+            .await
+            .unwrap();
+        storage
+            .append_cert2(leaf2.view_number(), cert2.clone())
+            .await
+            .unwrap();
         let consumer = EventCollector::default();
         storage
             .append_decided_leaves(
@@ -3150,40 +3361,37 @@ mod tests {
                     &leaf_info(leaf2.clone()),
                     CertificatePair::non_epoch_change(qc2),
                 )],
-                Some(Arc::new(CertificatePair::non_epoch_change(
-                    deciding_qc.clone(),
-                ))),
                 &consumer,
             )
             .await
             .unwrap();
 
         let events = consumer.events.read().await;
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 2, "{events:#?}");
 
-        let EventType::Decide {
-            leaf_chain: leaf_chain0,
-            deciding_qc: deciding_qc0,
+        let CoordinatorEvent::NewDecide {
+            leaf_infos: leaf_infos0,
+            cert2: cert2_0,
             ..
-        } = &events[0].event
+        } = &events[0]
         else {
-            panic!("expected decide event, got {:?}", events[0].event);
+            panic!("expected decide event, got {:?}", events[0]);
         };
-        assert_eq!(leaf_chain0.len(), 1);
-        assert_eq!(leaf_chain0[0].leaf, leaf0);
-        assert_eq!(*deciding_qc0, None);
+        assert_eq!(leaf_infos0.len(), 1);
+        assert_eq!(leaf_infos0[0].leaf, leaf0);
+        assert_eq!(*cert2_0, None);
 
-        let EventType::Decide {
-            leaf_chain: leaf_chain2,
-            deciding_qc: deciding_qc2,
+        let CoordinatorEvent::NewDecide {
+            leaf_infos: leaf_infos2,
+            cert2: cert2_2,
             ..
-        } = &events[1].event
+        } = &events[1]
         else {
-            panic!("expected decide event, got {:?}", events[1].event);
+            panic!("expected decide event, got {:?}", events[1]);
         };
-        assert_eq!(leaf_chain2.len(), 1);
-        assert_eq!(leaf_chain2[0].leaf, leaf2);
-        assert_eq!(deciding_qc2.as_ref().unwrap().qc(), &deciding_qc);
+        assert_eq!(leaf_infos2.len(), 1);
+        assert_eq!(leaf_infos2[0].leaf, leaf2);
+        assert_eq!(cert2_2.as_ref(), Some(&cert2));
     }
 
     /// Without the query module, storage keeps what consensus needs to run and restart, and
@@ -3192,34 +3400,30 @@ mod tests {
     pub async fn test_consensus_only_decide<P: TestablePersistence>(_p: PhantomData<P>) {
         let tmp = P::tmp_storage().await;
 
-        let leaf: Leaf2 = Leaf::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            MOCK_UPGRADE.base,
-        )
-        .await
-        .into();
+        let node_state = NodeState::mock().with_genesis_version(versions::NEW_PROTOCOL_VERSION);
+        let leaf: Leaf2 =
+            Leaf2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE.base).await;
         let leaf_payload = leaf.block_payload().unwrap();
         let leaf_payload_bytes_arc = leaf_payload.encode();
-        let avidm_param = init_avidm_param(2).unwrap();
+        let avidm_param = init_avidm_gf2_param(2).unwrap();
         let weights = Vec::from([1u32; 2]);
         let ns_table = parse_ns_table(
             leaf_payload.byte_len().as_usize(),
             &leaf_payload.ns_table().encode(),
         );
-        let (payload_commitment, shares) =
-            AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
+        let (payload_commitment, common, shares) =
+            AvidmGf2Scheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let mut vid = AvidMDisperseShare::<SeqTypes> {
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let mut vid = AvidmGf2DisperseShare::<SeqTypes> {
             view_number: ViewNumber::new(0),
             payload_commitment,
             share: shares[0].clone(),
             recipient_key: pubkey,
             epoch: Some(EpochNumber::new(0)),
             target_epoch: Some(EpochNumber::new(0)),
-            common: avidm_param,
+            common,
         }
         .to_proposal(&privkey)
         .unwrap();
@@ -3231,26 +3435,25 @@ mod tests {
                 epoch: Some(EpochNumber::new(0)),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             },
-            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc).unwrap(),
+            signature: BLSPubKey::sign(&privkey, &leaf_payload_bytes_arc, SchemeId::Bls).unwrap(),
             _pd: Default::default(),
         };
         let vid_commitment = vid_commitment(
             &leaf_payload_bytes_arc,
             &leaf.block_header().metadata().encode(),
             2,
-            TEST_VERSIONS.test.base,
+            TEST_UPGRADE.base,
         );
         let mut quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 block_header: leaf.block_header().clone(),
                 view_number: ViewNumber::genesis(),
-                justify_qc: QuorumCertificate::genesis(
+                justify_qc: QuorumCertificate2::genesis(
                     &ValidatedState::default(),
-                    &NodeState::mock(),
-                    TEST_VERSIONS.test,
+                    &node_state,
+                    TEST_UPGRADE,
                 )
-                .await
-                .to_qc2(),
+                .await,
                 upgrade_certificate: None,
                 view_change_evidence: None,
                 next_drb_result: None,
@@ -3259,12 +3462,9 @@ mod tests {
                 state_cert: None,
             },
         };
-        let mut qc = QuorumCertificate2::genesis(
-            &ValidatedState::default(),
-            &NodeState::mock(),
-            TEST_VERSIONS.test,
-        )
-        .await;
+        let mut qc =
+            QuorumCertificate2::genesis(&ValidatedState::default(), &node_state, TEST_UPGRADE)
+                .await;
 
         let mut chain = Vec::new();
         for i in 0..4 {
@@ -3317,7 +3517,6 @@ mod tests {
             .append_decided_leaves(
                 ViewNumber::new(2),
                 leaf_chain.iter().map(|(info, qc)| (info, qc.clone())),
-                None,
                 &consumer,
             )
             .await

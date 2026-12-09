@@ -8,13 +8,13 @@
 //! default to the very upstreams it verifies. Pin the genesis wherever the upstreams are not
 //! trusted on first start.
 
-use std::{cmp::max, collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{cmp::max, collections::HashMap, sync::Arc, time::Duration};
 
 use ::light_client::{
-    LightClient,
+    LightClient, LightClientMetrics,
     client::{FallbackClient, QueryServiceClient},
     state::{Genesis as LightClientGenesis, LightClientOptions},
-    storage::LightClientSqliteOptions,
+    storage::LightClientDbOptions,
 };
 use alloy::primitives::U256;
 use anyhow::{Context, anyhow, bail, ensure};
@@ -24,12 +24,14 @@ use committable::{Commitment, Committable};
 use derivative::Derivative;
 use espresso_api::error::SubmitError;
 use espresso_types::{
-    ChainConfig, Header, Leaf2, NodeState, PubKey, SeqTypes, Transaction, ValidatedState,
+    Certificate2, ChainConfig, Header, Leaf2, NodeState, PubKey, SeqTypes, Transaction,
+    ValidatedState,
     traits::MembershipPersistence,
-    v0::traits::{SequencerPersistence, StateCatchup},
+    v0::traits::{SequencerPersistence, StateCatchup, StateCertPersistence},
     v0_1::ChainId,
 };
 use futures::{FutureExt, future::BoxFuture};
+use hotshot_metrics::Metrics;
 use hotshot_query_service::{
     availability::{BlockInfo, BlockQueryData, LeafQueryData, VidCommonQueryData},
     types::HeightIndexed,
@@ -37,14 +39,12 @@ use hotshot_query_service::{
 use hotshot_types::{
     ValidatorConfig,
     data::{EpochNumber, VidShare, ViewNumber},
-    drb::INITIAL_DRB_RESULT,
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     network::NetworkConfig,
     traits::{
         ValidatedState as _,
         election::{Membership, MembershipSnapshot},
-        metrics::Metrics,
         storage::Storage,
     },
     utils::{
@@ -54,7 +54,10 @@ use hotshot_types::{
 };
 use http_client::{Client, StatusCode, error::ClientErr};
 use parking_lot::Mutex;
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, timeout_at},
+};
 use url::Url;
 use versions::NEW_PROTOCOL_VERSION;
 
@@ -67,8 +70,9 @@ use crate::{
     },
     apply_genesis_overrides,
     context::TaskList,
-    init_node_state, load_or_fetch_network_config,
-    startup_catchup::bootstrap_epoch_window,
+    init_node_state,
+    lc_contract_seed::LcContractSeed,
+    load_or_fetch_network_config,
     state_signature::StateSignatureMemStorage,
 };
 
@@ -78,7 +82,7 @@ pub struct FollowerOptions {
     /// Older heights are left to the query service's backfill.
     pub max_blocks_per_poll: u64,
     pub light_client: LightClientOptions,
-    pub light_client_db: LightClientSqliteOptions,
+    pub light_client_db: LightClientDbOptions,
     /// Derived from the network config when unset.
     pub light_client_genesis: Option<LightClientGenesis>,
 }
@@ -117,7 +121,7 @@ pub struct FollowerHandle<P: SequencerPersistence> {
     #[derivative(Debug = "ignore")]
     consensus: Arc<FollowerConsensus>,
     #[derivative(Debug = "ignore")]
-    light_client: Arc<NodeLightClient>,
+    light_client: Option<Arc<NodeLightClient>>,
     node_state: NodeState,
     #[derivative(Debug = "ignore")]
     persistence: Arc<P>,
@@ -145,9 +149,69 @@ pub async fn init_follower_node<P>(
     genesis: Genesis,
     params: FollowerParams,
     metrics: Box<dyn Metrics>,
+    light_client_metrics: LightClientMetrics,
     persistence: P,
     l1_params: L1Params,
     sink: impl DecideSink + 'static,
+) -> anyhow::Result<FollowerHandle<P>>
+where
+    P: SequencerPersistence + MembershipPersistence,
+    Arc<P>: Storage<SeqTypes>,
+{
+    init_with_source(
+        genesis,
+        params,
+        metrics,
+        persistence,
+        l1_params,
+        sink,
+        Upstream::LightClient(light_client_metrics),
+    )
+    .await
+}
+
+/// For tests that replay a recorded chain; the network config must already be persisted, as there
+/// are no peers to fetch it from.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) async fn init_replay_node<P>(
+    genesis: Genesis,
+    params: FollowerParams,
+    metrics: Box<dyn Metrics>,
+    persistence: P,
+    l1_params: L1Params,
+    sink: impl DecideSink + 'static,
+    source: Arc<dyn ChainSource>,
+) -> anyhow::Result<FollowerHandle<P>>
+where
+    P: SequencerPersistence + MembershipPersistence,
+    Arc<P>: Storage<SeqTypes>,
+{
+    init_with_source(
+        genesis,
+        params,
+        metrics,
+        persistence,
+        l1_params,
+        sink,
+        Upstream::Replay(source),
+    )
+    .await
+}
+
+enum Upstream {
+    LightClient(LightClientMetrics),
+    #[cfg(any(test, feature = "testing"))]
+    Replay(Arc<dyn ChainSource>),
+}
+
+async fn init_with_source<P>(
+    genesis: Genesis,
+    params: FollowerParams,
+    metrics: Box<dyn Metrics>,
+    persistence: P,
+    l1_params: L1Params,
+    sink: impl DecideSink + 'static,
+    upstream: Upstream,
 ) -> anyhow::Result<FollowerHandle<P>>
 where
     P: SequencerPersistence + MembershipPersistence,
@@ -207,30 +271,32 @@ where
     .await?;
     let coordinator = node_state.coordinator.clone();
 
-    seed_first_epoch(
-        &coordinator,
-        epoch_height,
-        genesis.epoch_start_block.unwrap_or_default(),
-    );
-    let current_epoch = bootstrap_epoch_window(
-        &coordinator,
-        epoch_height,
-        params.bootstrap_epoch_catchup_timeout,
-    )
-    .await
-    .context("startup stake-table catchup failed")?;
-    tracing::info!(%current_epoch, "startup catchup complete");
+    // A replay node has no upstreams (`legacy_chain::replay_params`) and walks.
+    let mut stake_table_backfill = None;
+    if !params.upstreams.is_empty()
+        && let Some(seed) = LcContractSeed::new(&node_state.chain_config, &*metrics)
+    {
+        stake_table_backfill = Some(seed.install(&coordinator));
+    }
 
-    let light_client = Arc::new(
-        connect_light_client(
-            &params.options,
-            &params.upstreams,
-            &network_config,
-            genesis.chain_config.chain_id,
-            fetched,
-        )
-        .await?,
-    );
+    let (source, light_client): (Arc<dyn ChainSource>, _) = match upstream {
+        #[cfg(any(test, feature = "testing"))]
+        Upstream::Replay(source) => (source, None),
+        Upstream::LightClient(light_client_metrics) => {
+            let light_client = Arc::new(
+                connect_light_client(
+                    &params.options,
+                    &params.upstreams,
+                    &network_config,
+                    genesis.chain_config.chain_id,
+                    fetched,
+                    light_client_metrics,
+                )
+                .await?,
+            );
+            (light_client.clone(), Some(light_client))
+        },
+    };
 
     // Seeded like a validator's lock, so the API validates state certificates against the
     // version the network has upgraded to rather than the base version forever.
@@ -253,7 +319,7 @@ where
         .await
         .context("reading the height the query database has reached")?;
     let follower = Follower {
-        light_client: light_client.clone(),
+        source,
         sink: Arc::new(sink),
         persistence: persistence.clone(),
         coordinator,
@@ -267,6 +333,13 @@ where
         next,
     };
     let mut tasks = TaskList::default();
+    follower.catch_up_at_startup().await;
+    if let Some(backfill) = stake_table_backfill {
+        tasks.spawn(
+            "stake table backfill",
+            backfill.run(follower.coordinator.clone()),
+        );
+    }
     tasks.spawn("light client follower", follower.run());
 
     Ok(FollowerHandle {
@@ -304,7 +377,8 @@ impl<P: SequencerPersistence> FollowerContext<P> {
         self.handle.node_state.clone()
     }
 
-    pub fn light_client(&self) -> Arc<NodeLightClient> {
+    /// `None` when replaying a recorded chain.
+    pub fn light_client(&self) -> Option<Arc<NodeLightClient>> {
         self.handle.light_client.clone()
     }
 
@@ -341,13 +415,15 @@ impl<P: SequencerPersistence> Drop for FollowerContext<P> {
 }
 
 impl<P: SequencerPersistence> ApiContext for FollowerHandle<P> {
-    type Persistence = P;
-
     fn consensus(&self) -> Arc<dyn ConsensusSource> {
         self.consensus.clone()
     }
 
-    fn persistence(&self) -> Arc<P> {
+    fn membership(&self) -> Arc<dyn MembershipPersistence> {
+        self.persistence.clone()
+    }
+
+    fn state_certs(&self) -> Arc<dyn StateCertPersistence> {
         self.persistence.clone()
     }
 
@@ -368,7 +444,7 @@ impl<P: SequencerPersistence> ApiContext for FollowerHandle<P> {
     }
 
     fn light_client(&self) -> Option<Arc<NodeLightClient>> {
-        Some(self.light_client.clone())
+        self.light_client.clone()
     }
 
     fn request_vid_shares(
@@ -507,7 +583,7 @@ impl ConsensusSource for FollowerConsensus {
 }
 
 struct Follower<P> {
-    light_client: Arc<NodeLightClient>,
+    source: Arc<dyn ChainSource>,
     sink: Arc<dyn DecideSink>,
     persistence: Arc<P>,
     coordinator: EpochMembershipCoordinator<SeqTypes>,
@@ -521,10 +597,22 @@ struct Follower<P> {
     next: u64,
 }
 
-struct VerifiedBlock {
-    leaf: LeafQueryData<SeqTypes>,
-    block: BlockQueryData<SeqTypes>,
-    vid_common: VidCommonQueryData<SeqTypes>,
+/// Where a follower reads the chain from.
+#[async_trait]
+pub(crate) trait ChainSource: Send + Sync {
+    async fn block_height(&self) -> anyhow::Result<u64>;
+
+    /// The blocks at heights `from..to`, in order.
+    async fn fetch_range(&self, from: u64, to: u64) -> anyhow::Result<Vec<VerifiedBlock>>;
+
+    /// The cert2 that finalized `header` directly, if any.
+    async fn fetch_cert2(&self, header: &Header) -> anyhow::Result<Option<Certificate2<SeqTypes>>>;
+}
+
+pub(crate) struct VerifiedBlock {
+    pub(crate) leaf: LeafQueryData<SeqTypes>,
+    pub(crate) block: BlockQueryData<SeqTypes>,
+    pub(crate) vid_common: VidCommonQueryData<SeqTypes>,
 }
 
 impl<P: SequencerPersistence> Follower<P> {
@@ -544,14 +632,11 @@ impl<P: SequencerPersistence> Follower<P> {
 
     async fn poll(&mut self) -> anyhow::Result<()> {
         let tip = self
-            .light_client
+            .source
             .block_height()
             .await
             .context("fetching the chain height")?;
-        let from = max(
-            self.next,
-            tip.saturating_sub(self.options.max_blocks_per_poll),
-        );
+        let from = self.ingest_start(tip);
         if from >= tip {
             return Ok(());
         }
@@ -560,12 +645,13 @@ impl<P: SequencerPersistence> Follower<P> {
                 next = self.next,
                 from,
                 tip,
-                "skipping ahead; the query service backfills the gap"
+                "skipping ahead; the query service backfills the gap above its pruned height"
             );
-            self.catch_up_skipped_epochs(self.next..from).await?;
             self.next = from;
         }
-        for block in self.fetch_range(from, tip).await? {
+        let deadline = Instant::now() + self.bootstrap_epoch_catchup_timeout;
+        self.require_stake_table(from, deadline).await?;
+        for block in self.source.fetch_range(from, tip).await? {
             let height = block.leaf.height();
             ensure!(
                 height == self.next,
@@ -580,35 +666,12 @@ impl<P: SequencerPersistence> Follower<P> {
         Ok(())
     }
 
-    /// One finality proof and one payload proof request cover the whole range.
-    async fn fetch_range(&self, from: u64, to: u64) -> anyhow::Result<Vec<VerifiedBlock>> {
-        let (from, to) = (from as usize, to as usize);
-        let leaves = self
-            .light_client
-            .fetch_leaves_in_range(from, to)
-            .await
-            .context("fetching leaves")?;
-        let blocks = self
-            .light_client
-            .fetch_blocks_and_vid_common_in_range(from, to)
-            .await
-            .context("fetching payloads")?;
-        ensure!(
-            leaves.len() == to - from && blocks.len() == to - from,
-            "the light client returned {} leaves and {} payloads for {} blocks",
-            leaves.len(),
-            blocks.len(),
-            to - from
-        );
-        Ok(leaves
-            .into_iter()
-            .zip(blocks)
-            .map(|(leaf, (block, vid_common))| VerifiedBlock {
-                leaf,
-                block,
-                vid_common,
-            })
-            .collect())
+    /// The height a poll against chain height `tip` ingests from.
+    fn ingest_start(&self, tip: u64) -> u64 {
+        max(
+            self.next,
+            tip.saturating_sub(self.options.max_blocks_per_poll),
+        )
     }
 
     async fn follow(&self, block: VerifiedBlock) -> anyhow::Result<()> {
@@ -622,8 +685,8 @@ impl<P: SequencerPersistence> Follower<P> {
         // are `None`; asking at every height is what keeps the follower serving the same cert2s.
         if leaf.header().version() >= NEW_PROTOCOL_VERSION
             && let Some(cert2) = self
-                .light_client
-                .fetch_certificate2_for_header(leaf.header())
+                .source
+                .fetch_cert2(leaf.header())
                 .await
                 .context("fetching cert2")?
         {
@@ -688,40 +751,55 @@ impl<P: SequencerPersistence> Follower<P> {
         Ok(())
     }
 
-    /// Skipping an epoch root skips the stake table it derives, which later roots build on. DRBs
-    /// the skipped transition blocks carried are left to the coordinator, which fetches them on
-    /// demand.
-    async fn catch_up_skipped_epochs(&self, skipped: Range<u64>) -> anyhow::Result<()> {
-        if skipped.is_empty() {
-            return Ok(());
-        }
-        let Some(first_epoch) = self.coordinator.membership().first_epoch() else {
-            return Ok(());
+    /// Requests the stake tables and the DRB the first poll needs, within one catchup timeout. A
+    /// failure is logged and the first poll retries it. When the upstream height read fails, this
+    /// targets the stored height, which can differ from where the first poll starts.
+    async fn catch_up_at_startup(&self) {
+        let deadline = Instant::now() + self.bootstrap_epoch_catchup_timeout;
+        let Some(from) = self.start_height(deadline).await else {
+            tracing::warn!("no chain height known; the first poll requests the stake tables");
+            return;
         };
-        let first = max(
-            epoch_from_block_number(skipped.start, self.epoch_height),
-            first_epoch.u64(),
-        );
-        let last = epoch_from_block_number(skipped.end - 1, self.epoch_height);
-        let missing = (first..=last).any(|epoch| {
-            skipped.contains(&root_block_in_epoch(epoch, self.epoch_height))
-                && !self.has_stake_table(EpochNumber::new(epoch + 2))
-        });
-        if !missing {
+        if let Err(err) = self.require_stake_table(from, deadline).await {
+            tracing::warn!(from, "startup stake table catchup failed: {err:#}");
+        }
+        // Background, so endpoints that need this epoch's DRB find it soon.
+        let epoch = epoch_from_block_number(from, self.epoch_height);
+        let _ = self
+            .coordinator
+            .membership_for_epoch(EpochNumber::new(epoch));
+    }
+
+    /// The height the first poll ingests from: the upstreams' when they answer by `deadline`, else
+    /// the stored one, `None` for an empty database.
+    async fn start_height(&self, deadline: Instant) -> Option<u64> {
+        match timeout_at(deadline, self.source.block_height()).await {
+            Ok(Ok(tip)) => return Some(self.ingest_start(tip)),
+            Ok(Err(err)) => tracing::warn!("cannot read the chain height: {err:#}"),
+            Err(_) => tracing::warn!("reading the chain height timed out"),
+        }
+        (self.next > 0).then_some(self.next)
+    }
+
+    /// Holds the stake tables that following from `height` needs, waiting until `deadline`. Far
+    /// behind, the coordinator seeds. A failure or timeout is not an error while the table is
+    /// held: the DRB step after the install can fail or run long, and a follower supplies DRB
+    /// results itself from the next transition block on.
+    async fn require_stake_table(&self, height: u64, deadline: Instant) -> anyhow::Result<()> {
+        let needed = needed_stake_table_epoch(height, self.epoch_height);
+        if needed <= self.coordinator.membership().first_epoch() + 1 {
             return Ok(());
         }
-        tracing::warn!(
-            ?skipped,
-            "skipped epoch roots whose stake tables are missing; catching up from peers"
+        let outcome =
+            match timeout_at(deadline, self.coordinator.wait_for_stake_table(needed)).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(err)) => format!("failed: {err}"),
+                Err(_) => "timed out".to_string(),
+            };
+        ensure!(
+            self.has_stake_table(needed),
+            "the catchup to the stake table of epoch {needed} {outcome}"
         );
-        let current_epoch = bootstrap_epoch_window(
-            &self.coordinator,
-            self.epoch_height,
-            self.bootstrap_epoch_catchup_timeout,
-        )
-        .await
-        .context("stake-table catchup after skipping ahead")?;
-        tracing::info!(%current_epoch, "stake-table catchup complete");
         Ok(())
     }
 
@@ -760,16 +838,52 @@ impl<P: SequencerPersistence> Follower<P> {
     }
 }
 
-/// As `SystemContext::init` does for a validator.
-fn seed_first_epoch(
-    coordinator: &EpochMembershipCoordinator<SeqTypes>,
-    epoch_height: u64,
-    epoch_start_block: u64,
-) {
-    let first_epoch = EpochNumber::new(epoch_from_block_number(epoch_start_block, epoch_height));
-    coordinator
-        .membership()
-        .set_first_epoch(first_epoch, INITIAL_DRB_RESULT);
+/// The newest stake table following from `height` needs: the next epoch's and, once the epoch's
+/// root block lies below `height`, the one after.
+fn needed_stake_table_epoch(height: u64, epoch_height: u64) -> EpochNumber {
+    let epoch = epoch_from_block_number(height, epoch_height);
+    let root_skipped = root_block_in_epoch(epoch, epoch_height) < height;
+    EpochNumber::new(epoch + 1 + u64::from(root_skipped))
+}
+
+#[async_trait]
+impl ChainSource for NodeLightClient {
+    async fn block_height(&self) -> anyhow::Result<u64> {
+        Ok(NodeLightClient::block_height(self).await?)
+    }
+
+    /// One finality proof and one payload proof request cover the whole range.
+    async fn fetch_range(&self, from: u64, to: u64) -> anyhow::Result<Vec<VerifiedBlock>> {
+        let (from, to) = (from as usize, to as usize);
+        let leaves = self
+            .fetch_leaves_in_range(from, to)
+            .await
+            .context("fetching leaves")?;
+        let blocks = self
+            .fetch_blocks_and_vid_common_in_range(from, to)
+            .await
+            .context("fetching payloads")?;
+        ensure!(
+            leaves.len() == to - from && blocks.len() == to - from,
+            "the light client returned {} leaves and {} payloads for {} blocks",
+            leaves.len(),
+            blocks.len(),
+            to - from
+        );
+        Ok(leaves
+            .into_iter()
+            .zip(blocks)
+            .map(|(leaf, (block, vid_common))| VerifiedBlock {
+                leaf,
+                block,
+                vid_common,
+            })
+            .collect())
+    }
+
+    async fn fetch_cert2(&self, header: &Header) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
+        Ok(self.fetch_certificate2_for_header(header).await?)
+    }
 }
 
 async fn connect_light_client(
@@ -778,6 +892,7 @@ async fn connect_light_client(
     network_config: &NetworkConfig<SeqTypes>,
     chain_id: ChainId,
     config_fetched: bool,
+    metrics: LightClientMetrics,
 ) -> anyhow::Result<NodeLightClient> {
     let db = options
         .light_client_db
@@ -804,10 +919,35 @@ async fn connect_light_client(
             light_client_genesis(network_config, chain_id)
         },
     };
-    Ok(LightClient::from_genesis_with_options(
-        db,
-        client,
-        genesis,
-        options.light_client.clone(),
-    ))
+    Ok(
+        LightClient::from_genesis_with_options(db, client, genesis, options.light_client.clone())
+            .with_metrics(metrics),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const EPOCH_HEIGHT: u64 = 100;
+
+    #[rstest]
+    // Epoch 1 spans blocks 1..=100 and its root block is 95.
+    #[case::genesis(0, 2)]
+    #[case::first_epoch_root(95, 2)]
+    #[case::first_epoch_after_root(96, 3)]
+    // Epoch 2 spans blocks 101..=200 and its root block is 195.
+    #[case::before_root(194, 3)]
+    #[case::root(195, 3)]
+    #[case::after_root(196, 4)]
+    #[case::last_block_of_epoch(200, 4)]
+    #[case::first_block_of_next_epoch(201, 4)]
+    fn needed_epoch_at_height(#[case] height: u64, #[case] expected: u64) {
+        assert_eq!(
+            needed_stake_table_epoch(height, EPOCH_HEIGHT),
+            EpochNumber::new(expected)
+        );
+    }
 }

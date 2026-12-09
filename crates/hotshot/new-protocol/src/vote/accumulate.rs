@@ -1,18 +1,20 @@
 use std::{any::type_name, mem};
 
 use committable::Committable;
-use hotshot::types::SignatureKey;
 use hotshot_types::{
     epoch_membership::EpochMembership,
     message::UpgradeLock,
     simple_certificate::{SimpleCertificate, Threshold},
     simple_vote::{HasEpoch, VersionedVoteData},
     stake_table::StakeTableEntries,
-    traits::{node_implementation::NodeType, signature_key::StakeTableEntryType},
+    traits::{
+        node_implementation::NodeType,
+        signature_key::{SignatureKey, StakeTableEntryType},
+    },
     vote::{Certificate, HasViewNumber, Vote, VoteAccumulator},
 };
 use hotshot_utils::anytrace;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::cert_verifier::verify_signatures;
 
@@ -22,9 +24,9 @@ pub type Cert<T, V, Th> = SimpleCertificate<T, <V as Vote<T>>::Commitment, Th>;
 /// A [`VoteAccumulator`] that validates certificates before emitting them.
 ///
 /// Votes are accumulated without checking their signatures. If the resulting
-/// certificate is invalid, votes with invalid signatures are discarded, the
-/// remaining ones are accumulated again, and every subsequent vote is verified
-/// before it is accumulated.
+/// certificate is invalid, or the votes do not assemble into one, votes with
+/// invalid signatures are discarded, the remaining ones are accumulated again,
+/// and every subsequent vote is verified before it is accumulated.
 pub struct CheckedAccumulator<T, V, Th>
 where
     T: NodeType,
@@ -73,17 +75,20 @@ where
             if !self.is_valid_vote(&vote) {
                 return None;
             }
-            let cert = self
-                .accumulator
-                .accumulate(&vote, self.membership.clone())?;
-            debug_assert!(self.validate(&cert).is_ok());
-            info!(view = %cert.view_number(), cert = type_name::<Cert<T, V, Th>>(), "certificate formed");
-            return Some(cert);
+            return self.accumulate_checked(&vote);
         }
 
-        let Some(cert) = self.accumulator.accumulate(&vote, self.membership.clone()) else {
-            self.votes.push(vote);
-            return None;
+        let cert = match self.accumulator.accumulate(&vote, self.membership.clone()) {
+            None => {
+                self.votes.push(vote);
+                return None;
+            },
+            Some(Ok(cert)) => cert,
+            Some(Err(err)) => {
+                warn!(view = %vote.view_number(), %err, "votes do not assemble into a certificate");
+                self.votes.push(vote);
+                return self.recover();
+            },
         };
 
         match self.validate(&cert) {
@@ -130,13 +135,26 @@ where
             if !self.is_valid_vote(&vote) {
                 continue;
             }
-            if let Some(cert) = self.accumulator.accumulate(&vote, self.membership.clone()) {
-                debug_assert!(self.validate(&cert).is_ok());
-                info!(view = %cert.view_number(), cert = type_name::<Cert<T, V, Th>>(), "certificate formed");
+            if let Some(cert) = self.accumulate_checked(&vote) {
                 return Some(cert);
             }
         }
         None
+    }
+
+    /// Accumulate a vote whose signature has been checked.
+    fn accumulate_checked(&mut self, vote: &V) -> Option<Cert<T, V, Th>> {
+        match self.accumulator.accumulate(vote, self.membership.clone())? {
+            Ok(cert) => {
+                debug_assert!(self.validate(&cert).is_ok());
+                info!(view = %cert.view_number(), cert = type_name::<Cert<T, V, Th>>(), "certificate formed");
+                Some(cert)
+            },
+            Err(err) => {
+                error!(view = %vote.view_number(), %err, "checked votes do not assemble into a certificate");
+                None
+            },
+        }
     }
 
     /// Check the certificate's aggregate signature against the stake table.
@@ -171,5 +189,104 @@ where
             );
         }
         valid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hotshot_example_types::node_types::TestTypes;
+    use hotshot_types::{
+        data::{EpochNumber, ViewNumber},
+        epoch_membership::EpochMembership,
+        signature_key::BLSPubKey,
+        simple_certificate::SuccessThreshold,
+        simple_vote::{SimpleVote, Vote2Data},
+        traits::signature_key::{SignatureKey, StakeTableEntryType},
+        vote::{Certificate, Vote},
+    };
+
+    use super::{Cert, CheckedAccumulator};
+    use crate::{
+        helpers::test_upgrade_lock,
+        message::Vote2,
+        tests::common::{signing::test_signer, utils::mock_membership},
+    };
+
+    type Accumulator = CheckedAccumulator<TestTypes, Vote2<TestTypes>, SuccessThreshold>;
+    type Certificate2 = Cert<TestTypes, Vote2<TestTypes>, SuccessThreshold>;
+
+    /// The success threshold of the ten members of [`mock_membership`], so the last of this many
+    /// votes forms the certificate.
+    const SIGNERS: u64 = 7;
+
+    /// A scheme that does not aggregate pairs the n-th signature of a certificate with its n-th
+    /// signer, so the order has to come from the stake table and not from the network.
+    #[tokio::test]
+    async fn votes_form_the_same_certificate_in_any_arrival_order() {
+        let in_order = certify((0..SIGNERS).map(vote));
+        let reversed = certify((0..SIGNERS).rev().map(vote));
+
+        assert_eq!(in_order, reversed);
+    }
+
+    #[tokio::test]
+    async fn each_signature_is_kept_under_the_index_of_its_signer() {
+        let mut accumulator = Accumulator::new(membership(), test_upgrade_lock());
+        for node in (0..SIGNERS).rev() {
+            accumulator.add(vote(node));
+        }
+
+        let table = Certificate2::stake_table(&membership()).0;
+        let (commitment, signatures) = accumulator.accumulator.signers.iter().next().unwrap();
+        assert_eq!(signatures.len(), SIGNERS as usize);
+        for (index, signature) in signatures {
+            let signer = table[*index].stake_table_entry.public_key();
+            assert!(signer.validate(signature, commitment.as_ref()));
+        }
+    }
+
+    /// BLS assembles any signatures of enough signers, so the failure is staged with a signer
+    /// outside the stake table. A scheme that checks signatures as it assembles them fails
+    /// this way for a vote with a bad signature.
+    #[tokio::test]
+    async fn votes_that_do_not_assemble_are_checked_and_accumulated_again() {
+        let mut accumulator = Accumulator::new(membership(), test_upgrade_lock());
+        assert!(accumulator.add(vote(0)).is_none());
+        let outside = Certificate2::stake_table(&membership()).0.len();
+        let signatures = accumulator.accumulator.signers.values_mut().next().unwrap();
+        signatures.insert(outside, vote(0).signature());
+
+        let cert = (1..SIGNERS)
+            .find_map(|node| accumulator.add(vote(node)))
+            .expect("the votes are accumulated again once they fail to assemble");
+
+        accumulator.validate(&cert).unwrap();
+        assert!(accumulator.verify_votes);
+    }
+
+    fn certify(votes: impl Iterator<Item = Vote2<TestTypes>>) -> Certificate2 {
+        let mut accumulator = Accumulator::new(membership(), test_upgrade_lock());
+        votes
+            .filter_map(|vote| accumulator.add(vote))
+            .next()
+            .expect("the votes reach the threshold")
+    }
+
+    fn vote(node: u64) -> Vote2<TestTypes> {
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node);
+        let data = Vote2Data {
+            leaf_commit: committable::RawCommitmentBuilder::new("FakeLeaf").finalize(),
+            epoch: EpochNumber::genesis(),
+            block_number: 1,
+        };
+        let view = ViewNumber::new(1);
+        SimpleVote::create_signed_vote(data, view, &test_signer(&private_key), &test_upgrade_lock())
+            .unwrap()
+    }
+
+    fn membership() -> EpochMembership<TestTypes> {
+        mock_membership()
+            .membership_for_epoch(EpochNumber::genesis())
+            .unwrap()
     }
 }

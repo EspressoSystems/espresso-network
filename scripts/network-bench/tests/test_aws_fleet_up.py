@@ -310,6 +310,7 @@ def expires_in(minutes: int) -> dict:
         # EDGE:fleet-ttl-expired
         (expires_in(-5), (), r"expired at .*status.*destroy --orphans"),
         ({}, ("--nodes", "3"), "shape the fleet"),
+        ({}, ("--query-nodes", "2"), "shape the fleet"),
         ({}, ("--max-usd=5",), "shape the fleet"),
         ({}, ("--ttl-min", "10"), "shape the fleet"),
         ({}, ("--node-type", "c8i.4xlarge"), "shape the fleet"),
@@ -339,6 +340,13 @@ def test_run_refusals_before_any_call(harness, argv, pattern):
     with pytest.raises(awsb.Refused, match=pattern):
         awsb.cmd_run(harness.parse(*argv), FakeSystem(run=runner))
     assert runner.calls == []
+
+
+# TEST:fleet-query-nodes-from-manifest-ok
+def test_run_on_a_fleet_takes_query_nodes_from_the_manifest(harness, runner):
+    manifest = harness.fleet()
+    manifest["config"]["query_nodes"] = 3
+    assert awsb.fleet_run_config(harness.run_args(), manifest).query_nodes == 3
 
 
 def test_allocator_belongs_to_one_run_and_retags_the_fleet(harness, runner):
@@ -378,6 +386,26 @@ def test_max_block_size_belongs_to_one_run(harness, runner):
     assert awsb.fleet_run_config(harness.run_args(), manifest).max_block_size == "50mb"
     cfg = awsb.fleet_run_config(harness.run_args("--max-block-size", "30mb"), manifest)
     assert cfg.max_block_size == "30mb"
+
+
+def test_protocol_version_belongs_to_one_run(harness, runner):
+    manifest = harness.fleet()
+    assert awsb.fleet_run_config(harness.run_args(), manifest).protocol_version == "0.6"
+    cfg = awsb.fleet_run_config(harness.run_args("--protocol-version", "0.8"), manifest)
+    assert cfg.protocol_version == "0.8"
+
+
+def test_slow_nodes_belong_to_one_run(harness, runner):
+    manifest = harness.fleet()
+    cfg = awsb.fleet_run_config(harness.run_args(), manifest)
+    assert (cfg.slow_nodes, cfg.slow_cores) == (0, None)
+    flags = ("--slow-nodes", "1", "--slow-cores", "4")
+    cfg = awsb.fleet_run_config(harness.run_args(*flags), manifest)
+    assert (cfg.slow_nodes, cfg.slow_cores) == (1, 4)
+    with pytest.raises(awsb.Refused, match="validator-only"):
+        awsb.fleet_run_config(
+            harness.run_args("--slow-nodes", "9", "--slow-cores", "4"), manifest
+        )
 
 
 def test_lock_held(harness, runner):
@@ -888,3 +916,35 @@ def test_down_of_a_fleet_recorded_before_regions_uses_eu_west_1(harness):
     assert harness.down(runner, "--yes") == awsb.EXIT_LEFTOVER
     assert aws_regions(runner) == {"eu-west-1"}
     assert "region" not in netbench.read_json(tfvars_path(harness))
+
+
+def drop_image(harness: FleetHarness, name: str) -> None:
+    images = harness.fleet()["images"]
+    del images[name]
+    harness.set_fleet(images=images)
+
+
+# EDGE:fleet-old-images
+def test_staking_on_a_fleet_without_the_staking_cli_image_is_refused(harness, resolved):
+    runner = pull_fleet(harness, resolved)
+    drop_image(harness, "staking-cli")
+    mark = len(runner.calls)
+    with pytest.raises(awsb.Refused, match="staking-cli"):
+        harness.run(runner, "--epoch-height", "3000")
+    assert not ssh_calls(runner, mark)
+    assert not harness.lock().exists()
+
+
+def test_a_new_tag_resolves_the_staking_cli_image_of_an_old_fleet(harness, resolved):
+    runner = pull_fleet(harness, resolved)
+    drop_image(harness, "staking-cli")
+    assert (
+        harness.run(runner, "--tag", "other", "--epoch-height", "3000") == awsb.EXIT_OK
+    )
+    assert harness.fleet()["images"]["staking-cli"]["digest"] == NEW_DIGEST
+
+
+def test_a_run_without_staking_takes_an_old_fleet(harness, resolved):
+    runner = pull_fleet(harness, resolved)
+    drop_image(harness, "staking-cli")
+    assert harness.run(runner) == awsb.EXIT_OK

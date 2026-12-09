@@ -1,8 +1,9 @@
-pub use hotshot_types::{new_protocol::Proposal as NewProposal, simple_certificate::Certificate2};
 use hotshot_types::{
-    signature_key::{BLSPubKey, SchnorrPubKey},
+    consensus_pub_key::ConsensusPubKey,
+    signature_key::SchnorrPubKey,
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
 };
+pub use hotshot_types::{new_protocol::Proposal as NewProposal, simple_certificate::Certificate2};
 use serde::{Deserialize, Serialize};
 
 pub mod config;
@@ -16,6 +17,8 @@ mod txproof;
 mod utils;
 
 pub use header::Header;
+#[cfg(feature = "node")]
+pub use impls::StakeTableStoreOutcome;
 #[cfg(any(test, feature = "testing"))]
 pub use impls::mock;
 // export reward types for staking-ui-service
@@ -27,8 +30,9 @@ pub use impls::reward::{
 pub use impls::testing;
 pub use impls::{
     BuilderValidationError, EpochCommittees, EpochCommitteesError, EpochSnapshot, FeeError,
-    ProposalValidationError, RECENT_STAKE_TABLES_LIMIT, StateValidationError, ValidatorSet,
-    get_l1_deposits, retain_accounts, validators_from_l1_events,
+    LcContractFinalizedState, ProposalValidationError, RECENT_STAKE_TABLES_LIMIT,
+    StateValidationError, ValidatorSet, get_l1_deposits, preceding_root_height, retain_accounts,
+    validators_from_l1_events,
 };
 pub use nsproof::*;
 pub use txproof::*;
@@ -137,7 +141,6 @@ pub use v0_3::StateCertQueryDataV1;
 #[cfg(feature = "node")]
 pub(crate) use v0_3::{L1ClientMetrics, L1Event, L1State, L1UpdateTask};
 pub use v0_4::StateCertQueryDataV2;
-use versions::version;
 
 #[derive(
     Clone, Copy, Debug, Default, Hash, Eq, PartialEq, PartialOrd, Ord, Deserialize, Serialize,
@@ -156,9 +159,6 @@ impl NodeType for SeqTypes {
     type StateSignatureKey = SchnorrPubKey;
 }
 
-pub const MOCK_SEQUENCER_VERSIONS: versions::Upgrade =
-    versions::Upgrade::new(version(0, 1), version(0, 2));
-
 /// The version integration tests run a network at: the oldest one a live
 /// network can start from.
 pub const TEST_UPGRADE: versions::Upgrade =
@@ -172,9 +172,7 @@ pub type EpochRewardVersion = StaticVersion<0, 5>;
 pub type Leaf = hotshot_types::data::Leaf<SeqTypes>;
 pub type Leaf2 = hotshot_types::data::Leaf2<SeqTypes>;
 
-pub type Event = hotshot_types::event::Event<SeqTypes>;
-
-pub type PubKey = BLSPubKey;
+pub type PubKey = ConsensusPubKey;
 pub type PrivKey = <PubKey as SignatureKey>::PrivateKey;
 
 pub type NetworkConfig = hotshot_types::network::NetworkConfig<SeqTypes>;

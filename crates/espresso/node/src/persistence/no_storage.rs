@@ -1,34 +1,28 @@
 //! Mock implementation of persistence, for testing.
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::bail;
 use async_trait::async_trait;
 use espresso_types::{
-    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, PubKey, RegisteredValidatorMap,
+    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, RegisteredValidatorMap,
     StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
-    v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence},
+    v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{EventKey, IndexedStake, RegisteredValidator, RewardAmount, StakeTableEvent},
 };
-use hotshot::InitializerEpochInfo;
-use hotshot_libp2p_networking::network::behaviours::dht::store::persistent::{
-    DhtPersistentStorage, SerializableRecord,
-};
+use hotshot_metrics::Metrics;
 use hotshot_types::{
-    data::{
-        DaProposal, DaProposal2, EpochNumber, QuorumProposalWrapper, VidCommitment,
-        VidDisperseShare,
-    },
+    data::{DaProposal2, EpochNumber, QuorumProposalWrapper, VidCommitment, VidDisperseShare},
     drb::{DrbInput, DrbResult},
-    event::{Event, EventType, HotShotAction, LeafInfo},
+    event::{HotShotAction, LeafInfo},
+    initializer::InitializerEpochInfo,
     message::Proposal,
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         Certificate2, CertificatePair, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
-    traits::metrics::Metrics,
-    vote::HasViewNumber,
 };
 
 use crate::{SeqTypes, ViewNumber};
@@ -68,38 +62,25 @@ impl SequencerPersistence for NoStorage {
 
     async fn persist_decided_leaves(
         &self,
-        view_number: ViewNumber,
         leaves: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
         _cert2: Option<&Certificate2<SeqTypes>>,
-        deciding_qc: Option<Arc<CertificatePair<SeqTypes>>>,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
-        let leaves = leaves
-            .into_iter()
-            .map(|(info_ref, qc)| (info_ref.clone(), qc))
-            .collect::<Vec<_>>();
-        for (leaf_info, qc) in leaves {
-            // Insert the deciding QC at the appropriate position, with the last decide event in the
-            // chain.
-            let deciding_qc = if let Some(deciding_qc) = &deciding_qc {
-                (deciding_qc.view_number() == qc.view_number() + 1).then_some(deciding_qc.clone())
-            } else {
-                None
+        // The iterator is not `Send`, so build the event before awaiting.
+        let event = {
+            let mut leaves = leaves.into_iter();
+            let Some((newest, cert)) = leaves.next() else {
+                return Ok(());
             };
-
-            consumer
-                .handle_event(&CoordinatorEvent::LegacyEvent(Event {
-                    view_number,
-                    event: EventType::Decide {
-                        leaf_chain: Arc::new(vec![leaf_info.clone()]),
-                        committing_qc: Arc::new(qc),
-                        deciding_qc,
-                        block_size: None,
-                    },
-                }))
-                .await?;
-        }
-        Ok(())
+            CoordinatorEvent::NewDecide {
+                leaf_infos: std::iter::once(newest.clone())
+                    .chain(leaves.map(|(info, _)| info.clone()))
+                    .collect(),
+                cert1: cert.qc().clone(),
+                cert2: None,
+            }
+        };
+        consumer.handle_event(&event).await
     }
 
     async fn load_latest_acted_view(&self) -> anyhow::Result<Option<ViewNumber>> {
@@ -152,19 +133,7 @@ impl SequencerPersistence for NoStorage {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn append_da(
-        &self,
-        _proposal: &Proposal<SeqTypes, DaProposal<SeqTypes>>,
-        _vid_commit: VidCommitment,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn record_action(
-        &self,
-        _view: ViewNumber,
-        _epoch: Option<EpochNumber>,
-        _action: HotShotAction,
-    ) -> anyhow::Result<()> {
+    async fn record_action(&self, _view: ViewNumber, _action: HotShotAction) -> anyhow::Result<()> {
         Ok(())
     }
     async fn append_quorum_proposal2(
@@ -176,20 +145,6 @@ impl SequencerPersistence for NoStorage {
     async fn store_upgrade_certificate(
         &self,
         _decided_upgrade_certificate: Option<UpgradeCertificate<SeqTypes>>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn load_next_epoch_quorum_certificate(
-        &self,
-    ) -> anyhow::Result<Option<NextEpochQuorumCertificate2<SeqTypes>>> {
-        Ok(None)
-    }
-
-    async fn store_eqc(
-        &self,
-        _high_qc: QuorumCertificate2<SeqTypes>,
-        _next_epoch_high_qc: NextEpochQuorumCertificate2<SeqTypes>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -207,13 +162,6 @@ impl SequencerPersistence for NoStorage {
         &self,
         _proposal: &Proposal<SeqTypes, DaProposal2<SeqTypes>>,
         _vid_commit: VidCommitment,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn append_proposal2(
-        &self,
-        _proposal: &Proposal<SeqTypes, QuorumProposalWrapper<SeqTypes>>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -250,6 +198,11 @@ impl SequencerPersistence for NoStorage {
         Ok(None)
     }
 
+    fn enable_metrics(&mut self, _metrics: &dyn Metrics) {}
+}
+
+#[async_trait]
+impl StateCertPersistence for NoStorage {
     async fn get_state_cert_by_epoch(
         &self,
         _epoch: u64,
@@ -264,8 +217,6 @@ impl SequencerPersistence for NoStorage {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-
-    fn enable_metrics(&mut self, _metrics: &dyn Metrics) {}
 }
 
 #[async_trait]
@@ -276,6 +227,10 @@ impl MembershipPersistence for NoStorage {
 
     async fn load_latest_stake(&self, _limit: u64) -> anyhow::Result<Option<Vec<IndexedStake>>> {
         Ok(None)
+    }
+
+    async fn stored_stake_epochs(&self) -> anyhow::Result<BTreeSet<EpochNumber>> {
+        Ok(BTreeSet::new())
     }
 
     async fn load_drb_result(&self, _epoch: EpochNumber) -> anyhow::Result<Option<DrbResult>> {
@@ -339,20 +294,7 @@ impl MembershipPersistence for NoStorage {
         _epoch: EpochNumber,
         _offset: u64,
         _limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         Ok(Default::default())
-    }
-}
-
-#[async_trait]
-impl DhtPersistentStorage for NoStorage {
-    /// Don't do anything
-    async fn save(&self, _records: Vec<SerializableRecord>) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Don't do anything
-    async fn load(&self) -> anyhow::Result<Vec<SerializableRecord>> {
-        Ok(vec![])
     }
 }

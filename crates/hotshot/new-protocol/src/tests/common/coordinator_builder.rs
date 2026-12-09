@@ -1,7 +1,6 @@
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 use committable::Committable;
-use hotshot::types::BLSPubKey;
 use hotshot_example_types::{
     node_types::{TEST_VERSIONS, TestTypes},
     state_types::{TestInstanceState, TestValidatedState},
@@ -14,14 +13,19 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
+    signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::UpgradeCertificate2,
     simple_vote::QuorumData2,
-    traits::{signature_key::SignatureKey, storage::Storage as _},
+    traits::{
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage as _,
+    },
     upgrade_config::UpgradeConfig,
 };
 use tokio::sync::mpsc;
 
-use super::utils::reconstructed_blocks;
+use super::utils::{epoch_length, reconstructed_blocks};
 use crate::{
     block::{BlockBuilder, BlockBuilderConfig},
     cert_verifier::CertVerifiers,
@@ -66,9 +70,10 @@ pub async fn build_test_coordinator(
     epoch_height: u64,
     view_timeout: Duration,
     upgrade: UpgradeSetup,
+    withhold_certificates_from: Option<EpochNumber>,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
 ) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
     let state_private_key = state_key_pair.sign_key_ref().clone();
     let instance = Arc::new(TestInstanceState::default());
@@ -77,7 +82,7 @@ pub async fn build_test_coordinator(
         config: upgrade_config,
     } = upgrade;
 
-    let epoch_manager = EpochManager::new(epoch_height, membership.clone());
+    let epoch_manager = EpochManager::new(epoch_length(epoch_height), membership.clone());
 
     let vote1_collector = VoteCollector::new(membership.clone(), upgrade_lock.clone());
     let vote2_collector = VoteCollector::new(membership.clone(), upgrade_lock.clone());
@@ -101,20 +106,21 @@ pub async fn build_test_coordinator(
 
     let mut consensus = Consensus::new(
         membership.clone(),
-        public_key,
-        private_key.clone(),
+        Signer::new(private_key.clone(), membership.clone()),
         state_private_key,
         10,
         upgrade_lock.clone(),
         initial_leaf,
-        epoch_height,
+        epoch_length(epoch_height),
     );
+    if let Some(epoch) = withhold_certificates_from {
+        consensus.withhold_certificates_from(epoch);
+    }
 
     let vid_disperser = VidDisperser::new(
         membership.clone(),
         network.sender().clone(),
-        public_key,
-        private_key.clone(),
+        Signer::new(private_key.clone(), membership.clone()),
     );
     let vid_reconstructor = VidReconstructor::new();
 
@@ -138,7 +144,7 @@ pub async fn build_test_coordinator(
 
     // Build a genesis cert1 and proposal so consensus can self-start.
     let genesis_cert1 = build_genesis_cert1(&genesis_leaf);
-    let genesis_proposal = build_genesis_proposal(&genesis_leaf, &genesis_cert1);
+    let genesis_proposal = build_genesis_proposal(&genesis_leaf);
 
     let anchor_view = if let Some((anchor_leaf, anchor_cert)) = restart_anchor {
         // Seed the persisted anchor as the parent, exactly as production's
@@ -192,15 +198,14 @@ pub async fn build_test_coordinator(
         );
         consensus.seed_parent(anchor_cert, anchor_proposal, reconstructed);
         if let Some(cert2) = storage.cert2(anchor_view).await {
-            consensus.seed_cert2(cert2);
+            consensus.seed_anchor_cert2(cert2);
         }
         anchor_view
     } else {
-        // The synthetic genesis proposal carries the genesis cert1 as its
-        // justify_qc, so the leaf derived from it has a different commitment than
-        // `genesis_leaf` (which has a null justify_qc). `request_header` for view 1
-        // looks up the parent state by the proposal's leaf commitment, so seed the
-        // genesis state under that commitment too.
+        // This genesis leaf is from before epochs, so the leaf rebuilt from the
+        // genesis proposal commits differently. `request_header` for view 1
+        // looks up the parent state by the proposal's leaf commitment, so seed
+        // the genesis state under that commitment too.
         state_manager.seed_state(
             ViewNumber::genesis(),
             genesis_state,
@@ -241,7 +246,7 @@ pub async fn build_test_coordinator(
     };
     let genesis_signed = SignedProposal::<TestTypes, QuorumProposalWrapper<TestTypes>> {
         data: genesis_wrapper,
-        signature: BLSPubKey::sign(&private_key, &[]).expect("sign genesis"),
+        signature: BLSPubKey::sign(&private_key, &[], SchemeId::Bls).expect("sign genesis"),
         _pd: PhantomData,
     };
     storage
@@ -251,12 +256,15 @@ pub async fn build_test_coordinator(
 
     let proposal_validator = ProposalValidator::new(
         membership.clone(),
-        epoch_height,
+        epoch_length(epoch_height),
         upgrade_lock.clone(),
         consensus.cert1_at(ViewNumber::genesis()),
     );
-    let share_validator =
-        VidShareValidator::new(membership.clone(), epoch_height, upgrade_lock.clone());
+    let share_validator = VidShareValidator::new(
+        membership.clone(),
+        epoch_length(epoch_height),
+        upgrade_lock.clone(),
+    );
 
     let mut coordinator = Coordinator::builder()
         .consensus(consensus)
@@ -273,8 +281,7 @@ pub async fn build_test_coordinator(
         .upgrade_protocol(UpgradeProtocol::new(
             upgrade_config,
             upgrade_lock.clone(),
-            public_key,
-            private_key.clone(),
+            Signer::new(private_key.clone(), membership.clone()),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
         .vid_disperser(vid_disperser)
@@ -283,13 +290,15 @@ pub async fn build_test_coordinator(
         .block_builder(block_builder)
         .proposal_validator(proposal_validator)
         .share_validator(share_validator)
-        .storage(crate::storage::Storage::new(storage, private_key))
+        .storage(crate::storage::Storage::new(
+            storage,
+            Signer::new(private_key, membership.clone()),
+        ))
         .client(client)
         .membership_coordinator(membership)
         .outbox(Outbox::new())
         .external_tx(external_tx)
         .timer(Timer::new(view_timeout, ViewNumber::genesis()))
-        .public_key(public_key)
         .build();
 
     // Emit initial ViewChanged + RequestBlockAndHeader (if leader).
@@ -323,16 +332,16 @@ pub(crate) fn build_genesis_cert1(genesis_leaf: &Leaf2<TestTypes>) -> Certificat
     )
 }
 
-/// Create a genesis `Proposal` from the genesis leaf and cert.
-pub(crate) fn build_genesis_proposal(
-    genesis_leaf: &Leaf2<TestTypes>,
-    genesis_cert1: &Certificate1<TestTypes>,
-) -> Proposal<TestTypes> {
+/// Create a genesis `Proposal` from the genesis leaf, as `Coordinator::maker`
+/// builds the anchor proposal: with the leaf's own `justify_qc`. For a leaf of
+/// an epoch version, as a new-protocol anchor is, the proposal then commits as
+/// the leaf does.
+pub(crate) fn build_genesis_proposal(genesis_leaf: &Leaf2<TestTypes>) -> Proposal<TestTypes> {
     Proposal {
         block_header: genesis_leaf.block_header().clone(),
         view_number: ViewNumber::genesis(),
         epoch: EpochNumber::genesis(),
-        justify_qc: genesis_cert1.clone(),
+        justify_qc: genesis_leaf.justify_qc().clone(),
         next_epoch_justify_qc: None,
         upgrade_certificate: None,
         view_change_evidence: None,

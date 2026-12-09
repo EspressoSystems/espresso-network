@@ -20,9 +20,11 @@ use crate::{
 };
 
 /// Stake table entry
+///
+/// `K` is any key. A stake table of consensus has a [`SignatureKey`], and a scheme checks a
+/// certificate against entries that hold its own bare key.
 #[derive(Serialize, Deserialize, PartialEq, Clone, Hash, Eq)]
-#[serde(bound(deserialize = ""))]
-pub struct StakeTableEntry<K: SignatureKey> {
+pub struct StakeTableEntry<K> {
     /// The public key
     pub stake_key: K,
     /// The associated stake amount
@@ -41,14 +43,14 @@ impl<K: SignatureKey> StakeTableEntryType<K> for StakeTableEntry<K> {
     }
 }
 
-impl<K: SignatureKey> StakeTableEntry<K> {
+impl<K> StakeTableEntry<K> {
     /// Get the public key
     pub fn key(&self) -> &K {
         &self.stake_key
     }
 }
 
-impl<K: SignatureKey> std::fmt::Debug for StakeTableEntry<K> {
+impl<K: std::fmt::Display> std::fmt::Debug for StakeTableEntry<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StakeTableEntry")
             .field("stake_key", &format_args!("{}", self.stake_key))
@@ -148,6 +150,20 @@ pub fn supermajority_threshold(total_stake: U256) -> U256 {
     } else {
         ((total_stake / three) * two) + two
     }
+}
+
+/// The stake needed to agree on a protocol upgrade: nine tenths of the total
+/// stake, and never less than the [`supermajority_threshold`].
+#[inline]
+pub fn upgrade_threshold(total_stake: U256) -> U256 {
+    let nine = U256::from(9);
+    let ten = U256::from(10);
+    let higher = if total_stake < U256::MAX / nine {
+        (total_stake * nine) / ten
+    } else {
+        (total_stake / ten) * nine
+    };
+    std::cmp::max(higher, supermajority_threshold(total_stake))
 }
 
 #[inline]

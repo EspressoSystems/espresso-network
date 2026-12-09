@@ -2,8 +2,9 @@ use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration}
 
 use async_trait::async_trait;
 use committable::Commitment;
-use hotshot::{traits::BlockPayload, types::SignatureKey};
+#[cfg(any(test, feature = "testing"))]
 use hotshot_example_types::storage_types::TestStorage;
+use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::{
     data::{
         DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidDisperseShare,
@@ -11,12 +12,11 @@ use hotshot_types::{
     },
     event::HotShotAction,
     message::Proposal as SignedProposal,
+    signer::Signer,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
+    simple_vote::LockView,
     traits::{
-        EncodeBytes,
-        metrics::{Histogram, Metrics},
-        node_implementation::NodeType,
-        storage::Storage as StorageTrait,
+        BlockPayload, EncodeBytes, node_implementation::NodeType, storage::Storage as StorageTrait,
     },
     utils::EpochTransitionIndicator,
     vote::HasViewNumber,
@@ -44,12 +44,27 @@ pub trait NewProtocolStorage<T: NodeType>: StorageTrait<T> {
 
     /// Load the persisted locked QC, if any.
     async fn load_high_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>>;
+
+    /// Persist the own `Certificate1` of the last block of an epoch, at the
+    /// block's own view.
+    ///
+    /// A re-vote request and the next epoch's first block name it, and
+    /// nothing else carries it once the view has passed: without it a
+    /// restarted node cannot lead either. Implementations keep the latest,
+    /// ordered by epoch, then view, as a monotonic compare-and-set.
+    async fn append_boundary_qc2(&self, qc: Certificate1<T>) -> anyhow::Result<()>;
+
+    /// Load the persisted boundary certificate, if any.
+    async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActionKind {
     Vote,
     Propose,
+    /// A timeout vote that carries the signer's lock. Recorded before it is
+    /// sent, so that a restarted node does not vote2 at a view it timed out.
+    Timeout,
 }
 
 impl From<ActionKind> for HotShotAction {
@@ -57,6 +72,7 @@ impl From<ActionKind> for HotShotAction {
         match kind {
             ActionKind::Vote => HotShotAction::Vote,
             ActionKind::Propose => HotShotAction::Propose,
+            ActionKind::Timeout => HotShotAction::TimeoutVote,
         }
     }
 }
@@ -66,17 +82,15 @@ pub enum StorageOutput<T: NodeType> {
     Proposal(ViewNumber, Commitment<Leaf2<T>>),
     Vid(ViewNumber),
     Action(ViewNumber, ActionKind),
-    /// The locked QC for the given view has been durably persisted.
-    HighQc(ViewNumber),
+    /// The locked QC at the given lock position has been durably persisted.
+    HighQc(LockView),
 }
 
 impl<T: NodeType> StorageOutput<T> {
     pub fn view_number(&self) -> ViewNumber {
         match self {
-            Self::Proposal(view, _)
-            | Self::Vid(view)
-            | Self::Action(view, _)
-            | Self::HighQc(view) => *view,
+            Self::Proposal(view, _) | Self::Vid(view) | Self::Action(view, _) => *view,
+            Self::HighQc(lock) => lock.view,
         }
     }
 }
@@ -117,17 +131,17 @@ impl StorageMetrics {
 
 pub struct Storage<T: NodeType, S> {
     storage: S,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     tasks: JoinSet<Option<StorageOutput<T>>>,
     handles: BTreeMap<ViewNumber, Vec<AbortHandle>>,
     metrics: Option<StorageMetrics>,
 }
 
 impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
-    pub fn new(storage: S, private_key: <T::SignatureKey as SignatureKey>::PrivateKey) -> Self {
+    pub fn new(storage: S, signer: Signer<T>) -> Self {
         Self {
             storage,
-            private_key,
+            signer,
             tasks: JoinSet::new(),
             handles: BTreeMap::new(),
             metrics: None,
@@ -144,17 +158,18 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
     pub fn append_vid(&mut self, vid_share: VidDisperseShare2<T>) {
         let view = vid_share.view_number;
         let storage = self.storage.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let timer = self
             .metrics
             .as_ref()
             .map(|m| Measurement::start(m.append_vid.clone()));
         let handle = self.tasks.spawn(async move {
-            let share: VidDisperseShare<T> = VidDisperseShare::V2(vid_share);
-            let Some(proposal) = share.to_proposal(&private_key) else {
+            let Ok(signature) = signer.sign(vid_share.epoch, vid_share.payload_commitment.as_ref())
+            else {
                 error!("failed to sign VID share for storage");
                 return None;
             };
+            let proposal = SignedProposal::new(VidDisperseShare::V2(vid_share), signature);
             loop {
                 match storage.append_vid(&proposal).await {
                     Ok(()) => {
@@ -180,7 +195,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
         vid_commit: VidCommitment,
     ) {
         let storage = self.storage.clone();
-        let private_key = self.private_key.clone();
+        let signer = self.signer.clone();
         let timer = self
             .metrics
             .as_ref()
@@ -193,15 +208,11 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 epoch: Some(epoch),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             };
-            let Ok(signature) = T::SignatureKey::sign(&private_key, &[]) else {
+            let Ok(signature) = signer.sign(Some(epoch), &[]) else {
                 error!("failed to sign DA proposal for storage");
                 return None;
             };
-            let proposal = SignedProposal {
-                data,
-                signature,
-                _pd: PhantomData,
-            };
+            let proposal = SignedProposal::new(data, signature);
             loop {
                 match storage.append_da2(&proposal, vid_commit).await {
                     Ok(()) => {
@@ -218,10 +229,33 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
         self.handles.entry(view_number).or_default().push(handle);
     }
 
+    /// Persist the own certificate of the last block of an epoch (see
+    /// [`NewProtocolStorage::append_boundary_qc2`]). Nothing waits on it.
+    pub fn append_boundary_qc2(&mut self, qc: Certificate1<T>) {
+        let view = qc.view_number();
+        let storage = self.storage.clone();
+        // Not registered with the decided-view GC, which would abort a write
+        // still retrying once a decide passes the block: nothing else carries
+        // the certificate by then. A late write is harmless, since only a later
+        // certificate replaces the stored one.
+        self.tasks.spawn(async move {
+            loop {
+                match storage.append_boundary_qc2(qc.clone()).await {
+                    Ok(()) => return None,
+                    Err(err) => {
+                        warn!(%err, %view, "failed to append boundary qc, retrying");
+                        sleep(RETRY_DELAY).await;
+                    },
+                }
+            }
+        });
+    }
+
     /// Persist the locked QC; on success emits [`StorageOutput::HighQc`], which
     /// gates the matching phase-2 vote.
     pub fn append_high_qc2(&mut self, high_qc: Certificate1<T>) {
         let view = high_qc.view_number();
+        let lock = LockView::of(&high_qc);
         let storage = self.storage.clone();
         let timer = self
             .metrics
@@ -232,7 +266,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 match storage.append_high_qc2(high_qc.clone()).await {
                     Ok(()) => {
                         finish_measurement(timer);
-                        return Some(StorageOutput::HighQc(view));
+                        return Some(StorageOutput::HighQc(lock));
                     },
                     Err(err) => {
                         warn!(%err, %view, "failed to append high qc, retrying");
@@ -297,26 +331,23 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
     /// `proposal` must already be validated: `state_cert`'s presence is not
     /// re-checked here, only gated at write time by `state_cert_matches_parent`
     /// (received proposals) and `maybe_propose` (self-proposed ones).
-    /// `seed_proposals` reads persisted rows back on restart without
+    /// `seed_signed_proposals` reads persisted rows back on restart without
     /// re-checking, so that write-time gate is the only thing enforcing this.
-    pub fn append_proposal(&mut self, proposal: Proposal<T>) {
-        let view = proposal.view_number;
-        let commitment = proposal_commitment(&proposal);
+    ///
+    /// The leader's signature is stored with it: after a restart this node
+    /// answers fetches from the stored copy, and the fetching peer checks it.
+    pub fn append_proposal(&mut self, proposal: SignedProposal<T, Proposal<T>>) {
+        let view = proposal.data.view_number;
+        let commitment = proposal_commitment(&proposal.data);
         let storage = self.storage.clone();
-        let private_key = self.private_key.clone();
         let timer = self
             .metrics
             .as_ref()
             .map(|m| Measurement::start(m.append_proposal.clone()));
         let handle = self.tasks.spawn(async move {
-            let data = QuorumProposalWrapper::from(proposal);
-            let Ok(signature) = T::SignatureKey::sign(&private_key, &[]) else {
-                error!("failed to sign quorum proposal for storage");
-                return None;
-            };
             let signed = SignedProposal {
-                data,
-                signature,
+                data: QuorumProposalWrapper::from(proposal.data),
+                signature: proposal.signature,
                 _pd: PhantomData,
             };
             loop {
@@ -335,12 +366,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
         self.handles.entry(view).or_default().push(handle);
     }
 
-    pub fn record_action(
-        &mut self,
-        view: ViewNumber,
-        epoch: Option<EpochNumber>,
-        kind: ActionKind,
-    ) {
+    pub fn record_action(&mut self, view: ViewNumber, kind: ActionKind) {
         let storage = self.storage.clone();
         let timer = self
             .metrics
@@ -348,7 +374,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
             .map(|m| Measurement::start(m.record_action.clone()));
         let handle = self.tasks.spawn(async move {
             loop {
-                match storage.record_action(view, epoch, kind.into()).await {
+                match storage.record_action(view, kind.into()).await {
                     Ok(()) => {
                         finish_measurement(timer);
                         return Some(StorageOutput::Action(view, kind));
@@ -398,13 +424,21 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
 }
 
 #[async_trait]
+#[cfg(any(test, feature = "testing"))]
 impl<T: NodeType> NewProtocolStorage<T> for TestStorage<T> {
     async fn append_high_qc2(&self, high_qc: Certificate1<T>) -> anyhow::Result<()> {
-        // `Certificate1<T>` is a `QuorumCertificate2<T>`; reuse the monotonic legacy slot.
-        StorageTrait::update_high_qc2(self, high_qc).await
+        self.store_high_qc2(high_qc).await
     }
 
     async fn load_high_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>> {
         Ok(self.high_qc_cloned().await)
+    }
+
+    async fn append_boundary_qc2(&self, qc: Certificate1<T>) -> anyhow::Result<()> {
+        self.update_boundary_qc2(qc).await
+    }
+
+    async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>> {
+        Ok(self.boundary_qc_cloned().await)
     }
 }

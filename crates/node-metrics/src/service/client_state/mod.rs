@@ -7,9 +7,8 @@ use async_lock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use bitvec::vec::BitVec;
 use espresso_types::{SeqTypes, v0_3::AuthenticatedValidator};
 use futures::{Sink, SinkExt, Stream, StreamExt, channel::mpsc::SendError};
-use hotshot::types::BLSPubKey;
 use hotshot_query_service::explorer::{BlockDetail, ExplorerHistograms};
-use hotshot_types::PeerConfig;
+use hotshot_types::{PeerConfig, signature_key::BLSPubKey};
 use tokio::{spawn, task::JoinHandle};
 
 use super::{
@@ -1611,7 +1610,7 @@ pub mod tests {
 
     use async_lock::RwLock;
     use bitvec::vec::BitVec;
-    use espresso_types::{NodeState, ValidatedState};
+    use espresso_types::{NodeState, PubKey, ValidatedState};
     use futures::{
         SinkExt, StreamExt,
         channel::mpsc::{self, Sender},
@@ -1621,9 +1620,7 @@ pub mod tests {
         availability::{BlockQueryData, Leaf1QueryData},
         testing::mocks::MOCK_UPGRADE,
     };
-    use hotshot_types::{
-        data::Leaf2, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
-    };
+    use hotshot_types::{data::Leaf2, traits::signature_key::SignatureKey};
     use tokio::{
         spawn,
         time::{sleep, timeout},
@@ -1654,7 +1651,7 @@ pub mod tests {
 
     pub fn create_test_data_state() -> (NodeIdentity, NodeIdentity, NodeIdentity, DataState) {
         let node_1 = {
-            let (pub_key, _) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+            let (pub_key, _) = PubKey::generated_from_seed_indexed([0; 32], 0);
             NodeIdentity::new(
                 pub_key,
                 Some("a".to_string()),
@@ -1672,7 +1669,7 @@ pub mod tests {
         };
 
         let node_2 = {
-            let (pub_key, _) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
+            let (pub_key, _) = PubKey::generated_from_seed_indexed([0; 32], 1);
             NodeIdentity::new(
                 pub_key,
                 Some("b".to_string()),
@@ -1690,7 +1687,7 @@ pub mod tests {
         };
 
         let node_3 = {
-            let (pub_key, _) = BLSPubKey::generated_from_seed_indexed([0; 32], 2);
+            let (pub_key, _) = PubKey::generated_from_seed_indexed([0; 32], 2);
             NodeIdentity::new(
                 pub_key,
                 Some("b".to_string()),
