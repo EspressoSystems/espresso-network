@@ -72,8 +72,11 @@ use tokio::{sync::OnceCell, time::timeout};
 use url::Url;
 use vbs::version::Version;
 
-use self::data_source::{
-    HotShotConfigDataSource, NodeKeysDataSource, NodeStateDataSource, StateSignatureDataSource,
+use self::{
+    accounts::{current_participation_accounts, epoch_accounts},
+    data_source::{
+        HotShotConfigDataSource, NodeKeysDataSource, NodeStateDataSource, StateSignatureDataSource,
+    },
 };
 use crate::{
     SeqTypes,
@@ -96,6 +99,7 @@ use crate::{
 #[cfg(any(test, feature = "testing"))]
 use crate::{SequencerApiVersion, SequencerContext};
 
+mod accounts;
 pub mod context;
 pub mod data_source;
 pub mod fs;
@@ -434,11 +438,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
 
     async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
         let coordinator = self.consensus().await.membership_coordinator().await;
-        coordinator
-            .membership()
-            .snapshot(epoch)
-            .map(|snapshot| snapshot.accounts().clone())
-            .unwrap_or_default()
+        epoch_accounts(coordinator.membership(), epoch)
     }
 
     /// Get the current proposal participation.
@@ -471,12 +471,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         let Some(current) = self.consensus().await.current_epoch().await else {
             return HashMap::new();
         };
-        // Vote participation follows the decided blocks, so its current epoch is this one or the
-        // one before it. A key names the same account in both.
-        let previous = EpochNumber::new(current.saturating_sub(1));
-        let mut accounts = self.validator_accounts(previous).await;
-        accounts.extend(self.validator_accounts(current).await);
-        accounts
+        current_participation_accounts(current, |epoch| self.validator_accounts(epoch)).await
     }
 
     async fn get_all_validators(
