@@ -2549,7 +2549,7 @@ mod tests {
 
     use super::{
         super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
-        ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, SeqTypes,
+        ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
     };
@@ -3710,13 +3710,23 @@ mod tests {
     }
 
     /// A long chain is cut at the byte limit wherever that falls: far above the requested height,
-    /// and next to each height where a read of 64 heights at a time can end.
+    /// and next to each height where a read of [`LEAF_READ_WINDOW`] heights can end.
     #[tokio::test]
     #[test_log::test]
     async fn test_leaf_chain_within_cut_in_a_later_window() {
         let (_db, storage, leaves) = long_leaf_chain_storage(0..=LONG_CHAIN_TOP, &[140]).await;
+        // Reads start above the requested height 3, so the k-th read ends at 3 + k * window and
+        // the next one starts right after it. 90 is far inside a window.
+        let mut cuts: Vec<u64> = (1..)
+            .map(|k| 3 + k * LEAF_READ_WINDOW)
+            .take_while(|&end| end + 1 < 140)
+            .flat_map(|end| [end, end + 1])
+            .chain([90])
+            .collect();
+        cuts.sort();
+        cuts.dedup();
 
-        for last in [63, 64, 67, 68, 90, 127, 128, 131, 132] {
+        for last in cuts {
             let expected = run_then_final(&leaves, 3..=last, 140);
             let fits: usize = expected.iter().map(size).sum();
 
