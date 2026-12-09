@@ -170,7 +170,8 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
     ) -> impl Send + Future<Output = anyhow::Result<IndexMap<Address, AuthenticatedValidator<BLSPubKey>>>>;
 
     /// The L1 account of each validator in the stake table of `epoch`, by the key the table names
-    /// it by. Empty for a configured stake table and for an epoch this node has not loaded.
+    /// it by, from storage once the table has left memory. Empty for a configured stake table and
+    /// for an epoch this node holds no table for.
     fn validator_accounts(
         &self,
         epoch: EpochNumber,

@@ -438,7 +438,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
 
     async fn validator_accounts(&self, epoch: EpochNumber) -> HashMap<PubKey, Address> {
         let coordinator = self.consensus().await.membership_coordinator().await;
-        epoch_accounts(coordinator.membership(), epoch)
+        epoch_accounts(coordinator.membership(), epoch).await
     }
 
     /// Get the current proposal participation.
