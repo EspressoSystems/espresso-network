@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use async_lock::RwLock;
 use derivative::Derivative;
 use espresso_types::{
-    NodeState, PubKey, Transaction, ValidatedState,
+    AuthenticatedValidatorMap, NodeState, PubKey, Transaction, ValidatedState,
     v0::traits::{EventConsumer as PersistenceEventConsumer, SequencerPersistence},
     v0_3::{StakeTableError, consensus_scheme},
 };
@@ -55,7 +55,7 @@ use tokio::{
 };
 use tracing::{Instrument, Level, info};
 use url::Url;
-use versions::{NEW_PROTOCOL_VERSION, Version};
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, Version};
 
 use crate::{
     SeqTypes, SequencerApiVersion,
@@ -189,8 +189,17 @@ where
             &mut coordinator_network,
             &membership_coordinator,
             &initializer,
-            version,
+            startup_selection_versions(
+                version,
+                upgrade_lock
+                    .decided_upgrade_cert()
+                    .map(|cert| cert.data.old_version),
+            ),
             pub_key,
+            validator_config
+                .x25519_keypair
+                .as_ref()
+                .map(|keypair| keypair.public_key()),
         )
         .await?;
         let network_sender = coordinator_network.sender().clone();
@@ -616,8 +625,9 @@ fn running_version(upgrade_lock: &UpgradeLock<SeqTypes>) -> Version {
 }
 
 /// Applies the stored anchor's epoch to `network` and dials the active validators at the L1
-/// finalized block that it does not hold. Returns the keys of all of them with connect info,
-/// without `own_key`.
+/// finalized block that it does not hold, selected at each of `versions` and named by the scheme
+/// of that selection (see [`startup_selection_versions`]). Returns the keys of all of them with
+/// connect info, without `own_key` and without any entry for `own_x25519`.
 ///
 /// Held keys keep the connect info of the held tables, which may be older than L1's. A dial error
 /// fails startup. The first `apply_epoch` for a higher epoch with a table drops the dialed peers
@@ -626,8 +636,9 @@ async fn connect_startup_peers(
     network: &mut Cliquenet<SeqTypes>,
     membership_coordinator: &EpochMembershipCoordinator<SeqTypes>,
     initializer: &HotShotInitializer<SeqTypes>,
-    version: Version,
+    versions: Vec<Version>,
     own_key: PubKey,
+    own_x25519: Option<x25519::PublicKey>,
 ) -> anyhow::Result<Vec<PubKey>> {
     // Dials the N-1/N/N+1 window of the stored anchor; a node behind it is seeded after start.
     let anchor_epoch = initializer
@@ -651,28 +662,25 @@ async fn connect_startup_peers(
             .finalized_number_within_wait()
             .await
             .context("dialing the validators active on L1")?;
-        let validators = match membership_coordinator
-            .membership()
-            .fetcher()
-            .validator_set_at(l1_block, version)
-            .await
-        {
-            Ok(set) => {
-                let scheme = consensus_scheme(version);
-                set.active_validators()
-                    .values()
-                    .filter_map(|validator| {
-                        Some((
-                            validator.consensus_key(scheme)?,
-                            validator.x25519_key,
-                            validator.p2p_addr.clone(),
-                        ))
-                    })
-                    .collect()
-            },
-            Err(err) if is_no_valid_validators(&err) => Vec::new(),
-            Err(err) => return Err(err.context("dialing the validators active on L1")),
-        };
+        let mut selections = Vec::new();
+        for version in versions {
+            match membership_coordinator
+                .membership()
+                .fetcher()
+                .validator_set_at(l1_block, version)
+                .await
+            {
+                Ok(set) => selections.push((version, set)),
+                Err(err) if is_no_valid_validators(&err) => {},
+                Err(err) => return Err(err.context("dialing the validators active on L1")),
+            }
+        }
+        let validators = startup_validators(
+            selections
+                .iter()
+                .map(|(version, set)| (*version, set.active_validators())),
+            own_x25519.as_ref(),
+        );
         let (l1_active_keys, targets) =
             startup_dial_targets(&own_key, validators.into_iter(), &held);
         let targets = targets
@@ -700,6 +708,46 @@ fn is_no_valid_validators(err: &anyhow::Error) -> bool {
         err.downcast_ref::<StakeTableError>(),
         Some(StakeTableError::NoValidValidators)
     )
+}
+
+/// The versions at which startup selects the validators active on L1: the running version, and
+/// the version that a decided upgrade to the signing version started from.
+///
+/// The two epochs after that upgrade were selected below the signing version, so they run on BLS
+/// keys and may hold validators without an SLH-DSA key.
+fn startup_selection_versions(running: Version, upgraded_from: Option<Version>) -> Vec<Version> {
+    let mut versions = vec![running];
+    if let Some(from) = upgraded_from
+        && from < SLH_DSA_VERSION
+        && running >= SLH_DSA_VERSION
+    {
+        versions.push(from);
+    }
+    versions
+}
+
+/// The validators of each selection, each named by its key of the scheme of the version it was
+/// selected at, with its x25519 key and address. A name is listed once. A validator whose x25519
+/// key is `own_x25519` is the node itself and is left out under every name.
+fn startup_validators<'a>(
+    selections: impl IntoIterator<Item = (Version, &'a AuthenticatedValidatorMap)>,
+    own_x25519: Option<&x25519::PublicKey>,
+) -> Vec<(PubKey, Option<x25519::PublicKey>, Option<NetAddr>)> {
+    let mut listed = HashSet::new();
+    selections
+        .into_iter()
+        .flat_map(|(version, validators)| {
+            let scheme = consensus_scheme(version);
+            validators
+                .values()
+                .filter_map(move |validator| Some((validator.consensus_key(scheme)?, validator)))
+        })
+        .filter(|(_, validator)| {
+            own_x25519.is_none_or(|own| validator.x25519_key.as_ref() != Some(own))
+        })
+        .filter(|(key, _)| listed.insert(*key))
+        .map(|(key, validator)| (key, validator.x25519_key, validator.p2p_addr.clone()))
+        .collect()
 }
 
 /// A validator key with its x25519 key and address.
