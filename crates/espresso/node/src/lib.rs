@@ -1,8 +1,11 @@
+mod decide_vid_share_tests;
 mod external_event_handler;
+mod lc_contract_headers;
+mod lc_contract_seed;
 mod message_compat_tests;
 mod proposal_fetcher;
 mod request_response;
-mod startup_catchup;
+mod stake_table_backfill;
 
 pub mod api;
 pub mod catchup;
@@ -30,8 +33,8 @@ use catchup::{ParallelStateCatchup, StatePeers};
 use context::SequencerContext;
 use dyn_clone::clone_box;
 use espresso_types::{
-    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, SeqTypes,
-    ValidatedState,
+    BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, PubKey,
+    SeqTypes, ValidatedState,
     traits::{EventConsumer, MembershipPersistence},
     v0::traits::SequencerPersistence,
     v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
@@ -57,6 +60,7 @@ pub(crate) fn default_telemetry_endpoint(chain_id: ChainId) -> Option<&'static s
 pub use espresso_types::RECENT_STAKE_TABLES_LIMIT;
 use genesis::L1Finalized;
 pub use genesis::{Genesis, GenesisSource};
+use hotshot_metrics::{Metrics, NoMetrics};
 use hotshot_new_protocol::network::{Cliquenet, message_limit};
 use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
 use hotshot_types::{
@@ -67,12 +71,7 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    traits::{
-        metrics::{Metrics, NoMetrics},
-        node_implementation::NodeType,
-        signature_key::SignatureKey,
-        storage::Storage,
-    },
+    traits::{node_implementation::NodeType, signature_key::SignatureKey, storage::Storage},
     x25519,
 };
 use moka::future::Cache;
@@ -100,9 +99,6 @@ pub struct NetworkParams {
     pub private_state_key: StateSignKey,
     pub config_peers: Option<Vec<Url>>,
     pub catchup: CatchupParams,
-    /// Per-step timeout for the startup stake-table catchup walk
-    /// (`bootstrap_epoch_window`).
-    pub bootstrap_epoch_catchup_timeout: Duration,
     /// The address to advertise as our public API's URL
     pub public_api_url: Option<Url>,
     /// Cliquenet network address.
@@ -291,7 +287,7 @@ where
         ]);
 
     // Stick our public key in `metrics` so it is easily accessible via the status API.
-    let pub_key = BLSPubKey::from_private(&network_params.private_staking_key);
+    let pub_key = PubKey::from(BLSPubKey::from(&network_params.private_staking_key));
     metrics
         .text_family("node".into(), vec!["key".into()])
         .create(vec![pub_key.to_string()]);
@@ -435,7 +431,6 @@ where
         genesis.stake_table.capacity,
         event_consumer,
         proposal_fetcher_config,
-        network_params.bootstrap_epoch_catchup_timeout,
         empty_block_delay,
         block_sizes,
         leader_trace_dir,
@@ -471,8 +466,8 @@ fn local_validator_config(
 ) -> ValidatorConfig<SeqTypes> {
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
-        public_key: BLSPubKey::from_private(&staking_key),
-        private_key: staking_key,
+        public_key: PubKey::from(BLSPubKey::from(&staking_key)),
+        private_key: staking_key.into(),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
@@ -618,13 +613,15 @@ where
 
     let state_catchup_providers = ParallelStateCatchup::new(&[], catchup.local_timeout)
         .with_fallback_delay(catchup.http_delay);
-    let state_peers = StatePeers::<SequencerApiVersion>::from_urls(
-        catchup.state_peers,
-        catchup.backoff,
-        catchup.base_timeout,
-        metrics,
-    );
-    state_catchup_providers.add_fallback_provider(Arc::new(state_peers));
+    if !catchup.state_peers.is_empty() {
+        let state_peers = StatePeers::<SequencerApiVersion>::from_urls(
+            catchup.state_peers,
+            catchup.backoff,
+            catchup.base_timeout,
+            metrics,
+        );
+        state_catchup_providers.add_fallback_provider(Arc::new(state_peers));
+    }
     // Local is a single attempt per call; remote providers retry.
     match persistence
         .clone()
@@ -673,13 +670,15 @@ where
         fetcher,
         epoch_height,
         first_epoch,
-    );
+    )?;
     info!("Membership created. Reloading stake");
     membership.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
     info!("Stake reloaded");
 
     let persistence = Arc::new(persistence);
-    let coordinator = EpochMembershipCoordinator::new(membership, epoch_height, &persistence);
+    let epoch_length =
+        std::num::NonZeroU64::new(epoch_height).context("genesis needs a positive epoch_height")?;
+    let coordinator = EpochMembershipCoordinator::new(membership, epoch_length, &persistence);
 
     let epoch_rewards_calculator = Arc::new(Mutex::new(EpochRewardsCalculator::new()));
 
@@ -714,11 +713,9 @@ where
     })
 }
 
-/// Scans the whole L1 contract history when nothing is persisted yet, keeping every
-/// `bootstrap_epoch_window` step bounded to one epoch instead of loading that scan onto
-/// the first step, which silently downgrades the node to a stale epoch window when it
-/// exceeds its timeout. Untimed: an unreachable L1 panics after
-/// `l1_events_max_retry_duration`.
+/// Scans the whole L1 contract history when nothing is persisted yet, so that the seed's
+/// installs, the follower's polls and the startup dial do not load that scan onto their first
+/// read. Untimed: an unreachable L1 panics after `l1_events_max_retry_duration`.
 pub(crate) async fn prefetch_stake_table_events(
     fetcher: &Fetcher,
     l1_client: &espresso_types::v0::L1Client,
@@ -755,7 +752,7 @@ pub(crate) async fn prefetch_stake_table_events(
 /// actionable path), detected via `getVersion()` on the proxy.
 async fn check_cliquenet_info_registered(
     membership: &EpochCommittees,
-    pub_key: &BLSPubKey,
+    pub_key: &PubKey,
     current_version: vbs::version::Version,
     stake_table_contract: Option<alloy::primitives::Address>,
     l1_client: &espresso_types::v0::L1Client,
@@ -845,8 +842,8 @@ pub mod testing {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        ChainConfig, FeeAccount, L1Client, NetworkConfig, PubKey, SeqTypes, Transaction, Upgrade,
-        UpgradeMap, UpgradeMode,
+        ChainConfig, FeeAccount, Header, L1Client, NetworkConfig, PubKey, SeqTypes, Transaction,
+        Upgrade, UpgradeMap, UpgradeMode,
         eth_signature_key::EthKeyPair,
         v0::traits::{EventConsumer, NullEventConsumer, PersistenceOptions, StateCatchup},
     };
@@ -854,15 +851,20 @@ pub mod testing {
         future::join_all,
         stream::{Stream, StreamExt},
     };
-    use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_contract_adapter::{
+        sol_types::{LightClientStateSol, LightClientV3Mock},
+        stake_table::StakeTableContractVersion,
+    };
+    use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         HotShotConfig, PeerConfig, PeerConnectInfo,
+        consensus_signature::ConsensusPrivKey,
         data::EpochNumber,
         event::LeafInfo,
         light_client::StateKeyPair,
         new_protocol::CoordinatorEvent,
         traits::{
-            BlockPayload, EncodeBytes, block_contents::BlockHeader, metrics::NoMetrics,
+            BlockPayload, EncodeBytes, block_contents::BlockHeader,
             signature_key::BuilderSignatureKey,
         },
         utils::epoch_from_block_number,
@@ -894,7 +896,7 @@ pub mod testing {
 
     pub struct TestConfigBuilder<const NUM_NODES: usize> {
         config: HotShotConfig<SeqTypes>,
-        priv_keys: Vec<BLSPrivKey>,
+        priv_keys: Vec<ConsensusPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
@@ -938,7 +940,7 @@ pub mod testing {
     }
 
     pub fn staking_priv_keys(
-        priv_keys: &[BLSPrivKey],
+        priv_keys: &[ConsensusPrivKey],
         state_key_pairs: &[StateKeyPair],
         coordinator_addrs: &[NetAddr],
         num_nodes: usize,
@@ -952,7 +954,7 @@ pub mod testing {
             .enumerate()
             .map(|(i, ((eth, bls), state))| StakingKeySet {
                 signer: eth,
-                bls: bls.clone().into(),
+                bls: bls.bls().clone().into(),
                 state: state.clone(),
                 // x25519 key derived from the BLS key, matching `init_node`'s
                 // cliquenet bind.
@@ -1273,7 +1275,7 @@ pub mod testing {
                 l1_url: anvil_provider.anvil().endpoint().parse().unwrap(),
                 l1_opt: L1ClientOptions {
                     stake_table_update_interval: Duration::from_secs(5),
-                    l1_events_max_block_range: 1000,
+                    l1_events_max_block_range: std::num::NonZeroU64::new(1000).unwrap(),
                     l1_polling_interval: Duration::from_secs(1),
                     subscription_timeout: Duration::from_secs(5),
                     ..Default::default()
@@ -1291,7 +1293,7 @@ pub mod testing {
     #[derive(Clone)]
     pub struct TestConfig<const NUM_NODES: usize> {
         config: HotShotConfig<SeqTypes>,
-        priv_keys: Vec<BLSPrivKey>,
+        priv_keys: Vec<ConsensusPrivKey>,
         state_key_pairs: Vec<StateKeyPair>,
         l1_url: Url,
         l1_opt: L1ClientOptions,
@@ -1384,7 +1386,7 @@ pub mod testing {
         /// the genesis stake table, so a rotated node stops contributing
         /// state-relay signatures. No test combines rotation with a state
         /// relay yet.
-        pub fn set_consensus_keys(&mut self, i: usize, bls: BLSPrivKey, state: StateKeyPair) {
+        pub fn set_consensus_keys(&mut self, i: usize, bls: ConsensusPrivKey, state: StateKeyPair) {
             self.priv_keys[i] = bls;
             self.state_key_pairs[i] = state;
         }
@@ -1402,6 +1404,42 @@ pub mod testing {
         /// that was used to set up this config.
         pub fn contracts(&self) -> Option<Contracts> {
             self.contracts.clone()
+        }
+
+        /// Sets the mock LC contract's `finalizedState` to `header`'s height and `block_comm_root`,
+        /// as a prover would after proving it; `viewNum` keeps its value. `commitment_header`
+        /// supplies the `block_comm_root`: `header` for a valid state, another header for one no
+        /// header at that height matches. `contracts` are those the network deployed.
+        pub async fn set_lc_contract_finalized_state(
+            &self,
+            contracts: &Contracts,
+            header: &Header,
+            commitment_header: &Header,
+        ) -> anyhow::Result<()> {
+            let address = contracts
+                .address(Contract::LightClientProxy)
+                .context("no LightClientProxy deployed")?;
+            let provider = ProviderBuilder::new()
+                .wallet(EthereumWallet::from(self.signer.clone()))
+                .connect_http(self.l1_url.clone());
+            let lc = LightClientV3Mock::new(address, &provider);
+            let current = LightClientStateSol::from(lc.finalizedState().call().await?);
+            let proven =
+                LightClientStateSol::from(header.get_light_client_state(ViewNumber::new(0))?);
+            let committed = LightClientStateSol::from(
+                commitment_header.get_light_client_state(ViewNumber::new(0))?,
+            );
+            let state = LightClientStateSol {
+                viewNum: current.viewNum,
+                blockCommRoot: committed.blockCommRoot,
+                ..proven
+            };
+            lc.setFinalizedState(state.into())
+                .send()
+                .await?
+                .watch()
+                .await?;
+            Ok(())
         }
 
         pub fn validator_providers(
@@ -1577,7 +1615,7 @@ pub mod testing {
                     config.epoch_start_block,
                     config.epoch_height,
                 )),
-            );
+            )?;
             membership.reload_stake(50).await;
 
             let membership = Arc::new(membership);
@@ -1585,7 +1623,7 @@ pub mod testing {
 
             let coordinator = EpochMembershipCoordinator::new(
                 membership,
-                config.epoch_height,
+                std::num::NonZeroU64::new(config.epoch_height).unwrap(),
                 &persistence.clone(),
             );
 
@@ -1657,7 +1695,6 @@ pub mod testing {
                 stake_table_capacity,
                 event_consumer,
                 Default::default(),
-                Duration::from_secs(2),
                 Duration::from_millis(500),
                 BTreeMap::from([(upgrade.base, max_block_size)]),
                 None,

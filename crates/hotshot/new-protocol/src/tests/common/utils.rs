@@ -1,5 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    num::NonZeroU64,
+    path::Path,
     sync::Arc,
 };
 
@@ -19,21 +21,24 @@ use hotshot_example_types::{
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::{
         EpochNumber, Leaf2, VidCommitment, VidCommitment2, VidDisperse2, VidDisperseShare2,
         ViewNumber, vid_commitment,
         vid_disperse::{AvidmGf2DisperseShareFragment, AvidmGf2NamespacePiece, vid_total_weight},
     },
+    epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StakeTableState, StateKeyPair},
     message::{Proposal as SignedProposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signature_key::{BLSPubKey, SchnorrPubKey},
+    signer::Signer,
     simple_certificate::{
         TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2,
     },
     simple_vote::{
-        LightClientStateUpdateVote2, LockView, QuorumVote2, TimeoutData2, TimeoutData3,
+        HasEpoch, LightClientStateUpdateVote2, LockView, QuorumVote2, TimeoutData2, TimeoutData3,
         TimeoutVote2, UpgradeProposalData, UpgradeVote, Vote2Data,
     },
     stake_table::{HSStakeTable, StakeTableEntries},
@@ -42,13 +47,11 @@ use hotshot_types::{
         block_contents::{BlockHeader, BuilderFee},
         election::Membership,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StakeTableEntryType,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
+            StakeTableEntryType,
         },
     },
-    utils::{
-        BuilderCommitment, epoch_from_block_number, is_epoch_root, is_epoch_transition,
-        is_last_block,
-    },
+    utils::BuilderCommitment,
     vote::Vote,
 };
 use parking_lot::Mutex;
@@ -71,12 +74,18 @@ use crate::{
     outbox::Outbox,
     state::StateResponse,
     storage::{ActionKind, StorageOutput},
+    tests::common::signing::test_signer,
     trace,
     upgrade::expected_upgrade_data,
 };
 
-/// DRB result used by `TestData` for epoch transition proposals.
+/// A placeholder DRB result, for a test that registers an epoch by hand. It is
+/// not the one `TestData`'s transition proposals carry, which is computed
+/// from the epoch root.
 pub const TEST_DRB_RESULT: hotshot_types::drb::DrbResult = [0u8; 32];
+
+pub(crate) type StateCert =
+    hotshot_types::simple_certificate::LightClientStateUpdateCertificateV2<TestTypes>;
 
 #[allow(dead_code)]
 pub struct TestView {
@@ -90,6 +99,9 @@ pub struct TestView {
     pub vid_disperse: VidDisperse2<TestTypes>,
     pub vid_shares: Vec<VidDisperseShare2<TestTypes>>,
     pub cert1: Certificate1<TestTypes>,
+    /// The light-client state certificate `cert1` arrives with, when this
+    /// view's block is an epoch root.
+    pub state_cert: Option<StateCert>,
     pub cert2: Certificate2<TestTypes>,
     pub timeout_cert: TimeoutEvidence<TestTypes>,
     pub epoch_height: u64,
@@ -132,6 +144,7 @@ impl TestView {
         let signature = <BLSPubKey as SignatureKey>::sign(
             &self.leader_private_key,
             share.payload_commitment.as_ref(),
+            SchemeId::Bls,
         )
         .expect("sign vid share commitment");
         vid_fragments(&share)
@@ -181,9 +194,14 @@ impl TestView {
         }
     }
 
-    /// Build an Event for Certificate1.
+    /// Build an Event for Certificate1. Over an epoch root it arrives with the
+    /// state certificate, as the node's state-vote tally delivers the pair.
     pub fn cert1_input(&self) -> ConsensusInput<TestTypes> {
-        ConsensusInput::Certificate1(ValidCert::new(self.cert1.clone(), self.epoch_number))
+        let cert1 = ValidCert::new(self.cert1.clone(), self.epoch_number);
+        match self.state_cert.clone() {
+            Some(state_cert) => ConsensusInput::EpochRootCertificates { cert1, state_cert },
+            None => ConsensusInput::Certificate1(cert1),
+        }
     }
 
     /// Build an Event for Certificate2.
@@ -232,14 +250,16 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign QuorumVote2");
 
         let block_number = BlockHeader::<TestTypes>::block_number(&self.proposal.data.block_header);
-        let state_vote = if self.epoch_height > 0 && is_epoch_root(block_number, self.epoch_height)
+        let state_vote = if self.epoch_height > 0
+            && epoch_length_or_single_epoch(self.epoch_height)
+                .position(block_number)
+                .is_root()
         {
             Some(build_state_vote_for_test(
                 &self.proposal.data.block_header,
@@ -285,8 +305,7 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign Vote2");
@@ -339,8 +358,7 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign TimeoutVote2");
@@ -388,8 +406,7 @@ impl TestView {
             self.view_number,
             epoch,
             None,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_timeout_epoch_lock(),
         )
         .expect("Failed to sign TimeoutVote3");
@@ -415,8 +432,7 @@ impl TestView {
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data,
             self.view_number,
-            &pub_key,
-            &priv_key,
+            &test_signer(&priv_key),
             &test_upgrade_lock(),
         )
         .expect("Failed to sign UpgradeVote2");
@@ -445,8 +461,9 @@ impl TestData {
     }
 
     /// Create test data with epoch-aware proposals. When `epoch_height > 0`,
-    /// epoch transition views will have `next_drb_result` set to
-    /// [`TEST_DRB_RESULT`] and all downstream commitments (leaf, cert1, cert2,
+    /// epoch transition views of epoch 2 and later will have `next_drb_result`
+    /// set to the result computed from the epoch root two epochs before the
+    /// one it is for, and all downstream commitments (leaf, cert1, cert2,
     /// justify_qc chain) are kept consistent.
     pub async fn new_with_epoch_height(num_views: usize, epoch_height: u64) -> Self {
         Self::new_with_epoch_height_and_num_nodes(num_views, epoch_height, 10).await
@@ -472,6 +489,7 @@ impl TestData {
         let (public_key, _) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let (membership, _storage, _client) =
             mock_membership_with_num_nodes(num_nodes, epoch_height, public_key);
+        let length = epoch_length_or_single_epoch(epoch_height);
         let keys = key_map_with_num_nodes(num_nodes as u64);
         let node_key_map = Arc::new(keys.clone());
         // Must match `test_upgrade_lock()` so signature commitments are
@@ -483,10 +501,9 @@ impl TestData {
         let upgrade_cert: Option<(ViewNumber, UpgradeCertificate<TestTypes>)> =
             if let Some((target_view, ref data)) = upgrade_at_view {
                 let epoch_membership = membership
-                    .membership_for_epoch(Some(EpochNumber::genesis()))
+                    .membership_for_epoch(EpochNumber::genesis())
                     .unwrap();
-                let (leader_pk, leader_priv_key) =
-                    BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+                let (_, leader_priv_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
                 let cert = build_cert::<
                     TestTypes,
                     UpgradeProposalData,
@@ -496,7 +513,6 @@ impl TestData {
                     data.clone(),
                     &epoch_membership,
                     target_view,
-                    &leader_pk,
                     &leader_priv_key,
                     &test_upgrade_lock::<TestTypes>(),
                 );
@@ -521,9 +537,7 @@ impl TestData {
         let mut computed_drbs: HashMap<u64, hotshot_types::drb::DrbResult> = HashMap::new();
         // When the previous view's block is an epoch root, the current view's
         // proposal MUST carry a matching state_cert (new-protocol invariant).
-        let mut prev_state_cert: Option<
-            hotshot_types::simple_certificate::LightClientStateUpdateCertificateV2<TestTypes>,
-        > = None;
+        let mut prev_state_cert: Option<StateCert> = None;
 
         for gen_view in &gen_views {
             let view_number = gen_view.view_number;
@@ -544,13 +558,13 @@ impl TestData {
             // Compute epoch from block number (generator doesn't know about
             // epoch boundaries, so all views get genesis epoch).
             let epoch = if epoch_height > 0 && block_number > 0 {
-                EpochNumber::new(epoch_from_block_number(block_number, epoch_height))
+                length.epoch_of(block_number)
             } else {
                 EpochNumber::genesis()
             };
             // Use genesis membership for signing — same committee in tests.
             let epoch_membership = membership
-                .membership_for_epoch(Some(EpochNumber::genesis()))
+                .membership_for_epoch(EpochNumber::genesis())
                 .unwrap();
 
             // ---- epoch-aware patching ----
@@ -560,7 +574,7 @@ impl TestData {
             // `next_drb_result`.
             let needs_drb = epoch > EpochNumber::genesis()
                 && epoch_height > 0
-                && is_epoch_transition(block_number, epoch_height);
+                && length.position(block_number).is_epoch_transition();
 
             if let Some(new_cert1) = prev_new_cert1.take() {
                 proposal.justify_qc = new_cert1;
@@ -587,7 +601,7 @@ impl TestData {
                 share.target_epoch = Some(epoch);
             }
 
-            let needs_new_epoch = is_last_block(block_number.saturating_sub(1), epoch_height);
+            let needs_new_epoch = length.position(block_number.saturating_sub(1)).is_last();
             if needs_new_epoch {
                 proposal.next_epoch_justify_qc = prev_new_cert2.clone();
             }
@@ -609,25 +623,27 @@ impl TestData {
 
             // Compute DRB for epoch roots so transition-window proposals
             // carry next_drb_result, mirroring `EpochManager`.
-            if epoch_height > 0 && is_epoch_root(block_number, epoch_height) {
-                let target_epoch =
-                    EpochNumber::new(epoch_from_block_number(block_number, epoch_height) + 2);
-                let _ = membership
+            if epoch_height > 0 && length.position(block_number).is_root() {
+                let target_epoch = length.epoch_of(block_number) + 2;
+                membership
                     .add_epoch_root(proposal.block_header.clone())
-                    .await;
-                if let Ok(drb) = membership
+                    .await
+                    .expect("an epoch root registers");
+                let drb = membership
                     .compute_drb_result(target_epoch, leaf.clone())
                     .await
-                {
-                    computed_drbs.insert(*target_epoch, drb);
-                }
+                    .expect("an epoch root's DRB result computes");
+                computed_drbs.insert(*target_epoch, drb);
             }
 
             // Re-sign the proposal when the leaf commitment changed due to patching.
 
-            let signature =
-                <BLSPubKey as SignatureKey>::sign(leader_private_key, leaf_commit.as_ref())
-                    .expect("Failed to sign patched leaf commitment");
+            let signature = <BLSPubKey as SignatureKey>::sign(
+                leader_private_key,
+                leaf_commit.as_ref(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign patched leaf commitment");
             let signed_proposal = SignedProposal {
                 data: proposal.clone(),
                 signature,
@@ -640,7 +656,6 @@ impl TestData {
                 block_number,
                 &epoch_membership,
                 view_number,
-                &leader_public_key,
                 leader_private_key,
             );
             let cert2 = build_cert2(
@@ -649,7 +664,6 @@ impl TestData {
                 block_number,
                 &epoch_membership,
                 view_number,
-                &leader_public_key,
                 leader_private_key,
             );
 
@@ -666,7 +680,7 @@ impl TestData {
             // Set prev_new_cert2 on the last block of each epoch so the
             // first block of the next epoch can use it as
             // next_epoch_justify_qc.
-            if is_last_block(block_number, epoch_height) {
+            if length.position(block_number).is_last() {
                 prev_new_cert2 = Some(cert2.clone());
             }
             // Build a state_cert when this block is an epoch root, so the
@@ -674,7 +688,8 @@ impl TestData {
             // attach it. Propagate the cert1 too, since we always need to
             // rebuild it when this view is epoch root (state_cert.view must
             // match cert1.view, and the current cert1 already reflects that).
-            if epoch_height > 0 && is_epoch_root(block_number, epoch_height) {
+            let mut state_cert = None;
+            if epoch_height > 0 && length.position(block_number).is_root() {
                 // Compute next-epoch stake commitment (same committee in tests).
                 let next_epoch_membership = epoch_membership
                     .next_epoch_stake_table()
@@ -683,14 +698,15 @@ impl TestData {
                     HSStakeTable::from_iter(next_epoch_membership.stake_table())
                         .commitment(num_nodes)
                         .expect("stake table commitment");
-                let state_cert = build_state_cert_for_test(
+                let root_state_cert = build_state_cert_for_test(
                     &proposal.block_header,
                     view_number,
                     epoch,
                     &next_stake_table_state,
                     ((2 * num_nodes) / 3 + 1) as u64,
                 );
-                prev_state_cert = Some(state_cert);
+                prev_state_cert = Some(root_state_cert.clone());
+                state_cert = Some(root_state_cert);
                 // Always propagate cert1 at epoch root so next view's justify_qc
                 // matches — tests may have otherwise skipped the propagation.
                 prev_new_cert1 = Some(cert1.clone());
@@ -703,7 +719,6 @@ impl TestData {
                 epoch,
                 views.last().map(|v: &TestView| v.cert1.clone()),
                 &epoch_membership,
-                &leader_public_key,
                 leader_private_key,
             );
 
@@ -725,6 +740,7 @@ impl TestData {
                 vid_disperse,
                 vid_shares,
                 cert1,
+                state_cert,
                 cert2,
                 timeout_cert,
                 epoch_height,
@@ -737,6 +753,21 @@ impl TestData {
 
 /// The stake table capacity a harness's consensus commits to stake tables with.
 pub const STAKE_TABLE_CAPACITY: usize = 10;
+
+/// An [`EpochLength`] from a height the test knows is positive.
+pub fn epoch_length(epoch_height: u64) -> EpochLength {
+    NonZeroU64::new(epoch_height)
+        .expect("test epoch heights are positive")
+        .into()
+}
+
+/// Tests pass an epoch height of 0 for a chain that never changes epoch. An epoch that never ends
+/// has the same geometry: no root, no transition, no last block.
+pub fn epoch_length_or_single_epoch(epoch_height: u64) -> EpochLength {
+    NonZeroU64::new(epoch_height)
+        .unwrap_or(NonZeroU64::MAX)
+        .into()
+}
 
 pub fn mock_membership() -> EpochMembershipCoordinator<TestTypes> {
     let (public_key, _) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
@@ -924,8 +955,11 @@ fn mock_membership_core(
         external_events_rx,
     );
 
-    let coordinator =
-        EpochMembershipCoordinator::new(membership, epoch_height, &TestStorage::default());
+    let coordinator = EpochMembershipCoordinator::new(
+        membership,
+        epoch_length_or_single_epoch(epoch_height),
+        &TestStorage::default(),
+    );
     // Set the DRB difficulty selector so compute_drb_result can run.
     // Difficulty 0 makes the computation instant for tests.
     coordinator
@@ -933,7 +967,7 @@ fn mock_membership_core(
     (coordinator, storage, external_events_tx)
 }
 
-pub fn key_map_with_num_nodes(num_nodes: u64) -> BTreeMap<BLSPubKey, BLSPrivKey> {
+pub fn key_map_with_num_nodes(num_nodes: u64) -> BTreeMap<BLSPubKey, ConsensusPrivKey> {
     let mut map = BTreeMap::new();
     for i in 0..num_nodes {
         let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
@@ -1053,7 +1087,7 @@ impl MockBlock {
         membership: &EpochMembershipCoordinator<TestTypes>,
         epoch: EpochNumber,
     ) -> Self {
-        match membership.stake_table_for_epoch(Some(epoch)) {
+        match membership.stake_table_for_epoch(epoch) {
             Ok(committee) => Self::with_total_weight(vid_total_weight::<TestTypes, _>(
                 committee.stake_table(),
                 Some(epoch),
@@ -1197,8 +1231,10 @@ pub fn reconstructed_blocks(
 
 /// Lightweight consensus-only test harness. Wraps a single [`Consensus`]
 /// instance and auto-responds to outputs that consensus expects feedback for
-/// (`RequestState`, `RequestBlockAndHeader`, `RequestVidDisperse`,
-/// `RequestDrbResult`).
+/// (`RequestState`, `RequestBlockAndHeader`, `RequestVidDisperse`). It
+/// computes an epoch's DRB result when it sees the epoch's root decided, and
+/// gives it to consensus then, as the `EpochManager` does. It does not
+/// answer a `RequestDrbResult`.
 pub(crate) struct ConsensusHarness {
     pub consensus: Consensus<TestTypes>,
     pub membership_coordinator: EpochMembershipCoordinator<TestTypes>,
@@ -1212,6 +1248,8 @@ pub(crate) struct ConsensusHarness {
     defer_action_for: BTreeSet<(ViewNumber, ActionKind)>,
     deferred_locks: BTreeMap<ViewNumber, Vec<ConsensusInput<TestTypes>>>,
     defer_lock_for: BTreeSet<ViewNumber>,
+    /// Epochs whose DRB result consensus has requested and not been given.
+    awaited_drbs: BTreeSet<EpochNumber>,
     trace: trace::Recorder,
 }
 
@@ -1226,14 +1264,16 @@ impl ConsensusHarness {
             self.consensus.public_key(),
             self.consensus.last_decided_leaf(),
             self.consensus.cert1_at(ViewNumber::genesis()),
-            *self.consensus.epoch_height,
+            self.consensus.epoch_length.get(),
         );
         record_leader(&mut self.trace, &self.consensus, &input);
         record_fallback_anchor(&mut self.trace, &self.consensus);
         let before = outbox.len();
+        let earlier = self.trace.before(&self.consensus, &input);
         self.consensus.apply(input.clone(), outbox);
         record_output_leaders(&mut self.trace, &self.consensus, outbox.iter().skip(before));
-        self.trace.record(&input, outbox.iter().skip(before));
+        self.trace
+            .record(&self.consensus, earlier, &input, outbox.iter().skip(before));
     }
 }
 
@@ -1264,7 +1304,7 @@ impl ConsensusHarness {
         lock: UpgradeLock<TestTypes>,
         membership: EpochMembershipCoordinator<TestTypes>,
     ) -> Self {
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
         let state_key_pair = hotshot_types::light_client::StateKeyPair::generate_from_seed_indexed(
             [0u8; 32], node_index,
         );
@@ -1280,13 +1320,12 @@ impl ConsensusHarness {
         .await;
         let consensus = Consensus::new(
             membership.clone(),
-            public_key,
-            private_key,
+            Signer::new(private_key, membership.clone()),
             state_private_key,
             STAKE_TABLE_CAPACITY,
             lock,
             genesis_leaf,
-            epoch_height,
+            epoch_length(epoch_height),
         );
         Self {
             consensus,
@@ -1301,6 +1340,7 @@ impl ConsensusHarness {
             defer_action_for: BTreeSet::new(),
             deferred_locks: BTreeMap::new(),
             defer_lock_for: BTreeSet::new(),
+            awaited_drbs: BTreeSet::new(),
             trace: trace::Recorder::for_current_test(),
         }
     }
@@ -1317,7 +1357,7 @@ impl ConsensusHarness {
         undecided_proposals: impl IntoIterator<Item = Proposal<TestTypes>>,
     ) -> Self {
         let epoch_height = 10;
-        let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+        let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
         let state_private_key = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index)
             .sign_key_ref()
             .clone();
@@ -1328,13 +1368,12 @@ impl ConsensusHarness {
 
         let mut consensus = Consensus::new(
             membership.clone(),
-            public_key,
-            private_key,
+            Signer::new(private_key, membership.clone()),
             state_private_key,
             10,
             test_upgrade_lock(),
             anchor_leaf,
-            epoch_height,
+            epoch_length(epoch_height),
         );
 
         let undecided_proposals: Vec<_> = undecided_proposals.into_iter().collect();
@@ -1360,6 +1399,7 @@ impl ConsensusHarness {
             defer_action_for: BTreeSet::new(),
             deferred_locks: BTreeMap::new(),
             defer_lock_for: BTreeSet::new(),
+            awaited_drbs: BTreeSet::new(),
             trace: trace::Recorder::for_current_test(),
         }
     }
@@ -1371,10 +1411,32 @@ impl ConsensusHarness {
             self.consensus.public_key(),
             self.consensus.last_decided_leaf(),
             self.consensus.cert1_at(ViewNumber::genesis()),
-            *self.consensus.epoch_height,
+            self.consensus.epoch_length.get(),
         );
         self.trace.placed(view, epoch);
         self.consensus.set_view(view, epoch);
+    }
+
+    /// Resume the node as after a restart, as `Consensus::resume_from_restart`
+    /// does, and note in the trace the last view that bars it from.
+    pub fn resume_from_restart(
+        &mut self,
+        anchor_view: ViewNumber,
+        restart_view: ViewNumber,
+        last_actioned_view: ViewNumber,
+    ) {
+        self.trace.preamble(
+            self.consensus.public_key(),
+            self.consensus.last_decided_leaf(),
+            self.consensus.cert1_at(ViewNumber::genesis()),
+            self.consensus.epoch_length.get(),
+        );
+        let first_allowed = (anchor_view + 1)
+            .max(restart_view)
+            .max(last_actioned_view + 1);
+        self.trace.restarted(first_allowed - 1);
+        self.consensus
+            .resume_from_restart(anchor_view, restart_view, last_actioned_view);
     }
 
     /// Replace the node's proposal for `view`, as `Consensus::force_set_proposal`
@@ -1384,7 +1446,7 @@ impl ConsensusHarness {
             self.consensus.public_key(),
             self.consensus.last_decided_leaf(),
             self.consensus.cert1_at(ViewNumber::genesis()),
-            *self.consensus.epoch_height,
+            self.consensus.epoch_length.get(),
         );
         self.trace.forced(view);
         self.consensus.force_set_proposal(view, proposal);
@@ -1399,7 +1461,7 @@ impl ConsensusHarness {
             self.consensus.public_key(),
             self.consensus.last_decided_leaf(),
             self.consensus.cert1_at(ViewNumber::genesis()),
-            *self.consensus.epoch_height,
+            self.consensus.epoch_length.get(),
         );
         for proposal in &proposals {
             self.trace.held(proposal);
@@ -1430,6 +1492,25 @@ impl ConsensusHarness {
         self
     }
 
+    /// Record the run to `path`, whether or not a trace directory is set. For
+    /// a harness that has taken no input yet: the trace starts here.
+    pub fn record_to(mut self, path: &Path) -> Self {
+        self.trace = trace::Recorder::writing_to(Some(path.to_path_buf()));
+        self
+    }
+
+    /// The trace of this run, read from the file it is written to as the
+    /// harness is dropped.
+    pub fn recorded(self) -> String {
+        let path = self
+            .trace
+            .path()
+            .expect("the run is recorded")
+            .to_path_buf();
+        drop(self);
+        std::fs::read_to_string(path).expect("the run recorded a trace")
+    }
+
     /// Fail the state validation of the block with this leaf commitment, as for a
     /// block that is not valid.
     pub fn invalidate(&mut self, block: Commitment<Leaf2<TestTypes>>) {
@@ -1449,7 +1530,7 @@ impl ConsensusHarness {
             self.consensus.public_key(),
             self.consensus.last_decided_leaf(),
             self.consensus.cert1_at(ViewNumber::genesis()),
-            *self.consensus.epoch_height,
+            self.consensus.epoch_length.get(),
         );
         let input = ConsensusInput::Proposal(sender, proposal);
         record_leader(&mut self.trace, &self.consensus, &input);
@@ -1687,7 +1768,7 @@ impl ConsensusHarness {
                     payload,
                     &self.membership_coordinator,
                     *view,
-                    Some(*epoch),
+                    *epoch,
                     Some(*epoch),
                     metadata,
                 )
@@ -1696,37 +1777,80 @@ impl ConsensusHarness {
                 let input = ConsensusInput::VidDisperseCreated(*view, vid.payload_commitment);
                 self.apply_recorded(input, outbox);
             },
+            // Not answered here. The membership holds an epoch's result only
+            // once the epoch's root is decided, which gives it to consensus too
+            // (`on_leaf_decided`), and the harness has no peers to catch up
+            // from. A test whose node never decides the root supplies it.
             ConsensusOutput::RequestDrbResult(epoch) => {
-                self.consensus
-                    .apply(ConsensusInput::DrbResult(*epoch, TEST_DRB_RESULT), outbox);
+                self.awaited_drbs.insert(*epoch);
             },
             ConsensusOutput::LeafDecided { leaves, .. } => {
-                // Mirror the EpochManager: when an epoch-root block is decided,
-                // register the future epoch in the membership (add_epoch_root)
-                // and store a DRB result for it (compute_drb_result).
-                let epoch_height = self.consensus.epoch_height;
                 for leaf in leaves {
-                    let block_number = <TestBlockHeader as BlockHeader<TestTypes>>::block_number(
-                        leaf.block_header(),
-                    );
-                    if !is_epoch_root(block_number, *epoch_height) {
-                        continue;
-                    }
-                    let header = leaf.block_header().clone();
-                    self.membership_coordinator
-                        .add_epoch_root(header)
-                        .await
-                        .expect("add_epoch_root should succeed in test harness");
-
-                    let epoch =
-                        hotshot_types::utils::epoch_from_block_number(block_number, *epoch_height);
-                    let target_epoch = EpochNumber::new(epoch + 2);
-                    self.membership_coordinator
-                        .membership()
-                        .add_drb_result(target_epoch, TEST_DRB_RESULT);
+                    self.on_leaf_decided(leaf, outbox).await;
                 }
             },
             _ => {},
+        }
+    }
+
+    /// Mirror the `EpochManager`: when an epoch-root block is decided, register
+    /// the epoch two after it in the membership, compute that epoch's DRB
+    /// result from the root, and hand it to consensus. `TestData` gives the
+    /// same result to the transition proposals of the epoch in between.
+    async fn on_leaf_decided(
+        &mut self,
+        leaf: &Leaf2<TestTypes>,
+        outbox: &mut Outbox<ConsensusOutput<TestTypes>>,
+    ) {
+        let epoch_length = self.consensus.epoch_length;
+        let block_number =
+            <TestBlockHeader as BlockHeader<TestTypes>>::block_number(leaf.block_header());
+        if !epoch_length.position(block_number).is_root() {
+            return;
+        }
+        self.membership_coordinator
+            .add_epoch_root(leaf.block_header().clone())
+            .await
+            .expect("add_epoch_root should succeed in test harness");
+
+        let target_epoch = epoch_length.epoch_of(block_number) + 2;
+        let drb = self
+            .membership_coordinator
+            .compute_drb_result(target_epoch, leaf.clone())
+            .await
+            .expect("compute_drb_result should succeed in test harness");
+        self.apply_drb_result(target_epoch, drb, outbox);
+    }
+
+    /// Give consensus the DRB result of `epoch`, recording it in the trace
+    /// only if the node was waiting on it: it had requested the result and
+    /// still lacks it, or the result releases outputs.
+    ///
+    /// The trace checker takes a recorded DRB result as a reason for the node
+    /// to be late from then on, since the specification has no DRB. A result
+    /// the node was not waiting on is no such reason.
+    fn apply_drb_result(
+        &mut self,
+        epoch: EpochNumber,
+        drb: hotshot_types::drb::DrbResult,
+        outbox: &mut Outbox<ConsensusOutput<TestTypes>>,
+    ) {
+        let input = ConsensusInput::DrbResult(epoch, drb);
+        if self.awaited_drbs.remove(&epoch) && !self.consensus.has_drb_result(epoch) {
+            return self.apply_recorded(input, outbox);
+        }
+        let before = outbox.len();
+        let earlier = self.trace.before(&self.consensus, &input);
+        self.consensus.apply(input.clone(), outbox);
+        // A request for another epoch's result is re-emitted on every input.
+        let released = outbox
+            .iter()
+            .skip(before)
+            .any(|o| !matches!(o, ConsensusOutput::RequestDrbResult(_)));
+        if released {
+            record_output_leaders(&mut self.trace, &self.consensus, outbox.iter().skip(before));
+            self.trace
+                .record(&self.consensus, earlier, &input, outbox.iter().skip(before));
         }
     }
 
@@ -1741,8 +1865,7 @@ pub(crate) fn build_cert1(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> Certificate1<TestTypes> {
     let data = hotshot_types::simple_vote::QuorumData2 {
         leaf_commit,
@@ -1758,7 +1881,6 @@ pub(crate) fn build_cert1(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     )
@@ -1770,8 +1892,7 @@ pub(crate) fn build_cert2(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> Certificate2<TestTypes> {
     let data = Vote2Data {
         leaf_commit,
@@ -1782,7 +1903,6 @@ pub(crate) fn build_cert2(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     )
@@ -1819,7 +1939,6 @@ where
     DATA: hotshot_types::simple_vote::Voteable<TestTypes> + 'static,
     CERT: hotshot_types::vote::Certificate<TestTypes, DATA, Voteable = DATA>,
 {
-    use bitvec::bitvec;
     use hotshot_types::{simple_vote::VersionedVoteData, stake_table::StakeTableEntries};
 
     let upgrade_lock = test_upgrade_lock::<TestTypes>();
@@ -1833,15 +1952,13 @@ where
     );
     let qc_pp = <BLSPubKey as SignatureKey>::public_parameter(&entries, threshold);
 
-    let mut signer_bits = bitvec![0; stake_table.len()];
-    let mut signatures = Vec::new();
-    for (node, signature) in shares {
-        signer_bits.set(*node as usize, true);
-        signatures.push(signature.clone());
-    }
+    let signatures: BTreeMap<_, _> = shares
+        .iter()
+        .map(|(node, signature)| (*node as usize, signature.clone()))
+        .collect();
 
-    let assembled =
-        <BLSPubKey as SignatureKey>::assemble(&qc_pp, signer_bits.as_bitslice(), &signatures[..]);
+    let assembled = <BLSPubKey as SignatureKey>::assemble(&qc_pp, &signatures)
+        .expect("the signers are members and reach the threshold");
     let vote_commitment = VersionedVoteData::new(data.clone(), view_number, &upgrade_lock)
         .expect("versioned vote data")
         .commit();
@@ -1853,16 +1970,17 @@ where
 /// For votes a test must fabricate — an adversary's, or a node it does not run.
 pub(crate) fn sign_vote_as<DATA>(node: u64, data: DATA, view_number: ViewNumber) -> SignerShare
 where
-    DATA: hotshot_types::simple_vote::Voteable<TestTypes> + 'static,
+    DATA: hotshot_types::simple_vote::Voteable<TestTypes>
+        + hotshot_types::simple_vote::HasEpoch
+        + 'static,
 {
     use hotshot_types::{simple_vote::SimpleVote, vote::Vote};
 
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], node);
     let vote = SimpleVote::<TestTypes, DATA>::create_signed_vote(
         data,
         view_number,
-        &public_key,
-        &private_key,
+        &test_signer(&private_key),
         &test_upgrade_lock::<TestTypes>(),
     )
     .expect("sign vote");
@@ -1917,17 +2035,9 @@ pub(crate) fn build_timeout_cert(
     view_number: ViewNumber,
     epoch: EpochNumber,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
-    build_timeout_cert_with_lock(
-        view_number,
-        epoch,
-        None,
-        epoch_membership,
-        public_key,
-        private_key,
-    )
+    build_timeout_cert_with_lock(view_number, epoch, None, epoch_membership, private_key)
 }
 
 /// Build a timeout certificate for `view_number` in the form the version the
@@ -1939,8 +2049,7 @@ pub(crate) fn build_timeout_cert_with_lock(
     epoch: EpochNumber,
     lock: Option<Certificate1<TestTypes>>,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     if test_upgrade_lock::<TestTypes>().timeout_epoch_bound(view_number) {
         return TimeoutEvidence::V3(build_timeout_cert3_with_lock(
@@ -1963,7 +2072,6 @@ pub(crate) fn build_timeout_cert_with_lock(
         data,
         epoch_membership,
         view_number,
-        public_key,
         private_key,
         &test_upgrade_lock::<TestTypes>(),
     ))
@@ -1976,7 +2084,7 @@ pub(crate) fn build_timeout_cert3(
     epoch: EpochNumber,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     let _ = (public_key, private_key);
     TimeoutEvidence::V3(build_timeout_cert3_with_lock(
@@ -1985,6 +2093,27 @@ pub(crate) fn build_timeout_cert3(
         None,
         epoch_membership,
     ))
+}
+
+/// `proposal`, an input that delivers a proposal, with the proposal carrying
+/// `tc`. Consensus takes the proposal as already validated, so the signature
+/// need not cover the certificate.
+pub(crate) fn carrying_timeout_cert(
+    proposal: ConsensusInput<TestTypes>,
+    tc: TimeoutEvidence<TestTypes>,
+) -> ConsensusInput<TestTypes> {
+    let ConsensusInput::Proposal(leader, mut message) = proposal else {
+        panic!("not a proposal input");
+    };
+    message.proposal.data.view_change_evidence = Some(tc);
+    ConsensusInput::Proposal(leader, message)
+}
+
+/// How many steps of `trace` take an input of the kind `input`, as the
+/// recorder names it.
+pub(crate) fn trace_steps(trace: &str, input: &str) -> usize {
+    let step = format!("{{\"consensus\":{{\"input\":{{\"{input}\"");
+    trace.lines().filter(|l| l.starts_with(&step)).count()
 }
 
 /// Build a lock-carrying timeout certificate for `view_number` in `epoch`,
@@ -1998,6 +2127,43 @@ pub(crate) fn build_timeout_cert3_with_lock(
     let members = epoch_membership.stake_table().len() as u64;
     let signers: Vec<u64> = (0..members).collect();
     build_timeout_cert3_signed_by(view_number, epoch, lock, epoch_membership, &signers)
+}
+
+/// The timeout certificate of `epoch` for `timed_out`, its signers all locked
+/// on `lock`, as `harness`'s membership signs it.
+pub(crate) fn timeout_cert_of(
+    harness: &ConsensusHarness,
+    epoch: EpochNumber,
+    timed_out: ViewNumber,
+    lock: Option<Certificate1<TestTypes>>,
+) -> TimeoutEvidence<TestTypes> {
+    let membership = harness
+        .membership_coordinator
+        .membership_for_epoch(epoch)
+        .expect("the epoch resolves");
+    TimeoutEvidence::V3(build_timeout_cert3_with_lock(
+        timed_out,
+        epoch,
+        lock,
+        &membership,
+    ))
+}
+
+/// `tc` as a timeout certificate received on its own.
+pub(crate) fn timeout_cert_input(tc: TimeoutEvidence<TestTypes>) -> ConsensusInput<TestTypes> {
+    let epoch = HasEpoch::epoch(&tc).expect("a lock-carrying certificate names its epoch");
+    ConsensusInput::TimeoutCertificate(ValidCert::new(tc, epoch))
+}
+
+/// How often the node asked for the payload of the block at `view`.
+pub(crate) fn payload_requests(harness: &ConsensusHarness, view: ViewNumber) -> usize {
+    harness
+        .outputs()
+        .iter()
+        .filter(
+            |o| matches!(o, ConsensusOutput::RequestMissingPayload { view: v, .. } if *v == view),
+        )
+        .count()
 }
 
 /// Build a lock-carrying timeout certificate for `view_number` in `epoch`,
@@ -2027,8 +2193,7 @@ pub(crate) fn build_timeout_cert3_signed_by(
         let vote = hotshot_types::simple_vote::SimpleVote::create_signed_vote(
             data.clone(),
             view_number,
-            &key,
-            &private_key,
+            &test_signer(&private_key),
             &upgrade_lock,
         )
         .expect("sign timeout vote");
@@ -2070,7 +2235,8 @@ pub(crate) fn record_leader(
     consensus: &Consensus<TestTypes>,
     input: &ConsensusInput<TestTypes>,
 ) {
-    if !trace.recording() {
+    // A DRB result is about no view.
+    if !trace.recording() || matches!(input, ConsensusInput::DrbResult(..)) {
         return;
     }
     let view = input.view_number();

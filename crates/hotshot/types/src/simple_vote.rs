@@ -23,13 +23,14 @@ use vbs::version::Version;
 
 use crate::{
     data::{EpochNumber, Leaf, Leaf2, VidCommitment, ViewNumber},
+    epoch::EpochLength,
     light_client::{CircuitField, LightClientState, StakeTableState},
     message::UpgradeLock,
+    signer::Signer,
     traits::{
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
     },
-    utils::epoch_from_block_number,
     vote::{HasViewNumber, Vote},
 };
 
@@ -57,14 +58,14 @@ pub struct QuorumData2<TYPES: NodeType> {
 }
 
 impl<T: NodeType> QuorumData2<T> {
-    pub fn is_well_formed(&self, epoch_height: u64) -> bool {
+    pub fn is_well_formed(&self, epoch_length: EpochLength) -> bool {
         let Some(epoch) = self.epoch else {
             return false;
         };
         let Some(block) = self.block_number else {
             return false;
         };
-        epoch == epoch_from_block_number(block, epoch_height).into()
+        epoch == epoch_length.epoch_of(block)
     }
 }
 
@@ -336,8 +337,8 @@ pub struct Vote2Data<T: NodeType> {
 impl<T: NodeType> QuorumMarker for Vote2Data<T> {}
 
 impl<T: NodeType> Vote2Data<T> {
-    pub fn is_well_formed(&self, epoch_height: u64) -> bool {
-        self.epoch == epoch_from_block_number(self.block_number, epoch_height).into()
+    pub fn is_well_formed(&self, epoch_length: EpochLength) -> bool {
+        self.epoch == epoch_length.epoch_of(self.block_number)
     }
 }
 
@@ -435,21 +436,26 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> Vote<TYPES> for SimpleVot
 }
 
 impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
-    /// Creates and signs a simple vote
+    /// Creates a simple vote, signed by `signer` for the epoch of `data` and
+    /// naming the signer's key for that epoch
     /// # Errors
     /// If we are unable to sign the data
     pub fn create_signed_vote(
         data: DATA,
         view: ViewNumber,
-        pub_key: &TYPES::SignatureKey,
-        private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
+        signer: &Signer<TYPES>,
         upgrade_lock: &UpgradeLock<TYPES>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        DATA: HasEpoch,
+    {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
+        let epoch = data.epoch();
         let signature = (
-            pub_key.clone(),
-            TYPES::SignatureKey::sign(private_key, commit.as_ref())
+            signer.id(epoch).clone(),
+            signer
+                .sign(epoch, commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );

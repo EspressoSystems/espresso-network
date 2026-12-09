@@ -12,7 +12,6 @@ workflows:
     '.github/workflows/backport.yml':
         - 'actions/checkout@v7'
         - 'dtolnay/rust-toolchain@master'
-        - 'korthout/backport-action@v4'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
     '.github/workflows/benchmark-build.yaml':
@@ -148,6 +147,11 @@ workflows:
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
+    '.github/workflows/stake-table.yml':
+        - 'actions/checkout@v7'
+        - 'leanprover/lean-action@v1'
+        - 'swatinem/rust-cache@v2'
+        - 'taiki-e/install-action@v2'
     '.github/workflows/tag-release.yml':
         - 'actions/checkout@v7'
     '.github/workflows/test.yml':
@@ -159,9 +163,6 @@ workflows:
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
-    '.github/workflows/typos.yml':
-        - 'actions/checkout@v7'
-        - 'crate-ci/typos@v1.50.1'
     '.github/workflows/ubuntu-install-without-nix.yml':
         - 'actions/checkout@v7'
         - 'swatinem/rust-cache@v2'
@@ -244,11 +245,6 @@ dependencies:
         commit: 'sha1-09b709cf6a16e30b0808ba050c7a6e8a5ef13f8d'
         owner_id: 16691566
         repo_id: 200696780
-    'crate-ci/typos@v1.50.1':
-        ref: 'v1.50.1'
-        commit: 'sha1-d43b6c087ac471e2ea7b8af622ff15f05c0c365b'
-        owner_id: 36412122
-        repo_id: 181782286
     'crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec':
         ref: 'v6.3.0'
         commit: 'sha1-e89d40939c28e39f97cf32126055eeae86ba74ec'
@@ -295,11 +291,6 @@ dependencies:
         commit: 'sha1-b549046febe0fe86f8cb4f93c24e284433f9ab58'
         owner_id: 10247
         repo_id: 244608449
-    'korthout/backport-action@v4':
-        ref: 'v4'
-        commit: 'sha1-8560fb503c275d433c56f05a2f64850093baa9f7'
-        owner_id: 3511026
-        repo_id: 312027768
     'leanprover/lean-action@v1':
         ref: 'v1'
         commit: 'sha1-fe408643ea7367d8c0404a8be3975bb145f5fb64'

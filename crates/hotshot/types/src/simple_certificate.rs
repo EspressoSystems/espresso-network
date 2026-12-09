@@ -24,7 +24,8 @@ use serde::{
 
 use crate::{
     PeerConfig,
-    data::{EpochNumber, Leaf2, ViewNumber, serialize_signature2},
+    data::{EpochNumber, Leaf2, ViewNumber},
+    epoch::EpochLength,
     epoch_membership::EpochMembership,
     light_client::{LightClientState, StakeTableState},
     message::UpgradeLock,
@@ -40,7 +41,7 @@ use crate::{
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
     },
-    utils::{is_epoch_root, is_epoch_transition},
+    utils::is_epoch_transition,
     vote::{Certificate, HasViewNumber},
 };
 
@@ -155,7 +156,7 @@ impl<TYPES: NodeType, VOTEABLE: Voteable<TYPES> + Committable, THRESHOLD: Thresh
 {
     fn commit(&self) -> Commitment<Self> {
         let signature_bytes = match self.signatures.as_ref() {
-            Some(sigs) => serialize_signature2::<TYPES>(sigs),
+            Some(sigs) => TYPES::SignatureKey::commitment_bytes(sigs),
             None => vec![],
         };
         committable::RawCommitmentBuilder::new("Certificate")
@@ -1081,11 +1082,11 @@ impl<TYPES: NodeType> HasViewNumber for CertificatePair<TYPES> {
 pub fn check_qc_state_cert_correspondence<TYPES: NodeType>(
     qc: &QuorumCertificate2<TYPES>,
     state_cert: &LightClientStateUpdateCertificateV2<TYPES>,
-    epoch_height: u64,
+    epoch_length: EpochLength,
 ) -> bool {
     qc.data
         .block_number
-        .is_some_and(|bn| is_epoch_root(bn, epoch_height))
+        .is_some_and(|bn| epoch_length.position(bn).is_root())
         && Some(state_cert.epoch) == qc.data.epoch()
         && qc.view_number().u64() == state_cert.light_client_state.view_number
 }

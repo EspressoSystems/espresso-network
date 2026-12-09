@@ -16,6 +16,9 @@
   - timeout votes and certificates bind the epoch (`TimeoutData3`, `TimeoutVote3`, `TimeoutCertificate3`,
     `CatchupEvidence::Tc3`; form chosen by `UpgradeLock::timeout_epoch_bound`)
   - `Header::V7` is the V0_6 header without `builder_commitment`
+  - `CANONICAL_STAKE_TABLE_ORDER_VERSION`: for epochs whose root header is at this version or later,
+    `select_active_validator_set()` ranks equal stakes by address and lists the committee by address, so the committee
+    depends only on what the stake table hash covers, not on registration order
   - `LargeBlock` chain-config change raises `max_block_size`, run by the new protocol's upgrade sub-protocol
     (`crates/hotshot/new-protocol/src/upgrade.rs`)
   - vote rules switch to the certificate rule (`UpgradeLock::certificate_rule`):
@@ -26,6 +29,8 @@
     - locks are ordered by epoch, then view
   - an epoch's last block without a `Certificate2` is committed by a re-vote (`ReVote`) at a later view; the next
     epoch's first block names the block's own `Certificate1`, persisted as `boundary_qc2` (migration `V1506`)
+- V0_8, `SLH_DSA_VERSION` (not supported yet, above `MAX_SUPPORTED_VERSION`): the signing version. An epoch whose active
+  set is selected at a root header of this version or later signs consensus messages with SLH-DSA, not BLS
 
 What a network runs: `base_version` and `upgrade_version` in `data/genesis/<network>.toml`. Live confirmation is
 `consensus_genesis{base_version,upgrade_version}` from `/v1/status/metrics`, see `doc/agents/live-chains.md`.

@@ -2,7 +2,7 @@
 //! It also includes some trait implementations that cannot be implemented in an external crate.
 #[cfg(feature = "node")]
 use std::{cmp::max, collections::BTreeMap};
-use std::{fmt::Debug, ops::Range, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, fmt::Debug, ops::Range, sync::Arc, time::Duration};
 
 use alloy::primitives::Address;
 #[cfg(feature = "node")]
@@ -10,6 +10,7 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use committable::Commitment;
 use futures::{FutureExt, TryFutureExt};
+use hotshot_metrics::Metrics;
 #[cfg(feature = "node")]
 use hotshot_new_protocol::storage::NewProtocolStorage;
 #[cfg(feature = "node")]
@@ -24,10 +25,7 @@ use hotshot_types::{
     simple_certificate::{
         CertificatePair, NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
-    traits::{
-        ValidatedState as HotShotState, metrics::Metrics, node_implementation::NodeType,
-        storage::Storage,
-    },
+    traits::{ValidatedState as HotShotState, node_implementation::NodeType, storage::Storage},
     vote::HasViewNumber,
 };
 use hotshot_types::{
@@ -35,6 +33,7 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
 };
 use indexmap::IndexMap;
@@ -48,8 +47,8 @@ use super::{
     v0_3::{EventKey, IndexedStake, StakeTableEvent},
 };
 use crate::{
-    AuthenticatedValidatorMap, BlockMerkleTree, FeeAccount, FeeAccountProof, FeeMerkleCommitment,
-    Header, Leaf2, PubKey, SeqTypes,
+    AuthenticatedValidatorMap, BlockMerkleCommitment, BlockMerkleTree, FeeAccount, FeeAccountProof,
+    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, SeqTypes,
     v0::impls::StakeTableHash,
     v0_3::{
         ChainConfig, RegisteredValidator, RewardAccountProofV1, RewardAccountV1, RewardAmount,
@@ -303,6 +302,30 @@ pub trait StateCatchup: Send + Sync {
     fn with_local_timeout(&self, _local_timeout: Duration) -> Option<Arc<dyn StateCatchup>> {
         None
     }
+
+    /// The block Merkle root of the header at `lc_contract_state.height`, accepted by
+    /// `LcContractFinalizedState::verify_header`. One attempt. An implementation returns a verified
+    /// value and the caller installs it without checking again. Default: unsupported error.
+    async fn try_fetch_lc_contract_block_merkle_root(
+        &self,
+        _retry: usize,
+        _lc_contract_state: &LcContractFinalizedState,
+    ) -> anyhow::Result<BlockMerkleCommitment> {
+        anyhow::bail!("{} does not serve LC contract seed requests", self.name())
+    }
+
+    /// The header at `height`, proven against `root`, the block Merkle root of the header at
+    /// `root_height`. One attempt. An implementation returns a verified header and the caller installs
+    /// it without checking again. Default: unsupported error.
+    async fn try_fetch_proven_header(
+        &self,
+        _retry: usize,
+        _root_height: u64,
+        _root: BlockMerkleCommitment,
+        _height: u64,
+    ) -> anyhow::Result<Header> {
+        anyhow::bail!("{} does not serve LC contract seed requests", self.name())
+    }
 }
 
 #[async_trait]
@@ -487,6 +510,28 @@ impl<T: StateCatchup + ?Sized> StateCatchup for Arc<T> {
     fn with_local_timeout(&self, local_timeout: Duration) -> Option<Arc<dyn StateCatchup>> {
         (**self).with_local_timeout(local_timeout)
     }
+
+    async fn try_fetch_lc_contract_block_merkle_root(
+        &self,
+        retry: usize,
+        lc_contract_state: &LcContractFinalizedState,
+    ) -> anyhow::Result<BlockMerkleCommitment> {
+        (**self)
+            .try_fetch_lc_contract_block_merkle_root(retry, lc_contract_state)
+            .await
+    }
+
+    async fn try_fetch_proven_header(
+        &self,
+        retry: usize,
+        root_height: u64,
+        root: BlockMerkleCommitment,
+        height: u64,
+    ) -> anyhow::Result<Header> {
+        (**self)
+            .try_fetch_proven_header(retry, root_height, root, height)
+            .await
+    }
 }
 
 #[cfg(feature = "node")]
@@ -525,6 +570,9 @@ pub trait MembershipPersistence: Send + Sync + 'static {
     /// Load stake tables for storage for latest `n` known epochs
     async fn load_latest_stake(&self, limit: u64) -> anyhow::Result<Option<Vec<IndexedStake>>>;
 
+    /// The epochs that have a stored stake table.
+    async fn stored_stake_epochs(&self) -> anyhow::Result<BTreeSet<EpochNumber>>;
+
     /// Load the DRB result for `epoch`.
     async fn load_drb_result(&self, epoch: EpochNumber) -> anyhow::Result<Option<DrbResult>>;
 
@@ -538,7 +586,9 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         block_header: Header,
     ) -> anyhow::Result<()>;
 
-    /// Store stake table at `epoch` in the persistence layer
+    /// Store stake table at `epoch` in the persistence layer. A `None` reward or hash keeps the
+    /// stored value: the live path can store a table derived without a block reward after the
+    /// backfill stored it with one.
     async fn store_stake(
         &self,
         epoch: EpochNumber,
@@ -567,7 +617,7 @@ pub trait MembershipPersistence: Send + Sync + 'static {
     async fn store_all_validators(
         &self,
         epoch: EpochNumber,
-        all_validators: IndexMap<Address, RegisteredValidator<PubKey>>,
+        all_validators: IndexMap<Address, RegisteredValidator<BLSPubKey>>,
     ) -> anyhow::Result<()>;
 
     async fn load_all_validators(
@@ -575,7 +625,7 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>>;
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>;
 }
 
 /// State certificates by epoch, apart from [`SequencerPersistence`] so that the API can hold them as
