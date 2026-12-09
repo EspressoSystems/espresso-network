@@ -90,7 +90,8 @@ impl RequestTrait for Request {
             | Request::VidShare(..)
             | Request::StateCert(_)
             | Request::RewardMerkleTreeV2(..)
-            | Request::Cert2(_) => 0,
+            | Request::Cert2(_)
+            | Request::HeaderProof { .. } => 0,
         };
         ensure!(
             accounts <= MAX_CATCHUP_ACCOUNTS,
