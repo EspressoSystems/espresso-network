@@ -23,6 +23,7 @@ use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
     consensus::ConsensusMetricsValue,
+    consensus_signature::ConsensusPrivKey,
     data::{
         DaProposal2, EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidDisperseShare,
         ViewNumber,
@@ -32,7 +33,7 @@ use hotshot_types::{
     initializer::HotShotInitializer,
     light_client::StateKeyPair,
     message::{Proposal as SignedProposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
     simple_vote::{LockView, VersionedVoteData, Voteable},
     traits::{
@@ -76,18 +77,18 @@ type Signature = <BLSPubKey as SignatureKey>::PureAssembledSignatureType;
 type DaRecord = SignedProposal<TestTypes, DaProposal2<TestTypes>>;
 
 /// The key pair of the test node with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 
 /// The signature `private_key` makes over `data`.
-fn signature(private_key: &BLSPrivKey, data: &[u8]) -> Signature {
+fn signature(private_key: &ConsensusPrivKey, data: &[u8]) -> Signature {
     BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the key signs")
 }
 
 /// The signature `private_key` makes over a vote for `data` at `view`.
 fn vote_signature<D: Voteable<TestTypes>>(
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
     data: &D,
     view: ViewNumber,
     lock: &UpgradeLock<TestTypes>,
@@ -708,7 +709,7 @@ async fn messages_on_the_wire_carry_their_senders_signatures() {
 /// Checks each signed message against the signature the sender's test key
 /// makes over the message's data.
 struct WireSignatures {
-    keys: BTreeMap<BLSPubKey, BLSPrivKey>,
+    keys: BTreeMap<BLSPubKey, ConsensusPrivKey>,
     lock: UpgradeLock<TestTypes>,
     checked: Mutex<BTreeMap<&'static str, usize>>,
     wrong: Mutex<Vec<String>>,
@@ -975,7 +976,7 @@ impl LatePeer {
         Self::with_key(key_pair(i))
     }
 
-    fn with_key((key, private_key): (BLSPubKey, BLSPrivKey)) -> Self {
+    fn with_key((key, private_key): (BLSPubKey, ConsensusPrivKey)) -> Self {
         let keypair = Keypair::derive_from::<BLSPubKey>(&private_key).unwrap();
         let port = test_utils::reserve_tcp_port().unwrap();
         let info = PeerConnectInfo {

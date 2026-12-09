@@ -1723,12 +1723,12 @@ mod test {
         use espresso_keyset::{KeySet, KeySetOptions};
         use hotshot_types::{
             light_client::StateKeyPair,
-            signature_key::{BLSKeyPair, BLSPubKey, SchnorrPubKey},
+            signature_key::{BLSKeyPair, SchnorrPubKey},
         };
         use staking_cli::{DEMO_VALIDATOR_START_INDEX, DEV_MNEMONIC};
 
         let mnemonic = Mnemonic::<English>::new_from_phrase(DEV_MNEMONIC).unwrap();
-        let mut expected_bls: HashSet<BLSPubKey> = HashSet::new();
+        let mut expected_bls: HashSet<espresso_types::PubKey> = HashSet::new();
         let mut expected_schnorr: HashSet<SchnorrPubKey> = HashSet::new();
         for val_index in 0..5u64 {
             let keyset = KeySet::try_from(KeySetOptions {
@@ -1740,7 +1740,7 @@ mod test {
                 private_x25519_key: None,
             })
             .unwrap();
-            expected_bls.insert(BLSKeyPair::from(keyset.staking).ver_key());
+            expected_bls.insert(BLSKeyPair::from(keyset.staking).ver_key().into());
             expected_schnorr.insert(StateKeyPair::from_sign_key(keyset.state).ver_key());
         }
 

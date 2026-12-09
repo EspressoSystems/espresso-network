@@ -929,11 +929,20 @@ where
             .into_iter()
             .zip(&headers)
             .map(|(proofs, header)| {
-                proofs
-                    .into_iter()
-                    .map(|(namespace, proof)| {
-                        let transactions = proof
-                            .verify(header, namespace)
+                namespaces
+                    .iter()
+                    .filter(|namespace| header.ns_table().find_ns_id(namespace).is_some())
+                    .map(|&namespace| {
+                        let transactions = proofs
+                            .get(&namespace)
+                            .with_context(|| {
+                                format!(
+                                    "server returned no proof for namespace {namespace} in block \
+                                     {}",
+                                    header.height()
+                                )
+                            })
+                            .and_then(|proof| proof.verify(header, namespace))
                             .map_err(|err| self.verification_failure(err))?;
                         Ok((namespace, transactions))
                     })
@@ -1265,7 +1274,7 @@ fn stake_table_state_to_quorum(
         .active_validators()
         .values()
         .map(|validator| StakeTableEntry {
-            stake_key: *validator.stake_table_key(),
+            stake_key: (*validator.stake_table_key()).into(),
             stake_amount: validator.stake,
         })
         .collect())
@@ -1332,7 +1341,7 @@ mod test {
         addr::NetAddr,
         data::ViewNumber,
         message::UpgradeLock,
-        signature_key::SchnorrPubKey,
+        signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData},
         stake_table::supermajority_threshold,
@@ -2409,11 +2418,11 @@ mod test {
         let genesis = client.genesis().await;
         let lc = LightClient::from_genesis(db.clone(), client.clone(), genesis.clone());
 
-        let mut complete: RegisteredValidator<PubKey> = random_validator().into();
+        let mut complete: RegisteredValidator<BLSPubKey> = random_validator().into();
         complete.x25519_key = Some(x25519::PublicKey::try_from([42u8; 32].as_slice()).unwrap());
         complete.p2p_addr = Some("127.0.0.1:9000".parse::<NetAddr>().unwrap());
 
-        let incomplete: RegisteredValidator<PubKey> = random_validator().into();
+        let incomplete: RegisteredValidator<BLSPubKey> = random_validator().into();
         assert!(incomplete.x25519_key.is_none());
         assert!(incomplete.p2p_addr.is_none());
 
@@ -2459,7 +2468,7 @@ mod test {
 
         let quorum = lc.quorum_for_epoch(epoch).await.unwrap();
         let expected: StakeTable = vec![StakeTableEntry {
-            stake_key: complete_bls,
+            stake_key: complete_bls.into(),
             stake_amount: complete.stake,
         }]
         .into();
@@ -2709,6 +2718,37 @@ mod test {
 
     #[tokio::test]
     #[test_log::test]
+    async fn test_fetch_all_namespaces_in_range_rejects_omitted_namespace() {
+        let client = TestClient::default();
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+
+        let ns = client
+            .payload(1)
+            .await
+            .transaction(&TransactionIndex {
+                ns_index: 0.into(),
+                position: 0,
+            })
+            .unwrap()
+            .namespace();
+        client.omit_namespace_proofs(1).await;
+
+        let err = lc
+            .fetch_all_namespaces_in_range(1, 2, &[ns])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("server returned no proof"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[test_log::test]
     async fn test_fetch_namespace_invalid() {
         let client = TestClient::default();
         let lc = LightClient::from_genesis(
@@ -2858,7 +2898,7 @@ mod test {
         let half = U256::from(1) << 255;
         let mut state = StakeTableState::default();
         let delegate_half = |state: &mut StakeTableState| {
-            let mut validator: RegisteredValidator<PubKey> = random_validator().into();
+            let mut validator: RegisteredValidator<BLSPubKey> = random_validator().into();
             validator.stake = half;
             validator.delegators = [(Address::random(), half)].into_iter().collect();
             let mut events = vec![];
@@ -2896,11 +2936,11 @@ mod test {
     async fn test_equal_stake_table_hashes_keep_the_committee() {
         let esp = U256::from(10).pow(U256::from(18));
         let validator = |i: u64, stake: U256| {
-            let (bls, priv_key) = PubKey::generated_from_seed_indexed([2; 32], i);
+            let (bls, priv_key) = BLSPubKey::generated_from_seed_indexed([2; 32], i);
             let (schnorr, _) = SchnorrPubKey::generated_from_seed_indexed([2; 32], i);
             let mut x25519_key = [1u8; 32];
             x25519_key[..8].copy_from_slice(&i.to_be_bytes());
-            let validator: AuthenticatedValidator<PubKey> = RegisteredValidator {
+            let validator: AuthenticatedValidator<BLSPubKey> = RegisteredValidator {
                 account: Address::left_padding_from(&i.to_be_bytes()),
                 stake_table_key: Some(bls),
                 state_ver_key: Some(schnorr),
@@ -2925,7 +2965,7 @@ mod test {
         let honest = validator(99, tied);
         let attacker = validator(100, tied);
 
-        let state = |order: Vec<&(PrivKey, AuthenticatedValidator<PubKey>)>| {
+        let state = |order: Vec<&(PrivKey, AuthenticatedValidator<BLSPubKey>)>| {
             let mut events = vec![];
             for (_, v) in order {
                 register_validator_events(&mut events, v);
@@ -2945,8 +2985,9 @@ mod test {
         let quorum = |state: &StakeTableState, version| -> Vec<StakeTableEntry<PubKey>> {
             stake_table_state_to_quorum(state, version).unwrap().into()
         };
-        let has = |q: &[StakeTableEntry<PubKey>], v: &AuthenticatedValidator<PubKey>| {
-            q.iter().any(|e| e.stake_key == *v.stake_table_key())
+        let has = |q: &[StakeTableEntry<PubKey>], v: &AuthenticatedValidator<BLSPubKey>| {
+            q.iter()
+                .any(|e| e.stake_key == PubKey::from(*v.stake_table_key()))
         };
         // Before the canonical order the tie goes to whoever registered first, so the
         // served order swaps the attacker in. This is what makes the tie decide below.

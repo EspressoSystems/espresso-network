@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use hotshot_types::{
-    signature_key::{BLSPrivKey, BLSPubKey},
+    consensus_signature::ConsensusPrivKey, signature_key::BLSPubKey,
     traits::signature_key::SignatureKey,
 };
 use request_response::{
@@ -178,13 +178,13 @@ async fn a_response_reaches_the_waiting_request_whatever_its_source_keys() {
 const ARRIVAL: Duration = Duration::from_secs(10);
 
 /// The key pair of the participant with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([4; 32], i)
 }
 
 /// A request for `content`, signed by `signer`.
 fn signed(
-    signer: &(BLSPubKey, BLSPrivKey),
+    signer: &(BLSPubKey, ConsensusPrivKey),
     content: &str,
 ) -> RequestMessage<TestRequest, BLSPubKey> {
     RequestMessage::new_signed(&signer.0, &signer.1, &TestRequest(content.to_string()))

@@ -1029,7 +1029,11 @@ pub(crate) mod tests {
         let state_key = StateKeyPair::generate_from_seed_indexed([0; 32], 0);
         let x25519_kp = x25519::Keypair::generate().unwrap();
 
-        let priv_staking = priv_key.to_tagged_base64().expect("valid key").to_string();
+        let priv_staking = priv_key
+            .bls()
+            .to_tagged_base64()
+            .expect("valid key")
+            .to_string();
         let priv_state = state_key
             .sign_key_ref()
             .to_tagged_base64()

@@ -23,9 +23,10 @@ use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, ViewNumber},
     message::UpgradeLock,
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     traits::signature_key::SignatureKey,
     x25519::Keypair,
 };
@@ -59,7 +60,7 @@ const THRESHOLD: u64 = 7;
 const OUTSIDER: u64 = 10;
 
 /// The key pair of the test node with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 

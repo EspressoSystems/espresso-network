@@ -3,7 +3,7 @@ use std::future::Future;
 use data_source::DataSource;
 use derive_more::derive::Deref;
 use espresso_types::{PubKey, traits::SequencerPersistence};
-use hotshot_types::signature_key::BLSPrivKey;
+use hotshot_types::consensus_signature::ConsensusPrivKey;
 use network::Sender;
 use recipient_source::RecipientSource;
 use request::{Request, Response};
@@ -39,7 +39,7 @@ pub struct RequestResponseProtocol<P: SequencerPersistence> {
     /// The public key of this node
     public_key: PubKey,
     /// The private key of this node
-    private_key: BLSPrivKey,
+    private_key: ConsensusPrivKey,
 }
 
 impl<P: SequencerPersistence> RequestResponseProtocol<P> {
@@ -60,7 +60,7 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         // The public key of this node
         public_key: PubKey,
         // The private key of this node
-        private_key: BLSPrivKey,
+        private_key: ConsensusPrivKey,
     ) -> Self {
         Self {
             inner: RequestResponse::new(

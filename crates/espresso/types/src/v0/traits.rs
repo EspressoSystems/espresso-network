@@ -33,6 +33,7 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
 };
 use indexmap::IndexMap;
@@ -47,7 +48,7 @@ use super::{
 };
 use crate::{
     AuthenticatedValidatorMap, BlockMerkleCommitment, BlockMerkleTree, FeeAccount, FeeAccountProof,
-    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, PubKey, SeqTypes,
+    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, SeqTypes,
     v0::impls::StakeTableHash,
     v0_3::{
         ChainConfig, RegisteredValidator, RewardAccountProofV1, RewardAccountV1, RewardAmount,
@@ -616,7 +617,7 @@ pub trait MembershipPersistence: Send + Sync + 'static {
     async fn store_all_validators(
         &self,
         epoch: EpochNumber,
-        all_validators: IndexMap<Address, RegisteredValidator<PubKey>>,
+        all_validators: IndexMap<Address, RegisteredValidator<BLSPubKey>>,
     ) -> anyhow::Result<()>;
 
     async fn load_all_validators(
@@ -624,7 +625,7 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>>;
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>;
 }
 
 /// State certificates by epoch, apart from [`SequencerPersistence`] so that the API can hold them as

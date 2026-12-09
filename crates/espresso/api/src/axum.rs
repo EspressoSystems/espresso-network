@@ -4413,7 +4413,9 @@ mod tests {
         ) -> anyhow::Result<
             indexmap::IndexMap<
                 alloy::primitives::Address,
-                espresso_types::v0_3::AuthenticatedValidator<espresso_types::PubKey>,
+                espresso_types::v0_3::AuthenticatedValidator<
+                    hotshot_types::signature_key::BLSPubKey,
+                >,
             >,
         > {
             unimplemented!()
@@ -4423,8 +4425,9 @@ mod tests {
             _epoch: u64,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<espresso_types::v0_3::RegisteredValidator<espresso_types::PubKey>>>
-        {
+        ) -> anyhow::Result<
+            Vec<espresso_types::v0_3::RegisteredValidator<hotshot_types::signature_key::BLSPubKey>>,
+        > {
             unimplemented!()
         }
         async fn current_proposal_participation(
