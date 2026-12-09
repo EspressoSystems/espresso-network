@@ -40,3 +40,59 @@ where
     accounts.extend(accounts_of(current).await);
     accounts
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use hotshot_types::{
+        signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey, traits::signature_key::SignatureKey,
+    };
+
+    use super::*;
+
+    /// The epoch before the switch names validators by BLS key and the epoch of the switch by
+    /// SLH-DSA key. The current participation of either names an account.
+    #[tokio::test]
+    async fn current_participation_at_the_switch_has_the_accounts_of_both_schemes() {
+        let (last_bls, first_slh_dsa) = (EpochNumber::new(11), EpochNumber::new(12));
+        let (stays, leaves, joins) = (
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+        );
+        let tables = HashMap::from([
+            (
+                last_bls,
+                Accounts::from([(bls_key(0), stays), (bls_key(1), leaves)]),
+            ),
+            (
+                first_slh_dsa,
+                Accounts::from([(slh_dsa_key(0), stays), (slh_dsa_key(2), joins)]),
+            ),
+        ]);
+        let accounts_of = |epoch| ready(tables.get(&epoch).cloned().unwrap_or_default());
+
+        let accounts = current_participation_accounts(first_slh_dsa, accounts_of).await;
+
+        assert_eq!(
+            accounts,
+            Accounts::from([
+                (bls_key(0), stays),
+                (bls_key(1), leaves),
+                (slh_dsa_key(0), stays),
+                (slh_dsa_key(2), joins),
+            ])
+        );
+    }
+
+    fn bls_key(index: u64) -> PubKey {
+        BLSPubKey::generated_from_seed_indexed([1; 32], index)
+            .0
+            .into()
+    }
+
+    fn slh_dsa_key(byte: u8) -> PubKey {
+        SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap().into()
+    }
+}
