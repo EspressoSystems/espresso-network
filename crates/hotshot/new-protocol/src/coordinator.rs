@@ -1,5 +1,6 @@
 pub mod error;
 pub(crate) mod metrics;
+pub mod restored;
 pub mod timer;
 
 use std::{
@@ -9,15 +10,11 @@ use std::{
 };
 
 use bon::{Builder, bon};
-use committable::{Commitment, Committable};
+use committable::Commitment;
 use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
-    data::{
-        EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidCommitment2,
-        ViewChangeEvidence2, ViewNumber,
-    },
-    epoch::EpochLength,
+    data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, ViewChangeEvidence2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
@@ -51,6 +48,7 @@ use crate::{
     consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
     coordinator::{
         error::{CoordinatorError, ErrorSource, Severity},
+        restored::Restored,
         timer::Timer,
     },
     epoch::{EpochManager, EpochRootResult},
@@ -59,13 +57,13 @@ use crate::{
     leader_trace::LeaderTracerHandle,
     logging::KeyPrefix,
     message::{
-        self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
-        MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
+        self, BlockMessage, CatchupEvidence, Certificate1, ConsensusMessage, Message, MessageType,
+        OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
         TransactionMessage, Unchecked, Validated, Vote2, payload::PayloadFetchMessage,
     },
     network::Cliquenet,
     outbox::Outbox,
-    proposal::{MalformedProposal, ProposalValidator, VidShareValidator, well_formed},
+    proposal::{ProposalValidator, VidShareValidator},
     serve::Server,
     state::{HeaderRequest, StateEntry, StateManager, StateManagerOutput},
     storage::{NewProtocolStorage, Storage},
@@ -198,15 +196,9 @@ where
         empty_block_delay: Duration,
         block_sizes: BTreeMap<Version, u64>,
         storage: S,
+        restored: Restored<T>,
         metrics: &dyn Metrics,
         consensus_metrics: ConsensusMetricsValue,
-        /// Locked QC persisted on a prior run; restored so the lock survives restart.
-        locked_qc: Option<Certificate1<T>>,
-        /// Boundary certificate persisted on a prior run (see
-        /// [`ConsensusOutput::PersistBoundaryQc`]).
-        boundary_qc: Option<Certificate1<T>>,
-        /// `Certificate2` of the anchor persisted on a prior run.
-        anchor_cert2: Option<Certificate2<T>>,
         upgrade_config: UpgradeConfig,
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
@@ -268,8 +260,8 @@ where
         );
         // Seed `from_header` stubs for restored undecided proposals so a child
         // proposal can be validated; anchor seeded last so its state wins.
-        for p in initializer.saved_proposals().values() {
-            state_manager.seed_from_header(message::Proposal::from(p.data.clone()));
+        for p in restored.all_proposals() {
+            state_manager.seed_from_header(p.clone());
         }
         state_manager.seed_state(
             anchor_view,
@@ -279,41 +271,21 @@ where
         // The anchor leaf and persisted proposals are blocks this node had
         // reconstructed before it went down, so treat them as reconstructed on
         // restart
-        let reconstructed_blocks =
-            std::iter::once((anchor_view, anchor_leaf.block_header().clone()))
+        let reconstructed_blocks: Vec<_> =
+            std::iter::once((anchor_view, anchor_leaf.block_header()))
                 .chain(
-                    initializer
-                        .saved_proposals()
-                        .iter()
-                        .map(|(view, p)| (*view, p.data.block_header().clone())),
+                    restored
+                        .all_proposals()
+                        .map(|p| (p.view_number, &p.block_header)),
                 )
                 .filter_map(|(view, header)| match header.payload_commitment() {
                     VidCommitment::V2(commitment) => Some((view, commitment)),
                     _ => None,
-                });
+                })
+                .collect();
         // Seed every persisted proposal before `seed_parent` so its authoritative anchor wins.
-        // Those a peer accepts are kept signed, so this node can serve them
-        // to a peer fetching them, as one fetching an epoch's boundary block
-        // for a re-vote. The others are restored but not served.
-        let (signed, unsigned): (Vec<_>, Vec<_>) = initializer
-            .saved_proposals()
-            .values()
-            .map(|p| {
-                restored_proposal(
-                    p,
-                    anchor_cert2.as_ref(),
-                    membership_coordinator.epoch_length(),
-                )
-            })
-            .partition(|p| match servable(&membership_coordinator, p) {
-                Ok(()) => true,
-                Err(err) => {
-                    warn!(view = %p.data.view_number, %err, "not serving stored proposal");
-                    false
-                },
-            });
-        consensus.seed_signed_proposals(signed);
-        consensus.seed_proposals(unsigned.into_iter().map(|p| p.data));
+        consensus.seed_signed_proposals(restored.proposals);
+        consensus.seed_proposals(restored.unservable);
         // `seed_parent` sets the current epoch from the anchor proposal;
         // `resume_from_restart` enters the view after the high QC and bars
         // voting and proposing in every view the node may have acted in
@@ -321,13 +293,13 @@ where
         consensus.seed_parent(cert1, parent_proposal, reconstructed_blocks);
         // Restore the persisted lock; it can be newer than the anchor QC, so
         // this must run after `seed_parent`.
-        if let Some(locked_qc) = locked_qc {
+        if let Some(locked_qc) = restored.locked_qc {
             consensus.seed_locked_cert(locked_qc);
         }
-        if let Some(boundary_qc) = boundary_qc {
+        if let Some(boundary_qc) = restored.boundary_qc {
             consensus.seed_boundary_cert(boundary_qc);
         }
-        if let Some(anchor_cert2) = anchor_cert2 {
+        if let Some(anchor_cert2) = restored.anchor_cert2 {
             consensus.seed_anchor_cert2(anchor_cert2);
         }
         // Covers a crash between deciding an upgrade and persisting its
@@ -347,12 +319,8 @@ where
             upgrade_lock.set_decided_upgrade_cert(cert.clone());
         }
 
-        consensus.resume_from_restart(
-            anchor_view,
-            initializer.start_view(),
-            initializer.last_actioned_view(),
-        );
-        if let Some(state_cert) = initializer.state_cert().cloned() {
+        consensus.resume_from_restart(anchor_view, restored.start_view, restored.acted_view);
+        if let Some(state_cert) = restored.state_cert {
             consensus.seed_state_cert(state_cert);
         }
 
@@ -2649,79 +2617,6 @@ pub enum GcScope {
 pub(crate) fn is_epoch_admissible(epoch: EpochNumber, current: EpochNumber) -> bool {
     current.saturating_sub(EPOCH_CHANGE_LOOKBEHIND) <= *epoch
         && *epoch <= current.saturating_add(EPOCH_CHANGE_LOOKAHEAD)
-}
-
-/// A stored proposal as it was before it was stored, as far as it can be
-/// rebuilt.
-///
-/// The stored form has no field for `next_epoch_justify_qc`, the Cert2 of
-/// the block before that the first block of an epoch carries. `anchor_cert2`
-/// is that certificate when the anchor is that block. The leader signs the
-/// leaf commitment, which does not cover the field, so the proposal need not
-/// get back the very certificate it came with.
-fn restored_proposal<T: NodeType>(
-    stored: &SignedProposal<T, QuorumProposalWrapper<T>>,
-    anchor_cert2: Option<&Certificate2<T>>,
-    epoch_length: EpochLength,
-) -> SignedProposal<T, Proposal<T>> {
-    let mut data = Proposal::from(stored.data.clone());
-    data.next_epoch_justify_qc = anchor_cert2
-        .filter(|cert2| {
-            epoch_length.position(cert2.data.block_number).is_last()
-                && cert2.data.leaf_commit == data.justify_qc.data.leaf_commit
-        })
-        .cloned();
-    SignedProposal {
-        data,
-        signature: stored.signature.clone(),
-        _pd: std::marker::PhantomData,
-    }
-}
-
-/// Whether a peer fetching `proposal` accepts it, short of verifying its
-/// certificates: those were verified before it was stored.
-///
-/// A peer drops its request on the first answer, so one it refuses costs it
-/// the proposal until it asks again.
-fn servable<T: NodeType>(
-    membership: &EpochMembershipCoordinator<T>,
-    proposal: &SignedProposal<T, Proposal<T>>,
-) -> Result<(), Unservable> {
-    well_formed(&proposal.data, membership.epoch_length())?;
-    if !is_signed_by_leader(membership, proposal) {
-        return Err(Unservable::NotLeaderSigned);
-    }
-    Ok(())
-}
-
-/// Reason a stored proposal is not [served](servable) to peers.
-#[derive(Debug, thiserror::Error)]
-enum Unservable {
-    /// A first block of an epoch restored without `next_epoch_justify_qc`:
-    /// see [`restored_proposal`].
-    #[error(transparent)]
-    Malformed(#[from] MalformedProposal),
-
-    /// A row written before the leader's signature was stored, or one whose
-    /// leader is not known yet.
-    #[error("not signed by the leader of its view")]
-    NotLeaderSigned,
-}
-
-/// Whether `proposal` carries the signature of its view's leader, as a peer
-/// fetching it requires.
-///
-/// Also false while the leader of its epoch is not known: only a verified
-/// copy is served.
-fn is_signed_by_leader<T: NodeType>(
-    membership: &EpochMembershipCoordinator<T>,
-    proposal: &SignedProposal<T, Proposal<T>>,
-) -> bool {
-    let leader = membership
-        .leader_snapshot(proposal.data.epoch)
-        .and_then(|epoch| epoch.leader(proposal.data.view_number).ok());
-    let leaf: Leaf2<T> = proposal.data.clone().into();
-    leader.is_some_and(|leader| leader.validate(&proposal.signature, leaf.commit().as_ref()))
 }
 
 /// A payload built locally and awaiting DA persistence.

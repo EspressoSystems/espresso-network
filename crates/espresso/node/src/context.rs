@@ -21,7 +21,7 @@ use futures::{
 };
 use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_new_protocol::{
-    coordinator::Coordinator,
+    coordinator::{Coordinator, restored::Restored},
     leader_trace::{CsvLeaderTracer, LeaderTracerHandle},
     network::{Cliquenet, NetworkError, Role},
 };
@@ -235,11 +235,15 @@ where
             .empty_block_delay(empty_block_delay)
             .block_sizes(block_sizes)
             .storage(Arc::clone(&persistence))
+            .restored(Restored::from_initializer(
+                &initializer,
+                &membership_coordinator,
+                locked_qc,
+                boundary_qc,
+                anchor_cert2,
+            ))
             .metrics(metrics)
             .consensus_metrics(ConsensusMetricsValue::new(metrics))
-            .maybe_locked_qc(locked_qc)
-            .maybe_boundary_qc(boundary_qc)
-            .maybe_anchor_cert2(anchor_cert2)
             .maybe_leader_tracer(leader_tracer)
             .upgrade_config(UpgradeConfig {
                 start_proposing_view: config.start_proposing_view,

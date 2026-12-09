@@ -33,7 +33,7 @@ use crate::{
         BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig, BlockBuilderOutput, BlockError,
         block_commitments, forward_budget, transaction_hashes,
     },
-    coordinator::Coordinator,
+    coordinator::{Coordinator, restored::Restored},
     helpers::test_upgrade_lock,
     leader_trace::LeaderEvent,
     message::{BlockMessage, DedupManifest, Message, MessageType, TransactionMessage, Validated},
@@ -1073,6 +1073,7 @@ async fn coordinator_maker_wires_the_tracer_to_the_block_builder() {
     .unwrap();
     let tracer = Arc::new(RecordingTracer::default());
 
+    let restored = Restored::from_initializer(&initializer, &membership, None, None, None);
     let mut coordinator = Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
@@ -1085,6 +1086,7 @@ async fn coordinator_maker_wires_the_tracer_to_the_block_builder() {
         .empty_block_delay(Duration::ZERO)
         .block_sizes(sizes(512))
         .storage(storage)
+        .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))
         .leader_tracer(tracer.handle())

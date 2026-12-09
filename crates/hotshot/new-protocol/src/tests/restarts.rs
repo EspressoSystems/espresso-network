@@ -31,7 +31,7 @@ use versions::{TIMEOUT_EPOCH_VERSION, Upgrade};
 
 use crate::{
     consensus::{ConsensusInput, ConsensusOutput},
-    coordinator::Coordinator,
+    coordinator::{Coordinator, restored::Restored},
     helpers::{proposal_commitment, test_upgrade_lock},
     message::{Message, MessageType, Proposal, ProposalFetchMessage, Validated},
     network::Cliquenet,
@@ -651,6 +651,7 @@ async fn restart_at(
     .await
     .unwrap();
 
+    let restored = Restored::from_initializer(&initializer, &membership, None, None, anchor_cert2);
     Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
@@ -663,9 +664,9 @@ async fn restart_at(
         .empty_block_delay(Duration::from_secs(1))
         .block_sizes(BTreeMap::new())
         .storage(storage)
+        .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))
-        .maybe_anchor_cert2(anchor_cert2)
         .upgrade_config(UpgradeConfig::default())
         .external_tx(mpsc::unbounded_channel().0)
         .make()

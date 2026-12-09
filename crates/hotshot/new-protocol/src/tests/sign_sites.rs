@@ -60,7 +60,7 @@ use super::common::{
 };
 use crate::{
     consensus::{ConsensusInput, ConsensusOutput},
-    coordinator::Coordinator,
+    coordinator::{Coordinator, restored::Restored},
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     message::{
         Certificate1, ConsensusMessage, Message, MessageType, ProposalFetchMessage, TimeoutVote,
@@ -607,6 +607,7 @@ async fn genesis_da_proposal_is_stored_signed_with_the_node_key() {
     .unwrap();
     let recorder = DaRecorder::default();
 
+    let restored = Restored::from_initializer(&initializer, &membership, None, None, None);
     let mut coordinator = Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
@@ -619,6 +620,7 @@ async fn genesis_da_proposal_is_stored_signed_with_the_node_key() {
         .empty_block_delay(Duration::from_secs(1))
         .block_sizes(BTreeMap::new())
         .storage(recorder.clone())
+        .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))
         .upgrade_config(UpgradeConfig::default())
