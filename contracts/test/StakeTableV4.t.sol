@@ -693,28 +693,26 @@ contract StakeTableV4Test is Test {
         updateConsensusKeysV4As(validator, k);
     }
 
-    function test_UpdateConsensusKeysV4_EmitsStateKeyUpdatedThenSlhDsaKeyUpdated() public {
+    function test_UpdateConsensusKeysV4_EmitsOnlyConsensusKeysUpdatedV4() public {
         KeysV4 memory k = newKeysV4("70");
 
         vm.recordLogs();
         updateConsensusKeysV4As(legacyValidator, k);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        assertEq(logs.length, 2);
+        assertEq(logs.length, 1);
         assertEq(logs[0].emitter, address(proxyV4));
-        assertEq(logs[0].topics[0], StakeTableV4.StateKeyUpdated.selector);
+        assertEq(logs[0].topics[0], StakeTableV4.ConsensusKeysUpdatedV4.selector);
         assertEq(logs[0].topics[1], addressTopic(legacyValidator));
-        (EdOnBN254.EdOnBN254Point memory loggedSchnorrVK, bytes memory loggedSchnorrSig) =
-            abi.decode(logs[0].data, (EdOnBN254.EdOnBN254Point, bytes));
+        (
+            EdOnBN254.EdOnBN254Point memory loggedSchnorrVK,
+            bytes memory loggedSchnorrSig,
+            bytes32 loggedSlhDsaVK,
+            bytes memory loggedSlhDsaSig
+        ) = abi.decode(logs[0].data, (EdOnBN254.EdOnBN254Point, bytes, bytes32, bytes));
         assertEq(loggedSchnorrVK.x, k.schnorrVK.x);
         assertEq(loggedSchnorrVK.y, k.schnorrVK.y);
         assertEq(loggedSchnorrSig, k.schnorrSig);
-
-        assertEq(logs[1].emitter, address(proxyV4));
-        assertEq(logs[1].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
-        assertEq(logs[1].topics[1], addressTopic(legacyValidator));
-        (bytes32 loggedSlhDsaVK, bytes memory loggedSlhDsaSig) =
-            abi.decode(logs[1].data, (bytes32, bytes));
         assertEq(loggedSlhDsaVK, k.slhDsaVK);
         assertEq(loggedSlhDsaSig, k.slhDsaSig);
     }
@@ -906,9 +904,9 @@ contract StakeTableV4Test is Test {
         // The same Schnorr key works with a new SLH-DSA key.
         k.slhDsaVK = slhDsaKey("fresh");
         vm.expectEmit();
-        emit StakeTableV4.StateKeyUpdated(legacyValidator, k.schnorrVK, k.schnorrSig);
-        vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, k.slhDsaVK, k.slhDsaSig);
+        emit StakeTableV4.ConsensusKeysUpdatedV4(
+            legacyValidator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig
+        );
         updateConsensusKeysV4As(legacyValidator, k);
     }
 
@@ -1197,9 +1195,9 @@ contract StakeTableV4Test is Test {
 
     function expectConsensusKeysV4Updated(address validator, KeysV4 memory k) internal {
         vm.expectEmit();
-        emit StakeTableV4.StateKeyUpdated(validator, k.schnorrVK, k.schnorrSig);
-        vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(validator, k.slhDsaVK, k.slhDsaSig);
+        emit StakeTableV4.ConsensusKeysUpdatedV4(
+            validator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig
+        );
     }
 
     /// @dev Rotate both consensus keys of `validator` through V2: a new BLS key from `blsSeed`
