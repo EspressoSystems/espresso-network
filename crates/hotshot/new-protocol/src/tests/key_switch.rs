@@ -277,6 +277,23 @@ async fn dual_key_runner_rejects_restart_at() {
         .unwrap();
 }
 
+/// Epochs 1 and 2 run on the stake tables set at genesis, so a key switch
+/// before epoch 3 is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "key_switch_epoch")]
+async fn dual_key_runner_rejects_a_switch_before_epoch_3() {
+    DualKeyRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .key_switch_epoch(2)
+        .target_decisions(1)
+        .max_runtime(Duration::from_secs(60))
+        .build()
+        .run()
+        .await
+        .unwrap();
+}
+
 /// The scheme of the stake table of `epoch`; no epoch is the genesis stake
 /// table's.
 fn scheme_of(epoch: Option<EpochNumber>) -> SchemeId {
