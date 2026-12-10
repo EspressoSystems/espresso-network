@@ -218,10 +218,10 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
     /// the store takes it over. A failed import fails the open: a node that lost its votes and
     /// locks could vote twice in a view.
     pub async fn open(
-        store: S,
+        store: Arc<S>,
         import: impl AsyncFnOnce() -> anyhow::Result<Import<T>>,
     ) -> anyhow::Result<(Self, Loaded<T>)> {
-        let store = Self::new(Arc::new(store));
+        let store = Self::new(store);
         if !store.imported()? {
             let state = import().await.context("reading the state to import")?;
             store.import(state).context("importing state")?;

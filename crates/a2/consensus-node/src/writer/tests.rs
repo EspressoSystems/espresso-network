@@ -817,15 +817,14 @@ async fn imports_on_the_first_open_only() {
         anchor: None,
     };
     let store = Arc::new(FlakyStore::default());
-    let (_, loaded) =
-        ConsensusStore::<TestTypes, _>::open(SharedStore(store.clone()), async || Ok(import()))
-            .await
-            .unwrap();
+    let (_, loaded) = ConsensusStore::<TestTypes, _>::open(store.clone(), async || Ok(import()))
+        .await
+        .unwrap();
     assert_eq!(loaded.locked_qc, Some(block.cert1.clone()));
     assert_eq!(loaded.acted_view, Some(ViewNumber::new(4)));
 
     let (consensus, _) =
-        ConsensusStore::<TestTypes, _>::open(SharedStore(store), async || panic!("imported again"))
+        ConsensusStore::<TestTypes, _>::open(store, async || panic!("imported again"))
             .await
             .unwrap();
     assert!(
@@ -1088,27 +1087,5 @@ impl Snapshot for FlakySnapshot {
     ) -> Result<impl Iterator<Item = Entry<Self::Datum<'_>, Failed>> + Send, Failed> {
         let Ok(entries) = self.0.range(table, keys);
         Ok(entries.map(|entry| entry.map_err(|never| match never {})))
-    }
-}
-
-/// A [`FlakyStore`] shared with the test, for an open that takes the store by value.
-struct SharedStore(Arc<FlakyStore>);
-
-impl Store for SharedStore {
-    type Error = Failed;
-    type Snapshot<'a> = FlakySnapshot;
-
-    fn apply_with<T, E>(
-        &self,
-        f: impl FnOnce(&FlakySnapshot) -> Result<(Batch, T), E>,
-    ) -> Result<T, E>
-    where
-        E: From<Failed>,
-    {
-        self.0.apply_with(f)
-    }
-
-    fn snapshot(&self) -> Result<FlakySnapshot, Failed> {
-        self.0.snapshot()
     }
 }
