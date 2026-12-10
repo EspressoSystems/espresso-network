@@ -1726,6 +1726,55 @@
   },
   {
     "type": "event",
+    "name": "ConsensusKeysUpdatedV4",
+    "inputs": [
+      {
+        "name": "account",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "schnorrVK",
+        "type": "tuple",
+        "indexed": false,
+        "internalType": "struct EdOnBN254.EdOnBN254Point",
+        "components": [
+          {
+            "name": "x",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "y",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ]
+      },
+      {
+        "name": "schnorrSig",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      },
+      {
+        "name": "slhDsaVK",
+        "type": "bytes32",
+        "indexed": false,
+        "internalType": "bytes32"
+      },
+      {
+        "name": "slhDsaSig",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "Delegated",
     "inputs": [
       {
@@ -1977,43 +2026,6 @@
       },
       {
         "name": "slhDsaSig",
-        "type": "bytes",
-        "indexed": false,
-        "internalType": "bytes"
-      }
-    ],
-    "anonymous": false
-  },
-  {
-    "type": "event",
-    "name": "StateKeyUpdated",
-    "inputs": [
-      {
-        "name": "validator",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "schnorrVK",
-        "type": "tuple",
-        "indexed": false,
-        "internalType": "struct EdOnBN254.EdOnBN254Point",
-        "components": [
-          {
-            "name": "x",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "y",
-            "type": "uint256",
-            "internalType": "uint256"
-          }
-        ]
-      },
-      {
-        "name": "schnorrSig",
         "type": "bytes",
         "indexed": false,
         "internalType": "bytes"

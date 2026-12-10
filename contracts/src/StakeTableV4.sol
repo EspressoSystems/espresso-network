@@ -54,12 +54,18 @@ contract StakeTableV4 is StakeTableV3 {
     /// @param slhDsaSig The SLH-DSA signature over the validator address (proof of possession)
     event SlhDsaKeyUpdated(address indexed validator, bytes32 slhDsaVK, bytes slhDsaSig);
 
-    /// @notice A validator rotated its Schnorr key, through `updateConsensusKeysV4`
-    /// @param validator The address of the validator
+    /// @notice A validator rotated its Schnorr key and its SLH-DSA key in one call
+    /// @param account The address of the validator
     /// @param schnorrVK The new Schnorr verification key
     /// @param schnorrSig The Schnorr signature that authenticates the new key, checked by nodes
-    event StateKeyUpdated(
-        address indexed validator, EdOnBN254.EdOnBN254Point schnorrVK, bytes schnorrSig
+    /// @param slhDsaVK The new SLH-DSA public key
+    /// @param slhDsaSig The SLH-DSA signature over the validator address, checked by nodes
+    event ConsensusKeysUpdatedV4(
+        address indexed account,
+        EdOnBN254.EdOnBN254Point schnorrVK,
+        bytes schnorrSig,
+        bytes32 slhDsaVK,
+        bytes slhDsaSig
     );
 
     // === Errors ===
@@ -193,8 +199,7 @@ contract StakeTableV4 is StakeTableV3 {
         schnorrKeys[_hashSchnorrKey(schnorrVK)] = true;
         slhDsaKeys[slhDsaVK] = true;
 
-        emit StateKeyUpdated(msg.sender, schnorrVK, schnorrSig);
-        emit SlhDsaKeyUpdated(msg.sender, slhDsaVK, slhDsaSig);
+        emit ConsensusKeysUpdatedV4(msg.sender, schnorrVK, schnorrSig, slhDsaVK, slhDsaSig);
     }
 
     // === Internal ===
