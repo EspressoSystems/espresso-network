@@ -1,0 +1,42 @@
+[package]
+name        = "espresso-catchup"
+description = "Catching up on Espresso state from peers"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+anyhow                = { workspace = true }
+async-lock            = { workspace = true }
+async-trait           = { workspace = true }
+bincode               = { workspace = true }
+committable           = { workspace = true }
+espresso-api          = { workspace = true }
+espresso-types        = { workspace = true }
+futures               = { workspace = true }
+hotshot-metrics       = { workspace = true }
+hotshot-new-protocol  = { workspace = true }
+hotshot-types         = { workspace = true }
+http-client           = { workspace = true }
+itertools             = { workspace = true }
+jf-merkle-tree-compat = { workspace = true }
+light-client          = { workspace = true, features = ["client"] }
+parking_lot           = { workspace = true }
+priority-queue        = { workspace = true }
+reqwest               = { workspace = true, features = ["json"] }
+serde                 = { workspace = true }
+tokio                 = { workspace = true }
+tokio-util            = { workspace = true }
+tracing               = { workspace = true }
+url                   = { workspace = true }
+vbs                   = { workspace = true }
+versions              = { workspace = true }
+
+[dev-dependencies]
+espresso-types = { workspace = true, features = ["testing"] }
+test-log       = { workspace = true }
+test-utils     = { workspace = true }
+tokio          = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
