@@ -82,6 +82,20 @@ pub trait MembershipSnapshot<T: NodeType>: Clone + Send + Sync {
     /// The DA stake-table entry for `key`, or `None`.
     fn da_stake(&self, key: &T::SignatureKey) -> Option<PeerConfig<T>>;
 
+    /// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
+    /// table, as the validator record this epoch was selected with holds it.
+    ///
+    /// `None` if `key` is not in the table, or its validator registered no SLH-DSA key. A vote
+    /// for an upgrade to the signing version is checked against it.
+    fn registered_slh_dsa_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey>;
+
+    /// The BLS key registered for the validator that `key` names in this epoch's stake table,
+    /// as the validator record this epoch was selected with holds it.
+    ///
+    /// `None` if `key` is not in the table, or its validator registered no BLS key. In an
+    /// SLH-DSA epoch it is not in the stake table and carries no stake.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey>;
+
     /// Whether `key` has stake in this epoch.
     fn has_stake(&self, key: &T::SignatureKey) -> bool;
 

@@ -87,6 +87,12 @@ impl<T: NodeType> UpgradeProtocol<T> {
             return None;
         }
         let data = expected_upgrade_data(&self.upgrade_lock.upgrade(), view, epoch)?;
+        if data.crosses_signing_version()
+            && let Err(err) = self.signer.check_dual_key(epoch)
+        {
+            warn!(%view, %err, "not proposing the upgrade: its votes need both keys");
+            return None;
+        }
         let signature = match self.signer.sign(Some(epoch), data.commit().as_ref()) {
             Ok(signature) => signature,
             Err(err) => {
@@ -148,12 +154,12 @@ impl<T: NodeType> UpgradeProtocol<T> {
             warn!(%view, ?data, "upgrade proposal data differs from the expected data");
             return None;
         }
-        let vote = match UpgradeVote2::<T>::create_signed_vote(
-            data.clone(),
-            view,
-            &self.signer,
-            &self.upgrade_lock,
-        ) {
+        let sign = if data.crosses_signing_version() {
+            UpgradeVote2::<T>::create_dual_signed_vote
+        } else {
+            UpgradeVote2::<T>::create_signed_vote
+        };
+        let vote = match sign(data.clone(), view, &self.signer, &self.upgrade_lock) {
             Ok(vote) => vote,
             Err(err) => {
                 warn!(%view, %err, "failed to sign upgrade vote");

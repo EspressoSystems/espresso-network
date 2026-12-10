@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::{self, Debug},
     sync::Arc,
 };
@@ -18,7 +18,7 @@ use hotshot_types::{
         election::{GenesisStakeTables, Membership, MembershipSnapshot, NoStakeTableHash},
         leaf_fetcher_network::LeafFetcherNetwork,
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     utils::{epoch_from_block_number, root_block_in_epoch, transition_block_for_epoch},
 };
@@ -47,6 +47,8 @@ where
 
 struct Inner<T: NodeType, S> {
     table: S,
+    /// The SLH-DSA key registered for each validator, by its BLS key, for every epoch.
+    registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
     first_epoch: EpochNumber,
     epochs: HashSet<EpochNumber>,
     drbs: HashSet<EpochNumber>,
@@ -88,6 +90,7 @@ where
                     quorum_members.into_iter().map(Into::into).collect(),
                     da_members.into_iter().map(Into::into).collect(),
                 ),
+                registered_slh_dsa_keys: Arc::default(),
                 first_epoch,
                 epochs: HashSet::new(),
                 drbs: HashSet::new(),
@@ -126,6 +129,17 @@ where
             *first_epoch,
             committee.into_iter().map(Into::into).collect(),
         );
+    }
+
+    /// Record `slh_dsa_key` as the SLH-DSA key registered for the validator that
+    /// `key` names, in every epoch. Test setup only: in the node the key comes
+    /// from the validator's record on L1.
+    ///
+    /// Register an SLH-DSA key for one BLS key only: `registered_bls_key` looks
+    /// the BLS key up from the SLH-DSA key, and would pick either of two.
+    pub fn register_slh_dsa_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
+        let mut inner = self.inner.write();
+        Arc::make_mut(&mut inner.registered_slh_dsa_keys).insert(key, slh_dsa_key);
     }
 
     /// Mark `epoch` as having a stake table and DRB result, bypassing the
@@ -183,6 +197,7 @@ where
             inner.first_epoch,
             has_drb,
             inner.table.clone(),
+            Arc::clone(&inner.registered_slh_dsa_keys),
         ))
     }
 
@@ -337,6 +352,7 @@ where
     committee_keys: Vec<T::SignatureKey>,
     da_committee_keys: Vec<T::SignatureKey>,
     table: S,
+    registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -345,7 +361,13 @@ where
     T: NodeType,
     S: TestStakeTable<T::SignatureKey, T::StateSignatureKey>,
 {
-    fn build(epoch: EpochNumber, first_epoch: EpochNumber, has_drb: bool, table: S) -> Self {
+    fn build(
+        epoch: EpochNumber,
+        first_epoch: EpochNumber,
+        has_drb: bool,
+        table: S,
+        registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
+    ) -> Self {
         let stake_entries = table.stake_table(*epoch);
         let da_entries = table.da_stake_table(*epoch);
         let committee_keys = stake_entries
@@ -364,6 +386,7 @@ where
             committee_keys,
             da_committee_keys,
             table,
+            registered_slh_dsa_keys,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -384,6 +407,7 @@ where
             committee_keys: self.committee_keys.clone(),
             da_committee_keys: self.da_committee_keys.clone(),
             table: self.table.clone(),
+            registered_slh_dsa_keys: Arc::clone(&self.registered_slh_dsa_keys),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -454,6 +478,30 @@ where
         self.table
             .da_stake(key.clone(), *self.epoch)
             .map(Into::into)
+    }
+
+    /// A key of an SLH-DSA table is the validator's registered SLH-DSA key
+    /// itself; a BLS key is looked up among the keys [`StrictMembership::register_slh_dsa_key`]
+    /// recorded.
+    fn registered_slh_dsa_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::SlhDsa {
+            return Some(key.clone());
+        }
+        self.registered_slh_dsa_keys.get(key).cloned()
+    }
+
+    /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
+    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded, which maps one BLS
+    /// key to each SLH-DSA key.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::Bls {
+            return Some(key.clone());
+        }
+        self.registered_slh_dsa_keys
+            .iter()
+            .find_map(|(bls_key, slh_dsa_key)| (slh_dsa_key == key).then(|| bls_key.clone()))
     }
 
     fn has_stake(&self, key: &T::SignatureKey) -> bool {

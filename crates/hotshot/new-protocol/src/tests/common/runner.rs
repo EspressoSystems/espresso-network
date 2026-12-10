@@ -55,6 +55,11 @@ use crate::{
 pub type DropInbound<T = TestTypes> =
     std::sync::Arc<dyn Fn(usize, &Message<T, Unchecked>) -> bool + Send + Sync>;
 
+/// Extra setup of every node's membership, run on it once it is built.
+pub type MembershipHook<T = TestTypes> = std::sync::Arc<
+    dyn Fn(&<T as hotshot_types::traits::node_implementation::NodeType>::Membership) + Send + Sync,
+>;
+
 /// Action to apply to a node at a specific view.
 #[derive(Clone, Debug)]
 pub struct NodeChange {
@@ -220,6 +225,9 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// The first epoch whose certificates no node relays. Every epoch's are
     /// relayed by default.
     withhold_certificates_from: Option<EpochNumber>,
+
+    /// Extra setup of every node's membership, after the node type built it.
+    membership_hook: Option<MembershipHook<T>>,
 
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
@@ -452,7 +460,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             connect_infos,
             key_switch_epoch: self.key_switch_epoch.map(EpochNumber::new),
         };
-        T::membership(&setup, public_key, storage)
+        let membership = T::membership(&setup, public_key, storage);
+        if let Some(hook) = &self.membership_hook {
+            hook(membership.0.membership());
+        }
+        membership
     }
 
     pub async fn run(&mut self) -> Result<(), TestError> {

@@ -1809,7 +1809,7 @@ where
                     );
                     return None;
                 }
-                if !request.validate_sender(requester) {
+                if !request.validate_from(&source_keys) {
                     warn!(
                         %node,
                         requester = %KeyPrefix::from(requester),

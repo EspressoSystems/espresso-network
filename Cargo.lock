@@ -3895,6 +3895,7 @@ dependencies = [
  "tagged-base64",
  "tempfile",
  "tracing",
+ "versions",
 ]
 
 [[package]]

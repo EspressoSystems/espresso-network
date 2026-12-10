@@ -38,7 +38,10 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    traits::election::Membership,
+    traits::{
+        election::Membership,
+        signature_key::{SchemeId, SignatureKey},
+    },
     upgrade_config::UpgradeConfig,
     x25519,
 };
@@ -195,7 +198,7 @@ where
                     .decided_upgrade_cert()
                     .map(|cert| cert.data.old_version),
             ),
-            pub_key,
+            crate::own_consensus_key(&validator_config, consensus_scheme(version)),
             validator_config
                 .x25519_keypair
                 .as_ref()
@@ -312,6 +315,10 @@ where
                 memberships: membership_coordinator.clone(),
                 consensus_handle: consensus_handle.clone(),
                 public_key: validator_config.public_key,
+                slh_dsa_key: PubKey::from_private_for(
+                    &validator_config.private_key,
+                    SchemeId::SlhDsa,
+                ),
                 l1_finalized_peers,
                 network: network_sender,
             },
