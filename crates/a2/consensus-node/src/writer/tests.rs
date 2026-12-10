@@ -16,9 +16,11 @@ use consensus_store::{
 use hotshot_example_types::{
     block_types::{TestBlockHeader, TestBlockPayload, TestMetadata},
     node_types::TestTypes,
+    state_types::TestStateDelta,
 };
 use hotshot_new_protocol::{
     message::Proposal,
+    state::StateEntry,
     storage::{ActionKind, ConsensusStorage, StorageOutput},
 };
 use hotshot_types::{
@@ -33,10 +35,10 @@ use hotshot_types::{
 use tokio::time::timeout;
 use vbs::version::Version;
 
-use super::Writer;
+use super::{DecidedState, Writer};
 use crate::{
     payloads::{Acks, PayloadQueue, commitment},
-    store::{ConsensusStore, Import},
+    store::{ConsensusStore, Import, StateChange},
 };
 
 pub(crate) type TestWriter = Writer<TestTypes, FlakyStore>;
@@ -399,6 +401,85 @@ async fn appends_decides_to_the_decide_log() {
     assert_eq!(anchor.leaf.height(), 3);
     assert!(anchor.leaf.block_payload_ref().is_none());
     assert_eq!(anchor.cert2, Some(cert2));
+}
+
+/// Each decide log entry carries what the writer's [`DecidedState`] makes of its leaf's state,
+/// and nothing for a leaf whose state this node does not have.
+#[tokio::test]
+async fn gives_each_entry_the_state_of_its_leaf() {
+    let (writer, store) = writer();
+    let mut writer = writer.with_decided_state(Arc::new(HeightState));
+    let blocks = chain(3);
+    let state = |block: &Block| state_entry(&block.leaf, true);
+    let without_delta = state_entry(&blocks[0].leaf, false);
+
+    writer.append_decided(
+        &[blocks[2].leaf.clone(), blocks[1].leaf.clone()],
+        &blocks[2].cert1,
+        None,
+        &[None, None],
+        &[Some(&state(&blocks[2])), None],
+    );
+    writer.append_decided(
+        &[blocks[0].leaf.clone()],
+        &blocks[0].cert1,
+        None,
+        &[None],
+        &[Some(&without_delta)],
+    );
+    settle(&mut writer).await;
+
+    let states: Vec<_> = store
+        .decided_from(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.state)
+        .collect();
+    assert_eq!(states, [None, None, Some(HeightState::of(3))]);
+}
+
+/// Without a [`DecidedState`], the decide log entries carry no state.
+#[tokio::test]
+async fn gives_entries_no_state_without_a_decided_state() {
+    let (mut writer, store) = writer();
+    let block = &chain(1)[0];
+    writer.append_decided(
+        std::slice::from_ref(&block.leaf),
+        &block.cert1,
+        None,
+        &[None],
+        &[Some(&state_entry(&block.leaf, true))],
+    );
+    settle(&mut writer).await;
+    assert_eq!(store.decided_from(0, 10).unwrap()[0].state, None);
+}
+
+/// A [`DecidedState`] that gives a leaf with a delta its height as its frontier.
+struct HeightState;
+
+impl HeightState {
+    fn of(height: u64) -> StateChange {
+        StateChange {
+            frontier: height.to_le_bytes().to_vec(),
+            ..StateChange::default()
+        }
+    }
+}
+
+impl DecidedState<TestTypes> for HeightState {
+    fn state(&self, leaf: &Leaf2<TestTypes>, entry: &StateEntry<TestTypes>) -> Option<StateChange> {
+        entry.delta.as_ref()?;
+        Some(Self::of(leaf.height()))
+    }
+}
+
+/// The state after `leaf`, with a delta if this node validated it.
+fn state_entry(leaf: &Leaf2<TestTypes>, validated: bool) -> StateEntry<TestTypes> {
+    StateEntry {
+        state: Arc::default(),
+        delta: validated.then(|| Arc::new(TestStateDelta {})),
+        leaf: leaf.clone(),
+    }
 }
 
 /// Once the decide log holds more heights than it may, the writer drops its oldest entries.

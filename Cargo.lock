@@ -2658,6 +2658,7 @@ dependencies = [
 name = "consensus-node"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "anyhow",
  "async-trait",
  "bincode",
@@ -2665,17 +2666,21 @@ dependencies = [
  "committable",
  "consensus-api",
  "consensus-store",
+ "espresso-types",
  "futures",
  "hotshot-example-types",
  "hotshot-new-protocol",
  "hotshot-types",
+ "jf-merkle-tree-compat",
  "serde",
+ "serde_json",
  "test-utils",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
  "tracing",
  "vbs",
+ "versions",
  "vid",
 ]
 

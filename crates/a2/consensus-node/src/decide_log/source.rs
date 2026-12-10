@@ -7,7 +7,7 @@ use bytes::Bytes;
 use committable::Committable;
 use consensus_api::{
     BODY_FORMAT,
-    proto::{Body, Decided as Entry},
+    proto::{Body, Decided as Entry, State},
 };
 use consensus_store::Store;
 use hotshot_types::{data::EpochNumber, traits::node_implementation::NodeType};
@@ -99,7 +99,11 @@ pub(super) fn entry<T: NodeType>(decided: Decided<T>, epoch_height: u64) -> anyh
         cert2: encode_maybe(decided.cert2.as_ref())?,
         vid_common: encode_maybe(decided.vid_common.as_ref())?,
         state_cert: encode_maybe(decided.state_cert.as_ref())?,
-        state: None,
+        state: decided.state.as_ref().map(|state| State {
+            frontier: state.frontier.clone().into(),
+            chain_config: state.chain_config.clone().into(),
+            reward_changes: state.reward_changes.clone().into(),
+        }),
     };
     Ok(Entry {
         height: leaf.height(),

@@ -132,6 +132,23 @@ pub struct Decided<T: NodeType> {
 
     /// The state certificate of the epoch whose root this leaf is, if this node has it.
     pub state_cert: Option<LightClientStateUpdateCertificateV2<T>>,
+
+    /// The parts of the state after the leaf that its header only commits to, if this node
+    /// validated the leaf.
+    pub state: Option<StateChange>,
+}
+
+/// The parts of the state after a block that its header only commits to, each bincode-encoded,
+/// as the decide log sends them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateChange {
+    /// The frontier of the block Merkle tree; empty if the tree is empty.
+    pub frontier: Vec<u8>,
+
+    pub chain_config: Vec<u8>,
+
+    /// The reward balances that differ from those of the parent block's state.
+    pub reward_changes: Vec<u8>,
 }
 
 /// The latest decided leaf with the certificates that decided it.

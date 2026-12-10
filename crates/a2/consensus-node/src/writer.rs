@@ -13,6 +13,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     mem,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -43,7 +44,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     payloads::{Acked, Acks, Offer, PayloadQueue},
-    store::{self, Anchor, ConsensusStore, Decided, ForeignWrite, Loaded},
+    store::{self, Anchor, ConsensusStore, Decided, ForeignWrite, Loaded, StateChange},
 };
 
 /// How many heights the decide log holds at most, unless configured otherwise.
@@ -81,6 +82,13 @@ pub enum WriterError {
     /// The blocking task applying a batch was cancelled, as at runtime shutdown.
     #[error("storage task cancelled")]
     Cancelled,
+}
+
+/// What of a decided leaf's state its decide log entry carries.
+pub trait DecidedState<T: NodeType>: Send + Sync {
+    /// The parts of `entry`'s state, the state after `leaf`, that `leaf`'s header only commits
+    /// to, or `None` if this node did not validate `leaf`.
+    fn state(&self, leaf: &Leaf2<T>, entry: &StateEntry<T>) -> Option<StateChange>;
 }
 
 /// The writer of a [`ConsensusStore`], which consensus writes through.
@@ -128,6 +136,9 @@ pub struct Writer<T: NodeType, S> {
 
     /// Writes from elsewhere, for the next batch.
     foreign: mpsc::UnboundedReceiver<ForeignWrite>,
+
+    /// What of the decided leaves' states their decide log entries carry, if anything.
+    decided_state: Option<Arc<dyn DecidedState<T>>>,
 }
 
 impl<T: NodeType, S: Store> Writer<T, S> {
@@ -156,6 +167,7 @@ impl<T: NodeType, S: Store> Writer<T, S> {
             payloads,
             acks,
             foreign,
+            decided_state: None,
         }
     }
 
@@ -167,6 +179,13 @@ impl<T: NodeType, S: Store> Writer<T, S> {
     /// already, and others decided the blocks, whose stores have them.
     pub fn with_decide_log_heights(mut self, heights: u64) -> Self {
         self.decide_log_heights = heights.max(1);
+        self
+    }
+
+    /// Sets what of the decided leaves' states their decide log entries carry. Without it they
+    /// carry none.
+    pub fn with_decided_state(mut self, decided_state: Arc<dyn DecidedState<T>>) -> Self {
+        self.decided_state = Some(decided_state);
         self
     }
 
@@ -197,7 +216,8 @@ impl<T: NodeType, S: Store> Writer<T, S> {
             return;
         }
         let store = self.store.clone();
-        let task = tokio::task::spawn_blocking(move || pending.apply(&store));
+        let decided_state = self.decided_state.clone();
+        let task = tokio::task::spawn_blocking(move || pending.apply(&store, decided_state));
         self.applying = Some(task);
     }
 
@@ -410,7 +430,7 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
         cert1: &Certificate1<T>,
         cert2: Option<&Certificate2<T>>,
         vid_shares: &[Option<VidDisperseShare2<T>>],
-        _states: &[Option<&StateEntry<T>>],
+        states: &[Option<&StateEntry<T>>],
     ) {
         // Only the certificates of these leaves: a later decide may fill a gap before them.
         let state_certs = leaves
@@ -440,6 +460,18 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
                 .map(|share| share.as_ref().map(|share| share.common.clone()))
                 .collect(),
             state_certs,
+            // Cheap to clone, and kept only if the entries carry states.
+            states: match self.decided_state {
+                Some(_) => states
+                    .iter()
+                    .map(|state| {
+                        let mut state = state.cloned()?;
+                        state.leaf.unfill_block_payload();
+                        Some(state)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
         });
     }
 
@@ -614,14 +646,20 @@ impl<T: NodeType> Pending<T> {
 
     /// Adds the decide log entries, garbage collection and trimming to the batch and applies
     /// it. Blocks on the store.
-    fn apply<S: Store>(mut self, store: &ConsensusStore<T, S>) -> Applied<T> {
+    fn apply<S: Store>(
+        mut self,
+        store: &ConsensusStore<T, S>,
+        decided_state: Option<Arc<dyn DecidedState<T>>>,
+    ) -> Applied<T> {
         let decides = !self.decided.is_empty();
-        let result = self.complete(store).and_then(|()| {
-            store
-                .store()
-                .apply(&self.batch)
-                .map_err(|err| WriterError::Store(err.into()))
-        });
+        let result = self
+            .complete(store, decided_state.as_deref())
+            .and_then(|()| {
+                store
+                    .store()
+                    .apply(&self.batch)
+                    .map_err(|err| WriterError::Store(err.into()))
+            });
         Applied {
             outputs: self.outputs,
             foreign: self.foreign,
@@ -632,14 +670,18 @@ impl<T: NodeType> Pending<T> {
 
     /// Adds the decide log entries of `decided` and the garbage collection, and drops the
     /// entries the log no longer holds.
-    fn complete<S: Store>(&mut self, store: &ConsensusStore<T, S>) -> Result<(), WriterError> {
+    fn complete<S: Store>(
+        &mut self,
+        store: &ConsensusStore<T, S>,
+        decided_state: Option<&dyn DecidedState<T>>,
+    ) -> Result<(), WriterError> {
         // No other batch is applied meanwhile, so this is what the batch applies on top of.
         let snap = store
             .store()
             .snapshot()
             .map_err(|err| WriterError::Store(err.into()))?;
         for decide in mem::take(&mut self.decided) {
-            decide.add_to(&mut self.batch, &snap)?;
+            decide.add_to(&mut self.batch, &snap, decided_state)?;
         }
         if let Some(view) = self.gc_before {
             store::collect_garbage(&mut self.batch, view, self.latest_lock);
@@ -687,15 +729,20 @@ struct Decide<T: NodeType> {
     /// The state certificates of the decide's leaves that the writer has written since it
     /// started.
     state_certs: BTreeMap<ViewNumber, LightClientStateUpdateCertificateV2<T>>,
+
+    /// The state of each leaf, where this node has it; empty if the entries carry no states.
+    states: Vec<Option<StateEntry<T>>>,
 }
 
 impl<T: NodeType> Decide<T> {
     /// Adds the entries of the decide to `batch`, and stores the state certificates of its leaves
-    /// as decided. `snap` holds what the store held before `batch`.
+    /// as decided. `snap` holds what the store held before `batch`. Each entry carries what
+    /// `decided_state` makes of its leaf's state.
     fn add_to(
         &self,
         batch: &mut Batch,
         snap: &impl consensus_store::Snapshot,
+        decided_state: Option<&dyn DecidedState<T>>,
     ) -> Result<(), WriterError> {
         let decided = self.cert1.view_number();
         let context = |err: anyhow::Error| err.context(format!("leaves decided in view {decided}"));
@@ -720,6 +767,9 @@ impl<T: NodeType> Decide<T> {
                 cert2: self.cert2.clone().filter(|_| i == 0),
                 vid_common: self.vid_common.get(i).cloned().flatten(),
                 state_cert,
+                state: decided_state
+                    .zip(self.states.get(i).and_then(Option::as_ref))
+                    .and_then(|(decided_state, entry)| decided_state.state(leaf, entry)),
                 leaf: leaf.clone(),
             };
             store::put_decided(batch, &entry).map_err(|err| WriterError::Encoding(context(err)))?;
