@@ -317,8 +317,10 @@ where
     );
 
     let catchup_params = network_params.catchup;
-    let genesis_scheme =
-        bench_genesis_scheme(std::env::var(BENCH_SLH_DSA_GENESIS_ENV).ok().as_deref())?;
+    let genesis_scheme = bench_genesis_scheme(
+        bench_env_value(std::env::var(BENCH_SLH_DSA_GENESIS_ENV))?.as_deref(),
+    )?;
+    check_bench_genesis(genesis_scheme, genesis.epoch_height)?;
 
     let loaded_network_config = load_or_fetch_network_config(
         &persistence,
@@ -539,6 +541,34 @@ pub fn bench_genesis_scheme(value: Option<&str>) -> anyhow::Result<SchemeId> {
             anyhow::bail!("{BENCH_SLH_DSA_GENESIS_ENV} must be 1, true, 0 or false, not {other:?}")
         },
     }
+}
+
+/// Benchmark only: the value of a benchmark env variable, `None` when it is unset.
+pub fn bench_env_value(var: Result<String, std::env::VarError>) -> anyhow::Result<Option<String>> {
+    match var {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(err).context("reading a benchmark env variable"),
+    }
+}
+
+/// Benchmark only: the smallest genesis epoch height an SLH-DSA genesis run accepts.
+pub const BENCH_SLH_DSA_MIN_EPOCH_HEIGHT: u64 = 1_000_000;
+
+/// Benchmark only: refuses an SLH-DSA genesis run whose chain leaves the genesis epochs.
+///
+/// Later epochs take their stake table from L1, which names validators by BLS key below the
+/// signing version, so the run would fall back to BLS.
+pub fn check_bench_genesis(scheme: SchemeId, epoch_height: Option<u64>) -> anyhow::Result<()> {
+    if scheme == SchemeId::SlhDsa
+        && epoch_height.is_none_or(|height| height < BENCH_SLH_DSA_MIN_EPOCH_HEIGHT)
+    {
+        anyhow::bail!(
+            "{BENCH_SLH_DSA_GENESIS_ENV} needs a genesis epoch_height of at least \
+             {BENCH_SLH_DSA_MIN_EPOCH_HEIGHT}, not {epoch_height:?}"
+        );
+    }
+    Ok(())
 }
 
 /// Benchmark only: `registration` named by this node's key of `scheme`, so the genesis stake table
