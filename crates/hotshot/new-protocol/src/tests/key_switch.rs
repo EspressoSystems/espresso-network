@@ -18,13 +18,14 @@ use hotshot_types::{
     consensus_signature::{ConsensusQc, ConsensusSignature},
     data::{EpochNumber, QuorumProposalWrapper, ViewChangeEvidence2, ViewNumber},
     message::Proposal as SignedProposal,
-    simple_certificate::{SimpleCertificate, Threshold, TimeoutCertificate3},
+    new_protocol::Proposal as WireProposal,
+    simple_certificate::{SimpleCertificate, Threshold, TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{HasEpoch, SimpleVote, Voteable},
     traits::signature_key::{SchemeId, SignatureKey},
 };
 
 use crate::{
-    message::{ConsensusMessage, MessageType},
+    message::{ConsensusMessage, MessageType, TimeoutVoteMessage3},
     tests::common::{
         runner::{DropInbound, NetworkRunner, NodeAction, NodeChange},
         views,
@@ -45,6 +46,11 @@ const MAX_RUNTIME: Duration = Duration::from_secs(300);
 
 const VOTE1: &str = "vote1";
 const VOTE2: &str = "vote2";
+const TIMEOUT_VOTE: &str = "timeout vote";
+const CERT1: &str = "certificate1";
+const HIGH_QC: &str = "high qc";
+const EPOCH_CHANGE_CERT1: &str = "epoch change certificate1";
+const EPOCH_CHANGE_CERT2: &str = "epoch change certificate2";
 const JUSTIFY_QC: &str = "justify_qc";
 const NEXT_EPOCH_JUSTIFY_QC: &str = "next_epoch_justify_qc";
 const TIMEOUT_CERTIFICATE: &str = "timeout certificate";
@@ -53,8 +59,9 @@ const PROPOSAL_SIGNATURE: &str = "proposal signature";
 const CERT2: &str = "cert2";
 
 /// A network that switches keys at epoch 3 decides through epoch 4, and
-/// every vote on the wire, every certificate and signature of a stored
-/// proposal, and every stored Cert2 is of the scheme of its epoch.
+/// every vote, certificate and proposal signature on the wire, every
+/// certificate and signature of a stored proposal, and every stored Cert2 is
+/// of the scheme of its epoch.
 #[tokio::test(flavor = "multi_thread")]
 async fn network_decides_across_the_key_switch() {
     let wire = Arc::new(Mutex::new(Forms::default()));
@@ -78,12 +85,14 @@ async fn network_decides_across_the_key_switch() {
 }
 
 /// The views a down node leads time out in BLS and in SLH-DSA epochs: the
-/// network still decides, and the timeout certificates the next proposals
-/// carry are of the schemes of their epochs, both schemes among them.
+/// network still decides, every message on the wire is of the scheme of its
+/// epoch, with timeout votes of both schemes, and the timeout certificates the
+/// next proposals carry are of the schemes of their epochs, both among them.
 #[tokio::test(flavor = "multi_thread")]
 async fn timeouts_form_certificates_on_each_side_of_the_switch() {
     /// Leads views 4, 9, 14, ...: views 24 (epoch 2) and 29 (epoch 3) time out.
     const DOWN_NODE: usize = 4;
+    let wire = Arc::new(Mutex::new(Forms::default()));
     let mut runner = DualKeyRunner::builder()
         .num_nodes(NUM_NODES)
         .epoch_height(EPOCH_HEIGHT)
@@ -91,9 +100,11 @@ async fn timeouts_form_certificates_on_each_side_of_the_switch() {
         .target_decisions(TARGET_DECISIONS)
         .max_runtime(MAX_RUNTIME)
         .down_nodes([DOWN_NODE].into())
+        .drop_inbound(wire_tap(Arc::clone(&wire)))
         .build();
     runner.run().await.unwrap();
 
+    assert_wire_timeout_forms(&wire);
     let stored = stored_forms(runner.node_storages()).await;
     stored.assert_of_their_epochs();
     stored.assert_seen_in_both_schemes(TIMEOUT_CERTIFICATE);
@@ -256,19 +267,29 @@ fn certificate_scheme(certificate: &ConsensusQc) -> SchemeId {
     }
 }
 
-/// Every vote on the wire was of the scheme of its epoch, votes of both
-/// schemes were seen, and so was a `next_epoch_justify_qc`.
+/// Every message on the wire was of the scheme of its epoch; votes and
+/// proposal signatures of both schemes were seen, and so was a
+/// `next_epoch_justify_qc`.
 fn assert_wire_forms(wire: &Mutex<Forms>) {
     let wire = wire.lock().unwrap();
     wire.assert_of_their_epochs();
-    for kind in [VOTE1, VOTE2] {
+    for kind in [VOTE1, VOTE2, PROPOSAL_SIGNATURE] {
         wire.assert_seen_in_both_schemes(kind);
     }
     wire.assert_seen(NEXT_EPOCH_JUSTIFY_QC);
 }
 
-/// A drop predicate that drops nothing, and notes the scheme of every vote1
-/// and vote2 and of every proposal's `next_epoch_justify_qc` a node receives.
+/// Every message on the wire was of the scheme of its epoch, and timeout
+/// votes of both schemes were seen.
+fn assert_wire_timeout_forms(wire: &Mutex<Forms>) {
+    let wire = wire.lock().unwrap();
+    wire.assert_of_their_epochs();
+    wire.assert_seen_in_both_schemes(TIMEOUT_VOTE);
+}
+
+/// A drop predicate that drops nothing, and notes the scheme of every vote,
+/// timeout vote, certificate and proposal a node receives: the proposal's
+/// signature and the certificates it carries.
 fn wire_tap(forms: Arc<Mutex<Forms>>) -> DropInbound<TestTypesDualKey> {
     Arc::new(move |_node, message| {
         let MessageType::Consensus(message) = &message.message_type else {
@@ -278,10 +299,23 @@ fn wire_tap(forms: Arc<Mutex<Forms>>) -> DropInbound<TestTypesDualKey> {
         match message {
             ConsensusMessage::Vote1(vote) => forms.note_vote(VOTE1, &vote.vote),
             ConsensusMessage::Vote2(vote) => forms.note_vote(VOTE2, vote),
-            ConsensusMessage::Proposal(proposal) => {
-                if let Some(cert2) = &proposal.proposal.data.next_epoch_justify_qc {
-                    forms.note_certificate(NEXT_EPOCH_JUSTIFY_QC, cert2);
-                }
+            ConsensusMessage::TimeoutVote(vote) => forms.note_vote(TIMEOUT_VOTE, &vote.vote),
+            ConsensusMessage::TimeoutVote3(vote) => forms.note_timeout_vote3(vote),
+            ConsensusMessage::Proposal(proposal) => forms.note_wire_proposal(&proposal.proposal),
+            ConsensusMessage::TimeoutCertificate(certificate) => {
+                forms.note_certificate(TIMEOUT_CERTIFICATE, certificate)
+            },
+            ConsensusMessage::TimeoutCertificate3(certificate) => forms.note_timeout3(certificate),
+            ConsensusMessage::Certificate1(certificate, _) => {
+                forms.note_certificate(CERT1, certificate)
+            },
+            ConsensusMessage::Certificate2(certificate, _) => {
+                forms.note_certificate(CERT2, certificate)
+            },
+            ConsensusMessage::HighQc(certificate) => forms.note_certificate(HIGH_QC, certificate),
+            ConsensusMessage::EpochChange(change) => {
+                forms.note_certificate(EPOCH_CHANGE_CERT1, &change.cert1);
+                forms.note_certificate(EPOCH_CHANGE_CERT2, &change.cert2);
             },
             _ => {},
         }
@@ -450,6 +484,51 @@ impl Forms {
         if let Some(lock) = &certificate.latest.lock_cert {
             self.note_certificate(TIMEOUT_LOCK, lock);
         }
+    }
+
+    /// A timeout vote that signs its signer's lock: its key, its signature,
+    /// which must be of the key's scheme, and its lock's certificate.
+    fn note_timeout_vote3(&mut self, vote: &TimeoutVoteMessage3<TestTypesDualKey>) {
+        self.note(
+            TIMEOUT_VOTE,
+            vote.view,
+            Some(vote.epoch),
+            vote.signer.scheme(),
+        );
+        if signature_scheme(&vote.signature) != vote.signer.scheme() {
+            self.wrong.push(format!(
+                "{TIMEOUT_VOTE} at view {} is signed with another scheme than its key's",
+                vote.view
+            ));
+        }
+        if let Some(lock) = &vote.lock {
+            self.note_certificate(TIMEOUT_LOCK, lock);
+        }
+    }
+
+    /// A proposal on the wire: its certificates and its signature.
+    fn note_wire_proposal(
+        &mut self,
+        signed: &SignedProposal<TestTypesDualKey, WireProposal<TestTypesDualKey>>,
+    ) {
+        let proposal = &signed.data;
+        self.note_certificate(JUSTIFY_QC, &proposal.justify_qc);
+        if let Some(certificate) = &proposal.next_epoch_justify_qc {
+            self.note_certificate(NEXT_EPOCH_JUSTIFY_QC, certificate);
+        }
+        match &proposal.view_change_evidence {
+            Some(TimeoutEvidence::V2(certificate)) => {
+                self.note_certificate(TIMEOUT_CERTIFICATE, certificate)
+            },
+            Some(TimeoutEvidence::V3(certificate)) => self.note_timeout3(certificate),
+            None => {},
+        }
+        self.note(
+            PROPOSAL_SIGNATURE,
+            proposal.view_number,
+            Some(proposal.epoch),
+            signature_scheme(&signed.signature),
+        );
     }
 
     fn note_stored_proposal(&mut self, stored: &StoredProposal) {
