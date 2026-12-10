@@ -96,6 +96,10 @@ impl<T: NodeType> Signer<T> {
     /// its key of the scheme of that epoch's stake table, or the BLS key when
     /// the private key holds no secret of that scheme.
     ///
+    /// For an epoch whose stake table is not in memory, the scheme is SLH-DSA
+    /// from the membership's first SLH-DSA epoch on, as the switch has no way
+    /// back, and BLS below that epoch or when the membership knows none.
+    ///
     /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
     pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
         match self.scheme(epoch) {
@@ -148,16 +152,21 @@ impl<T: NodeType> Signer<T> {
     /// stake table of `epoch`, or of the genesis stake table for no epoch. It
     /// reads memory only, so it never starts a catchup.
     ///
-    /// An epoch whose stake table is not in memory signs with BLS, the scheme of
-    /// every key until a stake table can hold keys of another scheme.
+    /// An epoch whose stake table is not in memory signs with SLH-DSA from the
+    /// membership's first SLH-DSA epoch on, as the switch has no way back, and
+    /// with BLS below that epoch or when the membership knows none.
     pub fn scheme(&self, epoch: Option<EpochNumber>) -> SchemeId {
         let Some(epoch) = epoch else {
             let genesis = self.memberships.membership().genesis_stake_tables();
             return stake_table_scheme(genesis.stake_table());
         };
-        self.memberships
-            .epoch_membership(epoch)
-            .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
+        if let Some(membership) = self.memberships.epoch_membership(epoch) {
+            return membership.signature_scheme();
+        }
+        match self.memberships.membership().first_slh_dsa_epoch() {
+            Some(first) if first <= epoch => SchemeId::SlhDsa,
+            _ => SchemeId::Bls,
+        }
     }
 }
 

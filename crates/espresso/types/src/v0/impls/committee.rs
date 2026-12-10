@@ -59,7 +59,7 @@ use crate::{
 pub const RECENT_STAKE_TABLES_LIMIT: u64 = 20;
 
 /// Default for how long `load_stake_table` may spend on each of its two
-/// phases.
+/// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
 ///
 /// Catchup calls `load_stake_table` once per epoch it walks and bounds each
 /// call by its own `DEFAULT_CATCHUP_TIMEOUT` (300 s), so this is the tighter
@@ -107,6 +107,15 @@ struct Inner {
     ///
     /// Only ever moves forward.
     prune_cutoff: EpochNumber,
+
+    /// The lowest epoch whose committee was put in memory with SLH-DSA keys
+    /// through `put_epoch_committee`, or whose stored stake table is SLH-DSA by
+    /// `reload_stake`. Eviction keeps it. The genesis snapshots that `new` puts
+    /// below `first_epoch` do not count, so with an SLH-DSA genesis table it is
+    /// `first_epoch`.
+    ///
+    /// Only ever moves back.
+    first_slh_dsa_epoch: Option<EpochNumber>,
 
     first_epoch: EpochNumber,
 
@@ -552,6 +561,7 @@ impl EpochCommittees {
                 snapshots,
                 all_validators: BTreeMap::new(),
                 prune_cutoff: EpochNumber::genesis(),
+                first_slh_dsa_epoch: None,
                 first_epoch,
                 fixed_block_reward,
             })),
@@ -566,7 +576,8 @@ impl EpochCommittees {
     }
 
     /// Override how long `load_stake_table` may spend on each of its two
-    /// phases. Mostly for tests.
+    /// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
+    /// Mostly for tests.
     pub fn with_storage_read_timeout(mut self, timeout: Duration) -> Self {
         self.storage_read_timeout = timeout;
         self
@@ -996,6 +1007,11 @@ impl EpochCommittees {
             },
         };
 
+        let first_slh_dsa_epoch = self.first_stored_slh_dsa_epoch(&loaded_stake).await;
+        if let Some(epoch) = first_slh_dsa_epoch {
+            self.inner.write().note_slh_dsa_epoch(epoch);
+        }
+
         let first_epoch = self.inner.read().first_epoch;
         for (epoch, (validators, block_reward), stake_table_hash, scheme) in loaded_stake {
             // `new` seeded the epochs up to `first_epoch + 1` with the genesis stake table.
@@ -1015,6 +1031,71 @@ impl EpochCommittees {
                 .write()
                 .put_epoch_committee(epoch, Arc::new(committee));
         }
+    }
+
+    /// The lowest stored epoch whose stake table is SLH-DSA, from the reloaded
+    /// tables `reloaded` and, when the oldest of them is already SLH-DSA, from
+    /// the older stored tables. The search of the older tables holds the
+    /// storage lock, so it is bounded by `storage_read_timeout`; when it runs
+    /// out, the answer is the lowest reloaded SLH-DSA epoch.
+    #[cfg(feature = "node")]
+    async fn first_stored_slh_dsa_epoch(
+        &self,
+        reloaded: &[crate::v0_3::IndexedStake],
+    ) -> Option<EpochNumber> {
+        let oldest = reloaded.iter().map(|(epoch, ..)| *epoch).min()?;
+        let first_reloaded = reloaded
+            .iter()
+            .filter(|(.., scheme)| *scheme == SchemeId::SlhDsa)
+            .map(|(epoch, ..)| *epoch)
+            .min()?;
+        if first_reloaded > oldest {
+            return Some(first_reloaded);
+        }
+        let search = self.search_stored_slh_dsa_epoch(first_reloaded);
+        match tokio::time::timeout(self.storage_read_timeout, search).await {
+            Ok(first) => Some(first),
+            Err(_) => {
+                warn!(
+                    timeout = ?self.storage_read_timeout,
+                    "the search for the first stored SLH-DSA epoch timed out"
+                );
+                Some(first_reloaded)
+            },
+        }
+    }
+
+    /// The lowest stored epoch with an SLH-DSA stake table, where the stored
+    /// table of `known` is SLH-DSA.
+    ///
+    /// The switch has no way back, so the stored tables are BLS up to some epoch
+    /// and SLH-DSA from it on, and a binary search reads about log2 of their count.
+    /// A failed read ends the search at the lowest SLH-DSA epoch found so far,
+    /// which is never below the real switch.
+    #[cfg(feature = "node")]
+    async fn search_stored_slh_dsa_epoch(&self, known: EpochNumber) -> EpochNumber {
+        let persistence = self.fetcher.persistence.lock().await;
+        let below: Vec<EpochNumber> = match persistence.stored_stake_epochs().await {
+            Ok(stored) => stored.range(..known).copied().collect(),
+            Err(err) => {
+                warn!(%err, "cannot list the stored stake tables below epoch {known}");
+                return known;
+            },
+        };
+        // `below[..low]` is BLS, `below[high..]` and `first` are SLH-DSA.
+        let (mut low, mut high, mut first) = (0, below.len(), known);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match persistence.load_stake(below[middle]).await {
+                Ok(Some((.., SchemeId::SlhDsa))) => (first, high) = (below[middle], middle),
+                Ok(Some(_)) => low = middle + 1,
+                Ok(None) | Err(_) => {
+                    warn!(epoch = %below[middle], "cannot read a stored stake table's scheme");
+                    break;
+                },
+            }
+        }
+        first
     }
 
     /// Get root leaf header for a given epoch
@@ -1424,6 +1505,10 @@ impl Membership<SeqTypes> for EpochCommittees {
         self.inner.read().snapshots.keys().max().copied()
     }
 
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        self.inner.read().first_slh_dsa_epoch
+    }
+
     fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<SeqTypes>>) {
         let indexed_committee: HashMap<PubKey, _> = committee
             .iter()
@@ -1597,6 +1682,9 @@ impl Inner {
     /// Rebuild (or insert) the snapshot for `epoch` carrying forward
     /// `randomized` from any existing snapshot for that epoch.
     fn put_epoch_committee(&mut self, epoch: EpochNumber, committee: Arc<EpochCommittee>) {
+        if committee.scheme == SchemeId::SlhDsa {
+            self.note_slh_dsa_epoch(epoch);
+        }
         let randomized = self
             .snapshots
             .get(&epoch)
@@ -1606,6 +1694,14 @@ impl Inner {
         self.snapshots.insert(
             epoch,
             EpochSnapshot::new(epoch, first_epoch, committee, randomized, da_committee),
+        );
+    }
+
+    /// Lower the first SLH-DSA epoch to `epoch`, if `epoch` is below it.
+    fn note_slh_dsa_epoch(&mut self, epoch: EpochNumber) {
+        self.first_slh_dsa_epoch = Some(
+            self.first_slh_dsa_epoch
+                .map_or(epoch, |first| first.min(epoch)),
         );
     }
 
@@ -2182,6 +2278,55 @@ mod tests {
         assert!(inner.snapshots.contains_key(&EpochNumber::new(5)));
         inner.prune_epochs(EpochNumber::new(51));
         assert!(!inner.snapshots.contains_key(&EpochNumber::new(5)));
+    }
+
+    // Evicting the snapshots of every SLH-DSA epoch from the first one on, as the tip advances,
+    // neither clears nor raises the first SLH-DSA epoch the membership knows.
+    #[tokio::test]
+    async fn eviction_keeps_the_first_slh_dsa_epoch() {
+        let mut validator = crate::v0_3::RegisteredValidator::mock();
+        validator.slh_dsa_key = Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+            [0x5a; 32],
+        ));
+        let validator =
+            AuthenticatedValidator::try_from(validator).expect("an authenticated validator");
+        let table: AuthenticatedValidatorMap =
+            [(validator.account, validator)].into_iter().collect();
+        let first_slh_dsa = EpochNumber::new(3);
+        let newest = EpochNumber::new(10);
+        let stakes = (*first_slh_dsa..=*newest)
+            .map(|epoch| {
+                let epoch = EpochNumber::new(epoch);
+                (epoch, (table.clone(), None), None, SchemeId::SlhDsa)
+            })
+            .collect();
+        let mut committees =
+            committees_from_first_epoch(EpochNumber::new(1), fetcher_with_latest_stake(stakes));
+        committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
+        assert_eq!(
+            committees.first_slh_dsa_epoch(),
+            Some(first_slh_dsa),
+            "setup: after the restart"
+        );
+
+        let tip = newest + RECENT_STAKE_TABLES_LIMIT + 1;
+        {
+            let mut inner = committees.inner.write();
+            let committee = inner
+                .epoch_committee(newest)
+                .expect("setup: the newest stored table is in memory")
+                .clone();
+            inner.put_epoch_committee(tip, committee);
+            inner.prune_epochs(tip);
+        }
+        for epoch in *first_slh_dsa..=*newest {
+            assert!(
+                committees.snapshot(EpochNumber::new(epoch)).is_none(),
+                "setup: epoch {epoch} is evicted"
+            );
+        }
+
+        assert_eq!(committees.first_slh_dsa_epoch(), Some(first_slh_dsa));
     }
 
     // Concurrent reads must not panic or deadlock while a writer drives

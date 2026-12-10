@@ -295,6 +295,14 @@ pub trait Membership<T: NodeType>: Debug + Send + Sync {
     /// rediscover that point one epoch at a time.
     fn highest_known_epoch(&self) -> Option<EpochNumber>;
 
+    /// The lowest epoch, from the first epoch on, whose stake table this
+    /// membership has held with SLH-DSA keys, in memory now or earlier, or found
+    /// in storage. `None` if it knows no such epoch.
+    ///
+    /// The switch from BLS to SLH-DSA has no way back, so every later epoch is
+    /// SLH-DSA too, also one whose stake table is not in memory.
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber>;
+
     /// Gets the validated block header and epoch number of the epoch root
     /// at the given block height.
     fn get_epoch_root(

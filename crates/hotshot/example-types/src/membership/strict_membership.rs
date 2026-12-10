@@ -220,6 +220,24 @@ where
         self.inner.read().epochs.iter().max().copied()
     }
 
+    /// Read from the registered epochs on each call, as `add_quorum_committee`
+    /// can change the tables of epochs that are already registered.
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        let inner = self.inner.read();
+        inner
+            .epochs
+            .iter()
+            .copied()
+            .filter(|epoch| {
+                inner
+                    .table
+                    .stake_table(**epoch)
+                    .first()
+                    .is_some_and(|entry| entry.signature_key.scheme() == SchemeId::SlhDsa)
+            })
+            .min()
+    }
+
     async fn add_epoch_root(
         &self,
         hdr: T::BlockHeader,
