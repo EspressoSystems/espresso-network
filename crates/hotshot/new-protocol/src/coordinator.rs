@@ -543,7 +543,10 @@ where
     pub async fn next_consensus_input(&mut self) -> Result<ConsensusInput<T>, CoordinatorError> {
         loop {
             select! {
-                message = self.network.receive() => match message {
+                // Messages bring payloads, which a full storage cannot take. The network stops
+                // reading from peers once their budgets are used up, and resumes when storage
+                // reports an output and has room again.
+                message = self.network.receive(), if !self.storage.is_full() => match message {
                     Ok(m) => {
                         if let Some(input) = self.on_network_message(m) {
                             return Ok(input)
@@ -1423,6 +1426,11 @@ where
     #[cfg(test)]
     pub(crate) fn network(&self) -> &Cliquenet<T> {
         &self.network
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     #[cfg(test)]
