@@ -12,6 +12,7 @@ members = [
     "crates/cliquenet",
     "crates/cliquenet-types",
     "crates/espresso/api",
+    "crates/espresso/catchup",
     "crates/espresso/deploy",
     "crates/espresso/dev-node",
     "crates/espresso/keyset",
@@ -65,6 +66,7 @@ default-members = [
     "crates/cliquenet",
     "crates/cliquenet-types",
     "crates/espresso/api",
+    "crates/espresso/catchup",
     "crates/espresso/deploy",
     "crates/espresso/keyset",
     "crates/espresso/node",
@@ -182,6 +184,7 @@ either = "1"
 erased-serde = "0.4"
 escargot = "0.5.10"
 espresso-api = { path = "crates/espresso/api" }
+espresso-catchup = { path = "crates/espresso/catchup" }
 espresso-contract-deployer = { path = "contracts/rust/deployer" }
 espresso-keyset = { path = "crates/espresso/keyset" }
 espresso-macros = { git = "https://github.com/EspressoSystems/espresso-macros.git", tag = "0.1.0" }
