@@ -2659,18 +2659,24 @@ name = "consensus-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bincode",
+ "bytes",
  "committable",
  "consensus-api",
  "consensus-store",
+ "futures",
  "hotshot-example-types",
  "hotshot-new-protocol",
  "hotshot-types",
  "serde",
+ "test-utils",
  "thiserror 2.0.18",
  "tokio",
+ "tonic",
  "tracing",
  "vbs",
+ "vid",
 ]
 
 [[package]]
