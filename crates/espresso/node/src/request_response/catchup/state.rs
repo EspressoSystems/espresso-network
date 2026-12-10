@@ -534,6 +534,15 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         }
 
         let cert2_height = last.height();
+        // Honest responders serve the decided leaves `height..=cert2_height` in order. Without this
+        // check one made-up leaf could name any cert2 height and cost a cert2 round trip.
+        ensure!(
+            leaf_chain
+                .iter()
+                .map(Leaf2::height)
+                .eq(height..=cert2_height),
+            "leaf chain is not the contiguous range starting at height {height}"
+        );
         // A chain can name a cert2 height that no peer holds yet. Bounding the wait keeps one such
         // answer from stalling the answers queued behind it.
         let cert2 = timeout(
