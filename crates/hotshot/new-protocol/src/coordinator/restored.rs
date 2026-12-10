@@ -1,4 +1,5 @@
 use committable::Committable;
+use consensus_api::discovery::SignedServiceRecord;
 use hotshot_types::{
     data::{Leaf2, QuorumProposalWrapper, VidCommitment2, ViewNumber},
     epoch::EpochLength,
@@ -59,6 +60,9 @@ pub struct Restored<T: NodeType> {
     /// Under a stored [`PayloadMode`](crate::consensus::PayloadMode) these are the payloads the
     /// node counts as reconstructed and stored after a restart.
     pub stored_payloads: Vec<(ViewNumber, VidCommitment2)>,
+
+    /// The validators' records of their API services, of the epochs records are kept for.
+    pub service_records: Vec<SignedServiceRecord<T>>,
 }
 
 impl<T: NodeType> Restored<T> {
@@ -92,6 +96,7 @@ impl<T: NodeType> Restored<T> {
             acted_view: initializer.last_actioned_view(),
             state_cert: initializer.state_cert().cloned(),
             stored_payloads: Vec::new(),
+            service_records: Vec::new(),
         }
     }
 

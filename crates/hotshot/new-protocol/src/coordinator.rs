@@ -11,9 +11,11 @@ use std::{
 
 use bon::{Builder, bon};
 use committable::{Commitment, Committable};
+use consensus_api::discovery::{ServiceRecord, SignedServiceRecord, signing_bytes};
 use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
+    constants::RECENT_STAKE_TABLES_LIMIT,
     data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, ViewChangeEvidence2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
@@ -25,7 +27,10 @@ use hotshot_types::{
     },
     simple_vote::{HasEpoch, QuorumVote2, TimeoutVote2},
     traits::{
-        BlockPayload, block_contents::BlockHeader, node_implementation::NodeType,
+        BlockPayload,
+        block_contents::BlockHeader,
+        election::{Membership, MembershipSnapshot},
+        node_implementation::NodeType,
         signature_key::StateSignatureKey,
     },
     upgrade_config::UpgradeConfig,
@@ -49,6 +54,7 @@ use crate::{
         restored::Restored,
         timer::Timer,
     },
+    discovery::ServiceBook,
     epoch::{EpochManager, EpochRootResult},
     fetch::{
         Fetcher, Retry,
@@ -152,6 +158,14 @@ pub struct Coordinator<T: NodeType, S> {
     fetcher: Fetcher<T>,
     #[builder(default = SourceFetcher::new(None))]
     source_fetcher: SourceFetcher<T>,
+    /// The validators' records of API services this node keeps.
+    #[builder(default = ServiceBook::new([]))]
+    service_book: ServiceBook<T>,
+    /// This node's record of its API service, without its epoch, if it has one to send.
+    service_record: Option<ServiceRecord>,
+    /// The latest epoch this node sent its record for, or dropped old records at.
+    #[builder(skip)]
+    service_record_epoch: Option<EpochNumber>,
     #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
     #[builder(skip)]
@@ -210,6 +224,9 @@ where
         /// What this node's votes wait for of the payloads they vote on.
         #[builder(default)]
         payload_mode: PayloadMode,
+        /// This node's record of its API service, which it signs for each epoch and sends to
+        /// every node. The record's epoch is ignored.
+        service_record: Option<ServiceRecord>,
     ) -> Self {
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
@@ -299,6 +316,7 @@ where
                 stored
             },
         };
+        let service_book = ServiceBook::new(restored.service_records);
         // Seed every persisted proposal before `seed_parent` so its authoritative anchor wins.
         consensus.seed_signed_proposals(restored.proposals);
         consensus.seed_proposals(restored.unservable);
@@ -444,6 +462,8 @@ where
             ))
             .storage(storage)
             .source_fetcher(SourceFetcher::new(payload_source))
+            .service_book(service_book)
+            .maybe_service_record(service_record)
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .maybe_metrics(coordinator_metrics)
@@ -1283,6 +1303,11 @@ where
                     self.send_transactions(resend, epoch)?;
                 }
 
+                if self.service_record_epoch.is_none_or(|sent| sent < epoch) {
+                    self.service_record_epoch = Some(epoch);
+                    self.on_new_service_epoch(view, epoch);
+                }
+
                 // Proactively fetch the DRB for the next epoch so
                 // late-starting nodes have it before they need it
                 let next_epoch = epoch + 1;
@@ -1368,6 +1393,16 @@ where
     #[cfg(test)]
     pub(crate) fn consensus_mut(&mut self) -> &mut Consensus<T> {
         &mut self.consensus
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service_records(&self, epoch: EpochNumber) -> Vec<&SignedServiceRecord<T>> {
+        self.service_book.records(epoch).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_service_record(&mut self, record: ServiceRecord) {
+        self.service_record = Some(record);
     }
 
     #[cfg(test)]
@@ -1908,6 +1943,10 @@ where
                 }
                 None
             },
+            MessageType::ServiceRecord(bytes) => {
+                self.on_service_record(&bytes, sender);
+                None
+            },
             MessageType::External(data) => {
                 debug!(%node, %sender, bytes = data.len(), "recv external message");
                 let _ = self.external_tx.send(OpaqueMessage {
@@ -1916,6 +1955,83 @@ where
                 });
                 None
             },
+        }
+    }
+
+    /// Keeps a validator's record of its API service if it is valid, of an epoch near this
+    /// node's, of a validator staked in that epoch, and newer than the one held.
+    ///
+    /// The signature is checked last, and the stake table is read from memory only, so a
+    /// record costs no signature check or stake-table catchup unless it is of a staked key.
+    fn on_service_record(&mut self, bytes: &[u8], sender: KeyPrefix) {
+        let node = self.node_id;
+        let decoded = SignedServiceRecord::<T>::decode(bytes).and_then(|record| {
+            ServiceRecord::decode(&record.record).map(|decoded| (record, decoded.epoch))
+        });
+        let (record, epoch) = match decoded {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                debug!(%node, %sender, %err, "undecodable service record");
+                return;
+            },
+        };
+        let staked = is_epoch_admissible(epoch, self.consensus.current_epoch())
+            && self
+                .membership_coordinator
+                .membership()
+                .snapshot(epoch)
+                .is_some_and(|members| members.has_stake(&record.signer));
+        if !staked {
+            debug!(%node, %sender, %epoch, "service record of an unstaked key");
+            return;
+        }
+        if let Err(err) = record.verify() {
+            debug!(%node, %sender, %epoch, %err, "invalid service record");
+            return;
+        }
+        if self.service_book.insert(epoch, record.clone()) {
+            debug!(%node, %sender, %epoch, "recv service record");
+            self.storage.append_service_record(&record);
+        }
+    }
+
+    /// Sends this node's record of its API service for `epoch`, which can bring validators
+    /// that do not have it yet, and forgets the records of epochs no longer kept.
+    fn on_new_service_epoch(&mut self, view: ViewNumber, epoch: EpochNumber) {
+        let node = self.node_id;
+        if let Some(template) = &self.service_record {
+            let record = ServiceRecord {
+                epoch,
+                ..template.clone()
+            };
+            let encoded = record.encode();
+            let signer = self.consensus.signer();
+            match signer.sign(Some(epoch), &signing_bytes(&encoded)) {
+                Ok(signature) => {
+                    let signed = SignedServiceRecord {
+                        record: encoded,
+                        signer: signer.id(Some(epoch)).clone(),
+                        signature,
+                    };
+                    if self.service_book.insert(epoch, signed.clone()) {
+                        self.storage.append_service_record(&signed);
+                    }
+                    let message = MessageType::ServiceRecord(signed.encode());
+                    if let Err(err) =
+                        self.broadcast_in(self.slot_for(view), message, "service record")
+                    {
+                        warn!(%node, %err, "failed to send the service record");
+                    }
+                },
+                Err(err) => error!(%node, %err, "failed to sign the service record"),
+            }
+        }
+        // The stake tables kept reach this far back, which a record's signature is checked
+        // against.
+        if let Some(oldest) = epoch.checked_sub(RECENT_STAKE_TABLES_LIMIT) {
+            let oldest = EpochNumber::new(oldest);
+            self.service_book.drop_before(oldest);
+            self.storage.drop_service_records(oldest);
         }
     }
 
