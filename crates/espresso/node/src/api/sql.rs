@@ -20,8 +20,9 @@ use espresso_types::{
 };
 use futures::future::Future;
 use hotshot_metrics::Metrics;
+use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    Resolvable,
+    QueryResult, Resolvable,
     availability::LeafId,
     data_source::{
         VersionedDataSource,
@@ -843,6 +844,163 @@ where
     }
 }
 
+/// The most bytes of leaves in one leaf chain response: one network message, less room for the
+/// message envelope.
+pub(crate) const LEAF_CHAIN_RESPONSE_BYTES: usize = MIN_MESSAGE_LIMIT.get() - 64 * 1024;
+
+/// The leaf chain for `height` in `storage`, cut to fit in `max_bytes` of bincode-encoded leaves.
+///
+/// For a new-protocol leaf this is the leaves from `height` up to the leaf the earliest
+/// `Certificate2` at or above `height` finalizes. When they do not fit, the run is cut and the
+/// finalizing leaf still ends it. The leaf at `height` and the finalizing leaf are always
+/// returned. A legacy leaf gets the 3-chain that decides it.
+pub(crate) async fn leaf_chain_within(
+    storage: &SqlStorage,
+    height: u64,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let mut tx = storage
+        .read()
+        .await
+        .context(format!("opening transaction to fetch leaf at {height}"))?;
+    let leaf = load_leaf(&mut tx, height)
+        .await
+        .context(format!("leaf {height} not available"))?;
+    if leaf.block_header().version() >= NEW_PROTOCOL_VERSION {
+        new_protocol_leaf_chain(&mut tx, leaf, max_bytes).await
+    } else {
+        legacy_leaf_chain(&mut tx, leaf).await
+    }
+}
+
+/// The leaves from `leaf` up to the leaf the earliest `Certificate2` at or above it finalizes,
+/// cut to fit in `max_bytes`. A cut run still ends with the finalizing leaf, so the requester
+/// learns where the chain ends and asks again from the first missing height.
+async fn new_protocol_leaf_chain<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    leaf: Leaf2,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let height = leaf.height();
+    let cert2: espresso_types::Certificate2<SeqTypes> =
+        tx.load_earliest_cert2(height).await?.context(format!(
+            "no cert2 available for new-protocol leaf at {height}"
+        ))?;
+    let final_height = cert2.data.block_number;
+    if final_height <= height {
+        return Ok(vec![leaf]);
+    }
+    let final_leaf = load_leaf(tx, final_height)
+        .await
+        .context(format!("finalizing leaf {final_height} not available"))?;
+
+    let mut leaf_size = encoded_size(&leaf)?;
+    let mut room = max_bytes
+        .saturating_sub(leaf_size)
+        .saturating_sub(encoded_size(&final_leaf)?);
+    let mut leaves = vec![leaf];
+    let mut next = height + 1;
+    'read: while next < final_height {
+        let end = next
+            .saturating_add(read_window(room, leaf_size))
+            .min(final_height);
+        let rows = tx
+            .get_leaf_range(next as usize..end as usize)
+            .await
+            .context(format!("loading leaves {next}..{end}"))?;
+        for row in rows {
+            let row = row.context(format!("loading leaves {next}..{end}"))?;
+            let leaf = row.leaf();
+            // A leaf this node lacks ends the run, and the requester asks for the rest from there.
+            if leaf.height() != next {
+                break 'read;
+            }
+            leaf_size = encoded_size(leaf)?;
+            let Some(left) = room.checked_sub(leaf_size) else {
+                break 'read;
+            };
+            room = left;
+            leaves.push(leaf.clone());
+            next += 1;
+        }
+        if next < end {
+            break;
+        }
+    }
+    leaves.push(final_leaf);
+    Ok(leaves)
+}
+
+/// The most heights read with one query while a leaf chain is built, so a chain of small leaves
+/// takes few queries.
+const LEAF_READ_WINDOW: u64 = 32;
+
+/// Heights to read next: [`LEAF_READ_WINDOW`] at most, and one more than `room` holds at
+/// `leaf_size`, the size of the last leaf read. A read of large leaves then stays close to what
+/// can still be sent, and a read is never empty.
+fn read_window(room: usize, leaf_size: usize) -> u64 {
+    let fit = u64::try_from(room / leaf_size.max(1)).unwrap_or(u64::MAX);
+    LEAF_READ_WINDOW.min(fit.saturating_add(1))
+}
+
+/// The 3-chain that decides the legacy `leaf`.
+async fn legacy_leaf_chain<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    leaf: Leaf2,
+) -> anyhow::Result<Vec<Leaf2>> {
+    let mut h = leaf.height() + 1;
+    let mut last_leaf = leaf;
+    let mut chain = vec![last_leaf.clone()];
+
+    loop {
+        let lqd = tx.get_leaf((h as usize).into()).await?;
+        let leaf = lqd.leaf();
+
+        if leaf.justify_qc().view_number() == last_leaf.view_number() {
+            chain.push(leaf.clone());
+        } else {
+            h += 1;
+            continue;
+        }
+
+        // just one away from deciding
+        if leaf.view_number() == last_leaf.view_number() + 1 {
+            last_leaf = leaf.clone();
+            h += 1;
+            break;
+        }
+        h += 1;
+        last_leaf = leaf.clone();
+    }
+
+    loop {
+        let lqd = tx.get_leaf((h as usize).into()).await?;
+        let leaf = lqd.leaf();
+        if leaf.justify_qc().view_number() == last_leaf.view_number() {
+            chain.push(leaf.clone());
+            break;
+        }
+        h += 1;
+    }
+
+    Ok(chain)
+}
+
+async fn load_leaf<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    height: u64,
+) -> QueryResult<Leaf2> {
+    let leaf = tx
+        .get_leaf(LeafId::<SeqTypes>::from(height as usize))
+        .await?;
+    Ok(leaf.leaf().clone())
+}
+
+/// The size of `leaf` in a request-response message, which encodes it with bincode.
+fn encoded_size(leaf: &Leaf2) -> anyhow::Result<usize> {
+    Ok(usize::try_from(bincode::serialized_size(leaf)?)?)
+}
+
 impl CatchupStorage for SqlStorage {
     async fn get_reward_accounts_v1(
         &self,
@@ -1045,72 +1203,7 @@ impl CatchupStorage for SqlStorage {
     }
 
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        let mut tx = self
-            .read()
-            .await
-            .context(format!("opening transaction to fetch leaf at {height}"))?;
-        let leaf: Leaf2 = tx
-            .get_leaf((height as usize).into())
-            .await
-            .context(format!("leaf {height} not available"))?
-            .leaf()
-            .clone();
-
-        // New protocol: cert2 alone proves finality. Return the leaf range up to the finalizing
-        // cert2's height.
-        if leaf.block_header().version() >= NEW_PROTOCOL_VERSION {
-            let cert2: espresso_types::Certificate2<SeqTypes> =
-                tx.load_earliest_cert2(height).await?.context(format!(
-                    "no cert2 available for new-protocol leaf at {height}"
-                ))?;
-            let cert2_height = cert2.data.block_number;
-            let mut leaves = vec![leaf];
-            if height < cert2_height {
-                let descendants = tx
-                    .get_leaf_range((height as usize + 1)..=cert2_height as usize)
-                    .await?;
-                leaves.extend(descendants.into_iter().flatten().map(|l| l.leaf().clone()));
-            }
-            return Ok(leaves);
-        }
-
-        // Legacy protocol: build a 3-chain that decides `height`.
-        let mut last_leaf = leaf;
-        let mut chain = vec![last_leaf.clone()];
-        let mut h = height + 1;
-
-        loop {
-            let lqd = tx.get_leaf((h as usize).into()).await?;
-            let leaf = lqd.leaf();
-
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-            } else {
-                h += 1;
-                continue;
-            }
-
-            // just one away from deciding
-            if leaf.view_number() == last_leaf.view_number() + 1 {
-                last_leaf = leaf.clone();
-                h += 1;
-                break;
-            }
-            h += 1;
-            last_leaf = leaf.clone();
-        }
-
-        loop {
-            let lqd = tx.get_leaf((h as usize).into()).await?;
-            let leaf = lqd.leaf();
-            if leaf.justify_qc().view_number() == last_leaf.view_number() {
-                chain.push(leaf.clone());
-                break;
-            }
-            h += 1;
-        }
-
-        Ok(chain)
+        leaf_chain_within(self, height, LEAF_CHAIN_RESPONSE_BYTES).await
     }
 
     async fn load_cert2(
@@ -2513,17 +2606,19 @@ pub(crate) mod impl_testable_data_source {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{marker::PhantomData, sync::Arc};
 
     use alloy::primitives::{Address, U256};
+    use committable::Committable;
     use espresso_types::{
         BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
-        FeeAccount, FeeAmount, FeeMerkleTree, NodeState,
+        FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
         v0::traits::StateCatchup,
         v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardMerkleTreeV2},
     };
     use hotshot_query_service::{
         QueryError,
+        availability::LeafQueryData,
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
@@ -2533,19 +2628,23 @@ mod tests {
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
     };
-    use hotshot_types::data::ViewNumber;
+    use hotshot_types::{data::ViewNumber, simple_vote::Vote2Data};
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
     use light_client::testing::{leaf_chain, leaf_chain_with_upgrade};
-    use versions::{DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, Upgrade};
+    use vbs::version::Version;
+    use versions::{
+        DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
+        Upgrade,
+    };
 
     use super::{
         super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
-        ArchiveStateGc, SeqTypes,
+        ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         impl_testable_data_source::tmp_options,
-        query_as,
+        leaf_chain_within, query_as,
     };
     use crate::{
         api::{RewardMerkleTreeDataSource, data_source::SequencerDataSource},
@@ -3395,5 +3494,408 @@ mod tests {
         .fetch_all(tx.as_mut())
         .await
         .unwrap()
+    }
+
+    /// The top height of the chain [`leaf_chain_storage`] builds.
+    const CHAIN_TOP: u64 = 10;
+
+    /// A cert2 finalizing `leaf`. The server does not check its signatures, so it has none.
+    fn cert2_finalizing(leaf: &LeafQueryData<SeqTypes>) -> espresso_types::Certificate2<SeqTypes> {
+        let data = Vote2Data {
+            leaf_commit: leaf.leaf().commit(),
+            epoch: leaf.qc().data.epoch.unwrap(),
+            block_number: leaf.leaf().height(),
+        };
+        espresso_types::Certificate2::new(
+            data.clone(),
+            data.commit(),
+            leaf.leaf().view_number(),
+            None,
+            PhantomData,
+        )
+    }
+
+    /// A chain of `version` leaves at heights `0..=CHAIN_TOP`, indexed by height, and storage
+    /// holding its leaves at the `stored` heights and a cert2 for its leaf at each `cert2s` height.
+    async fn leaf_chain_storage(
+        version: Version,
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(
+            Config::try_from(&tmp_options(&db)).unwrap(),
+            StorageConnectionType::Query,
+        )
+        .await
+        .unwrap();
+        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
+        let mut tx = storage.write().await.unwrap();
+        for height in stored {
+            tx.insert_leaf(&leaves[height as usize]).await.unwrap();
+        }
+        for &height in cert2s {
+            tx.insert_cert2(height, cert2_finalizing(&leaves[height as usize]))
+                .await
+                .unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let leaves = leaves.iter().map(|leaf| leaf.leaf().clone()).collect();
+        (db, storage, leaves)
+    }
+
+    /// Every height except `missing`, up to the top of the chain.
+    fn all_heights_but(missing: u64) -> impl Iterator<Item = u64> {
+        (0..=CHAIN_TOP).filter(move |&height| height != missing)
+    }
+
+    /// The size of `leaf` in a leaf chain response.
+    fn size(leaf: &Leaf2) -> usize {
+        bincode::serialized_size(leaf).unwrap() as usize
+    }
+
+    fn heights(leaves: &[Leaf2]) -> Vec<u64> {
+        leaves.iter().map(Leaf2::height).collect()
+    }
+
+    /// When the whole chain fits, it runs from the requested height to the leaf that the earliest
+    /// cert2 at or above that height finalizes.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_whole_chain() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8, 10]).await;
+
+        let chain = leaf_chain_within(&storage, 3, LEAF_CHAIN_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(heights(&chain), [3, 4, 5, 6, 7, 8]);
+        assert_eq!(chain, leaves[3..=8].to_vec());
+    }
+
+    /// A chain that does not fit keeps the longest run from the requested height whose leaves fit
+    /// along with the final leaf, which still ends it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_cut_at_byte_boundary() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8]).await;
+        let fits = size(&leaves[3]) + size(&leaves[4]) + size(&leaves[8]);
+
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(heights(&chain), [3, 4, 8]);
+        assert_eq!(
+            chain,
+            [leaves[3].clone(), leaves[4].clone(), leaves[8].clone()]
+        );
+
+        let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+        assert_eq!(heights(&chain), [3, 8]);
+        assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// The requested leaf and the final leaf are returned even when they alone do not fit.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_zero_bytes() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8]).await;
+
+        let chain = leaf_chain_within(&storage, 3, 0).await.unwrap();
+        assert_eq!(heights(&chain), [3, 8]);
+        assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// A request for the final leaf itself returns that leaf alone, whatever the byte limit.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_requested_leaf_is_final() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8]).await;
+
+        for max_bytes in [LEAF_CHAIN_RESPONSE_BYTES, 0] {
+            let chain = leaf_chain_within(&storage, 8, max_bytes).await.unwrap();
+            assert_eq!(chain, [leaves[8].clone()], "max_bytes {max_bytes}");
+        }
+    }
+
+    /// Without a cert2 at or above the requested height there is no chain to return.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_no_cert2() {
+        let (_db, storage, _) = leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[5]).await;
+
+        leaf_chain_within(&storage, 6, LEAF_CHAIN_RESPONSE_BYTES)
+            .await
+            .unwrap_err();
+    }
+
+    /// Without the requested leaf there is no chain to return.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_requested_leaf_missing() {
+        let (_db, storage, _) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, all_heights_but(3), &[8]).await;
+
+        leaf_chain_within(&storage, 3, LEAF_CHAIN_RESPONSE_BYTES)
+            .await
+            .unwrap_err();
+    }
+
+    /// Without the leaf the cert2 finalizes, nothing proves the requested leaf finalized.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_final_leaf_missing() {
+        let (_db, storage, _) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, all_heights_but(8), &[8]).await;
+
+        leaf_chain_within(&storage, 3, LEAF_CHAIN_RESPONSE_BYTES)
+            .await
+            .unwrap_err();
+    }
+
+    /// A leaf missing between the requested leaf and the final leaf ends the run, even when
+    /// everything else would fit.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_missing_middle_leaf_ends_run() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, all_heights_but(5), &[8]).await;
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        assert_eq!(heights(&chain), [3, 4, 8]);
+        assert_eq!(
+            chain,
+            [leaves[3].clone(), leaves[4].clone(), leaves[8].clone()]
+        );
+    }
+
+    /// Asking again from the first missing height of each cut response covers the whole chain,
+    /// each height once, and every response ends with the same final leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_parts_cover_chain() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[9]).await;
+        let max_bytes = size(&leaves[1]) + size(&leaves[2]) + size(&leaves[9]);
+
+        let mut covered = vec![];
+        let mut parts = 0;
+        let mut from = 1;
+        loop {
+            assert!(parts < 9, "too many parts; covered {covered:?}");
+            let part = leaf_chain_within(&storage, from, max_bytes).await.unwrap();
+            parts += 1;
+            assert_eq!(part.first().unwrap().height(), from, "{:?}", heights(&part));
+            assert_eq!(part.last().unwrap(), &leaves[9], "{:?}", heights(&part));
+
+            let (_, run) = part.split_last().unwrap();
+            covered.extend(heights(run));
+            let whole = heights(&part).windows(2).all(|w| w[1] == w[0] + 1);
+            if whole {
+                break;
+            }
+            from = run.last().unwrap().height() + 1;
+        }
+        covered.push(9);
+
+        assert_eq!(covered, (1..=9).collect::<Vec<_>>());
+        assert!(parts > 1, "the chain was not cut");
+    }
+
+    /// A legacy leaf still gets the 3-chain that decides it, and the byte limit does not cut it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_legacy_3_chain() {
+        let (_db, storage, leaves) = leaf_chain_storage(EPOCH_VERSION, 0..=CHAIN_TOP, &[]).await;
+
+        let chain = leaf_chain_within(&storage, 3, 0).await.unwrap();
+        assert_eq!(heights(&chain), [3, 4, 5]);
+        assert_eq!(chain, leaves[3..=5].to_vec());
+        assert_eq!(
+            chain,
+            CatchupStorage::get_leaf_chain(&storage, 3).await.unwrap()
+        );
+    }
+
+    /// A leaf chain served to a peer without the leaf the cert2 finalizes proves nothing, so the
+    /// catchup storage reports an error instead.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_get_leaf_chain_final_leaf_missing() {
+        let (_db, storage, _) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, all_heights_but(8), &[8]).await;
+
+        let result = CatchupStorage::get_leaf_chain(&storage, 3).await;
+        assert!(
+            result.is_err(),
+            "expected an error, got leaves {:?}",
+            result.map(|chain| heights(&chain))
+        );
+    }
+
+    /// The top height of the chain [`long_leaf_chain_storage`] builds: long enough that leaves
+    /// read many heights at a time take more than one read.
+    const LONG_CHAIN_TOP: u64 = 150;
+
+    /// Like [`leaf_chain_storage`] for new-protocol leaves, but the chain runs up to
+    /// [`LONG_CHAIN_TOP`].
+    async fn long_leaf_chain_storage(
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(
+            Config::try_from(&tmp_options(&db)).unwrap(),
+            StorageConnectionType::Query,
+        )
+        .await
+        .unwrap();
+        let leaves = leaf_chain(0..=LONG_CHAIN_TOP, NEW_PROTOCOL_VERSION).await;
+        let mut tx = storage.write().await.unwrap();
+        for height in stored {
+            tx.insert_leaf(&leaves[height as usize]).await.unwrap();
+        }
+        for &height in cert2s {
+            tx.insert_cert2(height, cert2_finalizing(&leaves[height as usize]))
+                .await
+                .unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let leaves = leaves.iter().map(|leaf| leaf.leaf().clone()).collect();
+        (db, storage, leaves)
+    }
+
+    /// The leaves at `run`, then the leaf at `final_height`.
+    fn run_then_final(
+        leaves: &[Leaf2],
+        run: std::ops::RangeInclusive<u64>,
+        final_height: u64,
+    ) -> Vec<Leaf2> {
+        let mut chain: Vec<_> = run.map(|height| leaves[height as usize].clone()).collect();
+        chain.push(leaves[final_height as usize].clone());
+        chain
+    }
+
+    /// A long chain that fits is returned whole, every leaf once and in order.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_reads_past_one_window() {
+        let (_db, storage, leaves) = long_leaf_chain_storage(0..=LONG_CHAIN_TOP, &[140]).await;
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        assert_eq!(heights(&chain), (3..=140).collect::<Vec<_>>());
+        assert_eq!(chain, leaves[3..=140].to_vec());
+    }
+
+    /// A leaf missing far above the requested height ends the run there, and the final leaf
+    /// still ends the chain.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_missing_leaf_in_a_later_window() {
+        let stored = (0..=LONG_CHAIN_TOP).filter(|&height| height != 100);
+        let (_db, storage, leaves) = long_leaf_chain_storage(stored, &[140]).await;
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        let expected = run_then_final(&leaves, 3..=99, 140);
+        assert_eq!(heights(&chain), heights(&expected));
+        assert_eq!(chain, expected);
+    }
+
+    /// A long chain is cut at the byte limit wherever that falls: far above the requested height,
+    /// and next to each height where a read of [`LEAF_READ_WINDOW`] heights can end.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_cut_in_a_later_window() {
+        let (_db, storage, leaves) = long_leaf_chain_storage(0..=LONG_CHAIN_TOP, &[140]).await;
+        // Reads start above the requested height 3, so the k-th read ends at 3 + k * window and
+        // the next one starts right after it. 90 is far inside a window.
+        let mut cuts: Vec<u64> = (1..)
+            .map(|k| 3 + k * LEAF_READ_WINDOW)
+            .take_while(|&end| end + 1 < 140)
+            .flat_map(|end| [end, end + 1])
+            .chain([90])
+            .collect();
+        cuts.sort();
+        cuts.dedup();
+
+        for last in cuts {
+            let expected = run_then_final(&leaves, 3..=last, 140);
+            let fits: usize = expected.iter().map(size).sum();
+
+            let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+            assert_eq!(heights(&chain), heights(&expected), "cut after {last}");
+            assert_eq!(chain, expected, "cut after {last}");
+
+            let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+            let expected = run_then_final(&leaves, 3..=last - 1, 140);
+            assert_eq!(
+                heights(&chain),
+                heights(&expected),
+                "one byte short of {last}"
+            );
+            assert_eq!(chain, expected, "one byte short of {last}");
+        }
+    }
+
+    /// With room for exactly the requested leaf and the final leaf, the chain is those two.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_room_for_requested_and_final_only() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[8]).await;
+
+        let fits = size(&leaves[3]) + size(&leaves[8]);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(heights(&chain), [3, 8]);
+        assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// A requested leaf larger than the leaves after it does not move the cut: the run keeps
+    /// every leaf that fits, wherever the byte limit falls.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_cut_after_a_larger_requested_leaf() {
+        let (_db, storage, _) = long_leaf_chain_storage([], &[]).await;
+        // The DRB result makes the requested leaf at 3 larger than the leaves after it.
+        let chain = light_client::testing::custom_leaf_chain(
+            Upgrade::trivial(NEW_PROTOCOL_VERSION),
+            0..=LONG_CHAIN_TOP,
+            |proposal| {
+                proposal.next_drb_result = (proposal.block_header.height() == 3).then_some([1; 32]);
+            },
+        )
+        .await;
+        let mut tx = storage.write().await.unwrap();
+        for leaf in &chain {
+            tx.insert_leaf(leaf).await.unwrap();
+        }
+        tx.insert_cert2(140, cert2_finalizing(&chain[140]))
+            .await
+            .unwrap();
+        Transaction::commit(tx).await.unwrap();
+        let leaves: Vec<Leaf2> = chain.iter().map(|leaf| leaf.leaf().clone()).collect();
+        assert!(
+            size(&leaves[3]) > size(&leaves[4]),
+            "the requested leaf is not larger"
+        );
+
+        for last in 4..140 {
+            let expected = run_then_final(&leaves, 3..=last, 140);
+            let fits: usize = expected.iter().map(size).sum();
+
+            let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+            assert_eq!(heights(&chain), heights(&expected), "cut after {last}");
+            assert_eq!(chain, expected, "cut after {last}");
+
+            let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+            let expected = run_then_final(&leaves, 3..=last - 1, 140);
+            assert_eq!(
+                heights(&chain),
+                heights(&expected),
+                "one byte short of {last}"
+            );
+            assert_eq!(chain, expected, "one byte short of {last}");
+        }
     }
 }

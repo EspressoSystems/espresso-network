@@ -2537,7 +2537,10 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
             get_with(catchup_leafchain, |op| {
                 op.summary("Catch up leaf chain").description(
                     "Fetch a leaf chain that decides the block at the given height, for catching \
-                     up the stake table.",
+                     up the stake table. A new-protocol chain whose leaves take more than one \
+                     request-response message (10 MiB of bincode, less 64 KiB) is cut: it still \
+                     ends with the finalizing leaf, after a gap, and the rest comes from asking \
+                     again at the first missing height.",
                 )
             }),
         )
