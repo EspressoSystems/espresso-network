@@ -2346,9 +2346,61 @@ mod test {
             );
         }
 
+        /// The fleet's genesis epoch height keeps a run in the genesis epochs; BLS runs take any.
+        #[rstest::rstest]
+        #[case::bls_short_epochs(SchemeId::Bls, Some(300))]
+        #[case::bls_no_epochs(SchemeId::Bls, None)]
+        #[case::slh_dsa_fleet_height(SchemeId::SlhDsa, Some(1_000_000))]
+        #[case::slh_dsa_longer(SchemeId::SlhDsa, Some(u64::MAX))]
+        fn check_bench_genesis_accepts(
+            #[case] scheme: SchemeId,
+            #[case] epoch_height: Option<u64>,
+        ) {
+            check_bench_genesis(scheme, epoch_height).unwrap();
+        }
+
+        /// Past the genesis epochs a stake table comes from L1, whose keys are BLS at the
+        /// fleet's version, so an SLH-DSA run with short epochs would fall back to BLS.
+        #[rstest::rstest]
+        #[case::short_epochs(Some(300))]
+        #[case::just_below(Some(999_999))]
+        #[case::no_epochs(None)]
+        fn check_bench_genesis_refuses_slh_dsa_with_short_epochs(
+            #[case] epoch_height: Option<u64>,
+        ) {
+            let checked = check_bench_genesis(SchemeId::SlhDsa, epoch_height);
+            assert!(checked.is_err(), "{epoch_height:?} was accepted");
+        }
+
+        #[test]
+        fn bench_env_value_reads_a_set_value() {
+            assert_eq!(
+                bench_env_value(Ok("1".to_string())).unwrap(),
+                Some("1".to_string())
+            );
+        }
+
+        #[test]
+        fn bench_env_value_reads_unset_as_none() {
+            assert_eq!(
+                bench_env_value(Err(std::env::VarError::NotPresent)).unwrap(),
+                None
+            );
+        }
+
+        /// A value that is not UTF-8 must not silently run a BLS benchmark.
+        #[test]
+        fn bench_env_value_refuses_a_value_that_is_not_utf8() {
+            use std::os::unix::ffi::OsStringExt;
+
+            let value = std::ffi::OsString::from_vec(vec![0xff]);
+            assert!(bench_env_value(Err(std::env::VarError::NotUnicode(value))).is_err());
+        }
+
         /// A network whose genesis stake table and DA committee are the nodes' SLH-DSA
-        /// registrations, as a benchmark fleet's are, signs with SLH-DSA from the first block. Its
-        /// epoch height keeps every block in the genesis epochs, as the fleet's does.
+        /// registrations, as a benchmark fleet's are, signs with SLH-DSA from the first block. It
+        /// runs the fleet's protocol version, and its epoch height keeps every block in the
+        /// genesis epochs, as the fleet's does.
         #[test_log::test(tokio::test(flavor = "multi_thread"))]
         async fn slh_dsa_genesis_network_decides_with_slh_dsa_certificates() {
             const LEAVES_TO_CHECK: usize = 5;
@@ -2363,7 +2415,11 @@ mod test {
                         .build(),
                 )
                 .build();
-            let network = TestNetwork::new(config, TEST_UPGRADE).await;
+            let network = TestNetwork::new(
+                config,
+                versions::Upgrade::trivial(versions::TIMEOUT_EPOCH_VERSION),
+            )
+            .await;
             let mut events = network.server.event_stream();
 
             let txn = Transaction::new(NamespaceId::from(1_u32), vec![1, 2, 3]);
