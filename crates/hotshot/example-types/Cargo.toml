@@ -8,6 +8,10 @@ license = "MIT"
 
 [features]
 default = []
+# SLH-DSA test keys (the `dual_key` module), through the `openssl` feature of
+# hotshot-types. Test builds turn it on; a binary that reaches this crate
+# through a `testing` feature does not.
+openssl = ["hotshot-types/openssl"]
 # NOTE this is used to activate the slow tests we don't wish to run in CI
 slow-tests = []
 
@@ -36,6 +40,8 @@ vbs = { workspace = true }
 versions = { workspace = true }
 
 [dev-dependencies]
+# Turns on `openssl` for this crate's own tests.
+hotshot-example-types = { path = ".", features = ["openssl"] }
 serde_json = { workspace = true }
 
 [lints]
