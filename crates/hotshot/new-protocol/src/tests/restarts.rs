@@ -10,13 +10,14 @@ use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     addr::NetAddr,
     consensus::ConsensusMetricsValue,
-    data::{EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment2, ViewNumber},
+    data::{EpochNumber, Leaf2, QuorumProposalWrapper, ViewNumber},
     event::HotShotAction,
     initializer::HotShotInitializer,
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
     signer::Signer,
+    simple_vote::LockView,
     traits::{
         signature_key::{SchemeId, SignatureKey},
         storage::Storage as _,
@@ -505,14 +506,7 @@ async fn restarted_node_serves_the_first_block_of_an_epoch_a_peer_accepts() {
     let node_key = node.connect_info().0;
     store_as_persisted(&node, &first.proposal).await;
 
-    let restarted = restart_at(
-        node,
-        node_index,
-        Some(boundary),
-        PayloadMode::Share,
-        Vec::new(),
-    )
-    .await;
+    let restarted = restart_at(node, node_index, Some(boundary), PayloadMode::Share, |_| {}).await;
     let served = restarted
         .consensus()
         .signed_proposals_for_fetch(&first.view_number);
@@ -559,7 +553,7 @@ async fn restarted_node_does_not_serve_the_first_block_of_an_epoch_without_its_c
         node_index,
         Some(before_boundary),
         PayloadMode::Share,
-        Vec::new(),
+        |_| {},
     )
     .await;
     let consensus = restarted.consensus();
@@ -596,8 +590,11 @@ async fn restarted_node_fetches_the_payloads_no_store_acknowledged() {
             store_as_persisted(&node, &view.proposal).await;
         }
 
-        let stored = vec![(acked.view_number, acked.vid_commitment())];
-        let mut restarted = restart_at(node, node_index, None, mode, stored).await;
+        let stored = (acked.view_number, acked.vid_commitment());
+        let mut restarted = restart_at(node, node_index, None, mode, |restored| {
+            restored.stored_payloads.push(stored)
+        })
+        .await;
         for (view, held) in [acked, unacked].into_iter().zip(held) {
             let consensus = restarted.consensus();
             assert_eq!(
@@ -621,6 +618,41 @@ async fn restarted_node_fetches_the_payloads_no_store_acknowledged() {
     }
 }
 
+/// Under `PayloadMode::StoredRecovering` a restarted node falls back from its latest lock to an
+/// earlier one if no store acknowledged the latest lock's payload; in the other modes it keeps it.
+#[tokio::test]
+async fn restarted_node_gives_up_a_lock_without_acknowledged_payload_if_recovering() {
+    let test_data = TestData::new(2).await;
+    let (earlier, latest) = (&test_data.views[0], &test_data.views[1]);
+    let node_index = 0;
+    let cases = [
+        (PayloadMode::Share, latest),
+        (PayloadMode::Stored, latest),
+        (PayloadMode::StoredRecovering, earlier),
+    ];
+    for (mode, locked) in cases {
+        let node = TestHarness::new(node_index).await;
+        for view in [earlier, latest] {
+            store_as_persisted(&node, &view.proposal).await;
+        }
+
+        let restarted = restart_at(node, node_index, None, mode, |restored| {
+            restored.earlier_locks.push(earlier.cert1.clone());
+            restored.locked_qc = Some(latest.cert1.clone());
+            restored
+                .stored_payloads
+                .push((earlier.view_number, earlier.vid_commitment()));
+        })
+        .await;
+
+        assert_eq!(
+            restarted.consensus().lock_view(),
+            Some(LockView::of(&locked.cert1)),
+            "{mode:?}"
+        );
+    }
+}
+
 /// Write `proposal` to `node`'s storage the way `Storage::append_proposal`
 /// does, without running the node up to its view.
 async fn store_as_persisted(
@@ -639,7 +671,7 @@ async fn store_as_persisted(
 
 /// [`restart_at`] genesis: `node` decided nothing.
 async fn restart(node: TestHarness, node_index: u64) -> MockCoordinator {
-    restart_at(node, node_index, None, PayloadMode::Share, Vec::new()).await
+    restart_at(node, node_index, None, PayloadMode::Share, |_| {}).await
 }
 
 /// The coordinator `node` restarts as: built by `Coordinator::maker`, as a
@@ -652,7 +684,7 @@ async fn restart_at(
     node_index: u64,
     anchor: Option<&TestView>,
     payload_mode: PayloadMode,
-    stored_payloads: Vec<(ViewNumber, VidCommitment2)>,
+    restore: impl FnOnce(&mut Restored<TestTypes>),
 ) -> MockCoordinator {
     let epoch_height = EPOCH_HEIGHT;
     let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
@@ -713,10 +745,9 @@ async fn restart_at(
     .unwrap();
 
     let signer = Signer::new(private_key.clone(), membership.clone());
-    let restored = Restored {
-        stored_payloads,
-        ..Restored::from_initializer(&initializer, &membership, None, None, anchor_cert2)
-    };
+    let mut restored =
+        Restored::from_initializer(&initializer, &membership, None, None, anchor_cert2);
+    restore(&mut restored);
     Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)

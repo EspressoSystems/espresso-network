@@ -30,6 +30,14 @@ pub struct Restored<T: NodeType> {
     /// The latest lock, which can be newer than the anchor's certificate.
     pub locked_qc: Option<Certificate1<T>>,
 
+    /// The locks persisted before [`Self::locked_qc`] and after the anchor's certificate,
+    /// earliest first.
+    ///
+    /// Under [`PayloadMode::StoredRecovering`](crate::consensus::PayloadMode::StoredRecovering)
+    /// a node falls back to the latest of them whose block's payload a store acknowledged, so
+    /// it must hold every such lock.
+    pub earlier_locks: Vec<Certificate1<T>>,
+
     /// The own certificate of the last block of an epoch, which a re-vote and the next epoch's
     /// first block name.
     pub boundary_qc: Option<Certificate1<T>>,
@@ -48,8 +56,8 @@ pub struct Restored<T: NodeType> {
 
     /// The payloads a store acknowledged holding, by the view and commitment of their block.
     ///
-    /// Under [`PayloadMode::Stored`](crate::consensus::PayloadMode::Stored) these are the
-    /// payloads the node counts as reconstructed and stored after a restart.
+    /// Under a stored [`PayloadMode`](crate::consensus::PayloadMode) these are the payloads the
+    /// node counts as reconstructed and stored after a restart.
     pub stored_payloads: Vec<(ViewNumber, VidCommitment2)>,
 }
 
@@ -77,6 +85,7 @@ impl<T: NodeType> Restored<T> {
             proposals,
             unservable: unservable.into_iter().map(|p| p.data).collect(),
             locked_qc,
+            earlier_locks: Vec::new(),
             boundary_qc,
             anchor_cert2,
             start_view: initializer.start_view(),

@@ -114,7 +114,7 @@ impl<T: NodeType> Consensus<T> {
                     (!barred && pending.block_view == view && !self.stored_vids.contains(&view))
                         .then_some(StorageOutput::Vid(view))
                 },
-                PayloadMode::Stored => {
+                PayloadMode::Stored | PayloadMode::StoredRecovering => {
                     let key = (pending.block_view, pending.block_commitment);
                     (!self.stored_payloads.contains(&key))
                         .then_some(StorageOutput::Payload(key.0, key.1))
