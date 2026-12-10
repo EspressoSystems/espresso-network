@@ -34,19 +34,22 @@ use tokio::time::timeout;
 use vbs::version::Version;
 
 use super::Writer;
-use crate::store::{ConsensusStore, Import};
+use crate::{
+    payloads::{Acks, PayloadQueue, commitment},
+    store::{ConsensusStore, Import},
+};
 
-type TestWriter = Writer<TestTypes, FlakyStore>;
+pub(crate) type TestWriter = Writer<TestTypes, FlakyStore>;
 
 /// A block of a test chain: its proposal, its leaf, and the `Certificate1` over it.
-struct Block {
-    proposal: Proposal<TestTypes>,
-    leaf: Leaf2<TestTypes>,
-    cert1: Certificate1<TestTypes>,
+pub(crate) struct Block {
+    pub(crate) proposal: Proposal<TestTypes>,
+    pub(crate) leaf: Leaf2<TestTypes>,
+    pub(crate) cert1: Certificate1<TestTypes>,
 }
 
 /// `n` blocks, each at the view and height after its parent's, the first at view and height 1.
-fn chain(n: u64) -> Vec<Block> {
+pub(crate) fn chain(n: u64) -> Vec<Block> {
     let mut justify = cert1(Commitment::from_raw([0; 32]), 0, 0);
     let mut blocks = Vec::new();
     for height in 1..=n {
@@ -118,7 +121,11 @@ fn signed(proposal: &Proposal<TestTypes>) -> SignedProposal<TestTypes, Proposal<
     }
 }
 
-fn service_record(index: u64, epoch: u64, sequence: u64) -> SignedServiceRecord<TestTypes> {
+pub(crate) fn service_record(
+    index: u64,
+    epoch: u64,
+    sequence: u64,
+) -> SignedServiceRecord<TestTypes> {
     let (public, private) = BLSPubKey::generated_from_seed_indexed([0; 32], index);
     let record = ServiceRecord {
         epoch: EpochNumber::new(epoch),
@@ -153,14 +160,23 @@ fn pending_state_cert_views(store: &ConsensusStore<TestTypes, FlakyStore>) -> Ve
 }
 
 /// A writer over an empty store that can be made to fail, with the store.
-fn writer() -> (TestWriter, ConsensusStore<TestTypes, FlakyStore>) {
+pub(crate) fn writer() -> (TestWriter, ConsensusStore<TestTypes, FlakyStore>) {
     let store = ConsensusStore::new(Arc::new(FlakyStore::default()));
     (restarted(&store), store)
 }
 
 /// A writer of `store` that starts from what `store` holds, as after a restart.
 fn restarted(store: &ConsensusStore<TestTypes, FlakyStore>) -> TestWriter {
-    Writer::new(store.clone(), &store.load().unwrap())
+    with_queue(store, PayloadQueue::new()).0
+}
+
+/// A writer of `store` offering payloads on `queue`, which it returns.
+fn with_queue(
+    store: &ConsensusStore<TestTypes, FlakyStore>,
+    (queue, acks): (PayloadQueue, Acks),
+) -> (TestWriter, PayloadQueue) {
+    let writer = Writer::new(store.clone(), &store.load().unwrap(), queue.clone(), acks);
+    (writer, queue)
 }
 
 /// The outputs of everything queued, once it is durable.
@@ -179,7 +195,7 @@ async fn durable(writer: &mut TestWriter, n: usize) -> Vec<StorageOutput<TestTyp
 /// Applies everything queued, by queueing a write that reports and waiting for it.
 ///
 /// The write raises the acted view far past every view the tests use.
-async fn settle(writer: &mut TestWriter) {
+pub(crate) async fn settle(writer: &mut TestWriter) {
     let view = ViewNumber::new(u64::MAX / 2);
     writer.record_action(view, ActionKind::Propose);
     loop {
@@ -751,9 +767,159 @@ async fn refuses_values_of_an_unknown_format() {
     assert!(store.load().is_err());
 }
 
+/// A payload goes to the stores through the queue, and a store's acknowledgement is persisted
+/// before it is reported. The queue is full until then, and garbage collection drops the
+/// acknowledgement.
+#[tokio::test]
+async fn persists_payload_acknowledgements() {
+    let (_, store) = writer();
+    let queue = PayloadQueue::with_capacity(1.try_into().unwrap());
+    let (mut writer, queue) = with_queue(&store, queue);
+    let mut subscription = queue.subscribe();
+    let view = ViewNumber::new(3);
+
+    writer.append_da(
+        view,
+        EpochNumber::new(1),
+        TestBlockPayload::genesis(),
+        TestMetadata {
+            num_transactions: 0,
+        },
+        VidCommitment::V2(commitment(3)),
+    );
+    let offer = timeout(Duration::from_secs(5), subscription.next())
+        .await
+        .unwrap();
+    assert_eq!((offer.view, offer.commitment), (view, commitment(3)));
+    assert!(writer.is_full());
+
+    queue.ack((view, commitment(3)));
+    assert_eq!(
+        durable(&mut writer, 1).await,
+        [StorageOutput::Payload(view, commitment(3))]
+    );
+    assert!(!writer.is_full());
+    assert_eq!(
+        store.load().unwrap().stored_payloads,
+        [(view, commitment(3))]
+    );
+
+    writer.gc(view + 1);
+    settle(&mut writer).await;
+    assert!(store.load().unwrap().stored_payloads.is_empty());
+}
+
+/// A store's acknowledgement of decide log entries deletes them in the writer's next batch, and
+/// returns once that batch is durable. A batch with decide log entries is announced.
+#[tokio::test]
+async fn deletes_acknowledged_decide_log_entries() {
+    let (mut writer, store) = writer();
+    let changes = store.decide_log_changes();
+    for block in chain(3) {
+        writer.append_decided(
+            std::slice::from_ref(&block.leaf),
+            &block.cert1,
+            None,
+            &[None],
+            &[None],
+        );
+    }
+    settle(&mut writer).await;
+    assert!(changes.has_changed().unwrap(), "the decides are announced");
+
+    let ack = tokio::spawn({
+        let store = store.clone();
+        async move { store.ack(std::slice::from_ref(&(1..3))).await }
+    });
+    while !ack.is_finished() {
+        let _ = timeout(Duration::from_millis(50), writer.next()).await;
+    }
+    ack.await.unwrap().unwrap();
+
+    let heights: Vec<_> = store
+        .decided_from(0, 10)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.leaf.height())
+        .collect();
+    assert_eq!(heights, [3]);
+}
+
+/// An acknowledgement of decide log entries fails without a writer, and once the writer has
+/// stopped: nothing is written after a failure.
+#[tokio::test]
+async fn refuses_decide_log_acknowledgements_without_a_working_writer() {
+    let store = ConsensusStore::<TestTypes, _>::new(Arc::new(FlakyStore::default()));
+    assert!(
+        store.ack(std::slice::from_ref(&(0..1))).await.is_err(),
+        "no writer"
+    );
+
+    let mut writer = restarted(&store);
+    store.store().fail(true);
+    writer.record_action(ViewNumber::new(1), ActionKind::Vote);
+    assert!(writer.next().await.is_err());
+    store.store().fail(false);
+    let ack = tokio::spawn({
+        let store = store.clone();
+        async move { store.ack(std::slice::from_ref(&(0..1))).await }
+    });
+    while !ack.is_finished() {
+        let _ = timeout(Duration::from_millis(50), writer.next()).await;
+    }
+    assert!(ack.await.unwrap().is_err(), "the writer has stopped");
+}
+
+/// A stopped writer fails acknowledgements at once, also while nothing polls it.
+#[tokio::test]
+async fn a_stopped_writer_fails_acknowledgements_without_being_polled() {
+    let (mut writer, store) = writer();
+    store.store().fail(true);
+    writer.record_action(ViewNumber::new(1), ActionKind::Vote);
+    assert!(writer.next().await.is_err());
+
+    let ack = timeout(
+        Duration::from_secs(5),
+        store.ack(std::slice::from_ref(&(0..1))),
+    )
+    .await
+    .expect("the acknowledgement does not wait");
+    assert!(ack.is_err());
+}
+
+/// A payload acknowledgement is reported only once its batch is durable.
+#[tokio::test]
+async fn reports_a_payload_acknowledgement_once_durable() {
+    let (_, store) = writer();
+    let (mut writer, queue) = with_queue(&store, PayloadQueue::new());
+    let view = ViewNumber::new(3);
+    writer.append_da(
+        view,
+        EpochNumber::new(1),
+        TestBlockPayload::genesis(),
+        TestMetadata {
+            num_transactions: 0,
+        },
+        VidCommitment::V2(commitment(3)),
+    );
+    store.store().stall(true);
+    queue.ack((view, commitment(3)));
+    assert!(
+        timeout(Duration::from_millis(200), writer.next())
+            .await
+            .is_err(),
+        "the batch with the acknowledgement stalls"
+    );
+    store.store().stall(false);
+    assert_eq!(
+        durable(&mut writer, 1).await,
+        [StorageOutput::Payload(view, commitment(3))]
+    );
+}
+
 /// A [`MemStore`] that fails every batch while told to, and counts the batches it applies.
 #[derive(Default)]
-struct FlakyStore {
+pub(crate) struct FlakyStore {
     inner: MemStore,
     failing: AtomicBool,
     stalling: AtomicBool,
@@ -777,7 +943,7 @@ impl FlakyStore {
 
 #[derive(Debug, thiserror::Error)]
 #[error("the store failed")]
-struct Failed;
+pub(crate) struct Failed;
 
 impl Store for FlakyStore {
     type Error = Failed;
@@ -823,7 +989,7 @@ impl<E> From<std::convert::Infallible> for Wrapped<E> {
     }
 }
 
-struct FlakySnapshot(MemSnapshot);
+pub(crate) struct FlakySnapshot(MemSnapshot);
 
 impl Snapshot for FlakySnapshot {
     type Error = Failed;

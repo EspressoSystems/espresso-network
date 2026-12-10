@@ -4,12 +4,18 @@
 //! thread, the next one fills, so that all writes made during one commit share the next commit
 //! and its fsync. Each write consensus waits on names the [`StorageOutput`] that reports it
 //! durable.
+//!
+//! Payloads go to the stores through a [`PayloadQueue`]. A store's acknowledgement is persisted
+//! in the next batch before consensus learns of it, so that a restarted node knows which
+//! payloads are stored. Writes from elsewhere, such as the stores' acknowledgements of the
+//! decide log, join the next batch too, so that the writer is the only one writing.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     mem,
 };
 
+use bytes::Bytes;
 use consensus_api::discovery::SignedServiceRecord;
 use consensus_store::{Batch, Store};
 use hotshot_new_protocol::{
@@ -25,14 +31,20 @@ use hotshot_types::{
         Certificate1, Certificate2, LightClientStateUpdateCertificateV2, UpgradeCertificate,
     },
     simple_vote::LockView,
-    traits::{BlockPayload, node_implementation::NodeType},
+    traits::{BlockPayload, EncodeBytes, node_implementation::NodeType},
     vid::avidm_gf2::AvidmGf2Common,
     vote::HasViewNumber,
 };
-use tokio::task::JoinHandle;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinError, JoinHandle},
+};
 use tracing::{error, info, warn};
 
-use crate::store::{self, Anchor, ConsensusStore, Decided, Loaded};
+use crate::{
+    payloads::{Acked, Acks, Offer, PayloadQueue},
+    store::{self, Anchor, ConsensusStore, Decided, ForeignWrite, Loaded},
+};
 
 /// How many heights the decide log holds at most, unless configured otherwise.
 ///
@@ -74,15 +86,16 @@ pub enum WriterError {
 /// The writer of a [`ConsensusStore`], which consensus writes through.
 ///
 /// It keeps what a node finds again after a restart: its proposals, locks, actions, the decided
-/// chain since the store last acknowledged it, and the validators' service records. It stores no
-/// VID shares, so it suits the payload modes in which votes wait for stored payloads only.
+/// chain since the store last acknowledged it, the payloads the stores acknowledged, and the
+/// validators' service records. It stores no VID shares, so it suits the payload modes in which
+/// votes wait for stored payloads only.
 pub struct Writer<T: NodeType, S> {
     store: ConsensusStore<T, S>,
 
     /// Writes not yet handed to the store.
     pending: Pending<T>,
 
-    /// The batch being applied, if any, with when it must be done.
+    /// The batch being applied, if any.
     applying: Option<JoinHandle<Applied<T>>>,
 
     /// The error [`ConsensusStorage::next`] reports next.
@@ -106,12 +119,29 @@ pub struct Writer<T: NodeType, S> {
 
     /// How many writes may wait for the batch being applied.
     max_pending: usize,
+
+    /// Where payloads go to the stores.
+    payloads: PayloadQueue,
+
+    /// The stores' acknowledgements of the payloads offered on `payloads`.
+    acks: Acks,
+
+    /// Writes from elsewhere, for the next batch.
+    foreign: mpsc::UnboundedReceiver<ForeignWrite>,
 }
 
 impl<T: NodeType, S: Store> Writer<T, S> {
-    /// The writer of `store`, which holds `loaded`. It never lowers the values that may only
-    /// rise, starting from those in `loaded`.
-    pub fn new(store: ConsensusStore<T, S>, loaded: &Loaded<T>) -> Self {
+    /// The writer of `store`, which holds `loaded`, offering payloads on `payloads`, whose
+    /// acknowledgements come on `acks`. It never lowers the values that may only rise, starting
+    /// from those in `loaded`, and from now on writes from elsewhere to `store` go through it.
+    pub fn new(
+        store: ConsensusStore<T, S>,
+        loaded: &Loaded<T>,
+        payloads: PayloadQueue,
+        acks: Acks,
+    ) -> Self {
+        let (writer, foreign) = mpsc::unbounded_channel();
+        store.attach_writer(writer);
         Self {
             store,
             pending: Pending::default(),
@@ -123,6 +153,9 @@ impl<T: NodeType, S: Store> Writer<T, S> {
             marks: Marks::of(loaded),
             decide_log_heights: DEFAULT_DECIDE_LOG_HEIGHTS,
             max_pending: DEFAULT_MAX_PENDING,
+            payloads,
+            acks,
+            foreign,
         }
     }
 
@@ -158,6 +191,9 @@ impl<T: NodeType, S: Store> Writer<T, S> {
         if !pending.writes() {
             // Nothing to write, and everything queued before is durable.
             self.durable.extend(pending.outputs);
+            for done in pending.foreign {
+                let _ = done.send(Ok(()));
+            }
             return;
         }
         let store = self.store.clone();
@@ -172,28 +208,70 @@ impl<T: NodeType, S: Store> Writer<T, S> {
         let Some(task) = self.applying.as_mut() else {
             return Ok(());
         };
-        let applied = match task.await {
+        let joined = task.await;
+        self.finished(joined)
+    }
+
+    /// Moves the outputs of the batch that was applied to `durable`, and reports its writes from
+    /// elsewhere.
+    fn finished(&mut self, joined: Result<Applied<T>, JoinError>) -> Result<(), WriterError> {
+        self.applying = None;
+        let applied = match joined {
             Ok(applied) => applied,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
             Err(_) => {
-                self.applying = None;
-                self.stopped = true;
+                self.stop();
                 return Err(WriterError::Cancelled);
             },
         };
-        self.applying = None;
         if let Err(err) = applied.result {
-            self.stopped = true;
+            self.stop();
+            for done in applied.foreign {
+                let _ = done.send(Err(anyhow::anyhow!("the consensus store failed: {err}")));
+            }
             return Err(err);
         }
         self.durable.extend(applied.outputs);
+        for done in applied.foreign {
+            let _ = done.send(Ok(()));
+        }
+        if applied.decides {
+            self.store.decide_log_written();
+        }
         Ok(())
+    }
+
+    /// Stops writing for good: drops what is queued, and fails the writes from elsewhere that are
+    /// queued or still to come, so that none of their callers waits for a write that never
+    /// happens.
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.foreign.close();
+        let refused = || Err(anyhow::anyhow!("the consensus store writer stopped"));
+        for done in mem::take(&mut self.pending).foreign {
+            let _ = done.send(refused());
+        }
+        while let Ok(write) = self.foreign.try_recv() {
+            let _ = write.done.send(refused());
+        }
+    }
+
+    /// Persists that a store acknowledged the payload `acked`, and reports it once durable.
+    fn payload_acked(&mut self, (view, commitment): Acked) {
+        let written = store::put_payload_ack(&mut self.pending.batch, view, &commitment);
+        self.queued(written, StorageOutput::Payload(view, commitment));
+    }
+
+    /// Adds a write from elsewhere to the next batch.
+    fn take_foreign(&mut self, write: ForeignWrite) {
+        self.pending.batch.append(write.batch);
+        self.pending.foreign.push(write.done);
     }
 
     /// Stops the writer, since consensus would wait forever for a write that cannot be encoded.
     fn fail(&mut self, err: anyhow::Error) {
         error!(err = format!("{err:#}"), "failed to encode a storage write");
-        self.stopped = true;
+        self.stop();
         self.fatal.get_or_insert(WriterError::Encoding(err));
     }
 
@@ -205,8 +283,9 @@ impl<T: NodeType, S: Store> Writer<T, S> {
         }
     }
 
-    /// Moves the anchor to the newest of `leaves`, which hold no payloads, unless a decide that fills a gap leaves it
-    /// behind the anchor, and drops the decide log entries the log no longer holds.
+    /// Moves the anchor to the newest of `leaves`, which hold no payloads, unless a decide that
+    /// fills a gap leaves it behind the anchor, and drops the decide log entries the log no
+    /// longer holds.
     fn advance_anchor(
         &mut self,
         leaves: &[Leaf2<T>],
@@ -247,15 +326,26 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
         // Votes wait for stored payloads instead.
     }
 
+    /// Offers the payload to the stores. [`StorageOutput::Payload`] reports one of them durable.
     fn append_da(
         &mut self,
-        _view_number: ViewNumber,
+        view: ViewNumber,
         _epoch: EpochNumber,
-        _block_payload: T::BlockPayload,
-        _metadata: <T::BlockPayload as BlockPayload<T>>::Metadata,
-        _vid_commit: VidCommitment,
+        block_payload: T::BlockPayload,
+        metadata: <T::BlockPayload as BlockPayload<T>>::Metadata,
+        vid_commit: VidCommitment,
     ) {
-        // Payloads are kept apart from the consensus store.
+        let VidCommitment::V2(commitment) = vid_commit else {
+            warn!(%view, "payload with a VID commitment before V2; not offered to the stores");
+            return;
+        };
+        self.payloads.offer(Offer {
+            view,
+            commitment,
+            ns_table: Bytes::from_owner(metadata.encode()),
+            // Shares the payload's buffer rather than copying it.
+            payload: Bytes::from_owner(block_payload.encode()),
+        });
     }
 
     fn append_boundary_qc2(&mut self, qc: Certificate1<T>) {
@@ -379,24 +469,32 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
             // which the coordinator makes after each of its steps.
             let queued = self.pending.len();
             if !self.stopped && queued > self.max_pending {
-                self.stopped = true;
+                self.stop();
                 error!(queued, "consensus store fell behind");
                 return Err(WriterError::Full(queued));
             }
             if !self.durable.is_empty() {
                 continue;
             }
-            if self.applying.is_none() {
-                // Only a new write, which needs `&mut self`, can bring more.
-                return std::future::pending().await;
+            let (applying, acks, foreign) = (&mut self.applying, &mut self.acks, &mut self.foreign);
+            let joined = async {
+                match applying {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                joined = joined => self.finished(joined)?,
+                Some(acked) = acks.recv() => self.payload_acked(acked),
+                Some(write) = foreign.recv() => self.take_foreign(write),
             }
-            self.finish().await?;
         }
     }
 
-    /// The writer keeps no payloads.
+    /// Whether the payload queue holds as many payloads as it may. An acknowledgement makes room,
+    /// and is reported as [`StorageOutput::Payload`].
     fn is_full(&self) -> bool {
-        false
+        self.payloads.is_full()
     }
 
     /// Deletes the stored proposals, locks and undecided state certificates of views before
@@ -476,6 +574,9 @@ struct Pending<T: NodeType> {
 
     /// The latest epoch before which service records are dropped, added like `gc_before`.
     drop_service_records_before: Option<EpochNumber>,
+
+    /// The writes from elsewhere in `batch`, to report once it is durable.
+    foreign: Vec<oneshot::Sender<anyhow::Result<()>>>,
 }
 
 impl<T: NodeType> Default for Pending<T> {
@@ -487,6 +588,7 @@ impl<T: NodeType> Default for Pending<T> {
             trim_before: None,
             gc_before: None,
             latest_lock: None,
+            foreign: Vec::new(),
             drop_service_records_before: None,
         }
     }
@@ -494,7 +596,7 @@ impl<T: NodeType> Default for Pending<T> {
 
 impl<T: NodeType> Pending<T> {
     fn is_empty(&self) -> bool {
-        self.outputs.is_empty() && !self.writes()
+        self.outputs.is_empty() && self.foreign.is_empty() && !self.writes()
     }
 
     /// Whether the batch changes the store.
@@ -513,6 +615,7 @@ impl<T: NodeType> Pending<T> {
     /// Adds the decide log entries, garbage collection and trimming to the batch and applies
     /// it. Blocks on the store.
     fn apply<S: Store>(mut self, store: &ConsensusStore<T, S>) -> Applied<T> {
+        let decides = !self.decided.is_empty();
         let result = self.complete(store).and_then(|()| {
             store
                 .store()
@@ -521,6 +624,8 @@ impl<T: NodeType> Pending<T> {
         });
         Applied {
             outputs: self.outputs,
+            foreign: self.foreign,
+            decides,
             result,
         }
     }
@@ -563,6 +668,11 @@ impl<T: NodeType> Pending<T> {
 
 struct Applied<T: NodeType> {
     outputs: Vec<StorageOutput<T>>,
+    foreign: Vec<oneshot::Sender<anyhow::Result<()>>>,
+
+    /// Whether the batch added decide log entries.
+    decides: bool,
+
     result: Result<(), WriterError>,
 }
 
@@ -619,4 +729,4 @@ impl<T: NodeType> Decide<T> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

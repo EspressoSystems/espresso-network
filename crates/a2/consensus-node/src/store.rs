@@ -9,6 +9,7 @@
 
 use std::{
     marker::PhantomData,
+    ops::Range,
     sync::{Arc, LazyLock},
 };
 
@@ -16,7 +17,7 @@ use anyhow::{Context, bail, ensure};
 use consensus_api::discovery::{ServiceRecord, SignedServiceRecord};
 use consensus_store::{Batch, Bytes, KeyRange, Snapshot, Store, Table, key};
 use hotshot_types::{
-    data::{EpochNumber, Leaf2, ViewNumber},
+    data::{EpochNumber, Leaf2, VidCommitment2, ViewNumber},
     message::Proposal as SignedProposal,
     new_protocol::Proposal,
     simple_certificate::{
@@ -27,6 +28,7 @@ use hotshot_types::{
     vid::avidm_gf2::AvidmGf2Common,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The first byte of every stored value: the version of its encoding.
 pub const FORMAT: u8 = 1;
@@ -50,6 +52,10 @@ static PENDING_STATE_CERTS: LazyLock<Table> = LazyLock::new(|| table("pending-st
 
 /// Epoch to the light client state certificate of its root, once decided.
 static STATE_CERTS: LazyLock<Table> = LazyLock::new(|| table("state-certs"));
+
+/// `(view, payload commitment)` of each payload a store acknowledged as durable, until garbage
+/// collection passes the view. A restarted node counts these payloads as stored.
+static PAYLOAD_ACKS: LazyLock<Table> = LazyLock::new(|| table("payload-acks"));
 
 /// `(epoch, validator key)` to the newest record of the validator's API service in the epoch,
 /// protobuf-encoded as it travels.
@@ -76,6 +82,7 @@ const IMPORTED: &[u8] = b"imported";
 /// Typed access to the consensus tables of a store.
 pub struct ConsensusStore<T, S> {
     store: Arc<S>,
+    shared: Arc<Shared>,
     _types: PhantomData<fn() -> T>,
 }
 
@@ -83,9 +90,27 @@ impl<T, S> Clone for ConsensusStore<T, S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            shared: self.shared.clone(),
             _types: PhantomData,
         }
     }
+}
+
+/// What the handles of a store share.
+struct Shared {
+    /// Changes after each batch that adds decide log entries.
+    decide_log: watch::Sender<u64>,
+
+    /// Where writes from outside the writer go, once the writer runs.
+    writer: watch::Sender<Option<mpsc::UnboundedSender<ForeignWrite>>>,
+}
+
+/// A write from outside the writer, which joins the writer's next batch.
+pub(crate) struct ForeignWrite {
+    pub(crate) batch: Batch,
+
+    /// Reports the batch durable, or why it is not.
+    pub(crate) done: oneshot::Sender<anyhow::Result<()>>,
 }
 
 /// One decided leaf, as the decide log holds it. Its payload is stored apart.
@@ -146,6 +171,9 @@ pub struct Loaded<T: NodeType> {
 
     /// The newest record of each validator's API service, per epoch.
     pub service_records: Vec<SignedServiceRecord<T>>,
+
+    /// The payloads a store acknowledged as durable since the last garbage collection, by view.
+    pub stored_payloads: Vec<(ViewNumber, VidCommitment2)>,
 }
 
 /// The state of the storage this store replaces, which the store takes over on its first open.
@@ -186,8 +214,13 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
     }
 
     pub fn new(store: Arc<S>) -> Self {
+        let shared = Shared {
+            decide_log: watch::channel(0).0,
+            writer: watch::channel(None).0,
+        };
         Self {
             store,
+            shared: Arc::new(shared),
             _types: PhantomData,
         }
     }
@@ -218,6 +251,11 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
             .context("lock")?;
         earlier_locks.sort_by_key(LockView::of);
         let locked_qc = earlier_locks.pop();
+        let stored_payloads = values(&snap, &PAYLOAD_ACKS, &KeyRange::all())?
+            .iter()
+            .map(|v| decode(v.as_ref()))
+            .collect::<anyhow::Result<_>>()
+            .context("payload acknowledgement")?;
         Ok(Loaded {
             proposals,
             locked_qc,
@@ -229,6 +267,7 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
             state_cert,
             anchor: get(&snap, ANCHOR)?,
             service_records,
+            stored_payloads,
         })
     }
 
@@ -256,6 +295,56 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
             },
             None => Ok(None),
         }
+    }
+
+    /// The protobuf-encoded records of the validators' API services for `epoch`, newest per
+    /// validator.
+    pub fn service_records(&self, epoch: EpochNumber) -> anyhow::Result<Vec<Bytes>> {
+        let snap = self.store.snapshot()?;
+        let range = KeyRange::between(
+            Bytes::copy_from_slice(&key::u64(*epoch)),
+            Bytes::copy_from_slice(&key::u64(*epoch + 1)),
+        );
+        values(&snap, &SERVICE_RECORDS, &range)?
+            .into_iter()
+            .map(|v| Ok(Bytes::copy_from_slice(unformatted(v.as_ref())?)))
+            .collect()
+    }
+
+    /// Changes after each batch that adds decide log entries.
+    pub fn decide_log_changes(&self) -> watch::Receiver<u64> {
+        self.shared.decide_log.subscribe()
+    }
+
+    /// Deletes the decide log entries of the heights in `ranges`, which a store has made
+    /// durable, in the writer's next batch.
+    ///
+    /// Fails without a writer, before it starts or once it is gone, and when the writer stops
+    /// before the batch is durable: after a failure, nothing is written any more.
+    pub async fn ack(&self, ranges: &[Range<u64>]) -> anyhow::Result<()> {
+        let mut batch = Batch::new();
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            batch.delete_range(
+                &DECIDE_LOG,
+                KeyRange::between(
+                    Bytes::copy_from_slice(&key::u64(range.start)),
+                    Bytes::copy_from_slice(&key::u64(range.end)),
+                ),
+            );
+        }
+        let writer = self
+            .shared
+            .writer
+            .borrow()
+            .clone()
+            .context("the consensus store has no writer")?;
+        let (done, durable) = oneshot::channel();
+        writer
+            .send(ForeignWrite { batch, done })
+            .map_err(|_| anyhow::anyhow!("the consensus store writer is gone"))?;
+        durable
+            .await
+            .context("the writer stopped before the write was durable")?
     }
 
     /// Whether [`Self::import`] has run on this store.
@@ -306,6 +395,16 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
 
     pub(crate) fn store(&self) -> &Arc<S> {
         &self.store
+    }
+
+    /// Makes `writer` the one through which writes from elsewhere go.
+    pub(crate) fn attach_writer(&self, writer: mpsc::UnboundedSender<ForeignWrite>) {
+        self.shared.writer.send_replace(Some(writer));
+    }
+
+    /// Reports that a batch added decide log entries.
+    pub(crate) fn decide_log_written(&self) {
+        self.shared.decide_log.send_modify(|n| *n += 1);
     }
 }
 
@@ -423,8 +522,22 @@ pub(crate) fn pending_state_cert<T: NodeType>(
         .transpose()
 }
 
-/// Deletes the proposals, locks and undecided state certificates of views before `view`, which
-/// is no later than the anchor's, but keeps the locks of the view of `latest_lock`.
+/// Records that a store acknowledged the payload with `commitment` of the block proposed in
+/// `view` as durable.
+pub(crate) fn put_payload_ack(
+    batch: &mut Batch,
+    view: ViewNumber,
+    commitment: &VidCommitment2,
+) -> anyhow::Result<()> {
+    let mut k = key::u64(*view).to_vec();
+    k.extend(bincode::serialize(commitment)?);
+    batch.put(&PAYLOAD_ACKS, k, encode(&(view, commitment))?);
+    Ok(())
+}
+
+/// Deletes the proposals, locks, payload acknowledgements and undecided state certificates of
+/// views before `view`, which is no later than the anchor's, but keeps the locks of the view of
+/// `latest_lock`.
 ///
 /// A state certificate still pending there belongs to an epoch root that was not decided, or
 /// that was decided before the certificate arrived.
@@ -432,6 +545,7 @@ pub(crate) fn collect_garbage(batch: &mut Batch, view: ViewNumber, latest_lock: 
     let before = |view: ViewNumber| KeyRange::before(Bytes::copy_from_slice(&key::u64(*view)));
     batch.delete_range(&PROPOSALS, before(view));
     batch.delete_range(&PENDING_STATE_CERTS, before(view));
+    batch.delete_range(&PAYLOAD_ACKS, before(view));
     let locks_before = latest_lock.map_or(view, |lock| view.min(lock.view));
     batch.delete_range(&LOCKS, before(locks_before));
 }
