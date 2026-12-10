@@ -8,14 +8,20 @@
 //! No block header can carry `SLH_DSA_VERSION` yet, so the committees are built from stored
 //! stake tables and configured tables, not from epoch root headers.
 
-use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use alloy::primitives::{Address, U256};
 use async_lock::Mutex as AsyncMutex;
 use async_trait::async_trait;
+use committable::Committable;
 use espresso_types::{
-    AuthenticatedValidatorMap, ChainConfig, EpochCommittees, Header, L1Client, PubKey,
-    RegisteredValidatorMap, SeqTypes, StakeTableHash, StakeTableState, ValidatorSet,
+    AuthenticatedValidatorMap, ChainConfig, EpochCommittees, Header, L1Client, NodeState, Payload,
+    PubKey, RegisteredValidatorMap, SeqTypes, StakeTableHash, StakeTableState, ValidatorSet,
     mock::MockStateCatchup,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0_3::{
@@ -35,9 +41,11 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     slh_dsa::SlhDsaPubKey,
     traits::{
+        block_contents::{BlockHeader, BlockPayload},
         election::Membership,
         signature_key::{SchemeId, SignatureKey, StateSignatureKey},
     },
+    utils::root_block_in_epoch,
     x25519,
 };
 use indexmap::IndexMap;
@@ -452,6 +460,66 @@ async fn reloaded_slh_dsa_table_names_member_without_bls_key_by_slh_dsa_key() {
         expected_entries(&table, SchemeId::SlhDsa)
     );
     assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+}
+
+/// `add_epoch_root` keeps the scheme of the table held for the epoch: a held SLH-DSA table stays
+/// named by SLH-DSA keys, though the root header is below `SLH_DSA_VERSION`.
+#[tokio::test]
+async fn added_root_keeps_the_scheme_of_a_held_slh_dsa_table() {
+    let table = stored_table([
+        validator(60, 3000),
+        validator(61, 1000),
+        validator(62, 2000),
+    ]);
+    let mut committees = committees_over(stored_with_reward_and_hash(
+        [(STORED_EPOCH, table.clone())],
+        SchemeId::SlhDsa,
+    ));
+
+    committees.reload_stake(20).await;
+    let coordinator = coordinator_for(committees);
+    add_root(&coordinator, STORED_EPOCH).await;
+    let membership = stake_table_of(coordinator, STORED_EPOCH);
+
+    assert_eq!(
+        entries(&membership),
+        expected_entries(&table, SchemeId::SlhDsa)
+    );
+    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+}
+
+/// `add_epoch_root` stores the table of the epoch below with that table's own scheme, not the
+/// scheme of the root header's version.
+#[tokio::test]
+async fn added_root_stores_the_previous_slh_dsa_table_with_its_scheme() {
+    let previous = stored_table([
+        validator(63, 3000),
+        validator(64, 1000),
+        validator(65, 2000),
+    ]);
+    let held = stored_table([
+        validator(66, 3000),
+        validator(67, 1000),
+        validator(68, 2000),
+    ]);
+    let epoch = STORED_EPOCH + 1;
+    let (mut committees, stores) = committees_recording(stored_with_reward_and_hash(
+        [(STORED_EPOCH, previous.clone()), (epoch, held)],
+        SchemeId::SlhDsa,
+    ));
+
+    committees.reload_stake(20).await;
+    add_root(&coordinator_for(committees), epoch).await;
+
+    let stored = tables_stored_for(&stores, STORED_EPOCH);
+    assert!(
+        !stored.is_empty(),
+        "the table of epoch {STORED_EPOCH} was not stored"
+    );
+    for (validators, scheme) in stored {
+        assert_eq!(scheme, SchemeId::SlhDsa);
+        assert_eq!(validators, previous);
+    }
 }
 
 #[tokio::test]
@@ -880,5 +948,177 @@ impl MembershipPersistence for StoredStakes {
         _limit: u64,
     ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         Ok(vec![])
+    }
+}
+
+/// The tables of `tables` stored with `scheme`, each with a block reward and a stake table hash,
+/// so `add_epoch_root` reads no stake table events from L1 and computes no block reward.
+fn stored_with_reward_and_hash(
+    tables: impl IntoIterator<Item = (EpochNumber, AuthenticatedValidatorMap)>,
+    scheme: SchemeId,
+) -> StoredStakes {
+    let reward = Some(RewardAmount::from(1000u64));
+    let hash = Some(StakeTableState::default().commit());
+    StoredStakes {
+        stakes: tables
+            .into_iter()
+            .map(|(epoch, validators)| (epoch, (validators, reward), hash, scheme))
+            .collect(),
+    }
+}
+
+/// The membership of [`committees_over`], over `stored`, and the tables it writes with
+/// `store_stake`.
+fn committees_recording(stored: StoredStakes) -> (EpochCommittees, Arc<Mutex<Vec<IndexedStake>>>) {
+    let stores = Arc::<Mutex<Vec<IndexedStake>>>::default();
+    let store = RecordingStakes {
+        stored,
+        stores: Arc::clone(&stores),
+    };
+    let fetcher = Fetcher::new(
+        Arc::new(MockStateCatchup::default()),
+        Arc::new(AsyncMutex::new(store)),
+        L1Client::new(vec!["http://localhost:3331".parse().unwrap()])
+            .expect("Failed to create L1 client"),
+        ChainConfig::default(),
+    );
+    let members = bls_peers(42, 4);
+    let committees = EpochCommittees::new(
+        members.clone(),
+        members,
+        None,
+        fetcher,
+        EPOCH_HEIGHT,
+        FIRST_EPOCH,
+    )
+    .expect("genesis without duplicate keys");
+    (committees, stores)
+}
+
+/// The validators and scheme of each table of `epoch` in `stores`, in write order.
+fn tables_stored_for(
+    stores: &Mutex<Vec<IndexedStake>>,
+    epoch: EpochNumber,
+) -> Vec<(AuthenticatedValidatorMap, SchemeId)> {
+    stores
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(stored, ..)| *stored == epoch)
+        .map(|(_, (validators, _), _, scheme)| (validators.clone(), *scheme))
+        .collect()
+}
+
+/// Runs `add_epoch_root` with the root header of `epoch`.
+async fn add_root(coordinator: &EpochMembershipCoordinator<SeqTypes>, epoch: EpochNumber) {
+    coordinator
+        .membership()
+        .add_epoch_root(root_header_of(epoch), coordinator)
+        .await
+        .unwrap_or_else(|err| panic!("add_epoch_root for epoch {epoch} failed: {err}"));
+}
+
+/// The epoch root header that defines the stake table of `epoch`. It decides no stake table hash,
+/// and its version is the newest one a test can build, below `SLH_DSA_VERSION`.
+fn root_header_of(epoch: EpochNumber) -> Header {
+    let instance = NodeState::mock_v2().with_genesis_version(MAX_SUPPORTED_VERSION);
+    let (payload, metadata) = Payload::empty();
+    let mut header = Header::genesis(&instance, payload, &metadata, MAX_SUPPORTED_VERSION);
+    *header.height_mut() = root_block_in_epoch(*epoch - 2, EPOCH_HEIGHT);
+    header
+}
+
+/// Persistence that serves `stored` and records each table that `store_stake` writes in `stores`.
+/// Every other write is dropped.
+struct RecordingStakes {
+    stored: StoredStakes,
+    stores: Arc<Mutex<Vec<IndexedStake>>>,
+}
+
+#[async_trait]
+impl MembershipPersistence for RecordingStakes {
+    async fn load_stake(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTuple>> {
+        self.stored.load_stake(epoch).await
+    }
+
+    async fn load_latest_stake(&self, limit: u64) -> anyhow::Result<Option<Vec<IndexedStake>>> {
+        self.stored.load_latest_stake(limit).await
+    }
+
+    async fn stored_stake_epochs(&self) -> anyhow::Result<BTreeSet<EpochNumber>> {
+        self.stored.stored_stake_epochs().await
+    }
+
+    async fn load_drb_result(&self, epoch: EpochNumber) -> anyhow::Result<Option<DrbResult>> {
+        self.stored.load_drb_result(epoch).await
+    }
+
+    async fn load_epoch_root(&self, epoch: EpochNumber) -> anyhow::Result<Option<Header>> {
+        self.stored.load_epoch_root(epoch).await
+    }
+
+    async fn store_epoch_root(
+        &self,
+        epoch: EpochNumber,
+        block_header: Header,
+    ) -> anyhow::Result<()> {
+        self.stored.store_epoch_root(epoch, block_header).await
+    }
+
+    async fn store_stake(
+        &self,
+        epoch: EpochNumber,
+        stake: AuthenticatedValidatorMap,
+        block_reward: Option<RewardAmount>,
+        stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
+    ) -> anyhow::Result<()> {
+        self.stores
+            .lock()
+            .unwrap()
+            .push((epoch, (stake, block_reward), stake_table_hash, scheme));
+        Ok(())
+    }
+
+    async fn store_events(
+        &self,
+        l1_finalized: u64,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        self.stored.store_events(l1_finalized, events).await
+    }
+
+    async fn load_events(
+        &self,
+        from_l1_block: u64,
+        l1_finalized: u64,
+    ) -> anyhow::Result<(
+        Option<EventsPersistenceRead>,
+        Vec<(EventKey, StakeTableEvent)>,
+    )> {
+        self.stored.load_events(from_l1_block, l1_finalized).await
+    }
+
+    async fn delete_stake_tables(&self) -> anyhow::Result<()> {
+        self.stored.delete_stake_tables().await
+    }
+
+    async fn store_all_validators(
+        &self,
+        epoch: EpochNumber,
+        all_validators: IndexMap<Address, RegisteredValidator<BLSPubKey>>,
+    ) -> anyhow::Result<()> {
+        self.stored
+            .store_all_validators(epoch, all_validators)
+            .await
+    }
+
+    async fn load_all_validators(
+        &self,
+        epoch: EpochNumber,
+        offset: u64,
+        limit: u64,
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
+        self.stored.load_all_validators(epoch, offset, limit).await
     }
 }
