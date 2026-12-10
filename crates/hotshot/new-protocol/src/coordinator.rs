@@ -77,25 +77,6 @@ use crate::{
     vote::{EpochRootTally, SimpleTally, TimeoutTally, UpgradeTally, VoteCollector},
 };
 
-/// Views to retain in the VID reconstructor behind the decided view
-///
-/// A decide can land while an earlier view's payload is still being
-/// reconstructed, and GC at the decided view would abort that task.
-/// A decide proves a quorum reconstructed the payload
-/// so it can be fetched later assuming the quorum includes at
-/// least one query node serving catchup.
-/// The margin gives in flight reconstruction tasks time to finish, which is
-/// cheaper than fetching the payload through catchup.
-///
-/// Proposals are retained with the same margin: when a reconstruction
-/// finishes, `BlockPayloadReconstructed` is only emitted if the proposal
-/// (the block header) for that view is still available.
-pub(crate) const VID_RECONSTRUCT_GC_MARGIN: u64 = 5;
-
-/// Views to retain in storage GC behind the decided view, so in-flight
-/// storage writes for recent views aren't aborted before they persist.
-const STORAGE_GC_MARGIN: u64 = 5;
-
 /// Messages naming an epoch further ahead than this are dropped at intake. We
 /// could not verify them anyway: an epoch's stake table only materializes by
 /// walking the DRB chain, so parking such a message and driving catchup for an
@@ -2359,12 +2340,15 @@ where
                 self.pending_proposal_fetches.gc(view);
                 self.requested_missing_proposals
                     .retain(|key, _| key.view > view);
-                self.fetcher.gc(view);
                 self.state_manager.gc(view);
-                self.storage
-                    .gc(view.saturating_sub(STORAGE_GC_MARGIN).into());
-                self.vid_reconstructor
-                    .gc(view.saturating_sub(VID_RECONSTRUCT_GC_MARGIN).into());
+                // A vote2 is owed down to the decide floor, also behind the
+                // decided view, so what it can still wait on is kept as long:
+                // its storage writes, and the shares or the fetch its payload
+                // comes from. `Consensus::gc` keeps the proposal such a payload
+                // is announced with as long.
+                self.storage.gc(decide_floor);
+                self.vid_reconstructor.gc(decide_floor);
+                self.fetcher.gc(decide_floor);
                 let vc = VidCommitment2::default();
                 self.da_payloads = self.da_payloads.split_off(&(view, vc));
                 self.built_dispersals =

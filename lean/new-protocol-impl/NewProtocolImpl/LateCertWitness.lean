@@ -1731,16 +1731,13 @@ theorem votes2R (k : PubKey) (hl : lag k 0 = 0) : ∃ j, j ≤ 9
         have := eAt_first (n := 10) (by omega)
         show eAt 10 ≤ 0 + 1
         omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_,
-      by show (0 : Nat) < 2; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by show (0 : Nat) < 2; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', rfl, -, -⟩ := sent_vote2 hv hjv
     have h1 : cv u' = 2 := view_inj hvv
     obtain rfl : u' = 0 := by have := cv_facts u'; omega
     exact hneg ⟨j, by omega, hjv⟩
-  · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
-    have := at0_facts 10 12 x
-    omega
   · rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · exact not_timedOut ht (fun h => absurd h (by show ¬ (2 : Nat) ≤ 1; omega)) (fun _ => by omega)
     · rcases received_tc htc with ⟨rfl, -⟩ | ⟨rfl, h14⟩
@@ -1766,20 +1763,14 @@ theorem votes2 (k : PubKey) (u : Nat) (hu : 1 ≤ u) (hl : lag k u = 0) : ∃ j,
         show eAt (8 * u + 5 + 7) ≤ u + 1
         have := eAt_later u 5 hu (by omega)
         omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, ?_,
-      by rw [cert_view]; show 0 < bv u; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, ?_,
+      Kit.afterFloor_of (by rw [cert_view]; show 0 < bv u; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', rfl, -, -⟩ := sent_vote2 hv hjv
     rw [cert_view] at hvv
     have h1 : cv u' = bv u := view_inj hvv
     obtain rfl : u' = u := by have := cv_facts u'; omega
     exact hneg ⟨j, by omega, hjv⟩
-  · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
-    rw [cert_view] at hv2
-    have h1 : cv x = bv u := view_inj hv2
-    obtain rfl : x = u := by have := cv_facts x; omega
-    have := at0_facts 10 12 x
-    omega
   · rw [cert_view]
     rintro (ht | ⟨tc, htc, hle⟩ | ht)
     · refine not_timedOut ht (fun h => ?_) (fun h => ?_)
@@ -2218,10 +2209,35 @@ theorem sync : Synchrony (net hv) 33 4 33 where
       rw [(at0_facts _ _ _).2 (by omega)] at hx
       exact by_recv hv (n := j) (8 * (x + 1) + 12) (fun i hi => hc i (by rw [(at0_facts _ _ _).2 (by omega)]; omega))
         (by omega) (by omega) (by omega) (by omega)
-  cert2Spread c k hk n hc k' hk' _ := by
-    simp only [net_time hv]
-    obtain ⟨x, rfl, hx⟩ := hasCert2 hc
-    exact by_same hv _ (fun m hm => hasCert2_of x hm) (Or.inl hx)
+  vote2BeforeFloor c k hk n hfresh hmem _ hlock _ := by
+    rw [restrict_all (Kit.steady_of_uniform (fun _ _ _ h => h) hk)] at hlock ⊢
+    have hpos : cfg.anchorCert.view + 1 < c.view :=
+      hfresh k hk 0 (fun i hi => absurd hi (Nat.not_lt_zero _)) _ (Or.inl ⟨_, Or.inl rfl, rfl⟩)
+    rcases lockable_iff.mp hlock with rfl | ⟨rfl, hl, -⟩ | ⟨u, rfl, -⟩
+    · exact absurd hpos (by decide)
+    · refine Kit.beforeFloor_of (by show (0 : Nat) < 2; omega) fun c2 hc2 hle => ?_
+      obtain ⟨x', rfl, hx'⟩ := hasCert2 hc2
+      obtain ⟨j, hj, hjv⟩ := votes2R hv k hl
+      have hle : 2 + 20 ≤ cv x' := hle
+      have := at0_facts 10 12 x'
+      have := cv_facts x'
+      exact ⟨_, sent_iff.mpr ⟨j, by omega, hjv⟩, rfl, rfl⟩
+    · -- The first block is at view one, which every node is in from the start.
+      have hu : 1 ≤ u := by
+        rcases u with _ | u
+        · exact absurd hpos (by decide)
+        · omega
+      rw [cert_epoch] at hmem
+      refine Kit.beforeFloor_of (by rw [cert_view]; show 0 < bv u; have := bv_facts u; omega)
+        fun c2 hc2 hle => ?_
+      obtain ⟨x', rfl, hx'⟩ := hasCert2 hc2
+      obtain ⟨j, hj, hjv⟩ := votes2 hv k u hu (lag_member hmem)
+      have hle : bv u + 20 ≤ cv x' := by rw [cert_view] at hle; exact hle
+      have := at0_facts 10 12 x'
+      have := cv_facts x'
+      have hcv := (cv_facts u).2 hu
+      have hbv := (bv_facts u).2 hu
+      exact ⟨_, sent_iff.mpr ⟨j, by omega, hjv⟩, rfl, by rw [cert_view, hcv, hbv]⟩
   certSpread c k hk n hc k' hk' _ := by
     simp only [net_time hv]
     rcases hasCert1 hc with rfl | ⟨rfl, h9⟩ | ⟨x, rfl, hx⟩

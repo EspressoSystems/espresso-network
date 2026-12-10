@@ -851,17 +851,13 @@ theorem votes2 (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ 8 * u + 
   refine Classical.byContradiction fun hneg => settled k (8 * u + 4) (.vote2 (certOf (blk u)))
     ⟨⟨blk u, hasCert1_of u (by omega), hasProposal_of u (by omega), ⟨Nat.le_refl _, rfl⟩,
       payload_of u hl (by omega)⟩, notBehind (by rw [cert_epoch]; have := eAt_facts u 5 (by omega); show eAt (8 * u + 5) ≤ u + 1; omega),
-      fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_, not_pastView,
-      by rw [cert_view]; show 0 < u + 1; omega, Kit.decidedBefore_of fun c2 hc2 => ?_⟩
+      fun vote hs _ hvv => ?_, not_pastView,
+      Kit.afterFloor_of (by rw [cert_view]; show 0 < u + 1; omega) fun c2 hc2 => ?_⟩
   · obtain ⟨j, hj, hjv⟩ := sent_iff.mp hs
     obtain ⟨u', rfl, -⟩ := sent_vote2 hv hjv
     rw [cert_view] at hvv
     obtain rfl : u' = u := by have := view_inj hvv; omega
     exact hneg ⟨j, by omega, hjv⟩
-  · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
-    rw [cert_view] at hv2
-    have : x + 1 = u + 1 := view_inj hv2
-    omega
   · obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
     rw [cert_view]
     show x + 1 < u + 1
@@ -1070,11 +1066,18 @@ theorem sync : Synchrony (net hv) 0 4 33 where
     have hmax := Nat.le_max_left t 0
     exact by_at hv (m := 8 * x + 6) (fun _ => by omega)
       (recv_at (k := k) x 5 (by omega) (by omega))
-  cert2Spread c k hk n hc k' hk' _ := by
-    simp only [net_time hv]
-    obtain ⟨x, rfl, hx⟩ := hasCert2 hc
-    have hmax := Nat.le_max_left n 0
-    exact by_at hv (m := n + 1) (fun _ => by simp only [Nat.add_sub_cancel]; omega) (hasCert2_of x hx)
+  vote2BeforeFloor c k hk n hfresh hmem _ hlock _ := by
+    rw [restrict_all (Kit.steady_of_uniform (fun _ _ _ h => h) hk)] at hlock ⊢
+    have hpos : cfg.anchorCert.view + 1 < c.view :=
+      hfresh k hk 0 (fun i hi => absurd hi (Nat.not_lt_zero _)) _ (Or.inl ⟨_, Or.inl rfl, rfl⟩)
+    rcases lockable_iff.mp hlock with rfl | ⟨x, rfl, -⟩
+    · exact absurd hpos (by decide)
+    rw [cert_epoch] at hmem
+    refine Kit.beforeFloor_of (by rw [cert_view]; show 0 < x + 1; omega) fun c2 hc2 hle => ?_
+    obtain ⟨x', rfl, hx'⟩ := hasCert2 hc2
+    obtain ⟨j, hj, hjv⟩ := votes2 hv k x (lag_member hmem)
+    have hle : x + 1 + 20 ≤ x' + 1 := by rw [cert_view] at hle; exact hle
+    exact ⟨_, sent_iff.mpr ⟨j, by omega, hjv⟩, rfl, (cert_view x).symm⟩
   certSpread c k hk n hc k' hk' _ := by
     simp only [net_time hv]
     have hmax := Nat.le_max_left n 0

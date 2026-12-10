@@ -98,7 +98,7 @@ run_meta (checkFields `NewProtocol.OwedVote1Again
    `inView])
 
 run_meta (checkFields `NewProtocol.OwedVote2
-  [`holds, `current, `notVoted, `notCommitted, `notPast, `afterAnchor, `notDecidedPast])
+  [`holds, `current, `notVoted, `notPast, `afterFloor])
 
 run_meta (checkFields `NewProtocol.OwedDecide [`holds])
 
@@ -117,7 +117,7 @@ run_meta (checkFields `NewProtocol.TimedNetwork
 
 /-! What is assumed of timing and delivery after GST. -/
 run_meta (checkFields `NewProtocol.Synchrony
-  [`proposal, `revote, `cert1, `cert2, `cert2Spread, `certSpread, `lockSpread, `blockSpread,
+  [`proposal, `revote, `cert1, `cert2, `vote2BeforeFloor, `certSpread, `lockSpread, `blockSpread,
    `timeoutCert, `timeoutOneHonest, `timeoutCertForward, `timeoutCatchUp, `timeoutLockSpread, `epochChange,
    `proposalValid, `validatedSound, `validated, `header, `timeUnbounded, `timerNotEarly,
    `timerFires])

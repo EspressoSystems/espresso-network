@@ -200,11 +200,11 @@ impl<T: NodeType> Fetcher<T> {
         }
     }
 
-    /// Drop the fetches for views before `view`, that of a block just decided.
+    /// Drop the fetches for views before `view`, the decide floor.
     ///
-    /// The decided block's own fetch stays: the payload of the newest decided
-    /// block is still needed to vote on its children, and a decide can follow
-    /// the request at once.
+    /// A fetch for a block decided meanwhile stays: its payload is still
+    /// needed to vote on the children of the newest decided block, and for the
+    /// vote2 owed at any view after the floor.
     pub fn gc(&mut self, view: ViewNumber) {
         self.requested.retain(|(v, _), _| *v >= view);
     }
