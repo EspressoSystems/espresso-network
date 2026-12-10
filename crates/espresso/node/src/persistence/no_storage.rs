@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::bail;
 use async_trait::async_trait;
 use espresso_types::{
-    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, PubKey, RegisteredValidatorMap,
+    AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, RegisteredValidatorMap,
     StakeTableHash,
     traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
     v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{EventKey, IndexedStake, RegisteredValidator, RewardAmount, StakeTableEvent},
 };
+use hotshot_metrics::Metrics;
 use hotshot_types::{
     data::{DaProposal2, EpochNumber, QuorumProposalWrapper, VidCommitment, VidDisperseShare},
     drb::{DrbInput, DrbResult},
@@ -17,11 +18,11 @@ use hotshot_types::{
     initializer::InitializerEpochInfo,
     message::Proposal,
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         Certificate2, CertificatePair, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
-    traits::metrics::Metrics,
 };
 
 use crate::{SeqTypes, ViewNumber};
@@ -293,7 +294,7 @@ impl MembershipPersistence for NoStorage {
         _epoch: EpochNumber,
         _offset: u64,
         _limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         Ok(Default::default())
     }
 }

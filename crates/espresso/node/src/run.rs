@@ -3,7 +3,7 @@ use anyhow::Context;
 use espresso_telemetry as telemetry;
 use espresso_types::{traits::NullEventConsumer, v0::traits::SequencerPersistence};
 use futures::future::FutureExt;
-use hotshot_types::traits::metrics::NoMetrics;
+use hotshot_metrics::NoMetrics;
 use process_metrics::log_cpu_probe;
 use url::Url;
 
@@ -524,7 +524,11 @@ mod test {
         let opt = Options::parse_from([
             "sequencer",
             "--private-staking-key",
-            &priv_key.to_tagged_base64().expect("valid key").to_string(),
+            &priv_key
+                .bls()
+                .to_tagged_base64()
+                .expect("valid key")
+                .to_string(),
             "--private-state-key",
             &state_key
                 .sign_key_ref()

@@ -12,7 +12,11 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, TimeoutEvidence},
     simple_vote::{HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData2, Vote2Data},
-    traits::{ValidatedState, block_contents::BlockHeader, signature_key::SignatureKey},
+    traits::{
+        ValidatedState,
+        block_contents::BlockHeader,
+        signature_key::{SchemeId, SignatureKey},
+    },
     vote::HasViewNumber,
 };
 
@@ -26,7 +30,7 @@ use super::common::{
 };
 use crate::{
     cert_verifier::ValidCert,
-    consensus::{ConsensusInput, ConsensusOutput, recorded::HeldKind},
+    consensus::{CertificateRelay, ConsensusInput, ConsensusOutput, recorded::HeldKind},
     coordinator::GcScope,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     leader_trace::LeaderEvent,
@@ -39,10 +43,11 @@ use crate::{
         assertions::{
             any, count_matching, decides_view, is_leaf_decided, is_persist_proposal, is_proposal,
             is_proposal_certified, is_proposal_for_view, is_proposal_paired, is_record_action,
-            is_request_block_and_header, is_request_state, is_send_cert2, is_send_timeout_cert,
-            is_send_timeout_vote, is_view_changed, is_vote1, is_vote1_for_view, is_vote2,
-            is_vote2_for_view, node_index_for_key,
+            is_request_block_and_header, is_request_state, is_send_cert1, is_send_cert2,
+            is_send_timeout_cert, is_send_timeout_vote, is_view_changed, is_vote1,
+            is_vote1_for_view, is_vote2, is_vote2_for_view, node_index_for_key,
         },
+        signing::test_signer,
         utils::{
             ConsensusHarness, MockBlock, RecordingTracer, payload_requests, state_verified_input,
             timeout_cert_input, timeout_cert_of,
@@ -1099,7 +1104,7 @@ fn test_quorum_data_well_formedness() {
 /// of one view while its signers attested to another.
 #[test]
 fn test_timeout_vote_naming_another_view_is_not_well_formed() {
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
     let view = ViewNumber::new(3);
     let epoch = EpochNumber::genesis();
 
@@ -1111,8 +1116,7 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
                     epoch: Some(epoch),
                 },
                 view,
-                &public_key,
-                &private_key,
+                &test_signer(&private_key),
                 &test_upgrade_lock::<TestTypes>(),
             )
             .expect("signs"),
@@ -1125,8 +1129,7 @@ fn test_timeout_vote_naming_another_view_is_not_well_formed() {
             view,
             epoch,
             None,
-            &public_key,
-            &private_key,
+            &test_signer(&private_key),
             &test_timeout_epoch_lock::<TestTypes>(),
         )
         .expect("signs"),
@@ -1527,14 +1530,13 @@ async fn test_two_epochs_at_one_view_draw_one_vote2() {
     let membership = mock_membership()
         .membership_for_epoch(later.epoch)
         .expect("the next epoch resolves");
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let later_cert1 = build_cert1(
         proposal_commitment(&later),
         later.epoch,
         BlockHeader::<TestTypes>::block_number(&later.block_header),
         &membership,
         at.view_number,
-        &public_key,
         &private_key,
     );
 
@@ -1744,14 +1746,13 @@ async fn test_cert2_of_another_block_number_decides_nothing() {
     let membership = mock_membership()
         .membership_for_epoch(view.epoch_number)
         .unwrap();
-    let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
     let misnumbered = build_cert2(
         proposal_commitment(&view.proposal.data),
         view.epoch_number,
         block + 1,
         &membership,
         view.view_number,
-        &public_key,
         &private_key,
     );
     harness
@@ -1845,6 +1846,91 @@ async fn test_cert2_broadcast_once() {
         1,
         "a cert2 for an already-decided view must not be relayed"
     );
+}
+
+/// A certificate is relayed where its votes are BLS signatures and withheld
+/// where they are SLH-DSA signatures.
+///
+/// No test stake table holds SLH-DSA keys yet, so the tests below reach the
+/// withheld side through `withhold_certificates_from`, and reach the relayed
+/// side through the scheme of their BLS stake tables.
+#[test]
+fn test_certificate_relay_follows_the_signature_scheme() {
+    assert_eq!(
+        CertificateRelay::of(SchemeId::Bls),
+        CertificateRelay::Broadcast
+    );
+    assert_eq!(
+        CertificateRelay::of(SchemeId::SlhDsa),
+        CertificateRelay::Withheld
+    );
+}
+
+/// Lock on the Cert1 of views 1 and 2, and obtain the Cert2 of view 2.
+async fn lock_twice_and_obtain_cert2(harness: &mut ConsensusHarness) {
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    for view in &test_data.views[0..2] {
+        harness
+            .apply_pair(view.proposal_input_consensus(&node_key))
+            .await;
+        harness.apply(view.block_reconstructed_input()).await;
+    }
+    harness.apply(test_data.views[1].cert1_input()).await;
+    harness.apply(test_data.views[1].cert2_input()).await;
+}
+
+/// Where an epoch's certificates are withheld, a node sends on neither the
+/// Cert1 it locks on nor the Cert2 it obtains, and still votes and decides.
+#[tokio::test]
+async fn test_withheld_certificates_are_not_relayed() {
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+
+    lock_twice_and_obtain_cert2(&mut harness).await;
+
+    assert_eq!(count_matching(harness.outputs(), is_send_cert1), 0);
+    assert_eq!(count_matching(harness.outputs(), is_send_cert2), 0);
+    assert_eq!(
+        harness.consensus.lock_view().map(|lock| lock.view),
+        Some(ViewNumber::new(2)),
+        "the node locks on a certificate it does not relay"
+    );
+    assert!(
+        any(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        "the node casts its vote2 on a certificate it does not relay"
+    );
+    assert!(
+        any(harness.outputs(), is_leaf_decided),
+        "the node decides on a Cert2 it does not relay"
+    );
+}
+
+/// Withholding starts at an epoch: the certificates of an earlier one are
+/// relayed as they are without it.
+#[tokio::test]
+async fn test_certificates_before_the_withheld_epoch_are_relayed() {
+    let mut relaying = ConsensusHarness::new(0).await;
+    lock_twice_and_obtain_cert2(&mut relaying).await;
+
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis() + 1);
+    lock_twice_and_obtain_cert2(&mut harness).await;
+
+    let relays = |harness: &ConsensusHarness| {
+        (
+            count_matching(harness.outputs(), is_send_cert1),
+            count_matching(harness.outputs(), is_send_cert2),
+        )
+    };
+    let (cert1_relays, cert2_relays) = relays(&harness);
+    assert!(cert1_relays > 0 && cert2_relays > 0);
+    assert_eq!(relays(&harness), relays(&relaying));
 }
 
 /// A Cert2 arriving long after the node advanced past its view must still
@@ -3081,6 +3167,7 @@ async fn test_node_votes_once_in_a_view_it_has_left() {
     let signature = <BLSPubKey as SignatureKey>::sign(
         &view.leader_private_key,
         proposal_commitment(&rival).as_ref(),
+        SchemeId::Bls,
     )
     .expect("sign the rival proposal");
     let mut rival_share = view.vid_share_for(&node_key);
@@ -3869,6 +3956,7 @@ fn reparented_proposal(
     let signature = <BLSPubKey as SignatureKey>::sign(
         &template.leader_private_key,
         proposal_commitment(&proposal).as_ref(),
+        SchemeId::Bls,
     )
     .expect("sign re-parented proposal");
     SignedProposal::new(proposal, signature)

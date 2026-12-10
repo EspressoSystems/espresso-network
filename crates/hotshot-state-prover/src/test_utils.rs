@@ -44,7 +44,7 @@ pub(crate) fn stake_table_for_testing(
         .zip(schnorr_keys)
         .map(|((i, bls_key), (_, schnorr_key))| PeerConfig {
             stake_table_entry: StakeTableEntry {
-                stake_key: *bls_key,
+                stake_key: (*bls_key).into(),
                 stake_amount: U256::from((i + 1) as u32),
             },
             state_ver_key: schnorr_key.clone(),

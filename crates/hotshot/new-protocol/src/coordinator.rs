@@ -10,6 +10,7 @@ use std::{
 
 use bon::{Builder, bon};
 use committable::{Commitment, Committable};
+use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
     data::{
@@ -20,6 +21,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         OneHonestThreshold, SuccessThreshold, TimeoutCertificate2, TimeoutCertificate3,
         TimeoutEvidence, UpgradeCertificate2,
@@ -28,7 +30,6 @@ use hotshot_types::{
     traits::{
         BlockPayload,
         block_contents::BlockHeader,
-        metrics::Metrics,
         node_implementation::NodeType,
         signature_key::{SignatureKey, StateSignatureKey},
     },
@@ -140,8 +141,7 @@ pub struct Coordinator<T: NodeType, S> {
     outbox: Outbox<ConsensusOutput<T>>,
     /// Forwards external messages on arrival, independent of consensus inputs.
     external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
-    public_key: T::SignatureKey,
-    #[builder(default = KeyPrefix::from(&public_key))]
+    #[builder(default = KeyPrefix::from(consensus.public_key()))]
     node_id: KeyPrefix,
     timer: Timer,
     #[builder(skip)]
@@ -149,9 +149,9 @@ pub struct Coordinator<T: NodeType, S> {
     #[builder(skip)]
     /// Proposals asked for, with the view this node was in when it last asked.
     requested_missing_proposals: HashMap<ProposalFetchKey<T>, ViewNumber>,
-    #[builder(default = Fetcher::new(public_key.clone()))]
+    #[builder(default = Fetcher::new(consensus.signer().clone()))]
     fetcher: Fetcher<T>,
-    #[builder(default = Server::new(public_key.clone()))]
+    #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
     #[builder(skip)]
     da_payloads: BTreeMap<(ViewNumber, VidCommitment2), PendingDa<T>>,
@@ -191,7 +191,6 @@ where
         network: Cliquenet<T>,
         initializer: &HotShotInitializer<T>,
         upgrade_lock: UpgradeLock<T>,
-        public_key: T::SignatureKey,
         private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
@@ -212,10 +211,10 @@ where
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
     ) -> Self {
+        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
-            public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
             state_private_key,
             stake_table_capacity,
             upgrade_lock.clone(),
@@ -362,8 +361,7 @@ where
         let mut vid_disperser = VidDisperser::new(
             membership_coordinator.clone(),
             network.sender().clone(),
-            public_key.clone(),
-            private_key.clone(),
+            signer.clone(),
         )
         .with_metrics(
             coordinator_metrics
@@ -418,8 +416,7 @@ where
             .upgrade_protocol(UpgradeProtocol::new(
                 upgrade_config,
                 lock.clone(),
-                public_key.clone(),
-                private_key.clone(),
+                signer.clone(),
             ))
             .cert_verifiers(CertVerifiers::new(
                 membership_coordinator.clone(),
@@ -458,10 +455,9 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, private_key).with_metrics(metrics))
+            .storage(Storage::new(storage, signer).with_metrics(metrics))
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
-            .public_key(public_key)
             .maybe_metrics(coordinator_metrics)
             .participation(participation)
             .external_tx(external_tx)
@@ -511,7 +507,7 @@ where
             .push_back(ConsensusOutput::ViewChanged(view, epoch));
 
         if let Some(leader) = self.leader(view, epoch)
-            && leader == self.public_key
+            && leader == *self.consensus.signer().id(Some(epoch))
         {
             // No parent proposal when restarting past the anchor view: the
             // node cannot propose off the anchor for a later view; the
@@ -581,7 +577,7 @@ where
                         }
                         if let Some(m) = &self.metrics {
                             m.consensus.number_of_timeouts.add(1);
-                            if leader.as_ref() == Some(&self.public_key) {
+                            if leader.as_ref() == Some(self.consensus.signer().id(Some(epoch))) {
                                 m.consensus.number_of_timeouts_as_leader.add(1);
                             }
                         }
@@ -805,7 +801,7 @@ where
 
     fn on_payload_obtained(&mut self, out: ObtainedPayload<T>) -> ConsensusInput<T> {
         self.server
-            .retain(out.view, out.payload_commitment, &out.payload);
+            .retain(out.view, out.epoch, out.payload_commitment, &out.payload);
         self.payload_txn_bytes
             .insert(out.view, out.payload.txn_bytes());
         self.block_builder.on_block_reconstructed(
@@ -940,19 +936,14 @@ where
                 payload_commitment,
             } => {
                 debug!(%node, %view, "request missing payload");
-                if let Some((peer, message)) = self.fetcher.request(
+                if let Some((peer, request)) = self.fetcher.request(
                     view,
                     payload_commitment,
                     Retry::NewRound,
                     &self.consensus,
                     &self.membership_coordinator,
                 ) {
-                    self.unicast_in(
-                        self.slot_for(view),
-                        &peer,
-                        message.message_type,
-                        "payload request",
-                    )?;
+                    self.unicast_in(self.slot_for(view), &peer, request, "payload request")?;
                 }
             },
             ConsensusOutput::RequestBlockAndHeader(request) => {
@@ -1020,8 +1011,8 @@ where
                         .append_state_cert(state_cert.view_number(), state_cert.clone());
                 }
                 self.notify_vid_reconstructor(&proposal.data, PinnedBy::Leader);
-                self.vid_reconstructor
-                    .handle_vid_share(self.public_key.clone(), vid_share);
+                let me = self.consensus.signer().id(vid_share.target_epoch).clone();
+                self.vid_reconstructor.handle_vid_share(me, vid_share);
             },
             ConsensusOutput::SendProposal(proposal) => {
                 let view = proposal.data.view_number;
@@ -1212,9 +1203,10 @@ where
                     view,
                     crate::leader_trace::LeaderEvent::Cert1VMinus1BroadcastStart
                 );
+                let me = self.own_key(cert1.epoch()).clone();
                 let r = self.broadcast_in(
                     self.slot_for(view),
-                    ConsensusMessage::Certificate1(cert1, self.public_key.clone()),
+                    ConsensusMessage::Certificate1(cert1, me),
                     "broadcast certificate1",
                 );
                 crate::trace_leader_event!(
@@ -1232,9 +1224,10 @@ where
                     epoch = ?cert2.epoch().map(|e| *e),
                     "send certificate2"
                 );
+                let me = self.own_key(cert2.epoch()).clone();
                 self.broadcast_in(
                     self.slot_for(view),
-                    ConsensusMessage::Certificate2(cert2, self.public_key.clone()),
+                    ConsensusMessage::Certificate2(cert2, me),
                     "broadcast certificate2",
                 )?
             },
@@ -1272,7 +1265,8 @@ where
                     self.epoch_manager.request_drb_result(next_epoch);
                 }
 
-                if self.leader(view, epoch).as_ref() == Some(&self.public_key)
+                if self.leader(view, epoch).as_ref()
+                    == Some(self.consensus.signer().id(Some(epoch)))
                     && let Some(upgrade_proposal) = self.upgrade_protocol.maybe_propose(view, epoch)
                 {
                     self.broadcast_in(
@@ -1424,7 +1418,9 @@ where
                         warn!(%node, %sender, %view, "vid share fragment is too far ahead");
                         return None;
                     }
-                    if fragment.data.recipient_key != self.public_key {
+                    if fragment.data.recipient_key
+                        != *self.consensus.signer().id(fragment.data.target_epoch)
+                    {
                         warn!(
                             %node,
                             %sender,
@@ -1846,10 +1842,15 @@ where
             MessageType::PayloadFetch(PayloadFetchMessage::Req(request)) => {
                 let view = request.view_number();
                 debug!(%node, %sender, %view, "received payload fetch request");
+                let epoch = self
+                    .consensus
+                    .proposal_at(view)
+                    .map_or_else(|| self.consensus.current_epoch(), |p| p.epoch);
                 if let Err(err) = self.server.handle_request(
                     &request,
                     &message.sender,
                     self.consensus.current_view(),
+                    epoch,
                     self.network.sender(),
                 ) {
                     warn!(%node, %sender, %view, %err, "failed to send payload response");
@@ -1867,19 +1868,15 @@ where
                 );
                 for commit in refused {
                     if !self.consensus.is_reconstructed(view, commit)
-                        && let Some((peer, message)) = self.fetcher.request(
+                        && let Some((peer, request)) = self.fetcher.request(
                             view,
                             commit,
                             Retry::SameRound,
                             &self.consensus,
                             &self.membership_coordinator,
                         )
-                        && let Err(err) = self.unicast_in(
-                            self.slot_for(view),
-                            &peer,
-                            message.message_type,
-                            "payload request",
-                        )
+                        && let Err(err) =
+                            self.unicast_in(self.slot_for(view), &peer, request, "payload request")
                     {
                         warn!(%node, %sender, %view, %err, "failed to send payload request");
                     }
@@ -1945,10 +1942,7 @@ where
         message_type: impl Into<MessageType<T, Validated>>,
         ctx: &'static str,
     ) -> Result<(), CoordinatorError> {
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: message_type.into(),
-        };
+        let message = self.own_message(message_type.into());
         self.network
             .sender()
             .broadcast(slot, &message)
@@ -1962,14 +1956,26 @@ where
         message_type: impl Into<MessageType<T, Validated>>,
         ctx: &'static str,
     ) -> Result<(), CoordinatorError> {
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: message_type.into(),
-        };
+        let message = self.own_message(message_type.into());
         self.network
             .sender()
             .unicast(slot, recipient, &message)
             .map_err(|e| CoordinatorError::from(e).context(ctx))
+    }
+
+    /// `message_type` as a message from this node, sent under [`Self::own_key`].
+    fn own_message(&self, message_type: MessageType<T, Validated>) -> Message<T, Validated> {
+        Message {
+            sender: self.own_key(message_type.epoch()).clone(),
+            message_type,
+        }
+    }
+
+    /// This node's key in a message of `epoch`, or of the current epoch for a
+    /// message that names none.
+    fn own_key(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
+        let epoch = epoch.unwrap_or_else(|| self.consensus.current_epoch());
+        self.consensus.signer().id(Some(epoch))
     }
 
     /// Sends `forward` to the leaders of the `fanout` views from its own, each leader once with
@@ -2126,10 +2132,7 @@ where
                 recipient,
                 respond,
             } => {
-                let message = Message {
-                    sender: self.public_key.clone(),
-                    message_type: MessageType::External(payload),
-                };
+                let message = self.own_message(MessageType::External(payload));
                 let result = self
                     .network
                     .sender()
@@ -2167,8 +2170,9 @@ where
         }
         let prev = self.view_started.replace((view, epoch, Instant::now()));
         let duration_as_leader = prev.and_then(|(prev_view, prev_epoch, entered)| {
-            (self.leader(prev_view, prev_epoch).as_ref() == Some(&self.public_key))
-                .then(|| entered.elapsed())
+            (self.leader(prev_view, prev_epoch).as_ref()
+                == Some(self.consensus.signer().id(Some(prev_epoch))))
+            .then(|| entered.elapsed())
         });
         let Some(m) = &self.metrics else { return };
         let consensus = &m.consensus;
@@ -2604,10 +2608,9 @@ where
         let Some(epoch_change) = self.consensus.epoch_change_ending(epoch) else {
             return;
         };
-        let message = Message {
-            sender: self.public_key.clone(),
-            message_type: MessageType::Consensus(ConsensusMessage::EpochChange(epoch_change)),
-        };
+        let message = self.own_message(MessageType::Consensus(ConsensusMessage::EpochChange(
+            epoch_change,
+        )));
         if let Err(err) =
             self.network
                 .sender()

@@ -46,6 +46,7 @@ use espresso_types::{
 };
 use futures::future::{BoxFuture, Future, FutureExt};
 use hotshot_contract_adapter::sol_types::EspToken;
+use hotshot_metrics::Metrics;
 use hotshot_query_service::{
     availability::VidCommonQueryData,
     data_source::ExtensibleDataSource,
@@ -56,12 +57,10 @@ use hotshot_types::{
     data::{EpochNumber, VidCommitment, VidCommon, VidShare, ViewNumber},
     light_client::LCV3StateSignatureRequestBody,
     network::NetworkConfig,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
-    traits::{
-        election::{GenesisStakeTables, Membership, MembershipSnapshot},
-        metrics::Metrics,
-    },
+    traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
     utils::epoch_from_block_number,
     vid::avidm::{AvidMScheme, init_avidm_param},
 };
@@ -91,6 +90,7 @@ use crate::{
         data_source::{retain_v1_reward_accounts, retain_v2_reward_accounts},
         request::{Request, Response},
     },
+    state::reward_proof_boundary,
     state_cert::{StateCertFetchError, ensure_cert_can_exist, validate_state_cert},
 };
 #[cfg(any(test, feature = "testing"))]
@@ -260,7 +260,7 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.as_ref().get_all_validators(epoch, offset, limit).await
     }
 
@@ -452,7 +452,7 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         self.membership()
             .await
             .load_all_validators(epoch, offset, limit)
@@ -1209,38 +1209,11 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
                 },
             };
 
-            // trees at heights strictly less than the gc height are deleted
-            //
-            // keep recent epochs reward trees
-            //   - staking-api-service at startup calls `reward-amounts` at
-            //     `epoch_start - 1`, which needs the previous epoch's last-block
-            //     tree on disk.
-            //   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
-            //     reads the previous epoch's last block tree to compute the next
-            //     epoch's rewards.
-            //
-            // `finalized_hotshot_height`:  Reward claims
-            //   (`reward-claim-input`) target the LightClient L1 finalization
-            //   exactly.
-
             let epoch_height = node_state
                 .epoch_height
                 .context("reward tree gc requires an epoch height")?;
-            // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
-            // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
-            // every block, so 1 epoch is already epoch_height trees; keeping more
-            // would be expensive. We only need 1 epoch for both, but the extra
-            // trees are cheap for V5+ so it doesn't make much of a difference.
-            let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
-                5
-            } else {
-                1
-            };
-            let current_epoch = epoch_from_block_number(height, epoch_height);
-            // First block of the oldest epoch we still want to retain.
-            let epoch_start_block = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
-
-            let gc_height = epoch_start_block.min(finalized_hotshot_height);
+            let gc_height =
+                reward_tree_gc_height(height, finalized_hotshot_height, epoch_height, version);
 
             if let Err(err) = self.garbage_collect(gc_height).await {
                 tracing::info!(gc_height, "failed to garbage collect: {err:#}");
@@ -1379,6 +1352,47 @@ pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
 
     /// garbage collects merkle tree data for blocks strictly older than `height`
     fn garbage_collect(&self, height: u64) -> impl Send + Future<Output = anyhow::Result<()>>;
+}
+
+/// The height below which reward tree GC deletes trees and proofs, after the state loop stored the
+/// tree at `height` of protocol `version`, while the L1 light client has finalized `finalized`.
+///
+/// keep recent epochs reward trees
+///   - staking-api-service at startup calls `reward-amounts` at
+///     `epoch_start - 1`, which needs the previous epoch's last-block
+///     tree on disk.
+///   - Per epoch reward (EPOCH_REWARD_VERSION+): `fetch_and_calculate`
+///     reads the previous epoch's last block tree to compute the next
+///     epoch's rewards.
+///
+/// keep the tree that reward claims (`reward-claim-input`) at `finalized` read
+///   - EPOCH_REWARD_VERSION+: the epoch boundary at or below `finalized`, as in
+///     `persist_reward_proofs`. It lies below `finalized`, so GC must keep it
+///     however far the light client lags behind `height`.
+///   - Earlier versions: the tree at `finalized` itself.
+fn reward_tree_gc_height(height: u64, finalized: u64, epoch_height: u64, version: Version) -> u64 {
+    // EPOCH_REWARD_VERSION (V5)+ only persists a tree at each epoch boundary,
+    // so 5 epochs = 5 trees on disk. Earlier versions persist a tree at
+    // every block, so 1 epoch is already epoch_height trees; keeping more
+    // would be expensive. We only need 1 epoch for both, but the extra
+    // trees are cheap for V5+ so it doesn't make much of a difference.
+    let epochs_to_retain = if version >= versions::EPOCH_REWARD_VERSION {
+        5
+    } else {
+        1
+    };
+    let current_epoch = epoch_from_block_number(height, epoch_height);
+    // The last block of epoch `current_epoch - epochs_to_retain`.
+    let oldest_retained_boundary = current_epoch.saturating_sub(epochs_to_retain) * epoch_height;
+
+    let claim_tree = if version >= versions::EPOCH_REWARD_VERSION {
+        // Before the first boundary no proofs exist yet; keeping every tree from `finalized` up
+        // keeps the first boundary, which a later claim reads.
+        reward_proof_boundary(finalized, epoch_height).unwrap_or(finalized)
+    } else {
+        finalized
+    };
+    oldest_retained_boundary.min(claim_tree)
 }
 
 impl RewardMerkleTreeDataSource for hotshot_query_service::data_source::MetricsDataSource {
@@ -1818,9 +1832,10 @@ pub mod test_helpers {
         stream::{Stream, StreamExt},
     };
     use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
-        new_protocol::CoordinatorEvent, traits::metrics::NoMetrics,
+        new_protocol::CoordinatorEvent,
     };
     use http_client::{Client, error::ClientErr};
     use itertools::izip;
@@ -2990,7 +3005,10 @@ mod api_tests {
         event::LeafInfo,
         message::Proposal,
         simple_certificate::{CertificatePair, QuorumCertificate2},
-        traits::{EncodeBytes, signature_key::SignatureKey},
+        traits::{
+            EncodeBytes,
+            signature_key::{SchemeId, SignatureKey},
+        },
         utils::EpochTransitionIndicator,
         vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
     };
@@ -3281,9 +3299,12 @@ mod api_tests {
             chain1.push((leaf.clone(), CertificatePair::non_epoch_change(qc.clone())));
 
             // Include a quorum proposal for each leaf.
-            let quorum_proposal_signature =
-                PubKey::sign(&privkey, &bincode::serialize(&quorum_proposal).unwrap())
-                    .expect("Failed to sign quorum_proposal");
+            let quorum_proposal_signature = PubKey::sign(
+                &privkey,
+                &bincode::serialize(&quorum_proposal).unwrap(),
+                SchemeId::Bls,
+            )
+            .expect("Failed to sign quorum_proposal");
             persistence
                 .append_quorum_proposal2(&Proposal {
                     data: quorum_proposal.clone(),
@@ -3311,8 +3332,8 @@ mod api_tests {
                 .unwrap();
 
             // Include payload information for each leaf.
-            let block_payload_signature =
-                PubKey::sign(&privkey, &payload_bytes_arc).expect("Failed to sign block payload");
+            let block_payload_signature = PubKey::sign(&privkey, &payload_bytes_arc, SchemeId::Bls)
+                .expect("Failed to sign block payload");
             let da_proposal_inner = DaProposal2::<SeqTypes> {
                 encoded_transactions: payload_bytes_arc.clone(),
                 metadata: payload.ns_table().clone(),
@@ -3580,6 +3601,7 @@ mod test {
         sol_types::{EspToken, StakeTableV3},
         stake_table::StakeTableContractVersion,
     };
+    use hotshot_metrics::{NoMetrics, prometheus::PrometheusMetrics};
     use hotshot_query_service::{
         availability::{
             BlockQueryData, BlockSummaryQueryData, LeafQueryData, TransactionQueryData,
@@ -3590,7 +3612,6 @@ mod test {
             storage::{StorageConnectionType, UpdateAvailabilityStorage},
         },
         explorer::TransactionSummariesResponse,
-        metrics::PrometheusMetrics,
         node::{SyncStatus, SyncStatusQueryData},
         types::HeightIndexed,
     };
@@ -3603,7 +3624,7 @@ mod test {
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
-        traits::{block_contents::BlockHeader, election::Membership, metrics::NoMetrics},
+        traits::{block_contents::BlockHeader, election::Membership},
         utils::epoch_from_block_number,
         x25519,
     };
@@ -3636,7 +3657,7 @@ mod test {
     use vbs::version::StaticVersion;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, LARGE_BLOCK_VERSION,
-        NEW_PROTOCOL_VERSION, Upgrade,
+        MAX_SUPPORTED_VERSION, NEW_PROTOCOL_VERSION, Upgrade,
     };
 
     use self::data_source::{
@@ -5468,7 +5489,7 @@ mod test {
     /// `distributed_before` is the chain's total before this block, as the parent header has it.
     fn pay_block_reward(
         balances: &mut HashMap<Address, U256>,
-        leader: &AuthenticatedValidator<PubKey>,
+        leader: &AuthenticatedValidator<BLSPubKey>,
         block_reward: RewardAmount,
         distributed_before: RewardAmount,
     ) -> anyhow::Result<()> {
@@ -8446,6 +8467,26 @@ mod test {
             .send()
             .await?
             - 1;
+        // The node reads the L1-finalized height when its state starts, so set it first.
+        if expected == EmptyStateStart::RecentBoundary {
+            let header: Header = network
+                .api_client
+                .get(&format!(
+                    "availability/header/{PRUNED_START_L1_FINALIZED_HEIGHT}"
+                ))
+                .send()
+                .await?;
+            let contracts = network
+                .network
+                .contracts
+                .as_ref()
+                .context("the network deploys contracts")?;
+            network
+                .network
+                .cfg
+                .set_lc_contract_finalized_state(contracts, &header, &header)
+                .await?;
+        }
         let (_query_node, query_client) = network.start_query_node(db_opt).await;
 
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -8479,11 +8520,119 @@ mod test {
                 assert_same_response(&network.api_client, &query_client, &fee_state).await?;
             },
         }
+        if expected == EmptyStateStart::RecentBoundary {
+            check_reward_trees_below_start(&network.api_client, &query_client, start).await?;
+        }
         Ok(())
     }
 
     /// The epoch height of the network in [`test_state_loop_starts_on_pruned_data`].
     const PRUNED_START_EPOCH_HEIGHT: u64 = 10;
+
+    /// The HotShot height the L1 light client has finalized when the query node of
+    /// [`test_state_loop_starts_on_pruned_data`] starts from a boundary: in the second epoch, so
+    /// reward proofs go at the first boundary, which lies below the start, and more than 5 epochs
+    /// below it when the start is above 60.
+    const PRUNED_START_L1_FINALIZED_HEIGHT: u64 =
+        PRUNED_START_EPOCH_HEIGHT + PRUNED_START_EPOCH_HEIGHT / 2;
+
+    /// Check that a query node whose state started from the boundary `start` serves, through
+    /// `actual`, the reward trees it needs to store reward proofs for the L1-finalized height
+    /// [`PRUNED_START_L1_FINALIZED_HEIGHT`]: the same as node 0 (`expected`) serves at each
+    /// boundary from the finalized one up to `start`, and none below.
+    async fn check_reward_trees_below_start(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        start: u64,
+    ) -> anyhow::Result<()> {
+        let epoch = PRUNED_START_EPOCH_HEIGHT;
+        let proof_boundary = l1_finalized_proof_boundary(PRUNED_START_L1_FINALIZED_HEIGHT, epoch);
+        let context = || {
+            format!(
+                "L1-finalized height {PRUNED_START_L1_FINALIZED_HEIGHT}, its boundary \
+                 {proof_boundary}, state start {start}"
+            )
+        };
+        // The tree at `start` is the snapshot's, fetched from node 0, so the trees of the two
+        // nodes compare equal byte for byte.
+        check_same_reward_tree(expected, actual, start)
+            .await
+            .with_context(|| format!("setup: the snapshot's reward tree, {}", context()))?;
+        let needed = (proof_boundary..start)
+            .step_by(epoch as usize)
+            .collect::<Vec<_>>();
+        for &height in &needed {
+            check_same_reward_tree(expected, actual, height)
+                .await
+                .with_context(context)?;
+        }
+        for height in (epoch..proof_boundary).step_by(epoch as usize) {
+            check_no_reward_tree(actual, height)
+                .await
+                .with_context(context)?;
+        }
+        Ok(())
+    }
+
+    /// The boundary whose reward tree a node needs to store reward proofs when the L1 light client
+    /// has finalized `finalized`: the newest epoch boundary at or below it.
+    fn l1_finalized_proof_boundary(finalized: u64, epoch_height: u64) -> u64 {
+        if hotshot_types::utils::is_last_block(finalized, epoch_height) {
+            finalized
+        } else {
+            (epoch_from_block_number(finalized, epoch_height) - 1) * epoch_height
+        }
+    }
+
+    /// The route that serves a node's reward tree at `height` from its own storage.
+    fn reward_tree_path(height: u64) -> String {
+        espresso_api::routes::v1::reward_merkle_tree_v2(height)
+    }
+
+    /// Check that `actual` serves the same reward tree at `height` as `expected`, node 0.
+    async fn check_same_reward_tree(
+        expected: &Client<ClientErr, StaticVersion<0, 1>>,
+        actual: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let expected = expected
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .with_context(|| format!("setup: node 0 has no reward tree at {height}"))?;
+        match actual.get::<Vec<u8>>(&path).send().await {
+            Ok(actual) => ensure!(
+                actual == expected,
+                "the query node's reward tree at {height} differs from node 0's"
+            ),
+            Err(err) => bail!(
+                "the query node has no reward tree at {height}: {path} answered {}",
+                err.status
+            ),
+        }
+        Ok(())
+    }
+
+    /// Check that `client` has no reward tree at `height`.
+    async fn check_no_reward_tree(
+        client: &Client<ClientErr, StaticVersion<0, 1>>,
+        height: u64,
+    ) -> anyhow::Result<()> {
+        let path = reward_tree_path(height);
+        let answer = client
+            .get::<Vec<u8>>(&path)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|err| err.status);
+        ensure!(
+            answer == Err(StatusCode::NOT_FOUND),
+            "the query node has a reward tree at {height}, which it should not: {path} answered \
+             {answer:?}"
+        );
+        Ok(())
+    }
 
     /// The network of [`test_state_loop_starts_on_pruned_data`]. Node 0 is the API node, the only
     /// peer the query node fetches the snapshot, leaves and accounts from. Node 1 is shut down, to
@@ -14509,7 +14658,7 @@ mod test {
             Client::new(format!("http://localhost:{api_port}").parse().unwrap());
 
         let err = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/1001")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/1001")
             .header("Accept", "application/json")
             .send()
             .await
@@ -14527,14 +14676,14 @@ mod test {
         // Verify that there are no validators for epoch # 1 and epoch # 2
         {
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/1/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/1/0/100")
                 .send()
                 .await
                 .unwrap()
                 .is_empty();
 
             client
-                .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/2/0/100")
+                .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/2/0/100")
                 .send()
                 .await
                 .unwrap()
@@ -14543,7 +14692,7 @@ mod test {
 
         // Get the epoch # 3 validators
         let validators = client
-            .get::<Vec<RegisteredValidator<PubKey>>>("node/all-validators/3/0/100")
+            .get::<Vec<RegisteredValidator<BLSPubKey>>>("node/all-validators/3/0/100")
             .send()
             .await
             .expect("validators");
@@ -15309,6 +15458,158 @@ mod test {
                          the epoch boundary (target height was {target_height})."
                     );
                 }
+            }
+        }
+    }
+
+    /// The L1 light client lags behind the stored tree, with its finalized height inside an epoch
+    /// (the decaf incident of 2026-11-17). Claims at that height read the tree at the epoch
+    /// boundary below it, so GC must keep that tree.
+    #[rstest]
+    #[case::decaf_incident(23_715_000, 23_699_812, 3000, 23_697_000)]
+    #[case::finalized_one_past_boundary(23_715_000, 23_697_001, 3000, 23_697_000)]
+    #[case::finalized_one_below_boundary(23_715_000, 23_699_999, 3000, 23_697_000)]
+    #[case::finalized_past_first_boundary(200, 11, 10, 10)]
+    #[case::water_devnet_lag(1_554_000, 1_537_500, 3000, 1_536_000)]
+    #[case::mainnet_lag_five_epochs(31_920_000, 31_700_000, 40_000, 31_680_000)]
+    #[case::mainnet_lag_many_epochs(32_400_000, 31_700_000, 40_000, 31_680_000)]
+    fn reward_tree_gc_height_keeps_claim_boundary_of_lagging_light_client(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}: claims read the tree at {expected}"
+        );
+    }
+
+    /// Reward trees only at epoch boundaries, in cases without the claim bug: GC keeps the five
+    /// newest boundary trees and the boundary tree claims read, and deletes all trees below both.
+    #[rstest]
+    #[case::decaf_one_epoch_earlier(23_712_000, 23_699_812, 3000, 23_697_000)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_700_000)]
+    #[case::light_client_at_tip(23_715_000, 23_715_000, 3000, 23_700_000)]
+    #[case::finalized_at_boundary_large_lag(23_715_000, 23_697_000, 3000, 23_697_000)]
+    #[case::finalized_at_first_boundary(23_715_000, 3000, 3000, 3000)]
+    #[case::state_loop_behind_light_client(23_715_000, 23_800_000, 3000, 23_700_000)]
+    #[case::mainnet_light_client_current(31_920_000, 31_910_000, 40_000, 31_720_000)]
+    #[case::first_epoch_past_retention(18_000, 17_000, 3000, 3000)]
+    #[case::early_chain_fifth_epoch(15_000, 14_500, 3000, 0)]
+    #[case::early_chain_second_epoch(4_000, 3_500, 3000, 0)]
+    #[case::genesis(0, 0, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    // No claims in the first epoch: GC keeps everything from the finalized height up.
+    #[case::finalized_in_first_epoch(23_715_000, 2_999, 3000, 2_999)]
+    #[case::epoch_height_one_lag(100, 50, 1, 50)]
+    #[case::epoch_height_one_current(100, 99, 1, 95)]
+    fn reward_tree_gc_height_epoch_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+        #[values(EPOCH_REWARD_VERSION, NEW_PROTOCOL_VERSION, MAX_SUPPORTED_VERSION)]
+        version: Version,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(height, finalized, epoch_height, version),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+             {epoch_height}, version {version}"
+        );
+    }
+
+    /// A reward tree at every block (V4), where claims read the tree at the finalized height
+    /// itself: GC keeps the current epoch and the finalized height. The epoch boundary rule must
+    /// not apply, as it would keep up to a whole epoch of extra trees.
+    #[rstest]
+    #[case::large_lag(23_715_000, 23_699_812, 3000, 23_699_812)]
+    #[case::light_client_current(23_715_000, 23_714_000, 3000, 23_712_000)]
+    #[case::height_inside_epoch(23_713_000, 23_712_500, 3000, 23_712_000)]
+    #[case::mainnet_lag(31_920_000, 31_700_000, 40_000, 31_700_000)]
+    #[case::first_epoch(2_000, 1_500, 3000, 0)]
+    #[case::finalized_zero(23_715_000, 0, 3000, 0)]
+    fn reward_tree_gc_height_per_block_reward_trees(
+        #[case] height: u64,
+        #[case] finalized: u64,
+        #[case] epoch_height: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(
+            reward_tree_gc_height(
+                height,
+                finalized,
+                epoch_height,
+                DRB_AND_HEADER_UPGRADE_VERSION
+            ),
+            expected,
+            "tree stored at {height}, L1-finalized height {finalized}, epoch height {epoch_height}"
+        );
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[rstest]
+    #[case::epoch_reward(EPOCH_REWARD_VERSION)]
+    #[case::new_protocol(NEW_PROTOCOL_VERSION)]
+    #[case::max_supported(MAX_SUPPORTED_VERSION)]
+    fn reward_tree_gc_height_sweep_epoch_reward_trees(#[case] version: Version) {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let five_newest_boundaries =
+                epoch_from_block_number(height, epoch_height).saturating_sub(5) * epoch_height;
+            for finalized in 0..=height {
+                let gc_height = reward_tree_gc_height(height, finalized, epoch_height, version);
+                // The tree the claims path reads.
+                let claim_boundary = reward_proof_boundary(finalized, epoch_height);
+                let context = format!(
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}, version {version}"
+                );
+                if let Some(boundary) = claim_boundary {
+                    assert!(
+                        gc_height <= boundary,
+                        "{context}: GC height {gc_height} deletes the tree at {boundary} that \
+                         claims read"
+                    );
+                }
+                assert!(
+                    gc_height <= five_newest_boundaries,
+                    "{context}: GC height {gc_height} deletes one of the five newest boundary \
+                     trees, which start at {five_newest_boundaries}"
+                );
+                assert_eq!(
+                    gc_height,
+                    five_newest_boundaries.min(claim_boundary.unwrap_or(finalized)),
+                    "{context}: GC keeps more than it must"
+                );
+            }
+        }
+    }
+
+    /// Every stored height and every L1-finalized height up to it, over 20 epochs.
+    #[test]
+    fn reward_tree_gc_height_sweep_per_block_reward_trees() {
+        let epoch_height = 10;
+        for height in 0..=200 {
+            let current_epoch_start =
+                epoch_from_block_number(height, epoch_height).saturating_sub(1) * epoch_height;
+            for finalized in 0..=height {
+                assert_eq!(
+                    reward_tree_gc_height(
+                        height,
+                        finalized,
+                        epoch_height,
+                        DRB_AND_HEADER_UPGRADE_VERSION
+                    ),
+                    current_epoch_start.min(finalized),
+                    "tree stored at {height}, L1-finalized height {finalized}, epoch height \
+                     {epoch_height}"
+                );
             }
         }
     }

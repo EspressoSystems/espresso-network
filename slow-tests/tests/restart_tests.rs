@@ -54,16 +54,9 @@ use futures::{
 use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
 use hotshot_orchestrator::run_orchestrator;
 use hotshot_types::{
-    PeerConfig,
-    data::EpochNumber,
-    event::LeafInfo,
-    light_client::StateKeyPair,
-    network::NetworkConfig,
-    new_protocol::CoordinatorEvent,
-    signature_key::{BLSPrivKey, BLSPubKey},
-    simple_vote::HasEpoch,
-    traits::signature_key::SignatureKey,
-    x25519,
+    PeerConfig, consensus_signature::ConsensusPrivKey, data::EpochNumber, event::LeafInfo,
+    light_client::StateKeyPair, network::NetworkConfig, new_protocol::CoordinatorEvent,
+    simple_vote::HasEpoch, traits::signature_key::SignatureKey, x25519,
 };
 use http_client::{Client, Url, error::ClientErr};
 use itertools::Itertools;
@@ -347,6 +340,7 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
             "--private-staking-key",
             &node
                 .staking_key
+                .bls()
                 .to_tagged_base64()
                 .expect("valid tagged-base64")
                 .to_string(),
@@ -860,17 +854,17 @@ impl TestNetwork {
         let blocks_per_epoch = genesis.epoch_height;
         let epoch_start_block = genesis.epoch_start_block;
 
-        let staking_keys: Vec<(BLSPrivKey, StateKeyPair)> = self
+        let staking_keys: Vec<(ConsensusPrivKey, StateKeyPair)> = self
             .da_nodes
             .iter()
             .chain(self.regular_nodes.iter())
             .map(|node| {
                 let keys = KeySet::try_from(node.opt.key_set.clone()).unwrap();
-                (keys.staking, StateKeyPair::from_sign_key(keys.state))
+                (keys.staking.into(), StateKeyPair::from_sign_key(keys.state))
             })
             .collect();
 
-        let (bls, state): (Vec<BLSPrivKey>, Vec<StateKeyPair>) =
+        let (bls, state): (Vec<ConsensusPrivKey>, Vec<StateKeyPair>) =
             staking_keys.clone().into_iter().unzip();
         // Start from the base staking sets (eth signer / BLS / state keys), then
         // override each node's cliquenet connect info with the *actual* x25519
@@ -895,7 +889,7 @@ impl TestNetwork {
         let hss_staking: Vec<PeerConfig<SeqTypes>> = staking_keys
             .iter()
             .map(|(bls, state)| PeerConfig {
-                stake_table_entry: BLSPubKey::from_private(bls).stake_table_entry(U256::from(1)),
+                stake_table_entry: PubKey::from_private(bls).stake_table_entry(U256::from(1)),
                 state_ver_key: state.ver_key(),
                 connect_info: None,
             })

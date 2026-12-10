@@ -19,6 +19,7 @@ use hotshot_types::{
     epoch::EpochLength,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
+    signer::Signer,
     simple_certificate::{
         LightClientStateUpdateCertificateV2, TimeoutEvidence, UpgradeCertificate,
         UpgradeCertificate2, check_qc_state_cert_correspondence,
@@ -33,7 +34,7 @@ use hotshot_types::{
         block_contents::{BlockHeader, EncodeBytes},
         node_implementation::NodeType,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StateSignatureKey,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
     vote::{Certificate, HasViewNumber},
@@ -146,7 +147,7 @@ pub enum ConsensusOutput<T: NodeType> {
         /// Each older leaf's cert1 is available as the next leaf's `justify_qc`.
         cert1: Certificate1<T>,
         cert2: Option<Certificate2<T>>,
-        vid_shares: Vec<Option<SignedProposal<T, VidDisperseShare2<T>>>>,
+        vid_shares: Vec<Option<VidDisperseShare2<T>>>,
     },
     LockUpdated(ViewNumber),
     ViewChanged(ViewNumber, EpochNumber),
@@ -228,6 +229,26 @@ fn cert1_key<T: NodeType>(cert: &Certificate1<T>) -> ViewEpoch {
 
 fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
     ViewEpoch(cert.view_number(), cert.data.epoch)
+}
+
+/// What a node does with a certificate it formed or received, besides keeping it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CertificateRelay {
+    /// Broadcast it once, for the peers that missed its votes.
+    Broadcast,
+    /// Send nothing: the peers assemble it from the votes they received.
+    Withheld,
+}
+
+impl CertificateRelay {
+    /// The relay of a certificate whose votes are signed with `scheme`: only
+    /// BLS signatures aggregate into one (see [`Consensus::certificate_relay`]).
+    pub(crate) fn of(scheme: SchemeId) -> Self {
+        match scheme {
+            SchemeId::Bls => Self::Broadcast,
+            SchemeId::SlhDsa => Self::Withheld,
+        }
+    }
 }
 
 pub struct Consensus<T: NodeType> {
@@ -332,6 +353,13 @@ pub struct Consensus<T: NodeType> {
     decided_upgrade_carrier: Option<ViewNumber>,
 
     timeout_view: ViewNumber,
+    /// The first epoch whose certificates this node does not relay, whatever
+    /// its signature scheme.
+    ///
+    /// A stand-in for an epoch that signs with SLH-DSA, which no test stake
+    /// table holds keys of yet (see [`Self::certificate_relay`]).
+    #[cfg(test)]
+    unrelayed_from: Option<EpochNumber>,
     /// Highest view this node may have acted in before a restart (from the
     /// persisted action log). Bars re-*recording* a view's Vote action, not
     /// re-casting the phase-2 vote itself (see [`Self::vote2_persisted`]).
@@ -343,8 +371,7 @@ pub struct Consensus<T: NodeType> {
     // And a way to set these stake tables, probably an event from coordinator
     stake_table_coordinator: EpochMembershipCoordinator<T>,
 
-    public_key: T::SignatureKey,
-    private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+    signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
     state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
@@ -413,8 +440,7 @@ impl<T: NodeType> Consensus<T> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         membership_coordinator: EpochMembershipCoordinator<T>,
-        public_key: T::SignatureKey,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         upgrade_lock: UpgradeLock<T>,
@@ -440,9 +466,10 @@ impl<T: NodeType> Consensus<T> {
             last_decided_leaf: genesis_leaf,
             headers: BTreeMap::new(),
             drb_results: BTreeMap::new(),
-            node_id: KeyPrefix::from(&public_key),
-            public_key,
+            node_id: KeyPrefix::from(signer.id(None)),
             timeout_view: ViewNumber::genesis(),
+            #[cfg(test)]
+            unrelayed_from: None,
             restart_barred_view: ViewNumber::genesis(),
             current_view: ViewNumber::genesis(),
             current_epoch: EpochNumber::genesis(),
@@ -470,7 +497,7 @@ impl<T: NodeType> Consensus<T> {
             boundary_qc_requested: None,
             formed_upgrade_certificate: None,
             decided_upgrade_carrier: None,
-            private_key,
+            signer,
             state_private_key,
             stake_table_capacity,
             state_certs: BTreeMap::new(),
@@ -483,8 +510,15 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
+    /// This node's key outside any epoch, which its log prefix `node_id` also
+    /// shows. The key it uses in an epoch is `signer().id(Some(epoch))`.
     pub fn public_key(&self) -> &T::SignatureKey {
-        &self.public_key
+        self.signer.id(None)
+    }
+
+    /// Signs this node's messages and names its key in each epoch.
+    pub fn signer(&self) -> &Signer<T> {
+        &self.signer
     }
     pub fn set_tracer(&mut self, tracer: Option<crate::leader_trace::LeaderTracerHandle>) {
         self.tracer = tracer;
@@ -698,6 +732,62 @@ impl<T: NodeType> Consensus<T> {
         self.locked_cert.as_ref().map(LockView::of)
     }
 
+    /// Pass on a `Certificate1` this node locked on.
+    fn relay_cert1(&self, cert1: &Certificate1<T>, outbox: &mut Outbox<ConsensusOutput<T>>) {
+        match self.certificate_relay(LockView::of(cert1).epoch) {
+            CertificateRelay::Broadcast => {
+                outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
+            },
+            // TODO: once part of the timeout has passed without a proposal,
+            // send the certificate to the leader of the view after it. Until
+            // then a leader that could not form it proposes only after its own
+            // timeout, when a peer answers its timeout vote with the certificate.
+            CertificateRelay::Withheld => {},
+        }
+    }
+
+    /// Pass on a `Certificate2` this node obtained.
+    fn relay_cert2(&self, cert2: &Certificate2<T>, outbox: &mut Outbox<ConsensusOutput<T>>) {
+        match self.certificate_relay(cert2.data.epoch) {
+            CertificateRelay::Broadcast => {
+                outbox.push_back(ConsensusOutput::SendCertificate2(cert2.clone()));
+            },
+            // TODO: let a node fetch a `Certificate2` it is missing. Until then
+            // it decides the block only with a later one (`maybe_decide_at`).
+            CertificateRelay::Withheld => {},
+        }
+    }
+
+    /// Whether this node relays the certificates of `epoch`.
+    ///
+    /// A certificate that is not one aggregate signature holds a signature
+    /// for each signer. Every node received those as votes, so a relay from
+    /// every node sends each of them again once per peer.
+    ///
+    /// The scheme is the one this node's signer signs its own votes of
+    /// `epoch` with, so the two cannot disagree. The signer reads the epoch's
+    /// stake table from memory, where the check of the certificate found it.
+    /// Should it be gone since, the scheme reads as BLS and the certificate is
+    /// relayed, as every certificate was before: a relay too many costs
+    /// bandwidth, and one too few leaves a peer that missed the votes waiting.
+    fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
+        #[cfg(test)]
+        if self.unrelayed_from.is_some_and(|first| epoch >= first) {
+            return CertificateRelay::Withheld;
+        }
+        CertificateRelay::of(self.signer.scheme(Some(epoch)))
+    }
+
+    /// Stop relaying the certificates of `epoch` and of every epoch after it,
+    /// as if those epochs signed with SLH-DSA.
+    ///
+    /// TODO: drop this, and `unrelayed_from`, for a test stake table of
+    /// SLH-DSA keys once a test node type has them.
+    #[cfg(test)]
+    pub(crate) fn withhold_certificates_from(&mut self, epoch: EpochNumber) {
+        self.unrelayed_from = Some(epoch);
+    }
+
     /// The proposal a certificate at `view` over `leaf_commit` certifies, with
     /// the view it was proposed at.
     ///
@@ -819,25 +909,24 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
-    /// This node's signed VID share of `proposal`'s payload, if it holds one.
+    /// This node's VID share of `proposal`'s payload, if it holds one.
     ///
     /// The share held for a view is the one of the proposal the node paired it
     /// with, which need not be `proposal` when the leader equivocated.
-    fn signed_vid_share(&self, p: &Proposal<T>) -> Option<SignedProposal<T, VidDisperseShare2<T>>> {
+    fn vid_share_of(&self, p: &Proposal<T>) -> Option<VidDisperseShare2<T>> {
         self.vid_shares
             .get(&p.view_number)
             .filter(|share| {
                 VidCommitment::V2(share.payload_commitment) == p.block_header.payload_commitment()
-            })?
-            .clone()
-            .to_proposal(&self.private_key)
+            })
+            .cloned()
     }
 
     pub fn signed_proposal_fetch_request(
         &self,
         view: ViewNumber,
     ) -> Result<ProposalFetchRequest<T>, <T::SignatureKey as SignatureKey>::SignError> {
-        ProposalFetchRequest::new(view, self.public_key.clone(), &self.private_key)
+        ProposalFetchRequest::new(view, &self.signer, self.current_epoch)
     }
 
     /// Return the timeout certificate that advanced consensus to `view`, if
@@ -2110,9 +2199,7 @@ impl<T: NodeType> Consensus<T> {
         // still decide. Skip decided views so a GC'd-then-re-received Cert2
         // cannot ping-pong between nodes forever.
         if !self.decided_views.contains(&view) {
-            outbox.push_back(ConsensusOutput::SendCertificate2(
-                certificate.cert().clone(),
-            ));
+            self.relay_cert2(certificate.cert(), outbox);
         }
         let leaf_commit = certificate.data.leaf_commit;
         let block_number = Some(certificate.data.block_number);
@@ -2446,8 +2533,7 @@ impl<T: NodeType> Consensus<T> {
                 epoch: Some(epoch),
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         )
         .map(TimeoutVote::V2);
@@ -2481,14 +2567,7 @@ impl<T: NodeType> Consensus<T> {
             .locked_cert
             .clone()
             .filter(|cert| cert.view_number() != ViewNumber::genesis());
-        let vote = match TimeoutBallot::sign(
-            view,
-            epoch,
-            lock,
-            &self.public_key,
-            &self.private_key,
-            &self.upgrade_lock,
-        ) {
+        let vote = match TimeoutBallot::sign(view, epoch, lock, &self.signer, &self.upgrade_lock) {
             Ok(ballot) => TimeoutVote::V3(ballot),
             Err(err) => {
                 warn!(%view, %err, "failed to create timeout vote");
@@ -3036,14 +3115,16 @@ impl<T: NodeType> Consensus<T> {
             view,
             crate::leader_trace::LeaderEvent::ProposalAssembled
         );
-        let signature =
-            match T::SignatureKey::sign(&self.private_key, proposed_leaf.commit().as_ref()) {
-                Ok(sig) => sig,
-                Err(err) => {
-                    warn!(%view, %err, "failed to sign proposal");
-                    return;
-                },
-            };
+        let signature = match self
+            .signer
+            .sign(Some(proposal_epoch), proposed_leaf.commit().as_ref())
+        {
+            Ok(sig) => sig,
+            Err(err) => {
+                warn!(%view, %err, "failed to sign proposal");
+                return;
+            },
+        };
 
         let message = SignedProposal {
             data: proposal,
@@ -3203,7 +3284,7 @@ impl<T: NodeType> Consensus<T> {
             cert1,
             timeout,
         };
-        let message = match ReVoteMessage::new(revote, &self.private_key) {
+        let message = match ReVoteMessage::new(revote, &self.signer) {
             Ok(message) => message,
             Err(err) => {
                 warn!(%view, %err, "failed to sign re-vote request");
@@ -3296,7 +3377,7 @@ impl<T: NodeType> Consensus<T> {
             leaf.fill_block_payload_unchecked(payload.clone());
         }
         let mut decided = vec![leaf];
-        let mut vid_shares = vec![self.signed_vid_share(proposal)];
+        let mut vid_shares = vec![self.vid_share_of(proposal)];
 
         let mut parent_view = proposal.justify_qc.view_number();
         let mut parent_commit = proposal.justify_qc.data.leaf_commit;
@@ -3312,7 +3393,7 @@ impl<T: NodeType> Consensus<T> {
             {
                 leaf.fill_block_payload_unchecked(payload.clone());
             }
-            vid_shares.push(self.signed_vid_share(proposal));
+            vid_shares.push(self.vid_share_of(proposal));
             decided.push(leaf);
             parent_view = proposal.justify_qc.view_number();
             parent_commit = proposal.justify_qc.data.leaf_commit;
@@ -3773,8 +3854,7 @@ impl<T: NodeType> Consensus<T> {
                 block_number: Some(proposal.block_header.block_number()),
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -3919,7 +3999,7 @@ impl<T: NodeType> Consensus<T> {
                     self.current_epoch,
                 ));
             }
-            outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
+            self.relay_cert1(&cert1, outbox);
             // Persist the new lock; `release_vote2` gates the phase-2 vote on it.
             outbox.push_back(ConsensusOutput::PersistHighQc(cert1));
         }
@@ -3970,8 +4050,7 @@ impl<T: NodeType> Consensus<T> {
                 block_number: block,
             },
             view,
-            &self.public_key,
-            &self.private_key,
+            &self.signer,
             &self.upgrade_lock,
         ) {
             Ok(vote) => vote,
@@ -4128,22 +4207,17 @@ impl<T: NodeType> Consensus<T> {
         if !self.staked_in_epoch(epoch) {
             return;
         }
-        let vote = match SimpleVote::create_signed_vote(
-            data,
-            view,
-            &self.public_key,
-            &self.private_key,
-            &self.upgrade_lock,
-        ) {
-            Ok(vote) => Vote1 {
-                vote,
-                state_vote: None,
-            },
-            Err(err) => {
-                warn!(%view, %err, "failed to sign re-vote");
-                return;
-            },
-        };
+        let vote =
+            match SimpleVote::create_signed_vote(data, view, &self.signer, &self.upgrade_lock) {
+                Ok(vote) => Vote1 {
+                    vote,
+                    state_vote: None,
+                },
+                Err(err) => {
+                    warn!(%view, %err, "failed to sign re-vote");
+                    return;
+                },
+            };
         info!(%view, %epoch, %block_view, "re-vote on the last block of the epoch");
         self.voted_1_views.insert(ViewEpoch(view, epoch));
         self.vote1_parent.insert(view, block_view);
@@ -4287,12 +4361,12 @@ impl<T: NodeType> Consensus<T> {
 
     #[instrument(level = "trace", skip_all)]
     fn is_leader(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
-        self.leader_of(view, epoch).as_ref() == Some(&self.public_key)
+        self.leader_of(view, epoch).as_ref() == Some(self.signer.id(Some(epoch)))
     }
 
     fn staked_in_epoch(&self, epoch: EpochNumber) -> bool {
         match self.stake_table_coordinator.membership_for_epoch(epoch) {
-            Ok(stake_table) => stake_table.has_stake(&self.public_key),
+            Ok(stake_table) => stake_table.has_stake(self.signer.id(Some(epoch))),
             Err(err) => {
                 warn!(%epoch, %err, "failed to get stake table");
                 false

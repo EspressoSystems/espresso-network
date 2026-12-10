@@ -480,9 +480,8 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::marker::PhantomData;
+    use std::{collections::BTreeMap, marker::PhantomData};
 
-    use bitvec::vec::BitVec;
     use committable::Commitment;
     use espresso_types::PrivKey;
     use hotshot_query_service_types::availability::LeafQueryData;
@@ -490,7 +489,7 @@ mod test {
         data::{EpochNumber, ViewNumber},
         simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2},
         simple_vote::{NextEpochQuorumData2, QuorumData2, VersionedVoteData, Vote2Data},
-        traits::signature_key::SignatureKey,
+        traits::signature_key::{SchemeId, SignatureKey},
         vote::Certificate as _,
     };
     use pretty_assertions::assert_eq;
@@ -705,13 +704,10 @@ mod test {
         let pp = PubKey::public_parameter(entries, supermajority_threshold(total));
         let sigs = keys
             .iter()
-            .map(|key| PubKey::sign(key, msg).unwrap())
-            .collect::<Vec<_>>();
-        PubKey::assemble(
-            &pp,
-            &std::iter::repeat_n(true, keys.len()).collect::<BitVec>(),
-            &sigs,
-        )
+            .map(|key| PubKey::sign(key, msg, SchemeId::Bls).unwrap())
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        PubKey::assemble(&pp, &sigs).unwrap()
     }
 
     fn boundary_signed_qc(

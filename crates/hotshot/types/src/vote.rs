@@ -12,9 +12,9 @@ use std::{
 };
 
 use alloy_primitives::{FixedBytes, U256};
-use bitvec::{bitvec, vec::BitVec};
 use committable::{Commitment, Committable};
 use hotshot_utils::anytrace::*;
+use jf_signature::SignatureError;
 use tracing::error;
 use vbs::version::Version;
 
@@ -22,7 +22,7 @@ use crate::{
     PeerConfig,
     data::ViewNumber,
     epoch_membership::EpochMembership,
-    light_client::{LightClientState, StakeTableState},
+    light_client::{CircuitField, LightClientState, StakeTableState},
     message::UpgradeLock,
     simple_certificate::{LightClientStateUpdateCertificateV2, Threshold},
     simple_vote::{LightClientStateUpdateVote2, VersionedVoteData, Voteable},
@@ -118,14 +118,9 @@ pub trait Certificate<TYPES: NodeType, T>: HasViewNumber {
         upgrade_lock: &UpgradeLock<TYPES>,
     ) -> Result<Commitment<VersionedVoteData<TYPES, Self::Voteable>>>;
 }
-/// Mapping of vote commitment to signatures and bitvec
-type SignersMap<COMMITMENT, KEY> = HashMap<
-    COMMITMENT,
-    (
-        BitVec,
-        Vec<<KEY as SignatureKey>::PureAssembledSignatureType>,
-    ),
->;
+/// Mapping of vote commitment to the signatures, each under its signer's stake table index.
+type SignersMap<COMMITMENT, KEY> =
+    HashMap<COMMITMENT, BTreeMap<usize, <KEY as SignatureKey>::PureAssembledSignatureType>>;
 
 #[allow(clippy::type_complexity)]
 /// Accumulates votes until a certificate is formed.  This implementation works for all simple vote and certificate pairs
@@ -140,8 +135,8 @@ pub struct VoteAccumulator<
         TYPES::SignatureKey,
         <TYPES::SignatureKey as SignatureKey>::PureAssembledSignatureType,
     >,
-    /// A bitvec to indicate which node is active and send out a valid signature for certificate aggregation, this automatically do uniqueness check
-    /// And a list of valid signatures for certificate aggregation
+    /// The valid signatures for certificate aggregation, each under its signer's stake table
+    /// index, so a signer is counted once and the order votes arrived in is not kept
     pub signers: SignersMap<
         Commitment<VersionedVoteData<TYPES, <VOTE as Vote<TYPES>>::Commitment>>,
         TYPES::SignatureKey,
@@ -173,9 +168,19 @@ impl<
     }
 
     /// Add a vote to the total accumulated votes for the given epoch.
-    /// Returns the accumulator or the certificate if we
-    /// have accumulated enough votes to exceed the threshold for creating a certificate.
-    pub fn accumulate(&mut self, vote: &VOTE, membership: EpochMembership<TYPES>) -> Option<CERT> {
+    ///
+    /// Returns `None` until the votes for one commitment reach the threshold for creating a
+    /// certificate, and the certificate once they do.
+    ///
+    /// Returns `Some(Err(_))` if the votes reach the threshold and their signatures do not
+    /// assemble into a certificate. The vote stays counted, so every later vote for the
+    /// commitment fails the same way until the caller calls [`Self::clear`] and accumulates
+    /// again without the signature at fault.
+    pub fn accumulate(
+        &mut self,
+        vote: &VOTE,
+        membership: EpochMembership<TYPES>,
+    ) -> Option<std::result::Result<CERT, SignatureError>> {
         let key = vote.signing_key();
 
         let vote_commitment = match VersionedVoteData::new(
@@ -199,7 +204,6 @@ impl<
 
         let stake_table_entry = CERT::stake_table_entry(&membership, &key)?;
         let stake_table = CERT::stake_table(&membership);
-        let total_nodes = CERT::total_nodes(&membership);
         let threshold = CERT::threshold(&membership);
 
         let vote_node_id = stake_table
@@ -218,44 +222,39 @@ impl<
         if total_vote_map.contains_key(&key) {
             return None;
         }
-        let (signers, sig_list) = self
-            .signers
-            .entry(vote_commitment)
-            .or_insert((bitvec![0; total_nodes], Vec::new()));
-        if signers.get(vote_node_id).as_deref() == Some(&true) {
+        let signatures = self.signers.entry(vote_commitment).or_default();
+        if signatures.contains_key(&vote_node_id) {
             error!("Node id is already in signers list");
             return None;
         }
-        signers.set(vote_node_id, true);
-        sig_list.push(original_signature);
+        signatures.insert(vote_node_id, original_signature);
 
         *total_stake_casted += stake_table_entry.stake_table_entry.stake();
         total_vote_map.insert(key, (vote.signature(), vote_commitment));
 
-        if *total_stake_casted >= threshold {
-            // Assemble QC
-            let stake_table_entries = StakeTableEntries::<TYPES>::from(stake_table).0;
-            let real_qc_pp: <<TYPES as NodeType>::SignatureKey as SignatureKey>::QcParams<'_> =
-                <TYPES::SignatureKey as SignatureKey>::public_parameter(
-                    &stake_table_entries,
-                    threshold,
-                );
-
-            let real_qc_sig = <TYPES::SignatureKey as SignatureKey>::assemble(
-                &real_qc_pp,
-                signers.as_bitslice(),
-                &sig_list[..],
-            );
-
-            let cert = CERT::create_signed_certificate(
-                vote_commitment,
-                vote.date().clone(),
-                real_qc_sig,
-                vote.view_number(),
-            );
-            return Some(cert);
+        if *total_stake_casted < threshold {
+            return None;
         }
-        None
+
+        // Assemble QC
+        let stake_table_entries = StakeTableEntries::<TYPES>::from(stake_table).0;
+        let real_qc_pp: <<TYPES as NodeType>::SignatureKey as SignatureKey>::QcParams<'_> =
+            <TYPES::SignatureKey as SignatureKey>::public_parameter(
+                &stake_table_entries,
+                threshold,
+            );
+
+        let cert = <TYPES::SignatureKey as SignatureKey>::assemble(&real_qc_pp, signatures).map(
+            |real_qc_sig| {
+                CERT::create_signed_certificate(
+                    vote_commitment,
+                    vote.date().clone(),
+                    real_qc_sig,
+                    vote.view_number(),
+                )
+            },
+        );
+        Some(cert)
     }
 }
 
@@ -278,18 +277,19 @@ pub struct LightClientStateUpdateVoteAccumulator<TYPES: NodeType> {
             >,
         ),
     >,
-
-    pub upgrade_lock: UpgradeLock<TYPES>,
 }
 
 impl<TYPES: NodeType> LightClientStateUpdateVoteAccumulator<TYPES> {
     /// Add a vote to the total accumulated votes for the given epoch.
     /// Returns the accumulator or the certificate if we
     /// have accumulated enough votes to exceed the threshold for creating a certificate.
+    ///
+    /// `signed_state_digest` is derived from the vote's state, never taken from the vote.
     pub fn accumulate(
         &mut self,
         key: &TYPES::SignatureKey,
         vote: &LightClientStateUpdateVote2<TYPES>,
+        signed_state_digest: CircuitField,
         membership: &EpochMembership<TYPES>,
     ) -> Option<LightClientStateUpdateCertificateV2<TYPES>> {
         let epoch = membership.epoch();
@@ -309,16 +309,11 @@ impl<TYPES: NodeType> LightClientStateUpdateVoteAccumulator<TYPES> {
             error!("Invalid light client state update vote {vote:?}");
             return None;
         }
-        // only verify the new state signature on the new version
-        if self
-            .upgrade_lock
-            .proposal2_version(ViewNumber::new(vote.light_client_state.view_number))
-            && !<TYPES::StateSignatureKey as LCV3StateSignatureKey>::verify_state_sig(
-                &state_ver_key,
-                &vote.signature,
-                vote.signed_state_digest,
-            )
-        {
+        if !<TYPES::StateSignatureKey as LCV3StateSignatureKey>::verify_state_sig(
+            &state_ver_key,
+            &vote.signature,
+            signed_state_digest,
+        ) {
             error!("Invalid light client state update vote {vote:?}");
             return None;
         }

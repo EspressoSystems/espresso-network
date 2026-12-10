@@ -19,7 +19,6 @@ use std::{
     sync::Arc,
 };
 
-use bitvec::bitvec;
 use committable::{Commitment, Committable};
 use futures::future::BoxFuture;
 use hotshot_example_types::{
@@ -29,21 +28,23 @@ use hotshot_example_types::{
     storage_types::TestStorage,
 };
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, Leaf2, VidCommitment, VidDisperse2, VidDisperseShare2, ViewNumber},
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     message::{Proposal as SignedProposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::{TimeoutCertificate3, TimeoutEvidence},
     simple_vote::{
-        LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data, Voteable,
+        HasEpoch, LockView, QuorumData2, SimpleVote, TimeoutData3, VersionedVoteData, Vote2Data,
+        Voteable,
     },
     stake_table::{HSStakeTable, StakeTableEntries},
     traits::{
         BlockPayload,
         block_contents::BlockHeader,
         election::Membership,
-        signature_key::{SignatureKey, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     vote::{Certificate, Vote},
 };
@@ -54,6 +55,7 @@ use crate::{
     message::{Certificate1, Certificate2, Proposal},
     tests::common::{
         coordinator_builder::build_genesis_cert1,
+        signing::test_signer,
         utils::{
             MockBlock, STAKE_TABLE_CAPACITY, StakeTableSchedule, StateCert,
             build_state_cert_for_test, epoch_length, extract_vid_shares,
@@ -105,7 +107,7 @@ pub struct Cache {
     /// By view, epoch and lock, the anchor's being `None`.
     timeout_certs: BTreeMap<(u64, u64, Option<CertKey>), TimeoutCertificate3<TestTypes>>,
     /// Each node's keys, by its number less one.
-    keys: Vec<(BLSPubKey, BLSPrivKey)>,
+    keys: Vec<(BLSPubKey, ConsensusPrivKey)>,
     /// The DRB result computed from an epoch root, by the root's leaf
     /// commitment and the epoch the result is for.
     drbs: BTreeMap<(Commitment<Leaf2<TestTypes>>, u64), DrbResult>,
@@ -122,9 +124,9 @@ pub struct World {
     epoch_height: u64,
     membership: EpochMembershipCoordinator<TestTypes>,
     committees: Committees,
-    keys: BTreeMap<BLSPubKey, BLSPrivKey>,
+    keys: BTreeMap<BLSPubKey, ConsensusPrivKey>,
     /// Each node's keys, by its number less one.
-    node_keys: Vec<(BLSPubKey, BLSPrivKey)>,
+    node_keys: Vec<(BLSPubKey, ConsensusPrivKey)>,
     genesis: Leaf2<TestTypes>,
     genesis_cert: Certificate1<TestTypes>,
     defs: HashMap<u64, format::Block>,
@@ -190,12 +192,12 @@ impl World {
     }
 
     /// Node `node`'s keys; nodes are numbered from 1.
-    pub fn key(&self, node: u64) -> (BLSPubKey, BLSPrivKey) {
+    pub fn key(&self, node: u64) -> (BLSPubKey, ConsensusPrivKey) {
         self.node_keys[(node - 1) as usize].clone()
     }
 
     /// The leader of `view` in `epoch`, with its private key.
-    pub fn leader(&self, epoch: u64, view: u64) -> (BLSPubKey, BLSPrivKey) {
+    pub fn leader(&self, epoch: u64, view: u64) -> (BLSPubKey, ConsensusPrivKey) {
         let leader = self
             .membership
             .membership_for_epoch(EpochNumber::new(epoch))
@@ -395,23 +397,20 @@ impl World {
     /// committee.
     fn certify<D, C>(&self, data: D, epoch: u64, view: u64) -> C
     where
-        D: Voteable<TestTypes> + 'static,
+        D: Voteable<TestTypes> + HasEpoch + 'static,
         C: Certificate<TestTypes, D, Voteable = D>,
     {
         let membership = self.committee(epoch);
         let view = ViewNumber::new(view);
         let upgrade_lock = test_upgrade_lock::<TestTypes>();
         let entries = StakeTableEntries::<TestTypes>::from(C::stake_table(&membership)).0;
-        let signatures: Vec<_> = entries
+        let signatures: BTreeMap<_, _> = entries
             .iter()
             .map(|e| self.vote(data.clone(), view, &e.public_key(), &upgrade_lock))
+            .enumerate()
             .collect();
         let params = BLSPubKey::public_parameter(&entries, C::threshold(&membership));
-        let signature = BLSPubKey::assemble(
-            &params,
-            bitvec![1; entries.len()].as_bitslice(),
-            &signatures,
-        );
+        let signature = BLSPubKey::assemble(&params, &signatures).unwrap();
         let commitment = VersionedVoteData::new(data.clone(), view, &upgrade_lock)
             .expect("versioned vote data")
             .commit();
@@ -449,7 +448,7 @@ impl World {
     }
 
     /// The signature of `key`'s vote for `data` at `view`.
-    fn vote<D: Voteable<TestTypes> + 'static>(
+    fn vote<D: Voteable<TestTypes> + HasEpoch + 'static>(
         &self,
         data: D,
         view: ViewNumber,
@@ -457,7 +456,7 @@ impl World {
         upgrade_lock: &UpgradeLock<TestTypes>,
     ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
         let private_key = self.keys.get(key).expect("every member is a test key");
-        SimpleVote::create_signed_vote(data, view, key, private_key, upgrade_lock)
+        SimpleVote::create_signed_vote(data, view, &test_signer(private_key), upgrade_lock)
             .expect("sign vote")
             .signature()
     }
@@ -569,8 +568,9 @@ impl World {
         };
         let leaf = Leaf2::from(proposal.clone());
         let (leader, leader_key) = self.leader(*committee_epoch, def.view);
-        let signature = <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref())
-            .expect("the leader signs the leaf");
+        let signature =
+            <BLSPubKey as SignatureKey>::sign(&leader_key, leaf.commit().as_ref(), SchemeId::Bls)
+                .expect("the leader signs the leaf");
         if epoch_length(self.epoch_height)
             .position(def.height)
             .is_root()

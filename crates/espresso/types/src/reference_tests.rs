@@ -28,7 +28,10 @@ use alloy_rlp::Encodable;
 use committable::Committable;
 use espresso_types::{StateCertQueryDataV1, StateCertQueryDataV2};
 use espresso_utils::commitment_to_u256;
-use hotshot_contract_adapter::sol_types::StakeTableV3::{ValidatorExitV2, ValidatorRegisteredV3};
+use hotshot_contract_adapter::{
+    sol_types::StakeTableV3::{ValidatorExitV2, ValidatorRegisteredV3},
+    stake_table::SlhDsaKeyBytes,
+};
 use hotshot_query_service::availability::{
     BlockQueryData, LeafQueryData, LeafQueryDataLegacy, PayloadQueryData, TransactionQueryData,
     TransactionWithProofQueryData, VidCommonQueryData,
@@ -78,6 +81,8 @@ use crate::{
     },
     v0_5::{LeaderCounts, MAX_VALIDATORS},
 };
+
+mod consensus_signatures;
 
 type V1Serializer = vbs::Serializer<StaticVersion<0, 1>>;
 type V2Serializer = vbs::Serializer<StaticVersion<0, 2>>;
@@ -872,12 +877,29 @@ fn test_registered_validator_serialization() {
                 .public_key(),
         ),
         p2p_addr: Some(NetAddr::named("localhost", 8080)),
+        slh_dsa_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);
     settings.bind(|| {
         insta::assert_binary_snapshot!("registered_validator.bin", bytes);
     });
+
+    // The same validator with an SLH-DSA key. V4 events set it, so its bytes and its
+    // commitment must not change once validators carry keys.
+    let validator = RegisteredValidator {
+        slh_dsa_key: Some(SlhDsaKeyBytes::from([0x5a; 32])),
+        ..validator
+    };
+    let mut bytes = vec![];
+    validator.encode(&mut bytes);
+    settings.bind(|| {
+        insta::assert_binary_snapshot!("registered_validator_slh_dsa.bin", bytes);
+    });
+    assert_eq!(
+        validator.commit().to_string(),
+        "VALIDATOR~L3Tj3_L2tsYDwIaNkdSDRTrnVEbhGD0kG_ys0L3LyE5J"
+    );
 
     // Test serialization with missing optional fields.
     let validator = RegisteredValidator::<BLSPubKey> {
@@ -890,6 +912,7 @@ fn test_registered_validator_serialization() {
         authenticated: false,
         x25519_key: None,
         p2p_addr: None,
+        slh_dsa_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);

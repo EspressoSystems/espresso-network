@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
 };
 
-use bincode::Options;
 use committable::{Commitment, CommitmentBoundsArkless, Committable, RawCommitmentBuilder};
 use hotshot_utils::anytrace::*;
 use jf_advz::VidScheme;
@@ -44,13 +43,10 @@ use crate::{
         BlockPayload,
         block_contents::{BlockHeader, EncodeBytes, TestableBlock},
         node_implementation::NodeType,
-        signature_key::SignatureKey,
+        signature_key::{SchemeId, SignatureKey},
         states::TestableState,
     },
-    utils::{
-        EpochTransitionIndicator, bincode_opts, genesis_epoch_from_version,
-        option_epoch_from_block_number,
-    },
+    utils::{EpochTransitionIndicator, genesis_epoch_from_version, option_epoch_from_block_number},
     vid::{
         advz::{ADVZScheme, advz_scheme},
         avidm::{AvidMScheme, init_avidm_param},
@@ -560,7 +556,9 @@ impl<TYPES: NodeType> From<VidDisperseShare2<TYPES>> for VidDisperseShare<TYPES>
 }
 
 impl<TYPES: NodeType> VidDisperseShare<TYPES> {
-    /// Consume `self` and return a `Proposal`
+    /// Consume `self` and return a `Proposal` signed with BLS. A share of an
+    /// epoch whose stake table holds keys of another scheme must be signed
+    /// through a [`Signer`](crate::signer::Signer) instead.
     pub fn to_proposal(
         self,
         private_key: &<TYPES::SignatureKey as SignatureKey>::PrivateKey,
@@ -570,7 +568,9 @@ impl<TYPES: NodeType> VidDisperseShare<TYPES> {
             Self::V1(share) => share.payload_commitment.as_ref(),
             Self::V2(share) => share.payload_commitment.as_ref(),
         };
-        let Ok(signature) = TYPES::SignatureKey::sign(private_key, payload_commitment_ref) else {
+        let Ok(signature) =
+            TYPES::SignatureKey::sign(private_key, payload_commitment_ref, SchemeId::Bls)
+        else {
             tracing::error!("VID: failed to sign dispersal share payload");
             return None;
         };
@@ -1843,29 +1843,6 @@ pub fn random_commitment<S: Committable>(rng: &mut dyn rand::RngCore) -> Commitm
         .constant_str("Random Field")
         .var_size_bytes(&random_array)
         .finalize()
-}
-
-/// Serialization for the QC assembled signature
-/// # Panics
-/// if serialization fails
-pub fn serialize_signature2<TYPES: NodeType>(
-    signatures: &<TYPES::SignatureKey as SignatureKey>::QcType,
-) -> Vec<u8> {
-    let mut signatures_bytes = vec![];
-    signatures_bytes.extend("Yes".as_bytes());
-
-    let (sig, proof) = TYPES::SignatureKey::sig_proof(signatures);
-    let proof_bytes = bincode_opts()
-        .serialize(&proof.as_bitslice())
-        .expect("This serialization shouldn't be able to fail");
-    signatures_bytes.extend("bitvec proof".as_bytes());
-    signatures_bytes.extend(proof_bytes.as_slice());
-    let sig_bytes = bincode_opts()
-        .serialize(&sig)
-        .expect("This serialization shouldn't be able to fail");
-    signatures_bytes.extend("aggregated signature".as_bytes());
-    signatures_bytes.extend(sig_bytes.as_slice());
-    signatures_bytes
 }
 
 impl<TYPES: NodeType> Committable for Leaf<TYPES> {

@@ -21,6 +21,7 @@ committable = { workspace = true }
 futures = { workspace = true }
 hotshot-contract-adapter = { workspace = true }
 hotshot-example-types = { workspace = true, optional = true }
+hotshot-metrics = { workspace = true }
 hotshot-types = { workspace = true }
 hotshot-utils = { workspace = true }
 parking_lot = { workspace = true }
@@ -38,7 +39,6 @@ versions = { workspace = true }
 
 [dev-dependencies]
 async-broadcast = { workspace = true }
-bitvec = { workspace = true }
 # Enable our own `testing` feature when building tests.
 hotshot-new-protocol = { path = ".", features = ["testing"] }
 quickcheck = { workspace = true }

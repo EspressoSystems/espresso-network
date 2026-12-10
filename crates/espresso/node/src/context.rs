@@ -19,6 +19,7 @@ use futures::{
     future::join_all,
     stream::{BoxStream, Stream, StreamExt},
 };
+use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_new_protocol::{
     coordinator::Coordinator,
     leader_trace::{CsvLeaderTracer, LeaderTracerHandle},
@@ -37,10 +38,7 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    traits::{
-        election::Membership,
-        metrics::{Counter, Gauge, Histogram, Metrics},
-    },
+    traits::election::Membership,
     upgrade_config::UpgradeConfig,
     x25519,
 };
@@ -230,7 +228,6 @@ where
             .network(coordinator_network)
             .initializer(&initializer)
             .upgrade_lock(upgrade_lock.clone())
-            .public_key(validator_config.public_key)
             .private_key(validator_config.private_key.clone())
             .state_private_key(validator_config.state_private_key.clone())
             .stake_table_capacity(stake_table_capacity)
@@ -665,7 +662,7 @@ async fn connect_startup_peers(
                 .values()
                 .map(|validator| {
                     (
-                        *validator.stake_table_key(),
+                        PubKey::from(*validator.stake_table_key()),
                         validator.x25519_key,
                         validator.p2p_addr.clone(),
                     )
@@ -1059,13 +1056,13 @@ impl Drop for TaskList {
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+    use hotshot_types::traits::signature_key::SignatureKey;
     use rstest::rstest;
 
     use super::*;
 
     fn key(i: u64) -> PubKey {
-        BLSPubKey::generated_from_seed_indexed([0; 32], i).0
+        PubKey::generated_from_seed_indexed([0; 32], i).0
     }
 
     fn x25519_key() -> Option<x25519::PublicKey> {

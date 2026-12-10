@@ -33,9 +33,11 @@ use hotshot_query_service_types::{
 };
 use hotshot_types::{
     HotShotConfig, PeerConfig,
+    consensus_signature::ConsensusQc,
     data::{Leaf2, VidCommon, VidShare, ViewChangeEvidence2},
     light_client::LCV3StateSignatureRequestBody,
     network::BuilderType,
+    signature_key::BLSPubKey,
     simple_certificate::{
         Certificate2, CertificatePair, SimpleCertificate, SuccessThreshold, Threshold,
         TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
@@ -345,8 +347,8 @@ impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
     }
 }
 
-impl From<RegisteredValidator<PubKey>> for proto::Validator {
-    fn from(registered: RegisteredValidator<PubKey>) -> Self {
+impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
+    fn from(registered: RegisteredValidator<BLSPubKey>) -> Self {
         let mut delegators: Vec<_> = registered
             .delegators
             .into_iter()
@@ -849,13 +851,17 @@ where
 }
 
 /// An aggregate signature and who signed it.
-fn qc_signatures(
-    (signature, signers): &<PubKey as SignatureKey>::QcType,
-) -> proto::QuorumSignatures {
+fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatures {
+    // `SignatureKey` has no accessor for the aggregate, which only a scheme that aggregates has.
+    let signature = match qc {
+        ConsensusQc::Bls(signature, _) => signature.to_string(),
+        // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
+        ConsensusQc::SlhDsa(_) => String::new(),
+    };
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
     proto::QuorumSignatures {
-        signature: signature.to_string(),
-        signers: signers.iter().by_vals().collect(),
+        signature,
+        signers: PubKey::signer_bits(qc).iter().by_vals().collect(),
     }
 }
 

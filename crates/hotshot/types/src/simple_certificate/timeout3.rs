@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::QuorumCertificate2;
 use crate::{
-    data::{EpochNumber, ViewNumber, serialize_signature2},
+    data::{EpochNumber, ViewNumber},
     message::UpgradeLock,
     simple_vote::{HasEpoch, LockView, TimeoutData3, TimeoutLock, VersionedVoteData},
     traits::{
@@ -106,27 +106,26 @@ impl<T: NodeType> TimeoutCertificate3<T> {
             "the lock certificate does not certify the latest lock of the votes"
         );
         let params = T::SignatureKey::public_parameter(stake_table, U256::ZERO);
-        let aggregate = |signers: BTreeMap<usize, _>| {
-            let mut bits = bitvec![0; stake_table.len()];
-            for index in signers.keys() {
-                bits.set(*index, true);
-            }
-            let signatures: Vec<_> = signers.into_values().collect();
-            T::SignatureKey::assemble(&params, &bits, &signatures)
+        let aggregate = |signatures: &BTreeMap<usize, _>| {
+            T::SignatureKey::assemble(&params, signatures)
+                .wrap()
+                .context(|e| warn!("failed to assemble timeout signatures: {e}"))
         };
         let earlier = by_lock
             .into_iter()
-            .map(|(lock, signers)| TimeoutSignatures {
-                lock,
-                signatures: aggregate(signers),
+            .map(|(lock, signers)| {
+                Ok(TimeoutSignatures {
+                    lock,
+                    signatures: aggregate(&signers)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             view_number: view,
             epoch,
             latest: LatestTimeoutSignatures {
                 lock_cert,
-                signatures: aggregate(latest),
+                signatures: aggregate(&latest)?,
             },
             earlier,
         })
@@ -219,7 +218,7 @@ impl<T: NodeType> TimeoutCertificate3<T> {
         let mut seen = bitvec![0; stake_table.len()];
         let mut weight = U256::ZERO;
         for (_, signatures) in self.groups() {
-            let (_, signers) = T::SignatureKey::sig_proof(signatures);
+            let signers = T::SignatureKey::signer_bits(signatures);
             ensure!(
                 signers.len() == stake_table.len(),
                 "signer bit vector does not match the stake table"
@@ -285,7 +284,7 @@ impl<T: NodeType> Committable for TimeoutCertificate3<T> {
         for (lock, signatures) in self.groups() {
             builder = builder
                 .field("data", self.data(lock).commit())
-                .var_size_field("signatures", &serialize_signature2::<T>(signatures));
+                .var_size_field("signatures", &T::SignatureKey::commitment_bytes(signatures));
         }
         builder
             .optional("lock certificate", &self.latest.lock_cert)

@@ -9,6 +9,7 @@ use std::{
 };
 
 use hotshot_types::{
+    consensus_pub_key::ConsensusPubKey,
     signature_key::{BLSPubKey, BuilderKey, SchnorrPubKey},
     traits::node_implementation::NodeType,
 };
@@ -246,6 +247,37 @@ impl NodeType for TestTwoStakeTablesTypes {
     type StateSignatureKey = SchnorrPubKey;
 }
 
+/// The node type of test networks whose keys have a BLS form and an SLH-DSA
+/// form. It is [`TestTypes`] with the consensus key of the sequencer, so a test
+/// can switch a network from BLS to SLH-DSA at an epoch: see the `dual_key`
+/// module, behind this crate's `openssl` feature.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Hash,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct TestTypesDualKey;
+impl NodeType for TestTypesDualKey {
+    type BlockHeader = TestBlockHeader;
+    type BlockPayload = TestBlockPayload;
+    type SignatureKey = ConsensusPubKey;
+    type Transaction = TestTransaction;
+    type ValidatedState = TestValidatedState;
+    type InstanceState = TestInstanceState;
+    type Membership =
+        StrictMembership<TestTypesDualKey, StaticStakeTable<ConsensusPubKey, SchnorrPubKey>>;
+    type BuilderSignatureKey = BuilderKey;
+    type StateSignatureKey = SchnorrPubKey;
+}
+
 #[non_exhaustive]
 pub struct TestVersions {
     pub test: Upgrade,
@@ -316,11 +348,14 @@ mod tests {
 
     fn timeout_cert_v3() -> TimeoutCertificate3<TestTypes> {
         use alloy::primitives::U256;
-        use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+        use hotshot_types::{
+            signature_key::BLSPubKey,
+            traits::signature_key::{SchemeId, SignatureKey},
+        };
 
         let (key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
         let entries = vec![key.stake_table_entry(U256::from(1))];
-        let signature = BLSPubKey::sign(&private_key, b"timeout").unwrap();
+        let signature = BLSPubKey::sign(&private_key, b"timeout", SchemeId::Bls).unwrap();
         TimeoutCertificate3::assemble(
             ViewNumber::new(7),
             EpochNumber::new(1),

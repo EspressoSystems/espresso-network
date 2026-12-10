@@ -9,6 +9,7 @@ use hotshot_example_types::{
     node_types::TestTypes,
     state_types::TestInstanceState,
 };
+use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     addr::NetAddr,
     consensus::{ConsensusMetricsValue, PayloadWithMetadata},
@@ -19,7 +20,7 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     simple_certificate::UpgradeCertificate,
     simple_vote::UpgradeProposalData,
-    traits::{BlockPayload, metrics::NoMetrics, signature_key::SignatureKey},
+    traits::{BlockPayload, signature_key::SignatureKey},
     upgrade_config::UpgradeConfig,
     x25519::Keypair,
 };
@@ -1077,7 +1078,6 @@ async fn coordinator_maker_wires_the_tracer_to_the_block_builder() {
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .public_key(public_key)
         .private_key(private_key)
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
