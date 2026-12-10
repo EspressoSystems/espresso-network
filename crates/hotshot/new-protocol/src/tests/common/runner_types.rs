@@ -176,14 +176,22 @@ fn dual_key_test_validator(index: usize) -> ValidatorConfig<TestTypesDualKey> {
 
 /// `validator` with the x25519 key of its private key and the address of
 /// `connect_info`.
+///
+/// # Panics
+/// If that x25519 key is not the one in `connect_info`, the key the runner
+/// gave the node's network.
 fn with_connect_info(
     mut validator: ValidatorConfig<TestTypesDualKey>,
     connect_info: &PeerConnectInfo,
 ) -> ValidatorConfig<TestTypesDualKey> {
-    validator.x25519_keypair = Some(
-        Keypair::derive_from::<ConsensusPubKey>(&validator.private_key)
-            .expect("a test key derives an x25519 key"),
+    let keypair = Keypair::derive_from::<ConsensusPubKey>(&validator.private_key)
+        .expect("a test key derives an x25519 key");
+    assert_eq!(
+        keypair.public_key(),
+        connect_info.x25519_key,
+        "the membership's x25519 key differs from the network's"
     );
+    validator.x25519_keypair = Some(keypair);
     validator.p2p_addr = Some(connect_info.p2p_addr.clone());
     validator
 }

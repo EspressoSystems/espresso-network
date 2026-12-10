@@ -385,6 +385,14 @@ impl<T: RunnerTypes> NetworkRunner<T> {
         result
     }
 
+    /// Whether a node change moves a node to another address.
+    fn moves_a_node(&self) -> bool {
+        self.node_changes
+            .iter()
+            .flat_map(|(_, changes)| changes)
+            .any(|change| matches!(change.action, NodeAction::RestartAt(_)))
+    }
+
     pub fn node_storages(&self) -> &[TestStorage<T>] {
         &self.node_storages
     }
@@ -472,6 +480,12 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             self.key_switch_epoch.is_none() || self.blocked_pairs.is_empty(),
             "a dual-key network is incompatible with blocked_pairs: every validator's connect \
              info carries its real address, so the first epoch change would heal the partition"
+        );
+        assert!(
+            self.key_switch_epoch.is_none() || !self.moves_a_node(),
+            "a dual-key network is incompatible with NodeAction::RestartAt: every validator's \
+             connect info keeps its first address, so a moved node is unreachable under its \
+             SLH-DSA key"
         );
 
         self.node_storages = (0..self.num_nodes)
