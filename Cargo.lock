@@ -2655,6 +2655,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "consensus-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "committable",
+ "consensus-api",
+ "consensus-store",
+ "hotshot-example-types",
+ "hotshot-new-protocol",
+ "hotshot-types",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "vbs",
+]
+
+[[package]]
 name = "consensus-store"
 version = "0.1.0"
 dependencies = [
