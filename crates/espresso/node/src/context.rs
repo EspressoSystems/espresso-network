@@ -646,15 +646,15 @@ async fn connect_startup_peers(
     let started = Instant::now();
     let held = network.sender().peer_keys();
     let l1_finalized_peers = {
-        let l1_block = instance_state
+        let finalized = instance_state
             .l1_client
-            .finalized_number_within_wait()
+            .finalized_within_wait()
             .await
             .context("dialing the validators active on L1")?;
         let validators = match membership_coordinator
             .membership()
             .fetcher()
-            .validator_set_at(l1_block, version)
+            .validator_set_at(finalized, version)
             .await
         {
             Ok(set) => set

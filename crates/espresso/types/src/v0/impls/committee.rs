@@ -4361,7 +4361,11 @@ mod tests {
             .validator_set_from_stored_events(1, version)
             .await
             .unwrap();
-        let fetched = fetcher.validator_set_at(1, version).await.unwrap();
+        let finalized = crate::L1BlockInfo {
+            number: 1,
+            ..Default::default()
+        };
+        let fetched = fetcher.validator_set_at(finalized, version).await.unwrap();
 
         assert!(!stored.active_validators.is_empty());
         assert_eq!(stored.active_validators, fetched.active_validators);

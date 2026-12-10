@@ -642,6 +642,25 @@ impl Service<RequestPacket> for SwitchingTransport {
 
 #[cfg(feature = "node")]
 impl SwitchingTransport {
+    /// Moves to the next provider, for an answer that is a healthy response but wrong, which the
+    /// transport never scores. Does nothing once the transport has left `generation`, so a stale
+    /// verdict cannot skip the provider that replaced the one it judged.
+    pub(crate) fn fail_over(&self, generation: usize) {
+        let current_transport = self.current_transport.read().clone();
+        if current_transport.generation != generation {
+            return;
+        }
+        {
+            let mut status = current_transport.status.write();
+            if status.shutting_down {
+                return;
+            }
+            status.shutting_down = true;
+        }
+        self.metrics.failovers.add(1);
+        self.switch_to(generation + 1, current_transport);
+    }
+
     fn switch_to(&self, next_gen: usize, current_transport: SingleTransport) -> SingleTransport {
         let next_index = next_gen % self.urls.len();
         let url = self.urls[next_index].clone();
@@ -987,15 +1006,14 @@ impl L1Client {
         self.lock_once_finalized_reaches(number).await.1
     }
 
-    /// The number of the latest finalized block; waits up to `L1_FINALIZED_WAIT` for the first one.
-    pub async fn finalized_number_within_wait(&self) -> anyhow::Result<u64> {
-        let block = tokio::time::timeout(
+    /// The latest finalized block; waits up to `L1_FINALIZED_WAIT` for the first one.
+    pub async fn finalized_within_wait(&self) -> anyhow::Result<L1BlockInfo> {
+        tokio::time::timeout(
             L1_FINALIZED_WAIT,
             self.wait_for_latest_finalized_at_least(0),
         )
         .await
-        .context("no L1 finalized block yet")?;
-        Ok(block.number)
+        .context("no L1 finalized block yet")
     }
 
     /// Wait until the finalized block number reaches at least `number`, returning the locked
@@ -1454,7 +1472,8 @@ impl L1Client {
         self.transport.metrics()
     }
 
-    async fn retry_delay(&self) {
+    /// Sleeps for `l1_retry_delay`, the pause between attempts at a failed L1 operation.
+    pub async fn retry_delay(&self) {
         sleep(self.options().l1_retry_delay).await;
     }
 }
@@ -2208,7 +2227,7 @@ mod test {
             .unwrap();
 
         let start = tokio::time::Instant::now();
-        let err = l1_client.finalized_number_within_wait().await.unwrap_err();
+        let err = l1_client.finalized_within_wait().await.unwrap_err();
 
         assert!(start.elapsed() >= L1_FINALIZED_WAIT);
         assert!(
