@@ -1203,6 +1203,43 @@ pub mod testing {
             self.config.stake_table_capacity = stake_table_capacity;
             self
         }
+
+        /// Names every node by its SLH-DSA key in the genesis stake table and DA committee, as
+        /// the nodes of a benchmark fleet register with the orchestrator, so consensus signs with
+        /// SLH-DSA from the first block. Node `i` gets a deterministic SLH-DSA secret beside its
+        /// BLS secret, which still derives its cliquenet x25519 key.
+        pub fn slh_dsa_genesis(mut self) -> Self {
+            let mut registrations = Vec::with_capacity(NUM_NODES);
+            for i in 0..NUM_NODES {
+                let slh_dsa = SlhDsaPrivKey::from_seed(&[i as u8 + 1; 48])
+                    .expect("a seed of the right length");
+                self.priv_keys[i] =
+                    ConsensusPrivKey::new(self.priv_keys[i].bls().clone(), Some(slh_dsa));
+                let registration = ValidatorConfig::<SeqTypes> {
+                    public_key: PubKey::from_private(&self.priv_keys[i]),
+                    private_key: self.priv_keys[i].clone(),
+                    stake_value: self.config.known_nodes_with_stake[i]
+                        .stake_table_entry
+                        .stake_amount,
+                    state_public_key: self.state_key_pairs[i].ver_key(),
+                    state_private_key: self.state_key_pairs[i].sign_key(),
+                    is_da: true,
+                    x25519_keypair: Some(
+                        x25519::Keypair::derive_from::<PubKey>(&self.priv_keys[i])
+                            .expect("x25519 keypair derivation should succeed"),
+                    ),
+                    p2p_addr: Some(self.coordinator_addrs[i].clone()),
+                };
+                registrations.push(
+                    registration_in_scheme(registration, SchemeId::SlhDsa)
+                        .expect("the node holds an SLH-DSA secret")
+                        .public_config(),
+                );
+            }
+            self.config.known_da_nodes = registrations.clone();
+            self.config.known_nodes_with_stake = registrations;
+            self
+        }
     }
 
     impl<const NUM_NODES: usize> Default for TestConfigBuilder<NUM_NODES> {
@@ -2223,6 +2260,174 @@ mod test {
 
         fn bls_key(keys: &KeySet) -> PubKey {
             PubKey::Bls(BLSPubKey::from(&keys.staking))
+        }
+
+        fn slh_dsa_secret() -> SlhDsaPrivKey {
+            SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+    }
+
+    /// Benchmark only: a fleet whose genesis stake table names every node by its SLH-DSA key.
+    mod bench_slh_dsa_genesis {
+        use hotshot_types::consensus_signature::{ConsensusPrivKey, ConsensusQc};
+
+        use super::*;
+
+        #[rstest::rstest]
+        #[case::unset(None)]
+        #[case::zero(Some("0"))]
+        #[case::word_false(Some("false"))]
+        fn bench_genesis_scheme_is_bls_when_unset_or_off(#[case] value: Option<&str>) {
+            assert_eq!(bench_genesis_scheme(value).unwrap(), SchemeId::Bls);
+        }
+
+        #[rstest::rstest]
+        #[case::one("1")]
+        #[case::word_true("true")]
+        fn bench_genesis_scheme_is_slh_dsa_when_on(#[case] value: &str) {
+            assert_eq!(bench_genesis_scheme(Some(value)).unwrap(), SchemeId::SlhDsa);
+        }
+
+        /// A typo must not silently run a BLS benchmark.
+        #[rstest::rstest]
+        #[case::yes("yes")]
+        #[case::scheme_name("slh-dsa")]
+        #[case::empty("")]
+        #[case::trailing_space("TRUE ")]
+        fn bench_genesis_scheme_rejects_other_values(#[case] value: &str) {
+            let scheme = bench_genesis_scheme(Some(value));
+            assert!(scheme.is_err(), "{value:?} gave {scheme:?}");
+        }
+
+        #[rstest::rstest]
+        #[case::with_slh_dsa_secret(Some(slh_dsa_secret()))]
+        #[case::without_slh_dsa_secret(None)]
+        fn registration_in_scheme_bls_keeps_the_registration(
+            #[case] slh_dsa: Option<SlhDsaPrivKey>,
+        ) {
+            let original = registration(slh_dsa);
+
+            let registered = registration_in_scheme(original.clone(), SchemeId::Bls).unwrap();
+
+            assert_eq!(registered.public_key, original.public_key);
+            assert_eq!(registered.public_config(), original.public_config());
+            assert_keeps_all_but_the_public_key(&registered, &original);
+        }
+
+        #[test]
+        fn registration_in_scheme_slh_dsa_names_the_node_by_its_slh_dsa_key() {
+            let secret = slh_dsa_secret();
+            let original = registration(Some(secret.clone()));
+            let slh_dsa_key = PubKey::SlhDsa(secret.public_key());
+
+            let registered = registration_in_scheme(original.clone(), SchemeId::SlhDsa).unwrap();
+
+            assert_eq!(registered.public_key, slh_dsa_key);
+            let entry = registered.public_config();
+            let original_entry = original.public_config();
+            assert_eq!(entry.stake_table_entry.stake_key, slh_dsa_key);
+            assert_eq!(
+                entry.stake_table_entry.stake_amount,
+                original_entry.stake_table_entry.stake_amount
+            );
+            assert_eq!(entry.state_ver_key, original_entry.state_ver_key);
+            assert_eq!(entry.connect_info, original_entry.connect_info);
+            assert_keeps_all_but_the_public_key(&registered, &original);
+        }
+
+        #[test]
+        fn registration_in_scheme_slh_dsa_without_secret_fails() {
+            let registered = registration_in_scheme(registration(None), SchemeId::SlhDsa);
+
+            assert!(
+                registered.is_err(),
+                "registered as {:?}",
+                registered.map(|config| config.public_key)
+            );
+        }
+
+        /// A network whose genesis stake table and DA committee are the nodes' SLH-DSA
+        /// registrations, as a benchmark fleet's are, signs with SLH-DSA from the first block. Its
+        /// epoch height keeps every block in the genesis epochs, as the fleet's does.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn slh_dsa_genesis_network_decides_with_slh_dsa_certificates() {
+            const LEAVES_TO_CHECK: usize = 5;
+
+            let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+            let config = TestNetworkConfigBuilder::default()
+                .api_config(Options::with_port(port))
+                .network_config(
+                    TestConfigBuilder::default()
+                        .epoch_height(1_000_000)
+                        .slh_dsa_genesis()
+                        .build(),
+                )
+                .build();
+            let network = TestNetwork::new(config, TEST_UPGRADE).await;
+            let mut events = network.server.event_stream();
+
+            let txn = Transaction::new(NamespaceId::from(1_u32), vec![1, 2, 3]);
+            network
+                .server
+                .submit_transaction(txn)
+                .await
+                .expect("Failed to submit transaction");
+
+            let mut checked = 0;
+            let decided = tokio::time::timeout(Duration::from_secs(120), async {
+                while checked < LEAVES_TO_CHECK {
+                    let event = events.next().await.expect("the event stream ended");
+                    let Some(leaf_chain) = decided_leaves(&event) else {
+                        continue;
+                    };
+                    // The genesis QC, which justifies the leaf of height 1, holds no signatures.
+                    for LeafInfo { leaf, .. } in leaf_chain.iter().filter(|i| i.leaf.height() > 1) {
+                        let signatures = &leaf.justify_qc().signatures;
+                        assert!(
+                            matches!(signatures, Some(ConsensusQc::SlhDsa(_))),
+                            "the leaf of height {} is justified by {signatures:?}",
+                            leaf.height()
+                        );
+                        checked += 1;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                decided.is_ok(),
+                "only {checked} leaves above height 1 were decided within the timeout"
+            );
+        }
+
+        /// `registered` keeps every field of `original` but its public key.
+        fn assert_keeps_all_but_the_public_key(
+            registered: &ValidatorConfig<SeqTypes>,
+            original: &ValidatorConfig<SeqTypes>,
+        ) {
+            assert_eq!(registered.private_key, original.private_key);
+            assert_eq!(registered.stake_value, original.stake_value);
+            assert_eq!(registered.state_public_key, original.state_public_key);
+            assert_eq!(registered.state_private_key, original.state_private_key);
+            assert_eq!(registered.is_da, original.is_da);
+            assert_eq!(registered.x25519_keypair, original.x25519_keypair);
+            assert_eq!(registered.p2p_addr, original.p2p_addr);
+        }
+
+        /// A node's registration, named by its BLS key, with `slh_dsa` beside the BLS secret, a
+        /// stake other than the default one, and an advertised cliquenet address.
+        fn registration(slh_dsa: Option<SlhDsaPrivKey>) -> ValidatorConfig<SeqTypes> {
+            let keys = test_keys();
+            let state = StateKeyPair::from_sign_key(keys.state.clone());
+            ValidatorConfig {
+                public_key: PubKey::Bls(BLSPubKey::from(&keys.staking)),
+                private_key: ConsensusPrivKey::new(keys.staking.clone(), slh_dsa),
+                stake_value: U256::from(7),
+                state_public_key: state.ver_key(),
+                state_private_key: state.sign_key(),
+                is_da: true,
+                x25519_keypair: Some(x25519::Keypair::from(&keys.x25519)),
+                p2p_addr: Some("node.example.com:9977".parse().unwrap()),
+            }
         }
 
         fn slh_dsa_secret() -> SlhDsaPrivKey {
