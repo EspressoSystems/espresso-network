@@ -188,6 +188,7 @@ committable = { git = "https://github.com/EspressoSystems/commit.git", features 
 ] }
 consensus-api = { path = "crates/a2/consensus-api" }
 consensus-store = { path = "crates/a2/consensus-store" }
+consensus-store-redb = { path = "crates/a2/consensus-store-redb" }
 criterion = "0.8.1"
 csv = "1"
 custom_debug = "0.6"

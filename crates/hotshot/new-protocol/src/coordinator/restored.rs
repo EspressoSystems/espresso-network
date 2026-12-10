@@ -16,6 +16,9 @@ use crate::{
     proposal::{MalformedProposal, well_formed},
 };
 
+/// Restored proposals the node keeps but does not serve.
+pub type Unserved<T> = Vec<Proposal<T>>;
+
 /// What a node kept of its consensus state from before a restart.
 ///
 /// The anchor leaf and its state come from the [`HotShotInitializer`]; this is everything else
@@ -74,20 +77,16 @@ impl<T: NodeType> Restored<T> {
         boundary_qc: Option<Certificate1<T>>,
         anchor_cert2: Option<Certificate2<T>>,
     ) -> Self {
-        let (proposals, unservable): (Vec<_>, Vec<_>) = initializer
-            .saved_proposals()
-            .values()
-            .map(|p| restored_proposal(p, anchor_cert2.as_ref(), membership.epoch_length()))
-            .partition(|p| match servable(membership, p) {
-                Ok(()) => true,
-                Err(err) => {
-                    warn!(view = %p.data.view_number, %err, "not serving stored proposal");
-                    false
-                },
-            });
+        let (proposals, unservable) = Self::split_servable(
+            membership,
+            initializer
+                .saved_proposals()
+                .values()
+                .map(|p| restored_proposal(p, anchor_cert2.as_ref(), membership.epoch_length())),
+        );
         Self {
             proposals,
-            unservable: unservable.into_iter().map(|p| p.data).collect(),
+            unservable,
             locked_qc,
             earlier_locks: Vec::new(),
             boundary_qc,
@@ -98,6 +97,25 @@ impl<T: NodeType> Restored<T> {
             stored_payloads: Vec::new(),
             service_records: Vec::new(),
         }
+    }
+
+    /// `proposals` split into those a peer fetching them accepts, for [`Self::proposals`], and
+    /// the others, for [`Self::unservable`].
+    pub fn split_servable(
+        membership: &EpochMembershipCoordinator<T>,
+        proposals: impl IntoIterator<Item = SignedProposal<T, Proposal<T>>>,
+    ) -> (Vec<SignedProposal<T, Proposal<T>>>, Unserved<T>) {
+        let (servable, unservable): (Vec<_>, Vec<_>) =
+            proposals
+                .into_iter()
+                .partition(|p| match servable(membership, p) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!(view = %p.data.view_number, %err, "not serving stored proposal");
+                        false
+                    },
+                });
+        (servable, unservable.into_iter().map(|p| p.data).collect())
     }
 
     /// Every restored proposal, served or not.
