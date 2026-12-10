@@ -278,7 +278,7 @@ where
         );
         // The anchor leaf and persisted proposals are blocks this node had
         // reconstructed before it went down, so treat them as reconstructed on
-        // restart. Under `PayloadMode::Stored` a vote on a block or a child of it waits until a
+        // restart. Under a stored `PayloadMode` a vote on a block or a child of it waits until a
         // store holds the payload, so only the payloads a store acknowledged count; the node
         // fetches the others when it starts.
         let reconstructed_blocks: Vec<_> = match payload_mode {
@@ -293,7 +293,7 @@ where
                     _ => None,
                 })
                 .collect(),
-            PayloadMode::Stored => {
+            PayloadMode::Stored | PayloadMode::StoredRecovering => {
                 let stored = restored.stored_payloads;
                 consensus.seed_stored_payloads(stored.iter().copied());
                 stored
@@ -309,7 +309,10 @@ where
         consensus.seed_parent(cert1, parent_proposal, reconstructed_blocks);
         // Restore the persisted lock; it can be newer than the anchor QC, so
         // this must run after `seed_parent`.
-        if let Some(locked_qc) = restored.locked_qc {
+        if payload_mode == PayloadMode::StoredRecovering {
+            let locks = restored.earlier_locks.into_iter().chain(restored.locked_qc);
+            consensus.seed_acknowledged_locks(locks.collect());
+        } else if let Some(locked_qc) = restored.locked_qc {
             consensus.seed_locked_cert(locked_qc);
         }
         if let Some(boundary_qc) = restored.boundary_qc {
@@ -490,7 +493,7 @@ where
 
         self.outbox
             .push_back(ConsensusOutput::ViewChanged(view, epoch));
-        if self.consensus.payload_mode() == PayloadMode::Stored {
+        if self.consensus.payload_mode() != PayloadMode::Share {
             self.consensus.request_restored_payloads(&mut self.outbox);
         }
 

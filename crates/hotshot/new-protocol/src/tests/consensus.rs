@@ -3961,6 +3961,61 @@ async fn test_restored_lock_without_stored_payload_fetches_it() {
     assert!(payload_requests(&harness, parent.view_number) > 0);
 }
 
+/// Under `PayloadMode::StoredRecovering` a restarted node gives up the latest restored locks whose
+/// blocks' payloads no store acknowledged, and locks the latest before them, or keeps the
+/// anchor's certificate if there is none. A lock on a block it holds no proposal of is kept.
+#[tokio::test]
+async fn test_restored_locks_without_acknowledged_payloads_are_given_up() {
+    let test_data = TestData::new(3).await;
+    let views = &test_data.views;
+    let acked = |view: usize| (views[view].view_number, views[view].vid_commitment());
+    let lock = |view: usize| Some(LockView::of(&views[view].cert1));
+    let anchor = {
+        let harness = ConsensusHarness::new(0).await;
+        harness.consensus.lock_view()
+    };
+    let cases = [
+        (vec![acked(0), acked(1), acked(2)], lock(2)),
+        (vec![acked(0), acked(1)], lock(1)),
+        (vec![acked(0), acked(2)], lock(2)),
+        (vec![acked(1)], lock(1)),
+        (vec![], anchor),
+    ];
+    for (stored, expected) in cases {
+        let mut harness = ConsensusHarness::new(0).await;
+        harness
+            .consensus
+            .set_payload_mode(PayloadMode::StoredRecovering);
+        harness.seed_proposals(views.iter().map(|view| view.proposal.data.clone()));
+        harness
+            .consensus
+            .seed_stored_payloads(stored.iter().copied());
+
+        let locks = views.iter().map(|view| view.cert1.clone()).collect();
+        harness.consensus.seed_acknowledged_locks(locks);
+
+        assert_eq!(
+            harness.consensus.lock_view(),
+            expected,
+            "acknowledged {stored:?}"
+        );
+    }
+
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .set_payload_mode(PayloadMode::StoredRecovering);
+    harness.seed_proposals([views[0].proposal.data.clone()]);
+    harness.consensus.seed_stored_payloads([acked(0)]);
+    let locks = vec![views[0].cert1.clone(), views[1].cert1.clone()];
+    harness.consensus.seed_acknowledged_locks(locks);
+    assert_eq!(
+        harness.consensus.lock_view(),
+        lock(1),
+        "a lock without its proposal is kept"
+    );
+}
+
 /// A starting node asks for the payload of each block it holds without it, but not for one it
 /// has.
 #[tokio::test]

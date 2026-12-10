@@ -268,6 +268,22 @@ pub enum PayloadMode {
     /// restart. A restarted node counts only those as reconstructed, and fetches the payloads
     /// of the other blocks it holds.
     Stored,
+
+    /// [`Self::Stored`], and a restarted node gives up the latest restored locks whose blocks'
+    /// payloads no store acknowledged, falling back to the latest lock before them.
+    ///
+    /// A lock is persisted while the block's payload is still on its way to a store, so a crash
+    /// of every node in between can leave each locked on a block whose payload no store holds.
+    /// Leaders would have to build on it, and no vote1 on a child could be sent, so the network
+    /// would stall. Giving such a lock up is safe: a vote2 waits for the acknowledgement, which
+    /// the writer persists before it reports it, so the node voted no vote2 on the block.
+    ///
+    /// It needs a writer that also restores every lock persisted since the anchor's
+    /// certificate (see [`Restored::earlier_locks`]): the lock the node falls back to must be no
+    /// earlier than any it voted vote2 on.
+    ///
+    /// [`Restored::earlier_locks`]: crate::coordinator::restored::Restored::earlier_locks
+    StoredRecovering,
 }
 
 pub struct Consensus<T: NodeType> {
@@ -415,7 +431,7 @@ enum RevoteFetch {
 struct PendingVote1<T: NodeType> {
     vote: Vote1<T>,
     /// The parent block, by its view and payload commitment, whose payload a store must hold
-    /// first under [`PayloadMode::Stored`].
+    /// first under [`PayloadMode::Stored`] and [`PayloadMode::StoredRecovering`].
     parent_payload: Option<(ViewNumber, VidCommitment2)>,
 }
 
@@ -568,7 +584,7 @@ impl<T: NodeType> Consensus<T> {
     /// Asks for the payload of each block this node holds without it, from the last decided
     /// one on.
     ///
-    /// Under [`PayloadMode::Stored`] a vote on such a block, or a vote1 on a child of it, waits
+    /// Under a stored [`PayloadMode`] a vote on such a block, or a vote1 on a child of it, waits
     /// until a store holds its payload, which needs the payload first. A restarted node asks
     /// for these when it starts: the payloads no store acknowledged before it went down.
     pub fn request_restored_payloads(&self, outbox: &mut Outbox<ConsensusOutput<T>>) {
@@ -677,6 +693,52 @@ impl<T: NodeType> Consensus<T> {
             // A node is at least in its lock's epoch, which may be later than the anchor's.
             self.set_current_epoch_max(lock.epoch);
             self.locked_cert = Some(cert1);
+        }
+    }
+
+    /// Restore the locks persisted on a prior run, earliest first, like
+    /// [`Self::seed_locked_cert`], but give up the latest whose blocks' payloads no store
+    /// acknowledged.
+    ///
+    /// Called after [`Self::seed_parent`] and [`Self::seed_stored_payloads`]. A lock given up is
+    /// left out as if it had never arrived; the latest kept, or the anchor's certificate, is the
+    /// node's lock. See [`PayloadMode::StoredRecovering`].
+    pub fn seed_acknowledged_locks(&mut self, locks: Vec<Certificate1<T>>) {
+        let kept = locks
+            .iter()
+            .rposition(|lock| self.is_acknowledged_lock(lock))
+            .map_or(0, |position| position + 1);
+        if let Some(latest) = locks.get(kept..).and_then(<[_]>::last) {
+            warn!(
+                given_up = %latest.view_number(),
+                "giving up restored locks whose payloads no store acknowledged"
+            );
+        }
+        for lock in locks.into_iter().take(kept) {
+            self.seed_locked_cert(lock);
+        }
+    }
+
+    /// Whether `lock` is kept: it certifies a decided block, one whose payload a store
+    /// acknowledged, or one this node holds no proposal of.
+    ///
+    /// Without the proposal the payload's commitment is unknown, so the lock is kept: a vote2
+    /// does not wait until its block's proposal is persisted, and a proposal fetched for a
+    /// certificate is not persisted at all.
+    fn is_acknowledged_lock(&self, lock: &Certificate1<T>) -> bool {
+        if lock.view_number() <= self.last_decided_view {
+            return true;
+        }
+        let Some((view, proposal)) = self.certified_proposal(
+            lock.view_number(),
+            lock.data.leaf_commit,
+            lock.data.block_number,
+        ) else {
+            return true;
+        };
+        match proposal.block_header.payload_commitment() {
+            VidCommitment::V2(commitment) => self.stored_payloads.contains(&(view, commitment)),
+            VidCommitment::V0(_) | VidCommitment::V1(_) => true,
         }
     }
 
@@ -2126,7 +2188,7 @@ impl<T: NodeType> Consensus<T> {
             .map_or_else(ViewNumber::genesis, |lock| lock.view);
         let earliest = match self.payload_mode {
             PayloadMode::Share => lock + 1,
-            PayloadMode::Stored => lock,
+            PayloadMode::Stored | PayloadMode::StoredRecovering => lock,
         };
         let latest = ViewNumber::from(self.current_view.saturating_sub(GC_MARGIN_VIEWS.get()));
 
@@ -3728,7 +3790,7 @@ impl<T: NodeType> Consensus<T> {
                     || (self.stored_actions.contains(&(view, ActionKind::Vote))
                         && (block_view != view || self.stored_vids.contains(&view)))
             },
-            PayloadMode::Stored => {
+            PayloadMode::Stored | PayloadMode::StoredRecovering => {
                 self.stored_payloads
                     .contains(&(block_view, block_commitment))
                     && (view <= self.restart_barred_view
@@ -3987,7 +4049,7 @@ impl<T: NodeType> Consensus<T> {
             }
             // The vote counts this node among the holders of the parent's payload, as a vote2
             // does for its own block's.
-            if self.payload_mode == PayloadMode::Stored {
+            if self.payload_mode != PayloadMode::Share {
                 parent_payload = Some((parent_view, prev_block_commitment));
             }
         }
