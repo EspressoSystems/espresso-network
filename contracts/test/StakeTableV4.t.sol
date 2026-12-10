@@ -362,17 +362,6 @@ contract StakeTableV4Test is Test {
         registerV4(val2, r2);
     }
 
-    function test_RegisterValidatorV4_SchnorrKeyFromUpdateConsensusKeysV2_Reverts() public {
-        EdOnBN254.EdOnBN254Point memory used = newSchnorrKey("60");
-        updateConsensusKeysV2As(legacyValidator, "60", used);
-
-        address validator = makeAddr("validator");
-        RegV4 memory r = defaultRegV4(validator, "1");
-        r.schnorrVK = used;
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        registerV4(validator, r);
-    }
-
     function test_RegisterValidatorV4_InvalidSchnorrSigLength_Reverts() public {
         address validator = makeAddr("validator");
         RegV4 memory r = defaultRegV4(validator, "1");
@@ -486,53 +475,64 @@ contract StakeTableV4Test is Test {
         registerV4(validator, r);
     }
 
-    // ========== registerValidatorV3 on V4 ==========
+    // ========== deprecated functions ==========
 
-    function test_RegisterValidatorV3_OnV4_Success() public {
+    /// V3 would accept these arguments.
+    function test_RegisterValidatorV3_ValidArgs_Reverts() public {
         address validator = makeAddr("validator");
         RegV3 memory r = defaultRegV3(validator, "3");
 
-        vm.expectEmit();
-        emit StakeTableV3.ValidatorRegisteredV3(
-            validator,
+        vm.prank(validator);
+        vm.expectRevert(StakeTableV2.DeprecatedFunction.selector);
+        proxyV4.registerValidatorV3(
             r.blsVK,
             r.schnorrVK,
-            r.commission,
             r.blsSig,
             r.schnorrSig,
+            r.commission,
             r.metadataUri,
             r.x25519Key,
             r.p2pAddr
         );
-        registerV3(validator, r);
-
-        (uint256 delegatedAmount, S.ValidatorStatus status) = proxyV4.validators(validator);
-        assertEq(uint8(status), uint8(S.ValidatorStatus.Active));
-        assertEq(delegatedAmount, 0);
     }
 
-    function test_RegisterValidatorV3_SchnorrKeyFromRegisterV4_Reverts() public {
-        address val1 = makeAddr("val1");
-        RegV4 memory r1 = defaultRegV4(val1, "1");
-        registerV4(val1, r1);
+    /// V3 would accept these keys.
+    function test_UpdateConsensusKeysV2_LegacyValidator_Reverts() public {
+        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
+            stakeTableUpgradeTest.genClientWallet(legacyValidator, "70");
+        EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey("71");
+        bytes memory sig = schnorrSig();
 
-        address val2 = makeAddr("val2");
-        RegV3 memory r2 = defaultRegV3(val2, "3");
-        r2.schnorrVK = r1.schnorrVK;
-        vm.expectRevert(StakeTableV2.SchnorrKeyAlreadyUsed.selector);
-        registerV3(val2, r2);
+        vm.prank(legacyValidator);
+        vm.expectRevert(StakeTableV2.DeprecatedFunction.selector);
+        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, sig);
     }
 
-    function test_RegisterValidatorV3_X25519KeyFromRegisterV4_Reverts() public {
-        address val1 = makeAddr("val1");
-        RegV4 memory r1 = defaultRegV4(val1, "1");
-        registerV4(val1, r1);
+    /// V3 would accept these keys, and so let a validator without a BLS key add one.
+    function test_UpdateConsensusKeysV2_V4Validator_Reverts() public {
+        address validator = makeAddr("validator");
+        registerV4(validator, defaultRegV4(validator, "1"));
+        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
+            stakeTableUpgradeTest.genClientWallet(validator, "70");
+        EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey("71");
+        bytes memory sig = schnorrSig();
 
-        address val2 = makeAddr("val2");
-        RegV3 memory r2 = defaultRegV3(val2, "3");
-        r2.x25519Key = r1.x25519Key;
-        vm.expectRevert(StakeTableV3.X25519KeyAlreadyUsed.selector);
-        registerV3(val2, r2);
+        vm.prank(validator);
+        vm.expectRevert(StakeTableV2.DeprecatedFunction.selector);
+        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, sig);
+    }
+
+    /// An unregistered caller with invalid arguments gets `DeprecatedFunction` too, not the error
+    /// of a V3 check.
+    function test_UpdateConsensusKeysV2_Unregistered_Reverts() public {
+        address nobody = makeAddr("nobody");
+        BN254.G2Point memory blsVK;
+        EdOnBN254.EdOnBN254Point memory schnorrVK;
+        BN254.G1Point memory blsSig;
+
+        vm.prank(nobody);
+        vm.expectRevert(StakeTableV2.DeprecatedFunction.selector);
+        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, "");
     }
 
     // ========== updateSlhDsaKey ==========
@@ -1003,27 +1003,6 @@ contract StakeTableV4Test is Test {
 
     // ========== inherited functions on a validator registered through V4 ==========
 
-    /// A validator without a BLS key can add one. The BLS key is then used.
-    function test_V4Validator_UpdateConsensusKeysV2_Success() public {
-        address validator = makeAddr("validator");
-        registerV4(validator, defaultRegV4(validator, "1"));
-        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
-            stakeTableUpgradeTest.genClientWallet(validator, "70");
-        EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey("71");
-        bytes memory sig = schnorrSig();
-
-        vm.expectEmit();
-        emit StakeTableV2.ConsensusKeysUpdatedV2(validator, blsVK, schnorrVK, blsSig, sig);
-        vm.prank(validator);
-        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, sig);
-
-        // Seed "70" gives the same BLS key for every address.
-        address other = makeAddr("other");
-        RegV3 memory r = defaultRegV3(other, "70");
-        vm.expectRevert(S.BlsKeyAlreadyUsed.selector);
-        registerV3(other, r);
-    }
-
     function test_V4Validator_DeregisterAndClaimValidatorExit_Success() public {
         address validator = makeAddr("validator");
         registerV4(validator, defaultRegV4(validator, "1"));
@@ -1131,20 +1110,6 @@ contract StakeTableV4Test is Test {
         r.slhDsaSig = slhDsaSig(0x5a);
     }
 
-    function registerV3(address validator, RegV3 memory r) internal {
-        vm.prank(validator);
-        proxyV4.registerValidatorV3(
-            r.blsVK,
-            r.schnorrVK,
-            r.blsSig,
-            r.schnorrSig,
-            r.commission,
-            r.metadataUri,
-            r.x25519Key,
-            r.p2pAddr
-        );
-    }
-
     function registerV4(address validator, RegV4 memory r) internal {
         vm.prank(validator);
         proxyV4.registerValidatorV4(
@@ -1198,19 +1163,6 @@ contract StakeTableV4Test is Test {
         emit StakeTableV4.ConsensusKeysUpdatedV4(
             validator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig
         );
-    }
-
-    /// @dev Rotate both consensus keys of `validator` through V2: a new BLS key from `blsSeed`
-    /// and `schnorrVK`.
-    function updateConsensusKeysV2As(
-        address validator,
-        string memory blsSeed,
-        EdOnBN254.EdOnBN254Point memory schnorrVK
-    ) internal {
-        (BN254.G2Point memory blsVK,, BN254.G1Point memory blsSig) =
-            stakeTableUpgradeTest.genClientWallet(validator, blsSeed);
-        vm.prank(validator);
-        proxyV4.updateConsensusKeysV2(blsVK, schnorrVK, blsSig, schnorrSig());
     }
 
     function fundAndDelegate(address del, address val, uint256 amount) internal {

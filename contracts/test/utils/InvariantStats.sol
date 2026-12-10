@@ -109,7 +109,6 @@ contract InvariantStats {
         _logStat("createValidator", callStats.ok.createValidator);
         _logStat("delegateOk", callStats.ok.delegate);
         _logStat("deregisterValidatorOk", callStats.ok.deregisterValidator);
-        _logStat("registerValidatorV4Ok", callStats.ok.registerValidatorV4);
         _logStat("undelegateOk", callStats.ok.undelegate);
         _logStat("updateConsensusKeysV4Ok", callStats.ok.updateConsensusKeysV4);
         _logStat("updateSlhDsaKeyOk", callStats.ok.updateSlhDsaKey);
@@ -120,7 +119,6 @@ contract InvariantStats {
         _logStat("claimValidatorExitAny", callStats.any.claimValidatorExit);
         _logStat("delegateAny", callStats.any.delegate);
         _logStat("deregisterValidatorAny", callStats.any.deregisterValidator);
-        _logStat("registerValidatorAny", callStats.any.registerValidator);
         _logStat("registerValidatorV4Any", callStats.any.registerValidatorV4);
         _logStat("undelegateAny", callStats.any.undelegate);
         _logStat("updateConsensusKeysV4Any", callStats.any.updateConsensusKeysV4);

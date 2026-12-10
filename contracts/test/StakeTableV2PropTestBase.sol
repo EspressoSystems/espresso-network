@@ -4,7 +4,6 @@ pragma solidity ^0.8.0;
 
 import { MockStakeTableV2 } from "./MockStakeTableV2.sol";
 import { MockStakeTableV3 } from "./MockStakeTableV3.sol";
-import { MockStakeTableV4 } from "./MockStakeTableV4.sol";
 import { StakeTable } from "../src/StakeTable.sol";
 import { StakeTableV3 } from "../src/StakeTableV3.sol";
 import { StakeTableV4 } from "../src/StakeTableV4.sol";
@@ -57,13 +56,11 @@ contract FunctionCallTracking {
         FuncStats createValidator;
         FuncStats advanceTime;
         FuncStats updateX25519Key;
-        FuncStats registerValidatorV4;
         FuncStats updateSlhDsaKey;
         FuncStats updateConsensusKeysV4;
     }
 
     struct CallStatsAny {
-        FuncStats registerValidator;
         FuncStats delegate;
         FuncStats undelegate;
         FuncStats deregisterValidator;
@@ -125,13 +122,15 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         mapping(address validator => EnumerableSet.AddressSet actors) pendingWithdrawals;
     }
 
-    MockStakeTableV4 public stakeTable;
+    StakeTableV4 public stakeTable;
     MockERC20 public token;
     MockLightClient public lightClient;
     IVM public ivm = IVM(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 
     uint256 public constant INITIAL_BALANCE = 1000000000e18;
     uint256 public constant EXIT_ESCROW_PERIOD = 7 days;
+    // Validators with a BLS key, registered before the V4 upgrade, as on mainnet.
+    uint256 public constant LEGACY_VALIDATORS = 3;
 
     // Organized state tracking
     Validators internal validators;
@@ -251,18 +250,17 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
                 abi.encodeWithSelector(StakeTableV3.initializeV3.selector)
             );
 
-        // Deploy V4 implementation contract
-        MockStakeTableV4 stakeTableV4Impl = new MockStakeTableV4();
+        stakeTable = StakeTableV4(payable(address(proxy)));
+        for (uint256 i = 0; i < LEGACY_VALIDATORS; i++) {
+            createLegacyValidator(i);
+        }
 
-        // Upgrade to V4
+        // Upgrade to V4, which deprecates `registerValidatorV3`
         MockStakeTableV3(payable(address(proxy)))
             .upgradeToAndCall(
-                address(stakeTableV4Impl),
+                address(new StakeTableV4()),
                 abi.encodeWithSelector(StakeTableV4.initializeV4.selector)
             );
-
-        // Cast to V4 interface
-        stakeTable = MockStakeTableV4(payable(address(proxy)));
     }
 
     function genDummyValidatorKeys(address _validator)
@@ -309,29 +307,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     // function is not only a fuzzing target but is also used to create
     // validators if needed for other functions to execute. Hence it doesn't
     // follow the `Ok`/`Any` pattern.
-
-    function registerValidatorAny(uint256 actorIndex) public useActor(actorIndex) {
-        (
-            BN254.G2Point memory blsVK,
-            EdOnBN254.EdOnBN254Point memory schnorrVK,
-            BN254.G1Point memory blsSig,
-            bytes memory schnorrSig
-        ) = genDummyValidatorKeys(actor);
-
-        x25519KeyCounter++;
-        bytes32 x25519Key = keccak256(abi.encode("x25519-any", actor, x25519KeyCounter));
-
-        try stakeTable.registerValidatorV3(
-            blsVK, schnorrVK, blsSig, schnorrSig, 1000, "", x25519Key, "10.0.0.1:8080"
-        ) {
-            trackRegisterValidator(actor);
-            usedX25519Keys[x25519Key] = true;
-            stats.any.registerValidator.ok++;
-        } catch {
-            // Registration failed - this is acceptable for the Any function
-            stats.any.registerValidator.reverts++;
-        }
-    }
 
     function newAddress(uint256 seed) internal view returns (address) {
         address candidate = address(uint160(uint256(keccak256(abi.encode(seed)))));
@@ -390,10 +365,11 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         return newActor;
     }
 
-    function createValidator(uint256 seed) public returns (address) {
+    /// @dev Register a validator with a BLS key through the V3 mock, which skips the signature
+    /// checks. Only possible before the V4 upgrade.
+    function createLegacyValidator(uint256 seed) internal {
         address val = createActor(seed);
 
-        // Register as validator in stake table
         (
             BN254.G2Point memory blsVK,
             EdOnBN254.EdOnBN254Point memory schnorrVK,
@@ -404,14 +380,12 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         bytes32 x25519Key = keccak256(abi.encode("validator-x25519", val));
 
         ivm.prank(val);
-        stakeTable.registerValidatorV3(
-            blsVK, schnorrVK, blsSig, schnorrSig, 1000, "", x25519Key, "10.0.0.1:8080"
-        );
+        MockStakeTableV3(payable(address(stakeTable)))
+            .registerValidatorV3(
+                blsVK, schnorrVK, blsSig, schnorrSig, 1000, "", x25519Key, "10.0.0.1:8080"
+            );
         usedX25519Keys[x25519Key] = true;
         trackRegisterValidator(val);
-        stats.ok.createValidator.ok++;
-
-        return val;
     }
 
     function delegateOk(uint256 actorIndex, uint256 valIndex, uint256 amount)
@@ -688,11 +662,9 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         total += stats.ok.createValidator.ok;
         total += stats.ok.advanceTime.ok;
         total += stats.ok.updateX25519Key.ok;
-        total += stats.ok.registerValidatorV4.ok;
         total += stats.ok.updateSlhDsaKey.ok;
         total += stats.ok.updateConsensusKeysV4.ok;
         // Any functions
-        total += stats.any.registerValidator.ok;
         total += stats.any.delegate.ok;
         total += stats.any.undelegate.ok;
         total += stats.any.deregisterValidator.ok;
@@ -706,7 +678,6 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
 
     function getTotalReverts() external view returns (uint256) {
         uint256 total = 0;
-        total += stats.any.registerValidator.reverts;
         total += stats.any.delegate.reverts;
         total += stats.any.undelegate.reverts;
         total += stats.any.deregisterValidator.reverts;
@@ -815,7 +786,7 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
 
     /// @dev Create a new actor and register it through V4, without a BLS key. All its keys are
     /// new, so the registration must succeed.
-    function registerValidatorV4Ok(uint256 seed) public returns (address) {
+    function createValidator(uint256 seed) public returns (address) {
         address val = createActor(seed);
         EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey();
         bytes32 slhDsaVK = newSlhDsaKey();
@@ -828,7 +799,7 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         trackRegisterValidator(val);
         usedX25519Keys[x25519Key] = true;
         trackAcceptedSlhDsaKey(slhDsaVK, false);
-        stats.ok.registerValidatorV4.ok++;
+        stats.ok.createValidator.ok++;
 
         return val;
     }
@@ -959,12 +930,12 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     }
 
     /// @dev V4 functions check the Schnorr signature length; `genDummyValidatorKeys` gives 32
-    /// bytes, which only the mock `registerValidatorV3` accepts.
+    /// bytes, which only `MockStakeTableV3.registerValidatorV3` accepts.
     function schnorrSig64() internal pure returns (bytes memory) {
         return new bytes(64);
     }
 
-    /// @dev `registerValidatorV4` is not mocked, so it needs a canonical x25519 key.
+    /// @dev `registerValidatorV4` needs a canonical x25519 key.
     function newCanonicalX25519Key() internal returns (bytes32) {
         x25519KeyCounter++;
         return canonicalX25519Key(keccak256(abi.encode("x25519-v4", x25519KeyCounter)));
