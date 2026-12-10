@@ -463,6 +463,7 @@ struct InnerTestClient {
     invalid_proofs: HashSet<usize>,
     swapped_leaves: HashMap<usize, usize>,
     invalid_payloads: HashSet<usize>,
+    omitted_namespace_proofs: HashSet<usize>,
     quorum: Vec<(PrivKey, AuthenticatedValidator<BLSPubKey>)>,
     #[derivative(Default(value = "3"))]
     first_epoch_with_dynamic_stake_table: u64,
@@ -535,6 +536,7 @@ impl InnerTestClient {
                 p2p_addr: self
                     .network_info
                     .then(|| "127.0.0.1:9000".parse::<NetAddr>().unwrap()),
+                slh_dsa_key: None,
             }
             .try_into()
             .expect("authenticated validator");
@@ -882,6 +884,11 @@ impl TestClient {
         let mut inner = self.inner.lock().await;
         inner.missing_leaves.insert(height);
         inner.leaf(height, self.epoch_height, None).await
+    }
+
+    pub async fn omit_namespace_proofs(&self, for_height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.omitted_namespace_proofs.insert(for_height);
     }
 
     pub async fn return_invalid_proof(&self, for_height: usize) {
@@ -1305,6 +1312,10 @@ impl Client for TestClient {
             // Mirror the server: only include namespaces actually present in the block.
             let present: Vec<_> = {
                 let inner = self.inner.lock().await;
+                if inner.omitted_namespace_proofs.contains(&(i as usize)) {
+                    proofs.push(HashMap::new());
+                    continue;
+                }
                 let ns_table = inner.leaves[i as usize].header().ns_table().clone();
                 namespaces
                     .iter()
@@ -1373,6 +1384,7 @@ pub fn random_validator() -> AuthenticatedValidator<BLSPubKey> {
         authenticated: true,
         x25519_key: None,
         p2p_addr: None,
+        slh_dsa_key: None,
     }
     .try_into()
     .expect("authenticated validator")

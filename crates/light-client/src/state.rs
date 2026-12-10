@@ -929,11 +929,20 @@ where
             .into_iter()
             .zip(&headers)
             .map(|(proofs, header)| {
-                proofs
-                    .into_iter()
-                    .map(|(namespace, proof)| {
-                        let transactions = proof
-                            .verify(header, namespace)
+                namespaces
+                    .iter()
+                    .filter(|namespace| header.ns_table().find_ns_id(namespace).is_some())
+                    .map(|&namespace| {
+                        let transactions = proofs
+                            .get(&namespace)
+                            .with_context(|| {
+                                format!(
+                                    "server returned no proof for namespace {namespace} in block \
+                                     {}",
+                                    header.height()
+                                )
+                            })
+                            .and_then(|proof| proof.verify(header, namespace))
                             .map_err(|err| self.verification_failure(err))?;
                         Ok((namespace, transactions))
                     })
@@ -2709,6 +2718,37 @@ mod test {
 
     #[tokio::test]
     #[test_log::test]
+    async fn test_fetch_all_namespaces_in_range_rejects_omitted_namespace() {
+        let client = TestClient::default();
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+
+        let ns = client
+            .payload(1)
+            .await
+            .transaction(&TransactionIndex {
+                ns_index: 0.into(),
+                position: 0,
+            })
+            .unwrap()
+            .namespace();
+        client.omit_namespace_proofs(1).await;
+
+        let err = lc
+            .fetch_all_namespaces_in_range(1, 2, &[ns])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("server returned no proof"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[test_log::test]
     async fn test_fetch_namespace_invalid() {
         let client = TestClient::default();
         let lc = LightClient::from_genesis(
@@ -2912,6 +2952,7 @@ mod test {
                 authenticated: true,
                 x25519_key: Some(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
                 p2p_addr: Some("127.0.0.1:9000".parse::<NetAddr>().unwrap()),
+                slh_dsa_key: None,
             }
             .try_into()
             .unwrap();
