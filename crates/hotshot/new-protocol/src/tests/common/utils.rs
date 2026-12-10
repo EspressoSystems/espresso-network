@@ -46,6 +46,7 @@ use hotshot_types::{
         BlockPayload, EncodeBytes, ValidatedState,
         block_contents::{BlockHeader, BuilderFee},
         election::Membership,
+        node_implementation::NodeType,
         signature_key::{
             LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
             StakeTableEntryType,
@@ -942,7 +943,36 @@ fn mock_membership_core(
             membership.add_da_committee(EpochNumber::new(*first_epoch), committee);
         }
     }
-    // Forward external messages to the membership's Leaf2Fetcher for epoch catchup.
+    membership_coordinator(
+        membership,
+        epoch_height,
+        leaf_fetcher_network,
+        public_key,
+        storage,
+    )
+}
+
+/// `membership` as the coordinator a test node runs, with a leaf fetcher for
+/// epoch catchup that sends under `fetcher_key` through `leaf_fetcher_network`.
+///
+/// Returns the coordinator, `storage`, and the sender that feeds the leaf
+/// fetcher the external messages the node receives.
+pub fn membership_coordinator<T: NodeType>(
+    membership: T::Membership,
+    epoch_height: u64,
+    leaf_fetcher_network: Arc<
+        dyn hotshot_types::traits::leaf_fetcher_network::LeafFetcherNetwork<T>,
+    >,
+    fetcher_key: T::SignatureKey,
+    storage: TestStorage<T>,
+) -> (
+    EpochMembershipCoordinator<T>,
+    TestStorage<T>,
+    async_broadcast::Sender<ExternalMessage>,
+)
+where
+    T::Membership: TestableMembership<T>,
+{
     // Overflow is enabled so slow listeners don't stall the Coordinator.
     let (mut external_events_tx, mut external_events_rx) =
         async_broadcast::broadcast::<ExternalMessage>(1024);
@@ -951,19 +981,18 @@ fn mock_membership_core(
     membership.set_leaf_fetcher(
         leaf_fetcher_network,
         storage.clone(),
-        public_key,
+        fetcher_key,
         external_events_rx,
     );
 
     let coordinator = EpochMembershipCoordinator::new(
         membership,
         epoch_length_or_single_epoch(epoch_height),
-        &TestStorage::default(),
+        &TestStorage::<T>::default(),
     );
     // Set the DRB difficulty selector so compute_drb_result can run.
     // Difficulty 0 makes the computation instant for tests.
-    coordinator
-        .set_drb_difficulty_selector(std::sync::Arc::new(|_version| Box::pin(async { 0u64 })));
+    coordinator.set_drb_difficulty_selector(Arc::new(|_version| Box::pin(async { 0u64 })));
     (coordinator, storage, external_events_tx)
 }
 
