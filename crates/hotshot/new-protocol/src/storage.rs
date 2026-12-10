@@ -180,6 +180,9 @@ pub trait ConsensusStorage<T: NodeType>: Send {
     /// The next completed write that consensus waits on; pending while there is none.
     fn next(&mut self) -> impl Future<Output = Result<StorageOutput<T>, Self::Error>> + Send;
 
+    /// Whether the storage takes no more payloads for now.
+    fn is_full(&self) -> bool;
+
     /// Gives up the writes for views before `view` that have not completed.
     fn gc(&mut self, view: ViewNumber);
 
@@ -227,6 +230,10 @@ pub struct Storage<T: NodeType, S> {
     tasks: JoinSet<Option<StorageOutput<T>>>,
     handles: BTreeMap<ViewNumber, Vec<AbortHandle>>,
     metrics: Option<StorageMetrics>,
+
+    /// Whether a test made the storage full.
+    #[cfg(test)]
+    full: bool,
 }
 
 impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
@@ -237,7 +244,15 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
             tasks: JoinSet::new(),
             handles: BTreeMap::new(),
             metrics: None,
+            #[cfg(test)]
+            full: false,
         }
+    }
+
+    /// Makes the storage report itself full, or not.
+    #[cfg(test)]
+    pub(crate) fn set_full(&mut self, full: bool) {
+        self.full = full;
     }
 
     pub fn with_metrics(mut self, m: &dyn Metrics) -> Self {
@@ -498,6 +513,14 @@ impl<T: NodeType, S: NewProtocolStorage<T>> ConsensusStorage<T> for Storage<T, S
                 None => return std::future::pending().await,
             }
         }
+    }
+
+    /// Payloads are written by tasks of their own, which take any number of them.
+    fn is_full(&self) -> bool {
+        #[cfg(test)]
+        return self.full;
+        #[cfg(not(test))]
+        false
     }
 
     fn gc(&mut self, view_number: ViewNumber) {

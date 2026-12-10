@@ -394,6 +394,11 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
         }
     }
 
+    /// The writer keeps no payloads.
+    fn is_full(&self) -> bool {
+        false
+    }
+
     /// Deletes the stored proposals, locks and undecided state certificates of views before
     /// `view`, but keeps the latest lock, which a restarted node resumes with.
     ///
