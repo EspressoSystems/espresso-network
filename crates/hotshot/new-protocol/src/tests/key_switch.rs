@@ -26,7 +26,7 @@ use hotshot_types::{
 };
 
 use crate::{
-    message::{ConsensusMessage, MessageType, TimeoutVoteMessage3},
+    message::{CatchupEvidence, ConsensusMessage, MessageType, ReVoteMessage, TimeoutVoteMessage3},
     tests::common::{
         runner::{DropInbound, NetworkRunner, NodeAction, NodeChange},
         views,
@@ -52,6 +52,9 @@ const CERT1: &str = "certificate1";
 const HIGH_QC: &str = "high qc";
 const EPOCH_CHANGE_CERT1: &str = "epoch change certificate1";
 const EPOCH_CHANGE_CERT2: &str = "epoch change certificate2";
+const CATCHUP_EVIDENCE: &str = "catchup evidence";
+const REVOTE: &str = "re-vote signature";
+const REVOTE_CERT1: &str = "re-vote certificate1";
 const JUSTIFY_QC: &str = "justify_qc";
 const NEXT_EPOCH_JUSTIFY_QC: &str = "next_epoch_justify_qc";
 const TIMEOUT_CERTIFICATE: &str = "timeout certificate";
@@ -318,8 +321,8 @@ fn assert_wire_timeout_forms(wire: &Mutex<Forms>) {
 }
 
 /// A drop predicate that drops nothing, and notes the scheme of every vote,
-/// timeout vote, certificate and proposal a node receives: the proposal's
-/// signature and the certificates it carries.
+/// timeout vote, re-vote, certificate and proposal a node receives: their
+/// signatures and the certificates they carry, catchup evidence included.
 fn wire_tap(forms: Arc<Mutex<Forms>>) -> DropInbound<TestTypesDualKey> {
     Arc::new(move |_node, message| {
         let MessageType::Consensus(message) = &message.message_type else {
@@ -329,7 +332,12 @@ fn wire_tap(forms: Arc<Mutex<Forms>>) -> DropInbound<TestTypesDualKey> {
         match message {
             ConsensusMessage::Vote1(vote) => forms.note_vote(VOTE1, &vote.vote),
             ConsensusMessage::Vote2(vote) => forms.note_vote(VOTE2, vote),
-            ConsensusMessage::TimeoutVote(vote) => forms.note_vote(TIMEOUT_VOTE, &vote.vote),
+            ConsensusMessage::TimeoutVote(vote) => {
+                forms.note_vote(TIMEOUT_VOTE, &vote.vote);
+                if let Some(evidence) = &vote.evidence {
+                    forms.note_catchup_evidence(evidence);
+                }
+            },
             ConsensusMessage::TimeoutVote3(vote) => forms.note_timeout_vote3(vote),
             ConsensusMessage::Proposal(proposal) => forms.note_wire_proposal(&proposal.proposal),
             ConsensusMessage::TimeoutCertificate(certificate) => {
@@ -346,7 +354,12 @@ fn wire_tap(forms: Arc<Mutex<Forms>>) -> DropInbound<TestTypesDualKey> {
             ConsensusMessage::EpochChange(change) => {
                 forms.note_certificate(EPOCH_CHANGE_CERT1, &change.cert1);
                 forms.note_certificate(EPOCH_CHANGE_CERT2, &change.cert2);
+                forms.note_certificate(JUSTIFY_QC, &change.proposal.justify_qc);
+                if let Some(certificate) = &change.proposal.next_epoch_justify_qc {
+                    forms.note_certificate(NEXT_EPOCH_JUSTIFY_QC, certificate);
+                }
             },
+            ConsensusMessage::ReVote(revote) => forms.note_revote(revote),
             _ => {},
         }
         false
@@ -533,6 +546,38 @@ impl Forms {
         }
         if let Some(lock) = &vote.lock {
             self.note_certificate(TIMEOUT_LOCK, lock);
+        }
+        if let Some(evidence) = &vote.evidence {
+            self.note_catchup_evidence(evidence);
+        }
+    }
+
+    /// The certificate a timeout vote carries to bring its peers forward.
+    fn note_catchup_evidence(&mut self, evidence: &CatchupEvidence<TestTypesDualKey>) {
+        match evidence {
+            CatchupEvidence::Qc(certificate) => {
+                self.note_certificate(CATCHUP_EVIDENCE, certificate)
+            },
+            CatchupEvidence::Tc(certificate) => {
+                self.note_certificate(CATCHUP_EVIDENCE, certificate)
+            },
+            CatchupEvidence::Tc3(certificate) => self.note_timeout3(certificate),
+        }
+    }
+
+    /// A re-vote request: its signature, which is of the scheme of the epoch
+    /// whose last block it votes on again, and the certificates it carries.
+    fn note_revote<S>(&mut self, message: &ReVoteMessage<TestTypesDualKey, S>) {
+        let revote = &message.revote;
+        self.note(
+            REVOTE,
+            revote.view,
+            Some(revote.epoch),
+            signature_scheme(&message.signature),
+        );
+        self.note_certificate(REVOTE_CERT1, &revote.cert1);
+        if let Some(certificate) = &revote.timeout {
+            self.note_timeout3(certificate);
         }
     }
 
