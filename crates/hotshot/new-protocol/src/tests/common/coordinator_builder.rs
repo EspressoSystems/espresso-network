@@ -70,6 +70,7 @@ pub async fn build_test_coordinator(
     epoch_height: u64,
     view_timeout: Duration,
     upgrade: UpgradeSetup,
+    withhold_certificates_from: Option<EpochNumber>,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
 ) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
     let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
@@ -112,6 +113,9 @@ pub async fn build_test_coordinator(
         initial_leaf,
         epoch_length(epoch_height),
     );
+    if let Some(epoch) = withhold_certificates_from {
+        consensus.withhold_certificates_from(epoch);
+    }
 
     let vid_disperser = VidDisperser::new(
         membership.clone(),

@@ -96,6 +96,7 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
 
 #[cfg(feature = "rlp")]
 mod registered_validator_rlp {
+    use alloy::primitives::FixedBytes;
     use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
     use anyhow::Context;
 
@@ -119,7 +120,8 @@ mod registered_validator_rlp {
         state_ver_key: Option<Vec<u8>>,
         x25519_key: Option<Vec<u8>>,
         p2p_addr: Option<Vec<u8>>,
-        slh_dsa_key: Option<Vec<u8>>,
+        // An RLP string of the 32 bytes L1 stores; decoding rejects any other length.
+        slh_dsa_key: Option<FixedBytes<32>>,
     }
 
     impl<KEY: SignatureKey> TryFrom<&RegisteredValidator<KEY>> for RegisteredValidatorRlp {
@@ -161,10 +163,7 @@ mod registered_validator_rlp {
                     Some(addr) => Some(bincode::serialize(addr).context("serializing p2p2_addr")?),
                     None => None,
                 },
-                slh_dsa_key: match &v.slh_dsa_key {
-                    Some(key) => Some(bincode::serialize(key).context("serializing slh_dsa_key")?),
-                    None => None,
-                },
+                slh_dsa_key: v.slh_dsa_key.map(|key| FixedBytes(<[u8; 32]>::from(key))),
             })
         }
     }
@@ -203,11 +202,7 @@ mod registered_validator_rlp {
                 } else {
                     None
                 },
-                slh_dsa_key: if let Some(bytes) = &v.slh_dsa_key {
-                    Some(bincode::deserialize(bytes).context("deserializing slh_dsa_key")?)
-                } else {
-                    None
-                },
+                slh_dsa_key: v.slh_dsa_key.map(|bytes| SlhDsaKeyBytes::from(bytes.0)),
             })
         }
     }
@@ -303,7 +298,9 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     ///
     /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key. The same
     /// two-epoch window applies: the sets for the first two epochs at that version were
-    /// selected before it, so they may hold validators without one.
+    /// selected before it, so they may hold validators without one. Those epochs still sign
+    /// with BLS: an epoch's signature scheme follows the keys of its stake table
+    /// (`EpochMembership::signature_scheme`), not the protocol version.
     ///
     /// # The BLS key
     ///

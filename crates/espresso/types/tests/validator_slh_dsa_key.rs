@@ -93,6 +93,40 @@ fn rlp_round_trips_slh_dsa_key() {
 }
 
 #[test]
+fn rlp_stores_the_raw_slh_dsa_key() {
+    // The key is the last RLP field: an RLP string of the 32 bytes L1 stores, with no other
+    // framing.
+    let key = [0x5a; 32];
+    let bytes = encode_rlp(&RegisteredValidator {
+        slh_dsa_key: Some(SlhDsaKeyBytes::from(key)),
+        ..validator(14)
+    });
+    let mut expected = vec![0x80 + 32];
+    expected.extend_from_slice(&key);
+    assert!(bytes.ends_with(&expected), "{bytes:02x?}");
+}
+
+#[test]
+fn rlp_with_a_wrong_length_slh_dsa_key_is_rejected() {
+    // A validator's RLP with a 31-byte string appended as the SLH-DSA key.
+    let without_key = encode_rlp(&validator(15));
+    let mut buf = without_key.as_slice();
+    let header = alloy_rlp::Header::decode(&mut buf).unwrap();
+    assert!(header.list);
+    let mut payload = buf[..header.payload_length].to_vec();
+    [15u8; 31].as_slice().encode(&mut payload);
+    let mut bytes = vec![];
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut bytes);
+    bytes.extend_from_slice(&payload);
+
+    assert!(RegisteredValidator::<BLSPubKey>::decode(&mut bytes.as_slice()).is_err());
+}
+
+#[test]
 fn json_keeps_slh_dsa_key_and_reads_json_without_it() {
     // JSON stored or served before the key existed has no `slh_dsa_key` field.
     let without_key = validator(6);
