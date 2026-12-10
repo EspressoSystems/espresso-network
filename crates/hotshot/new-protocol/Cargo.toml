@@ -19,6 +19,7 @@ bon = { workspace = true }
 bytes = { workspace = true }
 cliquenet = { workspace = true }
 committable = { workspace = true }
+consensus-api = { workspace = true }
 futures = { workspace = true }
 hotshot-contract-adapter = { workspace = true }
 hotshot-example-types = { workspace = true, optional = true }

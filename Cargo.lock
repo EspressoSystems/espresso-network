@@ -5133,6 +5133,7 @@ dependencies = [
  "bytes",
  "cliquenet",
  "committable",
+ "consensus-api",
  "futures",
  "hotshot-contract-adapter",
  "hotshot-example-types",

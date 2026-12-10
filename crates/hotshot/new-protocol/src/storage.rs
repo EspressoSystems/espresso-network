@@ -4,6 +4,7 @@ use std::{
 
 use async_trait::async_trait;
 use committable::Commitment;
+use consensus_api::discovery::SignedServiceRecord;
 #[cfg(any(test, feature = "testing"))]
 use hotshot_example_types::storage_types::TestStorage;
 use hotshot_metrics::{Histogram, Metrics};
@@ -168,6 +169,13 @@ pub trait ConsensusStorage<T: NodeType>: Send {
         vid_shares: &[Option<VidDisperseShare2<T>>],
         states: &[Option<&StateEntry<T>>],
     );
+
+    /// Stores a validator's record of its API service, which replaces the one stored for the
+    /// validator in the record's epoch. Nothing waits on it.
+    fn append_service_record(&mut self, record: &SignedServiceRecord<T>);
+
+    /// Drops the service records of the epochs before `epoch`.
+    fn drop_service_records(&mut self, epoch: EpochNumber);
 
     /// The next completed write that consensus waits on; pending while there is none.
     fn next(&mut self) -> impl Future<Output = Result<StorageOutput<T>, Self::Error>> + Send;
@@ -475,6 +483,12 @@ impl<T: NodeType, S: NewProtocolStorage<T>> ConsensusStorage<T> for Storage<T, S
         // The node stores decides from the decide events it builds from the same consensus
         // output.
     }
+
+    fn append_service_record(&mut self, _record: &SignedServiceRecord<T>) {
+        // The node has no API service to serve them to.
+    }
+
+    fn drop_service_records(&mut self, _epoch: EpochNumber) {}
 
     async fn next(&mut self) -> Result<StorageOutput<T>, Infallible> {
         loop {
