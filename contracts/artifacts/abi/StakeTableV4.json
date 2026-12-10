@@ -793,7 +793,7 @@
     "name": "registerValidatorV3",
     "inputs": [
       {
-        "name": "blsVK",
+        "name": "",
         "type": "tuple",
         "internalType": "struct BN254.G2Point",
         "components": [
@@ -820,7 +820,7 @@
         ]
       },
       {
-        "name": "schnorrVK",
+        "name": "",
         "type": "tuple",
         "internalType": "struct EdOnBN254.EdOnBN254Point",
         "components": [
@@ -837,7 +837,7 @@
         ]
       },
       {
-        "name": "blsSig",
+        "name": "",
         "type": "tuple",
         "internalType": "struct BN254.G1Point",
         "components": [
@@ -854,33 +854,33 @@
         ]
       },
       {
-        "name": "schnorrSig",
+        "name": "",
         "type": "bytes",
         "internalType": "bytes"
       },
       {
-        "name": "commission",
+        "name": "",
         "type": "uint16",
         "internalType": "uint16"
       },
       {
-        "name": "metadataUri",
+        "name": "",
         "type": "string",
         "internalType": "string"
       },
       {
-        "name": "x25519Key",
+        "name": "",
         "type": "bytes32",
         "internalType": "bytes32"
       },
       {
-        "name": "p2pAddr",
+        "name": "",
         "type": "string",
         "internalType": "string"
       }
     ],
     "outputs": [],
-    "stateMutability": "nonpayable"
+    "stateMutability": "pure"
   },
   {
     "type": "function",
@@ -1248,7 +1248,7 @@
     "name": "updateConsensusKeysV2",
     "inputs": [
       {
-        "name": "blsVK",
+        "name": "",
         "type": "tuple",
         "internalType": "struct BN254.G2Point",
         "components": [
@@ -1275,7 +1275,7 @@
         ]
       },
       {
-        "name": "schnorrVK",
+        "name": "",
         "type": "tuple",
         "internalType": "struct EdOnBN254.EdOnBN254Point",
         "components": [
@@ -1292,7 +1292,7 @@
         ]
       },
       {
-        "name": "blsSig",
+        "name": "",
         "type": "tuple",
         "internalType": "struct BN254.G1Point",
         "components": [
@@ -1309,13 +1309,13 @@
         ]
       },
       {
-        "name": "schnorrSig",
+        "name": "",
         "type": "bytes",
         "internalType": "bytes"
       }
     ],
     "outputs": [],
-    "stateMutability": "nonpayable"
+    "stateMutability": "pure"
   },
   {
     "type": "function",
@@ -2621,26 +2621,6 @@
   },
   {
     "type": "error",
-    "name": "BLSSigIsInfinity",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "BLSSigVerificationFailed",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "BLSVKIsInfinity",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "BN254PairingProdFailed",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "BlsKeyAlreadyUsed",
     "inputs": []
   },
@@ -2765,11 +2745,6 @@
   },
   {
     "type": "error",
-    "name": "InvalidG1",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "InvalidInitialization",
     "inputs": []
   },
@@ -2853,11 +2828,6 @@
   {
     "type": "error",
     "name": "OwnershipCannotBeRenounced",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "PowPrecompileFailed",
     "inputs": []
   },
   {

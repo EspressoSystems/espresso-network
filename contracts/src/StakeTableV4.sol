@@ -2,6 +2,7 @@
 pragma solidity ^0.8.0;
 
 import { StakeTableV3 } from "./StakeTableV3.sol";
+import { BN254 } from "bn254/BN254.sol";
 import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 
 // V4 makes no external calls. The linter counts the `whenNotPaused` modifier as one.
@@ -15,13 +16,16 @@ import { EdOnBN254 } from "./libraries/EdOnBn254.sol";
 /// 2. `updateSlhDsaKey`, which sets or replaces the SLH-DSA key of an active validator.
 /// 3. `updateConsensusKeysV4`, which rotates the Schnorr key and the SLH-DSA key in one call.
 ///
+/// V4 deprecates `registerValidatorV3` and `updateConsensusKeysV2`, so BLS keys can no longer be
+/// added or rotated. Until the switch to SLH-DSA, a validator registered through V4 is not in
+/// consensus.
+///
 /// @dev The key is a `bytes32`: every 128-bit SLH-DSA parameter set has a 32-byte public key.
 /// The contract checks only the length of the proof. Nodes verify the proof, because SLH-DSA
 /// verification costs too much gas on L1. SLH-DSA keys are unique, like
 /// the other keys, and an old key is never freed. Without the proof, the contract cannot tell a
 /// key's owner from someone who copied it, so a copier can block a key; its owner then uses a new
-/// one. `registerValidatorV3` stays open, so validators can still join while the network signs
-/// with BLS.
+/// one.
 contract StakeTableV4 is StakeTableV3 {
     // === Storage ===
 
@@ -200,6 +204,34 @@ contract StakeTableV4 is StakeTableV3 {
         slhDsaKeys[slhDsaVK] = true;
 
         emit ConsensusKeysUpdatedV4(msg.sender, schnorrVK, schnorrSig, slhDsaVK, slhDsaSig);
+    }
+
+    // === Deprecated ===
+
+    /// @notice Deprecate registerValidatorV3
+    /// @dev Users must call registerValidatorV4 instead
+    function registerValidatorV3(
+        BN254.G2Point memory,
+        EdOnBN254.EdOnBN254Point memory,
+        BN254.G1Point memory,
+        bytes memory,
+        uint16,
+        string memory,
+        bytes32,
+        string memory
+    ) external pure override {
+        revert DeprecatedFunction();
+    }
+
+    /// @notice Deprecate updateConsensusKeysV2
+    /// @dev Users must call updateConsensusKeysV4 instead
+    function updateConsensusKeysV2(
+        BN254.G2Point memory,
+        EdOnBN254.EdOnBN254Point memory,
+        BN254.G1Point memory,
+        bytes memory
+    ) public pure override {
+        revert DeprecatedFunction();
     }
 
     // === Internal ===
