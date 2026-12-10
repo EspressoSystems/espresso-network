@@ -85,6 +85,10 @@ struct Options {
     )]
     empty_block_delay: Duration,
 
+    /// The state relay server to send light client state signatures to.
+    #[arg(long, env = "ESPRESSO_CONSENSUS_STATE_RELAY_SERVER_URL")]
+    state_relay_server_url: Option<Url>,
+
     /// Where to serve the node's metrics, in the Prometheus text format at `/metrics`. None
     /// are kept if unset.
     #[arg(long, env = "ESPRESSO_CONSENSUS_METRICS_ADDRESS")]
@@ -118,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         decide_log_heights: options.decide_log_heights,
         max_unacked_payloads: options.max_unacked_payloads,
         empty_block_delay: options.empty_block_delay,
+        relay: options.state_relay_server_url,
     };
     let Some(address) = options.metrics_address else {
         return run(config, Box::new(NoMetrics)).await;

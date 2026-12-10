@@ -81,5 +81,6 @@ fn config(store: std::path::PathBuf) -> Config {
         decide_log_heights: DEFAULT_DECIDE_LOG_HEIGHTS,
         max_unacked_payloads: DEFAULT_CAPACITY,
         empty_block_delay: Duration::from_secs(1),
+        relay: None,
     }
 }

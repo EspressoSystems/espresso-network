@@ -14,5 +14,6 @@ pub mod metrics;
 pub mod node;
 pub mod node_state;
 pub mod payloads;
+pub mod state_signer;
 pub mod store;
 pub mod writer;

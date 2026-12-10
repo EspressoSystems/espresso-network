@@ -20,7 +20,7 @@ use espresso_types::{
 };
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::{
-    consensus::PayloadMode,
+    consensus::{ConsensusOutput, PayloadMode},
     coordinator::{Coordinator, error::Severity},
     network::{Cliquenet, Role, message_limit},
 };
@@ -41,7 +41,10 @@ use hotshot_types::{
     x25519,
 };
 use membership::MembershipStore;
-use tokio::{sync::mpsc::unbounded_channel, task::JoinSet};
+use tokio::{
+    sync::{broadcast, mpsc::unbounded_channel},
+    task::JoinSet,
+};
 use url::Url;
 use versions::{NEW_PROTOCOL_VERSION, Upgrade, Version};
 
@@ -51,9 +54,13 @@ use crate::{
     initializer::{initializer, restored},
     node_state::node_state,
     payloads::PayloadQueue,
+    state_signer::{DecidedLeaf, StateSigner},
     store::{ConsensusStore, Import},
     writer::Writer,
 };
+
+/// How many decides the state signer may fall behind before it skips the oldest.
+const SIGNER_QUEUE: usize = 128;
 
 /// How long a view may take before the node times out.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,6 +105,9 @@ pub struct Config {
 
     /// How long a leader waits for transactions before proposing an empty block.
     pub empty_block_delay: Duration,
+
+    /// The state relay server to send light client state signatures to, if any.
+    pub relay: Option<Url>,
 }
 
 /// Runs a consensus node until consensus stops, which it does only on a critical error.
@@ -117,6 +127,7 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         decide_log_heights,
         max_unacked_payloads,
         empty_block_delay,
+        relay,
     } = config;
     let public_key = PubKey::from(BLSPubKey::from(&staking_key));
     let state_keys = StateKeyPair::from_sign_key(state_key);
@@ -223,6 +234,21 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         while external_rx.recv().await.is_some() {}
         anyhow!("consensus stopped sending external messages")
     });
+    let decided = relay.map(|relay| {
+        let (tx, rx) = broadcast::channel(SIGNER_QUEUE);
+        let signer = StateSigner::new(
+            state_keys.sign_key(),
+            relay,
+            membership.clone(),
+            genesis.epoch_height.unwrap_or_default(),
+            genesis.stake_table.capacity,
+        );
+        tasks.spawn(async move {
+            signer.run(rx).await;
+            anyhow!("the state signer stopped")
+        });
+        tx
+    });
     let config = &network_config.config;
     let coordinator = Coordinator::maker()
         .membership_coordinator(membership.clone())
@@ -271,17 +297,29 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
             Err(err) => anyhow!(err).context("serving the API"),
         }
     });
-    run_coordinator(coordinator, tasks).await
+    run_coordinator(coordinator, decided, tasks).await
 }
 
-/// Drives `coordinator` until it fails critically or one of `tasks` stops.
+/// Drives `coordinator` until it fails critically or one of `tasks` stops, sending the newest
+/// leaf of each decide to `decided`.
 async fn run_coordinator(
     mut coordinator: Coordinator<SeqTypes, Writer<SeqTypes, RedbStore>>,
+    decided: Option<broadcast::Sender<DecidedLeaf>>,
     mut tasks: JoinSet<anyhow::Error>,
 ) -> anyhow::Result<()> {
     coordinator.start();
     loop {
         while let Some(output) = coordinator.outbox_mut().pop_front() {
+            if let (Some(decided), ConsensusOutput::LeafDecided { leaves, .. }) =
+                (&decided, &output)
+                && let Some(newest) = leaves.first()
+            {
+                // No receiver means the signer stopped, which `tasks` reports.
+                let _ = decided.send(DecidedLeaf {
+                    header: newest.block_header().clone(),
+                    view: newest.view_number(),
+                });
+            }
             match coordinator.process_consensus_output(output) {
                 Ok(_) => {},
                 Err(err) if err.severity == Severity::Critical => {
