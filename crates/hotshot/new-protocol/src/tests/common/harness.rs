@@ -34,7 +34,7 @@ use crate::{
     helpers::test_upgrade_lock,
     logging::KeyPrefix,
     message::{Certificate1, Message},
-    network::{Cliquenet, Role},
+    network::{Cliquenet, Inbound, Role},
     outbox::Outbox,
     proposal::{ProposalValidator, VidShareValidator},
     state::StateManager,
@@ -236,7 +236,10 @@ impl TestHarness {
     }
 
     pub fn message<S>(&mut self, m: Message<TestTypes, S>) {
-        if let Some(input) = self.coordinator.on_network_message(m.into_unchecked()) {
+        if let Some(input) = self
+            .coordinator
+            .on_network_message(Inbound::named(m.into_unchecked()))
+        {
             self.apply_and_process(input);
         }
     }

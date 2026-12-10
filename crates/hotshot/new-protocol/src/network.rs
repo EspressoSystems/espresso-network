@@ -43,6 +43,29 @@ impl<T: NodeType> std::fmt::Debug for Cliquenet<T> {
     }
 }
 
+/// A message and the keys that the peer map binds to its transport source.
+///
+/// External and proposal fetch messages are bound to their transport source: whatever key
+/// they name, `source_keys` holds every key the peer map has for the source. Every other
+/// message names a key the source holds, and `source_keys` is that key alone.
+///
+/// The coordinator trusts `source_keys` as the transport's word, so only this crate builds one.
+#[derive(Debug, Clone)]
+pub struct Inbound<T: NodeType> {
+    pub(crate) message: Message<T, Unchecked>,
+    pub(crate) source_keys: Vec<T::SignatureKey>,
+}
+
+impl<T: NodeType> Inbound<T> {
+    /// A message whose source is known only by the key it names.
+    pub(crate) fn named(message: Message<T, Unchecked>) -> Self {
+        Self {
+            source_keys: vec![message.sender.clone()],
+            message,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Sender<T: NodeType> {
     my_keys: (T::SignatureKey, PublicKey),
@@ -176,7 +199,7 @@ impl<T: NodeType> Cliquenet<T> {
         self.ifilter = filter;
     }
 
-    pub async fn receive(&mut self) -> Result<Message<T, Unchecked>, NetworkError> {
+    pub async fn receive(&mut self) -> Result<Inbound<T>, NetworkError> {
         #[allow(clippy::never_loop)]
         loop {
             let (src, bytes) = self
@@ -185,27 +208,12 @@ impl<T: NodeType> Cliquenet<T> {
                 .await
                 .ok_or(cliquenet::NetworkError::ChannelClosed)?;
             let msg = self.deserialize(&bytes)?;
-            let key = self
-                .inner
-                .shared
-                .read()
-                .peers
-                .get(&msg.sender)
-                .map(|info| info.x25519_key)
-                .or_else(|| {
-                    (msg.sender == self.inner.my_keys.0).then_some(self.inner.my_keys.1.into())
-                });
-            if Some(src.into()) != key {
-                return Err(NetworkError::InvalidSender {
-                    msg: key,
-                    src: src.into(),
-                });
-            }
+            let inbound = self.inner.authenticate(src.into(), msg)?;
             #[cfg(any(test, feature = "testing"))]
-            if (self.ifilter)(&msg) {
+            if (self.ifilter)(&inbound.message) {
                 continue;
             }
-            return Ok(msg);
+            return Ok(inbound);
         }
     }
 
@@ -427,6 +435,56 @@ impl<T: NodeType> Cliquenet<T> {
 }
 
 impl<T: NodeType> Sender<T> {
+    /// Bind `message` to `src`, the x25519 key the transport authenticated it with.
+    ///
+    /// A request names its own key, and a reply names the responder's key, which a node behind
+    /// the responder may not know yet. So external and proposal fetch messages are accepted from
+    /// any known source, and carry every key the peer map binds to it. Every other message must
+    /// name a key bound to its source.
+    fn authenticate(
+        &self,
+        src: x25519::PublicKey,
+        message: Message<T, Unchecked>,
+    ) -> Result<Inbound<T>, NetworkError> {
+        if is_bound_to_source(&message) {
+            let source_keys = self.keys_of(src);
+            if source_keys.is_empty() {
+                return Err(NetworkError::InvalidSender { msg: None, src });
+            }
+            return Ok(Inbound {
+                message,
+                source_keys,
+            });
+        }
+        let key = self
+            .shared
+            .read()
+            .peers
+            .get(&message.sender)
+            .map(|info| info.x25519_key)
+            .or_else(|| (message.sender == self.my_keys.0).then_some(self.my_keys.1.into()));
+        if Some(src) != key {
+            return Err(NetworkError::InvalidSender { msg: key, src });
+        }
+        Ok(Inbound::named(message))
+    }
+
+    /// Every key the peer map binds to `src`, and this node's own key when `src` is this node.
+    fn keys_of(&self, src: x25519::PublicKey) -> Vec<T::SignatureKey> {
+        let mut keys: Vec<_> = self
+            .shared
+            .read()
+            .peers
+            .iter()
+            .filter(|(_, info)| info.x25519_key == src)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if src == x25519::PublicKey::from(self.my_keys.1) && !keys.contains(&self.my_keys.0) {
+            keys.push(self.my_keys.0.clone());
+        }
+        keys
+    }
+
     /// Keys of the peers the network holds now.
     pub fn peer_keys(&self) -> HashSet<T::SignatureKey> {
         self.shared.read().peers.keys().cloned().collect()
@@ -492,6 +550,15 @@ impl<T: NodeType> Sender<T> {
         let v = self.upgrade_lock.serialize(m)?;
         Ok(v)
     }
+}
+
+/// Whether `message` is accepted on its transport source alone: requests and replies of
+/// request-response (external messages) and of proposal fetching.
+fn is_bound_to_source<T: NodeType>(message: &Message<T, Unchecked>) -> bool {
+    matches!(
+        message.message_type,
+        MessageType::External(_) | MessageType::ProposalFetch(_)
+    )
 }
 
 #[derive(Debug, thiserror::Error)]

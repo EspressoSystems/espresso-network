@@ -64,3 +64,19 @@ impl fmt::Display for KeyPrefix {
         f.write_str(&s)
     }
 }
+
+/// The prefixes of several keys, for one log field: `[BLS_VER_KEY~abc, BLS_VER_KEY~def]`.
+pub struct KeyPrefixes<'a, K>(pub &'a [K]);
+
+impl<K: SignatureKey> fmt::Display for KeyPrefixes<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[")?;
+        for (i, key) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}", KeyPrefix::from(key))?;
+        }
+        f.write_str("]")
+    }
+}
