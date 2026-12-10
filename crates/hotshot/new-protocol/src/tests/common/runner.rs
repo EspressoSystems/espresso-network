@@ -487,6 +487,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
              connect info keeps its first address, so a moved node is unreachable under its \
              SLH-DSA key"
         );
+        assert!(
+            self.key_switch_epoch.is_none_or(|epoch| epoch >= 3),
+            "key_switch_epoch must be 3 or later: epochs 1 and 2 run on the stake tables set at \
+             genesis"
+        );
 
         self.node_storages = (0..self.num_nodes)
             .map(|_| TestStorage::default())
