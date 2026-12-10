@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["TEST_VERSIONS"],"struct":["TestConsecutiveLeaderTypes","TestTwoStakeTablesTypes","TestTypes","TestTypesEpochCatchupTypes","TestTypesRandomizedCommitteeMembers","TestTypesRandomizedLeader","TestVersions"],"type":["EpochVersion"]};
+window.SIDEBAR_ITEMS = {"constant":["TEST_VERSIONS"],"struct":["TestConsecutiveLeaderTypes","TestTwoStakeTablesTypes","TestTypes","TestTypesDualKey","TestTypesEpochCatchupTypes","TestTypesRandomizedCommitteeMembers","TestTypesRandomizedLeader","TestVersions"],"type":["EpochVersion"]};
