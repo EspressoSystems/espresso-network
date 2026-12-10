@@ -15,6 +15,7 @@ use std::{
 
 use hotshot_example_types::{node_types::TestTypesDualKey, storage_types::TestStorage};
 use hotshot_types::{
+    addr::NetAddr,
     consensus_signature::{ConsensusQc, ConsensusSignature},
     data::{EpochNumber, QuorumProposalWrapper, ViewChangeEvidence2, ViewNumber},
     message::Proposal as SignedProposal,
@@ -238,6 +239,35 @@ async fn dual_key_runner_rejects_blocked_pairs() {
         .target_decisions(1)
         .max_runtime(Duration::from_secs(60))
         .blocked_pairs([(0, 1)].into())
+        .build()
+        .run()
+        .await
+        .unwrap();
+}
+
+/// Every validator of a dual-key network keeps the address it started with,
+/// so a node moved by `RestartAt` would be unreachable under its SLH-DSA key:
+/// the runner refuses the move.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "RestartAt")]
+async fn dual_key_runner_rejects_restart_at() {
+    let new_addr = NetAddr::Inet(
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        test_utils::reserve_tcp_port().expect("OS should have ephemeral ports available"),
+    );
+    DualKeyRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .key_switch_epoch(*SWITCH_EPOCH)
+        .target_decisions(1)
+        .max_runtime(Duration::from_secs(60))
+        .node_changes(vec![(
+            1,
+            vec![NodeChange {
+                idx: 0,
+                action: NodeAction::RestartAt(new_addr),
+            }],
+        )])
         .build()
         .run()
         .await
