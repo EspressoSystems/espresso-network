@@ -182,7 +182,7 @@ pub fn selections() -> Result<Vec<Case>> {
             cut_at_tie += usize::from(cut_among_ties(&state, &active));
             let committee: Vec<_> = active
                 .values()
-                .map(|v| (*v.stake_table_key(), v.stake))
+                .map(|v| (v.stake_table_key.unwrap(), v.stake))
                 .collect();
             cases.push(schedule_case(&committee, random_drb(&mut rng), 200));
         }

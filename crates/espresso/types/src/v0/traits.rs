@@ -35,6 +35,7 @@ use hotshot_types::{
     new_protocol::CoordinatorEvent,
     signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
+    traits::signature_key::SchemeId,
 };
 use indexmap::IndexMap;
 use serde::{Serialize, de::DeserializeOwned};
@@ -554,11 +555,13 @@ pub enum EventsPersistenceRead {
     UntilL1Block(u64),
 }
 
-/// Tuple type for stake table data: (validators, block_reward, stake_table_hash)
+/// Tuple type for stake table data: (validators, block_reward, stake_table_hash, scheme), where
+/// `scheme` is the scheme of the keys that name the validators.
 pub type StakeTuple = (
     AuthenticatedValidatorMap,
     Option<RewardAmount>,
     Option<StakeTableHash>,
+    SchemeId,
 );
 
 #[async_trait]
@@ -588,13 +591,15 @@ pub trait MembershipPersistence: Send + Sync + 'static {
 
     /// Store stake table at `epoch` in the persistence layer. A `None` reward or hash keeps the
     /// stored value: the live path can store a table derived without a block reward after the
-    /// backfill stored it with one.
+    /// backfill stored it with one. `scheme` is the scheme of the keys that name the validators;
+    /// a table stored without one loads as BLS.
     async fn store_stake(
         &self,
         epoch: EpochNumber,
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()>;
 
     async fn store_events(

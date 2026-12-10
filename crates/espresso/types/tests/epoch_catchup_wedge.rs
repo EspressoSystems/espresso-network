@@ -62,7 +62,7 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::{CatchupSeedFn, EpochMembershipCoordinator},
     signature_key::BLSPubKey,
-    traits::election::Membership,
+    traits::{election::Membership, signature_key::SchemeId},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -138,7 +138,7 @@ impl MembershipPersistence for StalledStakeStore {
         self.load_stake_calls.fetch_add(1, Ordering::SeqCst);
         self.load_stake_epochs.lock().push(*epoch);
         if self.served_epochs.lock().contains(&*epoch) {
-            return Ok(Some(Default::default()));
+            return Ok(Some((Default::default(), None, None, SchemeId::Bls)));
         }
         tracing::info!(%epoch, "load_stake entered; stalling (models a hung DB query)");
         std::future::pending::<anyhow::Result<Option<StakeTuple>>>().await
@@ -174,6 +174,7 @@ impl MembershipPersistence for StalledStakeStore {
         _stake: AuthenticatedValidatorMap,
         _block_reward: Option<RewardAmount>,
         _stake_table_hash: Option<StakeTableHash>,
+        _scheme: SchemeId,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -313,9 +314,10 @@ impl MembershipPersistence for StoreHandle {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         self.0
-            .store_stake(epoch, stake, block_reward, stake_table_hash)
+            .store_stake(epoch, stake, block_reward, stake_table_hash, scheme)
             .await
     }
     async fn store_events(
