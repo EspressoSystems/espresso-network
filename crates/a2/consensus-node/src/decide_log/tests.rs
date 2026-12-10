@@ -8,7 +8,7 @@ use std::{
 use committable::{Commitment, Committable};
 use consensus_api::{
     DecideLogClient,
-    proto::{HeightRange, payload_offer::Event as OfferEvent},
+    proto::{HeightRange, State, payload_offer::Event as OfferEvent},
 };
 use futures::StreamExt;
 use hotshot_example_types::node_types::TestTypes;
@@ -497,6 +497,37 @@ async fn payloads_are_taken_and_acknowledged() {
     drop(first);
     let (head, data) = take(&mut second).await;
     assert_eq!((head.view, data), (2, vec![2; 10]));
+}
+
+/// An entry carries the state of its leaf as it was stored, and no state if none was.
+#[test]
+fn an_entry_carries_the_state_of_its_leaf() {
+    let block = &chain(1)[0];
+    let state = crate::store::StateChange {
+        frontier: vec![1],
+        chain_config: vec![2],
+        reward_changes: vec![3],
+    };
+    let decided = |state| crate::store::Decided {
+        leaf: block.leaf.clone(),
+        cert1: block.cert1.clone(),
+        cert2: None,
+        vid_common: None,
+        state_cert: None,
+        state,
+    };
+
+    let entry = source::entry(decided(Some(state)), 100).unwrap();
+    assert_eq!(
+        entry.body.unwrap().state,
+        Some(State {
+            frontier: Bytes::from_static(&[1]),
+            chain_config: Bytes::from_static(&[2]),
+            reward_changes: Bytes::from_static(&[3]),
+        })
+    );
+    let entry = source::entry(decided(None), 100).unwrap();
+    assert_eq!(entry.body.unwrap().state, None);
 }
 
 /// The service over a node's store sends its entries in the form stores read: the leaf and the

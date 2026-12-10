@@ -6,6 +6,7 @@
 //! to the deployment's stores.
 
 pub mod decide_log;
+pub mod decided_state;
 pub mod payloads;
 pub mod store;
 pub mod writer;
