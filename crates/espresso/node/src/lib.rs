@@ -317,6 +317,8 @@ where
     );
 
     let catchup_params = network_params.catchup;
+    let genesis_scheme =
+        bench_genesis_scheme(std::env::var(BENCH_SLH_DSA_GENESIS_ENV).ok().as_deref())?;
 
     let loaded_network_config = load_or_fetch_network_config(
         &persistence,
@@ -337,7 +339,16 @@ where
                 "waiting for other nodes to connect, DO NOT RESTART until fully connected"
             );
 
-            let registration = orchestrator_registration(&validator_config)?;
+            let registration = registration_in_scheme(
+                orchestrator_registration(&validator_config)?,
+                genesis_scheme,
+            )?;
+            if genesis_scheme == SchemeId::SlhDsa {
+                tracing::warn!(
+                    key = %registration.public_key,
+                    "benchmark: registering with the orchestrator under the SLH-DSA key"
+                );
+            }
 
             let config = get_complete_config(&orchestrator_client, registration.clone())
                 .await?
@@ -513,6 +524,32 @@ fn orchestrator_registration(
          network from the orchestrator",
     )?;
     Ok(validator_config.clone())
+}
+
+/// Benchmark only: the env variable that names the genesis stake table by SLH-DSA keys.
+pub const BENCH_SLH_DSA_GENESIS_ENV: &str = "ESPRESSO_BENCH_SLH_DSA_GENESIS";
+
+/// Benchmark only: the scheme of the keys this node registers with the orchestrator, read from
+/// the value of [`BENCH_SLH_DSA_GENESIS_ENV`].
+pub fn bench_genesis_scheme(value: Option<&str>) -> anyhow::Result<SchemeId> {
+    match value {
+        None | Some("0" | "false") => Ok(SchemeId::Bls),
+        Some("1" | "true") => Ok(SchemeId::SlhDsa),
+        Some(other) => {
+            anyhow::bail!("{BENCH_SLH_DSA_GENESIS_ENV} must be 1, true, 0 or false, not {other:?}")
+        },
+    }
+}
+
+/// Benchmark only: `registration` named by this node's key of `scheme`, so the genesis stake table
+/// the orchestrator collects holds keys of `scheme`.
+pub fn registration_in_scheme(
+    mut registration: ValidatorConfig<SeqTypes>,
+    scheme: SchemeId,
+) -> anyhow::Result<ValidatorConfig<SeqTypes>> {
+    registration.public_key = PubKey::from_private_for(&registration.private_key, scheme)
+        .with_context(|| format!("no {scheme:?} secret to register with the orchestrator"))?;
+    Ok(registration)
 }
 
 pub(crate) async fn load_or_fetch_network_config<P: SequencerPersistence>(
