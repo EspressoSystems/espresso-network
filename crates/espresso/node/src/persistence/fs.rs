@@ -71,20 +71,6 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
         return Ok((stake, false));
     }
 
-    // Pre-scheme: the current validators without the scheme, which is BLS for every table
-    // stored before it was kept.
-    type PreSchemeTuple = (
-        AuthenticatedValidatorMap,
-        Option<RewardAmount>,
-        Option<StakeTableHash>,
-    );
-    if let Ok(pre_scheme) = bincode::deserialize::<PreSchemeTuple>(bytes) {
-        return Ok((
-            (pre_scheme.0, pre_scheme.1, pre_scheme.2, SchemeId::Bls),
-            true,
-        ));
-    }
-
     // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
     type PreSlhDsaMap = indexmap::IndexMap<Address, RegisteredValidatorPreSlhDsa>;
     type PreSlhDsaTuple = (PreSlhDsaMap, Option<RewardAmount>, Option<StakeTableHash>);
