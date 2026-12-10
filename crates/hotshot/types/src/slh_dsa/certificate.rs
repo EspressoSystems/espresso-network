@@ -11,7 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
-use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
+use super::{
+    Error, ParameterSet, PublicKey, Signature, tagged, untagged,
+    wire::{Tagged, TaggedValue},
+};
 use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 
 /// Signatures of one message by members of a stake table.
@@ -260,16 +263,24 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
     }
 }
 
+/// Serializes as the pair of its [`TaggedBase64`] and its signer bits, without building the
+/// `TaggedBase64`.
 impl<P: ParameterSet> Serialize for Certificate<P> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        <(TaggedBase64, BitVec)>::from(self).serialize(serializer)
+        let signatures: Vec<&[u8]> = self.signatures.iter().map(Signature::as_bytes).collect();
+        let tagged = Tagged {
+            tag: Self::TAG,
+            parts: &signatures,
+        };
+        (tagged, &self.signers).serialize(serializer)
     }
 }
 
 impl<'de, P: ParameterSet> Deserialize<'de> for Certificate<P> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let pair = <(TaggedBase64, BitVec)>::deserialize(deserializer)?;
-        Self::try_from(pair).map_err(D::Error::custom)
+        let (signatures, signers) = <(TaggedValue, BitVec)>::deserialize(deserializer)?;
+        let bytes = signatures.untagged(Self::TAG).map_err(D::Error::custom)?;
+        Self::from_joined_signatures(signers, bytes).map_err(D::Error::custom)
     }
 }
 
