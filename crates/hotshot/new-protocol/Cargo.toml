@@ -39,6 +39,8 @@ versions = { workspace = true }
 
 [dev-dependencies]
 async-broadcast = { workspace = true }
+# SLH-DSA test keys (the `dual_key` module) for the dual-key network tests.
+hotshot-example-types = { workspace = true, features = ["openssl"] }
 # Enable our own `testing` feature when building tests.
 hotshot-new-protocol = { path = ".", features = ["testing"] }
 quickcheck = { workspace = true }
