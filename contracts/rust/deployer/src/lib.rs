@@ -1451,7 +1451,9 @@ pub async fn upgrade_stake_table_v3(
 
 /// Upgrade the stake table proxy from V3 to V4.
 ///
-/// V4 adds the SLH-DSA consensus key. No data migration needed.
+/// V4 adds the SLH-DSA consensus key. No data migration needed. After the upgrade, new
+/// validators and consensus key updates appear only as V4 events, so upgrade a live chain only
+/// after its nodes and staking-cli read them.
 pub async fn upgrade_stake_table_v4(
     provider: impl Provider,
     contracts: &mut Contracts,

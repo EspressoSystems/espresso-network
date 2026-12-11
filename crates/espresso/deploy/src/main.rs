@@ -177,6 +177,10 @@ struct Options {
     upgrade_stake_table_v3: bool,
 
     /// Option to upgrade to StakeTable V4 (the SLH-DSA consensus key)
+    ///
+    /// Run it on a live chain only after its nodes and staking-cli read the V4 events. V4 rejects
+    /// `registerValidatorV3` and `updateConsensusKeysV2`, so new validators and key updates then
+    /// appear only as V4 events.
     #[clap(long, default_value = "false")]
     upgrade_stake_table_v4: bool,
 
