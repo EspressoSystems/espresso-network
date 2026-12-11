@@ -1668,6 +1668,10 @@ impl Fetcher {
     /// - `Ok(true)` if the event is valid and should be processed
     /// - `Ok(false)` if the event should be skipped (non-fatal error)
     /// - `Err(StakeTableError)` if a fatal error occurs
+    ///
+    /// A StakeTableV4 event is kept whatever its proofs. `apply_event` checks them, so every
+    /// node stores the same events and a proof that could not be checked here is checked again
+    /// on the next replay.
     #[cfg_attr(not(feature = "node"), allow(dead_code))]
     fn validate_event(event: &StakeTableEvent, log: &Log) -> Result<bool, StakeTableError> {
         match event {
@@ -1843,6 +1847,9 @@ impl Fetcher {
                 CommissionUpdated::SIGNATURE,
                 X25519KeyUpdated::SIGNATURE,
                 P2pAddrUpdated::SIGNATURE,
+                ValidatorRegisteredV4::SIGNATURE,
+                SlhDsaKeyUpdated::SIGNATURE,
+                ConsensusKeysUpdatedV4::SIGNATURE,
             ])
             .address(contract)
             .from_block(from_block)
@@ -1861,13 +1868,45 @@ impl Fetcher {
     /// [`Self::validate_event`] does not keep.
     #[cfg(feature = "node")]
     fn decode_event(log: Log) -> Result<Option<(StakeTableEvent, Log)>, StakeTableError> {
-        let Ok(event) = StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data) else {
+        let event = match Self::decode_v4_event(&log)? {
+            Some(event) => event,
+            None => {
+                let Ok(event) = StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data)
+                else {
+                    return Ok(None);
+                };
+                event
+                    .try_into()
+                    .map_err(|_| EventSortingError::InvalidStakeTableEvent)?
+            },
+        };
+        Ok(Self::validate_event(&event, &log)?.then_some((event, log)))
+    }
+
+    /// Decode the log of an event that only StakeTableV4 emits. None for any other log.
+    ///
+    /// The V4 bindings have their own copies of the V3 event types, so `StakeTableV4Events`
+    /// cannot decode a log into the existing variants of `StakeTableEvent`. V4 emits the V3
+    /// events unchanged, and those stay with the V3 bindings.
+    ///
+    /// A log with one of these signatures that does not decode is an error, not a dropped log:
+    /// without the event this node would derive another stake table than a node that read it.
+    #[cfg(feature = "node")]
+    fn decode_v4_event(log: &Log) -> Result<Option<StakeTableEvent>, StakeTableError> {
+        let topic0 = log.topic0();
+        let decoded = if topic0 == Some(&ValidatorRegisteredV4::SIGNATURE_HASH) {
+            ValidatorRegisteredV4::decode_log_data(log.data()).map(Into::into)
+        } else if topic0 == Some(&SlhDsaKeyUpdated::SIGNATURE_HASH) {
+            SlhDsaKeyUpdated::decode_log_data(log.data()).map(Into::into)
+        } else if topic0 == Some(&ConsensusKeysUpdatedV4::SIGNATURE_HASH) {
+            ConsensusKeysUpdatedV4::decode_log_data(log.data()).map(Into::into)
+        } else {
             return Ok(None);
         };
-        let event = event
-            .try_into()
-            .map_err(|_| EventSortingError::InvalidStakeTableEvent)?;
-        Ok(Self::validate_event(&event, &log)?.then_some((event, log)))
+        let event = decoded.inspect_err(|err| {
+            tracing::error!(%err, "Failed to decode StakeTableV4 event: {}", log.display());
+        })?;
+        Ok(Some(event))
     }
 
     /// Fetch all stake table events in a single request.
