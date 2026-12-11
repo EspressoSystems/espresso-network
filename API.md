@@ -4,6 +4,12 @@ The v1 API is a set of hand-written Axum routes over traits defined in `crates/e
 
 The node implements the API traits in `crates/espresso/node/src/api/state.rs`.
 
+v1's `node/stake-table/{epoch}` and `node/stake-table/current` give each peer of a stake table selected from L1 an
+`account`, the validator's L1 address as `0x`-prefixed lowercase hex. As on v2, follow a validator by it, since the
+consensus key can change. The field sits beside those of `PeerConfig`, so a client that parses a peer as `PeerConfig`
+reads the response as before, which `crates/espresso/api/tests/v1_stake_table.rs` pins. The DA stake tables, the config
+responses and the participation routes carry no account: match a participation key against the same epoch's stake table.
+
 ## The v2 API
 
 The v2 API is defined entirely in protobuf. Each rpc in `crates/espresso/api/proto/v2/*.proto` is the single definition
