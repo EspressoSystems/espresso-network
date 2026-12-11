@@ -842,39 +842,47 @@ impl Storage for SqlStorage {
                             .await
                             .context(format!("inserting validators for epoch {epoch}"))?;
 
-                        // Insert only newly used BLS keys.
-                        QueryBuilder::new("INSERT INTO stake_table_bls_key (epoch, key) ")
-                            .push_values(stake_table.used_bls_keys(), |mut q, key| {
-                                q.push_bind(epoch).push_bind(key.to_string());
-                            })
-                            // If we insert keys out of order, make sure `epoch` reflects the earliest time
-                            // when this key was added to the state.
-                            .push(
-                                " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch WHERE \
-                                 excluded.epoch < stake_table_bls_key.epoch",
-                            )
-                            .build()
-                            .execute(tx.as_mut())
-                            .await
-                            .context(format!("inserting newly used BLS keys for epoch {epoch}"))?;
+                        // Insert only newly used BLS keys. There are none on a chain whose
+                        // validators all registered without one, and an `INSERT` of no rows is
+                        // not valid SQL.
+                        if !stake_table.used_bls_keys().is_empty() {
+                            QueryBuilder::new("INSERT INTO stake_table_bls_key (epoch, key) ")
+                                .push_values(stake_table.used_bls_keys(), |mut q, key| {
+                                    q.push_bind(epoch).push_bind(key.to_string());
+                                })
+                                // If we insert keys out of order, make sure `epoch` reflects the earliest
+                                // time when this key was added to the state.
+                                .push(
+                                    " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch \
+                                     WHERE excluded.epoch < stake_table_bls_key.epoch",
+                                )
+                                .build()
+                                .execute(tx.as_mut())
+                                .await
+                                .context(format!(
+                                    "inserting newly used BLS keys for epoch {epoch}"
+                                ))?;
+                        }
 
                         // Insert only newly used Schnorr keys.
-                        QueryBuilder::new("INSERT INTO stake_table_schnorr_key (epoch, key) ")
-                            .push_values(stake_table.used_schnorr_keys(), |mut q, key| {
-                                q.push_bind(epoch).push_bind(key.to_string());
-                            })
-                            // If we insert keys out of order, make sure `epoch` reflects the earliest time
-                            // when this key was added to the state.
-                            .push(
-                                " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch WHERE \
-                                 excluded.epoch < stake_table_schnorr_key.epoch",
-                            )
-                            .build()
-                            .execute(tx.as_mut())
-                            .await
-                            .context(format!(
-                                "inserting newly used Schnorr keys for epoch {epoch}"
-                            ))?;
+                        if !stake_table.used_schnorr_keys().is_empty() {
+                            QueryBuilder::new("INSERT INTO stake_table_schnorr_key (epoch, key) ")
+                                .push_values(stake_table.used_schnorr_keys(), |mut q, key| {
+                                    q.push_bind(epoch).push_bind(key.to_string());
+                                })
+                                // If we insert keys out of order, make sure `epoch` reflects the earliest
+                                // time when this key was added to the state.
+                                .push(
+                                    " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch \
+                                     WHERE excluded.epoch < stake_table_schnorr_key.epoch",
+                                )
+                                .build()
+                                .execute(tx.as_mut())
+                                .await
+                                .context(format!(
+                                    "inserting newly used Schnorr keys for epoch {epoch}"
+                                ))?;
+                        }
 
                         // Insert only newly used x25519 keys.
                         if !stake_table.used_x25519_keys().is_empty() {
@@ -1700,6 +1708,32 @@ mod test {
         );
         assert_eq!(loaded, state);
         assert_eq!(loaded.commit(), state.commit());
+    }
+
+    /// A chain whose validators all registered through `StakeTableV4` has no used BLS key, and
+    /// storage once built an `INSERT` of no rows for an empty set of BLS or Schnorr keys.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_without_used_keys_round_trip(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+
+        let mut validator: RegisteredValidator<BLSPubKey> = random_validator().into();
+        validator.stake_table_key = None;
+        let state = StakeTableState::new(
+            [(validator.account, validator)].into(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let (_, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded, state);
     }
 
     /// The used SLH-DSA keys have no table yet. Storing a state that has any must fail rather
