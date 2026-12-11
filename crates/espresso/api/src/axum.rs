@@ -2262,15 +2262,19 @@ pub(crate) fn router_node(state: NodeState) -> ApiRouter {
         .api_route(
             routes::v1::NODE_STAKE_TABLE_CURRENT_ROUTE,
             get_with(node_stake_table_current, |op| {
-                op.summary("Get current stake table")
-                    .description("Get the stake table for the current epoch.")
+                op.summary("Get current stake table").description(
+                    "Get the stake table for the current epoch. A peer of a stake table selected \
+                     from L1 also has its validator's `account`.",
+                )
             }),
         )
         .api_route(
             routes::v1::NODE_STAKE_TABLE_ROUTE,
             get_with(node_stake_table, |op| {
-                op.summary("Get stake table for epoch")
-                    .description("Get the stake table for the given epoch.")
+                op.summary("Get stake table for epoch").description(
+                    "Get the stake table for the given epoch. A peer of a stake table selected \
+                     from L1 also has its validator's `account`.",
+                )
             }),
         )
         .api_route(
@@ -4385,15 +4389,10 @@ mod tests {
         async fn limits(&self) -> anyhow::Result<hotshot_query_service_types::node::Limits> {
             unimplemented!()
         }
-        async fn stake_table(
-            &self,
-            _epoch: u64,
-        ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
+        async fn stake_table(&self, _epoch: u64) -> anyhow::Result<Vec<v1::node::StakeTablePeer>> {
             unimplemented!()
         }
-        async fn stake_table_current(
-            &self,
-        ) -> anyhow::Result<v1::node::StakeTableWithEpochNumber<SeqTypes>> {
+        async fn stake_table_current(&self) -> anyhow::Result<v1::node::CurrentStakeTable> {
             unimplemented!()
         }
         async fn da_stake_table(
