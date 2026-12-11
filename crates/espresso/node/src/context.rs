@@ -1177,13 +1177,46 @@ mod tests {
         };
         let own_key = if is_own { key(1) } else { key(9) };
 
-        let (keys, targets) = startup_dial_targets(&own_key, [validator].into_iter(), &held);
+        let (keys, targets) = startup_dial_targets(&[own_key], [validator].into_iter(), &held);
 
         assert_eq!(keys, if listed { vec![key(1)] } else { vec![] });
         assert_eq!(
             targets.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             if dialed { vec![key(1)] } else { vec![] }
         );
+    }
+
+    /// Around the upgrade to 0.8 the node is named by its BLS key and by its SLH-DSA key. A
+    /// validator under any of `own_keys` is the node itself, in any order of `own_keys`, and is
+    /// neither listed nor dialed; the other validators are both. The same key given twice, by a
+    /// node without an SLH-DSA secret, leaves out only that key.
+    #[test]
+    fn startup_dial_targets_leave_out_every_own_key() {
+        let validators: Vec<_> = (1..=3).map(|i| (key(i), x25519_key(), addr())).collect();
+
+        for (own, others) in [
+            (vec![1, 2], vec![3]),
+            (vec![2, 1], vec![3]),
+            (vec![1, 1], vec![2, 3]),
+        ] {
+            let own_keys: Vec<_> = own.iter().map(|&i| key(i)).collect();
+
+            let (mut keys, mut targets) =
+                startup_dial_targets(&own_keys, validators.iter().cloned(), &HashSet::new());
+
+            let mut expected_keys: Vec<_> = others.iter().map(|&i| key(i)).collect();
+            let mut expected_targets: Vec<DialTarget> = validators
+                .iter()
+                .filter(|(key, ..)| expected_keys.contains(key))
+                .map(|(key, x25519_key, addr)| (*key, (x25519_key.unwrap(), addr.clone().unwrap())))
+                .collect();
+            keys.sort();
+            expected_keys.sort();
+            targets.sort();
+            expected_targets.sort();
+            assert_eq!(keys, expected_keys, "listed with own keys {own:?}");
+            assert_eq!(targets, expected_targets, "dialed with own keys {own:?}");
+        }
     }
 
     /// Startup selects at the running version, and also at the old version of a decided upgrade
