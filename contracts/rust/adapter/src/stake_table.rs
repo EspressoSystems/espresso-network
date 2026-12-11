@@ -62,6 +62,7 @@ pub enum StakeTableContractVersion {
     V2,
     #[default]
     V3,
+    V4,
 }
 
 fn version_from_major(major: u8) -> anyhow::Result<StakeTableContractVersion> {
@@ -69,6 +70,7 @@ fn version_from_major(major: u8) -> anyhow::Result<StakeTableContractVersion> {
         1 => Ok(StakeTableContractVersion::V1),
         2 => Ok(StakeTableContractVersion::V2),
         3 => Ok(StakeTableContractVersion::V3),
+        4 => Ok(StakeTableContractVersion::V4),
         _ => anyhow::bail!("Unsupported stake table contract version: {major}"),
     }
 }

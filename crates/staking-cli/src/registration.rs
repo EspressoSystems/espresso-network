@@ -164,6 +164,7 @@ mod test {
                 assert_eq!(event.x25519Key, FixedBytes(expected_key.as_bytes()));
                 assert_eq!(event.p2pAddr, "127.0.0.1:8080");
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         }
         Ok(())
     }
@@ -205,6 +206,7 @@ mod test {
                 let expected_unlock = block.header.timestamp + system.exit_escrow_period.as_secs();
                 assert_eq!(event.unlocksAt, U256::from(expected_unlock));
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         }
 
         Ok(())
