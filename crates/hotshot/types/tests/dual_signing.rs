@@ -376,6 +376,54 @@ fn check_dual_rejects_a_signer_registered_with_another_key() {
     assert!(result.is_err(), "{result:?}");
 }
 
+/// The second signer's record names the first signer's SLH-DSA key, and its vote copies the first
+/// signer's SLH-DSA half. Each signature verifies, but one SLH-DSA key must not count twice.
+#[test]
+fn check_dual_rejects_two_signers_with_the_same_registered_key() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let params = params(&entries, THRESHOLD);
+    let [first, second] = SIGNERS.map(|index| &validators[index]);
+    let (first_bls, shared) = halves(first, MESSAGE);
+    let signatures = BTreeMap::from([
+        (SIGNERS[0], Sig::Dual(first_bls, shared.clone())),
+        (SIGNERS[1], Sig::Dual(halves(second, MESSAGE).0, shared)),
+    ]);
+    let mut registered = registered_keys(&validators);
+    registered[SIGNERS[1]] = Some(slh_dsa_form(first));
+    for (&index, signature) in &signatures {
+        let key = registered[index].as_ref().unwrap();
+        let valid = bls_form(&validators[index]).validate_dual(key, signature, MESSAGE);
+        assert!(valid, "signer {index}");
+    }
+    let qc = ConsensusPubKey::assemble(&params, &signatures).unwrap();
+
+    let result = ConsensusPubKey::check_dual(&params, &registered, MESSAGE, &qc);
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Every non-signer is registered with the first signer's key, so non-signers share it with a
+/// signer and with each other. Only signers count.
+#[test]
+fn check_dual_accepts_non_signers_sharing_a_signers_registered_key() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let mut registered = registered_keys(&validators);
+    for (index, key) in registered.iter_mut().enumerate() {
+        if !SIGNERS.contains(&index) {
+            *key = Some(slh_dsa_form(&validators[SIGNERS[0]]));
+        }
+    }
+
+    ConsensusPubKey::check_dual(
+        &params(&entries, THRESHOLD),
+        &registered,
+        MESSAGE,
+        &dual_certificate(&validators),
+    )
+    .unwrap();
+}
+
 #[test]
 fn check_dual_rejects_registered_keys_of_another_length() {
     let validators = validators();
