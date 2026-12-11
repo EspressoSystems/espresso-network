@@ -322,9 +322,13 @@ impl From<NodePublicKeys> for proto::NodeKeysResponse {
     fn from(keys: NodePublicKeys) -> Self {
         proto::NodeKeysResponse {
             eth_account: keys.eth_account.map(|account| format!("{account:#x}")),
-            consensus_key: Some(proto::BlsPublicKey {
-                key: keys.consensus_key.to_string(),
-            }),
+            // The field is BLS-typed, so it holds only a BLS key.
+            consensus_key: match keys.consensus_key {
+                PubKey::Bls(_) => Some(proto::BlsPublicKey {
+                    key: keys.consensus_key.to_string(),
+                }),
+                PubKey::SlhDsa(_) => None,
+            },
             state_ver_key: Some(proto::SchnorrPublicKey {
                 key: keys.state_ver_key.to_string(),
             }),

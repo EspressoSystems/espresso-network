@@ -5,6 +5,7 @@
 
 use alloy::primitives::Address;
 use espresso_api::{proto, v1::status::NodePublicKeys};
+use espresso_types::PubKey;
 use hotshot_types::{
     addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
     traits::signature_key::SignatureKey, x25519,
@@ -104,6 +105,18 @@ fn v2_keys_name_the_slh_dsa_key_as_v1_does() {
 
     assert_eq!(v2["slhDsaKey"], json!({"key": v1["slh_dsa_key"]}));
     assert_eq!(v2["consensusKey"], json!({"key": v1["consensus_key"]}));
+}
+
+#[test]
+fn v2_consensus_key_is_unset_for_a_key_that_is_not_bls() {
+    let keys = NodePublicKeys {
+        consensus_key: PubKey::SlhDsa(slh_dsa_key()),
+        ..keys()
+    };
+
+    let response = proto::NodeKeysResponse::from(keys);
+
+    assert_eq!(response.consensus_key, None);
 }
 
 /// The keys of a registered node with every optional key but the SLH-DSA key.
