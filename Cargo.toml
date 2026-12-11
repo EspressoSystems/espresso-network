@@ -13,6 +13,7 @@ members = [
     "crates/a2/membership",
     "crates/a2/sqlx-refinery",
     "crates/a2/store-api",
+    "crates/a2/store-service",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -73,6 +74,7 @@ default-members = [
     "crates/a2/membership",
     "crates/a2/sqlx-refinery",
     "crates/a2/store-api",
+    "crates/a2/store-service",
     "crates/alloy-compat",
     "crates/client",
     "crates/cliquenet",
@@ -347,6 +349,7 @@ sqlx = { version = "0.8.3", features = [
 sqlx-refinery = { path = "crates/a2/sqlx-refinery" }
 staking-cli = { path = "crates/staking-cli" }
 static_assertions = "1.1"
+store-api = { path = "crates/a2/store-api" }
 strum = { version = "0.26", features = ["derive"] }
 sysinfo = "0.33.1"
 tagged-base64 = "0.4.1"

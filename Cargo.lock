@@ -9898,6 +9898,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "store-service"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "committable",
+ "consensus-store",
+ "espresso-types",
+ "futures",
+ "hotshot-contract-adapter",
+ "hotshot-types",
+ "membership",
+ "serde",
+ "sqlx",
+ "sqlx-refinery",
+ "store-api",
+ "test-utils",
+ "tokio",
+ "tonic",
+ "tracing",
+ "versions",
+]
+
+[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
