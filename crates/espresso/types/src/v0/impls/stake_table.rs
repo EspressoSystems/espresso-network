@@ -1579,6 +1579,10 @@ impl Fetcher {
         contract: Address,
         to_block: u64,
     ) -> anyhow::Result<Vec<(EventKey, StakeTableEvent)>> {
+        self.rescan_skipped_events(contract)
+            .await
+            .context("scanning L1 again for the events an older release skipped")?;
+
         let (read_l1_offset, persistence_events) = {
             let persistence_lock = self.persistence.lock().await;
             persistence_lock.load_events(0, to_block).await?
@@ -1660,6 +1664,76 @@ impl Fetcher {
         }
 
         Ok(events)
+    }
+
+    /// Fetch the events that a release with an older [`Self::EVENT_SET_VERSION`] did not ask for
+    /// in the blocks it scanned, and record that the stored scan covers the current event set.
+    ///
+    /// The scan cursor only moves forward, so without this a store that an older release took
+    /// past a StakeTableV4 event lacks that event for good. A store that this release started,
+    /// or scanned again already, is left alone.
+    ///
+    /// The event set is recorded only once the events are stored. A failure before that leaves
+    /// the old event set, and the next call scans again.
+    #[cfg(feature = "node")]
+    async fn rescan_skipped_events(&self, contract: Address) -> anyhow::Result<()> {
+        let scan = self.persistence.lock().await.load_events_scan().await?;
+        let Some(scan) = scan.filter(|scan| scan.event_set < Self::EVENT_SET_VERSION) else {
+            return Ok(());
+        };
+
+        let events = if Self::emits_v4_events(&self.l1_client, contract).await {
+            tracing::warn!(
+                to_block = scan.last_l1_block,
+                "the stored stake table events were scanned without the StakeTableV4 events, \
+                 scanning every L1 block since the deployment of the contract again"
+            );
+            // From the deployment, not from the upgrade: the StakeTableV4 functions work from
+            // the upgrade on, before `initializeV4` is called, so `Initialized(4)` does not
+            // bound their events, and finding the upgrade itself reads as many blocks.
+            Self::fetch_events_from_contract(
+                self.l1_client.clone(),
+                contract,
+                None,
+                scan.last_l1_block,
+            )
+            .await?
+        } else {
+            // The contract had no such event in the blocks scanned.
+            Vec::new()
+        };
+
+        tracing::info!(
+            events = events.len(),
+            event_set = Self::EVENT_SET_VERSION,
+            "the stored stake table events cover the current event set"
+        );
+        self.persistence
+            .lock()
+            .await
+            .store_rescanned_events(Self::EVENT_SET_VERSION, events)
+            .await
+    }
+
+    /// Whether `contract` is a StakeTableV4 or later, which emit the events that
+    /// [`Self::EVENT_SET_VERSION`] 2 added.
+    #[cfg(feature = "node")]
+    async fn emits_v4_events(l1_client: &L1Client, contract: Address) -> bool {
+        const V4: u8 = 4;
+
+        let stake_table = StakeTableV3::new(contract, l1_client.provider.clone());
+        let options = l1_client.options();
+        let version = retry(
+            options.l1_retry_delay,
+            options.l1_events_max_retry_duration,
+            "stake table version",
+            move || {
+                let stake_table = stake_table.clone();
+                Box::pin(async move { stake_table.getVersion().call().await })
+            },
+        )
+        .await;
+        version.majorVersion >= V4
     }
 
     /// Validate a stake table event.
