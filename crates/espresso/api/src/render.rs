@@ -1300,6 +1300,33 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 validator: format!("{:#x}", event.validator),
                 p2p_addr: event.p2pAddr.clone(),
             }),
+            StakeTableEvent::RegisterV4(event) => Event::RegisterV4(proto::ValidatorRegisteredV4 {
+                account: format!("{:#x}", event.account),
+                schnorr_vk: Some((&EdOnBN254PointSol::from(event.schnorrVK.clone())).into()),
+                commission: u32::from(event.commission),
+                schnorr_sig: event.schnorrSig.to_vec(),
+                metadata_uri: event.metadataUri.clone(),
+                x25519_key: event.x25519Key.to_vec(),
+                p2p_addr: event.p2pAddr.clone(),
+                slh_dsa_vk: event.slhDsaVK.to_vec(),
+                slh_dsa_sig: event.slhDsaSig.to_vec(),
+            }),
+            StakeTableEvent::SlhDsaKeyUpdate(event) => {
+                Event::SlhDsaKeyUpdate(proto::SlhDsaKeyUpdated {
+                    validator: format!("{:#x}", event.validator),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                })
+            },
+            StakeTableEvent::KeyUpdateV4(event) => {
+                Event::KeyUpdateV4(proto::ConsensusKeysUpdatedV4 {
+                    account: format!("{:#x}", event.account),
+                    schnorr_vk: Some((&EdOnBN254PointSol::from(event.schnorrVK.clone())).into()),
+                    schnorr_sig: event.schnorrSig.to_vec(),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                })
+            },
         };
         proto::StakeTableEvent { event: Some(arm) }
     }

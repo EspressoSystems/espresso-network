@@ -10,10 +10,13 @@ use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{
-        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-        Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
-        ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    sol_types::{
+        StakeTableV3::{
+            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+            P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
+            ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+        },
+        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
     stake_table::SlhDsaKeyBytes,
 };
@@ -554,6 +557,9 @@ pub enum StakeTableEvent {
     RegisterV3(ValidatorRegisteredV3),
     X25519KeyUpdate(X25519KeyUpdated),
     P2pAddrUpdate(P2pAddrUpdated),
+    RegisterV4(ValidatorRegisteredV4),
+    SlhDsaKeyUpdate(SlhDsaKeyUpdated),
+    KeyUpdateV4(ConsensusKeysUpdatedV4),
 }
 
 #[derive(Debug, Error)]
@@ -594,6 +600,8 @@ pub enum StakeTableError {
     StakeTableEventDecodeError(#[from] alloy::sol_types::Error),
     #[error("Stake table events sorting error: {0}")]
     EventSortingError(#[from] EventSortingError),
+    #[error("this node cannot verify SLH-DSA proofs: {0}")]
+    SlhDsaUnavailable(String),
 }
 
 #[derive(Debug, Error)]
@@ -604,6 +612,12 @@ pub enum ExpectedStakeTableError {
     InvalidBlsKey,
     #[error("Invalid Schnorr key")]
     InvalidSchnorrKey,
+    #[error("Invalid Schnorr proof of possession")]
+    InvalidSchnorrProof,
+    #[error("Invalid SLH-DSA proof of possession")]
+    InvalidSlhDsaProof,
+    #[error("SLH-DSA key already used: {0}")]
+    SlhDsaKeyAlreadyUsed(String),
 }
 
 #[derive(Debug, Error)]

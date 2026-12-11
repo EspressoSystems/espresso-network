@@ -10,6 +10,7 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
+    slh_dsa::{self, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -224,6 +225,125 @@ pub enum StakeTableSolError {
     InvalidBlsKey,
     #[error("Invalid Schnorr key")]
     InvalidSchnorrKey,
+    #[error("SLH-DSA proof of possession invalid")]
+    InvalidSlhDsaSignature,
+    #[error("this node cannot verify SLH-DSA signatures: {0}")]
+    SlhDsaUnavailable(String),
+}
+
+/// Sign `abi.encode(address)` with an SLH-DSA key: the proof of possession `StakeTableV4` takes.
+pub fn sign_address_slh_dsa(
+    secret: &SlhDsaPrivKey,
+    address: Address,
+) -> Result<SlhDsaSignature, slh_dsa::Error> {
+    secret.sign(&address.abi_encode())
+}
+
+/// Authenticate an SLH-DSA proof of possession over an Ethereum address.
+///
+/// A proof that does not verify, or has the wrong length, is
+/// [`StakeTableSolError::InvalidSlhDsaSignature`]. Any other failure means this node cannot run
+/// the check (a build without the hotshot-types `openssl` feature, or an OpenSSL error) and is
+/// [`StakeTableSolError::SlhDsaUnavailable`], so the caller can stop instead of rejecting a key
+/// that other nodes accept.
+pub fn authenticate_slh_dsa_sig(
+    key: &SlhDsaKeyBytes,
+    address: Address,
+    sig: &[u8],
+) -> Result<(), StakeTableSolError> {
+    let key = SlhDsaPubKey::try_from(key.as_slice()).map_err(slh_dsa_proof_error)?;
+    let sig = SlhDsaSignature::try_from(sig).map_err(slh_dsa_proof_error)?;
+    key.verify(&address.abi_encode(), &sig)
+        .map_err(slh_dsa_proof_error)
+}
+
+fn slh_dsa_proof_error(err: slh_dsa::Error) -> StakeTableSolError {
+    match err {
+        slh_dsa::Error::InvalidSignature
+        | slh_dsa::Error::PublicKeyLength { .. }
+        | slh_dsa::Error::SignatureLength { .. } => StakeTableSolError::InvalidSlhDsaSignature,
+        err => StakeTableSolError::SlhDsaUnavailable(err.to_string()),
+    }
+}
+
+/// Parse a Schnorr key from a contract event and verify its signature over `account`.
+fn authenticate_schnorr_key(
+    account: Address,
+    schnorr_vk: EdOnBN254PointSol,
+    schnorr_sig: &[u8],
+) -> Result<StateVerKey, StakeTableSolError> {
+    let schnorr_vk = StateVerKey::try_from(schnorr_vk)?;
+    let schnorr_sig = schnorr::Signature::<EdwardsConfig>::deserialize_compressed(schnorr_sig)?;
+    authenticate_schnorr_sig(&schnorr_vk, account, &schnorr_sig)?;
+    Ok(schnorr_vk)
+}
+
+/// Verify an SLH-DSA proof of possession from a contract event and return the key.
+fn authenticate_slh_dsa_key(
+    account: Address,
+    slh_dsa_vk: FixedBytes<32>,
+    slh_dsa_sig: &[u8],
+) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+    let key = SlhDsaKeyBytes::from(slh_dsa_vk.0);
+    authenticate_slh_dsa_sig(&key, account, slh_dsa_sig)?;
+    Ok(key)
+}
+
+impl From<stake_table_v4::EdOnBN254::EdOnBN254Point> for EdOnBN254PointSol {
+    fn from(point: stake_table_v4::EdOnBN254::EdOnBN254Point) -> Self {
+        Self {
+            x: point.x,
+            y: point.y,
+        }
+    }
+}
+
+impl From<EdOnBN254PointSol> for stake_table_v4::EdOnBN254::EdOnBN254Point {
+    fn from(point: EdOnBN254PointSol) -> Self {
+        Self {
+            x: point.x,
+            y: point.y,
+        }
+    }
+}
+
+impl StakeTableV4::ValidatorRegisteredV4 {
+    /// Verify the Schnorr signature in the event and return the parsed key.
+    pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
+        authenticate_schnorr_key(
+            self.account,
+            self.schnorrVK.clone().into(),
+            &self.schnorrSig,
+        )
+    }
+
+    /// Verify the SLH-DSA proof of possession in the event and return the key.
+    pub fn authenticate_slh_dsa(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_key(self.account, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::ConsensusKeysUpdatedV4 {
+    /// Verify the Schnorr signature in the event and return the parsed key.
+    pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
+        authenticate_schnorr_key(
+            self.account,
+            self.schnorrVK.clone().into(),
+            &self.schnorrSig,
+        )
+    }
+
+    /// Verify the SLH-DSA proof of possession in the event and return the key.
+    pub fn authenticate_slh_dsa(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_key(self.account, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::SlhDsaKeyUpdated {
+    /// Verify the SLH-DSA proof of possession in the event and return the key.
+    pub fn authenticate(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_key(self.validator, self.slhDsaVK, &self.slhDsaSig)
+    }
 }
 
 impl StakeTableV3::ValidatorRegisteredV3 {

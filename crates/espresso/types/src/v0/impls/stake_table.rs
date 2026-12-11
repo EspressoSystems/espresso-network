@@ -17,7 +17,7 @@ use alloy::{
     sol_types::{SolEvent, SolEventInterface},
 };
 use alloy::{
-    primitives::{Address, U256, address},
+    primitives::{Address, FixedBytes, U256, address},
     rpc::types::Log,
 };
 #[cfg(feature = "node")]
@@ -36,17 +36,24 @@ use committable::{Commitment, Committable, RawCommitmentBuilder};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 #[cfg(feature = "node")]
+use hotshot_contract_adapter::sol_types::StakeTableV4::StakeTableV4Events;
+#[cfg(feature = "node")]
 use hotshot_contract_adapter::sol_types::{
     EspToken::{self, EspTokenInstance},
     LightClientStateSol, LightClientV3, StakeTableV3,
 };
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{
-        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-        StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
-        ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    sol_types::{
+        EdOnBN254PointSol,
+        StakeTableV3::{
+            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+            P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit,
+            ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
+            X25519KeyUpdated,
+        },
+        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
-    stake_table::StakeTableSolError,
+    stake_table::{SlhDsaKeyBytes, StakeTableSolError},
 };
 #[cfg(feature = "node")]
 use hotshot_types::light_client::LightClientState;
@@ -212,6 +219,16 @@ impl TryFrom<StakeTableV3Events> for StakeTableEvent {
     }
 }
 
+/// A log's place on L1: block number, then index in the block.
+#[cfg_attr(not(feature = "node"), allow(dead_code))]
+fn event_key(log: &Log) -> Result<EventKey, EventSortingError> {
+    let block_number = log
+        .block_number
+        .ok_or(EventSortingError::MissingBlockNumber)?;
+    let log_index = log.log_index.ok_or(EventSortingError::MissingLogIndex)?;
+    Ok((block_number, log_index))
+}
+
 /// Order decoded logs by their place on L1: block number, then index in the block.
 #[cfg_attr(not(feature = "node"), allow(dead_code))]
 fn sort_stake_table_events(
@@ -219,16 +236,8 @@ fn sort_stake_table_events(
 ) -> Result<Vec<(EventKey, StakeTableEvent)>, EventSortingError> {
     let mut events: Vec<(EventKey, StakeTableEvent)> = Vec::new();
 
-    let key = |log: &Log| -> Result<EventKey, EventSortingError> {
-        let block_number = log
-            .block_number
-            .ok_or(EventSortingError::MissingBlockNumber)?;
-        let log_index = log.log_index.ok_or(EventSortingError::MissingLogIndex)?;
-        Ok((block_number, log_index))
-    };
-
     for (e, log) in event_logs {
-        let k = key(&log)?;
+        let k = event_key(&log)?;
         let evt: StakeTableEvent = e
             .try_into()
             .map_err(|_| EventSortingError::InvalidStakeTableEvent)?;
@@ -246,6 +255,7 @@ pub struct StakeTableState {
     used_bls_keys: HashSet<BLSPubKey>,
     used_schnorr_keys: HashSet<SchnorrPubKey>,
     used_x25519_keys: HashSet<x25519::PublicKey>,
+    used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
@@ -254,13 +264,17 @@ mod stake_table_state_rlp {
 
     use super::*;
 
+    /// `used_slh_dsa_keys` is a trailing field, absent while the set is empty, so a state from
+    /// before the first StakeTableV4 event keeps its bytes.
     #[derive(RlpEncodable, RlpDecodable)]
+    #[rlp(trailing(canonical))]
     struct StakeTableStateRlp {
         validators: Vec<RegisteredValidator<BLSPubKey>>,
         validator_exits: Vec<Address>,
         used_bls_keys: Vec<Vec<u8>>,
         used_schnorr_keys: Vec<Vec<u8>>,
         used_x25519_keys: Vec<Vec<u8>>,
+        used_slh_dsa_keys: Option<Vec<Vec<u8>>>,
     }
 
     impl TryFrom<&StakeTableState> for StakeTableStateRlp {
@@ -299,12 +313,22 @@ mod stake_table_state_rlp {
                 .context("serializing used_x25519_keys")?;
             used_x25519_keys.sort();
 
+            let used_slh_dsa_keys = (!state.used_slh_dsa_keys.is_empty()).then(|| {
+                state
+                    .used_slh_dsa_keys
+                    .iter()
+                    .sorted()
+                    .map(|key| key.as_slice().to_vec())
+                    .collect()
+            });
+
             Ok(Self {
                 validators,
                 validator_exits,
                 used_bls_keys,
                 used_schnorr_keys,
                 used_x25519_keys,
+                used_slh_dsa_keys,
             })
         }
     }
@@ -338,6 +362,19 @@ mod stake_table_state_rlp {
                     .map(|bytes| bincode::deserialize(bytes))
                     .collect::<Result<HashSet<_>, _>>()
                     .context("deserializing used_x25519_keys")?,
+                used_slh_dsa_keys: state
+                    .used_slh_dsa_keys
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|bytes| {
+                        <[u8; 32]>::try_from(bytes)
+                            .map(SlhDsaKeyBytes::from)
+                            .map_err(|bytes| {
+                                anyhow::anyhow!("used SLH-DSA key of {} bytes", bytes.len())
+                            })
+                    })
+                    .collect::<Result<HashSet<_>, _>>()
+                    .context("deserializing used_slh_dsa_keys")?,
             })
         }
     }
@@ -403,6 +440,15 @@ impl Committable for StakeTableState {
             }
         }
 
+        // Like used_x25519_keys: only when non-empty, so hashes from before the first
+        // StakeTableV4 event do not change.
+        if !self.used_slh_dsa_keys.is_empty() {
+            builder = builder.constant_str("used_slh_dsa_keys");
+            for key in self.used_slh_dsa_keys.iter().sorted() {
+                builder = builder.fixed_size_bytes(&<[u8; 32]>::from(*key));
+            }
+        }
+
         builder = builder.constant_str("validator_exits");
 
         for key in self.validator_exits.iter().sorted() {
@@ -431,7 +477,14 @@ impl StakeTableState {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
+            used_slh_dsa_keys: HashSet::new(),
         }
+    }
+
+    /// This state with `keys` as its set of used SLH-DSA keys.
+    pub fn with_used_slh_dsa_keys(mut self, keys: HashSet<SlhDsaKeyBytes>) -> Self {
+        self.used_slh_dsa_keys = keys;
+        self
     }
 
     pub fn validators(&self) -> &RegisteredValidatorMap {
@@ -452,6 +505,10 @@ impl StakeTableState {
 
     pub fn used_x25519_keys(&self) -> &HashSet<x25519::PublicKey> {
         &self.used_x25519_keys
+    }
+
+    pub fn used_slh_dsa_keys(&self) -> &HashSet<SlhDsaKeyBytes> {
+        &self.used_slh_dsa_keys
     }
 
     pub fn validator_exits(&self) -> &HashSet<Address> {
@@ -958,9 +1015,206 @@ impl StakeTableState {
                     },
                 }
             },
+
+            StakeTableEvent::RegisterV4(ref reg) => return self.apply_register_v4(reg),
+            StakeTableEvent::SlhDsaKeyUpdate(ref update) => {
+                return self.apply_slh_dsa_key_update(update);
+            },
+            StakeTableEvent::KeyUpdateV4(ref update) => return self.apply_key_update_v4(update),
         }
 
         Ok(Ok(()))
+    }
+
+    /// Register a validator without a BLS key. It is authenticated only if both proofs verify and
+    /// neither key was used before; an SLH-DSA key that fails is not stored.
+    fn apply_register_v4(&mut self, reg: &ValidatorRegisteredV4) -> ApplyEventResult<()> {
+        let account = reg.account;
+        if self.validator_exits.contains(&account) {
+            return Err(StakeTableError::ValidatorAlreadyExited(account));
+        }
+        if self.validators.contains_key(&account) {
+            return Err(StakeTableError::AlreadyRegistered(account));
+        }
+        let x25519_key = parse_x25519_key(reg.x25519Key.0)
+            .inspect_err(|e| tracing::warn!(%e, ?account, "Invalid x25519 key"))
+            .ok();
+        if let Some(k) = x25519_key.as_ref()
+            && self.used_x25519_keys.contains(k)
+        {
+            return Err(StakeTableError::X25519KeyAlreadyUsed(k.to_string()));
+        }
+        let (state_ver_key, schnorr_ok) = self.register_v4_schnorr_key(reg);
+        let slh_dsa_key = self.register_v4_slh_dsa_key(reg)?;
+
+        if let Some(k) = state_ver_key.as_ref() {
+            self.used_schnorr_keys.insert(k.clone());
+        }
+        if let Some(k) = x25519_key.as_ref() {
+            self.used_x25519_keys.insert(*k);
+        }
+        if let Some(k) = slh_dsa_key {
+            self.used_slh_dsa_keys.insert(k);
+        }
+        self.validators.insert(
+            account,
+            RegisteredValidator {
+                account,
+                stake_table_key: None,
+                state_ver_key,
+                stake: U256::ZERO,
+                commission: reg.commission,
+                delegators: HashMap::new(),
+                authenticated: schnorr_ok && slh_dsa_key.is_some(),
+                x25519_key,
+                p2p_addr: parse_p2p_addr(account, &reg.p2pAddr),
+                slh_dsa_key,
+            },
+        );
+        Ok(Ok(()))
+    }
+
+    /// The Schnorr key a V4 registration stores, and whether it is authenticated. As for V2 and
+    /// V3 registrations, a parsable key whose signature fails is kept, and a used key is dropped.
+    fn register_v4_schnorr_key(
+        &self,
+        reg: &ValidatorRegisteredV4,
+    ) -> (Option<SchnorrPubKey>, bool) {
+        let (key, ok) = match reg.authenticate_schnorr() {
+            Ok(key) => (Some(key), true),
+            Err(e) => {
+                tracing::warn!(account = ?reg.account, %e, "registering unauthenticated validator");
+                (
+                    SchnorrPubKey::try_from(EdOnBN254PointSol::from(reg.schnorrVK.clone())).ok(),
+                    false,
+                )
+            },
+        };
+        match key {
+            Some(k) if self.used_schnorr_keys.contains(&k) => {
+                tracing::warn!(
+                    account = ?reg.account,
+                    schnorr_key = %k,
+                    "registering unauthenticated validator (schnorr key already used)"
+                );
+                (None, false)
+            },
+            key => (key, ok),
+        }
+    }
+
+    /// The SLH-DSA key a V4 registration stores: `None` if the key was used before or its proof
+    /// fails. Fatal only when this node cannot verify SLH-DSA.
+    fn register_v4_slh_dsa_key(
+        &self,
+        reg: &ValidatorRegisteredV4,
+    ) -> Result<Option<SlhDsaKeyBytes>, StakeTableError> {
+        let key = SlhDsaKeyBytes::from(reg.slhDsaVK.0);
+        if self.used_slh_dsa_keys.contains(&key) {
+            tracing::warn!(account = ?reg.account, "SLH-DSA key already used, not stored");
+            return Ok(None);
+        }
+        match reg.authenticate_slh_dsa() {
+            Ok(key) => Ok(Some(key)),
+            Err(StakeTableSolError::SlhDsaUnavailable(e)) => {
+                Err(StakeTableError::SlhDsaUnavailable(e))
+            },
+            Err(e) => {
+                tracing::warn!(account = ?reg.account, %e, "SLH-DSA proof failed, key not stored");
+                Ok(None)
+            },
+        }
+    }
+
+    /// Set or replace a validator's SLH-DSA key. A used key or a failed proof changes nothing,
+    /// and the event never changes whether the validator is authenticated.
+    fn apply_slh_dsa_key_update(&mut self, update: &SlhDsaKeyUpdated) -> ApplyEventResult<()> {
+        if !self.validators.contains_key(&update.validator) {
+            return Err(StakeTableError::ValidatorNotFound(update.validator));
+        }
+        let key = match self.check_new_slh_dsa_key(update.slhDsaVK, || update.authenticate())? {
+            Ok(key) => key,
+            Err(err) => return Ok(Err(err)),
+        };
+        self.used_slh_dsa_keys.insert(key);
+        self.validators
+            .get_mut(&update.validator)
+            .expect("validator exists: checked above")
+            .slh_dsa_key = Some(key);
+        Ok(Ok(()))
+    }
+
+    /// Rotate a validator's Schnorr and SLH-DSA keys together: both pass or nothing changes. It
+    /// authenticates only a validator without a BLS key, since it does not re-check a BLS key.
+    fn apply_key_update_v4(&mut self, update: &ConsensusKeysUpdatedV4) -> ApplyEventResult<()> {
+        let account = update.account;
+        if !self.validators.contains_key(&account) {
+            return Err(StakeTableError::ValidatorNotFound(account));
+        }
+        let state_ver_key = match update.authenticate_schnorr() {
+            Ok(key) => key,
+            Err(StakeTableSolError::InvalidSchnorrKey) => {
+                return Ok(Err(ExpectedStakeTableError::InvalidSchnorrKey));
+            },
+            Err(_) => return Ok(Err(ExpectedStakeTableError::InvalidSchnorrProof)),
+        };
+        if self.used_schnorr_keys.contains(&state_ver_key) {
+            return Ok(Err(ExpectedStakeTableError::SchnorrKeyAlreadyUsed(
+                state_ver_key.to_string(),
+            )));
+        }
+        let slh_dsa_key =
+            match self.check_new_slh_dsa_key(update.slhDsaVK, || update.authenticate_slh_dsa())? {
+                Ok(key) => key,
+                Err(err) => return Ok(Err(err)),
+            };
+
+        self.used_schnorr_keys.insert(state_ver_key.clone());
+        self.used_slh_dsa_keys.insert(slh_dsa_key);
+        let validator = self
+            .validators
+            .get_mut(&account)
+            .expect("validator exists: checked above");
+        validator.state_ver_key = Some(state_ver_key);
+        validator.slh_dsa_key = Some(slh_dsa_key);
+        if validator.stake_table_key.is_none() {
+            validator.authenticated = true;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Check an SLH-DSA key a key update brings: unused, and its proof verifies.
+    fn check_new_slh_dsa_key(
+        &self,
+        key: FixedBytes<32>,
+        authenticate: impl FnOnce() -> Result<SlhDsaKeyBytes, StakeTableSolError>,
+    ) -> ApplyEventResult<SlhDsaKeyBytes> {
+        let key = SlhDsaKeyBytes::from(key.0);
+        if self.used_slh_dsa_keys.contains(&key) {
+            return Ok(Err(ExpectedStakeTableError::SlhDsaKeyAlreadyUsed(
+                FixedBytes::<32>::from(<[u8; 32]>::from(key)).to_string(),
+            )));
+        }
+        match authenticate() {
+            Ok(key) => Ok(Ok(key)),
+            Err(StakeTableSolError::SlhDsaUnavailable(e)) => {
+                Err(StakeTableError::SlhDsaUnavailable(e))
+            },
+            Err(_) => Ok(Err(ExpectedStakeTableError::InvalidSlhDsaProof)),
+        }
+    }
+}
+
+/// Parse a p2p address from a registration; an empty or unparsable one is `None`.
+fn parse_p2p_addr(account: Address, p2p_addr: &str) -> Option<NetAddr> {
+    match p2p_addr.parse::<NetAddr>() {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            if !p2p_addr.is_empty() {
+                tracing::warn!(%e, ?account, "Failed to parse p2p addr");
+            }
+            None
+        },
     }
 }
 
@@ -1192,6 +1446,11 @@ impl std::fmt::Debug for StakeTableEvent {
             StakeTableEvent::P2pAddrUpdate(event) => {
                 write!(f, "P2pAddrUpdate({:?})", event.validator)
             },
+            StakeTableEvent::RegisterV4(event) => write!(f, "RegisterV4({:?})", event.account),
+            StakeTableEvent::SlhDsaKeyUpdate(event) => {
+                write!(f, "SlhDsaKeyUpdate({:?})", event.validator)
+            },
+            StakeTableEvent::KeyUpdateV4(event) => write!(f, "KeyUpdateV4({:?})", event.account),
         }
     }
 }
@@ -1563,7 +1822,7 @@ impl Fetcher {
         let scan_start = Instant::now();
         let mut last_report = Instant::now();
 
-        let mut events = vec![];
+        let mut events: Vec<(EventKey, StakeTableEvent)> = vec![];
 
         for (chunk, (from, to)) in chunks.enumerate() {
             let provider = l1_client.provider.clone();
@@ -1587,7 +1846,7 @@ impl Fetcher {
             )
             .await;
 
-            events.extend(Self::decode_events(logs)?);
+            events.extend(Self::decode_logs(logs)?);
 
             // An up to date node fetches one chunk and finishes before the first report.
             if last_report.elapsed() >= PROGRESS_INTERVAL {
@@ -1604,7 +1863,8 @@ impl Fetcher {
             }
         }
 
-        sort_stake_table_events(events).map_err(Into::into)
+        events.sort_by_key(|(key, _)| *key);
+        Ok(events)
     }
 
     /// The filter matching every stake table event the fetcher understands.
@@ -1625,6 +1885,9 @@ impl Fetcher {
                 CommissionUpdated::SIGNATURE,
                 X25519KeyUpdated::SIGNATURE,
                 P2pAddrUpdated::SIGNATURE,
+                ValidatorRegisteredV4::SIGNATURE,
+                SlhDsaKeyUpdated::SIGNATURE,
+                ConsensusKeysUpdatedV4::SIGNATURE,
             ])
             .address(contract)
             .from_block(from_block)
@@ -1647,6 +1910,35 @@ impl Fetcher {
             .collect()
     }
 
+    /// Decode fetched logs into events in L1 order. The `StakeTableV4` events are kept as they
+    /// are: their proofs are checked when they are applied, where light clients check them too.
+    #[cfg(feature = "node")]
+    fn decode_logs(logs: Vec<Log>) -> Result<Vec<(EventKey, StakeTableEvent)>, StakeTableError> {
+        let mut v4_events = Vec::new();
+        let mut other_logs = Vec::new();
+        for log in logs {
+            match Self::decode_v4_event(&log) {
+                Some(event) => v4_events.push((event_key(&log)?, event)),
+                None => other_logs.push(log),
+            }
+        }
+        let mut events = sort_stake_table_events(Self::decode_events(other_logs)?)?;
+        events.extend(v4_events);
+        events.sort_by_key(|(key, _)| *key);
+        Ok(events)
+    }
+
+    /// Decode a log of one of the three events `StakeTableV4` adds; `None` for any other log.
+    #[cfg(feature = "node")]
+    fn decode_v4_event(log: &Log) -> Option<StakeTableEvent> {
+        match StakeTableV4Events::decode_raw_log(log.topics(), &log.data().data).ok()? {
+            StakeTableV4Events::ValidatorRegisteredV4(event) => Some(event.into()),
+            StakeTableV4Events::SlhDsaKeyUpdated(event) => Some(event.into()),
+            StakeTableV4Events::ConsensusKeysUpdatedV4(event) => Some(event.into()),
+            _ => None,
+        }
+    }
+
     /// Fetch all stake table events in a single request.
     ///
     /// Unlike [`Self::fetch_events_from_contract`] this neither splits the range into chunks nor
@@ -1664,7 +1956,7 @@ impl Fetcher {
             .provider
             .get_logs(&Self::events_filter(contract, from_block, to_block))
             .await?;
-        Ok(sort_stake_table_events(Self::decode_events(logs)?)?)
+        Ok(Self::decode_logs(logs)?)
     }
 
     // Only used by staking CLI which doesn't have persistence
@@ -5658,6 +5950,149 @@ mod tests {
             prior_v2
         );
     }
+
+    /// Decoding the three events `StakeTableV4` adds, and fetching them.
+    #[cfg(feature = "node")]
+    mod v4_event_decoding {
+        use alloy::{
+            primitives::{B256, FixedBytes},
+            sol_types::{SolEvent, SolValue},
+        };
+        use hotshot_contract_adapter::{
+            sol_types::{
+                EdOnBN254PointSol,
+                StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+            },
+            stake_table::{StateSignatureSol, sign_address_schnorr},
+        };
+        use hotshot_types::{
+            light_client::StateKeyPair,
+            slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
+        };
+
+        use super::*;
+
+        #[test]
+        fn decode_v4_event_decodes_each_v4_event() {
+            let (registration, slh_dsa_update, key_update) = v4_events();
+
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&registration)),
+                Some(StakeTableEvent::RegisterV4(registration))
+            );
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&slh_dsa_update)),
+                Some(StakeTableEvent::SlhDsaKeyUpdate(slh_dsa_update))
+            );
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&key_update)),
+                Some(StakeTableEvent::KeyUpdateV4(key_update))
+            );
+        }
+
+        #[test]
+        fn decode_v4_event_ignores_events_of_older_versions() {
+            let validator = TestValidator::random();
+            let registration = ValidatorRegisteredV3::from(&validator);
+            assert_eq!(Fetcher::decode_v4_event(&log_of(&registration)), None);
+        }
+
+        #[test]
+        fn events_filter_matches_v4_events_and_the_older_ones() {
+            let filter = Fetcher::events_filter(Address::repeat_byte(0x5a), 1, 2);
+            let topic0: HashSet<B256> = filter.topics[0].iter().copied().collect();
+            let expected: HashSet<B256> = [
+                ValidatorRegistered::SIGNATURE_HASH,
+                ValidatorRegisteredV2::SIGNATURE_HASH,
+                ValidatorRegisteredV3::SIGNATURE_HASH,
+                ValidatorExit::SIGNATURE_HASH,
+                ValidatorExitV2::SIGNATURE_HASH,
+                Delegated::SIGNATURE_HASH,
+                Undelegated::SIGNATURE_HASH,
+                UndelegatedV2::SIGNATURE_HASH,
+                ConsensusKeysUpdated::SIGNATURE_HASH,
+                ConsensusKeysUpdatedV2::SIGNATURE_HASH,
+                CommissionUpdated::SIGNATURE_HASH,
+                X25519KeyUpdated::SIGNATURE_HASH,
+                P2pAddrUpdated::SIGNATURE_HASH,
+                ValidatorRegisteredV4::SIGNATURE_HASH,
+                SlhDsaKeyUpdated::SIGNATURE_HASH,
+                ConsensusKeysUpdatedV4::SIGNATURE_HASH,
+            ]
+            .into_iter()
+            .collect();
+            let missing: Vec<_> = expected.difference(&topic0).collect();
+            let unexpected: Vec<_> = topic0.difference(&expected).collect();
+            assert!(
+                missing.is_empty() && unexpected.is_empty(),
+                "topic0 misses {missing:?} and has unexpected {unexpected:?}"
+            );
+        }
+
+        /// One event of each V4 kind for one account, with valid proofs.
+        fn v4_events() -> (
+            ValidatorRegisteredV4,
+            SlhDsaKeyUpdated,
+            ConsensusKeysUpdatedV4,
+        ) {
+            let account = Address::repeat_byte(0x42);
+            let schnorr = StateKeyPair::generate_from_seed_indexed([0x42; 32], 0);
+            let schnorr_vk = EdOnBN254PointSol::from(schnorr.ver_key());
+            let schnorr_sig: Bytes =
+                StateSignatureSol::from(sign_address_schnorr(&schnorr, account)).into();
+            let secret =
+                SlhDsaPrivKey::from_seed(&[0x42; ConsensusParameterSet::SEED_LEN]).unwrap();
+            let slh_dsa_vk = FixedBytes::<32>::from_slice(secret.public_key().as_bytes());
+            let slh_dsa_sig = Bytes::from(
+                secret
+                    .sign(&account.abi_encode())
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            );
+            let x25519_key = x25519::Keypair::generated_from_seed_indexed([0x42; 32], 0)
+                .unwrap()
+                .public_key()
+                .as_bytes();
+
+            let registration = ValidatorRegisteredV4 {
+                account,
+                schnorrVK: schnorr_vk.into(),
+                commission: 250,
+                schnorrSig: schnorr_sig.clone(),
+                metadataUri: "https://example.com/metadata".to_string(),
+                x25519Key: FixedBytes(x25519_key),
+                p2pAddr: "127.0.0.1:9000".to_string(),
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig.clone(),
+            };
+            let slh_dsa_update = SlhDsaKeyUpdated {
+                validator: account,
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig.clone(),
+            };
+            let key_update = ConsensusKeysUpdatedV4 {
+                account,
+                schnorrVK: schnorr_vk.into(),
+                schnorrSig: schnorr_sig,
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig,
+            };
+            (registration, slh_dsa_update, key_update)
+        }
+
+        fn log_of(event: &impl SolEvent) -> Log {
+            Log {
+                inner: alloy::primitives::Log {
+                    address: Address::repeat_byte(0x5a),
+                    data: event.encode_log_data(),
+                },
+                block_number: Some(7),
+                log_index: Some(3),
+                ..Default::default()
+            }
+        }
+    }
 }
 
 // Deploys StakeTableV3 on anvil and fuzzes the property: Solidity accepts an x25519 key =>
@@ -5934,6 +6369,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys1,
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
+            used_slh_dsa_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -5946,6 +6382,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys2,
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
+            used_slh_dsa_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());
