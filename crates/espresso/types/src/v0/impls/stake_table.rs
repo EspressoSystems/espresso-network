@@ -1619,6 +1619,10 @@ impl Fetcher {
         contract: Address,
         to_block: u64,
     ) -> anyhow::Result<Vec<(EventKey, StakeTableEvent)>> {
+        self.rescan_skipped_events(contract)
+            .await
+            .context("scanning L1 again for the events an older release skipped")?;
+
         let (read_l1_offset, persistence_events) = {
             let persistence_lock = self.persistence.lock().await;
             persistence_lock.load_events(0, to_block).await?
@@ -1700,6 +1704,104 @@ impl Fetcher {
         }
 
         Ok(events)
+    }
+
+    /// Fetch the events that a release with an older [`Self::EVENT_SET_VERSION`] did not ask for
+    /// in the blocks it scanned, and record that the stored scan covers the current event set.
+    ///
+    /// The scan cursor only moves forward, so without this a store that an older release took
+    /// past a StakeTableV4 event lacks that event for good. A store that this release started,
+    /// or scanned again already, is left alone.
+    ///
+    /// The event set is recorded only once the events are stored. Any error before that leaves
+    /// the old event set, and the next call scans again.
+    #[cfg(feature = "node")]
+    async fn rescan_skipped_events(&self, contract: Address) -> anyhow::Result<()> {
+        let scan = self.persistence.lock().await.load_events_scan().await?;
+        let Some(scan) = scan.filter(|scan| scan.event_set < Self::EVENT_SET_VERSION) else {
+            return Ok(());
+        };
+
+        let upgraded_at = Self::stake_table_v4_upgrade_block(&self.l1_client, contract).await?;
+        let events = match upgraded_at {
+            Some(from_block) if from_block <= scan.last_l1_block => {
+                tracing::warn!(
+                    from_block,
+                    to_block = scan.last_l1_block,
+                    "the stored stake table events were scanned without the StakeTableV4 events, \
+                     scanning these L1 blocks again"
+                );
+                Self::fetch_events_from_contract(
+                    self.l1_client.clone(),
+                    contract,
+                    Some(from_block),
+                    scan.last_l1_block,
+                )
+                .await?
+            },
+            // The contract had no such event in the blocks scanned.
+            _ => Vec::new(),
+        };
+
+        tracing::info!(
+            events = events.len(),
+            event_set = Self::EVENT_SET_VERSION,
+            "the stored stake table events cover the current event set"
+        );
+        self.persistence
+            .lock()
+            .await
+            .store_rescanned_events(Self::EVENT_SET_VERSION, events)
+            .await
+    }
+
+    /// The L1 block in which `contract` became StakeTableV4, the first that can hold one of its
+    /// events. None while the contract is older.
+    ///
+    /// The upgrade emits `Initialized(4)`, searched for from the L1 head down. If the contract is
+    /// a StakeTableV4 with no such event, every block since its deployment has to be scanned
+    /// again.
+    #[cfg(feature = "node")]
+    async fn stake_table_v4_upgrade_block(
+        l1_client: &L1Client,
+        contract: Address,
+    ) -> anyhow::Result<Option<u64>> {
+        const V4: u8 = 4;
+
+        let stake_table = StakeTableV3::new(contract, l1_client.provider.clone());
+        if stake_table.getVersion().call().await?.majorVersion < V4 {
+            return Ok(None);
+        }
+        // Read after the version, so that the upgrade is not above it.
+        let head = l1_client.provider.get_block_number().await?;
+        let deployed_at = stake_table.initializedAtBlock().call().await?.to::<u64>();
+
+        let chunk_size = l1_client.options().l1_events_max_block_range;
+        for (from_block, to_block) in Self::block_range_chunks_rev(deployed_at, head, chunk_size) {
+            let initialized = stake_table
+                .Initialized_filter()
+                .from_block(from_block)
+                .to_block(to_block)
+                .query()
+                .await?;
+            if let Some((_, log)) = initialized
+                .iter()
+                .find(|(event, _)| event.version == u64::from(V4))
+            {
+                return log
+                    .block_number
+                    .context("the log of the StakeTableV4 upgrade has no block number")
+                    .map(Some);
+            }
+        }
+
+        tracing::warn!(
+            %contract,
+            deployed_at,
+            "the stake table is a StakeTableV4 but emitted no Initialized(4), scanning every \
+             block since its deployment again"
+        );
+        Ok(Some(deployed_at))
     }
 
     /// Validate a stake table event.
@@ -1899,6 +2001,14 @@ impl Fetcher {
 
         sort_stake_table_events(events).map_err(Into::into)
     }
+
+    /// The version of the set of events that [`Self::events_filter`] asks for: 1 for the events
+    /// up to StakeTableV3, 2 with the three that StakeTableV4 added.
+    ///
+    /// A store records the event set its scan covered. Raise this with every signature added to
+    /// the filter: a store scanned for an older set lacks the new events below its cursor, and
+    /// `rescan_skipped_events` has to learn where they can first appear.
+    pub const EVENT_SET_VERSION: u32 = 2;
 
     /// The filter matching every stake table event the fetcher understands.
     #[cfg(feature = "node")]
@@ -6323,7 +6433,7 @@ mod slh_dsa_proof_tests {
 /// StakeTableV4 logs through the fetch path: decoded, validated, sorted and replayed.
 #[cfg(test)]
 mod fetch_v4_tests {
-    use alloy::primitives::{Bytes, LogData};
+    use alloy::primitives::{Bytes, LogData, keccak256};
     use hotshot_contract_adapter::sol_types::StakeTableV4 as V4;
     use hotshot_types::slh_dsa::SlhDsaPrivKey;
     use versions::{EPOCH_VERSION, SLH_DSA_VERSION};
@@ -6381,6 +6491,42 @@ mod fetch_v4_tests {
         assert!(signatures.contains(&SlhDsaKeyUpdated::SIGNATURE_HASH));
         assert!(signatures.contains(&ConsensusKeysUpdatedV4::SIGNATURE_HASH));
         assert_eq!(signatures.len(), 16);
+    }
+
+    /// A store records the event set its scan covered, so the filter must not change without
+    /// [`Fetcher::EVENT_SET_VERSION`]. To change the filter: raise the version, teach
+    /// `rescan_skipped_events` where the new events can first appear, then update this list.
+    #[test]
+    fn test_event_set_version_pins_the_filter() {
+        const EVENT_SET_2: [&str; 16] = [
+            "ValidatorRegistered(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16)",
+            "ValidatorRegisteredV2(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16,(uint256,uint256),bytes,string)",
+            "ValidatorRegisteredV3(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16,(uint256,uint256),bytes,string,bytes32,string)",
+            "ValidatorExit(address)",
+            "ValidatorExitV2(address,uint256)",
+            "Delegated(address,address,uint256)",
+            "Undelegated(address,address,uint256)",
+            "UndelegatedV2(address,address,uint64,uint256,uint256)",
+            "ConsensusKeysUpdated(address,(uint256,uint256,uint256,uint256),(uint256,uint256))",
+            "ConsensusKeysUpdatedV2(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             (uint256,uint256),bytes)",
+            "CommissionUpdated(address,uint256,uint16,uint16)",
+            "X25519KeyUpdated(address,bytes32)",
+            "P2pAddrUpdated(address,string)",
+            "ValidatorRegisteredV4(address,(uint256,uint256),uint16,bytes,string,bytes32,string,\
+             bytes32,bytes)",
+            "SlhDsaKeyUpdated(address,bytes32,bytes)",
+            "ConsensusKeysUpdatedV4(address,(uint256,uint256),bytes,bytes32,bytes)",
+        ];
+        let pinned: HashSet<_> = EVENT_SET_2.iter().map(keccak256).collect();
+
+        let filter = Fetcher::events_filter(Address::ZERO, 0, 1);
+        let asked: HashSet<_> = filter.topics[0].iter().copied().collect();
+
+        assert_eq!((Fetcher::EVENT_SET_VERSION, asked), (2, pinned));
     }
 
     /// The fetch decodes every event but the three new ones with the V3 bindings, also when

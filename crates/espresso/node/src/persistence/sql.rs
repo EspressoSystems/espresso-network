@@ -13,12 +13,12 @@ use derive_more::{Deref, DerefMut};
 use espresso_types::{
     AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload,
     RegisteredValidatorMap, StakeTableHash,
-    traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
+    traits::{EventsPersistenceRead, EventsScan, MembershipPersistence, StakeTuple},
     v0::traits::{
         EventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup, StateCertPersistence,
     },
     v0_3::{
-        AuthenticatedValidator, EventKey, IndexedStake, RegisteredValidator, RewardAmount,
+        AuthenticatedValidator, EventKey, Fetcher, IndexedStake, RegisteredValidator, RewardAmount,
         StakeTableEvent,
     },
 };
@@ -2091,16 +2091,7 @@ impl MembershipPersistence for Persistence {
         events: Vec<(EventKey, StakeTableEvent)>,
     ) -> anyhow::Result<()> {
         let l1_finalized_i64: i64 = l1_finalized.try_into()?;
-        let serialized_events = events
-            .into_iter()
-            .map(|((block_number, index), event)| {
-                Ok((
-                    i64::try_from(block_number)?,
-                    i64::try_from(index)?,
-                    serde_json::to_value(event).context("l1 event to value")?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let serialized_events = serialize_events(events)?;
 
         serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -2127,23 +2118,7 @@ impl MembershipPersistence for Persistence {
                 return Ok(());
             }
 
-            if !serialized_events.is_empty() {
-                let mut query_builder: sqlx::QueryBuilder<Db> = sqlx::QueryBuilder::new(
-                    "INSERT INTO stake_table_events (l1_block, log_index, event) ",
-                );
-
-                query_builder.push_values(
-                    serialized_events.iter().cloned(),
-                    |mut b, (l1_block, log_index, event)| {
-                        b.push_bind(l1_block).push_bind(log_index).push_bind(event);
-                    },
-                );
-
-                query_builder.push(" ON CONFLICT DO NOTHING");
-                let query = query_builder.build();
-
-                query.execute(tx.as_mut()).await?;
-            }
+            insert_events(&mut tx, &serialized_events).await?;
 
             // update l1 block
             tx.upsert(
@@ -2153,9 +2128,48 @@ impl MembershipPersistence for Persistence {
                 [(0_i32, l1_finalized_i64)],
             )
             .await?;
+            // A new scan covers the events this release asks for. An existing one keeps its
+            // event set until it is scanned again.
+            if last_processed_l1_block.is_none() {
+                record_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?;
+            }
 
             tx.commit().await?;
 
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        let mut tx = self.db.read().await?;
+        let row = query_as::<(i64, i32)>(
+            "SELECT last_l1_block, event_set_version FROM stake_table_events_l1_block WHERE id = 0",
+        )
+        .fetch_optional(tx.as_mut())
+        .await?;
+        row.map(|(last_l1_block, event_set)| {
+            Ok(EventsScan {
+                last_l1_block: last_l1_block.try_into()?,
+                event_set: event_set.try_into()?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn store_rescanned_events(
+        &self,
+        event_set: u32,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let serialized_events = serialize_events(events)?;
+
+        // One transaction: the event set is never recorded without the events.
+        serializable_retry!(self, || async {
+            let mut tx = self.db.write().await?;
+            insert_events(&mut tx, &serialized_events).await?;
+            record_event_set(&mut tx, event_set).await?;
+            tx.commit().await?;
             Ok(())
         })
         .await
@@ -2347,6 +2361,49 @@ impl MembershipPersistence for Persistence {
             })
             .collect()
     }
+}
+
+/// A stake table event as its row: L1 block, log index, event.
+type EventRow = (i64, i64, serde_json::Value);
+
+fn serialize_events(events: Vec<(EventKey, StakeTableEvent)>) -> anyhow::Result<Vec<EventRow>> {
+    events
+        .into_iter()
+        .map(|((block_number, index), event)| {
+            Ok((
+                i64::try_from(block_number)?,
+                i64::try_from(index)?,
+                serde_json::to_value(event).context("l1 event to value")?,
+            ))
+        })
+        .collect()
+}
+
+/// Insert stake table events, keeping the ones already stored.
+async fn insert_events(tx: &mut Transaction<Write>, events: &[EventRow]) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut query_builder: sqlx::QueryBuilder<Db> =
+        sqlx::QueryBuilder::new("INSERT INTO stake_table_events (l1_block, log_index, event) ");
+    query_builder.push_values(
+        events.iter().cloned(),
+        |mut b, (l1_block, log_index, event)| {
+            b.push_bind(l1_block).push_bind(log_index).push_bind(event);
+        },
+    );
+    query_builder.push(" ON CONFLICT DO NOTHING");
+    query_builder.build().execute(tx.as_mut()).await?;
+    Ok(())
+}
+
+/// Record the event set that the stored scan of stake table events covers.
+async fn record_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow::Result<()> {
+    query("UPDATE stake_table_events_l1_block SET event_set_version = $1 WHERE id = 0")
+        .bind(i32::try_from(event_set)?)
+        .execute(tx.as_mut())
+        .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -3145,6 +3202,31 @@ mod test {
                 (Some(EventsPersistenceRead::UntilL1Block(i)), vec![])
             );
         }
+    }
+
+    /// A cursor stored before the `event_set_version` column is of a release that knew the first
+    /// event set.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_stored_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        let mut tx = storage.db.write().await.unwrap();
+        tx.execute(query(
+            "INSERT INTO stake_table_events_l1_block (id, last_l1_block) VALUES (0, 7)",
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            Some(EventsScan {
+                last_l1_block: 7,
+                event_set: 1
+            })
+        );
     }
 
     /// A gap-fill decide reports the older view it filled, after a newer decide already moved
