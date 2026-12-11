@@ -222,13 +222,7 @@ pub async fn fetch_stake_table_entry(
     l1_block_number: u64,
 ) -> Result<StakeTableEntry> {
     let block_range = configured_block_range()?;
-    let contract = StakeTableV3::new(stake_table_address, provider);
-    let from_block = contract
-        .initializedAtBlock()
-        .call()
-        .await
-        .context("failed to read the block the stake table was initialized at")?
-        .to::<u64>();
+    let from_block = initialized_at_block(provider, stake_table_address).await?;
 
     let fetch = |events: Vec<&'static str>, topic1: Option<Vec<B256>>, topic2: Option<B256>| {
         let mut filter = Filter::new()
@@ -290,6 +284,39 @@ pub async fn fetch_stake_table_entry(
         delegations,
         approximate,
     })
+}
+
+/// The address' registration as of `l1_block_number`, or `None` if it never registered. Unlike
+/// [`fetch_stake_table_entry`], it fetches only the registration events.
+pub(crate) async fn fetch_registration(
+    provider: &impl Provider,
+    stake_table_address: Address,
+    address: Address,
+    l1_block_number: u64,
+) -> Result<Option<Registration>> {
+    let from_block = initialized_at_block(provider, stake_table_address).await?;
+    let filter = Filter::new()
+        .address(stake_table_address)
+        .events(registration_events())
+        .from_block(from_block)
+        .to_block(l1_block_number)
+        .topic1(vec![address.into_word()]);
+    let block_range = configured_block_range()?;
+    let logs =
+        get_logs_adaptively(provider, filter, from_block, l1_block_number, block_range).await?;
+    fold_registration(&logs)
+}
+
+async fn initialized_at_block(
+    provider: &impl Provider,
+    stake_table_address: Address,
+) -> Result<u64> {
+    Ok(StakeTableV3::new(stake_table_address, provider)
+        .initializedAtBlock()
+        .call()
+        .await
+        .context("failed to read the block the stake table was initialized at")?
+        .to::<u64>())
 }
 
 /// Fetch a filter's logs in one request, splitting the range only if that is refused.
@@ -482,10 +509,10 @@ fn fold_positions(
 
 /// Registration state as of the last event.
 #[derive(Debug, Default)]
-struct Registration {
+pub(crate) struct Registration {
     commission: u16,
     authenticated: bool,
-    consensus_public_key: Option<BLSPubKey>,
+    pub(crate) consensus_public_key: Option<BLSPubKey>,
     state_public_key: Option<StateVerKey>,
     slh_dsa_public_key: Option<SlhDsaPubKey>,
     x25519_public_key: Option<x25519::PublicKey>,

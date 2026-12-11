@@ -31,7 +31,7 @@ use crate::{
         ChurnParams, DemoCommands, churn_for_demo, delegate_for_demo, stake_for_demo,
         undelegate_for_demo,
     },
-    entry::{display_stake_table_entry, fetch_stake_table_entry},
+    entry::{display_stake_table_entry, fetch_registration, fetch_stake_table_entry},
     info::{
         StakeTableContractVersion, display_stake_table, fetch_stake_table_version,
         fetch_token_address, stake_table_info,
@@ -298,18 +298,27 @@ async fn ensure_registered_bls_key(
     payload: &NodeSignatures,
 ) -> Result<()> {
     let block = provider.get_block_number().await?;
-    let entry = fetch_stake_table_entry(provider, stake_table, payload.address, block).await?;
-    match entry
-        .validator
-        .and_then(|validator| validator.consensus_public_key)
-    {
+    // The contract refuses an address that is not a registered validator.
+    let Some(registration) =
+        fetch_registration(provider, stake_table, payload.address, block).await?
+    else {
+        return Ok(());
+    };
+    match registration.consensus_public_key {
         Some(registered) if registered != payload.bls_vk => anyhow::bail!(
             "StakeTable V4 cannot change the BLS key, and {} has {registered} registered. Pass \
              that key as the consensus key: the node must keep signing with it until the network \
              switches to SLH-DSA.",
             payload.address
         ),
-        _ => Ok(()),
+        Some(_) => Ok(()),
+        None => {
+            output_warn(format!(
+                "{} registered without a BLS key, so the BLS key given is not sent.",
+                payload.address
+            ));
+            Ok(())
+        },
     }
 }
 
