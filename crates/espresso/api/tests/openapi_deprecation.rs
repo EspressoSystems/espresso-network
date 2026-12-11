@@ -2,8 +2,9 @@
 //! document, which is how a REST client learns that a renamed field's old name, or a retired
 //! endpoint, is going away.
 //!
-//! No committed proto deprecates anything yet, so the fixture is the real descriptor set with an
-//! item or two marked deprecated.
+//! The committed protos deprecate only fields, so to cover every kind of item the fixture is the
+//! real descriptor set with an item or two marked deprecated. The document the build generates is
+//! checked for the fields the protos do deprecate.
 
 use prost::Message as _;
 use prost_types::{
@@ -14,6 +15,9 @@ use serde_json::{Value, json};
 
 /// `openapi` reads this for the package it generates from.
 const PACKAGE: &str = "espresso.api.v2";
+
+/// The OpenAPI document the build generated, which the node serves at `/v2/docs/openapi.json`.
+const GENERATED: &str = include_str!(concat!(env!("OUT_DIR"), "/espresso.api.v2.openapi.json"));
 
 #[path = "../build/openapi.rs"]
 #[expect(
@@ -131,6 +135,28 @@ fn operation<'a>(spec: &'a Value, operation_id: &str) -> &'a Value {
 
 fn schema<'a>(spec: &'a Value, name: &str) -> &'a Value {
     &spec["components"]["schemas"][name]
+}
+
+// A REST client learns from the generated document that the BLS-typed keys are going away.
+#[test]
+fn the_bls_typed_validator_keys_are_deprecated_in_the_generated_document() {
+    let spec: Value = serde_json::from_str(GENERATED).unwrap();
+    for (message, field) in [
+        ("StakeTableEntry", "stakeKey"),
+        ("ParticipationEntry", "key"),
+    ] {
+        let properties = &schema(&spec, message)["properties"];
+        assert_eq!(
+            properties[field]["deprecated"],
+            json!(true),
+            "{message}.{field}"
+        );
+        assert_eq!(
+            properties["consensusKey"]["deprecated"],
+            Value::Null,
+            "{message}.consensusKey"
+        );
+    }
 }
 
 #[test]

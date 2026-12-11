@@ -344,7 +344,8 @@ message GetAllValidatorsRequest {
 }
 
 message ParticipationEntry {
-  BLSPublicKey key = 1;
+  // Deprecated: read consensus_key, which holds the same key
+  BLSPublicKey key = 1 [deprecated = true];
 
   // From 0 to 1; see the rpc for what it is a fraction of
   double participation = 2;

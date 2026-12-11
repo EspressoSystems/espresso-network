@@ -2,8 +2,8 @@
 //!
 //! A validator signs with a BLS key until the network switches to SLH-DSA, so a client that
 //! follows one across the switch reads the consensus key of either scheme, and joins on the L1
-//! account, which the switch does not change. The fields that carry a BLS key today keep their
-//! value.
+//! account, which the switch does not change. The BLS-typed fields that named the key before are
+//! deprecated, and keep their value in a BLS epoch.
 
 use std::collections::HashMap;
 
@@ -125,6 +125,7 @@ fn account_is_a_new_json_field_of_a_participation_entry() {
 }
 
 #[test]
+#[expect(deprecated, reason = "checks what the deprecated field holds")]
 fn stake_table_entry_names_a_bls_key_in_both_fields() {
     let key = bls_key(0);
 
@@ -150,6 +151,7 @@ fn stake_table_entry_names_an_slh_dsa_key_as_the_consensus_key() {
 }
 
 #[test]
+#[expect(deprecated, reason = "checks what the deprecated field holds")]
 fn participation_entries_name_the_consensus_key_in_both_fields() {
     let keys = [bls_key(0), bls_key(1), bls_key(2)];
     let fractions: HashMap<PubKey, f64> = keys.into_iter().zip([0.25, 0.5, 1.0]).collect();

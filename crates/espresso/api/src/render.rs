@@ -323,6 +323,10 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
     fn from(peer: PeerConfig<SeqTypes>) -> Self {
         proto::PeerConfig {
             stake_table_entry: Some(proto::StakeTableEntry {
+                #[expect(
+                    deprecated,
+                    reason = "v2 serves `stake_key` until clients have moved to `consensus_key`"
+                )]
                 stake_key: Some(proto::BlsPublicKey {
                     key: peer.stake_table_entry.stake_key.to_string(),
                 }),
@@ -413,6 +417,10 @@ impl From<(HashMap<PubKey, f64>, &Accounts)> for proto::ParticipationResponse {
             participation: fractions
                 .into_iter()
                 .map(|(key, participation)| proto::ParticipationEntry {
+                    #[expect(
+                        deprecated,
+                        reason = "v2 serves `key` until clients have moved to `consensus_key`"
+                    )]
                     key: Some(proto::BlsPublicKey {
                         key: key.to_string(),
                     }),
