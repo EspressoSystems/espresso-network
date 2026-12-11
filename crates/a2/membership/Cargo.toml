@@ -1,0 +1,44 @@
+[package]
+name        = "membership"
+description = "The stake tables, DRB results and epoch roots, kept in a store"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+# Only the `postgres` tests use it.
+[package.metadata.cargo-udeps.ignore]
+development = ["test-utils"]
+
+[features]
+postgres = ["dep:sqlx", "dep:sqlx-refinery"]
+sqlite   = ["dep:sqlx", "dep:sqlx-refinery", "sqlx/sqlite", "sqlx-refinery/sqlite"]
+
+[dependencies]
+alloy            = { workspace = true }
+anyhow           = { workspace = true }
+async-trait      = { workspace = true }
+bincode          = { workspace = true }
+bytes            = { workspace = true }
+consensus-store  = { workspace = true }
+espresso-types   = { workspace = true }
+hotshot-types    = { workspace = true }
+indexmap         = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+sqlx             = { workspace = true, optional = true }
+sqlx-refinery    = { workspace = true, optional = true }
+tokio            = { workspace = true }
+tracing          = { workspace = true }
+
+[dev-dependencies]
+consensus-store = { workspace = true, features = ["testing"] }
+espresso-types  = { workspace = true, features = ["testing"] }
+futures         = { workspace = true }
+hotshot-contract-adapter = { workspace = true }
+tempfile        = { workspace = true }
+test-utils      = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt-multi-thread"] }
+versions        = { workspace = true }
+
+[lints]
+workspace = true
