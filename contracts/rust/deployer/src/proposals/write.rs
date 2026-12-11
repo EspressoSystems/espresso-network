@@ -91,13 +91,13 @@ pub fn proposal_dir(proposals_root: PathBuf, network: &str, slug: &str) -> PathB
     proposals_root.join(network).join(format!("{date}-{slug}"))
 }
 
-/// Parameters for writing the full StakeTableV3 proposal directory.
+/// Parameters for writing the full proposal directory of a stake table upgrade.
 pub struct WriteProposalParams {
     /// Root of the `contracts/deployments/proposals/` tree (defaults to CWD-relative).
     pub proposals_root: PathBuf,
     /// Resolved network name (e.g. "decaf", "mainnet").
     pub network: String,
-    /// Slug used in the directory name (e.g. "stake-table-v3").
+    /// Slug used in the directory name (e.g. "stake-table-v4").
     pub slug: String,
     pub chain_id: u64,
     pub proxy: Address,
@@ -240,6 +240,23 @@ pub async fn write_stake_table_v3_proposal_dir(
     params: WriteProposalParams,
     provider: &impl Provider,
 ) -> Result<PathBuf> {
+    write_proposal_dir("stake-table-v3", params, provider).await
+}
+
+/// Same as [`write_stake_table_v3_proposal_dir`], for the StakeTable V3 -> V4 upgrade.
+pub async fn write_stake_table_v4_proposal_dir(
+    params: WriteProposalParams,
+    provider: &impl Provider,
+) -> Result<PathBuf> {
+    write_proposal_dir("stake-table-v4", params, provider).await
+}
+
+/// Write the proposal directory; `contract` is the kind recorded in `proposal.toml`.
+async fn write_proposal_dir(
+    contract: &str,
+    params: WriteProposalParams,
+    provider: &impl Provider,
+) -> Result<PathBuf> {
     validate_path_component(&params.network, "--network")?;
     validate_path_component(&params.slug, "--proposal-slug")?;
 
@@ -260,7 +277,7 @@ pub async fn write_stake_table_v3_proposal_dir(
     let delay_u64: u64 = params.delay.try_into().context("delay overflows u64")?;
 
     let toml = ProposalToml {
-        contract: "stake-table-v3".to_owned(),
+        contract: contract.to_owned(),
         network: params.network.clone(),
         chain_id: params.chain_id,
         proxy: params.proxy,

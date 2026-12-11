@@ -19,7 +19,7 @@ use alloy::{
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
 use hotshot_contract_adapter::sol_types::{
-    EspTokenV2, FeeContract, OpsTimelock, RewardClaim, StakeTableV2, StakeTableV3,
+    EspTokenV2, FeeContract, OpsTimelock, RewardClaim, StakeTableV2, StakeTableV3, StakeTableV4,
 };
 use serde::Deserialize;
 use url::Url;
@@ -266,6 +266,8 @@ pub enum ContractKindArg {
     StakeTableV2,
     #[clap(name = "stake-table-v3")]
     StakeTableV3,
+    #[clap(name = "stake-table-v4")]
+    StakeTableV4,
     #[clap(name = "esp-token-v2")]
     EspTokenV2,
     #[clap(name = "fee-contract")]
@@ -280,6 +282,7 @@ impl ContractKindArg {
         match self {
             Self::StakeTableV2 => "stake-table-v2",
             Self::StakeTableV3 => "stake-table-v3",
+            Self::StakeTableV4 => "stake-table-v4",
             Self::EspTokenV2 => "esp-token-v2",
             Self::FeeContract => "fee-contract",
             Self::RewardClaim => "reward-claim",
@@ -343,6 +346,18 @@ pub fn contract_kind(arg: ContractKindArg) -> ContractKind {
             owner_accessor: OwnerAccessor::Owner,
             timelock_kind: TimelockKind::Ops,
             expected_prev_major: Some(2),
+            self_windows: 3,
+        },
+        ContractKindArg::StakeTableV4 => ContractKind {
+            name: "StakeTableV4",
+            deployed_bytecode: &StakeTableV4::DEPLOYED_BYTECODE,
+            expected_init: Some(ExpectedInit {
+                selector: StakeTableV4::initializeV4Call::SELECTOR,
+                target_major: 4,
+            }),
+            owner_accessor: OwnerAccessor::Owner,
+            timelock_kind: TimelockKind::Ops,
+            expected_prev_major: Some(3),
             self_windows: 3,
         },
         ContractKindArg::EspTokenV2 => ContractKind {
@@ -1116,7 +1131,7 @@ fn deployment_info_rows(
     };
 
     let expected_proxy = match kind.name {
-        "StakeTableV2" | "StakeTableV3" => info.stake_table,
+        "StakeTableV2" | "StakeTableV3" | "StakeTableV4" => info.stake_table,
         "EspTokenV2" => info.esp_token,
         "FeeContract" => info.fee_contract,
         "RewardClaim" => info.reward_claim,

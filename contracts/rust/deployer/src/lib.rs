@@ -189,6 +189,10 @@ pub struct DeployedContracts {
     #[clap(long, env = Contract::StakeTableV3)]
     stake_table_v3: Option<Address>,
 
+    /// Use an already-deployed StakeTableV4.sol instead of deploying a new one.
+    #[clap(long, env = Contract::StakeTableV4)]
+    stake_table_v4: Option<Address>,
+
     /// Use an already-deployed StakeTable.sol proxy instead of deploying a new one.
     #[clap(long, env = Contract::StakeTableProxy)]
     stake_table_proxy: Option<Address>,
@@ -239,6 +243,8 @@ pub enum Contract {
     StakeTableV2,
     #[display("ESPRESSO_STAKE_TABLE_V3_ADDRESS")]
     StakeTableV3,
+    #[display("ESPRESSO_STAKE_TABLE_V4_ADDRESS")]
+    StakeTableV4,
     #[display("ESPRESSO_STAKE_TABLE_PROXY_ADDRESS")]
     StakeTableProxy,
     #[display("ESPRESSO_REWARD_CLAIM_ADDRESS")]
@@ -351,6 +357,9 @@ impl From<DeployedContracts> for Contracts {
         }
         if let Some(addr) = deployed.stake_table_v3 {
             m.insert(Contract::StakeTableV3, addr);
+        }
+        if let Some(addr) = deployed.stake_table_v4 {
+            m.insert(Contract::StakeTableV4, addr);
         }
         if let Some(addr) = deployed.stake_table_proxy {
             m.insert(Contract::StakeTableProxy, addr);
@@ -1435,6 +1444,71 @@ pub async fn upgrade_stake_table_v3(
         tracing::info!(%v3_addr, "StakeTable successfully upgraded to V3");
     } else {
         anyhow::bail!("StakeTable V3 upgrade failed: {:?}", receipt);
+    }
+
+    Ok(receipt)
+}
+
+/// Upgrade the stake table proxy from V3 to V4.
+///
+/// V4 adds the SLH-DSA consensus key. No data migration needed.
+pub async fn upgrade_stake_table_v4(
+    provider: impl Provider,
+    contracts: &mut Contracts,
+) -> Result<TransactionReceipt> {
+    tracing::info!("Upgrading StakeTableProxy to StakeTableV4");
+    let Some(proxy_addr) = contracts.address(Contract::StakeTableProxy) else {
+        anyhow::bail!("StakeTableProxy not found, can't upgrade")
+    };
+
+    let proxy = StakeTableV4::new(proxy_addr, &provider);
+
+    // V4 requires V3 as a prerequisite. V1 -> V2 -> V3 -> V4 is the only supported path.
+    let version = proxy.getVersion().call().await?;
+    if version.majorVersion < 3 {
+        anyhow::bail!(
+            "StakeTableProxy must be at major version >= 3 to upgrade to V4, found {}",
+            version.majorVersion
+        );
+    }
+
+    let v4_addr = contracts
+        .deploy(
+            Contract::StakeTableV4,
+            StakeTableV4::deploy_builder(&provider),
+        )
+        .await?;
+
+    // If already initialized at V4, skip initializeV4() to avoid the "already
+    // initialized" revert. Mirrors upgrade_stake_table_v3 behavior.
+    let init_data = if already_initialized(&provider, proxy_addr, 4).await? {
+        tracing::info!("StakeTableProxy already initialized at V4, skipping initializeV4()");
+        vec![].into()
+    } else {
+        StakeTableV4::new(Address::ZERO, &provider)
+            .initializeV4()
+            .calldata()
+            .to_owned()
+    };
+
+    let receipt = proxy
+        .upgradeToAndCall(v4_addr, init_data)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+
+    if receipt.inner.is_success() {
+        let version_is_v4 = retry_until_true("StakeTableProxy V4 version check", || async {
+            Ok(proxy.getVersion().call().await?.majorVersion == 4)
+        })
+        .await?;
+        if !version_is_v4 {
+            anyhow::bail!("StakeTableProxy version check failed after retries: expected V4");
+        }
+        tracing::info!(%v4_addr, "StakeTable successfully upgraded to V4");
+    } else {
+        anyhow::bail!("StakeTable V4 upgrade failed: {:?}", receipt);
     }
 
     Ok(receipt)
