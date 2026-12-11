@@ -492,8 +492,10 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
 }
 
 impl<P: SequencerPersistence> RequestResponseProtocol<P> {
-    /// The leaf at `height`, where each request waits at most `wait` for an answer, or without a
-    /// limit when `wait` is `None`.
+    /// The leaf at `height`, where the first chain and its cert2 wait at most `wait` for an answer,
+    /// or without a limit when `wait` is `None`. A part waits at most three batch intervals either
+    /// way: it must link to first leaves that are not verified yet, and if those are forged, no
+    /// honest answer ever links.
     async fn fetch_leaf_waiting(
         &self,
         coordinator: EpochMembershipCoordinator<SeqTypes>,
@@ -525,7 +527,10 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
                 height,
                 &upgrade_lock,
                 cert2,
-                |from, parent| self.request_leaf_chain(from, Some(parent), wait),
+                |from, parent| {
+                    let part_wait = self.config.request_batch_interval * 3;
+                    self.request_leaf_chain(from, Some(parent), Some(part_wait))
+                },
                 // A part can name a leaf that no node holds a cert2 for. Wait one batch only, so the
                 // fetch soon goes on without it.
                 |height| self.request_cert2(height, Some(self.config.request_batch_interval)),
