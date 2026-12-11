@@ -24,6 +24,11 @@ use signature::OutputArgs;
 use thiserror::Error;
 use url::Url;
 
+// `stake-table` replays the events of the stake table contract, and those of StakeTableV4 carry
+// SLH-DSA proofs. Without the `openssl` feature of hotshot-types none can be checked and the
+// replay fails (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
+
 pub(crate) mod claim;
 mod cli;
 pub(crate) mod concurrent;

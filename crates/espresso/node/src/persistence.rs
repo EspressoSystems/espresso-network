@@ -267,6 +267,7 @@ mod tests {
     use espresso_types::{
         L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, PubKey, SeqTypes, TEST_UPGRADE,
         ValidatedState,
+        testing::{TestValidator, key_update_v4, register_v4, slh_dsa_key_update},
         traits::{
             EventConsumer, EventsPersistenceRead, MembershipPersistence, NullEventConsumer,
             PersistenceOptions, SequencerPersistence,
@@ -304,6 +305,7 @@ mod tests {
         simple_vote::{
             NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
         },
+        slh_dsa::SlhDsaPrivKey,
         traits::{
             EncodeBytes,
             block_contents::BlockHeader,
@@ -3316,15 +3318,27 @@ mod tests {
             amount: U256::from(200),
         });
 
+        // The StakeTableV4 events, each with a signed proof of 17,088 bytes.
+        let validator = TestValidator::random();
+        let slh_dsa_key = SlhDsaPrivKey::generate()?;
+        let registration = register_v4(&validator, &slh_dsa_key);
+        let key_update = slh_dsa_key_update(validator.account, &slh_dsa_key);
+        let rotation = key_update_v4(&validator, &slh_dsa_key);
+
         let l1_block = 42u64;
-        let events: Vec<(EventKey, StakeTableEvent)> =
-            vec![((l1_block, 0), event1), ((l1_block, 1), event2)];
+        let events: Vec<(EventKey, StakeTableEvent)> = vec![
+            ((l1_block, 0), event1),
+            ((l1_block, 1), event2),
+            ((l1_block, 2), registration.into()),
+            ((l1_block, 3), key_update.into()),
+            ((l1_block, 4), rotation.into()),
+        ];
 
         storage.store_events(l1_block, events.clone()).await?;
 
         let (read_offset, loaded_events) = storage.load_events(0_u64, l1_block).await?;
         assert!(read_offset.is_some());
-        assert_eq!(loaded_events.len(), 2);
+        assert_eq!(loaded_events.len(), 5);
         assert_eq!(loaded_events, events);
 
         // Store some validators

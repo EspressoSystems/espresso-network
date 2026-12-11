@@ -87,6 +87,10 @@ use crate::request_response::data_source::Storage as RequestResponseStorage;
 
 pub type SequencerApiVersion = StaticVersion<0, 1>;
 
+// The node signs and verifies with SLH-DSA from the signing version on. Without the `openssl`
+// feature of hotshot-types every SLH-DSA operation fails at run time (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
+
 #[derive(Clone, Debug)]
 pub struct NetworkParams {
     pub orchestrator_url: Url,

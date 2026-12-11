@@ -70,7 +70,7 @@ pub async fn fetch_commission(
 #[cfg(test)]
 mod test {
     use alloy::{
-        primitives::{FixedBytes, U256},
+        primitives::{Bytes, FixedBytes, U256, utils::parse_ether},
         providers::WalletProvider as _,
     };
     use anyhow::Result;
@@ -78,15 +78,19 @@ mod test {
     use espresso_types::{
         L1Client,
         v0_3::{Fetcher, StakeTableEvent},
+        validators_from_l1_events,
     };
     use hotshot_contract_adapter::{
         sol_types::{
             EdOnBN254PointSol, G1PointSol, G2PointSol,
             StakeTableV3::{self, StakeTableV3Errors},
+            StakeTableV4::{self, StakeTableV4Errors},
         },
-        stake_table::{StateSignatureSol, sign_address_bls, sign_address_schnorr},
+        stake_table::{
+            StateSignatureSol, sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+        },
     };
-    use hotshot_types::{addr::NetAddr, x25519};
+    use hotshot_types::{addr::NetAddr, slh_dsa::SlhDsaPrivKey, x25519};
     use rand::{SeedableRng as _, rngs::StdRng};
     use rstest::rstest;
 
@@ -398,6 +402,151 @@ mod test {
         assert!(matches!(events[0].1, StakeTableEvent::RegisterV2(_)));
 
         Ok(())
+    }
+
+    /// The events of StakeTableV4, emitted by the contract, through the fetch and the replay.
+    ///
+    /// The contract checks only the length of an SLH-DSA proof, so it emits a key update with the
+    /// proof of another account. The fetch drops that one.
+    #[tokio::test]
+    async fn test_integration_stake_table_v4_events_fetched_and_replayed() -> Result<()> {
+        let system = TestSystem::deploy_version(StakeTableContractVersion::V3).await?;
+        system.register_validator().await?;
+        system.delegate(parse_ether("2")?).await?;
+        upgrade_to_v4(&system).await?;
+        let validator = system.deployer_address;
+        let stake_table = StakeTableV4::new(system.stake_table, &system.provider);
+
+        let first_key = SlhDsaPrivKey::generate()?;
+        stake_table
+            .updateSlhDsaKey(slh_dsa_vk(&first_key), slh_dsa_proof(&first_key, validator))
+            .send()
+            .await
+            .maybe_decode_revert::<StakeTableV4Errors>()?
+            .assert_success()
+            .await?;
+
+        let unproven_key = SlhDsaPrivKey::generate()?;
+        let proof_for_another_account = slh_dsa_proof(&unproven_key, Address::random());
+        stake_table
+            .updateSlhDsaKey(slh_dsa_vk(&unproven_key), proof_for_another_account)
+            .send()
+            .await
+            .maybe_decode_revert::<StakeTableV4Errors>()?
+            .assert_success()
+            .await?;
+
+        // A validator without BLS key registers from another account and gets a delegation.
+        let provider = build_provider(
+            "test test test test test test test test test test test junk",
+            1,
+            system.rpc_url.clone(),
+            /* polling_interval */ None,
+        );
+        let v4_validator = provider.default_signer_address();
+        let v4_keys = TestSystem::gen_keys(&mut StdRng::from_seed([1u8; 32]));
+        let v4_key = SlhDsaPrivKey::generate()?;
+        let schnorr_sig = sign_address_schnorr(&v4_keys.state, v4_validator);
+        StakeTableV4::new(system.stake_table, provider)
+            .registerValidatorV4(
+                EdOnBN254PointSol::from(v4_keys.state.ver_key()).into(),
+                StateSignatureSol::from(schnorr_sig).into(),
+                Commission::try_from("12.34")?.to_evm(),
+                "https://example.com/metadata".to_string(),
+                FixedBytes(v4_keys.x25519.public_key().as_bytes()),
+                v4_keys.p2p_addr.to_string(),
+                slh_dsa_vk(&v4_key),
+                slh_dsa_proof(&v4_key, v4_validator),
+            )
+            .send()
+            .await
+            .maybe_decode_revert::<StakeTableV4Errors>()?
+            .assert_success()
+            .await?;
+        Transaction::Delegate {
+            stake_table: system.stake_table,
+            validator: v4_validator,
+            amount: parse_ether("1")?,
+        }
+        .send(&system.provider)
+        .await?
+        .assert_success()
+        .await?;
+
+        let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([2u8; 32]));
+        let rotated_key = SlhDsaPrivKey::generate()?;
+        let schnorr_sig = sign_address_schnorr(&new_keys.state, validator);
+        let receipt = stake_table
+            .updateConsensusKeysV4(
+                EdOnBN254PointSol::from(new_keys.state.ver_key()).into(),
+                StateSignatureSol::from(schnorr_sig).into(),
+                slh_dsa_vk(&rotated_key),
+                slh_dsa_proof(&rotated_key, validator),
+            )
+            .send()
+            .await
+            .maybe_decode_revert::<StakeTableV4Errors>()?
+            .assert_success()
+            .await?;
+
+        let l1 = L1Client::new(vec![system.rpc_url.clone()])?;
+        let events = Fetcher::fetch_events_from_contract(
+            l1,
+            system.stake_table,
+            Some(0),
+            receipt.block_number.unwrap(),
+        )
+        .await?;
+        let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+
+        assert!(matches!(
+            &events[..],
+            [
+                StakeTableEvent::RegisterV3(_),
+                StakeTableEvent::Delegate(_),
+                StakeTableEvent::SlhDsaKeyUpdate(update),
+                StakeTableEvent::RegisterV4(_),
+                StakeTableEvent::Delegate(_),
+                StakeTableEvent::KeyUpdateV4(_),
+            ] if update.slhDsaVK == slh_dsa_vk(&first_key)
+        ));
+
+        let (validators, _) = validators_from_l1_events(events.into_iter())?;
+        let rotated = &validators[&validator];
+        assert_eq!(rotated.slh_dsa_key, Some(slh_dsa_vk(&rotated_key).0.into()));
+        assert_eq!(rotated.state_ver_key, Some(new_keys.state.ver_key()));
+        let v4_only = &validators[&v4_validator];
+        assert_eq!(v4_only.slh_dsa_key, Some(slh_dsa_vk(&v4_key).0.into()));
+        assert_eq!(v4_only.stake_table_key, None);
+        assert_eq!(v4_only.stake, parse_ether("1")?);
+
+        Ok(())
+    }
+
+    /// Upgrade the stake table of `system` from V3 to StakeTableV4. The deployer cannot yet.
+    async fn upgrade_to_v4(system: &TestSystem) -> Result<()> {
+        let implementation = StakeTableV4::deploy(&system.provider).await?;
+        let proxy = StakeTableV4::new(system.stake_table, &system.provider);
+        let initialize = proxy.initializeV4().calldata().to_owned();
+        proxy
+            .upgradeToAndCall(*implementation.address(), initialize)
+            .send()
+            .await
+            .maybe_decode_revert::<StakeTableV4Errors>()?
+            .assert_success()
+            .await?;
+        assert_eq!(proxy.getVersion().call().await?.majorVersion, 4);
+        Ok(())
+    }
+
+    fn slh_dsa_vk(key: &SlhDsaPrivKey) -> FixedBytes<32> {
+        FixedBytes::from_slice(key.public_key().as_bytes())
+    }
+
+    /// The proof of possession of `key` by `account`.
+    fn slh_dsa_proof(key: &SlhDsaPrivKey, account: Address) -> Bytes {
+        let signature = sign_address_slh_dsa(key, account).unwrap();
+        signature.as_bytes().to_vec().into()
     }
 
     #[tokio::test]
