@@ -11,7 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
-use super::{Error, ParameterSet, PublicKey, Signature, tagged, untagged};
+use super::{
+    Error, ParameterSet, PublicKey, Signature, tagged, untagged,
+    wire::{Tagged, TaggedValue},
+};
 use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 
 /// Signatures of one message by members of a stake table.
@@ -179,6 +182,21 @@ impl<P: ParameterSet> Certificate<P> {
         })
     }
 
+    /// The certificate of `signers` and their signatures joined end to end.
+    fn from_joined(signatures: &[u8], signers: BitVec) -> Result<Self, CertificateError> {
+        // A chunk fails to parse only if it is short, and only the last one of a value whose
+        // length is not a multiple of a signature's is short.
+        let signatures = signatures
+            .chunks(P::SIGNATURE_LEN)
+            .map(Signature::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(|_| CertificateError::SignaturesLength {
+                bytes: signatures.len(),
+                signature_len: P::SIGNATURE_LEN,
+            })?;
+        Self::new(signers, signatures)
+    }
+
     /// The stake of the signers, if the certificate fits the stake table, has a signer and meets
     /// the threshold.
     ///
@@ -225,30 +243,28 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
 
     fn try_from((signatures, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
         let bytes = untagged(Self::TAG, &signatures).map_err(CertificateError::Tag)?;
-        // A chunk fails to parse only if it is short, and only the last one of a value whose
-        // length is not a multiple of a signature's is short.
-        let signatures = bytes
-            .chunks(P::SIGNATURE_LEN)
-            .map(Signature::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(|_| CertificateError::SignaturesLength {
-                bytes: bytes.len(),
-                signature_len: P::SIGNATURE_LEN,
-            })?;
-        Self::new(signers, signatures)
+        Self::from_joined(bytes, signers)
     }
 }
 
+/// Serializes as the pair of its [`TaggedBase64`] and its signer bits, without building the
+/// `TaggedBase64`.
 impl<P: ParameterSet> Serialize for Certificate<P> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        <(TaggedBase64, BitVec)>::from(self).serialize(serializer)
+        let signatures: Vec<&[u8]> = self.signatures.iter().map(Signature::as_bytes).collect();
+        let tagged = Tagged {
+            tag: Self::TAG,
+            parts: &signatures,
+        };
+        (tagged, &self.signers).serialize(serializer)
     }
 }
 
 impl<'de, P: ParameterSet> Deserialize<'de> for Certificate<P> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let pair = <(TaggedBase64, BitVec)>::deserialize(deserializer)?;
-        Self::try_from(pair).map_err(D::Error::custom)
+        let (signatures, signers) = <(TaggedValue, BitVec)>::deserialize(deserializer)?;
+        let bytes = signatures.untagged(Self::TAG).map_err(D::Error::custom)?;
+        Self::from_joined(bytes, signers).map_err(D::Error::custom)
     }
 }
 
