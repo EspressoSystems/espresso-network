@@ -2154,6 +2154,16 @@ where
         .map_err(to_status)?;
         Ok(tonic::Response::new(fractions.into()))
     }
+
+    /// A node keeps no service records: an API service serves them.
+    async fn get_service_records(
+        &self,
+        _request: tonic::Request<proto::GetServiceRecordsRequest>,
+    ) -> Result<tonic::Response<proto::ServiceRecordsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "this node keeps no service records",
+        ))
+    }
 }
 
 // These stay here rather than in the api crate's `render` for the same reason as the stake table
