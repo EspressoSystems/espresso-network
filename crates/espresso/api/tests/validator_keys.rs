@@ -3,7 +3,7 @@
 //! A validator signs with a BLS key until the network switches to SLH-DSA, so a client that
 //! follows one across the switch reads the consensus key of either scheme, and joins on the L1
 //! account, which the switch does not change. The BLS-typed fields that named the key before are
-//! deprecated, and keep their value in a BLS epoch.
+//! deprecated: they keep their value in a BLS epoch and are absent for an SLH-DSA key.
 
 use std::collections::HashMap;
 
@@ -201,6 +201,29 @@ fn consensus_key_is_a_new_json_field_beside_the_bls_typed_one() {
             "participation": 0.5,
             "consensusKey": {"key": key},
         }]})
+    );
+}
+
+// A BLS-typed field cannot hold an SLH-DSA key, so a client still reading it finds none rather
+// than a key of the wrong type.
+#[test]
+fn an_slh_dsa_key_is_only_a_consensus_key_in_json() {
+    let key = slh_dsa_key(7).to_string();
+
+    let entry = serde_json::to_value(stake_table_entry(slh_dsa_key(7))).unwrap();
+    let participation = serde_json::to_value(proto::ParticipationResponse::from((
+        HashMap::from([(slh_dsa_key(7), 0.5)]),
+        &HashMap::new(),
+    )))
+    .unwrap();
+
+    assert_eq!(
+        entry,
+        json!({"stakeAmount": "0x7", "consensusKey": {"key": key}})
+    );
+    assert_eq!(
+        participation,
+        json!({"participation": [{"participation": 0.5, "consensusKey": {"key": key}}]})
     );
 }
 

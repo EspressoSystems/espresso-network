@@ -32,7 +32,7 @@ message PeerConnectInfo {
 }
 
 message StakeTableEntry {
-  // Deprecated: read consensus_key, which holds the same key
+  // Deprecated: read consensus_key. The same key when that is a BLS key, and absent when it is not
   BLSPublicKey stake_key = 1 [deprecated = true];
 
   // 0x-prefixed hex quantity, as v1 renders a U256

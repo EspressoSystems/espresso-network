@@ -327,9 +327,7 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                     deprecated,
                     reason = "v2 serves `stake_key` until clients have moved to `consensus_key`"
                 )]
-                stake_key: Some(proto::BlsPublicKey {
-                    key: peer.stake_table_entry.stake_key.to_string(),
-                }),
+                stake_key: bls_public_key(&peer.stake_table_entry.stake_key),
                 stake_amount: format!("{:#x}", peer.stake_table_entry.stake_amount),
                 consensus_key: Some(peer.stake_table_entry.stake_key.into()),
             }),
@@ -350,6 +348,16 @@ impl From<PubKey> for proto::ConsensusPublicKey {
         Self {
             key: key.to_string(),
         }
+    }
+}
+
+/// The key as the deprecated BLS-typed fields name it, which only a BLS key can be.
+fn bls_public_key(key: &PubKey) -> Option<proto::BlsPublicKey> {
+    match key {
+        PubKey::Bls(_) => Some(proto::BlsPublicKey {
+            key: key.to_string(),
+        }),
+        PubKey::SlhDsa(_) => None,
     }
 }
 
@@ -421,9 +429,7 @@ impl From<(HashMap<PubKey, f64>, &Accounts)> for proto::ParticipationResponse {
                         deprecated,
                         reason = "v2 serves `key` until clients have moved to `consensus_key`"
                     )]
-                    key: Some(proto::BlsPublicKey {
-                        key: key.to_string(),
-                    }),
+                    key: bls_public_key(&key),
                     participation,
                     consensus_key: Some(key.into()),
                     account: accounts.get(&key).map(|account| format!("{account:#x}")),
