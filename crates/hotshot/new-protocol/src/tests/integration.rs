@@ -1077,6 +1077,44 @@ async fn test_lagging_leader_proposal_survives_view_change() {
     assert_eq!(proposal_views_before_cert1(&mut network).await, [view]);
 }
 
+/// While storage is full, the node takes no messages from the network, which bring payloads.
+/// Once it has room again, the messages that waited are taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_storage_holds_back_network_messages() {
+    let test_data = TestData::new(3).await;
+    let mut harness = TestHarness::new(0).await;
+    harness.seed_genesis();
+    let node_key = harness.connect_info().0;
+    let view = test_data
+        .views
+        .iter()
+        .find(|view| view.leader_public_key != node_key)
+        .expect("a view led by another node");
+    let leader = (0..10)
+        .find(|i| BLSPubKey::generated_from_seed_indexed([0; 32], *i).0 == view.leader_public_key)
+        .expect("the leader is a test node");
+    let peer = LatePeer::member(leader);
+    harness.add_peer(peer.key, peer.info.clone());
+    let network = peer.start(harness.connect_info()).await;
+    let is_proposal = |input: &ConsensusInput<TestTypes>| matches!(input, ConsensusInput::Proposal(_, p) if p.view_number() == view.view_number);
+
+    harness.coordinator_mut().storage_mut().set_full(true);
+    network
+        .sender()
+        .unicast(view.view_number, &node_key, &view.proposal_input())
+        .unwrap();
+    let inputs = harness.process_for(NO_CERT_WINDOW).await;
+    assert!(
+        !inputs.iter().any(is_proposal),
+        "the proposal waits while storage is full"
+    );
+
+    harness.coordinator_mut().storage_mut().set_full(false);
+    harness
+        .process_until(|inputs| inputs.iter().any(is_proposal))
+        .await;
+}
+
 /// A node that starts listening only when told to.
 struct LatePeer {
     key: BLSPubKey,
@@ -1086,7 +1124,15 @@ struct LatePeer {
 
 impl LatePeer {
     fn new() -> Self {
-        let (key, private_key) = BLSPubKey::generated_from_seed_indexed([1; 32], 0);
+        Self::with_key(BLSPubKey::generated_from_seed_indexed([1; 32], 0))
+    }
+
+    /// The stake-table member with index `i`, at an address of its own.
+    fn member(i: u64) -> Self {
+        Self::with_key(BLSPubKey::generated_from_seed_indexed([0; 32], i))
+    }
+
+    fn with_key((key, private_key): (BLSPubKey, <BLSPubKey as SignatureKey>::PrivateKey)) -> Self {
         let keypair = Keypair::derive_from::<BLSPubKey>(&private_key).unwrap();
         let port = test_utils::reserve_tcp_port().unwrap();
         let info = PeerConnectInfo {

@@ -99,22 +99,6 @@ pub enum InvalidRecord {
 }
 
 impl ServiceRecord {
-    /// The record signed by the validator with `public_key`.
-    pub fn sign<T: NodeType>(
-        &self,
-        public_key: T::SignatureKey,
-        private_key: &<T::SignatureKey as SignatureKey>::PrivateKey,
-    ) -> Result<SignedServiceRecord<T>, <T::SignatureKey as SignatureKey>::SignError> {
-        let record = self.encode();
-        let scheme = public_key.scheme();
-        let signature = T::SignatureKey::sign(private_key, &signed_bytes(&record), scheme)?;
-        Ok(SignedServiceRecord {
-            record,
-            signer: public_key,
-            signature,
-        })
-    }
-
     /// The record as validators sign it.
     pub fn encode(&self) -> Bytes {
         let api_key = self.api_key.map(|key| match key {
@@ -217,7 +201,7 @@ impl<T: NodeType> SignedServiceRecord<T> {
         let record = ServiceRecord::decode(&self.record)?;
         if !self
             .signer
-            .validate(&self.signature, &signed_bytes(&self.record))
+            .validate(&self.signature, &signing_bytes(&self.record))
         {
             return Err(InvalidRecord::Signature);
         }
@@ -225,8 +209,9 @@ impl<T: NodeType> SignedServiceRecord<T> {
     }
 }
 
-/// What a validator signs for the encoded record `record`: a domain tag followed by the record.
-fn signed_bytes(record: &[u8]) -> Vec<u8> {
+/// What a validator signs for the encoded record `record`, as [`ServiceRecord::encode`] gives
+/// it: a domain tag followed by the record.
+pub fn signing_bytes(record: &[u8]) -> Vec<u8> {
     [DOMAIN, record].concat()
 }
 
@@ -247,14 +232,13 @@ mod tests {
     }
 
     fn sign(record: &ServiceRecord) -> SignedServiceRecord<TestTypes> {
-        let (public, private) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
-        record.sign::<TestTypes>(public, &private).unwrap()
+        sign_bytes(record.encode().to_vec())
     }
 
     /// Signs `bytes` as an encoded record, whatever they hold.
     fn sign_bytes(bytes: Vec<u8>) -> SignedServiceRecord<TestTypes> {
         let (public, private) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
-        let signature = BLSPubKey::sign(&private, &signed_bytes(&bytes), public.scheme()).unwrap();
+        let signature = BLSPubKey::sign(&private, &signing_bytes(&bytes), public.scheme()).unwrap();
         SignedServiceRecord {
             record: bytes.into(),
             signer: public,

@@ -9,6 +9,7 @@ use alloy::primitives::{Address, U256};
 use anyhow::{Context, bail, ensure};
 use async_lock::Mutex as AsyncMutex;
 use committable::Commitment;
+pub use hotshot_types::constants::RECENT_STAKE_TABLES_LIMIT;
 use hotshot_types::{
     PeerConfig, PeerConnectInfo,
     data::{BlockNumber, EpochNumber, ViewNumber},
@@ -46,15 +47,6 @@ use crate::{
     traits::StateCatchup,
     v0_3::{ASSUMED_BLOCK_TIME_SECONDS, AuthenticatedValidator, Fetcher, RewardAmount},
 };
-
-/// Number of recent per-epoch stake tables kept in memory.
-///
-/// `reload_stake` loads this many epochs from persistence on startup and
-/// `prune_epochs` evicts anything older as the tip advances, so a
-/// long-running node holds the same window as a freshly restarted one.
-/// Evicted epochs are recovered on demand via the membership coordinator's
-/// catchup.
-pub const RECENT_STAKE_TABLES_LIMIT: u64 = 20;
 
 /// Default for how long `load_stake_table` may spend on each of its two
 /// phases.

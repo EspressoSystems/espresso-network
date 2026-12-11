@@ -3,6 +3,7 @@ pub mod payload;
 
 use std::marker::PhantomData;
 
+use bytes::Bytes;
 use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{
@@ -823,6 +824,7 @@ pub enum MessageType<T: NodeType, S> {
     ProposalFetch(ProposalFetchMessage<T>),
     External(#[serde(with = "serde_bytes")] Vec<u8>),
     PayloadFetch(PayloadFetchMessage),
+    ServiceRecord(Bytes),
 }
 
 impl<T: NodeType, S> MessageType<T, S> {
@@ -834,14 +836,16 @@ impl<T: NodeType, S> MessageType<T, S> {
             Self::ProposalFetch(r) => MessageType::ProposalFetch(r),
             Self::External(v) => MessageType::External(v),
             Self::PayloadFetch(r) => MessageType::PayloadFetch(r),
+            Self::ServiceRecord(r) => MessageType::ServiceRecord(r),
         }
     }
 }
 
 impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
     /// The epoch the message names. `None` when it names none (transactions,
-    /// proposal fetch requests, payload fetch and external messages), or when it
-    /// is from before epochs existed.
+    /// proposal fetch requests, payload fetch and external messages, and service
+    /// records, whose epoch is inside the signed record), or when it is from
+    /// before epochs existed.
     fn epoch(&self) -> Option<EpochNumber> {
         match self {
             Self::Consensus(message) => message.epoch(),
@@ -850,7 +854,8 @@ impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
             Self::Block(BlockMessage::Transactions(_))
             | Self::ProposalFetch(ProposalFetchMessage::Request(_))
             | Self::External(_)
-            | Self::PayloadFetch(_) => None,
+            | Self::PayloadFetch(_)
+            | Self::ServiceRecord(_) => None,
         }
     }
 }
@@ -890,6 +895,7 @@ impl<T: NodeType, S> HasViewNumber for Message<T, S> {
             MessageType::ProposalFetch(message) => message.view_number(),
             MessageType::External(_) => ViewNumber::new(1), // TODO: This can become a problem
             MessageType::PayloadFetch(message) => message.view_number(),
+            MessageType::ServiceRecord(_) => ViewNumber::genesis(),
         }
     }
 }

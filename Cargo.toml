@@ -9,6 +9,7 @@ members = [
     "contracts/rust/safe-tx-builder",
     "crates/a2/chain-api",
     "crates/a2/consensus-api",
+    "crates/a2/consensus-node",
     "crates/a2/consensus-store",
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
@@ -20,6 +21,7 @@ members = [
     "crates/cliquenet",
     "crates/cliquenet-types",
     "crates/espresso/api",
+    "crates/espresso/catchup",
     "crates/espresso/deploy",
     "crates/espresso/dev-node",
     "crates/espresso/genesis",
@@ -71,6 +73,7 @@ default-members = [
     "contracts/rust/safe-tx-builder",
     "crates/a2/chain-api",
     "crates/a2/consensus-api",
+    "crates/a2/consensus-node",
     "crates/a2/consensus-store",
     "crates/a2/consensus-store-redb",
     "crates/a2/membership",
@@ -82,6 +85,7 @@ default-members = [
     "crates/cliquenet",
     "crates/cliquenet-types",
     "crates/espresso/api",
+    "crates/espresso/catchup",
     "crates/espresso/deploy",
     "crates/espresso/genesis",
     "crates/espresso/keyset",
@@ -184,6 +188,7 @@ committable = { git = "https://github.com/EspressoSystems/commit.git", features 
 ] }
 consensus-api = { path = "crates/a2/consensus-api" }
 consensus-store = { path = "crates/a2/consensus-store" }
+consensus-store-redb = { path = "crates/a2/consensus-store-redb" }
 criterion = "0.8.1"
 csv = "1"
 custom_debug = "0.6"
@@ -202,6 +207,7 @@ either = "1"
 erased-serde = "0.4"
 escargot = "0.5.10"
 espresso-api = { path = "crates/espresso/api" }
+espresso-catchup = { path = "crates/espresso/catchup" }
 espresso-contract-deployer = { path = "contracts/rust/deployer" }
 espresso-genesis = { path = "crates/espresso/genesis" }
 espresso-keyset = { path = "crates/espresso/keyset" }

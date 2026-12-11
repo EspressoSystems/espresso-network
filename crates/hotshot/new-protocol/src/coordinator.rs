@@ -1,5 +1,6 @@
 pub mod error;
 pub(crate) mod metrics;
+pub mod restored;
 pub mod timer;
 
 use std::{
@@ -10,14 +11,12 @@ use std::{
 
 use bon::{Builder, bon};
 use committable::{Commitment, Committable};
+use consensus_api::discovery::{ServiceRecord, SignedServiceRecord, signing_bytes};
 use hotshot_metrics::Metrics;
 use hotshot_types::{
     consensus::{ConsensusMetricsValue, ParticipationTracker},
-    data::{
-        EpochNumber, Leaf2, QuorumProposalWrapper, VidCommitment, VidCommitment2,
-        ViewChangeEvidence2, ViewNumber,
-    },
-    epoch::EpochLength,
+    constants::RECENT_STAKE_TABLES_LIMIT,
+    data::{EpochNumber, Leaf2, VidCommitment, VidCommitment2, ViewChangeEvidence2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     initializer::HotShotInitializer,
     message::{Proposal as SignedProposal, UpgradeLock},
@@ -30,8 +29,9 @@ use hotshot_types::{
     traits::{
         BlockPayload,
         block_contents::BlockHeader,
+        election::{Membership, MembershipSnapshot},
         node_implementation::NodeType,
-        signature_key::{SignatureKey, StateSignatureKey},
+        signature_key::StateSignatureKey,
     },
     upgrade_config::UpgradeConfig,
     vote::{HasViewNumber, Vote},
@@ -48,27 +48,32 @@ use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
-    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
+    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS, PayloadMode},
     coordinator::{
         error::{CoordinatorError, ErrorSource, Severity},
+        restored::Restored,
         timer::Timer,
     },
+    discovery::ServiceBook,
     epoch::{EpochManager, EpochRootResult},
-    fetch::{Fetcher, Retry},
+    fetch::{
+        Fetcher, Retry,
+        source::{PayloadSource, SourceFetcher},
+    },
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     leader_trace::LeaderTracerHandle,
     logging::KeyPrefix,
     message::{
-        self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
-        MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
+        self, BlockMessage, CatchupEvidence, Certificate1, ConsensusMessage, Message, MessageType,
+        OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
         TransactionMessage, Unchecked, Validated, Vote2, payload::PayloadFetchMessage,
     },
     network::Cliquenet,
     outbox::Outbox,
-    proposal::{MalformedProposal, ProposalValidator, VidShareValidator, well_formed},
+    proposal::{ProposalValidator, VidShareValidator},
     serve::Server,
     state::{HeaderRequest, StateEntry, StateManager, StateManagerOutput},
-    storage::{NewProtocolStorage, Storage},
+    storage::ConsensusStorage,
     upgrade::UpgradeProtocol,
     vid::{
         BuiltDispersal, ObtainedPayload, PinnedBy, VidDisperseRequest, VidDisperser,
@@ -136,7 +141,7 @@ pub struct Coordinator<T: NodeType, S> {
     block_builder: BlockBuilder<T>,
     proposal_validator: ProposalValidator<T>,
     share_validator: VidShareValidator<T>,
-    storage: Storage<T, S>,
+    storage: S,
     #[builder(default)]
     outbox: Outbox<ConsensusOutput<T>>,
     /// Forwards external messages on arrival, independent of consensus inputs.
@@ -151,6 +156,16 @@ pub struct Coordinator<T: NodeType, S> {
     requested_missing_proposals: HashMap<ProposalFetchKey<T>, ViewNumber>,
     #[builder(default = Fetcher::new(consensus.signer().clone()))]
     fetcher: Fetcher<T>,
+    #[builder(default = SourceFetcher::new(None))]
+    source_fetcher: SourceFetcher<T>,
+    /// The validators' records of API services this node keeps.
+    #[builder(default = ServiceBook::new([]))]
+    service_book: ServiceBook<T>,
+    /// This node's record of its API service, without its epoch, if it has one to send.
+    service_record: Option<ServiceRecord>,
+    /// The latest epoch this node sent its record for, or dropped old records at.
+    #[builder(skip)]
+    service_record_epoch: Option<EpochNumber>,
     #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
     #[builder(skip)]
@@ -182,7 +197,7 @@ pub struct Coordinator<T: NodeType, S> {
 impl<T, S> Coordinator<T, S>
 where
     T: NodeType,
-    S: NewProtocolStorage<T>,
+    S: ConsensusStorage<T>,
 {
     #[builder(builder_type = CoordinatorMaker, finish_fn = make)]
     #[allow(clippy::too_many_arguments)]
@@ -191,27 +206,28 @@ where
         network: Cliquenet<T>,
         initializer: &HotShotInitializer<T>,
         upgrade_lock: UpgradeLock<T>,
-        private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
+        signer: Signer<T>,
         state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
         stake_table_capacity: usize,
         timeout_duration: Duration,
         empty_block_delay: Duration,
         block_sizes: BTreeMap<Version, u64>,
         storage: S,
+        restored: Restored<T>,
         metrics: &dyn Metrics,
         consensus_metrics: ConsensusMetricsValue,
-        /// Locked QC persisted on a prior run; restored so the lock survives restart.
-        locked_qc: Option<Certificate1<T>>,
-        /// Boundary certificate persisted on a prior run (see
-        /// [`ConsensusOutput::PersistBoundaryQc`]).
-        boundary_qc: Option<Certificate1<T>>,
-        /// `Certificate2` of the anchor persisted on a prior run.
-        anchor_cert2: Option<Certificate2<T>>,
         upgrade_config: UpgradeConfig,
         leader_tracer: Option<LeaderTracerHandle>,
         external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
+        /// Where payloads missing from memory are asked for besides peers.
+        payload_source: Option<Arc<dyn PayloadSource>>,
+        /// What this node's votes wait for of the payloads they vote on.
+        #[builder(default)]
+        payload_mode: PayloadMode,
+        /// This node's record of its API service, which it signs for each epoch and sends to
+        /// every node. The record's epoch is ignored.
+        service_record: Option<ServiceRecord>,
     ) -> Self {
-        let signer = Signer::new(private_key, membership_coordinator.clone());
         let mut consensus = Consensus::new(
             membership_coordinator.clone(),
             signer.clone(),
@@ -222,6 +238,7 @@ where
             membership_coordinator.epoch_length(),
         );
         consensus.set_tracer(leader_tracer.clone());
+        consensus.set_payload_mode(payload_mode);
 
         let anchor_leaf = initializer.anchor_leaf();
         let anchor_view = anchor_leaf.view_number();
@@ -268,8 +285,8 @@ where
         );
         // Seed `from_header` stubs for restored undecided proposals so a child
         // proposal can be validated; anchor seeded last so its state wins.
-        for p in initializer.saved_proposals().values() {
-            state_manager.seed_from_header(message::Proposal::from(p.data.clone()));
+        for p in restored.all_proposals() {
+            state_manager.seed_from_header(p.clone());
         }
         state_manager.seed_state(
             anchor_view,
@@ -278,42 +295,31 @@ where
         );
         // The anchor leaf and persisted proposals are blocks this node had
         // reconstructed before it went down, so treat them as reconstructed on
-        // restart
-        let reconstructed_blocks =
-            std::iter::once((anchor_view, anchor_leaf.block_header().clone()))
+        // restart. Under a stored `PayloadMode` a vote on a block or a child of it waits until a
+        // store holds the payload, so only the payloads a store acknowledged count; the node
+        // fetches the others when it starts.
+        let reconstructed_blocks: Vec<_> = match payload_mode {
+            PayloadMode::Share => std::iter::once((anchor_view, anchor_leaf.block_header()))
                 .chain(
-                    initializer
-                        .saved_proposals()
-                        .iter()
-                        .map(|(view, p)| (*view, p.data.block_header().clone())),
+                    restored
+                        .all_proposals()
+                        .map(|p| (p.view_number, &p.block_header)),
                 )
                 .filter_map(|(view, header)| match header.payload_commitment() {
                     VidCommitment::V2(commitment) => Some((view, commitment)),
                     _ => None,
-                });
+                })
+                .collect(),
+            PayloadMode::Stored | PayloadMode::StoredRecovering => {
+                let stored = restored.stored_payloads;
+                consensus.seed_stored_payloads(stored.iter().copied());
+                stored
+            },
+        };
+        let service_book = ServiceBook::new(restored.service_records);
         // Seed every persisted proposal before `seed_parent` so its authoritative anchor wins.
-        // Those a peer accepts are kept signed, so this node can serve them
-        // to a peer fetching them, as one fetching an epoch's boundary block
-        // for a re-vote. The others are restored but not served.
-        let (signed, unsigned): (Vec<_>, Vec<_>) = initializer
-            .saved_proposals()
-            .values()
-            .map(|p| {
-                restored_proposal(
-                    p,
-                    anchor_cert2.as_ref(),
-                    membership_coordinator.epoch_length(),
-                )
-            })
-            .partition(|p| match servable(&membership_coordinator, p) {
-                Ok(()) => true,
-                Err(err) => {
-                    warn!(view = %p.data.view_number, %err, "not serving stored proposal");
-                    false
-                },
-            });
-        consensus.seed_signed_proposals(signed);
-        consensus.seed_proposals(unsigned.into_iter().map(|p| p.data));
+        consensus.seed_signed_proposals(restored.proposals);
+        consensus.seed_proposals(restored.unservable);
         // `seed_parent` sets the current epoch from the anchor proposal;
         // `resume_from_restart` enters the view after the high QC and bars
         // voting and proposing in every view the node may have acted in
@@ -321,13 +327,16 @@ where
         consensus.seed_parent(cert1, parent_proposal, reconstructed_blocks);
         // Restore the persisted lock; it can be newer than the anchor QC, so
         // this must run after `seed_parent`.
-        if let Some(locked_qc) = locked_qc {
+        if payload_mode == PayloadMode::StoredRecovering {
+            let locks = restored.earlier_locks.into_iter().chain(restored.locked_qc);
+            consensus.seed_acknowledged_locks(locks.collect());
+        } else if let Some(locked_qc) = restored.locked_qc {
             consensus.seed_locked_cert(locked_qc);
         }
-        if let Some(boundary_qc) = boundary_qc {
+        if let Some(boundary_qc) = restored.boundary_qc {
             consensus.seed_boundary_cert(boundary_qc);
         }
-        if let Some(anchor_cert2) = anchor_cert2 {
+        if let Some(anchor_cert2) = restored.anchor_cert2 {
             consensus.seed_anchor_cert2(anchor_cert2);
         }
         // Covers a crash between deciding an upgrade and persisting its
@@ -347,12 +356,8 @@ where
             upgrade_lock.set_decided_upgrade_cert(cert.clone());
         }
 
-        consensus.resume_from_restart(
-            anchor_view,
-            initializer.start_view(),
-            initializer.last_actioned_view(),
-        );
-        if let Some(state_cert) = initializer.state_cert().cloned() {
+        consensus.resume_from_restart(anchor_view, restored.start_view, restored.acted_view);
+        if let Some(state_cert) = restored.state_cert {
             consensus.seed_state_cert(state_cert);
         }
 
@@ -455,7 +460,10 @@ where
                 membership_coordinator.epoch_length(),
                 upgrade_lock,
             ))
-            .storage(Storage::new(storage, signer).with_metrics(metrics))
+            .storage(storage)
+            .source_fetcher(SourceFetcher::new(payload_source))
+            .service_book(service_book)
+            .maybe_service_record(service_record)
             .membership_coordinator(membership_coordinator)
             .timer(Timer::new(timeout_duration, anchor_view))
             .maybe_metrics(coordinator_metrics)
@@ -505,6 +513,9 @@ where
 
         self.outbox
             .push_back(ConsensusOutput::ViewChanged(view, epoch));
+        if self.consensus.payload_mode() != PayloadMode::Share {
+            self.consensus.request_restored_payloads(&mut self.outbox);
+        }
 
         if let Some(leader) = self.leader(view, epoch)
             && leader == *self.consensus.signer().id(Some(epoch))
@@ -532,7 +543,10 @@ where
     pub async fn next_consensus_input(&mut self) -> Result<ConsensusInput<T>, CoordinatorError> {
         loop {
             select! {
-                message = self.network.receive() => match message {
+                // Messages bring payloads, which a full storage cannot take. The network stops
+                // reading from peers once their budgets are used up, and resumes when storage
+                // reports an output and has room again.
+                message = self.network.receive(), if !self.storage.is_full() => match message {
                     Ok(m) => {
                         if let Some(input) = self.on_network_message(m) {
                             return Ok(input)
@@ -550,6 +564,9 @@ where
                     // the vote is re-sent every timeout period until the
                     // view advances.
                     self.timer.reset();
+                    // Consensus asks again for the payloads it still needs when it handles the
+                    // timeout.
+                    self.source_fetcher.view_timed_out();
                     let stats = self.vote1_collector.stats(view);
                     if stats.is_empty() {
                         warn!(%view, %epoch, "timeout: no vote1 received for this view");
@@ -767,7 +784,18 @@ where
                     self.vid_reconstructor.retire_view(out.view);
                     return Ok(self.on_payload_obtained(out))
                 },
-                Some(stored) = self.storage.next() => {
+                Some(out) = self.source_fetcher.next() => {
+                    if self.consensus.is_reconstructed(out.view, out.payload_commitment) {
+                        continue
+                    }
+                    self.vid_reconstructor.retire_view(out.view);
+                    return Ok(self.on_payload_obtained(out))
+                },
+                stored = self.storage.next() => {
+                    let stored = stored.map_err(|err| {
+                        CoordinatorError::critical(ErrorSource::Message(format!("{err:#}")))
+                            .context("storage")
+                    })?;
                     return Ok(ConsensusInput::Stored(stored))
                 },
                 Some(result) = self.epoch_manager.next() => match result {
@@ -800,6 +828,8 @@ where
     }
 
     fn on_payload_obtained(&mut self, out: ObtainedPayload<T>) -> ConsensusInput<T> {
+        self.source_fetcher
+            .obtained(out.view, out.payload_commitment);
         self.server
             .retain(out.view, out.epoch, out.payload_commitment, &out.payload);
         self.payload_txn_bytes
@@ -887,7 +917,12 @@ where
                 debug!(%node, %epoch, "request drb result");
                 self.epoch_manager.request_drb_result(epoch);
             },
-            ConsensusOutput::LeafDecided { leaves, cert1, .. } => {
+            ConsensusOutput::LeafDecided {
+                leaves,
+                cert1,
+                cert2,
+                vid_shares,
+            } => {
                 info!(
                     %node,
                     view = %cert1.view_number(),
@@ -904,6 +939,13 @@ where
                             VidCommitment::V0(_) | VidCommitment::V1(_) => None,
                         }
                     }));
+                // Before gc, which drops the states of the decided leaves.
+                let states: Vec<_> = leaves
+                    .iter()
+                    .map(|leaf| self.state_manager.state_of(leaf.commit()))
+                    .collect();
+                self.storage
+                    .append_decided(&leaves, &cert1, cert2.as_ref(), &vid_shares, &states);
                 // `leaves` is ordered newest first.
                 //  Garbage collect the data for views < decided view
                 if let Some(newest) = leaves.first() {
@@ -936,6 +978,12 @@ where
                 payload_commitment,
             } => {
                 debug!(%node, %view, "request missing payload");
+                self.source_fetcher.request(
+                    view,
+                    payload_commitment,
+                    &self.consensus,
+                    &self.membership_coordinator,
+                );
                 if let Some((peer, request)) = self.fetcher.request(
                     view,
                     payload_commitment,
@@ -1258,6 +1306,11 @@ where
                     self.send_transactions(resend, epoch)?;
                 }
 
+                if self.service_record_epoch.is_none_or(|sent| sent < epoch) {
+                    self.service_record_epoch = Some(epoch);
+                    self.on_new_service_epoch(view, epoch);
+                }
+
                 // Proactively fetch the DRB for the next epoch so
                 // late-starting nodes have it before they need it
                 let next_epoch = epoch + 1;
@@ -1346,6 +1399,16 @@ where
     }
 
     #[cfg(test)]
+    pub(crate) fn service_records(&self, epoch: EpochNumber) -> Vec<&SignedServiceRecord<T>> {
+        self.service_book.records(epoch).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_service_record(&mut self, record: ServiceRecord) {
+        self.service_record = Some(record);
+    }
+
+    #[cfg(test)]
     pub(crate) fn holds_built_dispersal(
         &self,
         view: ViewNumber,
@@ -1363,6 +1426,11 @@ where
     #[cfg(test)]
     pub(crate) fn network(&self) -> &Cliquenet<T> {
         &self.network
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     #[cfg(test)]
@@ -1883,6 +1951,10 @@ where
                 }
                 None
             },
+            MessageType::ServiceRecord(bytes) => {
+                self.on_service_record(&bytes, sender);
+                None
+            },
             MessageType::External(data) => {
                 debug!(%node, %sender, bytes = data.len(), "recv external message");
                 let _ = self.external_tx.send(OpaqueMessage {
@@ -1891,6 +1963,83 @@ where
                 });
                 None
             },
+        }
+    }
+
+    /// Keeps a validator's record of its API service if it is valid, of an epoch near this
+    /// node's, of a validator staked in that epoch, and newer than the one held.
+    ///
+    /// The signature is checked last, and the stake table is read from memory only, so a
+    /// record costs no signature check or stake-table catchup unless it is of a staked key.
+    fn on_service_record(&mut self, bytes: &[u8], sender: KeyPrefix) {
+        let node = self.node_id;
+        let decoded = SignedServiceRecord::<T>::decode(bytes).and_then(|record| {
+            ServiceRecord::decode(&record.record).map(|decoded| (record, decoded.epoch))
+        });
+        let (record, epoch) = match decoded {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                debug!(%node, %sender, %err, "undecodable service record");
+                return;
+            },
+        };
+        let staked = is_epoch_admissible(epoch, self.consensus.current_epoch())
+            && self
+                .membership_coordinator
+                .membership()
+                .snapshot(epoch)
+                .is_some_and(|members| members.has_stake(&record.signer));
+        if !staked {
+            debug!(%node, %sender, %epoch, "service record of an unstaked key");
+            return;
+        }
+        if let Err(err) = record.verify() {
+            debug!(%node, %sender, %epoch, %err, "invalid service record");
+            return;
+        }
+        if self.service_book.insert(epoch, record.clone()) {
+            debug!(%node, %sender, %epoch, "recv service record");
+            self.storage.append_service_record(&record);
+        }
+    }
+
+    /// Sends this node's record of its API service for `epoch`, which can bring validators
+    /// that do not have it yet, and forgets the records of epochs no longer kept.
+    fn on_new_service_epoch(&mut self, view: ViewNumber, epoch: EpochNumber) {
+        let node = self.node_id;
+        if let Some(template) = &self.service_record {
+            let record = ServiceRecord {
+                epoch,
+                ..template.clone()
+            };
+            let encoded = record.encode();
+            let signer = self.consensus.signer();
+            match signer.sign(Some(epoch), &signing_bytes(&encoded)) {
+                Ok(signature) => {
+                    let signed = SignedServiceRecord {
+                        record: encoded,
+                        signer: signer.id(Some(epoch)).clone(),
+                        signature,
+                    };
+                    if self.service_book.insert(epoch, signed.clone()) {
+                        self.storage.append_service_record(&signed);
+                    }
+                    let message = MessageType::ServiceRecord(signed.encode());
+                    if let Err(err) =
+                        self.broadcast_in(self.slot_for(view), message, "service record")
+                    {
+                        warn!(%node, %err, "failed to send the service record");
+                    }
+                },
+                Err(err) => error!(%node, %err, "failed to sign the service record"),
+            }
+        }
+        // The stake tables kept reach this far back, which a record's signature is checked
+        // against.
+        if let Some(oldest) = epoch.checked_sub(RECENT_STAKE_TABLES_LIMIT) {
+            let oldest = EpochNumber::new(oldest);
+            self.service_book.drop_before(oldest);
+            self.storage.drop_service_records(oldest);
         }
     }
 
@@ -2360,6 +2509,7 @@ where
                 self.requested_missing_proposals
                     .retain(|key, _| key.view > view);
                 self.fetcher.gc(view);
+                self.source_fetcher.gc(view);
                 self.state_manager.gc(view);
                 self.storage
                     .gc(view.saturating_sub(STORAGE_GC_MARGIN).into());
@@ -2649,79 +2799,6 @@ pub enum GcScope {
 pub(crate) fn is_epoch_admissible(epoch: EpochNumber, current: EpochNumber) -> bool {
     current.saturating_sub(EPOCH_CHANGE_LOOKBEHIND) <= *epoch
         && *epoch <= current.saturating_add(EPOCH_CHANGE_LOOKAHEAD)
-}
-
-/// A stored proposal as it was before it was stored, as far as it can be
-/// rebuilt.
-///
-/// The stored form has no field for `next_epoch_justify_qc`, the Cert2 of
-/// the block before that the first block of an epoch carries. `anchor_cert2`
-/// is that certificate when the anchor is that block. The leader signs the
-/// leaf commitment, which does not cover the field, so the proposal need not
-/// get back the very certificate it came with.
-fn restored_proposal<T: NodeType>(
-    stored: &SignedProposal<T, QuorumProposalWrapper<T>>,
-    anchor_cert2: Option<&Certificate2<T>>,
-    epoch_length: EpochLength,
-) -> SignedProposal<T, Proposal<T>> {
-    let mut data = Proposal::from(stored.data.clone());
-    data.next_epoch_justify_qc = anchor_cert2
-        .filter(|cert2| {
-            epoch_length.position(cert2.data.block_number).is_last()
-                && cert2.data.leaf_commit == data.justify_qc.data.leaf_commit
-        })
-        .cloned();
-    SignedProposal {
-        data,
-        signature: stored.signature.clone(),
-        _pd: std::marker::PhantomData,
-    }
-}
-
-/// Whether a peer fetching `proposal` accepts it, short of verifying its
-/// certificates: those were verified before it was stored.
-///
-/// A peer drops its request on the first answer, so one it refuses costs it
-/// the proposal until it asks again.
-fn servable<T: NodeType>(
-    membership: &EpochMembershipCoordinator<T>,
-    proposal: &SignedProposal<T, Proposal<T>>,
-) -> Result<(), Unservable> {
-    well_formed(&proposal.data, membership.epoch_length())?;
-    if !is_signed_by_leader(membership, proposal) {
-        return Err(Unservable::NotLeaderSigned);
-    }
-    Ok(())
-}
-
-/// Reason a stored proposal is not [served](servable) to peers.
-#[derive(Debug, thiserror::Error)]
-enum Unservable {
-    /// A first block of an epoch restored without `next_epoch_justify_qc`:
-    /// see [`restored_proposal`].
-    #[error(transparent)]
-    Malformed(#[from] MalformedProposal),
-
-    /// A row written before the leader's signature was stored, or one whose
-    /// leader is not known yet.
-    #[error("not signed by the leader of its view")]
-    NotLeaderSigned,
-}
-
-/// Whether `proposal` carries the signature of its view's leader, as a peer
-/// fetching it requires.
-///
-/// Also false while the leader of its epoch is not known: only a verified
-/// copy is served.
-fn is_signed_by_leader<T: NodeType>(
-    membership: &EpochMembershipCoordinator<T>,
-    proposal: &SignedProposal<T, Proposal<T>>,
-) -> bool {
-    let leader = membership
-        .leader_snapshot(proposal.data.epoch)
-        .and_then(|epoch| epoch.leader(proposal.data.view_number).ok());
-    let leaf: Leaf2<T> = proposal.data.clone().into();
-    leader.is_some_and(|leader| leader.validate(&proposal.signature, leaf.commit().as_ref()))
 }
 
 /// A payload built locally and awaiting DA persistence.

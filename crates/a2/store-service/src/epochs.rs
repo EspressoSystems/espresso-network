@@ -197,6 +197,7 @@ trait Backend: Send + Sync + 'static {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use consensus_api::discovery::signing_bytes;
     use espresso_types::PubKey;
 
     use super::*;
@@ -218,7 +219,14 @@ pub(crate) mod tests {
             sequence,
             api_key: None,
         };
-        record.sign::<SeqTypes>(public, &private).unwrap().encode()
+        let record = record.encode();
+        let signature = PubKey::sign(&private, &signing_bytes(&record), public.scheme()).unwrap();
+        SignedServiceRecord::<SeqTypes> {
+            record,
+            signer: public,
+            signature,
+        }
+        .encode()
     }
 
     #[tokio::test]

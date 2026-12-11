@@ -1,0 +1,59 @@
+[package]
+name        = "consensus-node"
+description = "The a2 consensus node: new-protocol consensus over its own store"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+alloy                 = { workspace = true }
+anyhow                = { workspace = true }
+async-lock            = { workspace = true }
+async-trait           = { workspace = true }
+axum                  = { workspace = true }
+bincode               = { workspace = true }
+bytes                 = { workspace = true }
+clap                  = { workspace = true }
+committable           = { workspace = true }
+consensus-api         = { workspace = true }
+consensus-store       = { workspace = true }
+consensus-store-redb  = { workspace = true }
+dyn-clone             = { workspace = true }
+espresso-catchup      = { workspace = true }
+espresso-genesis      = { workspace = true }
+espresso-keyset       = { workspace = true }
+espresso-types        = { workspace = true }
+futures               = { workspace = true }
+hotshot-contract-adapter = { workspace = true }
+hotshot-metrics       = { workspace = true, features = ["prometheus"] }
+hotshot-new-protocol  = { workspace = true }
+hotshot-types         = { workspace = true }
+http-client           = { workspace = true }
+humantime             = { workspace = true }
+jf-merkle-tree-compat = { workspace = true }
+membership            = { workspace = true }
+moka                  = { workspace = true }
+serde                 = { workspace = true }
+thiserror             = { workspace = true }
+tokio                 = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tonic                 = { workspace = true }
+tracing               = { workspace = true }
+tracing-subscriber    = { workspace = true, features = ["env-filter", "json"] }
+url                   = { workspace = true }
+vbs                   = { workspace = true }
+versions              = { workspace = true }
+
+[dev-dependencies]
+alloy                 = { workspace = true }
+consensus-store       = { workspace = true, features = ["testing"] }
+espresso-types        = { workspace = true, features = ["testing"] }
+hotshot-example-types = { workspace = true }
+reqwest               = { workspace = true }
+serde_json            = { workspace = true }
+tempfile              = { workspace = true }
+test-utils            = { workspace = true }
+tokio                 = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+vid                   = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

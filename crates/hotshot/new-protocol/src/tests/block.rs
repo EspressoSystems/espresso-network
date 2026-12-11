@@ -18,6 +18,7 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::UpgradeLock,
     signature_key::BLSPubKey,
+    signer::Signer,
     simple_certificate::UpgradeCertificate,
     simple_vote::UpgradeProposalData,
     traits::{BlockPayload, signature_key::SignatureKey},
@@ -33,11 +34,12 @@ use crate::{
         BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig, BlockBuilderOutput, BlockError,
         block_commitments, forward_budget, transaction_hashes,
     },
-    coordinator::Coordinator,
+    coordinator::{Coordinator, restored::Restored},
     helpers::test_upgrade_lock,
     leader_trace::LeaderEvent,
     message::{BlockMessage, DedupManifest, Message, MessageType, TransactionMessage, Validated},
     network::{Cliquenet, MIN_MESSAGE_LIMIT, message_limit},
+    storage::Storage,
     tests::common::utils::{
         RecordingTracer, TestData, mock_membership, mock_membership_with_num_nodes,
     },
@@ -1073,18 +1075,21 @@ async fn coordinator_maker_wires_the_tracer_to_the_block_builder() {
     .unwrap();
     let tracer = Arc::new(RecordingTracer::default());
 
+    let signer = Signer::new(private_key.clone(), membership.clone());
+    let restored = Restored::from_initializer(&initializer, &membership, None, None, None);
     let mut coordinator = Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .private_key(private_key)
+        .signer(signer.clone())
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
         .timeout_duration(Duration::from_secs(30))
         .empty_block_delay(Duration::ZERO)
         .block_sizes(sizes(512))
-        .storage(storage)
+        .storage(Storage::new(storage, signer))
+        .restored(restored)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))
         .leader_tracer(tracer.handle())

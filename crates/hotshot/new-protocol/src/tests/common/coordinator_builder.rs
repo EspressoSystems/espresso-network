@@ -39,6 +39,7 @@ use crate::{
     outbox::Outbox,
     proposal::{ProposalValidator, VidShareValidator},
     state::StateManager,
+    tests::common::mock::MockCoordinator,
     upgrade::UpgradeProtocol,
     vid::{VidDisperser, VidReconstructor},
     vote::VoteCollector,
@@ -72,7 +73,7 @@ pub async fn build_test_coordinator(
     upgrade: UpgradeSetup,
     withhold_certificates_from: Option<EpochNumber>,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
-) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
+) -> MockCoordinator {
     let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
     let state_private_key = state_key_pair.sign_key_ref().clone();
