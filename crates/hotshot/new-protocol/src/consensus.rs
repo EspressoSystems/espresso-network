@@ -2627,6 +2627,13 @@ impl<T: NodeType> Consensus<T> {
         }
     }
 
+    /// Whether this node has sent a timeout vote for `view` in its current
+    /// epoch: signed, and not held back until its action is stored.
+    pub(crate) fn has_sent_timeout_vote(&self, view: ViewNumber) -> bool {
+        let key = ViewEpoch(view, self.current_epoch);
+        self.sent_timeout_votes.contains(&key) && !self.pending_timeout_vote.contains_key(&key)
+    }
+
     #[instrument(level = "debug", skip_all)]
     fn handle_timeout_certificate(
         &mut self,

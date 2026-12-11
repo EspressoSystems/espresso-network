@@ -29,6 +29,7 @@ mod state;
 mod storage;
 mod timeout_certificate;
 mod timeout_epoch_split;
+mod timeout_one_honest;
 mod trace_contract;
 mod trace_recorder;
 mod transactions;
