@@ -8,7 +8,8 @@
 //! order.
 //!
 //! Besides the v2 services of `espresso-api`, it serves the chain service of `chain-api` over gRPC,
-//! which other API services fill the gaps of their stores from.
+//! which other API services fill the gaps of their stores from, and, if given a [`Compat`], the v1
+//! paths the state relay server and the light client prover read.
 
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use url::Url;
 
 mod availability;
 mod chain;
+pub mod compat;
 mod node;
 mod payload;
 mod payload_route;
@@ -34,6 +36,7 @@ mod server;
 mod status;
 mod submit;
 
+pub use compat::Compat;
 use reader::{Follower, Reader};
 
 /// The services of the API, over one store and one consensus node.
@@ -48,6 +51,9 @@ pub struct ApiService {
 
     /// The consensus node's API, for submissions.
     consensus: TransactionsClient<Channel>,
+
+    /// The v1 paths, if served.
+    compat: Option<Arc<Compat>>,
 }
 
 impl ApiService {
@@ -60,14 +66,22 @@ impl ApiService {
             follower: Some(follower),
             epoch_height,
             consensus: submit::client(consensus)?,
+            compat: None,
         })
+    }
+
+    /// Also serves the v1 paths of `compat`.
+    pub fn with_compat(mut self, compat: Compat) -> Self {
+        self.compat = Some(Arc::new(compat));
+        self
     }
 
     /// Serves the API on `listener`, and follows the store, until serving fails.
     pub async fn serve(mut self, listener: TcpListener) -> anyhow::Result<()> {
         let follower = self.follower.take().expect("an API service is served once");
+        let compat = self.compat.clone();
         let service = Arc::new(self);
-        let rest = espresso_api::rest::availability_service_rest_router(service.clone())
+        let mut rest = espresso_api::rest::availability_service_rest_router(service.clone())
             .merge(payload_route::router(service.clone()))
             .merge(espresso_api::rest::status_service_rest_router(
                 service.clone(),
@@ -78,6 +92,9 @@ impl ApiService {
             .merge(espresso_api::rest::submit_service_rest_router(
                 service.clone(),
             ));
+        if let Some(compat) = compat {
+            rest = rest.merge(compat.router());
+        }
         let mut grpc = tonic::service::Routes::builder();
         grpc.add_service(AvailabilityServiceServer::from_arc(service.clone()))
             .add_service(StatusServiceServer::from_arc(service.clone()))

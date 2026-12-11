@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use api_service::{ApiService, Store};
+use api_service::{ApiService, Compat, Store};
 use clap::Parser;
 use espresso_genesis::{Genesis, GenesisSource};
 use store_api::RemoteStore;
@@ -26,7 +26,8 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_CONSENSUS_API")]
     consensus_api: Url,
 
-    /// The genesis file of the chain, a path or an HTTP URL, for its epoch height.
+    /// The genesis file of the chain, a path or an HTTP URL, for its epochs and genesis stake
+    /// table.
     #[arg(long, env = "ESPRESSO_API_SERVICE_GENESIS_FILE")]
     genesis_file: GenesisSource,
 }
@@ -43,8 +44,10 @@ async fn main() -> anyhow::Result<()> {
     let genesis = Genesis::load(&options.genesis_file)
         .await
         .context("loading the genesis file")?;
-    let epoch_height = genesis.unstaked_network_config()?.config.epoch_height;
-    let api = ApiService::new(store, &options.consensus_api, epoch_height)?;
+    let config = genesis.unstaked_network_config()?;
+    let epoch_height = config.config.epoch_height;
+    let api = ApiService::new(store.clone(), &options.consensus_api, epoch_height)?
+        .with_compat(Compat::new(store, config));
     match api.serve(listener).await {
         Ok(()) => Err(anyhow!("the server stopped")),
         Err(err) => Err(err.context("serving the API")),

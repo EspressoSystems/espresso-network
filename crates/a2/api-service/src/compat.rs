@@ -1,0 +1,239 @@
+//! The v1 paths that the state relay server and the light client prover read from a node's API.
+//!
+//! The API service serves v2, but the relay server and the prover ask for v1: the stake table of an
+//! epoch and the hotshot config, to know whose signatures count, and the state certificate of an
+//! epoch, which a proof carries across an epoch boundary. These paths answer them, in the format
+//! their clients decode, and nothing else of v1.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use espresso_api::error::to_status;
+use espresso_types::{SeqTypes, v0_4::StateCertQueryDataV2};
+use hotshot_types::{
+    data::{BlockNumber, EpochNumber},
+    network::NetworkConfig,
+    utils::root_block_in_epoch,
+};
+use serde_json::json;
+use store_api::Store;
+
+/// What the v1 paths answer from.
+pub struct Compat {
+    store: Arc<dyn Store>,
+
+    /// The chain's configuration from its genesis file: its epochs and genesis stake table.
+    config: NetworkConfig<SeqTypes>,
+}
+
+impl Compat {
+    pub fn new(store: Arc<dyn Store>, config: NetworkConfig<SeqTypes>) -> Self {
+        Self { store, config }
+    }
+
+    /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API
+    /// serves them.
+    pub(crate) fn router(self: Arc<Self>) -> Router {
+        let routes = Router::new()
+            .route("/node/stake-table/{epoch}", get(stake_table))
+            .route("/config/hotshot", get(hotshot_config))
+            .route("/availability/state-cert-v2/{epoch}", get(state_cert))
+            .with_state(self);
+        Router::new()
+            .merge(routes.clone())
+            .nest("/v0", routes.clone())
+            .nest("/v1", routes)
+    }
+}
+
+async fn stake_table(State(compat): State<Arc<Compat>>, Path(epoch): Path<u64>) -> Response {
+    match compat.store.stake_table(EpochNumber::new(epoch)).await {
+        Ok(Some(table)) => Json(table).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            format!("no stake table of epoch {epoch} yet"),
+        )
+            .into_response(),
+        Err(err) => internal(err),
+    }
+}
+
+/// The parts of the hotshot config the relay server and the prover read: the epoch layout and the
+/// genesis stake table.
+async fn hotshot_config(State(compat): State<Arc<Compat>>) -> Response {
+    let config = &compat.config.config;
+    Json(json!({
+        "config": {
+            "epoch_height": config.epoch_height,
+            "epoch_start_block": config.epoch_start_block,
+            "known_nodes_with_stake": config.known_nodes_with_stake,
+            "known_da_nodes": config.known_da_nodes,
+        }
+    }))
+    .into_response()
+}
+
+async fn state_cert(State(compat): State<Arc<Compat>>, Path(epoch): Path<u64>) -> Response {
+    let root = root_block_in_epoch(epoch, compat.config.config.epoch_height);
+    match compat.store.state_cert(BlockNumber::new(root)).await {
+        Ok(Some(cert)) => Json(StateCertQueryDataV2::<SeqTypes>(cert)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            format!("no state certificate of epoch {epoch}"),
+        )
+            .into_response(),
+        Err(err) => internal(err),
+    }
+}
+
+/// A failure of the store, without credentials its message may hold.
+fn internal(err: anyhow::Error) -> Response {
+    let message = to_status(err).message().to_string();
+    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::U256;
+    use espresso_contract_deployer::network_config::{
+        fetch_epoch_config_from_sequencer, fetch_stake_table_from_sequencer,
+    };
+    use espresso_types::PubKey;
+    use hotshot_types::{
+        PeerConfig,
+        light_client::{StateKeyPair, StateVerKey},
+        simple_certificate::LightClientStateUpdateCertificateV2,
+        traits::signature_key::SignatureKey,
+    };
+    use http_client::{Client, error::ClientErr};
+    use store_api::Parts;
+    use store_service::LocalStore;
+    use tokio::net::TcpListener;
+    use url::Url;
+    use vbs::version::StaticVersion;
+
+    use super::*;
+    use crate::{
+        ApiService,
+        tests::{item_at, memory_store},
+    };
+
+    const EPOCH_HEIGHT: u64 = 10;
+
+    /// The URL paths the API may be given as, as main's API serves them.
+    const PREFIXES: [&str; 3] = ["", "v0/", "v1/"];
+
+    /// The relay server reads the epoch layout and the stake tables with these very functions,
+    /// under each prefix it may be given.
+    #[tokio::test]
+    async fn answers_the_relay_server() {
+        let store = memory_store();
+        let epoch = EpochNumber::new(2);
+        store.save_stake_table(epoch, &committee()).await.unwrap();
+        let base = serve(&store).await;
+        for prefix in PREFIXES {
+            let url = base.join(prefix).unwrap();
+            let config = fetch_epoch_config_from_sequencer(&url).await.unwrap();
+            assert_eq!(config, (EPOCH_HEIGHT, 1), "{prefix}");
+            let genesis = fetch_stake_table_from_sequencer(&url, None).await.unwrap();
+            assert_eq!(genesis.0, committee(), "{prefix}");
+            let table = fetch_stake_table_from_sequencer(&url, Some(epoch))
+                .await
+                .unwrap();
+            assert_eq!(table.0, committee(), "{prefix}");
+            // The fetch function retries for a while on a missing table, so ask directly, and
+            // tell a missing table from a missing route by the answer.
+            let next = url.join("node/stake-table/3").unwrap();
+            let response = reqwest::get(next).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{prefix}");
+            let text = response.text().await.unwrap();
+            assert_eq!(text, "no stake table of epoch 3 yet", "{prefix}");
+        }
+    }
+
+    /// The prover reads the state certificate of an epoch as JSON, as here, under each prefix it
+    /// may be given. The certificate is at the root block inside the epoch.
+    #[tokio::test]
+    async fn answers_the_prover() {
+        let store = memory_store();
+        let epoch = 2;
+        // Epoch 2 ends at block 20, and its root is five blocks before.
+        let root = 15;
+        assert_eq!(root_block_in_epoch(epoch, EPOCH_HEIGHT), root);
+        store
+            .save_block(&item_at(root).await, &Parts::default())
+            .await
+            .unwrap();
+        let cert = LightClientStateUpdateCertificateV2::<SeqTypes> {
+            epoch: EpochNumber::new(epoch),
+            light_client_state: Default::default(),
+            next_stake_table_state: Default::default(),
+            signatures: Vec::<(StateVerKey, _, _)>::new(),
+            auth_root: Default::default(),
+        };
+        let parts = Parts {
+            state_cert: Some(cert.clone()),
+            ..Default::default()
+        };
+        store
+            .save_parts(BlockNumber::new(root), &parts)
+            .await
+            .unwrap();
+        let base = serve(&store).await;
+
+        for prefix in PREFIXES {
+            let client = Client::<ClientErr, StaticVersion<0, 1>>::new(base.join(prefix).unwrap());
+            let get = |epoch: u64| {
+                client
+                    .get::<StateCertQueryDataV2<SeqTypes>>(&format!(
+                        "availability/state-cert-v2/{epoch}"
+                    ))
+                    .header("Accept", "application/json")
+                    .send()
+            };
+            assert_eq!(get(epoch).await.unwrap().0, cert, "{prefix}");
+            let missing = get(epoch + 1).await.unwrap_err().to_string();
+            assert!(
+                missing.contains("no state certificate of epoch 3"),
+                "{prefix}: {missing}"
+            );
+        }
+    }
+
+    fn committee() -> Vec<PeerConfig<SeqTypes>> {
+        (0..4)
+            .map(|i| PeerConfig {
+                stake_table_entry: PubKey::generated_from_seed_indexed([0; 32], i)
+                    .0
+                    .stake_table_entry(U256::from(100)),
+                state_ver_key: StateKeyPair::generate_from_seed_indexed([0; 32], i).ver_key(),
+                connect_info: None,
+            })
+            .collect()
+    }
+
+    /// Serves the API with the v1 paths over `store`, returning its URL as the relay server is
+    /// given it.
+    async fn serve(store: &LocalStore) -> Url {
+        let mut config = NetworkConfig::<SeqTypes>::default();
+        config.config.known_nodes_with_stake = committee();
+        config.config.known_da_nodes = committee();
+        config.config.epoch_height = EPOCH_HEIGHT;
+        config.config.epoch_start_block = 1;
+        let store: Arc<dyn Store> = Arc::new(store.clone());
+        let consensus = "http://127.0.0.1:1".parse().unwrap();
+        let service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
+            .unwrap()
+            .with_compat(Compat::new(store, config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(service.serve(listener));
+        url.parse().unwrap()
+    }
+}
