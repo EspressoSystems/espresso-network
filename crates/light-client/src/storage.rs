@@ -1649,6 +1649,58 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
+    /// The used SLH-DSA keys are part of the stake table hash, so a reloaded state must keep them.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_slh_dsa_keys_round_trip(#[case] backend: Backend) {
+        use committable::Committable;
+
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table().with_used_slh_dsa_keys(slh_dsa_keys(0..3));
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let (_, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded.used_slh_dsa_keys(), state.used_slh_dsa_keys());
+        assert_eq!(loaded.commit(), state.commit());
+    }
+
+    /// A used SLH-DSA key belongs to the stake tables from the earliest epoch stored with it on,
+    /// even when the epochs are stored out of order, as the x25519 keys do.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_slh_dsa_keys_from_their_first_epoch(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+        let state1 = random_stake_table().with_used_slh_dsa_keys(slh_dsa_keys(0..1));
+        let state3 = chain_stake_table(&state1).with_used_slh_dsa_keys(slh_dsa_keys(0..2));
+
+        db.insert_stake_table(EpochNumber::new(3), &state3, EPOCH_VERSION, EPOCH_VERSION)
+            .await
+            .unwrap();
+        db.insert_stake_table(EpochNumber::new(1), &state1, EPOCH_VERSION, EPOCH_VERSION)
+            .await
+            .unwrap();
+
+        for (epoch, expected) in [(1, &state1), (2, &state1), (3, &state3), (4, &state3)] {
+            let (_, loaded, ..) = db
+                .stake_table_lower_bound(EpochNumber::new(epoch))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&loaded, expected, "stake table for epoch {epoch}");
+        }
+    }
+
+    /// Distinct SLH-DSA keys, as the contract stores them.
+    fn slh_dsa_keys(
+        seeds: std::ops::Range<u8>,
+    ) -> std::collections::HashSet<hotshot_contract_adapter::stake_table::SlhDsaKeyBytes> {
+        seeds
+            .map(|seed| hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from([seed; 32]))
+            .collect()
+    }
+
     /// Make a stake table state with all fields populated.
     fn random_stake_table() -> StakeTableState {
         let validator = random_validator();

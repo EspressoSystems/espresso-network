@@ -59,6 +59,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 alloy = { workspace = true }
 bincode = { workspace = true }
+# SLH-DSA key generation and signing in the tests of the V4 proofs of possession.
+hotshot-types = { workspace = true, features = ["openssl"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

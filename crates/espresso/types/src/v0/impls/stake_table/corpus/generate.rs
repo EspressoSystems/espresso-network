@@ -686,6 +686,11 @@ fn contract_event(event: &StakeTableEvent) -> StakeTableV3Events {
         StakeTableEvent::CommissionUpdate(e) => StakeTableV3Events::CommissionUpdated(e),
         StakeTableEvent::X25519KeyUpdate(e) => StakeTableV3Events::X25519KeyUpdated(e),
         StakeTableEvent::P2pAddrUpdate(e) => StakeTableV3Events::P2pAddrUpdated(e),
+        StakeTableEvent::RegisterV4(_)
+        | StakeTableEvent::SlhDsaKeyUpdate(_)
+        | StakeTableEvent::KeyUpdateV4(_) => {
+            unreachable!("the corpus generates no StakeTableV4 events yet")
+        },
     }
 }
 
@@ -1035,6 +1040,9 @@ fn outcome(
             ExpectedStakeTableError::SchnorrKeyAlreadyUsed(_) => "skipped:schnorrKeyAlreadyUsed",
             ExpectedStakeTableError::InvalidBlsKey => "skipped:invalidBlsKey",
             ExpectedStakeTableError::InvalidSchnorrKey => "skipped:invalidSchnorrKey",
+            ExpectedStakeTableError::InvalidSchnorrProof
+            | ExpectedStakeTableError::InvalidSlhDsaProof
+            | ExpectedStakeTableError::SlhDsaKeyAlreadyUsed(_) => return None,
         },
         Err(err) => match err {
             StakeTableError::AlreadyRegistered(_) => "fatal:alreadyRegistered",
@@ -1235,6 +1243,11 @@ fn abstract_event(event: &StakeTableEvent) -> Event {
         StakeTableEvent::P2pAddrUpdate(update) => Event::P2pAddrUpdate {
             validator: address(&update.validator),
             addr: parse_p2p_addr(&update.p2pAddr),
+        },
+        StakeTableEvent::RegisterV4(_)
+        | StakeTableEvent::SlhDsaKeyUpdate(_)
+        | StakeTableEvent::KeyUpdateV4(_) => {
+            unreachable!("the corpus generates no StakeTableV4 events yet")
         },
     }
 }

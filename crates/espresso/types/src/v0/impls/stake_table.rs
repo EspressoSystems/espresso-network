@@ -5658,6 +5658,149 @@ mod tests {
             prior_v2
         );
     }
+
+    /// Decoding the three events `StakeTableV4` adds, and fetching them.
+    #[cfg(feature = "node")]
+    mod v4_event_decoding {
+        use alloy::{
+            primitives::{B256, FixedBytes},
+            sol_types::{SolEvent, SolValue},
+        };
+        use hotshot_contract_adapter::{
+            sol_types::{
+                EdOnBN254PointSol,
+                StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+            },
+            stake_table::{StateSignatureSol, sign_address_schnorr},
+        };
+        use hotshot_types::{
+            light_client::StateKeyPair,
+            slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
+        };
+
+        use super::*;
+
+        #[test]
+        fn decode_v4_event_decodes_each_v4_event() {
+            let (registration, slh_dsa_update, key_update) = v4_events();
+
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&registration)),
+                Some(StakeTableEvent::RegisterV4(registration))
+            );
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&slh_dsa_update)),
+                Some(StakeTableEvent::SlhDsaKeyUpdate(slh_dsa_update))
+            );
+            assert_eq!(
+                Fetcher::decode_v4_event(&log_of(&key_update)),
+                Some(StakeTableEvent::KeyUpdateV4(key_update))
+            );
+        }
+
+        #[test]
+        fn decode_v4_event_ignores_events_of_older_versions() {
+            let validator = TestValidator::random();
+            let registration = ValidatorRegisteredV3::from(&validator);
+            assert_eq!(Fetcher::decode_v4_event(&log_of(&registration)), None);
+        }
+
+        #[test]
+        fn events_filter_matches_v4_events_and_the_older_ones() {
+            let filter = Fetcher::events_filter(Address::repeat_byte(0x5a), 1, 2);
+            let topic0: HashSet<B256> = filter.topics[0].iter().copied().collect();
+            let expected: HashSet<B256> = [
+                ValidatorRegistered::SIGNATURE_HASH,
+                ValidatorRegisteredV2::SIGNATURE_HASH,
+                ValidatorRegisteredV3::SIGNATURE_HASH,
+                ValidatorExit::SIGNATURE_HASH,
+                ValidatorExitV2::SIGNATURE_HASH,
+                Delegated::SIGNATURE_HASH,
+                Undelegated::SIGNATURE_HASH,
+                UndelegatedV2::SIGNATURE_HASH,
+                ConsensusKeysUpdated::SIGNATURE_HASH,
+                ConsensusKeysUpdatedV2::SIGNATURE_HASH,
+                CommissionUpdated::SIGNATURE_HASH,
+                X25519KeyUpdated::SIGNATURE_HASH,
+                P2pAddrUpdated::SIGNATURE_HASH,
+                ValidatorRegisteredV4::SIGNATURE_HASH,
+                SlhDsaKeyUpdated::SIGNATURE_HASH,
+                ConsensusKeysUpdatedV4::SIGNATURE_HASH,
+            ]
+            .into_iter()
+            .collect();
+            let missing: Vec<_> = expected.difference(&topic0).collect();
+            let unexpected: Vec<_> = topic0.difference(&expected).collect();
+            assert!(
+                missing.is_empty() && unexpected.is_empty(),
+                "topic0 misses {missing:?} and has unexpected {unexpected:?}"
+            );
+        }
+
+        /// One event of each V4 kind for one account, with valid proofs.
+        fn v4_events() -> (
+            ValidatorRegisteredV4,
+            SlhDsaKeyUpdated,
+            ConsensusKeysUpdatedV4,
+        ) {
+            let account = Address::repeat_byte(0x42);
+            let schnorr = StateKeyPair::generate_from_seed_indexed([0x42; 32], 0);
+            let schnorr_vk = EdOnBN254PointSol::from(schnorr.ver_key());
+            let schnorr_sig: Bytes =
+                StateSignatureSol::from(sign_address_schnorr(&schnorr, account)).into();
+            let secret =
+                SlhDsaPrivKey::from_seed(&[0x42; ConsensusParameterSet::SEED_LEN]).unwrap();
+            let slh_dsa_vk = FixedBytes::<32>::from_slice(secret.public_key().as_bytes());
+            let slh_dsa_sig = Bytes::from(
+                secret
+                    .sign(&account.abi_encode())
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            );
+            let x25519_key = x25519::Keypair::generated_from_seed_indexed([0x42; 32], 0)
+                .unwrap()
+                .public_key()
+                .as_bytes();
+
+            let registration = ValidatorRegisteredV4 {
+                account,
+                schnorrVK: schnorr_vk.into(),
+                commission: 250,
+                schnorrSig: schnorr_sig.clone(),
+                metadataUri: "https://example.com/metadata".to_string(),
+                x25519Key: FixedBytes(x25519_key),
+                p2pAddr: "127.0.0.1:9000".to_string(),
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig.clone(),
+            };
+            let slh_dsa_update = SlhDsaKeyUpdated {
+                validator: account,
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig.clone(),
+            };
+            let key_update = ConsensusKeysUpdatedV4 {
+                account,
+                schnorrVK: schnorr_vk.into(),
+                schnorrSig: schnorr_sig,
+                slhDsaVK: slh_dsa_vk,
+                slhDsaSig: slh_dsa_sig,
+            };
+            (registration, slh_dsa_update, key_update)
+        }
+
+        fn log_of(event: &impl SolEvent) -> Log {
+            Log {
+                inner: alloy::primitives::Log {
+                    address: Address::repeat_byte(0x5a),
+                    data: event.encode_log_data(),
+                },
+                block_number: Some(7),
+                log_index: Some(3),
+                ..Default::default()
+            }
+        }
+    }
 }
 
 // Deploys StakeTableV3 on anvil and fuzzes the property: Solidity accepts an x25519 key =>
@@ -5934,6 +6077,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys1,
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
+            used_slh_dsa_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -5946,6 +6090,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys2,
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
+            used_slh_dsa_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());
