@@ -41,12 +41,19 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   summary, which counts transactions from genesis. A stake table entry and a participation entry name their validator by
   `consensus_key`, the key the epoch's stake table holds, of either signature scheme, and by `account`, its L1 address.
   The key changes when a validator rotates it or the network changes scheme and the account does not, so follow a
-  validator by account. A stake table that was configured rather than selected from L1 has no accounts.
+  validator by account. A stake table that was configured rather than selected from L1 has no accounts. `stake_key` and
+  `key`, the BLS-typed fields that named the key before, are deprecated in favor of `consensus_key`. They hold the same
+  key when it is a BLS key and are absent when it is not, which is every entry from the first SLH-DSA epoch on: epoch
+  R+2, where R is the epoch of the first 0.8 epoch root, announced once the upgrade is decided. Clients must read
+  `consensus_key` before then.
 - `ConfigService` serves v1's config module as typed messages. `hotshot` carries every consensus parameter, including
   the genesis membership and the DA committee overrides. The comment on `HotshotConfigResponse` in `config.proto` says
   what it drops from v1's orchestrator wrapper. `runtime` carries the identity, endpoints, storage settings and enabled
   modules. The genesis and the catchup, proposal-fetcher and L1 tuning stay on v1, and the L1 URLs are reported as a
   count because they can carry credentials. Nodes joining through `--config-peers` still fetch the full config from v1.
+  The peers in `hotshot` are stake table entries and name the key they were configured with, whatever the current epoch
+  signs with: the genesis membership and the DA committee of mainnet and decaf are configured by BLS key, so they keep
+  the deprecated `stake_key` after the switch to SLH-DSA, and a peer configured by SLH-DSA key has only `consensus_key`.
   Like the v1 `config` module it is only mounted when the node enables that module, and a disabled node answers its
   routes with a 404 in the v2 error envelope.
 - `DatabaseService` mirrors v1's table sizes and migration status.

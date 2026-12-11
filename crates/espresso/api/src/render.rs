@@ -323,9 +323,11 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
     fn from(peer: PeerConfig<SeqTypes>) -> Self {
         proto::PeerConfig {
             stake_table_entry: Some(proto::StakeTableEntry {
-                stake_key: Some(proto::BlsPublicKey {
-                    key: peer.stake_table_entry.stake_key.to_string(),
-                }),
+                #[expect(
+                    deprecated,
+                    reason = "v2 serves `stake_key` until clients have moved to `consensus_key`"
+                )]
+                stake_key: bls_public_key(&peer.stake_table_entry.stake_key),
                 stake_amount: format!("{:#x}", peer.stake_table_entry.stake_amount),
                 consensus_key: Some(peer.stake_table_entry.stake_key.into()),
             }),
@@ -346,6 +348,16 @@ impl From<PubKey> for proto::ConsensusPublicKey {
         Self {
             key: key.to_string(),
         }
+    }
+}
+
+/// The key as the deprecated BLS-typed fields name it, which only a BLS key can be.
+fn bls_public_key(key: &PubKey) -> Option<proto::BlsPublicKey> {
+    match key {
+        PubKey::Bls(_) => Some(proto::BlsPublicKey {
+            key: key.to_string(),
+        }),
+        PubKey::SlhDsa(_) => None,
     }
 }
 
@@ -406,20 +418,21 @@ impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
 
 impl From<(HashMap<PubKey, f64>, &Accounts)> for proto::ParticipationResponse {
     fn from((fractions, accounts): (HashMap<PubKey, f64>, &Accounts)) -> Self {
-        let mut entries: Vec<(String, f64, Option<&Address>)> = fractions
-            .into_iter()
-            .map(|(key, participation)| (key.to_string(), participation, accounts.get(&key)))
-            .collect();
+        let mut fractions: Vec<(PubKey, f64)> = fractions.into_iter().collect();
         // v1 serves a map, so the order is undefined.
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        fractions.sort_by_cached_key(|(key, _)| key.to_string());
         proto::ParticipationResponse {
-            participation: entries
+            participation: fractions
                 .into_iter()
-                .map(|(key, participation, account)| proto::ParticipationEntry {
-                    key: Some(proto::BlsPublicKey { key: key.clone() }),
+                .map(|(key, participation)| proto::ParticipationEntry {
+                    #[expect(
+                        deprecated,
+                        reason = "v2 serves `key` until clients have moved to `consensus_key`"
+                    )]
+                    key: bls_public_key(&key),
                     participation,
-                    consensus_key: Some(proto::ConsensusPublicKey { key }),
-                    account: account.map(|account| format!("{account:#x}")),
+                    consensus_key: Some(key.into()),
+                    account: accounts.get(&key).map(|account| format!("{account:#x}")),
                 })
                 .collect(),
         }

@@ -344,7 +344,8 @@ message GetAllValidatorsRequest {
 }
 
 message ParticipationEntry {
-  BLSPublicKey key = 1;
+  // Deprecated: read consensus_key. The same key when that is a BLS key, and absent when it is not
+  BLSPublicKey key = 1 [deprecated = true];
 
   // From 0 to 1; see the rpc for what it is a fraction of
   double participation = 2;
@@ -369,7 +370,7 @@ message GetVoteParticipationRequest {
 }
 
 message ParticipationResponse {
-  // Sorted by key; v1 reports a map, which has no order
+  // Sorted by consensus_key; v1 reports a map, which has no order
   repeated ParticipationEntry participation = 1;
 }
 

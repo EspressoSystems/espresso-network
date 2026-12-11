@@ -2,8 +2,8 @@
 //!
 //! A validator signs with a BLS key until the network switches to SLH-DSA, so a client that
 //! follows one across the switch reads the consensus key of either scheme, and joins on the L1
-//! account, which the switch does not change. The fields that carry a BLS key today keep their
-//! value.
+//! account, which the switch does not change. The BLS-typed fields that named the key before are
+//! deprecated: they keep their value in a BLS epoch and are absent for an SLH-DSA key.
 
 use std::collections::HashMap;
 
@@ -125,6 +125,7 @@ fn account_is_a_new_json_field_of_a_participation_entry() {
 }
 
 #[test]
+#[expect(deprecated, reason = "checks what the deprecated field holds")]
 fn stake_table_entry_names_a_bls_key_in_both_fields() {
     let key = bls_key(0);
 
@@ -150,6 +151,7 @@ fn stake_table_entry_names_an_slh_dsa_key_as_the_consensus_key() {
 }
 
 #[test]
+#[expect(deprecated, reason = "checks what the deprecated field holds")]
 fn participation_entries_name_the_consensus_key_in_both_fields() {
     let keys = [bls_key(0), bls_key(1), bls_key(2)];
     let fractions: HashMap<PubKey, f64> = keys.into_iter().zip([0.25, 0.5, 1.0]).collect();
@@ -201,6 +203,101 @@ fn consensus_key_is_a_new_json_field_beside_the_bls_typed_one() {
         }]})
     );
 }
+
+// A BLS-typed field cannot hold an SLH-DSA key, so a client still reading it finds none rather
+// than a key of the wrong type.
+#[test]
+fn an_slh_dsa_key_is_only_a_consensus_key_in_json() {
+    let key = slh_dsa_key(7).to_string();
+
+    let entry = serde_json::to_value(stake_table_entry(slh_dsa_key(7))).unwrap();
+    let participation = serde_json::to_value(proto::ParticipationResponse::from((
+        HashMap::from([(slh_dsa_key(7), 0.5)]),
+        &HashMap::new(),
+    )))
+    .unwrap();
+
+    assert_eq!(
+        entry,
+        json!({"stakeAmount": "0x7", "consensusKey": {"key": key}})
+    );
+    assert_eq!(
+        participation,
+        json!({"participation": [{"participation": 0.5, "consensusKey": {"key": key}}]})
+    );
+}
+
+#[test]
+fn bls_epoch_responses_keep_their_bytes() {
+    let accounts = HashMap::from([(bls_key(0), Address::repeat_byte(0xab))]);
+    let table = proto::StakeTableResponse::from((
+        StakeTableWithEpochNumber {
+            epoch: Some(EpochNumber::new(3)),
+            stake_table: vec![peer(bls_key(0))],
+        },
+        &accounts,
+    ));
+    let participation = proto::ParticipationResponse::from((
+        HashMap::from([(bls_key(0), 0.25), (bls_key(1), 0.5)]),
+        &accounts,
+    ));
+
+    assert_eq!(
+        serde_json::to_string_pretty(&table).unwrap(),
+        BLS_STAKE_TABLE
+    );
+    assert_eq!(
+        serde_json::to_string_pretty(&participation).unwrap(),
+        BLS_PARTICIPATION
+    );
+}
+
+// What the API served for a BLS epoch before the BLS-typed fields were deprecated, pretty-printed:
+// the same tokens in the same order as the compact form.
+const BLS_STAKE_TABLE: &str = r#"{
+  "epoch": "3",
+  "stakeTable": [
+    {
+      "stakeTableEntry": {
+        "stakeKey": {
+          "key": "BLS_VER_KEY~YUMp62sfuHY4h7Uc3NuiD-iKa5aaJ7XfaoeXFWi4rgUsly6Si9UTSa3GRQfUkEPL0yRu7M3mjMwL9gWKss6VLZBif-5I6gmhfAWiFBkBSn2k4YK8yRYLILBPG0yVZWcgeI-54-yVvFKjR1doeOCIatgPf_ietXK1HzuuKbYvla-U"
+        },
+        "stakeAmount": "0x7",
+        "consensusKey": {
+          "key": "BLS_VER_KEY~YUMp62sfuHY4h7Uc3NuiD-iKa5aaJ7XfaoeXFWi4rgUsly6Si9UTSa3GRQfUkEPL0yRu7M3mjMwL9gWKss6VLZBif-5I6gmhfAWiFBkBSn2k4YK8yRYLILBPG0yVZWcgeI-54-yVvFKjR1doeOCIatgPf_ietXK1HzuuKbYvla-U"
+        }
+      },
+      "stateVerKey": {
+        "key": "SCHNORR_VER_KEY~lJqDaVZyM0hWP2Br52IX5FeE-dCAIC-dPX7bL5-qUx-vjbunwe-ENOeZxj6FuOyvDCFzoGeP7yZ0fM995qF-CRE"
+      },
+      "account": "0xabababababababababababababababababababab"
+    }
+  ]
+}"#;
+
+const BLS_PARTICIPATION: &str = r#"{
+  "participation": [
+    {
+      "key": {
+        "key": "BLS_VER_KEY~0m2cPGxajrm6AWkTbBQ6lZ76-I59dVzRxcFOmLxwJCFkNeLIrk7DkLcMKxLGljS1rajJDskWw1kmBC5vFTKjG2VhNVsRjwZlQew7v-WYrq0tOZTmA08_R7AbqK7BIpsL1r1f4fCVG81WiCICAQ0gcEdxZ3nzdCGb535bMGR6PxCK"
+      },
+      "participation": 0.5,
+      "consensusKey": {
+        "key": "BLS_VER_KEY~0m2cPGxajrm6AWkTbBQ6lZ76-I59dVzRxcFOmLxwJCFkNeLIrk7DkLcMKxLGljS1rajJDskWw1kmBC5vFTKjG2VhNVsRjwZlQew7v-WYrq0tOZTmA08_R7AbqK7BIpsL1r1f4fCVG81WiCICAQ0gcEdxZ3nzdCGb535bMGR6PxCK"
+      }
+    },
+    {
+      "key": {
+        "key": "BLS_VER_KEY~YUMp62sfuHY4h7Uc3NuiD-iKa5aaJ7XfaoeXFWi4rgUsly6Si9UTSa3GRQfUkEPL0yRu7M3mjMwL9gWKss6VLZBif-5I6gmhfAWiFBkBSn2k4YK8yRYLILBPG0yVZWcgeI-54-yVvFKjR1doeOCIatgPf_ietXK1HzuuKbYvla-U"
+      },
+      "participation": 0.25,
+      "consensusKey": {
+        "key": "BLS_VER_KEY~YUMp62sfuHY4h7Uc3NuiD-iKa5aaJ7XfaoeXFWi4rgUsly6Si9UTSa3GRQfUkEPL0yRu7M3mjMwL9gWKss6VLZBif-5I6gmhfAWiFBkBSn2k4YK8yRYLILBPG0yVZWcgeI-54-yVvFKjR1doeOCIatgPf_ietXK1HzuuKbYvla-U"
+      },
+      "account": "0xabababababababababababababababababababab"
+    }
+  ]
+}"#;
 
 fn stake_table_entry(key: PubKey) -> proto::StakeTableEntry {
     proto::PeerConfig::from(peer(key))
