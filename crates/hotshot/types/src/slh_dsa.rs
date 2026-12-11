@@ -32,6 +32,8 @@ mod certificate;
 #[cfg(feature = "openssl")]
 mod ossl;
 mod params;
+#[cfg(test)]
+mod pure;
 
 /// Whether this build signs and verifies: whether it has the `openssl` feature.
 ///
@@ -446,6 +448,7 @@ mod tests {
         signature_verifies_under_its_key,
         signing_is_randomized,
         verify_rejects_other_key_message_or_signature,
+        backends_agree_on_valid_and_malformed_inputs,
         seed_determines_the_key,
         bytes_round_trip,
         secret_key_with_another_public_half_is_rejected,
@@ -489,6 +492,50 @@ mod tests {
             let tampered = Signature::<P>::try_from(bytes).unwrap();
             assert_invalid(public_key.verify(MESSAGE, &tampered));
         }
+    }
+
+    /// OpenSSL and the `fips205` verifier give the same verdict on a valid signature and on
+    /// malformed input. A build without OpenSSL verifies with `fips205`, and a verdict that
+    /// differed from a node's would split the two.
+    fn backends_agree_on_valid_and_malformed_inputs<P: ParameterSet>() {
+        let key = seeded::<P>(1);
+        let public_key = key.public_key();
+        let signature = key.sign(MESSAGE).unwrap();
+        let signature = signature.as_bytes();
+        let key_of = |bytes: &[u8]| PublicKey::<P>::try_from(bytes).unwrap();
+
+        assert_backends_agree("valid", public_key, MESSAGE, signature, Verdict::Valid);
+
+        let reject = |case: &str, key: PublicKey<P>, message: &[u8], signature: &[u8]| {
+            assert_backends_agree(case, key, message, signature, Verdict::Invalid)
+        };
+        reject("empty signature", public_key, MESSAGE, &[]);
+        let short = &signature[..P::SIGNATURE_LEN - 1];
+        reject("signature a byte short", public_key, MESSAGE, short);
+        let long = [signature, &[0]].concat();
+        reject("signature a byte long", public_key, MESSAGE, &long);
+        for index in [0, P::SIGNATURE_LEN / 2, P::SIGNATURE_LEN - 1] {
+            let case = format!("bit flipped in byte {index} of the signature");
+            reject(&case, public_key, MESSAGE, &flipped(signature, index));
+        }
+        let message = flipped(MESSAGE, 0);
+        reject(
+            "bit flipped in the message",
+            public_key,
+            &message,
+            signature,
+        );
+        reject("empty message", public_key, b"", signature);
+        let other = seeded::<P>(2).public_key();
+        reject("key of another seed", other, MESSAGE, signature);
+        // The first byte is in `PK.seed` and the last in `PK.root`.
+        for index in [0, P::PUBLIC_KEY_LEN - 1] {
+            let case = format!("bit flipped in byte {index} of the key");
+            let other = key_of(&flipped(public_key.as_bytes(), index));
+            reject(&case, other, MESSAGE, signature);
+        }
+        let zero = key_of(&vec![0; P::PUBLIC_KEY_LEN]);
+        reject("all-zero key", zero, MESSAGE, signature);
     }
 
     fn seed_determines_the_key<P: ParameterSet>() {
@@ -778,6 +825,49 @@ mod tests {
 
     fn seeded<P: ParameterSet>(fill: u8) -> SecretKey<P> {
         SecretKey::from_seed(&seed::<P>(fill)).unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Verdict {
+        Valid,
+        Invalid,
+    }
+
+    /// Asserts that OpenSSL and the `fips205` verifier both give `expected`.
+    ///
+    /// The signature may be of any length, which a parsed [`Signature`] is not: each backend
+    /// must reject a wrong length by itself.
+    fn assert_backends_agree<P: ParameterSet>(
+        case: &str,
+        key: PublicKey<P>,
+        message: &[u8],
+        signature: &[u8],
+        expected: Verdict,
+    ) {
+        let signature = Signature::<P> {
+            bytes: signature.into(),
+            set: PhantomData,
+        };
+        let backends = [
+            ("OpenSSL", ossl::verify(&key, message, &signature)),
+            ("fips205", pure::verify(&key, message, &signature)),
+        ];
+        for (backend, result) in backends {
+            let agrees = match expected {
+                Verdict::Valid => result.is_ok(),
+                Verdict::Invalid => matches!(result, Err(Error::InvalidSignature)),
+            };
+            assert!(
+                agrees,
+                "{case}: {backend} gave {result:?}, not {expected:?}"
+            );
+        }
+    }
+
+    fn flipped(bytes: &[u8], index: usize) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        bytes[index] ^= 0x01;
+        bytes
     }
 
     fn assert_invalid(result: Result<(), Error>) {

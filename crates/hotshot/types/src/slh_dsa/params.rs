@@ -101,5 +101,10 @@ const fn nul_terminated(name: &'static str) -> &'static CStr {
 }
 
 mod sealed {
+    #[cfg(not(test))]
     pub trait Sealed {}
+
+    /// Where the `fips205` verifier is compiled, a set must also name its module there.
+    #[cfg(test)]
+    pub trait Sealed: super::super::pure::Verify {}
 }
