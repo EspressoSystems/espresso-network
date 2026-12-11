@@ -44,6 +44,7 @@ use hotshot_types::{
     traits::{
         block_contents::{BlockHeader, BlockPayload},
         node_implementation::NodeType,
+        signature_key::SchemeId,
     },
     vote::HasViewNumber,
 };
@@ -65,7 +66,7 @@ use crate::{
 /// Deserialize a stake table from bytes, trying current and legacy formats.
 /// Returns (stake_tuple, needs_rewrite) where needs_rewrite=true means legacy format was used.
 fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
-    // Try current format (both keys as Option<KEY>, with slh_dsa_key).
+    // Try current format (both keys as Option<KEY>, with slh_dsa_key, and the scheme).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
     }
@@ -83,7 +84,10 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_slh_dsa.1, pre_slh_dsa.2), true));
+        return Ok((
+            (migrated, pre_slh_dsa.1, pre_slh_dsa.2, SchemeId::Bls),
+            true,
+        ));
     }
 
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
@@ -99,7 +103,10 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_schnorr.1, pre_schnorr.2), true));
+        return Ok((
+            (migrated, pre_schnorr.1, pre_schnorr.2, SchemeId::Bls),
+            true,
+        ));
     }
 
     // Pre-Option: both keys raw, x25519/p2p fields present.
@@ -115,7 +122,7 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
                 Ok((addr, authenticated))
             })
             .collect::<anyhow::Result<_>>()?;
-        return Ok(((migrated, pre_option.1, pre_option.2), true));
+        return Ok(((migrated, pre_option.1, pre_option.2, SchemeId::Bls), true));
     }
 
     // Pre-x25519: RegisteredValidator without x25519_key/p2p_addr.
@@ -135,7 +142,7 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
             )
         })
         .collect();
-    Ok(((migrated, legacy.1, legacy.2), true))
+    Ok(((migrated, legacy.1, legacy.2, SchemeId::Bls), true))
 }
 
 /// Options for file system backed persistence.
@@ -1706,7 +1713,7 @@ impl MembershipPersistence for Persistence {
                     file_path.display()
                 )
             })?;
-            validator_sets.push((epoch, (stake.0, stake.1), stake.2));
+            validator_sets.push((epoch, (stake.0, stake.1), stake.2, stake.3));
         }
 
         Ok(Some(validator_sets))
@@ -1718,6 +1725,7 @@ impl MembershipPersistence for Persistence {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         let mut inner = self.inner.write().await;
         let dir_path = &inner.stake_table_dir_path();
@@ -1731,9 +1739,12 @@ impl MembershipPersistence for Persistence {
             if block_reward.is_some() && stake_table_hash.is_some() || !file_path.is_file() {
                 (block_reward, stake_table_hash)
             } else {
-                let (_, stored_reward, stored_hash) = fs::read(&file_path)
+                let (stored_reward, stored_hash) = fs::read(&file_path)
                     .map_err(anyhow::Error::from)
-                    .and_then(|bytes| Ok(deserialize_stake_table(&bytes)?.0))
+                    .and_then(|bytes| {
+                        let (stored, _) = deserialize_stake_table(&bytes)?;
+                        Ok((stored.1, stored.2))
+                    })
                     .inspect_err(|err| tracing::warn!(%epoch, "unreadable stake file: {err:#}"))
                     .unwrap_or_default();
                 (
@@ -1749,7 +1760,7 @@ impl MembershipPersistence for Persistence {
                 Ok(true)
             },
             |mut file| {
-                let data: StakeTuple = (stake, block_reward, stake_table_hash);
+                let data: StakeTuple = (stake, block_reward, stake_table_hash, scheme);
                 let bytes =
                     bincode::serialize(&data).context("serializing combined stake table")?;
                 file.write_all(&bytes)?;
@@ -2576,9 +2587,12 @@ mod test {
         let mut stake = indexmap::IndexMap::new();
         stake.insert(validator.account, validator);
         let epoch = EpochNumber::new(5);
-        storage.store_stake(epoch, stake, None, None).await.unwrap();
+        storage
+            .store_stake(epoch, stake, None, None, SchemeId::Bls)
+            .await
+            .unwrap();
 
-        let (loaded, reward, hash) = storage.load_stake(epoch).await.unwrap().unwrap();
+        let (loaded, reward, hash, _) = storage.load_stake(epoch).await.unwrap().unwrap();
         assert_eq!((loaded.len(), reward, hash), (1, None, None));
     }
 
@@ -2603,7 +2617,7 @@ mod test {
         let mut current_map = IndexMap::new();
         current_map.insert(current_addr, current_v);
         storage
-            .store_stake(EpochNumber::new(6), current_map, None, None)
+            .store_stake(EpochNumber::new(6), current_map, None, None, SchemeId::Bls)
             .await
             .unwrap();
 
@@ -2611,7 +2625,7 @@ mod test {
         assert_eq!(latest.len(), 2);
         let by_epoch: std::collections::HashMap<_, _> = latest
             .into_iter()
-            .map(|(e, (map, _), _)| (e, map))
+            .map(|(e, (map, _), ..)| (e, map))
             .collect();
         assert!(
             by_epoch
@@ -2678,12 +2692,123 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(loaded, (expected.clone(), reward, hash));
+        assert_eq!(loaded, (expected.clone(), reward, hash, SchemeId::Bls));
 
         let latest = storage.load_latest_stake(10).await.unwrap().unwrap();
         assert_eq!(
             latest,
-            vec![(EpochNumber::new(3), (expected, reward), hash)]
+            vec![(EpochNumber::new(3), (expected, reward), hash, SchemeId::Bls)]
+        );
+    }
+
+    /// A stake file stored before stake tables had a scheme and one stored with the SLH-DSA
+    /// scheme load side by side, each with its own scheme.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_files_with_and_without_scheme() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let old = authenticated_map(slh_dsa_test_validators());
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(22_000)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        write_stake_file_without_scheme(&storage, 3, &old, reward, hash).await;
+        storage
+            .store_stake(
+                EpochNumber::new(4),
+                stake.clone(),
+                reward,
+                hash,
+                SchemeId::SlhDsa,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage.load_stake(EpochNumber::new(4)).await.unwrap(),
+            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+        );
+        assert_eq!(
+            storage.load_stake(EpochNumber::new(3)).await.unwrap(),
+            Some((old.clone(), reward, hash, SchemeId::Bls))
+        );
+        assert_eq!(
+            storage.load_latest_stake(10).await.unwrap().unwrap(),
+            vec![
+                (EpochNumber::new(4), (stake, reward), hash, SchemeId::SlhDsa),
+                (EpochNumber::new(3), (old, reward), hash, SchemeId::Bls),
+            ]
+        );
+    }
+
+    /// A write without a reward or hash over a stake file stored before stake tables had a
+    /// scheme keeps the file's reward and hash, and stores the scheme it is given.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_stake_over_file_without_scheme_keeps_reward_and_hash() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let old = authenticated_map(slh_dsa_test_validators());
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(23_000)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        write_stake_file_without_scheme(&storage, 3, &old, reward, hash).await;
+
+        storage
+            .store_stake(
+                EpochNumber::new(3),
+                stake.clone(),
+                None,
+                None,
+                SchemeId::SlhDsa,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.load_stake(EpochNumber::new(3)).await.unwrap(),
+            Some((stake, reward, hash, SchemeId::SlhDsa))
+        );
+    }
+
+    /// A stake file whose scheme this binary does not know fails to load, under any scheme.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_file_with_an_unknown_scheme_fails() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = Some(RewardAmount(alloy::primitives::U256::from(24_000)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        storage
+            .store_stake(EpochNumber::new(5), stake, reward, hash, SchemeId::SlhDsa)
+            .await
+            .unwrap();
+
+        let path = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("5.txt");
+        let mut bytes = fs::read(&path).unwrap();
+        let scheme_start = bytes.len() - 4;
+        assert_eq!(
+            bytes[scheme_start..],
+            bincode::serialize(&SchemeId::SlhDsa).unwrap()
+        );
+        bytes[scheme_start..].copy_from_slice(&7u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = storage
+            .load_stake(EpochNumber::new(5))
+            .await
+            .map(|stake| stake.map(|(.., scheme)| scheme));
+        assert!(
+            loaded.is_err(),
+            "a stake file with an unknown scheme loaded: {loaded:?}"
         );
     }
 
@@ -2734,9 +2859,44 @@ mod test {
                 .unwrap();
             assert_eq!(
                 loaded,
-                (authenticated_map([validator.clone()]), reward, hash),
+                (
+                    authenticated_map([validator.clone()]),
+                    reward,
+                    hash,
+                    SchemeId::Bls
+                ),
                 "reward {reward:?}, hash {hash:?}"
             );
         }
+    }
+
+    /// Writes `stake` for `epoch` as a release from before the SLH-DSA key stored it: the
+    /// validators without `slh_dsa_key`, the reward and the hash, and no scheme.
+    async fn write_stake_file_without_scheme(
+        storage: &Persistence,
+        epoch: u64,
+        stake: &AuthenticatedValidatorMap,
+        reward: Option<RewardAmount>,
+        hash: Option<StakeTableHash>,
+    ) {
+        let stored: (
+            indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
+            Option<RewardAmount>,
+            Option<StakeTableHash>,
+        ) = (
+            stake
+                .values()
+                .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(&**v)))
+                .collect(),
+            reward,
+            hash,
+        );
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join(format!("{epoch}.txt")),
+            bincode::serialize(&stored).unwrap(),
+        )
+        .unwrap();
     }
 }
