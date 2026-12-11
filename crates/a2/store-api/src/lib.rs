@@ -15,12 +15,13 @@
 //! epoch and the service records the validators signed.
 //!
 //! The proto in `proto/espresso/store/v1/` also declares what the store does not serve yet:
-//! leases and clearing the stake tables. Those come with their callers, and a store service
-//! answers them as unimplemented until then.
+//! clearing the stake tables. That comes with its callers, and a store service answers it as
+//! unimplemented until then.
 
 use std::{
     fmt,
     ops::{Range, RangeInclusive},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -257,4 +258,12 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     ///
     /// It is an error if it is older than the progress stored.
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()>;
+
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now.
+    ///
+    /// Leases tell the processes sharing the store which of them does a piece of work. A holder
+    /// holds the lease unless another holder holds it and its time has not run out; the store
+    /// measures the time by its own clock. Taking a lease changes nothing readers see.
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
 }

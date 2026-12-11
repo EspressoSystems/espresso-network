@@ -271,4 +271,8 @@ impl Store for LocalStore {
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()> {
         self.membership.save_drb_input(input).await
     }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        self.chain.lease(name, holder, ttl).await
+    }
 }

@@ -428,4 +428,13 @@ impl Store for RemoteStore {
         self.client().save_drb_input(request).await?;
         Ok(())
     }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        let request = proto::LeaseRequest {
+            name: name.to_string(),
+            holder: holder.to_string(),
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+        };
+        Ok(self.client().lease(request).await?.into_inner().held)
+    }
 }

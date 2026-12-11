@@ -36,7 +36,7 @@ use hotshot_types::{
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
     traits::{EncodeBytes, signature_key::SignatureKey},
     utils::root_block_in_epoch,
-    vid::avidm_gf2::{AvidmGf2Param, AvidmGf2Scheme},
+    vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
 };
 use membership::MembershipStore;
 use object_store::{GetOptions, ObjectStore, memory::InMemory, path::Path as ObjectPath};
@@ -800,16 +800,16 @@ fn several_namespaces() -> Vec<Transaction> {
 }
 
 /// A block, its payload, and its VID common data.
-struct Block {
-    item: Item,
+pub(crate) struct Block {
+    pub(crate) item: Item,
     payload: Payload,
-    bytes: Bytes,
-    common: VidCommon,
+    pub(crate) bytes: Bytes,
+    pub(crate) common: VidCommon,
 }
 
 impl Block {
     /// The block at `height` with timestamp `timestamp` in seconds, holding `transactions`.
-    async fn new(height: u64, timestamp: u64, transactions: &[Transaction]) -> Self {
+    pub(crate) async fn new(height: u64, timestamp: u64, transactions: &[Transaction]) -> Self {
         let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
         let state = ValidatedState {
             chain_config: instance.chain_config.into(),
@@ -823,7 +823,7 @@ impl Block {
             Payload::from_transactions_sync(transactions, chain_config).unwrap();
         let bytes = Bytes::from(payload.encode().to_vec());
         let ranges = parse_ns_table(bytes.len(), &ns_table.encode());
-        let param = AvidmGf2Param::new(5, 10).unwrap();
+        let param = init_avidm_gf2_param(10).unwrap();
         let (commit, common) = AvidmGf2Scheme::commit(&param, &bytes, ranges).unwrap();
         let mut proposal = Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION).await;
         let header = proposal.block_header_mut();
@@ -840,7 +840,7 @@ impl Block {
     }
 
     /// Saves the block, its VID common data and its payload.
-    async fn save(&self, store: &LocalStore) {
+    pub(crate) async fn save(&self, store: &LocalStore) {
         let parts = Parts {
             vid_common: Some(self.common.clone()),
             ..Default::default()
@@ -859,7 +859,7 @@ impl Block {
 }
 
 /// Serves the API over `store` over HTTP, returning its base URL.
-async fn http_api(store: &LocalStore) -> String {
+pub(crate) async fn http_api(store: &LocalStore) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(api(store).serve(listener));

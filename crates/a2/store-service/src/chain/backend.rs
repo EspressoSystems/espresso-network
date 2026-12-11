@@ -4,7 +4,7 @@
 
 use std::{
     ops::{Range, RangeInclusive},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -37,6 +37,13 @@ pub(crate) trait Backend: Send + Sync + 'static {
     ///
     /// Writes by any writer count.
     fn changes(&self) -> watch::Receiver<u64>;
+
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now.
+    ///
+    /// It does unless another holder holds the lease and its time has not run out. Leases are
+    /// not part of the chain, so taking one announces no change.
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
 
     /// The item of `height` and those of `parts` it has, read together.
     ///

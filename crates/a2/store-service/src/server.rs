@@ -453,8 +453,15 @@ impl proto::store_server::Store for Service {
         Err(not_served("ClearStakeTables"))
     }
 
-    async fn lease(&self, _: Request<proto::LeaseRequest>) -> Answer<proto::LeaseResponse> {
-        Err(not_served("Lease"))
+    async fn lease(&self, request: Request<proto::LeaseRequest>) -> Answer<proto::LeaseResponse> {
+        let request = request.into_inner();
+        let ttl = Duration::from_millis(request.ttl_ms);
+        let held = self
+            .store
+            .lease(&request.name, &request.holder, ttl)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::LeaseResponse { held }))
     }
 }
 

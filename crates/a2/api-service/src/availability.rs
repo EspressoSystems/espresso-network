@@ -24,6 +24,7 @@ use tonic::{Request, Response, Status};
 use crate::{
     ApiService,
     reader::{Reader, Wait},
+    repair::certs::Busy,
     request::{BlockKey, block_key, namespace, parse, range, required},
 };
 
@@ -94,15 +95,22 @@ impl ApiService {
     /// block.
     async fn state_cert(&self, epoch: u64) -> Result<StateCertQueryDataV2<SeqTypes>, Status> {
         let root = root_block_in_epoch(epoch, self.epoch_height);
-        let cert = self
-            .reader
-            .store()
-            .state_cert(BlockNumber::new(root))
-            .await
-            .map_err(to_status)?;
+        let cert = match &self.certs {
+            Some(certs) => certs.state_cert(root).await,
+            None => self.reader.store().state_cert(BlockNumber::new(root)).await,
+        };
+        let cert = cert.map_err(cert_status)?;
         let cert = cert
             .ok_or_else(|| Status::not_found(format!("no state certificate of epoch {epoch}")))?;
         Ok(StateCertQueryDataV2(cert))
+    }
+}
+
+/// The status of a failed read of a certificate: unavailable if too many reads ask peers.
+fn cert_status(err: anyhow::Error) -> Status {
+    match err.downcast_ref::<Busy>() {
+        Some(busy) => Status::unavailable(busy.to_string()),
+        None => to_status(err),
     }
 }
 
@@ -250,12 +258,11 @@ impl AvailabilityService for ApiService {
     ) -> Result<Response<proto::Cert2Response>, Status> {
         let height = required(request.into_inner().height, "height")?;
         self.reader.item(height, Wait::Briefly).await?;
-        let cert2 = self
-            .reader
-            .store()
-            .cert2(BlockNumber::new(height))
-            .await
-            .map_err(to_status)?;
+        let cert2 = match &self.certs {
+            Some(certs) => certs.cert2(height).await,
+            None => self.reader.store().cert2(BlockNumber::new(height)).await,
+        };
+        let cert2 = cert2.map_err(cert_status)?;
         let cert2 = cert2.ok_or_else(|| {
             Status::not_found(format!("no cert2 decided height {height} directly"))
         })?;

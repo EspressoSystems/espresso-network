@@ -44,6 +44,7 @@ where
     an_index_counts_once_its_item_comes(&fresh().await).await;
     a_refused_index_counts_apart(&fresh().await).await;
     a_write_with_a_bad_index_writes_nothing(&fresh().await).await;
+    a_lease_has_one_holder_until_it_runs_out(&fresh().await).await;
 }
 
 /// The row of `height`, with payload `payload`, from time `height`.
@@ -513,4 +514,22 @@ pub(crate) fn index(transactions: &[u8], namespaces: &[(u64, u64, u64)]) -> (Par
 
 fn bytes(s: &str) -> Bytes {
     Bytes::from(s.to_string())
+}
+
+/// A lease is held by one holder, who may renew it, until its time runs out; leases of other
+/// names are apart, and taking one announces no change.
+async fn a_lease_has_one_holder_until_it_runs_out(backend: &impl Backend) {
+    let changes = backend.changes();
+    let short = Duration::from_millis(300);
+    assert!(backend.lease("a", "one", short).await.unwrap());
+    assert!(!backend.lease("a", "two", short).await.unwrap());
+    assert!(backend.lease("b", "two", short).await.unwrap());
+    assert!(backend.lease("a", "one", short).await.unwrap());
+    tokio::time::sleep(short * 2).await;
+    assert!(
+        backend.lease("a", "two", short).await.unwrap(),
+        "the time ran out"
+    );
+    assert!(!backend.lease("a", "one", short).await.unwrap());
+    assert!(!changes.has_changed().unwrap());
 }

@@ -24,17 +24,32 @@ use hotshot_types::{
 use serde_json::json;
 use store_api::Store;
 
+use crate::repair::{Certs, certs::Busy};
+
 /// What the v1 paths answer from.
 pub struct Compat {
     store: Arc<dyn Store>,
 
     /// The chain's configuration from its genesis file: its epochs and genesis stake table.
     config: NetworkConfig<SeqTypes>,
+
+    /// The certificates the store lacks, from peers, if the API asks them.
+    certs: Option<Arc<Certs>>,
 }
 
 impl Compat {
     pub fn new(store: Arc<dyn Store>, config: NetworkConfig<SeqTypes>) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            certs: None,
+        }
+    }
+
+    /// Reads the certificates the store lacks from `certs`.
+    pub fn with_certs(mut self, certs: Arc<Certs>) -> Self {
+        self.certs = Some(certs);
+        self
     }
 
     /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API
@@ -81,14 +96,21 @@ async fn hotshot_config(State(compat): State<Arc<Compat>>) -> Response {
 
 async fn state_cert(State(compat): State<Arc<Compat>>, Path(epoch): Path<u64>) -> Response {
     let root = root_block_in_epoch(epoch, compat.config.config.epoch_height);
-    match compat.store.state_cert(BlockNumber::new(root)).await {
+    let cert = match &compat.certs {
+        Some(certs) => certs.state_cert(root).await,
+        None => compat.store.state_cert(BlockNumber::new(root)).await,
+    };
+    match cert {
         Ok(Some(cert)) => Json(StateCertQueryDataV2::<SeqTypes>(cert)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             format!("no state certificate of epoch {epoch}"),
         )
             .into_response(),
-        Err(err) => internal(err),
+        Err(err) => match err.downcast_ref::<Busy>() {
+            Some(busy) => (StatusCode::SERVICE_UNAVAILABLE, busy.to_string()).into_response(),
+            None => internal(err),
+        },
     }
 }
 

@@ -8,7 +8,10 @@
 //! For items and for each part, the store keeps a height below which nothing is missing, so that a
 //! search for what is missing starts there. The search advances it first.
 
-use std::ops::{Range, RangeInclusive};
+use std::{
+    ops::{Range, RangeInclusive},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -28,10 +31,19 @@ use super::{
 const MIGRATIONS_TABLE: &str = "chain_migrations";
 
 /// The migrations of the tables, in order.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "V1__init",
-    include_str!("../../migrations/sqlite/chain/V1__init.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "V1__init",
+        include_str!("../../migrations/sqlite/chain/V1__init.sql"),
+    ),
+    (
+        "V2__leases",
+        include_str!("../../migrations/sqlite/chain/V2__leases.sql"),
+    ),
+];
+
+/// The current time in milliseconds since the Unix epoch, in SQL.
+const NOW_MS: &str = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
 
 /// How many rows one statement inserts.
 ///
@@ -231,6 +243,29 @@ impl Backend for Sqlite {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        // Leases whose time ran out long ago go, so that leases on passing work do not pile up.
+        let mut tx = locked(&self.pool).await?;
+        sqlx::query(&format!(
+            "DELETE FROM chain_leases WHERE expires < {NOW_MS} - 3600000"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        let held: Option<String> = sqlx::query_scalar(&format!(
+            "INSERT INTO chain_leases (name, holder, expires) VALUES ($1, $2, {NOW_MS} + $3)
+             ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
+              WHERE chain_leases.holder = excluded.holder OR chain_leases.expires < {NOW_MS}
+             RETURNING holder"
+        ))
+        .bind(name)
+        .bind(holder)
+        .bind(clamped(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held.is_some())
     }
 
     async fn read(

@@ -9,7 +9,9 @@
 //!
 //! Besides the v2 services of `espresso-api`, it serves the chain service of `chain-api` over gRPC,
 //! which other API services fill the gaps of their stores from, and, if given a [`Compat`], the v1
-//! paths the state relay server and the light client prover read.
+//! paths the state relay server and the light client prover read. A [`Repair`] fills the gaps of
+//! its own store from them, and with [`Certs`] a read of a certificate the store lacks asks them
+//! for it.
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ mod node;
 mod payload;
 mod payload_route;
 mod reader;
+pub mod repair;
 mod request;
 mod server;
 mod status;
@@ -38,6 +41,7 @@ mod submit;
 
 pub use compat::Compat;
 use reader::{Follower, Reader};
+pub use repair::{Certs, Repair};
 
 /// The services of the API, over one store and one consensus node.
 pub struct ApiService {
@@ -54,6 +58,9 @@ pub struct ApiService {
 
     /// The v1 paths, if served.
     compat: Option<Arc<Compat>>,
+
+    /// The certificates the store lacks, from peers, if the API asks them.
+    certs: Option<Arc<Certs>>,
 }
 
 impl ApiService {
@@ -67,7 +74,14 @@ impl ApiService {
             epoch_height,
             consensus: submit::client(consensus)?,
             compat: None,
+            certs: None,
         })
+    }
+
+    /// Reads the certificates the store lacks from `certs`.
+    pub fn with_certs(mut self, certs: Arc<Certs>) -> Self {
+        self.certs = Some(certs);
+        self
     }
 
     /// Also serves the v1 paths of `compat`.

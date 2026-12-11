@@ -21,17 +21,21 @@ futures                     = { workspace = true }
 hotshot-query-service-types = { workspace = true }
 hotshot-types               = { workspace = true }
 http-wire                   = { workspace = true, features = ["server"] }
+jf-advz                     = { workspace = true }
+light-client                = { workspace = true }
+rand                        = { workspace = true }
 reqwest                     = { workspace = true, features = ["stream"] }
 serde_json                  = { workspace = true }
 store-api                   = { workspace = true }
 tokio                       = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tonic                       = { workspace = true }
+tonic                       = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 tonic-reflection            = { workspace = true }
 tonic-rest                  = { workspace = true }
 tower                       = { workspace = true, features = ["util"] }
 tracing                     = { workspace = true }
 tracing-subscriber          = { workspace = true, features = ["env-filter", "json"] }
 url                         = { workspace = true }
+versions                    = { workspace = true }
 
 [dev-dependencies]
 alloy                      = { workspace = true }
@@ -39,12 +43,13 @@ blake3                     = { workspace = true }
 consensus-store            = { workspace = true, features = ["testing"] }
 espresso-contract-deployer = { workspace = true }
 espresso-types             = { workspace = true, features = ["testing"] }
+hotshot-contract-adapter   = { workspace = true }
 http-client                = { workspace = true }
 membership                 = { workspace = true }
 object_store               = { workspace = true }
 store-service              = { workspace = true }
+tokio                      = { workspace = true, features = ["test-util"] }
 vbs                        = { workspace = true }
-versions                   = { workspace = true }
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use api_service::{ApiService, Compat, Store};
+use api_service::{ApiService, Compat, Repair, Store};
 use clap::Parser;
 use espresso_genesis::{Genesis, GenesisSource};
 use store_api::RemoteStore;
@@ -30,6 +30,19 @@ struct Options {
     /// table.
     #[arg(long, env = "ESPRESSO_API_SERVICE_GENESIS_FILE")]
     genesis_file: GenesisSource,
+
+    /// Do not fill what the store lacks from other API services.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_NO_REPAIR")]
+    no_repair: bool,
+
+    /// API services to repair the store from until the store has the service records of the
+    /// current epoch, and to learn the records from, as comma-separated URLs.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_BOOTSTRAP", value_delimiter = ',')]
+    bootstrap: Vec<Url>,
+
+    /// The URL other services reach this deployment's API services at, which repair never asks.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_PUBLIC_URL")]
+    public_url: Option<Url>,
 }
 
 #[tokio::main]
@@ -46,11 +59,33 @@ async fn main() -> anyhow::Result<()> {
         .context("loading the genesis file")?;
     let config = genesis.unstaked_network_config()?;
     let epoch_height = config.config.epoch_height;
-    let api = ApiService::new(store.clone(), &options.consensus_api, epoch_height)?
-        .with_compat(Compat::new(store, config));
-    match api.serve(listener).await {
-        Ok(()) => Err(anyhow!("the server stopped")),
-        Err(err) => Err(err.context("serving the API")),
+    let repair = (!options.no_repair).then(|| {
+        let repair = Repair {
+            bootstrap: options.bootstrap,
+            public_url: options.public_url,
+            epoch_height,
+        };
+        repair.start(store.clone())
+    });
+    let mut api = ApiService::new(store.clone(), &options.consensus_api, epoch_height)?;
+    let mut compat = Compat::new(store.clone(), config);
+    if let Some(repair) = &repair {
+        api = api.with_certs(repair.certs());
+        compat = compat.with_certs(repair.certs());
+    }
+    let api = api.with_compat(compat);
+    let repairing = async {
+        match repair {
+            None => std::future::pending().await,
+            Some(repair) => repair.run().await,
+        }
+    };
+    tokio::select! {
+        served = api.serve(listener) => match served {
+            Ok(()) => Err(anyhow!("the server stopped")),
+            Err(err) => Err(err.context("serving the API")),
+        },
+        never = repairing => match never {},
     }
 }
 
