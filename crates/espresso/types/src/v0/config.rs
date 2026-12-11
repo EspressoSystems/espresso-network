@@ -290,9 +290,9 @@ impl PublicNetworkConfig {
                 key == my_own_validator_config.public_key || Some(key) == slh_dsa_key
             })
             .unwrap_or_else(|| {
-                tracing::warn!(
+                tracing::info!(
                     bls_key = %my_own_validator_config.public_key,
-                    "none of this node's keys is in the config's stake table, using node index 0"
+                    "this node is not in the config's start-up stake table, so its node index is 0"
                 );
                 0
             }) as u64;
