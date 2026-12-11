@@ -114,8 +114,11 @@ fn unchecked_schnorr_key() -> EdOnBN254Point {
 }
 
 /// Writes an OpenSSL config that activates only the `null` provider, and returns its path.
+///
+/// It goes to the system temp directory: CI runs the tests from a nextest archive on another
+/// machine, where the build-time `CARGO_TARGET_TMPDIR` does not exist.
 fn null_provider_config() -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let path = std::env::temp_dir().join(format!(
         "openssl_failure_is_unavailable_not_an_invalid_proof-{}.cnf",
         std::process::id()
     ));
