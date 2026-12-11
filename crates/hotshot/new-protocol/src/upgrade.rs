@@ -91,6 +91,8 @@ impl<T: NodeType> UpgradeProtocol<T> {
             && let Err(err) = self.signer.check_dual_key(epoch)
         {
             warn!(%view, %err, "not proposing the upgrade: its votes need both keys");
+            // The keys do not change within an epoch, so a later call for the view fails too.
+            self.proposed_views.insert(view);
             return None;
         }
         let signature = match self.signer.sign(Some(epoch), data.commit().as_ref()) {
