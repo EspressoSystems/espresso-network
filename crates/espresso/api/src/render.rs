@@ -330,6 +330,9 @@ impl From<NodePublicKeys> for proto::NodeKeysResponse {
             }),
             x25519_key: keys.x25519_key.as_ref().map(ToString::to_string),
             p2p_addr: keys.p2p_addr.as_ref().map(ToString::to_string),
+            slh_dsa_key: keys.slh_dsa_key.map(|key| proto::SlhDsaPublicKey {
+                key: key.to_string(),
+            }),
         }
     }
 }

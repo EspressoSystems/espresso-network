@@ -6,18 +6,22 @@
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use espresso_types::PubKey;
-use hotshot_types::{addr::NetAddr, light_client::StateVerKey, x25519};
+use hotshot_types::{addr::NetAddr, light_client::StateVerKey, slh_dsa::SlhDsaPubKey, x25519};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePublicKeys {
     pub eth_account: Option<Address>,
+    /// The node's BLS key, also in epochs that sign with SLH-DSA.
     pub consensus_key: PubKey,
     pub state_ver_key: StateVerKey,
     #[serde(with = "x25519_tagged")]
     pub x25519_key: Option<x25519::PublicKey>,
     /// Cliquenet address peers dial: the configured advertise address, `None` when there is none.
     pub p2p_addr: Option<NetAddr>,
+    /// The node's SLH-DSA key, which names it in epochs that sign with SLH-DSA. `None` when the
+    /// node has loaded no SLH-DSA secret.
+    pub slh_dsa_key: Option<SlhDsaPubKey>,
 }
 
 mod x25519_tagged {
