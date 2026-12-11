@@ -730,7 +730,7 @@ async fn evidence_of_another_epoch_than_the_proposal_is_rejected_before_lookup()
     let committee = membership
         .membership_for_epoch(view.epoch_number)
         .expect("the proposal's committee");
-    let later = view.epoch_number + 5;
+    let later = view.epoch_number + 1000;
     let earlier = EpochNumber::new(view.epoch_number.saturating_sub(1));
     for tc_epoch in [later, earlier] {
         let evidence = TimeoutEvidence::V3(build_timeout_cert3_with_lock(

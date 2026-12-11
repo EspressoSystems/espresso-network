@@ -40,7 +40,9 @@ const SEED: [u8; 32] = [7; 32];
 const STAKES: [u64; 4] = [300, 100, 400, 200];
 /// The indices of the quorum validators in the DA committee, in DA order.
 const DA_INDICES: [usize; 2] = [3, 1];
-/// Stake that all four quorum validators meet together (they hold 1000).
+/// A threshold the quorum's 1000 stake meets. The certificate tests collect all
+/// four signatures: thresholds and certificates of the wrong form are tested in
+/// hotshot-types.
 const THRESHOLD: u64 = 700;
 const EPOCH_HEIGHT: u64 = 10;
 const FIRST_EPOCH: EpochNumber = EpochNumber::new(3);
@@ -393,14 +395,11 @@ fn signer_id_without_epoch_is_the_bls_key() {
     }
 }
 
-/// A signer's key for an epoch is of the form of that epoch's stake table, and
-/// BLS for an epoch whose stake table is not in memory.
+/// A signer's key for an epoch is of the form of that epoch's stake table.
 #[test]
 fn signer_id_follows_the_form_of_the_epochs_stake_table() {
     let (quorum, da) = members();
     let coordinator = coordinator(registered_membership(&quorum, &da, SWITCH_EPOCH));
-    let unknown = LAST_EPOCH + 3;
-    assert!(coordinator.membership().snapshot(unknown).is_none());
 
     for (index, validator) in quorum.iter().enumerate() {
         let signer = Signer::new(validator.private_key.clone(), coordinator.clone());
@@ -411,11 +410,6 @@ fn signer_id_follows_the_form_of_the_epochs_stake_table() {
                 "validator {index}, epoch {epoch}"
             );
         }
-        assert_eq!(
-            *signer.id(Some(unknown)),
-            form_key(validator, SchemeId::Bls),
-            "validator {index}, epoch {unknown} not in memory"
-        );
     }
 }
 

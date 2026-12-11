@@ -18,7 +18,6 @@ tracing = { workspace = true }
 versions = { workspace = true }
 
 [dev-dependencies]
-rand = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

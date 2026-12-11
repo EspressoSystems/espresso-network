@@ -230,7 +230,7 @@ fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> 
 }
 
 fn not_bls(what: &str) -> SignatureError {
-    SignatureError::ParameterError(format!("a BLS key cannot verify {what}"))
+    SignatureError::ParameterError(format!("a BLS key cannot use {what}"))
 }
 
 // Currently implement builder signature key for BLS
@@ -380,7 +380,7 @@ mod tests {
     use bitvec::prelude::*;
     use jf_signature::bls_over_bn254::{BLSOverBN254CurveSignatureScheme, KeyPair};
 
-    use super::{BLSPubKey, ConsensusPrivKey};
+    use super::{BLSPubKey, ConsensusPrivKey, ConsensusSignature};
     use crate::{
         qc::BitVectorQc,
         stake_table::StakeTableEntry,
@@ -482,6 +482,23 @@ mod tests {
 
         let no_threshold = BLSPubKey::public_parameter(&entries, U256::ZERO);
         assert!(BLSPubKey::assemble(&no_threshold, &one_signer).is_ok());
+    }
+
+    /// No signers meet a zero threshold, and are still not a certificate.
+    #[test]
+    fn test_a_certificate_without_signers_is_rejected() {
+        let (keys, entries) = committee_of_three();
+        let no_threshold = BLSPubKey::public_parameter(&entries, U256::ZERO);
+
+        assert!(BLSPubKey::assemble(&no_threshold, &BTreeMap::new()).is_err());
+
+        let ConsensusSignature::Bls(signature) =
+            BLSPubKey::sign(&keys[0], &MSG, SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
+        let empty = (signature, bitvec![0; entries.len()]).into();
+        assert!(BLSPubKey::check(&no_threshold, &MSG, &empty).is_err());
     }
 
     /// A certificate has one signer bit for each entry of its stake table. Its signers hold the

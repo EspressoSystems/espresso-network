@@ -3861,14 +3861,18 @@ dependencies = [
 name = "espresso-fuzz"
 version = "0.0.0"
 dependencies = [
+ "alloy",
  "anyhow",
  "arbitrary",
+ "ark-serialize 0.5.0",
  "bincode",
+ "committable",
  "espresso-types",
  "futures",
  "hotshot-query-service-types",
  "hotshot-types",
  "jf-advz",
+ "jf-merkle-tree-compat",
  "libfuzzer-sys",
  "light-client",
  "serde",
@@ -3888,7 +3892,6 @@ dependencies = [
  "derivative",
  "dotenvy",
  "hotshot-types",
- "rand 0.8.6",
  "tagged-base64",
  "tempfile",
  "tracing",
@@ -8654,9 +8657,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.0",
  "errno",
@@ -9049,9 +9052,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -10202,9 +10205,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.3"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",

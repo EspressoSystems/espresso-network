@@ -2,10 +2,11 @@
 //! epoch's stake table, against its public API.
 //!
 //! The signer reads that stake table from memory only. For an epoch whose
-//! stake table is not in memory it fails with `SignError::NoStakeTable` and
-//! starts no catchup. A message of no epoch signs with the scheme of the
-//! genesis stake table. The stake tables here hold BLS keys, so every
-//! signature is the BLS signature, and every id is the BLS key.
+//! stake table is not in memory it signs with BLS, as every key is BLS until a
+//! stake table can hold another scheme, and starts no catchup. A message of no
+//! epoch signs with the scheme of the genesis stake table. The stake tables
+//! here hold BLS keys, so every signature is the BLS signature, and every id is
+//! the BLS key.
 
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
@@ -26,7 +27,7 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::{EpochMembershipCoordinator, ResidentEpochReadiness},
     signature_key::{BLSPubKey, SchnorrPubKey},
-    signer::{SignError, Signer},
+    signer::Signer,
     traits::{
         election::Membership,
         signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
@@ -131,22 +132,26 @@ async fn sign_for_an_epoch_with_an_empty_stake_table_uses_bls() {
     assert!(public_key.validate(&signature, DATA));
 }
 
-/// For an epoch whose stake table is not in memory, `sign` fails with
-/// `SignError::NoStakeTable` of that epoch.
+/// For an epoch whose stake table is not in memory, `sign` makes the BLS
+/// signature, and the id for that epoch checks it.
 #[tokio::test]
-async fn sign_for_an_epoch_not_in_memory_fails_with_that_epoch() {
+async fn sign_for_an_epoch_not_in_memory_signs_with_bls() {
     let memberships = memberships().await;
-    let signer = Signer::new(key_pair(3).1, memberships.coordinator.clone());
+    let private_key = key_pair(3).1;
+    let signer = Signer::new(private_key.clone(), memberships.coordinator.clone());
 
     for epoch in MISSING_EPOCHS.map(EpochNumber::new) {
         for data in [DATA, &[][..]] {
-            let err = signer
-                .sign(Some(epoch), data)
-                .expect_err("no stake table in memory");
+            let signature = signer.sign(Some(epoch), data).expect("the signer signs");
 
+            assert_eq!(
+                signature,
+                BLSPubKey::sign(&private_key, data, SchemeId::Bls).expect("the key signs"),
+                "epoch {epoch}, data {data:?}"
+            );
             assert!(
-                matches!(err, SignError::NoStakeTable(e) if e == epoch),
-                "epoch {epoch}, data {data:?}: {err:?}"
+                signer.id(Some(epoch)).validate(&signature, data),
+                "epoch {epoch}, data {data:?}"
             );
         }
     }
@@ -167,28 +172,27 @@ async fn sign_for_an_epoch_not_in_memory_starts_no_catchup() {
     }
 }
 
-/// For an epoch below the first epoch, `sign` fails with
-/// `SignError::NoStakeTable` of that epoch, and the epoch stays out of memory.
-/// Both for epoch 0 of a chain whose first epoch is 1, and for the epochs
-/// before a later first epoch.
+/// For an epoch below the first epoch, `sign` makes the BLS signature, and the
+/// epoch stays out of memory. Both for epoch 0 of a chain whose first epoch is
+/// 1, and for the epochs before a later first epoch.
 #[tokio::test]
-async fn sign_for_an_epoch_below_the_first_epoch_fails_with_that_epoch() {
+async fn sign_for_an_epoch_below_the_first_epoch_signs_with_bls() {
     let cases = [
         (EpochNumber::genesis(), vec![0]),
         (EpochNumber::new(5), vec![0, 1, 2, 3, 4]),
     ];
     for (first_epoch, below) in cases {
         let memberships = Memberships::new(new_membership(first_epoch));
-        let signer = Signer::new(key_pair(3).1, memberships.coordinator.clone());
+        let private_key = key_pair(3).1;
+        let signer = Signer::new(private_key.clone(), memberships.coordinator.clone());
 
         for epoch in below.into_iter().map(EpochNumber::new) {
-            let err = signer
-                .sign(Some(epoch), DATA)
-                .expect_err("no stake table below the first epoch");
+            let signature = signer.sign(Some(epoch), DATA).expect("the signer signs");
 
-            assert!(
-                matches!(err, SignError::NoStakeTable(e) if e == epoch),
-                "first epoch {first_epoch}, epoch {epoch}: {err:?}"
+            assert_eq!(
+                signature,
+                BLSPubKey::sign(&private_key, DATA, SchemeId::Bls).expect("the key signs"),
+                "first epoch {first_epoch}, epoch {epoch}"
             );
             memberships.assert_no_catchup(epoch).await;
         }
@@ -271,28 +275,6 @@ async fn sign_and_id_for_no_epoch_use_bls_when_the_genesis_stake_table_is_empty(
     }
 }
 
-/// The error of an epoch whose stake table is not in memory names the epoch,
-/// and it is a `std::error::Error` that can cross threads.
-#[tokio::test]
-async fn sign_error_names_the_epoch_without_a_stake_table() {
-    let memberships = memberships().await;
-    let signer = Signer::new(key_pair(3).1, memberships.coordinator.clone());
-
-    for epoch in MISSING_EPOCHS.map(EpochNumber::new) {
-        let err = signer
-            .sign(Some(epoch), DATA)
-            .expect_err("no stake table in memory");
-
-        let message = err.to_string();
-        assert!(
-            message.contains(&epoch.to_string()),
-            "epoch {epoch}: {message}"
-        );
-        let err: Box<dyn std::error::Error + Send + Sync + 'static> = Box::new(err);
-        assert_eq!(err.to_string(), message, "epoch {epoch}");
-    }
-}
-
 /// The id is the BLS key of the private key for no epoch and for every epoch,
 /// whether its stake table is in memory or not. Asking for it starts no
 /// catchup.
@@ -351,6 +333,32 @@ async fn id_verifies_what_sign_signs_for_the_same_epoch() {
                 "key {i}, epoch {epoch:?}: not valid over other data"
             );
         }
+    }
+}
+
+/// `scheme` reports the scheme of the stake table of an epoch in memory, and
+/// of the genesis stake table for no epoch, both BLS here. For an epoch whose
+/// stake table is not in memory it reports BLS and starts no catchup.
+#[tokio::test]
+async fn scheme_reads_memory_and_is_bls_for_an_epoch_not_in_memory() {
+    let memberships = memberships().await;
+    let signer = Signer::new(key_pair(3).1, memberships.coordinator.clone());
+
+    memberships.assert_genesis_keys_report(SchemeId::Bls);
+    assert_eq!(signer.scheme(None), SchemeId::Bls);
+    for epoch in epochs_in_memory() {
+        assert_eq!(
+            signer.scheme(Some(epoch)),
+            memberships.scheme_of(epoch),
+            "epoch {epoch}"
+        );
+    }
+    let missing = std::iter::once(0)
+        .chain(MISSING_EPOCHS)
+        .map(EpochNumber::new);
+    for epoch in missing {
+        assert_eq!(signer.scheme(Some(epoch)), SchemeId::Bls, "epoch {epoch}");
+        memberships.assert_no_catchup(epoch).await;
     }
 }
 
