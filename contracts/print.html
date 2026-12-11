@@ -39,10 +39,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7c21ac20.js";
+            window.path_to_searchindex_js = "searchindex-b5f45083.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-71d5839c.js"></script>
+        <script src="toc-e5c113c7.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -245,6 +245,7 @@ previous version, preserving storage layout and ensuring upgrade safety.</p>
 <li><a href="#staketable">StakeTable</a></li>
 <li><a href="#staketablev2">StakeTableV2</a></li>
 <li><a href="#staketablev3">StakeTableV3</a></li>
+<li><a href="#staketablev4">StakeTableV4</a></li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="contents-1"><a class="header" href="#contents-1">Contents</a></h1>
@@ -255,14 +256,14 @@ previous version, preserving storage layout and ensuring upgrade safety.</p>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="ilightclient"><a class="header" href="#ilightclient">ILightClient</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/interfaces/ILightClient.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/interfaces/ILightClient.sol">Git Source</a></p>
 <h2 id="functions"><a class="header" href="#functions">Functions</a></h2>
 <h3 id="blocksperepoch"><a class="header" href="#blocksperepoch">blocksPerEpoch</a></h3>
 <pre><code class="language-solidity">function blocksPerEpoch() external view returns (uint64);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="iplonkverifier"><a class="header" href="#iplonkverifier">IPlonkVerifier</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/interfaces/IPlonkVerifier.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/interfaces/IPlonkVerifier.sol">Git Source</a></p>
 <p><strong>Title:</strong>
 The structs and interfaces for a specific flavor of TurboPlonk verifier.</p>
 <h2 id="functions-1"><a class="header" href="#functions-1">Functions</a></h2>
@@ -384,7 +385,7 @@ The structs and interfaces for a specific flavor of TurboPlonk verifier.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="irewardclaim"><a class="header" href="#irewardclaim">IRewardClaim</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/interfaces/IRewardClaim.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/interfaces/IRewardClaim.sol">Git Source</a></p>
 <p>This interface contains the methods, events and errors for claiming Espresso staking
 rewards.</p>
 <p>This interface does not include administrative functionality of the RewardClaim
@@ -444,7 +445,7 @@ contract.</p>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="transcript"><a class="header" href="#transcript">Transcript</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/legacy/Transcript.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/legacy/Transcript.sol">Git Source</a></p>
 <h2 id="functions-3"><a class="header" href="#functions-3">Functions</a></h2>
 <h3 id="appendmessage"><a class="header" href="#appendmessage">appendMessage</a></h3>
 <pre><code class="language-solidity">function appendMessage(TranscriptData memory self, bytes memory message) internal pure;
@@ -517,7 +518,7 @@ contract.</p>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="blssig"><a class="header" href="#blssig">BLSSig</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/BLSSig.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/BLSSig.sol">Git Source</a></p>
 <p>test top
 This library implements the verification of the BLS signature scheme over the BN254 curve
 following
@@ -642,7 +643,7 @@ https://github.com/EspressoSystems/jellyfish/blob/e1e683c287f20160738e6e737295dd
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="erc1967proxy"><a class="header" href="#erc1967proxy">ERC1967Proxy</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/ERC1967Proxy.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/ERC1967Proxy.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Proxy</p>
 <p>This contract implements an upgradeable proxy. It is upgradeable because calls are delegated
@@ -676,7 +677,7 @@ the https://eth.wiki/json-rpc/API#eth_getstorageat[<code>eth_getStorageAt</code>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="edonbn254"><a class="header" href="#edonbn254">EdOnBN254</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/EdOnBn254.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/EdOnBn254.sol">Git Source</a></p>
 <p>Edward curve on BN254.
 This library only implements a serialization function that is consistent with
 Arkworks’ format. It does not support any group operations.</p>
@@ -706,28 +707,28 @@ Arkworks’ format. It does not support any group operations.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientstateupdatevk"><a class="header" href="#lightclientstateupdatevk">LightClientStateUpdateVK</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/LightClientStateUpdateVK.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/LightClientStateUpdateVK.sol">Git Source</a></p>
 <h2 id="functions-7"><a class="header" href="#functions-7">Functions</a></h2>
 <h3 id="getvk"><a class="header" href="#getvk">getVk</a></h3>
 <pre><code class="language-solidity">function getVk() internal pure returns (IPlonkVerifier.VerifyingKey memory vk);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientstateupdatevkv2"><a class="header" href="#lightclientstateupdatevkv2">LightClientStateUpdateVKV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/LightClientStateUpdateVKV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/LightClientStateUpdateVKV2.sol">Git Source</a></p>
 <h2 id="functions-8"><a class="header" href="#functions-8">Functions</a></h2>
 <h3 id="getvk-1"><a class="header" href="#getvk-1">getVk</a></h3>
 <pre><code class="language-solidity">function getVk() internal pure returns (IPlonkVerifier.VerifyingKey memory vk);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientstateupdatevkv3"><a class="header" href="#lightclientstateupdatevkv3">LightClientStateUpdateVKV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/LightClientStateUpdateVKV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/LightClientStateUpdateVKV3.sol">Git Source</a></p>
 <h2 id="functions-9"><a class="header" href="#functions-9">Functions</a></h2>
 <h3 id="getvk-2"><a class="header" href="#getvk-2">getVk</a></h3>
 <pre><code class="language-solidity">function getVk() internal pure returns (IPlonkVerifier.VerifyingKey memory vk);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="plonkverifier"><a class="header" href="#plonkverifier">PlonkVerifier</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PlonkVerifier.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PlonkVerifier.sol">Git Source</a></p>
 <p>The TurboPlonk formula is:
 qo * wo = pub_input + q_c +
 q_mul0 * w0 * w1 + q_mul1 * w2 * w3 +
@@ -926,7 +927,7 @@ or empty input.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="plonkverifierv2"><a class="header" href="#plonkverifierv2">PlonkVerifierV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PlonkVerifierV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PlonkVerifierV2.sol">Git Source</a></p>
 <p>The TurboPlonk formula is:
 qo * wo = pub_input + q_c +
 q_mul0 * w0 * w1 + q_mul1 * w2 * w3 +
@@ -1125,7 +1126,7 @@ or empty input.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="plonkverifierv3"><a class="header" href="#plonkverifierv3">PlonkVerifierV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PlonkVerifierV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PlonkVerifierV3.sol">Git Source</a></p>
 <p>The TurboPlonk formula is:
 qo * wo = pub_input + q_c +
 q_mul0 * w0 * w1 + q_mul1 * w2 * w3 +
@@ -1324,7 +1325,7 @@ or empty input.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="polynomialeval"><a class="header" href="#polynomialeval">PolynomialEval</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PolynomialEval.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PolynomialEval.sol">Git Source</a></p>
 <h2 id="functions-13"><a class="header" href="#functions-13">Functions</a></h2>
 <h3 id="newevaldomain"><a class="header" href="#newevaldomain">newEvalDomain</a></h3>
 <p>Create a new Radix2EvalDomain with <code>domainSize</code> which should be power of 2.</p>
@@ -1387,7 +1388,7 @@ evaluation <code>vanish_eval</code>.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="polynomialevalv2"><a class="header" href="#polynomialevalv2">PolynomialEvalV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PolynomialEvalV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PolynomialEvalV2.sol">Git Source</a></p>
 <h2 id="functions-14"><a class="header" href="#functions-14">Functions</a></h2>
 <h3 id="newevaldomain-1"><a class="header" href="#newevaldomain-1">newEvalDomain</a></h3>
 <p>Create a new Radix2EvalDomain with <code>domainSize</code> which should be power of 2.</p>
@@ -1450,7 +1451,7 @@ evaluation <code>vanish_eval</code>.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="polynomialevalv3"><a class="header" href="#polynomialevalv3">PolynomialEvalV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/PolynomialEvalV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/PolynomialEvalV3.sol">Git Source</a></p>
 <h2 id="functions-15"><a class="header" href="#functions-15">Functions</a></h2>
 <h3 id="newevaldomain-2"><a class="header" href="#newevaldomain-2">newEvalDomain</a></h3>
 <p>Create a new Radix2EvalDomain with <code>domainSize</code> which should be power of 2.</p>
@@ -1513,7 +1514,7 @@ evaluation <code>vanish_eval</code>.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="rewardmerkletreeverifier"><a class="header" href="#rewardmerkletreeverifier">RewardMerkleTreeVerifier</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/libraries/RewardMerkleTreeVerifier.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/libraries/RewardMerkleTreeVerifier.sol">Git Source</a></p>
 <p><strong>Title:</strong>
 RewardMerkleTreeVerifier</p>
 <p>Solidity verifier for RewardMerkleTreeV2 compatible with Espresso’s reward system</p>
@@ -1570,7 +1571,7 @@ neither key nor value is zero.</p>
 </div>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="esptoken"><a class="header" href="#esptoken">EspToken</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/EspToken.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/EspToken.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Initializable, ERC20Upgradeable, OwnableUpgradeable, UUPSUpgradeable</p>
 <p><strong>Title:</strong>
@@ -1626,7 +1627,7 @@ renunciation</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="esptokenv2"><a class="header" href="#esptokenv2">EspTokenV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/EspTokenV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/EspTokenV2.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/EspToken.sol/contract.EspToken.html">EspToken</a></p>
 <p><strong>Title:</strong>
@@ -1714,7 +1715,7 @@ include their own gaps—those remain untouched.)</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="feecontract"><a class="header" href="#feecontract">FeeContract</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/FeeContract.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/FeeContract.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Initializable, OwnableUpgradeable, UUPSUpgradeable</p>
 <h2 id="state-variables-1"><a class="header" href="#state-variables-1">State Variables</a></h2>
@@ -1805,7 +1806,7 @@ renunciation</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="initializedat"><a class="header" href="#initializedat">InitializedAt</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/InitializedAt.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/InitializedAt.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Initializable</p>
 <h2 id="state-variables-2"><a class="header" href="#state-variables-2">State Variables</a></h2>
@@ -1821,7 +1822,7 @@ Initializable</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclient"><a class="header" href="#lightclient">LightClient</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClient.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClient.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Initializable, OwnableUpgradeable, UUPSUpgradeable</p>
 <p><strong>Title:</strong>
@@ -2294,14 +2295,14 @@ more than 365 days or less than or equal to the current state history retention 
 </div>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="arbsys"><a class="header" href="#arbsys">ArbSys</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrum.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrum.sol">Git Source</a></p>
 <h2 id="functions-22"><a class="header" href="#functions-22">Functions</a></h2>
 <h3 id="arbblocknumber"><a class="header" href="#arbblocknumber">arbBlockNumber</a></h3>
 <pre><code class="language-solidity">function arbBlockNumber() external view returns (uint256);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientarbitrum"><a class="header" href="#lightclientarbitrum">LightClientArbitrum</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrum.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrum.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/LightClient.sol/contract.LightClient.html">LightClient</a></p>
 <h2 id="functions-23"><a class="header" href="#functions-23">Functions</a></h2>
@@ -2310,14 +2311,14 @@ more than 365 days or less than or equal to the current state history retention 
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="arbsys-1"><a class="header" href="#arbsys-1">ArbSys</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrumV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrumV2.sol">Git Source</a></p>
 <h2 id="functions-24"><a class="header" href="#functions-24">Functions</a></h2>
 <h3 id="arbblocknumber-1"><a class="header" href="#arbblocknumber-1">arbBlockNumber</a></h3>
 <pre><code class="language-solidity">function arbBlockNumber() external view returns (uint256);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientarbitrumv2"><a class="header" href="#lightclientarbitrumv2">LightClientArbitrumV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrumV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrumV2.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/LightClientV2.sol/contract.LightClientV2.html">LightClientV2</a></p>
 <h2 id="functions-25"><a class="header" href="#functions-25">Functions</a></h2>
@@ -2326,14 +2327,14 @@ more than 365 days or less than or equal to the current state history retention 
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="arbsys-2"><a class="header" href="#arbsys-2">ArbSys</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrumV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrumV3.sol">Git Source</a></p>
 <h2 id="functions-26"><a class="header" href="#functions-26">Functions</a></h2>
 <h3 id="arbblocknumber-2"><a class="header" href="#arbblocknumber-2">arbBlockNumber</a></h3>
 <pre><code class="language-solidity">function arbBlockNumber() external view returns (uint256);
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientarbitrumv3"><a class="header" href="#lightclientarbitrumv3">LightClientArbitrumV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientArbitrumV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientArbitrumV3.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/LightClientV3.sol/contract.LightClientV3.html">LightClientV3</a></p>
 <h2 id="functions-27"><a class="header" href="#functions-27">Functions</a></h2>
@@ -2342,7 +2343,7 @@ more than 365 days or less than or equal to the current state history retention 
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientv2"><a class="header" href="#lightclientv2">LightClientV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientV2.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/LightClient.sol/contract.LightClient.html">LightClient</a></p>
 <p>LightClient V2: with stake table snapshot update during epoch change.</p>
@@ -2478,7 +2479,7 @@ and enforce correct usage of the nextStakeTable outside the epoch change period.
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="lightclientv3"><a class="header" href="#lightclientv3">LightClientV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/LightClientV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/LightClientV3.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/LightClientV2.sol/contract.LightClientV2.html">LightClientV2</a></p>
 <p><strong>Title:</strong>
@@ -2554,7 +2555,7 @@ LightClientV3</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="opstimelock"><a class="header" href="#opstimelock">OpsTimelock</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/OpsTimelock.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/OpsTimelock.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 TimelockController</p>
 <p><strong>Title:</strong>
@@ -2574,7 +2575,7 @@ with a short delay.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="rewardclaim-1"><a class="header" href="#rewardclaim-1">RewardClaim</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/RewardClaim.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/RewardClaim.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/interfaces/IRewardClaim.sol/interface.IRewardClaim.html">IRewardClaim</a>, Initializable, UUPSUpgradeable, PausableUpgradeable, AccessControlUpgradeable, ReentrancyGuardUpgradeable</p>
 <p><strong>Title:</strong>
@@ -2870,7 +2871,7 @@ May emit a {RoleRevoked} event.</li>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="safeexittimelock"><a class="header" href="#safeexittimelock">SafeExitTimelock</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/SafeExitTimelock.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/SafeExitTimelock.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 TimelockController</p>
 <p><strong>Title:</strong>
@@ -2890,7 +2891,7 @@ with the update</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="staketable"><a class="header" href="#staketable">StakeTable</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/StakeTable.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/StakeTable.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 Initializable, <a href="/contracts/src/InitializedAt.sol/contract.InitializedAt.html">InitializedAt</a>, OwnableUpgradeable, UUPSUpgradeable</p>
 <p><strong>Title:</strong>
@@ -3321,7 +3322,7 @@ becomes <code>Exited</code>.</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="staketablev2"><a class="header" href="#staketablev2">StakeTableV2</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/StakeTableV2.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/StakeTableV2.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/StakeTable.sol/contract.StakeTable.html">StakeTable</a>, PausableUpgradeable, AccessControlUpgradeable</p>
 <p><strong>Title:</strong>
@@ -4248,7 +4249,7 @@ undelegationId)</p>
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="staketablev3"><a class="header" href="#staketablev3">StakeTableV3</a></h1>
-<p><a href="https://github.com/EspressoSystems/espresso-network/blob/e0160716ae66d2a63d2e81dce3e71fce9a95fc82/contracts/src/StakeTableV3.sol">Git Source</a></p>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/StakeTableV3.sol">Git Source</a></p>
 <p><strong>Inherits:</strong>
 <a href="/contracts/src/StakeTableV2.sol/contract.StakeTableV2.html">StakeTableV2</a></p>
 <p><strong>Title:</strong>
@@ -4489,6 +4490,225 @@ Emits both X25519KeyUpdated and P2pAddrUpdated.</p>
 <h3 id="invalidp2paddr"><a class="header" href="#invalidp2paddr">InvalidP2pAddr</a></h3>
 <p>The p2p address validation failed</p>
 <pre><code class="language-solidity">error InvalidP2pAddr();
+</code></pre>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="staketablev4"><a class="header" href="#staketablev4">StakeTableV4</a></h1>
+<p><a href="https://github.com/EspressoSystems/espresso-network/blob/1bb2fd6db41c8d596836c5eb28607db5856691b4/contracts/src/StakeTableV4.sol">Git Source</a></p>
+<p><strong>Inherits:</strong>
+<a href="/contracts/src/StakeTableV3.sol/contract.StakeTableV3.html">StakeTableV3</a></p>
+<p><strong>Title:</strong>
+StakeTableV4 - Adds the SLH-DSA (post-quantum) consensus key.</p>
+<p>V4 adds:</p>
+<ol>
+<li><code>registerValidatorV4</code>, which registers a validator without a BLS key. It takes an SLH-DSA
+key and its proof of possession instead, and emits <code>ValidatorRegisteredV4</code>.</li>
+<li><code>updateSlhDsaKey</code>, which sets or replaces the SLH-DSA key of an active validator.</li>
+<li><code>updateConsensusKeysV4</code>, which rotates the Schnorr key and the SLH-DSA key in one call.
+V4 deprecates <code>registerValidatorV3</code> and <code>updateConsensusKeysV2</code>, so BLS keys can no longer be
+added or rotated. Until the switch to SLH-DSA, a validator registered through V4 is not in
+consensus.</li>
+</ol>
+<p>The key is a <code>bytes32</code>: every 128-bit SLH-DSA parameter set has a 32-byte public key.
+The contract checks only the length of the proof. Nodes verify the proof, because SLH-DSA
+verification costs too much gas on L1. SLH-DSA keys are unique, like
+the other keys, and an old key is never freed. Without the proof, the contract cannot tell a
+key’s owner from someone who copied it, so a copier can block a key; its owner then uses a new
+one.</p>
+<h2 id="constants-8"><a class="header" href="#constants-8">Constants</a></h2>
+<h3 id="slh_dsa_sig_length"><a class="header" href="#slh_dsa_sig_length">SLH_DSA_SIG_LENGTH</a></h3>
+<p>Length of an SLH-DSA-SHA2-128f signature in bytes</p>
+<pre><code class="language-solidity">uint256 public constant SLH_DSA_SIG_LENGTH = 17_088
+</code></pre>
+<h2 id="state-variables-10"><a class="header" href="#state-variables-10">State Variables</a></h2>
+<h3 id="slhdsakeys"><a class="header" href="#slhdsakeys">slhDsaKeys</a></h3>
+<p>SLH-DSA keys that have been used</p>
+<pre><code class="language-solidity">mapping(bytes32 slhDsaKey =&gt; bool used) public slhDsaKeys
+</code></pre>
+<h2 id="functions-36"><a class="header" href="#functions-36">Functions</a></h2>
+<h3 id="constructor-12"><a class="header" href="#constructor-12">constructor</a></h3>
+<p>Constructor</p>
+<p>Disables initializers to prevent implementation contract from being initialized</p>
+<pre><code class="language-solidity">constructor() ;
+</code></pre>
+<h3 id="initializev4"><a class="header" href="#initializev4">initializeV4</a></h3>
+<p>Reinitialize the contract for V4</p>
+<pre><code class="language-solidity">function initializeV4() public virtual onlyOwner reinitializer(4);
+</code></pre>
+<h3 id="getversion-10"><a class="header" href="#getversion-10">getVersion</a></h3>
+<p>Get the version of the contract</p>
+<pre><code class="language-solidity">function getVersion()
+    public
+    pure
+    virtual
+    override
+    returns (uint8 majorVersion, uint8 minorVersion, uint8 patchVersion);
+</code></pre>
+<h3 id="registervalidatorv4"><a class="header" href="#registervalidatorv4">registerValidatorV4</a></h3>
+<p>Register a validator without a BLS key</p>
+<pre><code class="language-solidity">function registerValidatorV4(
+    EdOnBN254.EdOnBN254Point memory schnorrVK,
+    bytes memory schnorrSig,
+    uint16 commission,
+    string memory metadataUri,
+    bytes32 x25519Key,
+    string memory p2pAddr,
+    bytes32 slhDsaVK,
+    bytes memory slhDsaSig
+) external virtual whenNotPaused;
+</code></pre>
+<p><strong>Parameters</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>schnorrVK</code></td><td><code>EdOnBN254.EdOnBN254Point</code></td><td>The Schnorr verification key</td></tr>
+<tr><td><code>schnorrSig</code></td><td><code>bytes</code></td><td>The Schnorr signature that authenticates the Schnorr VK</td></tr>
+<tr><td><code>commission</code></td><td><code>uint16</code></td><td>in % with 2 decimals, from 0.00% (value 0) to 100% (value 10_000)</td></tr>
+<tr><td><code>metadataUri</code></td><td><code>string</code></td><td>The metadata URI for the validator</td></tr>
+<tr><td><code>x25519Key</code></td><td><code>bytes32</code></td><td>The x25519 encryption key (raw little-endian bytes, canonical encoding)</td></tr>
+<tr><td><code>p2pAddr</code></td><td><code>string</code></td><td>The p2p address (host:port) for the validator</td></tr>
+<tr><td><code>slhDsaVK</code></td><td><code>bytes32</code></td><td>The SLH-DSA public key</td></tr>
+<tr><td><code>slhDsaSig</code></td><td><code>bytes</code></td><td>The SLH-DSA signature over the validator address, checked by nodes</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="updateslhdsakey"><a class="header" href="#updateslhdsakey">updateSlhDsaKey</a></h3>
+<p>Set or replace the SLH-DSA key of an active validator</p>
+<pre><code class="language-solidity">function updateSlhDsaKey(bytes32 slhDsaVK, bytes memory slhDsaSig)
+    external
+    virtual
+    whenNotPaused;
+</code></pre>
+<p><strong>Parameters</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>slhDsaVK</code></td><td><code>bytes32</code></td><td>The SLH-DSA public key</td></tr>
+<tr><td><code>slhDsaSig</code></td><td><code>bytes</code></td><td>The SLH-DSA signature over the validator address, checked by nodes</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="updateconsensuskeysv4"><a class="header" href="#updateconsensuskeysv4">updateConsensusKeysV4</a></h3>
+<p>Rotate the Schnorr key and the SLH-DSA key of an active validator in one call</p>
+<pre><code class="language-solidity">function updateConsensusKeysV4(
+    EdOnBN254.EdOnBN254Point memory schnorrVK,
+    bytes memory schnorrSig,
+    bytes32 slhDsaVK,
+    bytes memory slhDsaSig
+) external virtual whenNotPaused;
+</code></pre>
+<p><strong>Parameters</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>schnorrVK</code></td><td><code>EdOnBN254.EdOnBN254Point</code></td><td>The new Schnorr verification key</td></tr>
+<tr><td><code>schnorrSig</code></td><td><code>bytes</code></td><td>The Schnorr signature that authenticates the new key, checked by nodes</td></tr>
+<tr><td><code>slhDsaVK</code></td><td><code>bytes32</code></td><td>The new SLH-DSA public key</td></tr>
+<tr><td><code>slhDsaSig</code></td><td><code>bytes</code></td><td>The SLH-DSA signature over the validator address, checked by nodes</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="registervalidatorv3-1"><a class="header" href="#registervalidatorv3-1">registerValidatorV3</a></h3>
+<p>Deprecate registerValidatorV3</p>
+<p>Users must call registerValidatorV4 instead</p>
+<pre><code class="language-solidity">function registerValidatorV3(
+    BN254.G2Point memory,
+    EdOnBN254.EdOnBN254Point memory,
+    BN254.G1Point memory,
+    bytes memory,
+    uint16,
+    string memory,
+    bytes32,
+    string memory
+) external pure override;
+</code></pre>
+<h3 id="updateconsensuskeysv2-1"><a class="header" href="#updateconsensuskeysv2-1">updateConsensusKeysV2</a></h3>
+<p>Deprecate updateConsensusKeysV2</p>
+<p>Users must call updateConsensusKeysV4 instead</p>
+<pre><code class="language-solidity">function updateConsensusKeysV2(
+    BN254.G2Point memory,
+    EdOnBN254.EdOnBN254Point memory,
+    BN254.G1Point memory,
+    bytes memory
+) public pure override;
+</code></pre>
+<h3 id="ensurenewschnorrkey"><a class="header" href="#ensurenewschnorrkey">ensureNewSchnorrKey</a></h3>
+<p><code>ensureNewKeys</code> checks the BLS key too, which V4 registration does not take.</p>
+<pre><code class="language-solidity">function ensureNewSchnorrKey(EdOnBN254.EdOnBN254Point memory schnorrVK) internal view;
+</code></pre>
+<h2 id="events-8"><a class="header" href="#events-8">Events</a></h2>
+<h3 id="validatorregisteredv4"><a class="header" href="#validatorregisteredv4">ValidatorRegisteredV4</a></h3>
+<p>A validator is registered with an SLH-DSA key and without a BLS key</p>
+<pre><code class="language-solidity">event ValidatorRegisteredV4(
+    address indexed account,
+    EdOnBN254.EdOnBN254Point schnorrVK,
+    uint16 commission,
+    bytes schnorrSig,
+    string metadataUri,
+    bytes32 x25519Key,
+    string p2pAddr,
+    bytes32 slhDsaVK,
+    bytes slhDsaSig
+);
+</code></pre>
+<h3 id="slhdsakeyupdated"><a class="header" href="#slhdsakeyupdated">SlhDsaKeyUpdated</a></h3>
+<p>A validator set or replaced its SLH-DSA key</p>
+<pre><code class="language-solidity">event SlhDsaKeyUpdated(address indexed validator, bytes32 slhDsaVK, bytes slhDsaSig);
+</code></pre>
+<p><strong>Parameters</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>validator</code></td><td><code>address</code></td><td>The address of the validator</td></tr>
+<tr><td><code>slhDsaVK</code></td><td><code>bytes32</code></td><td>The SLH-DSA public key</td></tr>
+<tr><td><code>slhDsaSig</code></td><td><code>bytes</code></td><td>The SLH-DSA signature over the validator address (proof of possession)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="consensuskeysupdatedv4"><a class="header" href="#consensuskeysupdatedv4">ConsensusKeysUpdatedV4</a></h3>
+<p>A validator rotated its Schnorr key and its SLH-DSA key in one call</p>
+<pre><code class="language-solidity">event ConsensusKeysUpdatedV4(
+    address indexed account,
+    EdOnBN254.EdOnBN254Point schnorrVK,
+    bytes schnorrSig,
+    bytes32 slhDsaVK,
+    bytes slhDsaSig
+);
+</code></pre>
+<p><strong>Parameters</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>account</code></td><td><code>address</code></td><td>The address of the validator</td></tr>
+<tr><td><code>schnorrVK</code></td><td><code>EdOnBN254.EdOnBN254Point</code></td><td>The new Schnorr verification key</td></tr>
+<tr><td><code>schnorrSig</code></td><td><code>bytes</code></td><td>The Schnorr signature that authenticates the new key, checked by nodes</td></tr>
+<tr><td><code>slhDsaVK</code></td><td><code>bytes32</code></td><td>The new SLH-DSA public key</td></tr>
+<tr><td><code>slhDsaSig</code></td><td><code>bytes</code></td><td>The SLH-DSA signature over the validator address, checked by nodes</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="errors-17"><a class="header" href="#errors-17">Errors</a></h2>
+<h3 id="invalidslhdsasig"><a class="header" href="#invalidslhdsasig">InvalidSlhDsaSig</a></h3>
+<p>The SLH-DSA signature does not have the expected length</p>
+<pre><code class="language-solidity">error InvalidSlhDsaSig();
+</code></pre>
+<h3 id="slhdsakeyalreadyused"><a class="header" href="#slhdsakeyalreadyused">SlhDsaKeyAlreadyUsed</a></h3>
+<p>The SLH-DSA key has been used before</p>
+<pre><code class="language-solidity">error SlhDsaKeyAlreadyUsed();
 </code></pre>
 
                     </main>
