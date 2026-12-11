@@ -46,7 +46,7 @@ use hotshot_contract_adapter::{
         StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
         ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
     },
-    stake_table::StakeTableSolError,
+    stake_table::{SlhDsaKeyBytes, StakeTableSolError},
 };
 #[cfg(feature = "node")]
 use hotshot_types::light_client::LightClientState;
@@ -246,21 +246,29 @@ pub struct StakeTableState {
     used_bls_keys: HashSet<BLSPubKey>,
     used_schnorr_keys: HashSet<SchnorrPubKey>,
     used_x25519_keys: HashSet<x25519::PublicKey>,
+    /// The SLH-DSA keys that have been on a validator record: those whose proof of possession
+    /// verified. The contract also remembers keys with a failed proof, which never get here.
+    used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
 mod stake_table_state_rlp {
+    use alloy::primitives::FixedBytes;
     use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 
     use super::*;
 
     #[derive(RlpEncodable, RlpDecodable)]
+    #[rlp(trailing(canonical))]
     struct StakeTableStateRlp {
         validators: Vec<RegisteredValidator<BLSPubKey>>,
         validator_exits: Vec<Address>,
         used_bls_keys: Vec<Vec<u8>>,
         used_schnorr_keys: Vec<Vec<u8>>,
         used_x25519_keys: Vec<Vec<u8>>,
+        // `None` for the empty set, so a state without SLH-DSA keys keeps the bytes it had before
+        // the set existed. Decoding rejects an empty list.
+        used_slh_dsa_keys: Option<Vec<FixedBytes<32>>>,
     }
 
     impl TryFrom<&StakeTableState> for StakeTableStateRlp {
@@ -299,12 +307,20 @@ mod stake_table_state_rlp {
                 .context("serializing used_x25519_keys")?;
             used_x25519_keys.sort();
 
+            let mut used_slh_dsa_keys = state
+                .used_slh_dsa_keys
+                .iter()
+                .map(|key| FixedBytes::<32>::from(<[u8; 32]>::from(*key)))
+                .collect::<Vec<_>>();
+            used_slh_dsa_keys.sort();
+
             Ok(Self {
                 validators,
                 validator_exits,
                 used_bls_keys,
                 used_schnorr_keys,
                 used_x25519_keys,
+                used_slh_dsa_keys: (!used_slh_dsa_keys.is_empty()).then_some(used_slh_dsa_keys),
             })
         }
     }
@@ -313,6 +329,13 @@ mod stake_table_state_rlp {
         type Error = anyhow::Error;
 
         fn try_from(state: StakeTableStateRlp) -> Result<Self, Self::Error> {
+            ensure!(
+                state
+                    .used_slh_dsa_keys
+                    .as_ref()
+                    .is_none_or(|keys| !keys.is_empty()),
+                "an empty used_slh_dsa_keys must be omitted"
+            );
             Ok(Self {
                 validators: state
                     .validators
@@ -338,6 +361,12 @@ mod stake_table_state_rlp {
                     .map(|bytes| bincode::deserialize(bytes))
                     .collect::<Result<HashSet<_>, _>>()
                     .context("deserializing used_x25519_keys")?,
+                used_slh_dsa_keys: state
+                    .used_slh_dsa_keys
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|key| SlhDsaKeyBytes::from(key.0))
+                    .collect(),
             })
         }
     }
@@ -403,6 +432,15 @@ impl Committable for StakeTableState {
             }
         }
 
+        // Likewise only when non-empty: the set is empty until the first StakeTableV4 event with
+        // a valid SLH-DSA proof, and every commitment before it keeps its value.
+        if !self.used_slh_dsa_keys.is_empty() {
+            builder = builder.constant_str("used_slh_dsa_keys");
+            for key in self.used_slh_dsa_keys.iter().sorted() {
+                builder = builder.var_size_bytes(key.as_slice());
+            }
+        }
+
         builder = builder.constant_str("validator_exits");
 
         for key in self.validator_exits.iter().sorted() {
@@ -424,6 +462,7 @@ impl StakeTableState {
         used_bls_keys: HashSet<BLSPubKey>,
         used_schnorr_keys: HashSet<SchnorrPubKey>,
         used_x25519_keys: HashSet<x25519::PublicKey>,
+        used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
     ) -> Self {
         Self {
             validators,
@@ -431,6 +470,7 @@ impl StakeTableState {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
+            used_slh_dsa_keys,
         }
     }
 
@@ -452,6 +492,10 @@ impl StakeTableState {
 
     pub fn used_x25519_keys(&self) -> &HashSet<x25519::PublicKey> {
         &self.used_x25519_keys
+    }
+
+    pub fn used_slh_dsa_keys(&self) -> &HashSet<SlhDsaKeyBytes> {
+        &self.used_slh_dsa_keys
     }
 
     pub fn validator_exits(&self) -> &HashSet<Address> {
@@ -3700,6 +3744,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         let active_commit = active_state.commit();
 
@@ -5940,6 +5985,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys1,
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
+            used_slh_dsa_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -5952,6 +5998,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys2,
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
+            used_slh_dsa_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());
