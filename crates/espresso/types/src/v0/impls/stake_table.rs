@@ -1708,6 +1708,10 @@ impl Fetcher {
     /// - `Ok(true)` if the event is valid and should be processed
     /// - `Ok(false)` if the event should be skipped (non-fatal error)
     /// - `Err(StakeTableError)` if a fatal error occurs
+    ///
+    /// A key update whose proofs the contract did not check is skipped if a proof fails. A
+    /// registration is never skipped, because later events name its account: `apply_event`
+    /// checks its proofs and registers the validator without the keys that fail.
     #[cfg_attr(not(feature = "node"), allow(dead_code))]
     fn validate_event(event: &StakeTableEvent, log: &Log) -> Result<bool, StakeTableError> {
         match event {
@@ -1729,10 +1733,41 @@ impl Fetcher {
                     evt.newCommission,
                 ));
             },
+            StakeTableEvent::SlhDsaKeyUpdate(evt) => {
+                return Self::keep_v4_key_update(evt.authenticate(), "SlhDsaKeyUpdated", log);
+            },
+            // Both proofs or neither: the rotation is dropped whole if either fails.
+            StakeTableEvent::KeyUpdateV4(evt) => {
+                return Self::keep_v4_key_update(evt.authenticate(), "ConsensusKeysUpdatedV4", log);
+            },
             _ => {},
         }
 
         Ok(true)
+    }
+
+    /// Whether to keep a StakeTableV4 key update, given the result of authenticating it.
+    ///
+    /// A failed proof skips the event. A verifier that could not run says nothing about the
+    /// proof, so it is fatal: skipping the event would leave this node with other keys than a
+    /// node that verified it.
+    #[cfg_attr(not(feature = "node"), allow(dead_code))]
+    fn keep_v4_key_update<T>(
+        authenticated: Result<T, StakeTableSolError>,
+        event: &str,
+        log: &Log,
+    ) -> Result<bool, StakeTableError> {
+        match authenticated {
+            Ok(_) => Ok(true),
+            Err(
+                err @ (StakeTableSolError::SlhDsaUnsupported
+                | StakeTableSolError::SlhDsaInternal(_)),
+            ) => Err(StakeTableError::SlhDsaProofNotChecked(err.to_string())),
+            Err(err) => {
+                tracing::warn!(%err, "Failed to authenticate {event} event: {}", log.display());
+                Ok(false)
+            },
+        }
     }
 
     /// Break a block range into fixed-size chunks.
