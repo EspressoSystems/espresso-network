@@ -206,11 +206,21 @@ fn authenticate_stake_table_validator_event(
     };
     authenticate_bls_sig(&bls_vk, account, &bls_sig_jellyfish)?;
 
+    let schnorr_vk = authenticate_schnorr_event(account, schnorr_vk, schnorr_sig)?;
+    Ok((bls_vk, schnorr_vk))
+}
+
+/// Verify the Schnorr signature of an event and return the parsed key.
+fn authenticate_schnorr_event(
+    account: Address,
+    schnorr_vk: EdOnBN254PointSol,
+    schnorr_sig: &[u8],
+) -> Result<StateVerKey, StakeTableSolError> {
     let schnorr_vk = StateVerKey::try_from(schnorr_vk)?;
     let schnorr_sig_jellyfish =
         schnorr::Signature::<EdwardsConfig>::deserialize_compressed(schnorr_sig)?;
     authenticate_schnorr_sig(&schnorr_vk, account, &schnorr_sig_jellyfish)?;
-    Ok((bls_vk, schnorr_vk))
+    Ok(schnorr_vk)
 }
 
 /// Errors encountered when processing stake table events
