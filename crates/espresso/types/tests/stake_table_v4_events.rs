@@ -12,7 +12,11 @@ use alloy_rlp::{Decodable, Encodable};
 use committable::Committable;
 use espresso_types::{
     StakeTableState, ValidatorSet,
-    testing::TestValidator,
+    testing::{
+        TestValidator, key_update_v4 as key_update, register_v4 as registration,
+        slh_dsa_key_bytes as key_bytes, slh_dsa_key_update as slh_dsa_update,
+        slh_dsa_proof as proof,
+    },
     v0_3::{ExpectedStakeTableError, StakeTableError, StakeTableEvent},
 };
 use hotshot_contract_adapter::{
@@ -21,7 +25,7 @@ use hotshot_contract_adapter::{
         StakeTableV3::{Delegated, ValidatorExitV2, ValidatorRegisteredV3},
         StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
-    stake_table::{SlhDsaKeyBytes, StateSignatureSol, sign_address_schnorr, sign_address_slh_dsa},
+    stake_table::{SlhDsaKeyBytes, StateSignatureSol, sign_address_schnorr},
 };
 use hotshot_types::{
     light_client::{StateKeyPair, StateVerKey},
@@ -545,39 +549,6 @@ fn apply(state: &mut StakeTableState, event: impl Into<StakeTableEvent>) {
     state.apply_event(event.into()).unwrap().unwrap();
 }
 
-fn registration(validator: &TestValidator, slh_dsa_key: &SlhDsaPrivKey) -> ValidatorRegisteredV4 {
-    ValidatorRegisteredV4 {
-        account: validator.account,
-        schnorrVK: validator.schnorr_vk.into(),
-        commission: validator.commission,
-        schnorrSig: validator.schnorr_sig.clone(),
-        metadataUri: "dummy-meta".to_string(),
-        x25519Key: FixedBytes(validator.x25519_key),
-        p2pAddr: validator.p2p_addr.clone(),
-        slhDsaVK: FixedBytes(key_bytes(slh_dsa_key).into()),
-        slhDsaSig: proof(slh_dsa_key, validator.account),
-    }
-}
-
-fn slh_dsa_update(validator: Address, slh_dsa_key: &SlhDsaPrivKey) -> SlhDsaKeyUpdated {
-    SlhDsaKeyUpdated {
-        validator,
-        slhDsaVK: FixedBytes(key_bytes(slh_dsa_key).into()),
-        slhDsaSig: proof(slh_dsa_key, validator),
-    }
-}
-
-/// A rotation to the Schnorr key of `validator` and to `slh_dsa_key`.
-fn key_update(validator: &TestValidator, slh_dsa_key: &SlhDsaPrivKey) -> ConsensusKeysUpdatedV4 {
-    ConsensusKeysUpdatedV4 {
-        account: validator.account,
-        schnorrVK: validator.schnorr_vk.into(),
-        schnorrSig: validator.schnorr_sig.clone(),
-        slhDsaVK: FixedBytes(key_bytes(slh_dsa_key).into()),
-        slhDsaSig: proof(slh_dsa_key, validator.account),
-    }
-}
-
 /// `validator` with `schnorr` as its Schnorr key, and a valid proof of it.
 fn with_schnorr_key(validator: TestValidator, schnorr: &StateKeyPair) -> TestValidator {
     let signature = sign_address_schnorr(schnorr, validator.account);
@@ -590,16 +561,6 @@ fn with_schnorr_key(validator: TestValidator, schnorr: &StateKeyPair) -> TestVal
 
 fn schnorr_key(validator: &TestValidator) -> StateVerKey {
     StateVerKey::try_from(validator.schnorr_vk).unwrap()
-}
-
-fn key_bytes(key: &SlhDsaPrivKey) -> SlhDsaKeyBytes {
-    let bytes: [u8; 32] = key.public_key().as_bytes().try_into().unwrap();
-    bytes.into()
-}
-
-fn proof(key: &SlhDsaPrivKey, account: Address) -> Bytes {
-    let signature = sign_address_slh_dsa(key, account).unwrap();
-    signature.as_bytes().to_vec().into()
 }
 
 /// `state` with `keys` as its used SLH-DSA keys.

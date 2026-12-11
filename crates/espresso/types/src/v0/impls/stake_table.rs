@@ -2593,12 +2593,16 @@ impl DAMembers {
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use alloy::primitives::Bytes;
+    use alloy::primitives::{Bytes, FixedBytes};
     use hotshot_contract_adapter::{
         sol_types::{EdOnBN254PointSol, G1PointSol, G2PointSol},
-        stake_table::{StateSignatureSol, sign_address_bls, sign_address_schnorr},
+        stake_table::{
+            StateSignatureSol, sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+        },
     };
-    use hotshot_types::{light_client::StateKeyPair, signature_key::BLSKeyPair};
+    use hotshot_types::{
+        light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+    };
     use rand::{CryptoRng, Rng as _, RngCore};
 
     use super::*;
@@ -2688,6 +2692,59 @@ pub mod testing {
                 p2pAddr: p2p_addr.into(),
             })
         }
+    }
+
+    /// The registration of `validator` through StakeTableV4, with `slh_dsa_key` and its proof.
+    ///
+    /// Signing a proof needs the `openssl` feature of hotshot-types.
+    pub fn register_v4(
+        validator: &TestValidator,
+        slh_dsa_key: &SlhDsaPrivKey,
+    ) -> ValidatorRegisteredV4 {
+        ValidatorRegisteredV4 {
+            account: validator.account,
+            schnorrVK: validator.schnorr_vk.into(),
+            commission: validator.commission,
+            schnorrSig: validator.schnorr_sig.clone(),
+            metadataUri: "dummy-meta".to_string(),
+            x25519Key: FixedBytes(validator.x25519_key),
+            p2pAddr: validator.p2p_addr.clone(),
+            slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(slh_dsa_key, validator.account),
+        }
+    }
+
+    pub fn slh_dsa_key_update(validator: Address, slh_dsa_key: &SlhDsaPrivKey) -> SlhDsaKeyUpdated {
+        SlhDsaKeyUpdated {
+            validator,
+            slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(slh_dsa_key, validator),
+        }
+    }
+
+    /// A rotation to the Schnorr key of `validator` and to `slh_dsa_key`.
+    pub fn key_update_v4(
+        validator: &TestValidator,
+        slh_dsa_key: &SlhDsaPrivKey,
+    ) -> ConsensusKeysUpdatedV4 {
+        ConsensusKeysUpdatedV4 {
+            account: validator.account,
+            schnorrVK: validator.schnorr_vk.into(),
+            schnorrSig: validator.schnorr_sig.clone(),
+            slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(slh_dsa_key, validator.account),
+        }
+    }
+
+    pub fn slh_dsa_key_bytes(key: &SlhDsaPrivKey) -> SlhDsaKeyBytes {
+        let bytes: [u8; 32] = key.public_key().as_bytes().try_into().unwrap();
+        bytes.into()
+    }
+
+    /// The proof of possession of `key` by `account`.
+    pub fn slh_dsa_proof(key: &SlhDsaPrivKey, account: Address) -> Bytes {
+        let signature = sign_address_slh_dsa(key, account).unwrap();
+        signature.as_bytes().to_vec().into()
     }
 
     impl From<&TestValidator> for ValidatorRegistered {
