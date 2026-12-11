@@ -290,6 +290,29 @@ fn check_slh_dsa_key(version: StakeTableContractVersion, has_key: bool) -> Resul
     }
 }
 
+/// StakeTable V4 cannot change the BLS key, so `update-consensus-keys` there takes only the
+/// registered one: the contract would drop any other while the node switched to it.
+async fn ensure_registered_bls_key(
+    provider: &impl Provider,
+    stake_table: Address,
+    payload: &NodeSignatures,
+) -> Result<()> {
+    let block = provider.get_block_number().await?;
+    let entry = fetch_stake_table_entry(provider, stake_table, payload.address, block).await?;
+    match entry
+        .validator
+        .and_then(|validator| validator.consensus_public_key)
+    {
+        Some(registered) if registered != payload.bls_vk => anyhow::bail!(
+            "StakeTable V4 cannot change the BLS key, and {} has {registered} registered. Pass \
+             that key as the consensus key: the node must keep signing with it until the network \
+             switches to SLH-DSA.",
+            payload.address
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn resolve_node_signatures(
     signature_args: &crate::signature::NodeSignatureArgs,
     export_calldata: bool,
@@ -878,10 +901,8 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
             match slh_dsa_private_key {
                 Some(key) => {
-                    output_warn(
-                        "StakeTable V4 keeps the registered BLS key: the node must keep signing \
-                         with it until the network switches to SLH-DSA.",
-                    );
+                    ensure_registered_bls_key(&readonly_provider, stake_table_addr, &payload)
+                        .await?;
                     Transaction::UpdateConsensusKeysV4 {
                         stake_table: stake_table_addr,
                         slh_dsa: SlhDsaProof::create(payload.address, key)?,
