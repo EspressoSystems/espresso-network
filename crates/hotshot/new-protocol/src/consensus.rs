@@ -34,7 +34,7 @@ use hotshot_types::{
         block_contents::{BlockHeader, EncodeBytes},
         node_implementation::NodeType,
         signature_key::{
-            LCV2StateSignatureKey, LCV3StateSignatureKey, SignatureKey, StateSignatureKey,
+            LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey, StateSignatureKey,
         },
     },
     vote::{Certificate, HasViewNumber},
@@ -231,6 +231,26 @@ fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
     ViewEpoch(cert.view_number(), cert.data.epoch)
 }
 
+/// What a node does with a certificate it formed or received, besides keeping it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CertificateRelay {
+    /// Broadcast it once, for the peers that missed its votes.
+    Broadcast,
+    /// Send nothing: the peers assemble it from the votes they received.
+    Withheld,
+}
+
+impl CertificateRelay {
+    /// The relay of a certificate whose votes are signed with `scheme`: only
+    /// BLS signatures aggregate into one (see [`Consensus::certificate_relay`]).
+    pub(crate) fn of(scheme: SchemeId) -> Self {
+        match scheme {
+            SchemeId::Bls => Self::Broadcast,
+            SchemeId::SlhDsa => Self::Withheld,
+        }
+    }
+}
+
 pub struct Consensus<T: NodeType> {
     proposals: Proposals<T>,
     signed_proposals: BTreeMap<ProposalKey<T>, SignedProposal<T, Proposal<T>>>,
@@ -333,6 +353,13 @@ pub struct Consensus<T: NodeType> {
     decided_upgrade_carrier: Option<ViewNumber>,
 
     timeout_view: ViewNumber,
+    /// The first epoch whose certificates this node does not relay, whatever
+    /// its signature scheme.
+    ///
+    /// A stand-in for an epoch that signs with SLH-DSA, which no test stake
+    /// table holds keys of yet (see [`Self::certificate_relay`]).
+    #[cfg(test)]
+    unrelayed_from: Option<EpochNumber>,
     /// Highest view this node may have acted in before a restart (from the
     /// persisted action log). Bars re-*recording* a view's Vote action, not
     /// re-casting the phase-2 vote itself (see [`Self::vote2_persisted`]).
@@ -441,6 +468,8 @@ impl<T: NodeType> Consensus<T> {
             drb_results: BTreeMap::new(),
             node_id: KeyPrefix::from(signer.id(None)),
             timeout_view: ViewNumber::genesis(),
+            #[cfg(test)]
+            unrelayed_from: None,
             restart_barred_view: ViewNumber::genesis(),
             current_view: ViewNumber::genesis(),
             current_epoch: EpochNumber::genesis(),
@@ -701,6 +730,62 @@ impl<T: NodeType> Consensus<T> {
 
     pub(crate) fn lock_view(&self) -> Option<LockView> {
         self.locked_cert.as_ref().map(LockView::of)
+    }
+
+    /// Pass on a `Certificate1` this node locked on.
+    fn relay_cert1(&self, cert1: &Certificate1<T>, outbox: &mut Outbox<ConsensusOutput<T>>) {
+        match self.certificate_relay(LockView::of(cert1).epoch) {
+            CertificateRelay::Broadcast => {
+                outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
+            },
+            // TODO: once part of the timeout has passed without a proposal,
+            // send the certificate to the leader of the view after it. Until
+            // then a leader that could not form it proposes only after its own
+            // timeout, when a peer answers its timeout vote with the certificate.
+            CertificateRelay::Withheld => {},
+        }
+    }
+
+    /// Pass on a `Certificate2` this node obtained.
+    fn relay_cert2(&self, cert2: &Certificate2<T>, outbox: &mut Outbox<ConsensusOutput<T>>) {
+        match self.certificate_relay(cert2.data.epoch) {
+            CertificateRelay::Broadcast => {
+                outbox.push_back(ConsensusOutput::SendCertificate2(cert2.clone()));
+            },
+            // TODO: let a node fetch a `Certificate2` it is missing. Until then
+            // it decides the block only with a later one (`maybe_decide_at`).
+            CertificateRelay::Withheld => {},
+        }
+    }
+
+    /// Whether this node relays the certificates of `epoch`.
+    ///
+    /// A certificate that is not one aggregate signature holds a signature
+    /// for each signer. Every node received those as votes, so a relay from
+    /// every node sends each of them again once per peer.
+    ///
+    /// The scheme is the one this node's signer signs its own votes of
+    /// `epoch` with, so the two cannot disagree. The signer reads the epoch's
+    /// stake table from memory, where the check of the certificate found it.
+    /// Should it be gone since, the scheme reads as BLS and the certificate is
+    /// relayed, as every certificate was before: a relay too many costs
+    /// bandwidth, and one too few leaves a peer that missed the votes waiting.
+    fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
+        #[cfg(test)]
+        if self.unrelayed_from.is_some_and(|first| epoch >= first) {
+            return CertificateRelay::Withheld;
+        }
+        CertificateRelay::of(self.signer.scheme(Some(epoch)))
+    }
+
+    /// Stop relaying the certificates of `epoch` and of every epoch after it,
+    /// as if those epochs signed with SLH-DSA.
+    ///
+    /// TODO: drop this, and `unrelayed_from`, for a test stake table of
+    /// SLH-DSA keys once a test node type has them.
+    #[cfg(test)]
+    pub(crate) fn withhold_certificates_from(&mut self, epoch: EpochNumber) {
+        self.unrelayed_from = Some(epoch);
     }
 
     /// The proposal a certificate at `view` over `leaf_commit` certifies, with
@@ -2115,9 +2200,7 @@ impl<T: NodeType> Consensus<T> {
         // still decide. Skip decided views so a GC'd-then-re-received Cert2
         // cannot ping-pong between nodes forever.
         if !self.decided_views.contains(&view) {
-            outbox.push_back(ConsensusOutput::SendCertificate2(
-                certificate.cert().clone(),
-            ));
+            self.relay_cert2(certificate.cert(), outbox);
         }
         let leaf_commit = certificate.data.leaf_commit;
         let block_number = Some(certificate.data.block_number);
@@ -3917,7 +4000,7 @@ impl<T: NodeType> Consensus<T> {
                     self.current_epoch,
                 ));
             }
-            outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
+            self.relay_cert1(&cert1, outbox);
             // Persist the new lock; `release_vote2` gates the phase-2 vote on it.
             outbox.push_back(ConsensusOutput::PersistHighQc(cert1));
         }
