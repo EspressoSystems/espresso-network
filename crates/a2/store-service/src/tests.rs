@@ -1,25 +1,31 @@
 //! A client of the store service reads and writes as the store it serves.
 
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use alloy::primitives::Address;
+use bytes::Bytes;
 use committable::{Commitment, Committable};
 use consensus_store::mem::MemStore;
 use espresso_types::{Leaf2, NamespaceId, NodeState, ValidatedState, v0_3::StakeTableEvent};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use hotshot_contract_adapter::sol_types::StakeTableV3;
 use hotshot_types::{
-    data::{BlockNumber, EpochNumber},
+    PeerConfig,
+    data::{BlockNumber, EpochNumber, VidCommitment},
     drb::DrbInput,
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
+    traits::block_contents::BlockHeader,
 };
 use membership::{EpochMembership, MembershipStore};
+use object_store::memory::InMemory;
 use store_api::{
-    Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo, RemoteStore,
-    Store, Totals, proto,
+    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
+    PayloadSource, PayloadStatus, RemoteStore, Store, Totals, proto,
+    wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{net::TcpListener, time::timeout};
 use tonic::{
@@ -28,12 +34,18 @@ use tonic::{
 };
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
-use crate::{LocalStore, chain::ChainStore, server};
+use crate::{
+    LocalStore,
+    chain::ChainStore,
+    epochs::EpochStore,
+    payload::{Objects, PayloadStore},
+    server,
+};
 
 /// A block saved through the client reads back the same through both.
 #[tokio::test]
 async fn a_block_reads_back_as_written() {
-    let (local, remote, _) = serve().await;
+    let (local, remote, _) = serve(memory_store(None)).await;
     let item = genesis().await;
     let total = Totals {
         transactions: 1,
@@ -43,6 +55,7 @@ async fn a_block_reads_back_as_written() {
         transactions: vec![Commitment::from_raw([2; 32])],
         namespaces: vec![(NamespaceId(5), total)],
         total,
+        refused: None,
     };
     let parts = Parts {
         payload_info: Some(PayloadInfo {
@@ -62,8 +75,14 @@ async fn a_block_reads_back_as_written() {
         signatures: Vec::new(),
         auth_root: Default::default(),
     };
+    let state = BlockState {
+        frontier: None,
+        chain_config: NodeState::mock().chain_config,
+        reward_changes: Vec::new(),
+    };
     let later = Parts {
         state_cert: Some(state_cert.clone()),
+        state: Some(state.clone()),
         ..Default::default()
     };
     remote.save_parts(item.height(), &later).await.unwrap();
@@ -90,6 +109,8 @@ async fn a_block_reads_back_as_written() {
             store.state_cert(height).await.unwrap(),
             Some(state_cert.clone())
         );
+        assert_eq!(store.state(height).await.unwrap(), Some(state.clone()));
+        assert_eq!(store.state(height + 1).await.unwrap(), None);
         assert_eq!(store.cert2(height).await.unwrap(), None);
         assert_eq!(store.vid_common(height).await.unwrap(), None);
         let bounds = Bounds {
@@ -110,15 +131,18 @@ async fn a_block_reads_back_as_written() {
         let unknown = Commitment::from_raw([8; 32]);
         assert_eq!(store.find_transaction(&unknown).await.unwrap(), None);
         let totals = store.totals(height..=height, Some(NamespaceId(5))).await;
-        assert_eq!(totals.unwrap(), total);
-        assert_eq!(store.totals(height..=height, None).await.unwrap(), total);
+        assert_eq!(totals.unwrap().totals, total);
+        assert_eq!(
+            store.totals(height..=height, None).await.unwrap().totals,
+            total
+        );
     }
 }
 
 /// The client finds missing heights and parts as the store does.
 #[tokio::test]
 async fn missing_heights_are_found_as_the_store_finds_them() {
-    let (local, remote, _) = serve().await;
+    let (local, remote, _) = serve(memory_store(None)).await;
     for height in [0, 2, 4] {
         let mut item = genesis().await;
         *item.proposal.block_header_mut().height_mut() = height;
@@ -159,7 +183,7 @@ async fn missing_heights_are_found_as_the_store_finds_them() {
 /// The change stream sends at once, and again after a write.
 #[tokio::test]
 async fn changes_come_at_once_and_after_writes() {
-    let (_, remote, _) = serve().await;
+    let (_, remote, _) = serve(memory_store(None)).await;
     let mut changes = remote.changes().await.unwrap();
     let wait = Duration::from_secs(10);
     timeout(wait, changes.next()).await.unwrap().unwrap();
@@ -173,7 +197,7 @@ async fn changes_come_at_once_and_after_writes() {
 /// Membership saved through the client reads back the same through both.
 #[tokio::test]
 async fn membership_reads_back_as_written() {
-    let (local, remote, _) = serve().await;
+    let (local, remote, _) = serve(memory_store(None)).await;
     let epoch = EpochNumber::new(3);
     let mut update = EpochMembership::default();
     update.stake = Some((Default::default(), None, None));
@@ -215,10 +239,157 @@ async fn membership_reads_back_as_written() {
     }
 }
 
+/// A payload saved through the client reads back the same through both, in chunks, and the
+/// height whose block has it learns of it.
+#[tokio::test]
+async fn a_payload_reads_back_as_saved() {
+    let (local, remote, _) = serve(memory_store(None)).await;
+    let item = genesis().await;
+    let commitment = item.proposal.payload_commitment();
+    let ns_table = item.proposal.block_header().metadata().clone();
+    let payload = Bytes::from(vec![3; 2 * CHUNK_SIZE + 1]);
+    for store in [&local as &dyn Store, &remote] {
+        let status = store.payload_status(&commitment).await.unwrap();
+        assert_eq!(status, PayloadStatus::default());
+        assert!(store.payload(&commitment, None).await.unwrap().is_none());
+    }
+    remote.save_block(&item, &Parts::default()).await.unwrap();
+    remote
+        .save_payload(&commitment, &ns_table, payload.clone())
+        .await
+        .unwrap();
+
+    let stored = PayloadStatus {
+        held: true,
+        stored: true,
+    };
+    for store in [&local as &dyn Store, &remote] {
+        assert_eq!(store.payload_status(&commitment).await.unwrap(), stored);
+        assert_eq!(read(store, &commitment, None).await, payload);
+        assert_eq!(
+            read(store, &commitment, Some(5..7)).await,
+            payload.slice(5..7)
+        );
+        assert_eq!(read(store, &commitment, Some(9..9)).await, Bytes::new());
+        let parts = store.record(item.height()).await.unwrap().unwrap().parts();
+        assert_eq!(
+            parts.unwrap().payload_info.unwrap().size,
+            payload.len() as u64
+        );
+        for part in [Part::PayloadInfo, Part::Index, Part::PayloadStored] {
+            let within = item.height()..item.height() + 1;
+            let missing = store.missing(Missing::Part(part), within, 10, Order::OldestFirst);
+            assert_eq!(missing.await.unwrap(), vec![], "{part:?}");
+        }
+    }
+}
+
+/// The stores share one SQLite database, and a block, its payload and what consensus sent about
+/// epochs read back through the client as saved, also after the database is opened again.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_store_in_one_sqlite_database_reads_back_as_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(InMemory::new());
+    let open = async || {
+        let pool = crate::sqlite::tmp_pool(&dir.path().join("store.db")).await;
+        let chain = ChainStore::sqlite(pool.clone()).await.unwrap();
+        let objects = Objects::new(objects.clone(), "payloads", None).unwrap();
+        let payloads = PayloadStore::sqlite(pool.clone(), chain, objects)
+            .await
+            .unwrap();
+        let epochs = EpochStore::sqlite(pool.clone()).await.unwrap();
+        let membership = MembershipStore::sqlite(pool).await.unwrap();
+        LocalStore::new(payloads, epochs, membership)
+    };
+    let item = genesis().await;
+    let commitment = item.proposal.payload_commitment();
+    let ns_table = item.proposal.block_header().metadata().clone();
+    let payload = Bytes::from(vec![3; CHUNK_SIZE + 1]);
+    let epoch = EpochNumber::new(7);
+    let records = vec![crate::epochs::tests::signed_record(7, 0, 1, "api")];
+    {
+        let (local, remote, _) = serve(open().await).await;
+        remote.save_block(&item, &Parts::default()).await.unwrap();
+        remote
+            .save_payload(&commitment, &ns_table, payload.clone())
+            .await
+            .unwrap();
+        local
+            .save_service_records(epoch, records.clone())
+            .await
+            .unwrap();
+    }
+
+    let (_, remote, _) = serve(open().await).await;
+    assert_eq!(
+        remote.item(item.height()).await.unwrap(),
+        Some(item.clone())
+    );
+    assert_eq!(read(&remote, &commitment, None).await, payload);
+    let status = remote.payload_status(&commitment).await.unwrap();
+    assert!(status.held && status.stored);
+    let within = item.height()..item.height() + 1;
+    let missing = remote.missing(Missing::Part(Part::Index), within, 10, Order::OldestFirst);
+    assert_eq!(missing.await.unwrap(), vec![]);
+    let latest = Some((epoch, records));
+    assert_eq!(remote.service_records(None).await.unwrap(), latest);
+}
+
+/// A read of more than a chunk gets the payload's URL if readers can reach the object store; a
+/// smaller one gets the bytes.
+#[tokio::test]
+async fn a_large_read_gets_the_url() {
+    let (_, remote, _) = serve(memory_store(Some("http://objects.test/bucket"))).await;
+    let item = genesis().await;
+    let commitment = item.proposal.payload_commitment();
+    let ns_table = item.proposal.block_header().metadata().clone();
+    let payload = Bytes::from(vec![3; CHUNK_SIZE + 1]);
+    remote
+        .save_payload(&commitment, &ns_table, payload.clone())
+        .await
+        .unwrap();
+    let Some(PayloadSource::Url(url)) = remote.payload(&commitment, None).await.unwrap() else {
+        panic!("a large read gets the URL");
+    };
+    let url = url.as_str();
+    assert!(
+        url.starts_with("http://objects.test/bucket/payloads/"),
+        "{url}"
+    );
+    assert!(!url.contains('~'), "{url}");
+    assert_eq!(
+        read(&remote, &commitment, Some(0..9)).await,
+        payload.slice(0..9)
+    );
+}
+
+/// What consensus sent about epochs reads back through both.
+#[tokio::test]
+async fn stake_tables_and_records_read_back_as_saved() {
+    let (local, remote, _) = serve(memory_store(None)).await;
+    let table: Vec<PeerConfig<espresso_types::SeqTypes>> = Vec::new();
+    let epoch = EpochNumber::new(7);
+    local.save_stake_table(epoch, &table).await.unwrap();
+    let records = vec![crate::epochs::tests::signed_record(7, 0, 1, "api")];
+    local
+        .save_service_records(epoch, records.clone())
+        .await
+        .unwrap();
+    for store in [&local as &dyn Store, &remote] {
+        assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table.clone()));
+        assert_eq!(store.stake_table(epoch + 1).await.unwrap(), None);
+        let latest = Some((epoch, records.clone()));
+        assert_eq!(store.service_records(None).await.unwrap(), latest);
+        assert_eq!(store.service_records(Some(epoch)).await.unwrap(), latest);
+        assert_eq!(store.service_records(Some(epoch + 1)).await.unwrap(), None);
+    }
+}
+
 /// What the store does not serve yet is answered as unimplemented.
 #[tokio::test]
 async fn what_is_not_served_is_unimplemented() {
-    let (_, _, url) = serve().await;
+    let (_, _, url) = serve(memory_store(None)).await;
     let mut client = proto::store_client::StoreClient::connect(url)
         .await
         .unwrap();
@@ -230,7 +401,7 @@ async fn what_is_not_served_is_unimplemented() {
 /// A malformed request is refused as invalid.
 #[tokio::test]
 async fn a_malformed_request_is_invalid() {
-    let (_, _, url) = serve().await;
+    let (_, _, url) = serve(memory_store(None)).await;
     let mut client = proto::store_client::StoreClient::connect(url)
         .await
         .unwrap();
@@ -240,12 +411,28 @@ async fn a_malformed_request_is_invalid() {
     };
     let status = client.get_missing(request).await.unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
+
+    let chunk = proto::SavePayloadRequest {
+        event: Some(proto::save_payload_request::Event::Chunk(Bytes::new())),
+    };
+    let status = client
+        .save_payload(stream::iter([chunk]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
 }
 
-/// A store in memory, a store service over it, a client of it, and its URL.
-async fn serve() -> (LocalStore, RemoteStore, String) {
+/// A store in memory, whose payloads readers reach at `public_url`, if given.
+pub(crate) fn memory_store(public_url: Option<&str>) -> LocalStore {
+    let public_url = public_url.map(|url| url.parse().unwrap());
+    let objects = Objects::new(Arc::new(InMemory::new()), "payloads", public_url).unwrap();
+    let payloads = PayloadStore::memory(ChainStore::memory(), objects);
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    let local = LocalStore::new(ChainStore::memory(), membership);
+    LocalStore::new(payloads, EpochStore::memory(), membership)
+}
+
+/// A store service over `local`, a client of it, and its URL.
+async fn serve(local: LocalStore) -> (LocalStore, RemoteStore, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(
@@ -253,11 +440,11 @@ async fn serve() -> (LocalStore, RemoteStore, String) {
             .add_service(server(Arc::new(local.clone())))
             .serve_with_incoming(TcpIncoming::from(listener)),
     );
-    let remote = RemoteStore::connect(&url).unwrap();
+    let remote = RemoteStore::connect(&url.parse().unwrap()).unwrap();
     (local, remote, url)
 }
 
-async fn genesis() -> Item {
+pub(crate) async fn genesis() -> Item {
     let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
     let state = ValidatedState {
         chain_config: instance.chain_config.into(),
@@ -268,4 +455,15 @@ async fn genesis() -> Item {
         proposal: Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION).await,
         cert1: QuorumCertificate2::genesis(&state, &instance, upgrade).await,
     }
+}
+
+/// The bytes `store` serves of the payload `commitment` in `range`.
+async fn read(store: &dyn Store, commitment: &VidCommitment, range: Option<Range<u64>>) -> Bytes {
+    let source = store.payload(commitment, range).await.unwrap();
+    let Some(PayloadSource::Chunks(chunks)) = source else {
+        panic!("no bytes of {commitment}: {source:?}");
+    };
+    let chunks: Vec<Bytes> = chunks.try_collect().await.unwrap();
+    assert!(chunks.iter().all(|chunk| chunk.len() <= MAX_MESSAGE_SIZE));
+    chunks.concat().into()
 }
