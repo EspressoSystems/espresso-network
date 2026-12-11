@@ -460,7 +460,7 @@ async fn run_coordinator<T, S>(
         async move {
             while let Some(m) = external_rx.recv().await {
                 let e = CoordinatorEvent::ExternalMessageReceived {
-                    sender: m.sender,
+                    source_keys: m.source_keys,
                     data: m.data,
                 };
                 broadcast_event(&tx, e).await;

@@ -7,7 +7,7 @@ use hotshot_types::consensus_signature::ConsensusPrivKey;
 use network::Sender;
 use recipient_source::RecipientSource;
 use request::{Request, Response};
-use request_response::{RequestError, RequestResponse, RequestResponseConfig, network::Bytes};
+use request_response::{RequestError, RequestResponse, RequestResponseConfig, network::Received};
 use tokio::sync::mpsc::Receiver;
 
 pub mod catchup;
@@ -25,7 +25,7 @@ pub struct RequestResponseProtocol<P: SequencerPersistence> {
     /// The actual inner request response protocol
     inner: RequestResponse<
         Sender,
-        Receiver<Bytes>,
+        Receiver<Received<PubKey>>,
         Request,
         RecipientSource<P>,
         DataSource<P>,
@@ -50,7 +50,7 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         // The network sender that [`RequestResponseProtocol`] will use to send messages
         sender: Sender,
         // The network receiver that [`RequestResponseProtocol`] will use to receive messages
-        receiver: Receiver<Bytes>,
+        receiver: Receiver<Received<PubKey>>,
         // The recipient source that [`RequestResponseProtocol`] will use to get the recipients
         // that a specific message should expect responses from
         recipient_source: RecipientSource<P>,
