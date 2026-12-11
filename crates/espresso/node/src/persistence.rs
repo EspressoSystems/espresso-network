@@ -276,10 +276,12 @@ mod tests {
             AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, RewardAmount,
             StakeTableEvent,
         },
+        validators_from_l1_events,
     };
     use futures::{StreamExt, TryStreamExt, future::join_all};
     use hotshot_contract_adapter::{
-        sol_types::StakeTableV3::Delegated, stake_table::StakeTableContractVersion,
+        sol_types::{StakeTableV3::Delegated, StakeTableV4},
+        stake_table::StakeTableContractVersion,
     };
     use hotshot_example_types::node_types::TEST_VERSIONS;
     use hotshot_new_protocol::message::Certificate2;
@@ -2729,6 +2731,205 @@ mod tests {
         .expect("prefetch without a contract must return immediately")?;
 
         Ok(())
+    }
+
+    /// A store that a release without the StakeTableV4 events took past one of them is scanned
+    /// again, once, and ends as the store of a node that read the event the first time.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_rescan_skipped_stake_table_events<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        rescan_skipped_stake_table_events::<P>(V4Upgrade::Initialized).await
+    }
+
+    /// An upgrade that did not call `initializeV4` emitted no `Initialized(4)` to find: every
+    /// block since the deployment of the contract is scanned again.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_rescan_skipped_stake_table_events_without_initialized_event() -> anyhow::Result<()>
+    {
+        rescan_skipped_stake_table_events::<crate::persistence::fs::Persistence>(
+            V4Upgrade::NotInitialized,
+        )
+        .await
+    }
+
+    /// Whether the upgrade to StakeTableV4 calls `initializeV4`, which emits `Initialized(4)`.
+    #[derive(Clone, Copy)]
+    enum V4Upgrade {
+        Initialized,
+        NotInitialized,
+    }
+
+    async fn rescan_skipped_stake_table_events<P: TestablePersistence>(
+        upgrade: V4Upgrade,
+    ) -> anyhow::Result<()> {
+        use espresso_types::v0_3::ChainConfig;
+
+        let network_config = TestConfigBuilder::<1>::default().build();
+        let (_, priv_keys): (Vec<_>, Vec<_>) = (0..1)
+            .map(|i| <PubKey as SignatureKey>::generated_from_seed_indexed([1; 32], i as u64))
+            .unzip();
+        let state_key_pairs = (0..1)
+            .map(|i| StateKeyPair::generate_from_seed_indexed([2; 32], i as u64))
+            .collect::<Vec<_>>();
+        let validators = staking_priv_keys(&priv_keys, &state_key_pairs, &[], 1);
+        let validator = validators[0].signer.address();
+        let (st_addr, mut planned_txns) = deploy_stake_table_v3(&network_config, validators).await;
+        planned_txns.apply_all().await?;
+
+        let l1_client = L1ClientOptions {
+            l1_retry_delay: Duration::from_millis(10),
+            ..Default::default()
+        }
+        .connect(vec![network_config.l1_url()])?;
+        let nothing_listens = format!("http://localhost:{}", reserve_tcp_port()?);
+        let unreachable_l1 = L1Client::new(vec![nothing_listens.parse()?])?;
+        let fetcher = |persistence: &P, l1_client: &L1Client| {
+            Fetcher::new(
+                Arc::new(NullStateCatchup::default()),
+                Arc::new(Mutex::new(persistence.clone())),
+                l1_client.clone(),
+                ChainConfig {
+                    stake_table_contract: Some(st_addr),
+                    base_fee: 0.into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let scan = |last_l1_block, event_set| {
+            Some(EventsScan {
+                last_l1_block,
+                event_set,
+            })
+        };
+        let hash = |events: &[(EventKey, StakeTableEvent)]| {
+            validators_from_l1_events(events.iter().map(|(_, event)| event.clone()))
+                .map(|(_, hash)| hash)
+        };
+
+        // The contract is not a StakeTableV4 yet: the blocks scanned hold none of its events.
+        let v3_block = l1_client.provider.get_block_number().await?;
+        let v3_events =
+            Fetcher::fetch_events_from_contract(l1_client.clone(), st_addr, None, v3_block).await?;
+        let tmp = P::tmp_storage().await;
+        let not_upgraded = store_of_older_release::<P>(&tmp, v3_block, v3_events.clone()).await?;
+        let events = fetcher(&not_upgraded, &l1_client)
+            .fetch_and_store_stake_table_events(st_addr, v3_block)
+            .await?;
+        assert_eq!(events, v3_events);
+        assert_eq!(
+            not_upgraded.load_events_scan().await?,
+            scan(v3_block, Fetcher::EVENT_SET_VERSION)
+        );
+
+        let to_block = upgrade_to_v4_and_update_slh_dsa_key(
+            &network_config,
+            &planned_txns,
+            st_addr,
+            validator,
+            upgrade,
+        )
+        .await?;
+
+        let tmp = P::tmp_storage().await;
+        let fresh = P::options(&tmp).create().await?;
+        let fresh_events = fetcher(&fresh, &l1_client)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await?;
+        let without_v4: Vec<_> = fresh_events
+            .iter()
+            .filter(|(_, event)| !matches!(event, StakeTableEvent::SlhDsaKeyUpdate(_)))
+            .cloned()
+            .collect();
+        assert_eq!(without_v4.len() + 1, fresh_events.len());
+        let tmp = P::tmp_storage().await;
+        let old = store_of_older_release::<P>(&tmp, to_block, without_v4.clone()).await?;
+
+        // A rescan that fails leaves the store as it was, to be scanned again.
+        fetcher(&old, &unreachable_l1)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await
+            .unwrap_err();
+        assert_eq!(old.load_events_scan().await?, scan(to_block, 1));
+        assert_eq!(old.load_events(0, to_block).await?.1, without_v4);
+
+        let events = fetcher(&old, &l1_client)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await?;
+        assert_eq!(events, fresh_events);
+        assert_eq!(
+            old.load_events(0, to_block).await?,
+            fresh.load_events(0, to_block).await?
+        );
+        assert_eq!(
+            old.load_events_scan().await?,
+            scan(to_block, Fetcher::EVENT_SET_VERSION)
+        );
+        assert_eq!(
+            old.load_events_scan().await?,
+            fresh.load_events_scan().await?
+        );
+        assert_eq!(hash(&events)?, hash(&fresh_events)?);
+        assert_ne!(hash(&events)?, hash(&without_v4)?);
+
+        // The next start does not scan again: it needs no L1.
+        let events = fetcher(&old, &unreachable_l1)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await?;
+        assert_eq!(events, fresh_events);
+
+        Ok(())
+    }
+
+    /// A store as a release that knew the first event set left it: `events`, scanned to
+    /// `to_block`.
+    async fn store_of_older_release<P: TestablePersistence>(
+        tmp: &P::Storage,
+        to_block: u64,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<P> {
+        let persistence = P::options(tmp).create().await?;
+        persistence.store_events(to_block, events).await?;
+        persistence.store_rescanned_events(1, vec![]).await?;
+        Ok(persistence)
+    }
+
+    /// Upgrade the stake table to StakeTableV4, which the deployer cannot do yet, and have
+    /// `validator` register an SLH-DSA key. Returns the L1 block of the key update.
+    async fn upgrade_to_v4_and_update_slh_dsa_key<const N: usize>(
+        network_config: &TestConfig<N>,
+        planned_txns: &StakingTransactions<HttpProviderWithWallet>,
+        st_addr: Address,
+        validator: Address,
+        upgrade: V4Upgrade,
+    ) -> anyhow::Result<u64> {
+        let owner = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(network_config.signer().clone()))
+            .connect_http(network_config.l1_url());
+        let implementation = StakeTableV4::deploy(&owner).await?;
+        let proxy = StakeTableV4::new(st_addr, &owner);
+        let initialize = match upgrade {
+            V4Upgrade::Initialized => proxy.initializeV4().calldata().to_owned(),
+            V4Upgrade::NotInitialized => Default::default(),
+        };
+        let upgraded = proxy
+            .upgradeToAndCall(*implementation.address(), initialize)
+            .send()
+            .await?
+            .get_receipt()
+            .await?;
+        ensure!(upgraded.status(), "the upgrade to StakeTableV4 failed");
+
+        let key_update = slh_dsa_key_update(validator, &SlhDsaPrivKey::generate()?);
+        let validator = planned_txns.provider(validator).unwrap();
+        let key_updated = StakeTableV4::new(st_addr, validator)
+            .updateSlhDsaKey(key_update.slhDsaVK, key_update.slhDsaSig)
+            .send()
+            .await?
+            .get_receipt()
+            .await?;
+        ensure!(key_updated.status(), "the SLH-DSA key update failed");
+        Ok(key_updated.block_number.unwrap())
     }
 
     /// A StakeTableV3 on the L1 of `network_config`, and the transactions that register
