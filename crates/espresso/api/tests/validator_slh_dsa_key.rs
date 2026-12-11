@@ -1,17 +1,20 @@
 //! The SLH-DSA key a validator registered on L1, as the validators responses report it.
 //!
 //! v1 serves the validator record through serde, which writes the 32 bytes L1 stores as `0x` hex.
-//! A validator without a key keeps every field it had.
+//! v2 writes the key in the tagged form a stake table that names validators by SLH-DSA key gives
+//! it. A validator without a key keeps every field it had.
 
 use std::collections::BTreeSet;
 
 use alloy::primitives::{Address, U256};
+use espresso_api::proto;
 use espresso_types::v0_3::{AuthenticatedValidator, RegisteredValidator};
 use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 use hotshot_types::{
     addr::NetAddr,
     light_client::StateVerKey,
     signature_key::BLSPubKey,
+    slh_dsa::SlhDsaPubKey,
     traits::signature_key::{SignatureKey, StateSignatureKey},
     x25519,
 };
@@ -68,6 +71,19 @@ fn v1_key_is_the_one_new_field_of_a_validator() {
     );
     // Registering a key changes no other field.
     with_key["slh_dsa_key"] = Value::Null;
+    assert_eq!(with_key, without_key);
+}
+
+#[test]
+fn v2_key_is_tagged_base64_and_absent_without_one() {
+    let json = |key| serde_json::to_value(proto::Validator::from(validator(1, key))).unwrap();
+    let (mut with_key, without_key) = (json(Some(KEY)), json(None));
+
+    assert_eq!(without_key.get("slhDsaKey"), None);
+    let key = with_key.as_object_mut().unwrap().remove("slhDsaKey");
+    let tagged = SlhDsaPubKey::try_from(&KEY[..]).unwrap().to_string();
+    assert_eq!(key, Some(json!({ "key": tagged })));
+    // Registering a key changes no other field.
     assert_eq!(with_key, without_key);
 }
 
