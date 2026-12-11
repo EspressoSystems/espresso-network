@@ -220,7 +220,7 @@ impl TryFrom<StakeTableV3Events> for StakeTableEvent {
 /// Order decoded logs by their place on L1: block number, then index in the block.
 #[cfg_attr(not(feature = "node"), allow(dead_code))]
 fn sort_stake_table_events(
-    event_logs: Vec<(StakeTableV3Events, Log)>,
+    event_logs: Vec<(StakeTableEvent, Log)>,
 ) -> Result<Vec<(EventKey, StakeTableEvent)>, EventSortingError> {
     let mut events: Vec<(EventKey, StakeTableEvent)> = Vec::new();
 
@@ -232,12 +232,8 @@ fn sort_stake_table_events(
         Ok((block_number, log_index))
     };
 
-    for (e, log) in event_logs {
-        let k = key(&log)?;
-        let evt: StakeTableEvent = e
-            .try_into()
-            .map_err(|_| EventSortingError::InvalidStakeTableEvent)?;
-        events.push((k, evt));
+    for (event, log) in event_logs {
+        events.push((key(&log)?, event));
     }
 
     events.sort_by_key(|(key, _)| *key);
@@ -1713,9 +1709,9 @@ impl Fetcher {
     /// - `Ok(false)` if the event should be skipped (non-fatal error)
     /// - `Err(StakeTableError)` if a fatal error occurs
     #[cfg_attr(not(feature = "node"), allow(dead_code))]
-    fn validate_event(event: &StakeTableV3Events, log: &Log) -> Result<bool, StakeTableError> {
+    fn validate_event(event: &StakeTableEvent, log: &Log) -> Result<bool, StakeTableError> {
         match event {
-            StakeTableV3Events::ConsensusKeysUpdatedV2(evt) => {
+            StakeTableEvent::KeyUpdateV2(evt) => {
                 if let Err(err) = evt.authenticate() {
                     tracing::warn!(
                         %err,
@@ -1725,7 +1721,7 @@ impl Fetcher {
                     return Ok(false);
                 }
             },
-            StakeTableV3Events::CommissionUpdated(evt)
+            StakeTableEvent::CommissionUpdate(evt)
                 if evt.newCommission > COMMISSION_BASIS_POINTS =>
             {
                 return Err(StakeTableError::InvalidCommission(
@@ -1895,18 +1891,23 @@ impl Fetcher {
 
     /// Decode logs, dropping the ones that fail authentication.
     #[cfg(feature = "node")]
-    fn decode_events(logs: Vec<Log>) -> Result<Vec<(StakeTableV3Events, Log)>, StakeTableError> {
+    fn decode_events(logs: Vec<Log>) -> Result<Vec<(StakeTableEvent, Log)>, StakeTableError> {
         logs.into_iter()
-            .filter_map(|log| {
-                let event =
-                    StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data).ok()?;
-                match Self::validate_event(&event, &log) {
-                    Ok(true) => Some(Ok((event, log))),
-                    Ok(false) => None,
-                    Err(e) => Some(Err(e)),
-                }
-            })
+            .filter_map(|log| Self::decode_event(log).transpose())
             .collect()
+    }
+
+    /// Decode and validate one log. None for a log that does not decode or that
+    /// [`Self::validate_event`] does not keep.
+    #[cfg(feature = "node")]
+    fn decode_event(log: Log) -> Result<Option<(StakeTableEvent, Log)>, StakeTableError> {
+        let Ok(event) = StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data) else {
+            return Ok(None);
+        };
+        let event = event
+            .try_into()
+            .map_err(|_| EventSortingError::InvalidStakeTableEvent)?;
+        Ok(Self::validate_event(&event, &log)?.then_some((event, log)))
     }
 
     /// Fetch all stake table events in a single request.
