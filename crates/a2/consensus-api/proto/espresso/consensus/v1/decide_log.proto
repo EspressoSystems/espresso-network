@@ -95,12 +95,18 @@ message Progress {
   uint64 newest_view = 1;
 }
 
-// The stake table of an epoch.
+// The stake table of an epoch, and what the node stores of the epoch's membership.
 message StakeTable {
   uint64 epoch = 1;
 
   // The table's entries, bincode-encoded as consensus nodes exchange them.
   bytes table = 2;
+
+  // The validators of the table with the block reward and the table's hash, and every validator
+  // registered on L1 then: a bincode-encoded `EpochMembership` of the `membership` crate with only
+  // its `stake` and `validators`, in the format `Start.body_format` announces. Empty if the node
+  // stores neither, as for an epoch that runs on the genesis stake table.
+  bytes membership = 3;
 }
 
 // The records the validators signed about their API services for an epoch, newest per
@@ -116,7 +122,8 @@ message Start {
   // The earliest entry the node keeps; absent if it keeps none.
   optional uint64 earliest_height = 1;
 
-  // The format of every `Body` on this stream. A subscriber that cannot read it should stop.
+  // The format of every `Body` and of the encoded table and membership of every `StakeTable` on
+  // this stream. A subscriber that cannot read it should stop.
   uint32 body_format = 2;
 
   // How many views behind the newest decide an entry is final: the node decides no height

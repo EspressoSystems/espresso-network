@@ -8,7 +8,8 @@ use bytes::Bytes;
 use consensus_api::{
     TransactionsServer,
     proto::{
-        SubmitTransactionRequest, SubmitTransactionResponse, transactions_server::Transactions,
+        StakeTable, SubmitTransactionRequest, SubmitTransactionResponse,
+        transactions_server::Transactions,
     },
 };
 use consensus_store::Store;
@@ -22,6 +23,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     traits::election::{Membership as _, MembershipSnapshot as _},
 };
+use membership::{EpochMembership, MembershipStore};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -30,8 +32,8 @@ use crate::{
     store::ConsensusStore,
 };
 
-/// Binds the API to `addr`: the decide log over `store`, with the stake tables of `membership`
-/// and the payloads of `payloads`, and transaction submission to the coordinator behind
+/// Binds the API to `addr`: the decide log over `store`, with `stake_tables` and the payloads of
+/// `payloads`, and transaction submission to the coordinator behind
 /// `client`, of transactions in requests of up to `max_message` bytes.
 ///
 /// Returns the address it is bound to, which differs from `addr` for port 0, and the server,
@@ -39,7 +41,7 @@ use crate::{
 pub fn bind<S: Store>(
     store: ConsensusStore<SeqTypes, S>,
     epoch_height: u64,
-    membership: EpochMembershipCoordinator<SeqTypes>,
+    stake_tables: MembershipStakeTables,
     payloads: PayloadQueue,
     client: ClientApi<SeqTypes>,
     max_message: NonZeroUsize,
@@ -51,12 +53,8 @@ pub fn bind<S: Store>(
     // Without TCP_NODELAY a small answer waits for the client's delayed acknowledgement.
     let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
     let bound = incoming.local_addr()?;
-    let (decide_log, dispatcher) = decide_log::server(
-        store,
-        epoch_height,
-        Arc::new(MembershipStakeTables { membership }),
-        payloads,
-    );
+    let (decide_log, dispatcher) =
+        decide_log::server(store, epoch_height, Arc::new(stake_tables), payloads);
     let server = tonic::transport::Server::builder()
         .add_service(decide_log)
         .add_service(transactions(client, max_message))
@@ -81,19 +79,34 @@ fn transactions(
         .max_decoding_message_size(max_message.get())
 }
 
-/// The stake tables of the node's membership, each as the list of its validators.
-struct MembershipStakeTables {
-    membership: EpochMembershipCoordinator<SeqTypes>,
+/// The stake tables of the node's membership, each as the list of its validators, with what the
+/// node stores of the epoch.
+pub struct MembershipStakeTables {
+    pub membership: EpochMembershipCoordinator<SeqTypes>,
+    pub store: MembershipStore,
 }
 
 #[async_trait]
 impl StakeTables for MembershipStakeTables {
-    async fn stake_table(&self, epoch: EpochNumber) -> anyhow::Result<Option<Bytes>> {
+    /// Membership stores an epoch's stake and validators only once it installs the next epoch, so
+    /// they can be missing here at first; the decide log sends the table again once they change.
+    async fn stake_table(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTable>> {
         let Some(snapshot) = self.membership.membership().snapshot(epoch) else {
             return Ok(None);
         };
         let table: Vec<_> = snapshot.stake_table().cloned().collect();
-        Ok(Some(bincode::serialize(&table)?.into()))
+        let mut stored = self.store.membership(epoch).await?;
+        stored.drb_result = None;
+        stored.root = None;
+        let membership = match stored == EpochMembership::default() {
+            true => Bytes::new(),
+            false => bincode::serialize(&stored)?.into(),
+        };
+        Ok(Some(StakeTable {
+            epoch: *epoch,
+            table: bincode::serialize(&table)?.into(),
+            membership,
+        }))
     }
 }
 

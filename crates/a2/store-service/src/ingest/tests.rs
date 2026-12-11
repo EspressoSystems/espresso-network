@@ -30,7 +30,9 @@ use hotshot_types::{
     data::{BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, ViewNumber},
     traits::{BlockPayload, EncodeBytes},
 };
-use store_api::{BlockState, Item, Missing, Order, Part, PayloadSource, Store, wire};
+use store_api::{
+    BlockState, EpochMembership, Item, Missing, Order, Part, PayloadSource, Store, wire,
+};
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -142,8 +144,8 @@ async fn takes_and_acknowledges_offered_payloads() {
     eventually(async || log.acked_payloads().len() == 3).await;
 }
 
-/// The state after a block, the stake tables and the service records are stored, leaving out
-/// what does not decode.
+/// The state after a block, the stake tables with the membership they carry, and the service
+/// records are stored, leaving out what does not decode.
 #[tokio::test]
 async fn stores_the_state_stake_tables_and_records() {
     let (log, entries, _offers) = FakeLog::new();
@@ -158,16 +160,21 @@ async fn stores_the_state_stake_tables_and_records() {
     let table: Vec<PeerConfig<SeqTypes>> = Vec::new();
     let epoch = EpochNumber::new(3);
     let record = signed_record(*epoch, 0, 1, "api");
+    let mut membership = EpochMembership::default();
+    membership.stake = Some((Default::default(), None, None));
+    membership.validators = Some(Default::default());
     let events = [
         start(20, 0),
         entry(&items[0], Some(state)),
         Event::StakeTable(StakeTable {
             epoch: *epoch,
             table: wire::encode(&table).unwrap(),
+            membership: wire::encode(&membership).unwrap(),
         }),
         Event::StakeTable(StakeTable {
             epoch: *epoch + 1,
             table: Bytes::from_static(b"garbage"),
+            membership: Bytes::from_static(b"garbage"),
         }),
         Event::ServiceRecords(ServiceRecords {
             epoch: *epoch,
@@ -181,6 +188,9 @@ async fn stores_the_state_stake_tables_and_records() {
     eventually(async || store.service_records(Some(epoch)).await.unwrap() == records).await;
     assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table));
     assert_eq!(store.stake_table(epoch + 1).await.unwrap(), None);
+    assert_eq!(store.membership(epoch).await.unwrap(), membership);
+    let none = EpochMembership::default();
+    assert_eq!(store.membership(epoch + 1).await.unwrap(), none);
     let state = BlockState {
         frontier: None,
         chain_config: ChainConfig::default(),

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use committable::Committable;
 use consensus_api::{
     BODY_FORMAT,
-    proto::{Body, Decided as Entry, State},
+    proto::{Body, Decided as Entry, StakeTable, State},
 };
 use consensus_store::Store;
 use hotshot_types::{data::EpochNumber, traits::node_implementation::NodeType};
@@ -20,8 +20,9 @@ use crate::store::{ConsensusStore, Decided};
 /// The stake tables the node has built, which the application encodes.
 #[async_trait]
 pub trait StakeTables: Send + Sync + 'static {
-    /// The encoded stake table of `epoch`, if the node has built it.
-    async fn stake_table(&self, epoch: EpochNumber) -> anyhow::Result<Option<Bytes>>;
+    /// The encoded stake table of `epoch` and what the node stores of the epoch's membership, if
+    /// the node has built the table.
+    async fn stake_table(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTable>>;
 }
 
 /// The [`Source`] over a node's consensus store.
@@ -79,7 +80,7 @@ impl<T: NodeType, S: Store> Source for StoreSource<T, S> {
         self.store.ack(&ranges).await
     }
 
-    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<Bytes>> {
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>> {
         self.stake_tables.stake_table(EpochNumber::new(epoch)).await
     }
 

@@ -1,16 +1,71 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
 
+use alloy::primitives::U256;
 use consensus_api::{
     TransactionsClient,
     proto::{SubmitTransactionRequest, transactions_server::Transactions},
 };
+use consensus_store::mem::MemStore;
+use espresso_types::{
+    StakeTableHash,
+    v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
+};
 use hotshot_new_protocol::client::CoordinatorClient;
+use hotshot_types::{data::EpochNumber, signature_key::BLSPubKey};
+use membership::{EpochMembership, MembershipStore};
 use tonic::{
     Code, Request,
     transport::{Server, server::TcpIncoming},
 };
 
-use super::TransactionService;
+use super::{MembershipStakeTables, StakeTables, TransactionService};
+use crate::state_signer::tests::membership_in;
+
+/// A stake table comes with the stake and validators the node stores of its epoch, which decode as
+/// stored, without the rest of the epoch's membership, and with nothing for an epoch the node
+/// stores nothing of.
+#[tokio::test]
+async fn stake_tables_carry_the_stored_membership() {
+    let store = MembershipStore::kv(Arc::new(MemStore::new()));
+    let tables = MembershipStakeTables {
+        membership: membership_in(store.clone()),
+        store: store.clone(),
+    };
+    let registered = RegisteredValidator::<BLSPubKey>::mock();
+    let account = registered.account;
+    let mut stored = EpochMembership::default();
+    stored.stake = Some((
+        [(account, AuthenticatedValidator::mock())]
+            .into_iter()
+            .collect(),
+        Some(RewardAmount(U256::from(5))),
+        Some(StakeTableHash::from_raw([3; 32])),
+    ));
+    stored.validators = Some([(account, registered)].into_iter().collect());
+    stored.drb_result = Some([7; 32]);
+    store
+        .save(EpochNumber::new(1), stored.clone())
+        .await
+        .unwrap();
+
+    let table = tables
+        .stake_table(EpochNumber::new(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!table.table.is_empty());
+    let sent: EpochMembership = bincode::deserialize(&table.membership).unwrap();
+    stored.drb_result = None;
+    assert_eq!(sent, stored);
+    let table = tables
+        .stake_table(EpochNumber::new(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(table.membership.is_empty());
+    let unknown = tables.stake_table(EpochNumber::new(9)).await.unwrap();
+    assert!(unknown.is_none());
+}
 
 /// A transaction that does not decode is refused as invalid, without reaching consensus.
 #[tokio::test]
