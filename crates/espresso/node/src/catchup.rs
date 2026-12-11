@@ -32,7 +32,7 @@ use futures::{
     stream::FuturesUnordered,
 };
 use hotshot_metrics::{Counter, CounterFamily, Metrics};
-use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain;
+use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain_parts;
 use hotshot_types::{
     ValidatorConfig, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock, network::NetworkConfig,
@@ -271,6 +271,48 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
             })
             .await
     }
+
+    /// The leaf chain from `height`, from the most reliable peer that serves one starting there.
+    async fn fetch_leaf_chain(&self, retry: usize, height: u64) -> anyhow::Result<Vec<Leaf2>> {
+        self.fetch(retry, |client| async move {
+            let chain = client
+                .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
+                .send()
+                .await?;
+            leaf_chain_starting_at(height, chain)
+        })
+        .await
+        .with_context(|| format!("failed to fetch leaf chain at height {height}"))
+    }
+
+    /// The cert2 stored at exactly `height`, from the most reliable peer that has one.
+    async fn fetch_cert2(
+        &self,
+        retry: usize,
+        height: u64,
+    ) -> anyhow::Result<Certificate2<SeqTypes>> {
+        self.fetch(retry, |client| async move {
+            client
+                .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(height))
+                .send()
+                .await
+        })
+        .await
+        .with_context(|| format!("failed to fetch cert2 for height {height}"))
+    }
+}
+
+/// `chain` if it is a leaf chain from `height`: not empty, and its first leaf at `height`.
+pub(crate) fn leaf_chain_starting_at(height: u64, chain: Vec<Leaf2>) -> anyhow::Result<Vec<Leaf2>> {
+    let first = chain
+        .first()
+        .with_context(|| format!("empty leaf chain for height {height}"))?;
+    ensure!(
+        first.height() == height,
+        "leaf chain for height {height} starts at height {}",
+        first.height()
+    );
+    Ok(chain)
 }
 
 /// Verify a legacy (pre-V6) leaf chain
@@ -365,18 +407,9 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
         height: u64,
     ) -> anyhow::Result<Leaf2> {
         // Fetch the leaf chain. For new protocol heights this is a leaf range
-        // `[height..=cert2_height]`
+        // `[height..=cert2_height]`, which a peer may cut to fit one message;
         // for legacy-protocol heights it's a 3-chain.
-        let leaf_chain = self
-            .fetch(retry, |client| async move {
-                let chain = client
-                    .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
-                    .send()
-                    .await?;
-                anyhow::Ok(chain)
-            })
-            .await
-            .with_context(|| format!("failed to fetch leaf chain at height {height}"))?;
+        let leaf_chain = self.fetch_leaf_chain(retry, height).await?;
 
         let first = leaf_chain
             .first()
@@ -392,22 +425,19 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 .last()
                 .ok_or_else(|| anyhow!("empty leaf chain returned for height {height}"))?
                 .height();
-            let cert2 = self
-                .fetch(retry, |client| async move {
-                    let cert2 = client
-                        .get::<Certificate2<SeqTypes>>(&paths::catchup_cert2(cert2_height))
-                        .send()
-                        .await?;
-                    anyhow::Ok(cert2)
-                })
-                .await
-                .with_context(|| format!("failed to fetch cert2 for height {cert2_height}"))?;
+            let cert2 = self.fetch_cert2(retry, cert2_height).await?;
 
-            verify_new_protocol_leaf_chain(leaf_chain, &coordinator, height, &upgrade_lock, cert2)
-                .await
-                .with_context(|| {
-                    format!("failed to verify leaf chain with cert2 at height {height}")
-                })
+            verify_new_protocol_leaf_chain_parts(
+                leaf_chain,
+                &coordinator,
+                height,
+                &upgrade_lock,
+                cert2,
+                |from| self.fetch_leaf_chain(retry, from),
+                |height| self.fetch_cert2(retry, height),
+            )
+            .await
+            .with_context(|| format!("failed to verify leaf chain with cert2 at height {height}"))
         } else {
             verify_legacy_leaf_chain(leaf_chain, &coordinator, height).await
         }
@@ -2239,5 +2269,44 @@ mod test {
         catchup.fetch_chain_config(config.commit()).await.unwrap();
         assert_eq!(start.elapsed(), FALLBACK_DELAY);
         assert_eq!(fallback_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    /// A leaf chain is accepted as it is when it starts at the height asked for, and rejected when
+    /// it is empty or starts at another height.
+    #[tokio::test]
+    async fn test_leaf_chain_starting_at() {
+        let leaves: Vec<Leaf2> = light_client::testing::leaf_chain(1..=4, NEW_PROTOCOL_VERSION)
+            .await
+            .iter()
+            .map(|leaf| leaf.leaf().clone())
+            .collect();
+        let from_2 = leaves[1..].to_vec();
+        assert_eq!(from_2[0].height(), 2);
+
+        assert_eq!(
+            leaf_chain_starting_at(2, from_2.clone()).unwrap(),
+            from_2,
+            "a chain from the height asked for is returned as it is"
+        );
+        assert!(
+            leaf_chain_starting_at(1, from_2.clone()).is_err(),
+            "a chain from above the height asked for is rejected"
+        );
+        assert!(
+            leaf_chain_starting_at(3, from_2.clone()).is_err(),
+            "a chain from below the height asked for is rejected"
+        );
+        assert!(
+            leaf_chain_starting_at(2, vec![]).is_err(),
+            "an empty chain is rejected"
+        );
+
+        let single = leaves[3..].to_vec();
+        assert_eq!(single[0].height(), 4);
+        assert_eq!(
+            leaf_chain_starting_at(4, single.clone()).unwrap(),
+            single,
+            "a single leaf at the height asked for is returned as it is"
+        );
     }
 }

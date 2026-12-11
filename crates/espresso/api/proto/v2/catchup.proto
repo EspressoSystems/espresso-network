@@ -172,7 +172,10 @@ service CatchupService {
     option (google.api.http) = {get: "/v2/catchup/chain-config"};
   }
 
-  // Get the leaves from the given height up to the next decide
+  // Get the leaves from the given height up to the next decide. A chain whose leaves take more than
+  // one request-response message (10 MiB of bincode, less 64 KiB) is cut: it still ends with the
+  // finalizing leaf, after a gap; ask again at the first missing height for the rest. A cut response
+  // can still be larger than a gRPC client's default 4 MiB receive limit
   rpc GetCatchupLeafChain(GetCatchupLeafChainRequest) returns (CatchupLeafChainResponse) {
     option (google.api.http) = {get: "/v2/catchup/leaf-chain"};
   }
