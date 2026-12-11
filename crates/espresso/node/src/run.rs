@@ -278,11 +278,14 @@ where
         return Ok(NodeContext::Follower(Box::new(ctx)));
     }
 
+    let keys: KeySet = opt.key_set.try_into()?;
+    keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION)?;
     let KeySet {
         staking,
         state,
         x25519,
-    } = opt.key_set.try_into()?;
+        slh_dsa,
+    } = keys;
 
     let network_params = NetworkParams {
         cliquenet_bind_addr: opt.cliquenet_bind_address,
@@ -294,6 +297,7 @@ where
         public_api_url: opt.public_api_url,
         private_staking_key: staking,
         private_state_key: state,
+        private_slh_dsa_key: slh_dsa,
         config_peers: opt.config_peers,
         catchup: CatchupParams {
             state_peers: opt.state_peers,

@@ -4,6 +4,7 @@ use hotshot_types::{
     HotShotConfig, PeerConfig, ValidatorConfig, VersionedDaCommittee,
     addr::NetAddr,
     network::{BuilderType, NetworkConfig, RandomBuilderConfig},
+    traits::signature_key::{SchemeId, SignatureKey},
     x25519,
 };
 use serde::{Deserialize, Serialize};
@@ -278,12 +279,23 @@ impl PublicNetworkConfig {
         self,
         my_own_validator_config: ValidatorConfig<SeqTypes>,
     ) -> anyhow::Result<NetworkConfig<SeqTypes>> {
+        let slh_dsa_key =
+            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::SlhDsa);
         let node_index = self
             .config
             .known_nodes_with_stake
             .iter()
-            .position(|peer| peer.stake_table_entry.stake_key == my_own_validator_config.public_key)
-            .unwrap_or(0) as u64;
+            .position(|peer| {
+                let key = peer.stake_table_entry.stake_key;
+                key == my_own_validator_config.public_key || Some(key) == slh_dsa_key
+            })
+            .unwrap_or_else(|| {
+                tracing::info!(
+                    bls_key = %my_own_validator_config.public_key,
+                    "this node is not in the config's start-up stake table, so its node index is 0"
+                );
+                0
+            }) as u64;
 
         Ok(NetworkConfig {
             rounds: self.rounds,
@@ -454,5 +466,101 @@ mod tests {
 }
         "#;
         let _public_config: PublicNetworkConfig = serde_json::from_str(json_str).unwrap();
+    }
+
+    /// A node finds its index in `known_nodes_with_stake` by either of its keys: its BLS key, or
+    /// the SLH-DSA key of the secret its private key holds.
+    mod node_index {
+        use alloy::primitives::U256;
+        use hotshot_types::{
+            PeerConfig, ValidatorConfig,
+            consensus_signature::ConsensusPrivKey,
+            slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
+            traits::signature_key::SignatureKey,
+        };
+
+        use super::{NetworkConfig, PublicNetworkConfig};
+        use crate::{PubKey, SeqTypes};
+
+        /// The root of the SLH-DSA-SHA2-128f key whose key seed is the bytes 1 to 48, as
+        /// `openssl genpkey -algorithm SLH-DSA-SHA2-128f -pkeyopt hexseed:0102..2f30` (OpenSSL
+        /// 3.5) gives it. The key is a real one, so it also parses where hotshot-types derives
+        /// the public half again and compares it.
+        const NODE_SLH_DSA_ROOT: [u8; 16] = [
+            0xa3, 0x35, 0x6a, 0x12, 0x83, 0xac, 0x92, 0xdc, 0xae, 0x6a, 0x36, 0x96, 0x0a, 0xce,
+            0x26, 0x00,
+        ];
+
+        #[test]
+        fn node_named_by_its_slh_dsa_key_takes_its_position() {
+            let secret = node_slh_dsa_secret();
+            let node = node_config(secret.clone());
+            let peers = vec![
+                slh_dsa_peer(1),
+                slh_dsa_peer(2),
+                peer_named(PubKey::SlhDsa(secret.public_key())),
+                slh_dsa_peer(3),
+            ];
+
+            assert_eq!(node_index(peers, node), 2);
+        }
+
+        #[test]
+        fn node_named_by_its_bls_key_takes_its_position() {
+            let node = node_config(node_slh_dsa_secret());
+            let peers = vec![bls_peer(1), node.public_config(), bls_peer(2)];
+
+            assert_eq!(node_index(peers, node), 1);
+        }
+
+        /// The index `into_network_config` gives `node` in a config whose stake table is `peers`.
+        fn node_index(peers: Vec<PeerConfig<SeqTypes>>, node: ValidatorConfig<SeqTypes>) -> u64 {
+            let mut config = NetworkConfig::<SeqTypes>::default();
+            config.config.known_nodes_with_stake = peers;
+            PublicNetworkConfig::from(config)
+                .into_network_config(node)
+                .unwrap()
+                .node_index
+        }
+
+        /// The node's validator config, whose private key holds `slh_dsa` beside its BLS secret.
+        fn node_config(slh_dsa: SlhDsaPrivKey) -> ValidatorConfig<SeqTypes> {
+            let config = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
+                [7; 32],
+                0,
+                U256::ONE,
+                true,
+            );
+            let private_key =
+                ConsensusPrivKey::new(config.private_key.bls().clone(), Some(slh_dsa));
+            ValidatorConfig {
+                private_key,
+                ..config
+            }
+        }
+
+        fn node_slh_dsa_secret() -> SlhDsaPrivKey {
+            let bytes: Vec<u8> = (1..=48).chain(NODE_SLH_DSA_ROOT).collect();
+            SlhDsaPrivKey::try_from(bytes.as_slice()).unwrap()
+        }
+
+        fn bls_peer(seed: u8) -> PeerConfig<SeqTypes> {
+            ValidatorConfig::<SeqTypes>::generated_from_seed_indexed([seed; 32], 0, U256::ONE, true)
+                .public_config()
+        }
+
+        /// A peer named by an SLH-DSA key that is not the node's.
+        fn slh_dsa_peer(seed: u8) -> PeerConfig<SeqTypes> {
+            peer_named(PubKey::SlhDsa(
+                SlhDsaPubKey::try_from([seed; 32].as_slice()).unwrap(),
+            ))
+        }
+
+        fn peer_named(key: PubKey) -> PeerConfig<SeqTypes> {
+            PeerConfig {
+                stake_table_entry: key.stake_table_entry(U256::ONE),
+                ..bls_peer(100)
+            }
+        }
     }
 }

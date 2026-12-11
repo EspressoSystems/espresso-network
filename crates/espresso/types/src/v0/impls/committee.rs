@@ -251,13 +251,15 @@ impl EpochCommittees {
         inner.genesis.stake(key)
     }
 
-    pub fn latest_account(&self, key: &PubKey) -> Option<Address> {
+    /// The account of the newest loaded epoch that names any of `keys`.
+    ///
+    /// A node has a key of each scheme, and each epoch names its members by the keys of one scheme.
+    pub fn latest_account_for(&self, keys: &[PubKey]) -> Option<Address> {
         let inner = self.inner.read();
-        inner
-            .snapshots
-            .values()
-            .rev()
-            .find_map(|snap| snap.inner.committee.address_mapping.get(key).copied())
+        inner.snapshots.values().rev().find_map(|snap| {
+            keys.iter()
+                .find_map(|key| snap.inner.committee.address_mapping.get(key).copied())
+        })
     }
 
     /// Fetch the fixed block reward and update it if its None.
@@ -4894,5 +4896,167 @@ mod tests {
             seeded.epoch_block_reward(EpochNumber::new(epoch)),
             walked_reward
         );
+    }
+
+    /// A node holds a key of each scheme, and each epoch names its members by the keys of one
+    /// scheme: `latest_account_for` takes the newest epoch that names the node by either key.
+    mod latest_account_for {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::{
+            light_client::StateVerKey, slh_dsa::SlhDsaPubKey,
+            traits::signature_key::StateSignatureKey,
+        };
+
+        use super::*;
+        use crate::v0_3::{IndexedStake, RegisteredValidator};
+
+        /// The older stored epoch, whose table names its members by BLS key.
+        const BLS_EPOCH: EpochNumber = EpochNumber::new(3);
+        /// The newer stored epoch, whose table names its members by SLH-DSA key.
+        const SLH_DSA_EPOCH: EpochNumber = EpochNumber::new(4);
+
+        /// The key seed of the node under test.
+        const NODE: u8 = 7;
+
+        #[tokio::test]
+        async fn newest_epoch_wins_whatever_the_order_of_the_keys() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            let older = Address::repeat_byte(0xa1);
+            let newer = Address::repeat_byte(0xa2);
+            // Each epoch names the node by its key of the epoch's scheme only.
+            assert_eq!(committees.latest_account_for(&[bls_key(NODE)]), Some(older));
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE)]),
+                Some(newer)
+            );
+
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE), bls_key(NODE)]),
+                Some(newer),
+                "SLH-DSA key first"
+            );
+            assert_eq!(
+                committees.latest_account_for(&[bls_key(NODE), slh_dsa_key(NODE)]),
+                Some(newer),
+                "BLS key first"
+            );
+        }
+
+        #[tokio::test]
+        async fn older_bls_epoch_finds_a_node_the_newer_epoch_does_not_name() {
+            let committees = committees_with_stored(vec![
+                stored(
+                    BLS_EPOCH,
+                    [validator(0xa1, NODE), validator(0xb1, 8)],
+                    SchemeId::Bls,
+                ),
+                stored(
+                    SLH_DSA_EPOCH,
+                    [validator(0xb2, 8), validator(0xc2, 9)],
+                    SchemeId::SlhDsa,
+                ),
+            ])
+            .await;
+            let older = Address::repeat_byte(0xa1);
+            assert!(
+                committees.snapshot(SLH_DSA_EPOCH).is_some(),
+                "the SLH-DSA epoch was not loaded"
+            );
+
+            assert_eq!(committees.latest_account_for(&[bls_key(NODE)]), Some(older));
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE), bls_key(NODE)]),
+                Some(older)
+            );
+        }
+
+        #[tokio::test]
+        async fn keys_no_loaded_epoch_names_give_none() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            let unnamed = 99;
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
+
+            assert_eq!(
+                committees.latest_account_for(&[bls_key(unnamed), slh_dsa_key(unnamed)]),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn no_keys_give_none() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
+
+            assert_eq!(committees.latest_account_for(&[]), None);
+        }
+
+        /// The BLS epoch names the node by its BLS key under the account `0xa1..`, the newer
+        /// SLH-DSA epoch by its SLH-DSA key under the account `0xa2..`.
+        fn two_epochs_naming_the_node() -> Vec<IndexedStake> {
+            vec![
+                stored(
+                    BLS_EPOCH,
+                    [validator(0xa1, NODE), validator(0xb1, 8)],
+                    SchemeId::Bls,
+                ),
+                stored(
+                    SLH_DSA_EPOCH,
+                    [validator(0xa2, NODE), validator(0xb2, 8)],
+                    SchemeId::SlhDsa,
+                ),
+            ]
+        }
+
+        /// The membership of a chain whose epochs start at 1, after it reloads `stakes` from
+        /// storage.
+        async fn committees_with_stored(stakes: Vec<IndexedStake>) -> EpochCommittees {
+            let mut committees =
+                committees_from_first_epoch(EpochNumber::new(1), fetcher_with_latest_stake(stakes));
+            committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
+            committees
+        }
+
+        fn stored<const N: usize>(
+            epoch: EpochNumber,
+            validators: [AuthenticatedValidator<BLSPubKey>; N],
+            scheme: SchemeId,
+        ) -> IndexedStake {
+            let table: AuthenticatedValidatorMap =
+                validators.into_iter().map(|v| (v.account, v)).collect();
+            (epoch, (table, None), None, scheme)
+        }
+
+        /// A validator under the account of `account`, with the BLS key and the SLH-DSA key of
+        /// `key_seed`.
+        fn validator(account: u8, key_seed: u8) -> AuthenticatedValidator<BLSPubKey> {
+            RegisteredValidator {
+                account: Address::repeat_byte(account),
+                stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([key_seed; 32], 0).0),
+                state_ver_key: Some(StateVerKey::generated_from_seed_indexed([key_seed; 32], 0).0),
+                stake: U256::from(1000),
+                commission: 500,
+                delegators: Default::default(),
+                authenticated: true,
+                x25519_key: None,
+                p2p_addr: None,
+                slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
+            }
+            .try_into()
+            .expect("an authenticated validator with keys")
+        }
+
+        fn bls_key(key_seed: u8) -> PubKey {
+            PubKey::Bls(BLSPubKey::generated_from_seed_indexed([key_seed; 32], 0).0)
+        }
+
+        fn slh_dsa_key(key_seed: u8) -> PubKey {
+            PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap())
+        }
+
+        fn slh_dsa_bytes(key_seed: u8) -> [u8; 32] {
+            let mut bytes = [key_seed; 32];
+            bytes[31] = 0x5a;
+            bytes
+        }
     }
 }

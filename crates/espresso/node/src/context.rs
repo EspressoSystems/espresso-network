@@ -38,7 +38,7 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    traits::election::Membership,
+    traits::{election::Membership, signature_key::SchemeId},
     upgrade_config::UpgradeConfig,
     x25519,
 };
@@ -195,7 +195,10 @@ where
                     .decided_upgrade_cert()
                     .map(|cert| cert.data.old_version),
             ),
-            pub_key,
+            &[
+                validator_config.public_key,
+                crate::own_consensus_key(&validator_config, SchemeId::SlhDsa),
+            ],
             validator_config
                 .x25519_keypair
                 .as_ref()
@@ -627,7 +630,7 @@ fn running_version(upgrade_lock: &UpgradeLock<SeqTypes>) -> Version {
 /// Applies the stored anchor's epoch to `network` and dials the active validators at the L1
 /// finalized block that it does not hold, selected at each of `versions` and named by the scheme
 /// of that selection (see [`startup_selection_versions`]). Returns the keys of all of them with
-/// connect info, without `own_key` and without any entry for `own_x25519`.
+/// connect info, without the node's own keys `own_keys` and without any entry for `own_x25519`.
 ///
 /// Held keys keep the connect info of the held tables, which may be older than L1's. A dial error
 /// fails startup. The first `apply_epoch` for a higher epoch with a table drops the dialed peers
@@ -637,7 +640,7 @@ async fn connect_startup_peers(
     membership_coordinator: &EpochMembershipCoordinator<SeqTypes>,
     initializer: &HotShotInitializer<SeqTypes>,
     versions: Vec<Version>,
-    own_key: PubKey,
+    own_keys: &[PubKey],
     own_x25519: Option<x25519::PublicKey>,
 ) -> anyhow::Result<Vec<PubKey>> {
     // Dials the N-1/N/N+1 window of the stored anchor; a node behind it is seeded after start.
@@ -682,7 +685,7 @@ async fn connect_startup_peers(
             own_x25519.as_ref(),
         );
         let (l1_active_keys, targets) =
-            startup_dial_targets(&own_key, validators.into_iter(), &held);
+            startup_dial_targets(own_keys, validators.into_iter(), &held);
         let targets = targets
             .into_iter()
             .map(|(key, (x25519_key, addr))| (key, (x25519_key.into(), addr)))
@@ -753,15 +756,15 @@ fn startup_validators<'a>(
 /// A validator key with its x25519 key and address.
 type DialTarget = (PubKey, (x25519::PublicKey, NetAddr));
 
-/// The keys of the `validators` other than `own_key` that have an x25519 key and an address, and
+/// The keys of the `validators` other than `own_keys` that have an x25519 key and an address, and
 /// the `(key, (x25519 key, address))` of those that `held` lacks.
 fn startup_dial_targets(
-    own_key: &PubKey,
+    own_keys: &[PubKey],
     validators: impl Iterator<Item = (PubKey, Option<x25519::PublicKey>, Option<NetAddr>)>,
     held: &HashSet<PubKey>,
 ) -> (Vec<PubKey>, Vec<DialTarget>) {
     let connectable: Vec<_> = validators
-        .filter(|(key, ..)| key != own_key)
+        .filter(|(key, ..)| !own_keys.contains(key))
         .filter_map(|(key, x25519_key, p2p_addr)| Some((key, (x25519_key?, p2p_addr?))))
         .collect();
     let keys = connectable.iter().map(|(key, _)| *key).collect();
@@ -1177,13 +1180,46 @@ mod tests {
         };
         let own_key = if is_own { key(1) } else { key(9) };
 
-        let (keys, targets) = startup_dial_targets(&own_key, [validator].into_iter(), &held);
+        let (keys, targets) = startup_dial_targets(&[own_key], [validator].into_iter(), &held);
 
         assert_eq!(keys, if listed { vec![key(1)] } else { vec![] });
         assert_eq!(
             targets.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             if dialed { vec![key(1)] } else { vec![] }
         );
+    }
+
+    /// Around the upgrade to 0.8 the node is named by its BLS key and by its SLH-DSA key. A
+    /// validator under any of `own_keys` is the node itself, in any order of `own_keys`, and is
+    /// neither listed nor dialed; the other validators are both. The same key given twice, by a
+    /// node without an SLH-DSA secret, leaves out only that key.
+    #[test]
+    fn startup_dial_targets_leave_out_every_own_key() {
+        let validators: Vec<_> = (1..=3).map(|i| (key(i), x25519_key(), addr())).collect();
+
+        for (own, others) in [
+            (vec![1, 2], vec![3]),
+            (vec![2, 1], vec![3]),
+            (vec![1, 1], vec![2, 3]),
+        ] {
+            let own_keys: Vec<_> = own.iter().map(|&i| key(i)).collect();
+
+            let (mut keys, mut targets) =
+                startup_dial_targets(&own_keys, validators.iter().cloned(), &HashSet::new());
+
+            let mut expected_keys: Vec<_> = others.iter().map(|&i| key(i)).collect();
+            let mut expected_targets: Vec<DialTarget> = validators
+                .iter()
+                .filter(|(key, ..)| expected_keys.contains(key))
+                .map(|(key, x25519_key, addr)| (*key, (x25519_key.unwrap(), addr.clone().unwrap())))
+                .collect();
+            keys.sort();
+            expected_keys.sort();
+            targets.sort();
+            expected_targets.sort();
+            assert_eq!(keys, expected_keys, "listed with own keys {own:?}");
+            assert_eq!(targets, expected_targets, "dialed with own keys {own:?}");
+        }
     }
 
     /// Startup selects at the running version, and also at the old version of a decided upgrade
