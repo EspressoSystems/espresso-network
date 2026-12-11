@@ -5053,6 +5053,7 @@ mod tests {
             "/v2/node/participation/proposal",
             "/v2/node/participation/vote",
             "/v2/node/payload-size",
+            "/v2/node/service-records",
             "/v2/node/stake-table",
             "/v2/node/sync-status",
             "/v2/node/transaction-count",
@@ -5314,6 +5315,13 @@ mod tests {
             &self,
             _request: tonic::Request<crate::proto::GetVoteParticipationRequest>,
         ) -> Result<tonic::Response<crate::proto::ParticipationResponse>, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+
+        async fn get_service_records(
+            &self,
+            _request: tonic::Request<crate::proto::GetServiceRecordsRequest>,
+        ) -> Result<tonic::Response<crate::proto::ServiceRecordsResponse>, tonic::Status> {
             Err(tonic::Status::internal("mock"))
         }
     }

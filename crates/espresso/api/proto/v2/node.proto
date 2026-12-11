@@ -365,6 +365,36 @@ message ParticipationResponse {
   repeated ParticipationEntry participation = 1;
 }
 
+message GetServiceRecordsRequest {
+  // The latest epoch with records when absent
+  optional uint64 epoch = 1;
+}
+
+message ServiceRecordsResponse {
+  // The epoch the records are for
+  uint64 epoch = 1;
+
+  // The newest record of each validator that has one
+  repeated ServiceRecord records = 2;
+}
+
+// A validator's API service, as the record it signed names it
+message ServiceRecord {
+  // The validator's staking key, TaggedBase64 `BLS_VER_KEY~`
+  string validator = 1;
+
+  // The URL of the validator's API service
+  string api_url = 2;
+
+  // Orders the records of one validator in an epoch: a higher sequence number replaces a lower one
+  uint64 sequence = 3;
+
+  // The encoded `espresso.consensus.v1.SignedServiceRecord`, exactly as signed, base64 in JSON.
+  // The fields above are read from it. To trust them without trusting this API, check that the
+  // record is for `epoch` and that its signature verifies against the stake table of `epoch`.
+  bytes signed = 4;
+}
+
 service NodeService {
   // Count the transactions in a block range, optionally in one namespace
   rpc GetTransactionCount(GetTransactionCountRequest) returns (TransactionCountResponse) {
@@ -433,5 +463,11 @@ service NodeService {
   // Get, per validator, the votes it cast as a fraction of an epoch's views
   rpc GetVoteParticipation(GetVoteParticipationRequest) returns (ParticipationResponse) {
     option (google.api.http) = {get: "/v2/node/participation/vote"};
+  }
+
+  // Get the API services of the validators of an epoch, as the records they signed name them. Not
+  // found if the epoch has none.
+  rpc GetServiceRecords(GetServiceRecordsRequest) returns (ServiceRecordsResponse) {
+    option (google.api.http) = {get: "/v2/node/service-records"};
   }
 }
