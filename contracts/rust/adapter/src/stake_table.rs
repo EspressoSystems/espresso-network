@@ -10,7 +10,9 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
-    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPubKey},
+    slh_dsa::{
+        self, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature,
+    },
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -22,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     field_to_u256,
-    sol_types::{StakeTableV3, *},
+    sol_types::{StakeTableV3, StakeTableV4, *},
     u256_to_field,
 };
 
@@ -182,6 +184,17 @@ pub fn sign_address_schnorr(schnorr_key_pair: &StateKeyPair, address: Address) -
     schnorr_key_pair.sign(&msg, CS_ID_SCHNORR)
 }
 
+/// Sign an Ethereum address with an SLH-DSA key: the proof of possession `StakeTableV4` takes.
+///
+/// Fails with [`slh_dsa::Error::Unsupported`] in a build without the `openssl` feature of
+/// `hotshot-types`.
+pub fn sign_address_slh_dsa(
+    slh_dsa_key: &SlhDsaPrivKey,
+    address: Address,
+) -> Result<SlhDsaSignature, slh_dsa::Error> {
+    slh_dsa_key.sign(&address.abi_encode())
+}
+
 /// Authenticate a Schnorr signature over an Ethereum address
 pub fn authenticate_schnorr_sig(
     schnorr_vk: &StateVerKey,
@@ -203,6 +216,29 @@ pub fn authenticate_bls_sig(
     if !bls_vk.validate(&ConsensusSignature::Bls(bls_sig.clone()), &msg) {
         return Err(StakeTableSolError::InvalidBlsSignature);
     }
+    Ok(())
+}
+
+/// Authenticate an SLH-DSA signature over an Ethereum address
+///
+/// The message is the one the BLS signature signs, under the empty SLH-DSA context.
+/// `StakeTableV4` checks only the length of the signature, so this is the only check of the proof
+/// of possession.
+///
+/// [`StakeTableSolError::SlhDsaInternal`] means that the verifier failed before it checked the
+/// signature. It says nothing about the signature, so a caller must not treat it as a failed
+/// proof.
+///
+/// OpenSSL reports a signature that does not verify as an error, so a failure inside its verify
+/// call cannot be told from one and is [`StakeTableSolError::InvalidSlhDsaSignature`] too.
+pub fn authenticate_slh_dsa_sig(
+    slh_dsa_key: &SlhDsaKeyBytes,
+    address: Address,
+    slh_dsa_sig: &[u8],
+) -> Result<(), StakeTableSolError> {
+    let key = SlhDsaPubKey::from(*slh_dsa_key);
+    let sig = SlhDsaSignature::try_from(slh_dsa_sig)?;
+    key.verify(&address.abi_encode(), &sig)?;
     Ok(())
 }
 
@@ -239,6 +275,17 @@ fn authenticate_schnorr_event(
     Ok(schnorr_vk)
 }
 
+/// Verify the SLH-DSA signature of an event and return the key.
+fn authenticate_slh_dsa_event(
+    account: Address,
+    slh_dsa_vk: FixedBytes<32>,
+    slh_dsa_sig: &[u8],
+) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+    let slh_dsa_key = SlhDsaKeyBytes(slh_dsa_vk);
+    authenticate_slh_dsa_sig(&slh_dsa_key, account, slh_dsa_sig)?;
+    Ok(slh_dsa_key)
+}
+
 /// Errors encountered when processing stake table events
 #[derive(Debug, thiserror::Error)]
 pub enum StakeTableSolError {
@@ -252,6 +299,25 @@ pub enum StakeTableSolError {
     InvalidBlsKey,
     #[error("Invalid Schnorr key")]
     InvalidSchnorrKey,
+    #[error("SLH-DSA signature invalid: {0}")]
+    InvalidSlhDsaSignature(#[source] slh_dsa::Error),
+    /// The verifier failed before it reached a verdict. Not a statement about any signature.
+    #[error("SLH-DSA verification failed to run: {0}")]
+    SlhDsaInternal(#[source] slh_dsa::Error),
+}
+
+impl From<slh_dsa::Error> for StakeTableSolError {
+    fn from(err: slh_dsa::Error) -> Self {
+        match err {
+            // What the bytes of an event decide, the same on every node, unless OpenSSL fails
+            // inside its verify call: it reports that as it reports a bad signature.
+            err @ (slh_dsa::Error::InvalidSignature
+            | slh_dsa::Error::PublicKeyLength { .. }
+            | slh_dsa::Error::SignatureLength { .. }) => Self::InvalidSlhDsaSignature(err),
+            // An OpenSSL failure, or a variant added later: this node alone would drop a key.
+            err => Self::SlhDsaInternal(err),
+        }
+    }
 }
 
 impl StakeTableV3::ValidatorRegisteredV3 {
@@ -290,6 +356,45 @@ impl StakeTableV3::ConsensusKeysUpdatedV2 {
             self.blsSig.into(),
             &self.schnorrSig,
         )
+    }
+}
+
+impl StakeTableV4::ValidatorRegisteredV4 {
+    /// Verify the Schnorr signature in the event and return the parsed key.
+    ///
+    /// The two proofs are checked on their own: a registration with a failed SLH-DSA proof still
+    /// registers the validator, without the SLH-DSA key.
+    pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
+        authenticate_schnorr_event(
+            self.account,
+            self.schnorrVK.clone().into(),
+            &self.schnorrSig,
+        )
+    }
+
+    /// Verify the SLH-DSA signature in the event and return the key.
+    pub fn authenticate_slh_dsa(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::SlhDsaKeyUpdated {
+    /// Verify the SLH-DSA signature in the event and return the key.
+    pub fn authenticate(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_event(self.validator, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::ConsensusKeysUpdatedV4 {
+    /// Verify the Schnorr and SLH-DSA signatures in the event and return the keys.
+    pub fn authenticate(&self) -> Result<(StateVerKey, SlhDsaKeyBytes), StakeTableSolError> {
+        let schnorr_vk = authenticate_schnorr_event(
+            self.account,
+            self.schnorrVK.clone().into(),
+            &self.schnorrSig,
+        )?;
+        let slh_dsa_key = authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)?;
+        Ok((schnorr_vk, slh_dsa_key))
     }
 }
 
