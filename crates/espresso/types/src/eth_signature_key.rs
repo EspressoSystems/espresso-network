@@ -8,10 +8,7 @@ use alloy::{
     signers::{
         self, SignerSync,
         k256::ecdsa::{SigningKey, VerifyingKey},
-        local::{
-            PrivateKeySigner,
-            coins_bip39::{English, Mnemonic},
-        },
+        local::{MnemonicBuilder, PrivateKeySigner, coins_bip39::English},
         utils::public_key_to_address,
     },
 };
@@ -82,12 +79,11 @@ impl EthKeyPair {
         index: impl Into<u32>,
     ) -> Result<Self, signers::local::LocalSignerError> {
         let index: u32 = index.into();
-        let mnemonic = Mnemonic::<English>::new_from_phrase(phrase.as_ref())?;
-        let derivation_path = format!("m/44'/60'/0'/0/{index}");
-        let derived_priv_key =
-            mnemonic.derive_key(derivation_path.as_str(), /* password */ None)?;
-        let signing_key: &SigningKey = derived_priv_key.as_ref();
-        Ok(signing_key.clone().into())
+        let signer = MnemonicBuilder::<English>::default()
+            .phrase(phrase.as_ref())
+            .derivation_path(format!("m/44'/60'/0'/0/{index}"))?
+            .build()?;
+        Ok(signer.credential().clone().into())
     }
 
     pub fn random() -> EthKeyPair {

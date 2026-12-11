@@ -127,12 +127,13 @@ impl<T: NodeType> Signer<T> {
         }
     }
 
-    /// The scheme of the stake table of `epoch`, or of the genesis stake table
-    /// for no epoch. It reads memory only, so it never starts a catchup.
+    /// The scheme [`Signer::sign`] signs a message of `epoch` with: that of the
+    /// stake table of `epoch`, or of the genesis stake table for no epoch. It
+    /// reads memory only, so it never starts a catchup.
     ///
     /// An epoch whose stake table is not in memory signs with BLS, the scheme of
     /// every key until a stake table can hold keys of another scheme.
-    fn scheme(&self, epoch: Option<EpochNumber>) -> SchemeId {
+    pub fn scheme(&self, epoch: Option<EpochNumber>) -> SchemeId {
         let Some(epoch) = epoch else {
             let genesis = self.memberships.membership().genesis_stake_tables();
             return stake_table_scheme(genesis.stake_table());
