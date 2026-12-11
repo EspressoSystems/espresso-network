@@ -295,6 +295,12 @@ impl ChainStore {
         self.backend.changes()
     }
 
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now; see [`Store::lease`](store_api::Store::lease).
+    pub async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        self.backend.lease(name, holder, ttl).await
+    }
+
     async fn decoded_part<T: DeserializeOwned>(
         &self,
         height: BlockNumber,

@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     ops::{Range, RangeInclusive},
     sync::Mutex,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -12,7 +13,7 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
 use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::backend::{Backend, Row, seconds_up};
 
@@ -33,6 +34,9 @@ struct State {
     indexes: BTreeMap<BlockNumber, PayloadIndex>,
 
     floor: BlockNumber,
+
+    /// The holder of each lease, and until when.
+    leases: BTreeMap<String, (String, Instant)>,
 }
 
 impl Default for Mem {
@@ -103,6 +107,21 @@ impl Backend for Mem {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.leases.retain(|_, (_, until)| *until > now);
+        let held = state
+            .leases
+            .get(name)
+            .is_none_or(|(current, _)| current == holder);
+        if held {
+            let lease = (holder.to_string(), now + ttl);
+            state.leases.insert(name.to_string(), lease);
+        }
+        Ok(held)
     }
 
     async fn read(

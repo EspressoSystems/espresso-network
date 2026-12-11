@@ -106,7 +106,7 @@ service Store {
   rpc ClearStakeTables(ClearStakeTablesRequest) returns (ClearStakeTablesResponse);
 
   // Takes or renews a lease, and says whether the holder holds it now. Leases tell the processes
-  // sharing the store which of them does a piece of work. Not served yet.
+  // sharing the store which of them does a piece of work.
   rpc Lease(LeaseRequest) returns (LeaseResponse);
 }
 

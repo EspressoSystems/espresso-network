@@ -52,10 +52,16 @@ const MIGRATIONS_TABLE: &str = "chain_migrations";
 /// The migrations of the tables, in order.
 ///
 /// They must stay quick and touch only the schema: they run before the store can be used.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "V1__init",
-    include_str!("../../migrations/postgres/chain/V1__init.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "V1__init",
+        include_str!("../../migrations/postgres/chain/V1__init.sql"),
+    ),
+    (
+        "V2__leases",
+        include_str!("../../migrations/postgres/chain/V2__leases.sql"),
+    ),
+];
 
 /// How long to wait before listening again after listening failed.
 const RELISTEN_DELAY: Duration = Duration::from_secs(1);
@@ -325,6 +331,29 @@ impl Backend for Postgres {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        // Times are the database's, so the holders' clocks do not matter. Leases whose time ran
+        // out long ago go, so that leases on passing work do not pile up.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM chain_leases WHERE expires < now() - interval '1 hour'")
+            .execute(&mut *tx)
+            .await?;
+        let held: Option<String> = sqlx::query_scalar(
+            "INSERT INTO chain_leases (name, holder, expires)
+             VALUES ($1, $2, now() + $3 * interval '1 millisecond')
+             ON CONFLICT (name) DO UPDATE SET holder = EXCLUDED.holder, expires = EXCLUDED.expires
+              WHERE chain_leases.holder = EXCLUDED.holder OR chain_leases.expires < now()
+             RETURNING holder",
+        )
+        .bind(name)
+        .bind(holder)
+        .bind(clamped(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held.is_some())
     }
 
     async fn read(

@@ -27,7 +27,10 @@ use store_api::{
     PayloadSource, PayloadStatus, RemoteStore, Store, Totals, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 use tonic::{
     Code,
     transport::{Server, server::TcpIncoming},
@@ -386,6 +389,18 @@ async fn stake_tables_and_records_read_back_as_saved() {
     }
 }
 
+/// A lease taken through a store service is held by its holder alone until its time runs out.
+#[tokio::test]
+async fn a_lease_is_held_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let ttl = Duration::from_millis(200);
+    assert!(remote.lease("work", "a", ttl).await.unwrap());
+    assert!(!remote.lease("work", "b", ttl).await.unwrap());
+    assert!(remote.lease("work", "a", ttl).await.unwrap());
+    sleep(ttl * 2).await;
+    assert!(remote.lease("work", "b", ttl).await.unwrap());
+}
+
 /// What the store does not serve yet is answered as unimplemented.
 #[tokio::test]
 async fn what_is_not_served_is_unimplemented() {
@@ -393,8 +408,8 @@ async fn what_is_not_served_is_unimplemented() {
     let mut client = proto::store_client::StoreClient::connect(url)
         .await
         .unwrap();
-    let request = proto::LeaseRequest::default();
-    let status = client.lease(request).await.unwrap_err();
+    let request = proto::ClearStakeTablesRequest::default();
+    let status = client.clear_stake_tables(request).await.unwrap_err();
     assert_eq!(status.code(), Code::Unimplemented);
 }
 

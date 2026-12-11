@@ -65,8 +65,8 @@ pub struct Parts {
 
     /// Whether `cert2` and `state_cert` are as complete as consensus made them.
     ///
-    /// True for a height from the decide log, or one whose certificates were checked from a peer
-    /// that knew them. A height without it may lack certificates it has.
+    /// True for a height from the decide log. A height without it may lack certificates it has,
+    /// since a peer's lack of a certificate is never taken as proof that there is none.
     pub certs_known: bool,
 
     /// The state after the block, as consensus sent it with the block.
