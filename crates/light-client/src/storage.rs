@@ -1656,6 +1656,52 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
+    /// A validator row is the JSON of its `RegisteredValidator`, with no column for a key. So a
+    /// validator registered through `StakeTableV4`, which has an SLH-DSA key and no BLS key, is
+    /// stored like any other.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_v4_validators_round_trip(#[case] backend: Backend) {
+        use committable::Committable;
+
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+
+        let mut with_both_keys: RegisteredValidator<BLSPubKey> = random_validator().into();
+        with_both_keys.slh_dsa_key = Some(rand::random::<[u8; 32]>().into());
+        let mut without_bls_key: RegisteredValidator<BLSPubKey> = random_validator().into();
+        without_bls_key.stake_table_key = None;
+        without_bls_key.slh_dsa_key = Some(rand::random::<[u8; 32]>().into());
+        let validators = [&with_both_keys, &without_bls_key];
+        let state = StakeTableState::new(
+            validators.map(|v| (v.account, v.clone())).into(),
+            Default::default(),
+            with_both_keys.stake_table_key.into_iter().collect(),
+            validators
+                .iter()
+                .filter_map(|v| v.state_ver_key.clone())
+                .collect(),
+            Default::default(),
+            // Left empty: the used SLH-DSA keys have no table yet.
+            Default::default(),
+        );
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let (_, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(
+            loaded.validators().get(&with_both_keys.account),
+            Some(&with_both_keys)
+        );
+        assert_eq!(
+            loaded.validators().get(&without_bls_key.account),
+            Some(&without_bls_key)
+        );
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.commit(), state.commit());
+    }
+
     /// The used SLH-DSA keys have no table yet. Storing a state that has any must fail rather
     /// than drop them, as storage once dropped `used_x25519_keys`.
     #[test_log::test(rstest_reuse::apply(backends))]
