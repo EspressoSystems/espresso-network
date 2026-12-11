@@ -1,0 +1,432 @@
+syntax = "proto3";
+
+package espresso.store.v1;
+
+// A deployment's store, served by the store services to the API services.
+//
+// Only the store services reach the store's databases. They own how the store keeps its data and
+// which writes commit together. Values of types the deployment's processes share are sent
+// encoded, bincode-encoded as consensus nodes exchange them unless a field says otherwise.
+// Commitments and hashes are bincode-encoded too.
+service Store {
+  // A message at once, and again after committed changes to the chain; several changes may come
+  // as one. A client reads again what it follows whenever one comes. The stream ends if the
+  // server can no longer follow the store; changes may have been missed then, and the client asks
+  // again.
+  rpc Changes(ChangesRequest) returns (stream ChangesResponse);
+
+  // The first height the store keeps and the newest height it has an item of, read together.
+  rpc GetBounds(GetBoundsRequest) returns (GetBoundsResponse);
+
+  // The item of a height, whose proposal has no payload.
+  rpc GetItem(GetItemRequest) returns (GetItemResponse);
+
+  // The VID common data of a height.
+  rpc GetVidCommon(GetVidCommonRequest) returns (GetVidCommonResponse);
+
+  // The `Certificate2` that decided the block of a height directly, if one did.
+  rpc GetCert2(GetCert2Request) returns (GetCert2Response);
+
+  // The light client state certificate of the epoch whose root is the block of a height.
+  rpc GetStateCert(GetStateCertRequest) returns (GetStateCertResponse);
+
+  // The item and parts of a height in the store's own encoding, for passing on unchanged:
+  // a format byte, then bincode.
+  rpc GetRecord(GetRecordRequest) returns (GetRecordResponse);
+
+  // The height a commitment or a time finds.
+  rpc GetHeight(GetHeightRequest) returns (GetHeightResponse);
+
+  // Up to `limit` ranges of heights that miss an item or a part, as the store finds them.
+  rpc GetMissing(GetMissingRequest) returns (GetMissingResponse);
+
+  // The height and position in its block of a transaction, by hash; the earliest if several
+  // blocks hold it. Only heights with an item and a payload index are searched.
+  rpc FindTransaction(FindTransactionRequest) returns (FindTransactionResponse);
+
+  // The transactions and payload bytes of a range of heights, of one namespace if given. Only
+  // heights with an item and a payload index count.
+  rpc GetTotals(GetTotalsRequest) returns (GetTotalsResponse);
+
+  // What the store keeps of the membership of an epoch.
+  rpc GetMembership(GetMembershipRequest) returns (GetMembershipResponse);
+
+  // What the store keeps of the latest epochs before an epoch, latest first.
+  rpc GetMemberships(GetMembershipsRequest) returns (GetMembershipsResponse);
+
+  // The stake tables of the latest epochs before an epoch, latest first.
+  rpc GetStakes(GetStakesRequest) returns (GetStakesResponse);
+
+  // The L1 stake-table events the store holds of a range of L1 blocks, a page at a time.
+  rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+
+  // The progress of the DRB computation of an epoch.
+  rpc GetDrbInput(GetDrbInputRequest) returns (GetDrbInputResponse);
+
+  // A payload, or a range of its bytes, by the height of its block or by its VID commitment: the
+  // bytes, or where to fetch them. Not served yet.
+  rpc GetPayload(GetPayloadRequest) returns (GetPayloadResponse);
+
+  // Whether the store can serve a payload now, and whether it holds it durably at all. Not served
+  // yet.
+  rpc GetPayloadStatus(GetPayloadStatusRequest) returns (GetPayloadStatusResponse);
+
+  // The service records of an epoch, or of the latest epoch with records. Not served yet.
+  rpc GetServiceRecords(GetServiceRecordsRequest) returns (GetServiceRecordsResponse);
+
+  // Stores an item with parts. What is stored already is kept, and nothing is written before the
+  // floor.
+  rpc SaveBlock(SaveBlockRequest) returns (SaveBlockResponse);
+
+  // Stores parts of a height, each unless the height has it or is before the floor.
+  rpc SaveParts(SavePartsRequest) returns (SavePartsResponse);
+
+  // Stores parts of the membership of an epoch, keeping the others, in one commit. A stake table
+  // without a block reward or hash keeps those stored.
+  rpc SaveMembership(SaveMembershipRequest) returns (SaveMembershipResponse);
+
+  // Stores L1 stake-table events, and the L1 block up to which every event is stored, unless the
+  // store holds events up to a later block already.
+  rpc SaveEvents(SaveEventsRequest) returns (SaveEventsResponse);
+
+  // Stores the progress of a DRB computation; an error if older than the progress stored.
+  rpc SaveDrbInput(SaveDrbInputRequest) returns (SaveDrbInputResponse);
+
+  // Forgets the events and every epoch's stake table, validators, DRB result and root. Not served
+  // yet.
+  rpc ClearStakeTables(ClearStakeTablesRequest) returns (ClearStakeTablesResponse);
+
+  // Takes or renews a lease, and says whether the holder holds it now. Leases tell the processes
+  // sharing the store which of them does a piece of work. Not served yet.
+  rpc Lease(LeaseRequest) returns (LeaseResponse);
+}
+
+// A part of a height that the store keeps apart from its item.
+enum Part {
+  PART_UNSPECIFIED = 0;
+  PART_VID_COMMON = 1;
+  PART_CERT2 = 2;
+  PART_STATE_CERT = 3;
+
+  // An empty marker that the height's certificates are known: an absent one means the block has
+  // none.
+  PART_CERTS_KNOWN = 4;
+
+  PART_PAYLOAD_INFO = 5;
+  PART_INDEX = 6;
+}
+
+// A range of heights, from `start` up to before `end`.
+message HeightRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message ChangesRequest {}
+
+message ChangesResponse {}
+
+message GetBoundsRequest {}
+
+message GetBoundsResponse {
+  // Everything before it is pruned.
+  uint64 floor = 1;
+
+  // Absent if the store has no item.
+  optional uint64 newest = 2;
+}
+
+message GetItemRequest {
+  uint64 height = 1;
+}
+
+message GetItemResponse {
+  optional bytes item = 1;
+}
+
+message GetVidCommonRequest {
+  uint64 height = 1;
+}
+
+message GetVidCommonResponse {
+  optional bytes vid_common = 1;
+}
+
+message GetCert2Request {
+  uint64 height = 1;
+}
+
+message GetCert2Response {
+  optional bytes cert2 = 1;
+}
+
+message GetStateCertRequest {
+  uint64 height = 1;
+}
+
+message GetStateCertResponse {
+  optional bytes state_cert = 1;
+}
+
+message GetRecordRequest {
+  uint64 height = 1;
+}
+
+message GetRecordResponse {
+  // In the store's own encoding; absent if the height has no item, whatever parts it has.
+  optional bytes item = 1;
+
+  // The parts the height has, in `Part` order, without `PART_INDEX`.
+  repeated PartValue parts = 2;
+}
+
+// A part of a height in the store's own encoding; empty for `PART_CERTS_KNOWN`.
+message PartValue {
+  Part part = 1;
+  bytes value = 2;
+}
+
+message GetHeightRequest {
+  oneof lookup {
+    // The block's hash, which its certificates sign.
+    bytes block_hash = 1;
+
+    // The commitment of the block's header.
+    bytes header = 2;
+
+    // A payload commitment; the earliest of the blocks with that payload.
+    bytes payload = 3;
+
+    // The newest stored block from before this time, in nanoseconds since the Unix epoch.
+    uint64 before_unix_nanos = 4;
+  }
+}
+
+message GetHeightResponse {
+  optional uint64 height = 1;
+}
+
+message GetMissingRequest {
+  // The part the heights miss; absent for heights without an item, before the newest with one.
+  optional Part part = 1;
+
+  // The heights to search.
+  HeightRange within = 2;
+
+  uint32 limit = 3;
+
+  // The newest ranges first rather than the oldest.
+  bool newest_first = 4;
+}
+
+message GetMissingResponse {
+  repeated HeightRange ranges = 1;
+}
+
+message FindTransactionRequest {
+  bytes hash = 1;
+}
+
+message FindTransactionResponse {
+  // Absent if no stored block holds the transaction.
+  optional uint64 height = 1;
+
+  // The transaction's index in block order, starting at 0.
+  uint64 position = 2;
+}
+
+message GetTotalsRequest {
+  uint64 first = 1;
+
+  // Included.
+  uint64 last = 2;
+
+  optional uint64 namespace = 3;
+}
+
+message GetTotalsResponse {
+  uint64 transactions = 1;
+  uint64 bytes = 2;
+}
+
+message GetMembershipRequest {
+  uint64 epoch = 1;
+}
+
+message GetMembershipResponse {
+  // A JSON-encoded `EpochMembership`: the parts kept of the epoch, each null if not kept.
+  bytes membership = 1;
+}
+
+message GetMembershipsRequest {
+  // Only epochs before this one; the latest epochs if absent.
+  optional uint64 before = 1;
+
+  uint32 limit = 2;
+}
+
+message GetMembershipsResponse {
+  // JSON-encoded pairs of an epoch and its `EpochMembership`, latest first. The next page starts
+  // before the last epoch.
+  bytes memberships = 1;
+}
+
+message GetStakesRequest {
+  // Only epochs before this one; the latest epochs if absent.
+  optional uint64 before = 1;
+
+  uint32 limit = 2;
+}
+
+message GetStakesResponse {
+  // JSON-encoded pairs of an epoch and its stake table, latest first.
+  bytes stakes = 1;
+}
+
+message GetEventsRequest {
+  // The key of the first event: its L1 block and log index.
+  uint64 from_block = 1;
+  uint64 from_log_index = 2;
+
+  // The last L1 block, included.
+  uint64 to = 3;
+
+  uint32 limit = 4;
+}
+
+message GetEventsResponse {
+  // A JSON-encoded `StakeEvents`. The next page starts after the last event.
+  bytes events = 1;
+}
+
+message GetDrbInputRequest {
+  uint64 epoch = 1;
+}
+
+message GetDrbInputResponse {
+  optional bytes input = 1;
+}
+
+message GetPayloadRequest {
+  oneof at {
+    uint64 height = 1;
+
+    // A VID commitment, decided or not.
+    bytes commitment = 2;
+  }
+
+  // Only these bytes, if set.
+  optional ByteRange range = 3;
+}
+
+// A range of bytes, from `start` up to before `end`.
+message ByteRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message GetPayloadResponse {
+  // Neither if the store cannot serve the payload.
+  oneof data {
+    bytes inline = 1;
+
+    // Where the whole payload is; a range request takes the range from there.
+    string url = 2;
+  }
+}
+
+message GetPayloadStatusRequest {
+  // A VID commitment.
+  bytes commitment = 1;
+}
+
+message GetPayloadStatusResponse {
+  // The store can serve the payload now.
+  bool has = 1;
+
+  // The store holds the payload durably, uploaded or still staged.
+  bool held = 2;
+}
+
+message GetServiceRecordsRequest {
+  // The latest epoch with records if absent.
+  optional uint64 epoch = 1;
+}
+
+message GetServiceRecordsResponse {
+  // The epoch the records are for; absent if there are none.
+  optional uint64 epoch = 1;
+
+  // Each an encoded `espresso.consensus.v1.SignedServiceRecord`, exactly as signed.
+  repeated bytes records = 2;
+}
+
+// What the store keeps of a height apart from its item; each absent until it is known.
+message Parts {
+  optional bytes payload_info = 1;
+
+  // The transactions and totals of the payload, which the writer computes from it.
+  optional bytes payload_index = 2;
+
+  optional bytes vid_common = 3;
+  optional bytes cert2 = 4;
+  optional bytes state_cert = 5;
+
+  // Whether `cert2` and `state_cert` are known: an absent one means the block has none.
+  bool certs_known = 6;
+}
+
+message SaveBlockRequest {
+  // The item, whose proposal is sent without its payload.
+  bytes item = 1;
+
+  Parts parts = 2;
+}
+
+message SaveBlockResponse {}
+
+message SavePartsRequest {
+  uint64 height = 1;
+  Parts parts = 2;
+}
+
+message SavePartsResponse {}
+
+message SaveMembershipRequest {
+  uint64 epoch = 1;
+
+  // A JSON-encoded `EpochMembership` of the parts to store.
+  bytes update = 2;
+}
+
+message SaveMembershipResponse {}
+
+message SaveEventsRequest {
+  // The L1 block up to which every event is stored with these.
+  uint64 l1_finalized = 1;
+
+  // JSON-encoded pairs of an event key and its event.
+  bytes events = 2;
+}
+
+message SaveEventsResponse {}
+
+message SaveDrbInputRequest {
+  bytes input = 1;
+}
+
+message SaveDrbInputResponse {}
+
+message ClearStakeTablesRequest {}
+
+message ClearStakeTablesResponse {}
+
+message LeaseRequest {
+  string name = 1;
+  string holder = 2;
+  uint64 ttl_ms = 3;
+}
+
+message LeaseResponse {
+  bool held = 1;
+}
