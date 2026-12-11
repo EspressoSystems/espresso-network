@@ -1,0 +1,47 @@
+[package]
+name        = "api-service"
+description = "Serves the v2 API from a deployment's store"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+anyhow                      = { workspace = true }
+axum                        = { workspace = true }
+bincode                     = { workspace = true }
+bytes                       = { workspace = true }
+chain-api                   = { workspace = true }
+clap                        = { workspace = true }
+committable                 = { workspace = true }
+consensus-api               = { workspace = true }
+espresso-api                = { workspace = true }
+espresso-genesis            = { workspace = true }
+espresso-types              = { workspace = true }
+futures                     = { workspace = true }
+hotshot-query-service-types = { workspace = true }
+hotshot-types               = { workspace = true }
+http-wire                   = { workspace = true, features = ["server"] }
+reqwest                     = { workspace = true, features = ["stream"] }
+store-api                   = { workspace = true }
+tokio                       = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tonic                       = { workspace = true }
+tonic-reflection            = { workspace = true }
+tonic-rest                  = { workspace = true }
+tower                       = { workspace = true, features = ["util"] }
+tracing                     = { workspace = true }
+tracing-subscriber          = { workspace = true, features = ["env-filter", "json"] }
+url                         = { workspace = true }
+
+[dev-dependencies]
+alloy           = { workspace = true }
+blake3          = { workspace = true }
+consensus-store = { workspace = true, features = ["testing"] }
+espresso-types  = { workspace = true, features = ["testing"] }
+membership      = { workspace = true }
+object_store    = { workspace = true }
+serde_json      = { workspace = true }
+store-service   = { workspace = true }
+versions        = { workspace = true }
+
+[lints]
+workspace = true
