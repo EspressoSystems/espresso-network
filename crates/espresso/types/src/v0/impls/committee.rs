@@ -1743,6 +1743,13 @@ impl EpochSnapshot {
     pub fn validators(&self) -> &AuthenticatedValidatorMap {
         &self.inner.committee.validators
     }
+
+    /// The L1 account of each validator, by the key this epoch's stake table names it by.
+    ///
+    /// Empty for a stake table that was configured and not selected from L1.
+    pub fn accounts(&self) -> &HashMap<PubKey, Address> {
+        &self.inner.committee.address_mapping
+    }
 }
 
 impl MembershipSnapshot<SeqTypes> for EpochSnapshot {

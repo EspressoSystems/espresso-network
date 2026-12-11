@@ -140,17 +140,26 @@ pub(crate) trait TokenDataSource<T: NodeType> {
     fn get_decided_header(&self) -> impl Send + Future<Output = espresso_types::Header>;
 }
 
+/// A stake table and the L1 account of each validator in it, by the key the table names it by.
+///
+/// Both come from one read of the epoch's membership, so the accounts are this table's. A
+/// configured table has none.
+pub(crate) struct StakeTableAccounts<T: NodeType> {
+    pub table: StakeTableWithEpochNumber<T>,
+    pub accounts: HashMap<PubKey, Address>,
+}
+
 pub(crate) trait StakeTableDataSource<T: NodeType> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
-    /// Get the stake table for the current epoch if not provided
+    /// Get the stake table for the current epoch, with its accounts
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
     /// Get the DA stake table for a given epoch
     fn get_da_stake_table(
@@ -189,6 +198,13 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
         &self,
         epoch: EpochNumber,
     ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
+
+    /// The L1 account of each validator whose participation in `epoch` is reported, by the key the
+    /// participation names it by. `None` is the current participation.
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>>;
 
     fn get_all_validators(
         &self,
@@ -466,14 +482,14 @@ where
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table(epoch).await }
     }
 
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table_current().await }
     }
@@ -534,6 +550,14 @@ where
     ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).vote_participation(epoch).await }
+    }
+
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = HashMap<PubKey, Address>> {
+        let this = self.clone();
+        async move { (*this).participation_accounts(epoch).await }
     }
 
     fn get_all_validators(
