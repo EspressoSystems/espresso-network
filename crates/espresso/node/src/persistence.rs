@@ -261,8 +261,8 @@ mod tests {
     use async_trait::async_trait;
     use committable::{Commitment, Committable};
     use espresso_contract_deployer::{
-        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, builder::DeployerArgsBuilder,
-        network_config::light_client_genesis_from_stake_table,
+        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, HttpProviderWithWallet,
+        builder::DeployerArgsBuilder, network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
         L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, PubKey, SeqTypes, TEST_UPGRADE,
@@ -320,7 +320,7 @@ mod tests {
     };
     use http_client::{Client, error::ClientErr};
     use indexmap::IndexMap;
-    use staking_cli::demo::{DelegationConfig, StakingTransactions};
+    use staking_cli::demo::{DelegationConfig, StakingKeySet, StakingTransactions};
     use test_utils::reserve_tcp_port;
     use tokio::{spawn, time::sleep};
     use vbs::version::Version;
@@ -337,7 +337,7 @@ mod tests {
         legacy_chain::LegacyChain,
         persistence::sql::DECIDE_GAP_FILL_HORIZON,
         prefetch_stake_table_events,
-        testing::{TestConfigBuilder, staking_priv_keys},
+        testing::{TestConfig, TestConfigBuilder, staking_priv_keys},
     };
 
     #[async_trait]
@@ -2661,60 +2661,7 @@ mod tests {
             .collect::<Vec<_>>();
         let validators = staking_priv_keys(&priv_keys, &state_key_pairs, &[], 1);
 
-        let deployer = ProviderBuilder::new()
-            .wallet(EthereumWallet::from(network_config.signer().clone()))
-            .connect_http(network_config.l1_url().clone());
-
-        let mut contracts = Contracts::new();
-        let (genesis_state, genesis_stake) = light_client_genesis_from_stake_table(
-            &network_config.hotshot_config().hotshot_stake_table(),
-            STAKE_TABLE_CAPACITY_FOR_TEST,
-        )
-        .unwrap();
-        let args = DeployerArgsBuilder::default()
-            .deployer(deployer.clone())
-            .rpc_url(network_config.l1_url().clone())
-            .mock_light_client(true)
-            .genesis_lc_state(genesis_state)
-            .genesis_st_state(genesis_stake)
-            .blocks_per_epoch(10)
-            .epoch_start_block(1)
-            .exit_escrow_period(U256::from(DEFAULT_EXIT_ESCROW_PERIOD_SECONDS))
-            .multisig_pauser(network_config.signer().address())
-            .token_name("Espresso".to_string())
-            .token_symbol("ESP".to_string())
-            .initial_token_supply(U256::from(3590000000u64))
-            .ops_timelock_delay(U256::from(0))
-            .ops_timelock_admin(network_config.signer().address())
-            .ops_timelock_proposers(vec![network_config.signer().address()])
-            .ops_timelock_executors(vec![network_config.signer().address()])
-            .safe_exit_timelock_delay(U256::from(10))
-            .safe_exit_timelock_admin(network_config.signer().address())
-            .safe_exit_timelock_proposers(vec![network_config.signer().address()])
-            .safe_exit_timelock_executors(vec![network_config.signer().address()])
-            .build()
-            .unwrap();
-        args.deploy_to_stake_table_v3(&mut contracts)
-            .await
-            .expect("contracts deployed");
-        let st_addr = contracts
-            .address(Contract::StakeTableProxy)
-            .expect("StakeTableProxy deployed");
-
-        let mut planned_txns = StakingTransactions::create(
-            network_config.l1_url().clone(),
-            &deployer,
-            st_addr,
-            validators,
-            None,
-            DelegationConfig::MultipleDelegators,
-        )
-        .await
-        .expect("stake table setup failed");
-        planned_txns
-            .apply_prerequisites()
-            .await
-            .expect("prerequisites failed");
+        let (st_addr, mut planned_txns) = deploy_stake_table_v3(&network_config, validators).await;
         // At least one stake-table-affecting event, so the "no events yet" and
         // "events prefetched" states are distinguishable.
         planned_txns
@@ -2782,6 +2729,69 @@ mod tests {
         .expect("prefetch without a contract must return immediately")?;
 
         Ok(())
+    }
+
+    /// A StakeTableV3 on the L1 of `network_config`, and the transactions that register
+    /// `validators` and delegate to them, with their prerequisites applied.
+    async fn deploy_stake_table_v3<const N: usize>(
+        network_config: &TestConfig<N>,
+        validators: Vec<StakingKeySet>,
+    ) -> (Address, StakingTransactions<HttpProviderWithWallet>) {
+        let deployer = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(network_config.signer().clone()))
+            .connect_http(network_config.l1_url().clone());
+
+        let mut contracts = Contracts::new();
+        let (genesis_state, genesis_stake) = light_client_genesis_from_stake_table(
+            &network_config.hotshot_config().hotshot_stake_table(),
+            STAKE_TABLE_CAPACITY_FOR_TEST,
+        )
+        .unwrap();
+        let args = DeployerArgsBuilder::default()
+            .deployer(deployer.clone())
+            .rpc_url(network_config.l1_url().clone())
+            .mock_light_client(true)
+            .genesis_lc_state(genesis_state)
+            .genesis_st_state(genesis_stake)
+            .blocks_per_epoch(10)
+            .epoch_start_block(1)
+            .exit_escrow_period(U256::from(DEFAULT_EXIT_ESCROW_PERIOD_SECONDS))
+            .multisig_pauser(network_config.signer().address())
+            .token_name("Espresso".to_string())
+            .token_symbol("ESP".to_string())
+            .initial_token_supply(U256::from(3590000000u64))
+            .ops_timelock_delay(U256::from(0))
+            .ops_timelock_admin(network_config.signer().address())
+            .ops_timelock_proposers(vec![network_config.signer().address()])
+            .ops_timelock_executors(vec![network_config.signer().address()])
+            .safe_exit_timelock_delay(U256::from(10))
+            .safe_exit_timelock_admin(network_config.signer().address())
+            .safe_exit_timelock_proposers(vec![network_config.signer().address()])
+            .safe_exit_timelock_executors(vec![network_config.signer().address()])
+            .build()
+            .unwrap();
+        args.deploy_to_stake_table_v3(&mut contracts)
+            .await
+            .expect("contracts deployed");
+        let st_addr = contracts
+            .address(Contract::StakeTableProxy)
+            .expect("StakeTableProxy deployed");
+
+        let mut planned_txns = StakingTransactions::create(
+            network_config.l1_url().clone(),
+            &deployer,
+            st_addr,
+            validators,
+            None,
+            DelegationConfig::MultipleDelegators,
+        )
+        .await
+        .expect("stake table setup failed");
+        planned_txns
+            .apply_prerequisites()
+            .await
+            .expect("prerequisites failed");
+        (st_addr, planned_txns)
     }
 
     #[rstest_reuse::apply(persistence_types)]
