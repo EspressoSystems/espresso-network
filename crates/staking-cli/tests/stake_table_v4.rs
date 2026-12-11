@@ -406,6 +406,42 @@ async fn test_update_consensus_keys_v4_new_bls_key_fails() -> Result<()> {
     Ok(())
 }
 
+/// `update-consensus-keys` for a validator registered on V4 updates its keys and warns that the
+/// BLS key is not sent.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_registered_without_bls_key_warns() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let (_, first_key_arg) = slh_dsa_key();
+    register_validator_v4_cmd(&system)
+        .arg("--slh-dsa-private-key")
+        .arg(&first_key_arg)
+        .assert()
+        .success();
+    let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([44u8; 32]));
+    let (key, key_arg) = slh_dsa_key();
+
+    update_consensus_keys_cmd(&system, &new_keys)?
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .stdout(str::contains("ConsensusKeysUpdatedV4"))
+        .stderr(str::contains("without a BLS key"));
+
+    let events = StakeTableV4::new(system.stake_table, &system.provider)
+        .ConsensusKeysUpdatedV4_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    assert_eq!(events.len(), 1);
+    let event = &events[0].0;
+    assert_eq!(event.account, system.deployer_address);
+    let (schnorr_vk, slh_dsa_vk) = event.authenticate()?;
+    assert_eq!(schnorr_vk, new_keys.state.ver_key());
+    assert_eq!(slh_dsa_vk, key_bytes(&key));
+    Ok(())
+}
+
 /// A corrupted SLH-DSA key from `SLH_DSA_PRIVATE_KEY` is rejected without echoing the secret.
 #[test_log::test(tokio::test)]
 async fn test_update_slh_dsa_key_corrupted_key_from_env_not_echoed() -> Result<()> {
