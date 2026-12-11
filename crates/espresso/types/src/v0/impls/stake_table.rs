@@ -1900,6 +1900,14 @@ impl Fetcher {
         sort_stake_table_events(events).map_err(Into::into)
     }
 
+    /// The version of the set of events that [`Self::events_filter`] asks for: 1 for the events
+    /// up to StakeTableV3, 2 with the three that StakeTableV4 added.
+    ///
+    /// A store records the event set its scan covered. Raise this with every signature added to
+    /// the filter: a store scanned for an older set lacks the new events below its cursor, and
+    /// `rescan_skipped_events` has to learn where they can first appear.
+    pub const EVENT_SET_VERSION: u32 = 2;
+
     /// The filter matching every stake table event the fetcher understands.
     #[cfg(feature = "node")]
     fn events_filter(contract: Address, from_block: u64, to_block: u64) -> Filter {
@@ -6323,7 +6331,7 @@ mod slh_dsa_proof_tests {
 /// StakeTableV4 logs through the fetch path: decoded, validated, sorted and replayed.
 #[cfg(test)]
 mod fetch_v4_tests {
-    use alloy::primitives::{Bytes, LogData};
+    use alloy::primitives::{Bytes, LogData, keccak256};
     use hotshot_contract_adapter::sol_types::StakeTableV4 as V4;
     use hotshot_types::slh_dsa::SlhDsaPrivKey;
     use versions::{EPOCH_VERSION, SLH_DSA_VERSION};
@@ -6381,6 +6389,42 @@ mod fetch_v4_tests {
         assert!(signatures.contains(&SlhDsaKeyUpdated::SIGNATURE_HASH));
         assert!(signatures.contains(&ConsensusKeysUpdatedV4::SIGNATURE_HASH));
         assert_eq!(signatures.len(), 16);
+    }
+
+    /// A store records the event set its scan covered, so the filter must not change without
+    /// [`Fetcher::EVENT_SET_VERSION`]. To change the filter: raise the version, teach
+    /// `rescan_skipped_events` where the new events can first appear, then update this list.
+    #[test]
+    fn test_event_set_version_pins_the_filter() {
+        const EVENT_SET_2: [&str; 16] = [
+            "ValidatorRegistered(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16)",
+            "ValidatorRegisteredV2(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16,(uint256,uint256),bytes,string)",
+            "ValidatorRegisteredV3(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             uint16,(uint256,uint256),bytes,string,bytes32,string)",
+            "ValidatorExit(address)",
+            "ValidatorExitV2(address,uint256)",
+            "Delegated(address,address,uint256)",
+            "Undelegated(address,address,uint256)",
+            "UndelegatedV2(address,address,uint64,uint256,uint256)",
+            "ConsensusKeysUpdated(address,(uint256,uint256,uint256,uint256),(uint256,uint256))",
+            "ConsensusKeysUpdatedV2(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
+             (uint256,uint256),bytes)",
+            "CommissionUpdated(address,uint256,uint16,uint16)",
+            "X25519KeyUpdated(address,bytes32)",
+            "P2pAddrUpdated(address,string)",
+            "ValidatorRegisteredV4(address,(uint256,uint256),uint16,bytes,string,bytes32,string,\
+             bytes32,bytes)",
+            "SlhDsaKeyUpdated(address,bytes32,bytes)",
+            "ConsensusKeysUpdatedV4(address,(uint256,uint256),bytes,bytes32,bytes)",
+        ];
+        let pinned: HashSet<_> = EVENT_SET_2.iter().map(keccak256).collect();
+
+        let filter = Fetcher::events_filter(Address::ZERO, 0, 1);
+        let asked: HashSet<_> = filter.topics[0].iter().copied().collect();
+
+        assert_eq!((Fetcher::EVENT_SET_VERSION, asked), (2, pinned));
     }
 
     /// The fetch decodes every event but the three new ones with the V3 bindings, also when

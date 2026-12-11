@@ -269,8 +269,8 @@ mod tests {
         ValidatedState,
         testing::{TestValidator, key_update_v4, register_v4, slh_dsa_key_update},
         traits::{
-            EventConsumer, EventsPersistenceRead, MembershipPersistence, NullEventConsumer,
-            PersistenceOptions, SequencerPersistence,
+            EventConsumer, EventsPersistenceRead, EventsScan, MembershipPersistence,
+            NullEventConsumer, PersistenceOptions, SequencerPersistence,
         },
         v0_3::{
             AuthenticatedValidator, EventKey, Fetcher, RegisteredValidator, RewardAmount,
@@ -3295,6 +3295,71 @@ mod tests {
         assert_eq!(stake, table);
         assert_eq!(storage.load_drb_result(epoch).await?, Some([1; 32]));
         assert_eq!(storage.load_epoch_root(epoch).await?, Some(header));
+
+        Ok(())
+    }
+
+    /// The event set of a stored scan is recorded by the first store, kept by the later ones, and
+    /// replaced only with the events of a rescan, which leave the cursor and the stored events.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_stake_table_event_set<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        const CURRENT: u32 = Fetcher::EVENT_SET_VERSION;
+        let delegation = |amount: u64| {
+            StakeTableEvent::Delegate(Delegated {
+                delegator: Address::ZERO,
+                validator: Address::ZERO,
+                amount: U256::from(amount),
+            })
+        };
+        let key_update: StakeTableEvent =
+            slh_dsa_key_update(Address::ZERO, &SlhDsaPrivKey::generate()?).into();
+        let scan = |last_l1_block, event_set| {
+            Some(EventsScan {
+                last_l1_block,
+                event_set,
+            })
+        };
+
+        let tmp = P::tmp_storage().await;
+        let storage = P::options(&tmp).create().await.unwrap();
+        assert_eq!(storage.load_events_scan().await?, None);
+
+        // A release that knew the first event set scanned past a key update of StakeTableV4.
+        let before = ((10, 0), delegation(1));
+        let skipped = ((20, 0), key_update);
+        let after = ((30, 0), delegation(2));
+        storage
+            .store_events(40, vec![before.clone(), after.clone()])
+            .await?;
+        assert_eq!(storage.load_events_scan().await?, scan(40, CURRENT));
+        storage.store_rescanned_events(1, vec![]).await?;
+        assert_eq!(storage.load_events_scan().await?, scan(40, 1));
+
+        // Moving the cursor says nothing about the blocks below it.
+        let latest = ((45, 0), delegation(3));
+        storage.store_events(50, vec![latest.clone()]).await?;
+        assert_eq!(storage.load_events_scan().await?, scan(50, 1));
+
+        // The rescan fetches the stored events of its blocks again, and the one skipped.
+        storage
+            .store_rescanned_events(CURRENT, vec![skipped.clone(), after.clone()])
+            .await?;
+        assert_eq!(storage.load_events_scan().await?, scan(50, CURRENT));
+        assert_eq!(
+            storage.load_events(0, 50).await?,
+            (
+                Some(EventsPersistenceRead::Complete),
+                vec![before, skipped, after, latest]
+            )
+        );
+
+        // A scan that starts over is of this release again.
+        storage.delete_stake_tables().await?;
+        assert_eq!(storage.load_events_scan().await?, None);
+        storage.store_events(60, vec![]).await?;
+        assert_eq!(storage.load_events_scan().await?, scan(60, CURRENT));
 
         Ok(())
     }
