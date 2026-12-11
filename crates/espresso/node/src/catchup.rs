@@ -2309,4 +2309,169 @@ mod test {
             "a single leaf at the height asked for is returned as it is"
         );
     }
+
+    /// Peers at `http://127.0.0.1:<port>`, where peer `i` has `ports[i]`. Nothing listens there:
+    /// the tests answer from the peer's URL, not from the network.
+    fn peers_at_ports(ports: &[u16]) -> StatePeers<SequencerApiVersion> {
+        StatePeers::from_urls(
+            ports
+                .iter()
+                .map(|port| format!("http://127.0.0.1:{port}").parse().unwrap())
+                .collect(),
+            BackoffParams::default(),
+            Duration::from_secs(1),
+            &NoMetrics,
+        )
+    }
+
+    async fn set_peer_score(
+        peers: &StatePeers<SequencerApiVersion>,
+        id: usize,
+        requests: usize,
+        failures: usize,
+    ) {
+        peers
+            .scores
+            .write()
+            .await
+            .change_priority(&id, PeerScore { requests, failures })
+            .expect("the peer exists");
+    }
+
+    /// The `(requests, failures)` score of peer `id`.
+    async fn peer_score(peers: &StatePeers<SequencerApiVersion>, id: usize) -> (usize, usize) {
+        let scores = peers.scores.read().await;
+        let (_, score) = scores.get(&id).expect("the peer exists");
+        (score.requests, score.failures)
+    }
+
+    /// When `check` rejects the answer of a peer, `fetch_checked` asks the next peer and returns
+    /// its accepted answer. The rejected peer's score does not change, and the accepted peer gets
+    /// one request and no failure.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn fetch_checked_moves_on_from_a_rejected_answer_without_scoring_it() {
+        const REJECTED: u16 = 1001;
+        const ACCEPTED: u16 = 1002;
+        let peers = peers_at_ports(&[REJECTED, ACCEPTED]);
+        // A peer without requests ranks the same as any other peer, so both peers get a score. The
+        // rejected peer has no failures, so it is asked first.
+        set_peer_score(&peers, 0, 4, 0).await;
+        set_peer_score(&peers, 1, 2, 1).await;
+
+        let asked = Mutex::new(vec![]);
+        let res = peers
+            .fetch_checked(
+                0,
+                |client| {
+                    let port = client.url.port().unwrap();
+                    asked.lock().push(port);
+                    std::future::ready(Ok::<_, anyhow::Error>(port))
+                },
+                |port: u16| -> anyhow::Result<u16> {
+                    if port == REJECTED {
+                        return Err(anyhow!("the answer of peer {port} is rejected"));
+                    }
+                    Ok(port)
+                },
+            )
+            .await;
+
+        assert_eq!(res.unwrap(), ACCEPTED);
+        assert_eq!(
+            asked.into_inner(),
+            [REJECTED, ACCEPTED],
+            "the rejected peer is asked first, then the next peer"
+        );
+        assert_eq!(
+            peer_score(&peers, 0).await,
+            (4, 0),
+            "a rejected answer does not change the peer's score"
+        );
+        assert_eq!(
+            peer_score(&peers, 1).await,
+            (3, 1),
+            "the accepted peer gets one request and no failure"
+        );
+    }
+
+    /// When `check` rejects every answer, `fetch_checked` asks every peer and returns an error.
+    /// No peer's score changes.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn fetch_checked_fails_when_every_answer_is_rejected() {
+        let peers = peers_at_ports(&[1001, 1002]);
+
+        let asked = Mutex::new(vec![]);
+        let res = peers
+            .fetch_checked(
+                0,
+                |client| {
+                    let port = client.url.port().unwrap();
+                    asked.lock().push(port);
+                    std::future::ready(Ok::<_, anyhow::Error>(port))
+                },
+                |port: u16| -> anyhow::Result<u16> {
+                    Err(anyhow!("the answer of peer {port} is rejected"))
+                },
+            )
+            .await;
+
+        assert!(res.is_err(), "no answer is accepted, but got {res:?}");
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(asked, [1001, 1002], "every peer is asked");
+        for id in 0..2 {
+            assert_eq!(
+                peer_score(&peers, id).await,
+                (0, 0),
+                "a rejected answer does not change the score of peer {id}"
+            );
+        }
+    }
+
+    /// A peer whose request fails gets one request and one failure, as in `fetch`, and
+    /// `fetch_checked` returns the accepted answer of the next peer.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn fetch_checked_still_scores_a_failed_request() {
+        const FAILING: u16 = 1001;
+        const ACCEPTED: u16 = 1002;
+        let peers = peers_at_ports(&[FAILING, ACCEPTED]);
+        // A peer without requests ranks the same as any other peer, so both peers get a score. The
+        // failing peer has no failures yet, so it is asked first.
+        set_peer_score(&peers, 0, 4, 0).await;
+        set_peer_score(&peers, 1, 2, 1).await;
+
+        let asked = Mutex::new(vec![]);
+        let res = peers
+            .fetch_checked(
+                0,
+                |client| {
+                    let port = client.url.port().unwrap();
+                    asked.lock().push(port);
+                    std::future::ready(if port == FAILING {
+                        Err(anyhow!("peer {port} fails"))
+                    } else {
+                        Ok(port)
+                    })
+                },
+                |port: u16| -> anyhow::Result<u16> { Ok(port) },
+            )
+            .await;
+
+        assert_eq!(res.unwrap(), ACCEPTED);
+        assert_eq!(
+            asked.into_inner(),
+            [FAILING, ACCEPTED],
+            "the failing peer is asked first, then the next peer"
+        );
+        assert_eq!(
+            peer_score(&peers, 0).await,
+            (5, 1),
+            "the failing peer gets one request and one failure"
+        );
+        assert_eq!(
+            peer_score(&peers, 1).await,
+            (3, 1),
+            "the accepted peer gets one request and no failure"
+        );
+    }
 }
