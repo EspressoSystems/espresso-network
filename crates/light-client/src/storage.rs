@@ -1656,6 +1656,29 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
+    /// The used SLH-DSA keys have no table yet. Storing a state that has any must fail rather
+    /// than drop them, as storage once dropped `used_x25519_keys`.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_with_slh_dsa_keys_is_not_stored(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table();
+        let state = StakeTableState::new(
+            state.validators().clone(),
+            state.validator_exits().clone(),
+            state.used_bls_keys().clone(),
+            state.used_schnorr_keys().clone(),
+            state.used_x25519_keys().clone(),
+            [[1u8; 32].into()].into_iter().collect(),
+        );
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap_err();
+
+        assert!(db.stake_table_lower_bound(epoch).await.unwrap().is_none());
+    }
+
     /// Make a stake table state with all fields populated.
     fn random_stake_table() -> StakeTableState {
         let validator = random_validator();
