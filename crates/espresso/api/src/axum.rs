@@ -5090,6 +5090,7 @@ mod tests {
             "/v2/availability/block-range",
             "/v2/availability/block-ranges",
             "/v2/availability/payload",
+            "/v2/availability/payload-data/{hash}",
             "/v2/availability/payload-range",
             "/v2/availability/vid-common",
             "/v2/availability/vid-common-range",
@@ -5539,7 +5540,7 @@ mod tests {
         }
 
         type StreamBlocksStream =
-            BoxStream<'static, Result<crate::proto::BlockResponse, tonic::Status>>;
+            BoxStream<'static, Result<crate::proto::StreamedBlockResponse, tonic::Status>>;
 
         async fn stream_blocks(
             &self,
@@ -5549,7 +5550,7 @@ mod tests {
         }
 
         type StreamPayloadsStream =
-            BoxStream<'static, Result<crate::proto::PayloadResponse, tonic::Status>>;
+            BoxStream<'static, Result<crate::proto::StreamedPayloadResponse, tonic::Status>>;
 
         async fn stream_payloads(
             &self,
@@ -5980,6 +5981,7 @@ mod tests {
                 let id = operation["operationId"].as_str().expect("operation id");
                 let content = &operation["responses"]["200"]["content"];
                 let is_stream = streaming.contains(id);
+                let is_binary = content.get("application/octet-stream").is_some();
                 if is_stream {
                     documented.insert(id);
                 }
@@ -5990,7 +5992,7 @@ mod tests {
                 );
                 assert_eq!(
                     content.get("application/json").is_some(),
-                    !is_stream,
+                    !is_stream && !is_binary,
                     "{path}"
                 );
             }
