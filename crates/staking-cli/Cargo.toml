@@ -33,7 +33,7 @@ espresso-utils = { workspace = true, features = ["full"] }
 futures-util = { workspace = true }
 hotshot-contract-adapter = { workspace = true }
 hotshot-state-prover = { workspace = true, optional = true }
-hotshot-types = { workspace = true }
+hotshot-types = { workspace = true, features = ["openssl"] }
 jf-merkle-tree-compat = { workspace = true }
 jf-signature = { workspace = true }
 prometheus-parse = { workspace = true }
