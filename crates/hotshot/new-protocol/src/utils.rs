@@ -1,5 +1,5 @@
 use anyhow::{Context, anyhow, ensure};
-use committable::Committable;
+use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
@@ -150,12 +150,15 @@ pub const MAX_NEARER_CERT2_TRIES: usize = 2;
 /// still ends it with the leaf `cert2` finalizes: `[expected_height ..= e] ++ [final]`.
 /// `first_part` is such a response and `cert2` finalizes its last leaf. A whole chain is
 /// verified by [`verify_new_protocol_leaf_chain`] and `fetch_part` is not called. For a cut
-/// chain, `cert2` is first checked against the final leaf; then `fetch_part(h)` asks for the
-/// chain from each missing height `h`, at most [`MAX_LEAF_CHAIN_PARTS`] times, and the leaves of
-/// each part that continue the chain below the final leaf are kept. The assembled chain is then
-/// verified as a whole.
+/// chain, `cert2` is first checked against the final leaf, and the first leaves are kept as far as
+/// each links to the one before it. Then `fetch_part(h, parent)` asks for the chain from each
+/// missing height `h`, where `parent` is the commitment of the leaf below `h`, at most
+/// [`MAX_LEAF_CHAIN_PARTS`] times. The leaves of each part that link to the chain below the final
+/// leaf are kept, and a part whose first leaf does not link fails the fetch. A fetcher should check
+/// each answer with [`leaf_chain_continuing`], so that it skips such a part and uses another
+/// answer. The assembled chain is then verified as a whole.
 ///
-/// A part that runs whole from `h` to a leaf below the final leaf comes from a node that holds a
+/// A part that links whole from `h` to a leaf below the final leaf comes from a node that holds a
 /// cert2 for that leaf. Then `fetch_cert2` asks for it, and if the chain so far plus the part
 /// verifies with it, that is the result. Otherwise the part is used as above. This switch is tried
 /// at most [`MAX_NEARER_CERT2_TRIES`] times, because each try verifies the whole chain so far.
@@ -170,7 +173,7 @@ pub async fn verify_new_protocol_leaf_chain_parts<T, F, Fut, C, CFut>(
 ) -> anyhow::Result<Leaf2<T>>
 where
     T: NodeType,
-    F: FnMut(u64) -> Fut,
+    F: FnMut(u64, Commitment<Leaf2<T>>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
     C: FnMut(u64) -> CFut,
     CFut: Future<Output = anyhow::Result<Certificate2<T>>>,
@@ -201,7 +204,7 @@ where
     .await
     .context("cert2 does not finalize the last leaf of the cut leaf chain")?;
 
-    first_part.truncate(run);
+    first_part.truncate(linked_prefix(&first_part));
     let mut chain = first_part;
     if let Some(leaf) = fetch_missing_parts(
         &mut chain,
@@ -221,8 +224,35 @@ where
     verify_new_protocol_leaf_chain(chain, coordinator, expected_height, upgrade_lock, cert2).await
 }
 
+/// `part` if it can continue a chain whose last leaf has the commitment `parent`, at height `next`:
+/// its first leaf is at `next` and names `parent` as its parent, and each later leaf of its run of
+/// consecutive heights names the leaf before it. Leaves after that run, such as the final leaf of a
+/// cut part, are not checked. This catches a part from another fork, not one built to link.
+pub fn leaf_chain_continuing<T: NodeType>(
+    next: u64,
+    parent: Commitment<Leaf2<T>>,
+    part: Vec<Leaf2<T>>,
+) -> anyhow::Result<Vec<Leaf2<T>>> {
+    let first = part
+        .first()
+        .with_context(|| format!("empty leaf chain for height {next}"))?;
+    ensure!(
+        first.height() == next,
+        "leaf chain for height {next} starts at height {}",
+        first.height()
+    );
+    let linked = linked_run(next, parent, &part);
+    ensure!(
+        linked == consecutive_run(&part),
+        "the leaf at height {} of the leaf chain from height {next} does not link to the leaf \
+         below it",
+        next.saturating_add(linked as u64)
+    );
+    Ok(part)
+}
+
 /// Fetches the parts of a cut chain from the height after `chain` up to `final_height`, at most
-/// [`MAX_LEAF_CHAIN_PARTS`] of them, and adds the leaves that continue `chain`. Returns the leaf at
+/// [`MAX_LEAF_CHAIN_PARTS`] of them, and adds the leaves that link to `chain`. Returns the leaf at
 /// `expected_height` when a part names a nearer final leaf the chain verifies with; that is tried
 /// at most [`MAX_NEARER_CERT2_TRIES`] times.
 async fn fetch_missing_parts<T, F, Fut, C, CFut>(
@@ -236,17 +266,17 @@ async fn fetch_missing_parts<T, F, Fut, C, CFut>(
 ) -> anyhow::Result<Option<Leaf2<T>>>
 where
     T: NodeType,
-    F: FnMut(u64) -> Fut,
+    F: FnMut(u64, Commitment<Leaf2<T>>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
     C: FnMut(u64) -> CFut,
     CFut: Future<Output = anyhow::Result<Certificate2<T>>>,
 {
     let mut parts = 0;
     let mut nearer_tries = 0;
-    while let Some(next) = chain
+    while let Some((next, parent)) = chain
         .last()
-        .and_then(|leaf| leaf.height().checked_add(1))
-        .filter(|&next| next < final_height)
+        .and_then(|leaf| Some((leaf.height().checked_add(1)?, leaf.commit())))
+        .filter(|&(next, _)| next < final_height)
     {
         ensure!(
             parts < MAX_LEAF_CHAIN_PARTS,
@@ -254,11 +284,18 @@ where
              parts"
         );
         parts += 1;
-        let part = fetch_part(next)
+        let part = fetch_part(next, parent)
             .await
             .with_context(|| format!("failed to fetch the leaf chain from height {next}"))?;
+        let linked = linked_run(next, parent, &part);
+        ensure!(
+            linked > 0,
+            "the leaf chain from height {next} does not continue the chain"
+        );
         if nearer_tries < MAX_NEARER_CERT2_TRIES
-            && let Some(nearer) = whole_part_end(&part, next).filter(|&end| end < final_height)
+            && let Some(nearer) = (linked == part.len())
+                .then(|| part[linked - 1].height())
+                .filter(|&end| end < final_height)
         {
             nearer_tries += 1;
             if let Some(leaf) = finish_at_nearer_leaf(
@@ -275,30 +312,13 @@ where
                 return Ok(Some(leaf));
             }
         }
-        extend_run(chain, part, next, final_height)?;
+        chain.extend(
+            part.into_iter()
+                .take(linked)
+                .take_while(|leaf| leaf.height() < final_height),
+        );
     }
     Ok(None)
-}
-
-/// Adds the leaves of `part` that continue `chain` from `next`, below `final_height`.
-fn extend_run<T: NodeType>(
-    chain: &mut Vec<Leaf2<T>>,
-    part: Vec<Leaf2<T>>,
-    next: u64,
-    final_height: u64,
-) -> anyhow::Result<()> {
-    let len = chain.len();
-    chain.extend(
-        part.into_iter()
-            .zip(next..final_height)
-            .take_while(|(leaf, height)| leaf.height() == *height)
-            .map(|(leaf, _)| leaf),
-    );
-    ensure!(
-        chain.len() > len,
-        "the leaf chain from height {next} does not continue the chain"
-    );
-    Ok(())
 }
 
 /// The leaf at `expected_height` when `fetch_cert2` gives a cert2 for the leaf at `nearer`, the
@@ -328,12 +348,25 @@ where
         .ok()
 }
 
-/// The height of the last leaf of `part` when its heights run without a gap from `next`.
-fn whole_part_end<T: NodeType>(part: &[Leaf2<T>], next: u64) -> Option<u64> {
-    let first = part.first()?;
-    (first.height() == next && consecutive_run(part) == part.len())
-        .then(|| part.last().map(Leaf2::height))
-        .flatten()
+/// The number of leading leaves of `leaves` that link to a leaf with the commitment `parent` at
+/// height `next - 1`: each at the next height and naming the leaf before it as its parent.
+fn linked_run<T: NodeType>(next: u64, parent: Commitment<Leaf2<T>>, leaves: &[Leaf2<T>]) -> usize {
+    let mut below = (next, parent);
+    leaves
+        .iter()
+        .take_while(|leaf| {
+            let links = leaf.height() == below.0 && leaf.parent_commitment() == below.1;
+            below = (leaf.height().saturating_add(1), leaf.commit());
+            links
+        })
+        .count()
+}
+
+/// The number of leading leaves of `leaves` that each link to the leaf before them.
+fn linked_prefix<T: NodeType>(leaves: &[Leaf2<T>]) -> usize {
+    leaves.split_first().map_or(0, |(first, rest)| {
+        1 + linked_run(first.height().saturating_add(1), first.commit(), rest)
+    })
 }
 
 /// The number of leading leaves whose heights follow each other.

@@ -32,7 +32,7 @@ use futures::{
     stream::FuturesUnordered,
 };
 use hotshot_metrics::{Counter, CounterFamily, Metrics};
-use hotshot_new_protocol::utils::verify_new_protocol_leaf_chain_parts;
+use hotshot_new_protocol::utils::{leaf_chain_continuing, verify_new_protocol_leaf_chain_parts};
 use hotshot_types::{
     ValidatorConfig, data::ViewNumber, epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock, network::NetworkConfig,
@@ -272,14 +272,20 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
             .await
     }
 
-    /// The leaf chain from `height`, from the most reliable peer that serves one starting there.
-    async fn fetch_leaf_chain(&self, retry: usize, height: u64) -> anyhow::Result<Vec<Leaf2>> {
+    /// The leaf chain from `height`, from the most reliable peer that serves one that
+    /// [`leaf_chain_from`] accepts.
+    async fn fetch_leaf_chain(
+        &self,
+        retry: usize,
+        height: u64,
+        parent: Option<Commitment<Leaf2>>,
+    ) -> anyhow::Result<Vec<Leaf2>> {
         self.fetch(retry, |client| async move {
             let chain = client
                 .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
                 .send()
                 .await?;
-            leaf_chain_starting_at(height, chain)
+            leaf_chain_from(height, parent, chain)
         })
         .await
         .with_context(|| format!("failed to fetch leaf chain at height {height}"))
@@ -299,6 +305,20 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         })
         .await
         .with_context(|| format!("failed to fetch cert2 for height {height}"))
+    }
+}
+
+/// `chain` if it is a leaf chain from `height` and, given the commitment `parent` of the leaf below
+/// `height`, it continues that leaf (see [`leaf_chain_continuing`]). A fetcher that checks each
+/// answer with this skips an answer from another fork and goes on with the next one.
+pub(crate) fn leaf_chain_from(
+    height: u64,
+    parent: Option<Commitment<Leaf2>>,
+    chain: Vec<Leaf2>,
+) -> anyhow::Result<Vec<Leaf2>> {
+    match parent {
+        Some(parent) => leaf_chain_continuing(height, parent, chain),
+        None => leaf_chain_starting_at(height, chain),
     }
 }
 
@@ -409,7 +429,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
         // Fetch the leaf chain. For new protocol heights this is a leaf range
         // `[height..=cert2_height]`, which a peer may cut to fit one message;
         // for legacy-protocol heights it's a 3-chain.
-        let leaf_chain = self.fetch_leaf_chain(retry, height).await?;
+        let leaf_chain = self.fetch_leaf_chain(retry, height, None).await?;
 
         let first = leaf_chain
             .first()
@@ -433,7 +453,7 @@ impl<ApiVer: StaticVersionType> StateCatchup for StatePeers<ApiVer> {
                 height,
                 &upgrade_lock,
                 cert2,
-                |from| self.fetch_leaf_chain(retry, from),
+                |from, parent| self.fetch_leaf_chain(retry, from, Some(parent)),
                 |height| self.fetch_cert2(retry, height),
             )
             .await

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -25,7 +25,7 @@ use versions::NEW_PROTOCOL_VERSION;
 
 use crate::{
     api::RewardMerkleTreeV2Data,
-    catchup::{leaf_chain_starting_at, verify_legacy_leaf_chain},
+    catchup::{leaf_chain_from, verify_legacy_leaf_chain},
     request_response::{
         RequestResponseProtocol,
         request::{Request, Response},
@@ -40,13 +40,9 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
         coordinator: EpochMembershipCoordinator<SeqTypes>,
         height: u64,
     ) -> anyhow::Result<Leaf2> {
-        // Timeout after a few batches
-        let timeout_duration = self.config.request_batch_interval * 3;
-
-        // Fetch the leaf
-        timeout(timeout_duration, self.fetch_leaf(coordinator, height))
-            .await
-            .with_context(|| "timed out while fetching leaf")?
+        // Each request of the fetch has its own deadline, so a chain that arrives in parts is not
+        // bound by one deadline for all of them.
+        self.fetch_leaf(coordinator, height).await
     }
 
     async fn try_fetch_accounts(
@@ -276,7 +272,7 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
         // Fetch the leaf chain. For new-protocol heights the responder returns the leaf range
         // `[height..=cert2_height]`, which it may cut to fit one message; for legacy-protocol
         // heights, it returns a 3-chain.
-        let leaf_chain = self.request_leaf_chain(height).await?;
+        let leaf_chain = self.request_leaf_chain(height, None).await?;
 
         let result = if leaf_chain[0].block_header().version() >= NEW_PROTOCOL_VERSION {
             // New protocol: pair the leaf range with its finalizing cert2 for verification.
@@ -288,7 +284,9 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 .last()
                 .ok_or_else(|| anyhow::anyhow!("empty leaf chain for height {height}"))?
                 .height();
-            let cert2 = self.request_cert2(cert2_height).await?;
+            let cert2 = self
+                .request_cert2(cert2_height, self.config.request_batch_interval * 3)
+                .await?;
 
             verify_new_protocol_leaf_chain_parts(
                 leaf_chain,
@@ -296,17 +294,10 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
                 height,
                 &upgrade_lock,
                 cert2,
-                |from| self.request_leaf_chain(from),
-                // A part can name a leaf that no node holds a cert2 for. Wait one batch, so an
-                // attempt bounded by `try_fetch_leaf` still has time to go on without it.
-                |height| async move {
-                    timeout(
-                        self.config.request_batch_interval,
-                        self.request_cert2(height),
-                    )
-                    .await
-                    .with_context(|| format!("no cert2 at height {height} in time"))?
-                },
+                |from, parent| self.request_leaf_chain(from, Some(parent)),
+                // A part can name a leaf that no node holds a cert2 for. Wait one batch only, so the
+                // fetch soon goes on without it.
+                |height| self.request_cert2(height, self.config.request_batch_interval),
             )
             .await
             .with_context(|| "leaf chain verification with cert2 failed")?
@@ -537,24 +528,38 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
 }
 
 impl<P: SequencerPersistence> RequestResponseProtocol<P> {
-    /// The leaf chain from `height`, from the first peer that answers with one starting there.
-    async fn request_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        self.request_indefinitely(
+    /// The leaf chain from `height`, from the first peer that answers within three batch intervals
+    /// with one that [`leaf_chain_from`] accepts. Other answers are skipped.
+    async fn request_leaf_chain(
+        &self,
+        height: u64,
+        parent: Option<Commitment<Leaf2>>,
+    ) -> anyhow::Result<Vec<Leaf2>> {
+        let request = self.request_indefinitely(
             Request::Leaf(height),
             move |_request: &Request, response: Response| async move {
                 let Response::Leaf(leaves) = response else {
                     return Err(anyhow::anyhow!("expected leaf response"));
                 };
-                leaf_chain_starting_at(height, leaves)
+                leaf_chain_from(height, parent, leaves)
             },
-        )
-        .await
-        .with_context(|| "failed to request leaf chain")
+        );
+        timeout(self.config.request_batch_interval * 3, request)
+            .await
+            .with_context(|| {
+                format!("timed out while requesting the leaf chain at height {height}")
+            })?
+            .with_context(|| "failed to request leaf chain")
     }
 
-    /// The cert2 stored at exactly `height`, from the first peer that answers with one.
-    async fn request_cert2(&self, height: u64) -> anyhow::Result<Certificate2<SeqTypes>> {
-        self.request_indefinitely(
+    /// The cert2 stored at exactly `height`, from the first peer that answers with one within
+    /// `wait`.
+    async fn request_cert2(
+        &self,
+        height: u64,
+        wait: Duration,
+    ) -> anyhow::Result<Certificate2<SeqTypes>> {
+        let request = self.request_indefinitely(
             Request::Cert2(height),
             move |_request: &Request, response: Response| async move {
                 let Response::Cert2(cert2) = response else {
@@ -568,9 +573,11 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
                 }
                 Ok(cert2)
             },
-        )
-        .await
-        .with_context(|| format!("failed to request cert2 at height {height}"))
+        );
+        timeout(wait, request)
+            .await
+            .with_context(|| format!("no cert2 at height {height} within {wait:?}"))?
+            .with_context(|| format!("failed to request cert2 at height {height}"))
     }
 }
 
