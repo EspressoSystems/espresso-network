@@ -260,6 +260,7 @@ lru = "0.18.2"
 memoize = { version = "0.4", features = ["full"] }
 mnemonic = "1"
 moka = { version = "0.12.12", features = ["future"] }
+node-metrics = { path = "crates/node-metrics" }
 num-bigint = "0.4"
 num-traits = "0.2"
 openssl = { version = "0.10", features = ["vendored"] }

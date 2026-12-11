@@ -457,7 +457,10 @@ mod test {
         PubKey, Upgrade, UpgradeType,
         v0_1::{UpgradeMode, ViewBasedUpgrade},
     };
-    use hotshot_types::{light_client::StateKeyPair, traits::signature_key::SignatureKey, x25519};
+    use hotshot_types::{
+        light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+        x25519,
+    };
     use http_client::{Client, Url, error::ClientErr};
     use tagged_base64::TaggedBase64;
     use tempfile::TempDir;
@@ -478,6 +481,7 @@ mod test {
         let (pub_key, priv_key) = PubKey::generated_from_seed_indexed([0; 32], 0);
         let state_key = StateKeyPair::generate_from_seed_indexed([0; 32], 0);
         let x25519_kp = x25519::Keypair::generate().unwrap();
+        let slh_dsa_key = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap();
 
         let port1 = reserve_tcp_port().expect("OS should have ephemeral ports available");
         let port2 = reserve_tcp_port().expect("OS should have ephemeral ports available");
@@ -543,6 +547,8 @@ mod test {
             &TaggedBase64::try_from(x25519_kp.secret_key())
                 .expect("valid key")
                 .to_string(),
+            "--private-slh-dsa-key",
+            &slh_dsa_key.to_tagged_base64().to_string(),
             "--cliquenet-bind-address",
             &format!("127.0.0.1:{port2}"),
             "--cliquenet-advertise-address",
@@ -593,6 +599,27 @@ mod test {
             lines.contains(&format!("consensus_node{{key=\"{pub_key}\"}} 1").as_str()),
             "{lines:#?}"
         );
+        let slh_dsa_pub_key = slh_dsa_key.public_key();
+        assert!(
+            lines.contains(
+                &format!("consensus_node_slh_dsa{{key=\"{slh_dsa_pub_key}\"}} 1").as_str()
+            ),
+            "{lines:#?}"
+        );
+        // Operators point their metadata URI at this output, and node-metrics scrapes it. Both
+        // still read the BLS key from it while the node also publishes an SLH-DSA key.
+        let metadata = staking_cli::fetch_metadata(
+            &url.join(&espresso_api::routes::v1::status_metrics())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(PubKey::Bls(metadata.pub_key), pub_key);
+        let identity =
+            node_metrics::api::node_validator::v0::get_node_identity_from_url(url.clone())
+                .await
+                .unwrap();
+        assert_eq!(identity.public_key(), &pub_key);
         assert!(
             lines.contains(
                 &format!(

@@ -72,7 +72,7 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    slh_dsa::SlhDsaPrivKey,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
     traits::{
         node_implementation::NodeType,
         signature_key::{SchemeId, SignatureKey},
@@ -299,7 +299,11 @@ where
         ]);
 
     let pub_key = PubKey::from(BLSPubKey::from(&network_params.private_staking_key));
-    publish_node_keys(&*metrics, &pub_key);
+    let slh_dsa_key = network_params
+        .private_slh_dsa_key
+        .as_ref()
+        .map(SlhDsaPrivKey::public_key);
+    publish_node_keys(&*metrics, &pub_key, slh_dsa_key.as_ref());
 
     // Orchestrator client
     let orchestrator_client = OrchestratorClient::new(network_params.orchestrator_url);
@@ -454,13 +458,19 @@ where
     Ok(ctx)
 }
 
-/// Puts the node's public key in `metrics`, as `consensus_node{key="BLS_VER_KEY~..."} 1`, so it is
-/// easily accessible via the status API. `staking-cli` and `node-metrics` read the node's identity
-/// from that line.
-fn publish_node_keys(metrics: &dyn Metrics, bls_key: &PubKey) {
+/// Puts the node's public keys in `metrics`, so they are easily accessible via the status API.
+///
+/// The SLH-DSA key has a family of its own, `consensus_node_slh_dsa`, because a second label on
+/// `consensus_node` would change the series that scrapers of the BLS key read today.
+fn publish_node_keys(metrics: &dyn Metrics, bls_key: &PubKey, slh_dsa_key: Option<&SlhDsaPubKey>) {
     metrics
         .text_family("node".into(), vec!["key".into()])
         .create(vec![bls_key.to_string()]);
+    if let Some(key) = slh_dsa_key {
+        metrics
+            .text_family("node_slh_dsa".into(), vec!["key".into()])
+            .create(vec![key.to_string()]);
+    }
 }
 
 /// This node's own validator config, which `status/keys` reports.
@@ -2242,19 +2252,36 @@ mod test {
 
         use super::*;
 
+        /// A node without an SLH-DSA secret publishes what it published before it could hold one.
         #[test]
-        fn names_the_bls_key() {
+        fn without_slh_dsa_key_names_only_the_bls_key() {
             let bls_key = PubKey::from(BLSPubKey::from(&test_keys().staking));
 
-            let text = export(|metrics| publish_node_keys(metrics, &bls_key));
+            let text = export(|metrics| publish_node_keys(metrics, &bls_key, None));
+
+            assert_eq!(text, family("node", &bls_key));
+        }
+
+        /// The SLH-DSA key has a family of its own, so the `consensus_node` line keeps its bytes.
+        #[test]
+        fn slh_dsa_key_has_a_family_of_its_own() {
+            let bls_key = PubKey::from(BLSPubKey::from(&test_keys().staking));
+            let slh_dsa_key = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap().public_key();
+
+            let text = export(|metrics| publish_node_keys(metrics, &bls_key, Some(&slh_dsa_key)));
 
             assert_eq!(
                 text,
-                format!(
-                    "# HELP consensus_node node\n# TYPE consensus_node \
-                     gauge\nconsensus_node{{key=\"{bls_key}\"}} 1\n"
-                )
+                family("node", &bls_key) + &family("node_slh_dsa", &slh_dsa_key)
             );
+        }
+
+        /// The lines of the text family `name` with one member, labelled `key`.
+        fn family(name: &str, key: &dyn std::fmt::Display) -> String {
+            format!(
+                "# HELP consensus_{name} {name}\n# TYPE consensus_{name} \
+                 gauge\nconsensus_{name}{{key=\"{key}\"}} 1\n"
+            )
         }
 
         /// The text `status/metrics` serves once `publish` has written to the node's metrics.
