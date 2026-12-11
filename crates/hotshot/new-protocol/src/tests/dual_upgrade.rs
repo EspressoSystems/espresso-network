@@ -389,6 +389,23 @@ fn vote_with_an_slh_dsa_half_of_an_unregistered_key_is_not_counted() {
     assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
 }
 
+/// [`ODD_ONE`]'s record names validator 0's SLH-DSA key, and its vote carries
+/// its own BLS half with validator 0's SLH-DSA half, after validator 0's vote
+/// was counted.
+#[test]
+fn vote_replaying_another_voters_slh_dsa_half_is_not_counted() {
+    let validators = validators();
+    let coordinator = coordinator(membership_registering_a_shared_key(&validators));
+    let upgrade = crossing_upgrade();
+    let replayed = ConsensusPrivKey::new(
+        validators[ODD_ONE].private_key.bls().clone(),
+        validators[0].private_key.slh_dsa().cloned(),
+    );
+    let odd_vote = vote_signed_with(&validators[ODD_ONE], &replayed, &upgrade);
+
+    assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
+}
+
 /// The voter signs with both of its own keys, but no SLH-DSA key is registered
 /// for it.
 #[test]
@@ -926,6 +943,14 @@ fn registered_membership(validators: &[Validator]) -> DualKeyMembership {
 fn membership_registering_another_key(validators: &[Validator]) -> DualKeyMembership {
     let membership = registered_membership(validators);
     membership.register_slh_dsa_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&outsider()));
+    membership
+}
+
+/// As [`registered_membership`], with validator 0's SLH-DSA key registered for
+/// [`ODD_ONE`] too.
+fn membership_registering_a_shared_key(validators: &[Validator]) -> DualKeyMembership {
+    let membership = registered_membership(validators);
+    membership.register_slh_dsa_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&validators[0]));
     membership
 }
 
