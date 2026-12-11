@@ -1,0 +1,95 @@
+//! An API service: serves the v2 API, over HTTP and gRPC on one port, from its deployment's store.
+//!
+//! It holds no state but the store's bounds, which it follows. It reaches the store only through a
+//! [`Store`], which the store services of its deployment serve, and consensus only to submit
+//! transactions. A read of a height the store lacks is not found, but one of a height whose
+//! payload is still on its way to the object store waits a moment for it. A stream waits at a
+//! missing height until the store has it, so a client following the chain sees every height in
+//! order.
+//!
+//! Besides the v2 services of `espresso-api`, it serves the chain service of `chain-api` over gRPC,
+//! which other API services fill the gaps of their stores from.
+
+use std::sync::Arc;
+
+use chain_api::ChainServer;
+use consensus_api::TransactionsClient;
+use espresso_api::proto::{
+    availability_service_server::AvailabilityServiceServer, node_service_server::NodeServiceServer,
+    status_service_server::StatusServiceServer, submit_service_server::SubmitServiceServer,
+};
+pub use store_api::Store;
+use tokio::net::TcpListener;
+use tonic::transport::Channel;
+use url::Url;
+
+mod availability;
+mod chain;
+mod node;
+mod payload;
+mod payload_route;
+mod reader;
+mod request;
+mod server;
+mod status;
+mod submit;
+
+use reader::{Follower, Reader};
+
+/// The services of the API, over one store and one consensus node.
+pub struct ApiService {
+    reader: Reader,
+
+    /// The follower of the store's bounds, which `serve` runs.
+    follower: Option<Follower>,
+
+    /// How many blocks an epoch has, from the chain's genesis file.
+    epoch_height: u64,
+
+    /// The consensus node's API, for submissions.
+    consensus: TransactionsClient<Channel>,
+}
+
+impl ApiService {
+    /// The API over `store`, for a chain whose epochs have `epoch_height` blocks, submitting
+    /// transactions to the consensus node's API at `consensus`.
+    pub fn new(store: Arc<dyn Store>, consensus: &Url, epoch_height: u64) -> anyhow::Result<Self> {
+        let (follower, reader) = reader::follow(store);
+        Ok(Self {
+            reader,
+            follower: Some(follower),
+            epoch_height,
+            consensus: submit::client(consensus)?,
+        })
+    }
+
+    /// Serves the API on `listener`, and follows the store, until serving fails.
+    pub async fn serve(mut self, listener: TcpListener) -> anyhow::Result<()> {
+        let follower = self.follower.take().expect("an API service is served once");
+        let service = Arc::new(self);
+        let rest = espresso_api::rest::availability_service_rest_router(service.clone())
+            .merge(payload_route::router(service.clone()))
+            .merge(espresso_api::rest::status_service_rest_router(
+                service.clone(),
+            ))
+            .merge(espresso_api::rest::node_service_rest_router(
+                service.clone(),
+            ))
+            .merge(espresso_api::rest::submit_service_rest_router(
+                service.clone(),
+            ));
+        let mut grpc = tonic::service::Routes::builder();
+        grpc.add_service(AvailabilityServiceServer::from_arc(service.clone()))
+            .add_service(StatusServiceServer::from_arc(service.clone()))
+            .add_service(NodeServiceServer::from_arc(service.clone()))
+            .add_service(SubmitServiceServer::from_arc(service.clone()))
+            .add_service(ChainServer::from_arc(service));
+        tokio::select! {
+            served = server::serve(listener, rest, grpc) => served,
+            never = follower.run() => match never {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

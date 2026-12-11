@@ -7,6 +7,7 @@ members = [
     "contracts/rust/diff-test",
     "contracts/rust/gen-vk-contract",
     "contracts/rust/safe-tx-builder",
+    "crates/a2/api-service",
     "crates/a2/chain-api",
     "crates/a2/consensus-api",
     "crates/a2/consensus-node",
@@ -71,6 +72,7 @@ default-members = [
     "contracts/rust/diff-test",
     "contracts/rust/gen-vk-contract",
     "contracts/rust/safe-tx-builder",
+    "crates/a2/api-service",
     "crates/a2/chain-api",
     "crates/a2/consensus-api",
     "crates/a2/consensus-node",
@@ -175,6 +177,7 @@ bs58 = "0.5.1"
 byteorder = { version = "1" }
 bytes = { version = "1.11.0", features = ["serde"] }
 bytesize = "1.3"
+chain-api = { path = "crates/a2/chain-api" }
 chrono = { version = "0.4", features = ["serde"] }
 circular-buffer = "2.0.1"
 clap = { version = "4.5", features = ["derive", "env", "string"] }
@@ -360,6 +363,7 @@ sqlx-refinery = { path = "crates/a2/sqlx-refinery" }
 staking-cli = { path = "crates/staking-cli" }
 static_assertions = "1.1"
 store-api = { path = "crates/a2/store-api" }
+store-service = { path = "crates/a2/store-service" }
 strum = { version = "0.26", features = ["derive"] }
 sysinfo = "0.33.1"
 tagged-base64 = "0.4.1"

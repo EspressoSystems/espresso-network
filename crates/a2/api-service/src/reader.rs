@@ -1,0 +1,372 @@
+//! Reads from the store, which wait as a request may for what the store lacks yet.
+//!
+//! A [`Follower`] keeps the store's bounds as of its latest change, so a reader knows the newest
+//! height without asking, and a stream learns when a height arrives. Every read of a height goes
+//! to the store.
+
+use std::{convert::Infallible, future::Future, ops::Range, sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use espresso_api::{NsPlace, error::to_status, proto};
+use espresso_types::{NamespaceId, Payload, SeqTypes};
+use futures::stream::{self, BoxStream, StreamExt};
+use hotshot_query_service_types::availability::{
+    BlockQueryData, LeafQueryData, VidCommonQueryData,
+};
+use hotshot_types::{
+    data::{BlockNumber, VidCommon},
+    traits::block_contents::{BlockHeader, BlockPayload},
+    vid::avidm_gf2::AvidmGf2Scheme,
+};
+use store_api::{Bounds, Item, Lookup, Parts, PayloadInfo, Store};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, timeout_at},
+};
+use tonic::Status;
+
+use crate::request::BlockKey;
+
+/// How long a single read waits for what the store lacks of a height it has.
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the follower waits before following the store again after it failed.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// A reader of `store`, and the follower that keeps it informed of the store's bounds.
+pub(crate) fn follow(store: Arc<dyn Store>) -> (Follower, Reader) {
+    let (bounds, receiver) = watch::channel(None);
+    let reader = Reader {
+        store: store.clone(),
+        bounds: receiver,
+        http: crate::payload::client(),
+    };
+    (Follower { store, bounds }, reader)
+}
+
+/// Reads the store's bounds after each of its changes.
+pub(crate) struct Follower {
+    store: Arc<dyn Store>,
+    bounds: watch::Sender<Option<Bounds>>,
+}
+
+impl Follower {
+    /// Follows the store for good, following it again whenever its changes end or fail.
+    pub(crate) async fn run(self) -> Infallible {
+        loop {
+            if let Err(err) = self.follow().await {
+                tracing::warn!("following the store failed: {err:#}");
+            }
+            sleep(RETRY_DELAY).await;
+        }
+    }
+
+    /// Reads the bounds once the changes start, and again after each change, until they end.
+    async fn follow(&self) -> anyhow::Result<()> {
+        let mut changes = self.store.changes().await?;
+        while changes.next().await.is_some() {
+            let bounds = self.store.bounds().await?;
+            self.bounds.send_replace(Some(bounds));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Reader {
+    store: Arc<dyn Store>,
+
+    /// The store's bounds, once the follower has read them.
+    bounds: watch::Receiver<Option<Bounds>>,
+
+    /// For payloads the store answers with where they are.
+    http: reqwest::Client,
+}
+
+/// How long a read waits for what the store lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// A moment for what the store lacks of a height it has, as a payload still on its way to the
+    /// object store, and not at all for a height it lacks, for a single request.
+    Briefly,
+
+    /// Until the store has it, for a stream.
+    Forever,
+}
+
+impl Reader {
+    pub(crate) fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The store's bounds, from the follower once it has read them.
+    pub(crate) async fn bounds(&self) -> Result<Bounds, Status> {
+        let bounds = *self.bounds.borrow();
+        match bounds {
+            Some(bounds) => Ok(bounds),
+            None => self.store.bounds().await.map_err(to_status),
+        }
+    }
+
+    /// The newest stored height.
+    pub(crate) async fn newest(&self) -> Result<Option<u64>, Status> {
+        Ok(self.bounds().await?.newest.map(|height| height.u64()))
+    }
+
+    /// The height of the block `key` names. A height is taken as given; a commitment the store
+    /// does not know is not found.
+    pub(crate) async fn height(&self, key: &BlockKey) -> Result<u64, Status> {
+        let lookup = match key {
+            BlockKey::Height(height) => return Ok(*height),
+            BlockKey::Header(commit) => Lookup::Header(*commit),
+            BlockKey::Payload(commit) => Lookup::Payload(*commit),
+            BlockKey::Leaf(commit) => Lookup::BlockHash(*commit),
+        };
+        self.store
+            .height_of(&lookup)
+            .await
+            .map_err(to_status)?
+            .map(|height| height.u64())
+            .ok_or_else(|| Status::not_found(format!("no block with {key:?}")))
+    }
+
+    pub(crate) async fn item(&self, height: u64, wait: Wait) -> Result<Item, Status> {
+        Ok(self.stored(height, wait.deadline(), |_| true).await?.0)
+    }
+
+    pub(crate) async fn leaf(
+        &self,
+        height: u64,
+        wait: Wait,
+    ) -> Result<LeafQueryData<SeqTypes>, Status> {
+        let item = self.item(height, wait).await?;
+        LeafQueryData::new(item.proposal, item.cert1)
+            .map_err(|err| Status::internal(format!("stored certificate does not match: {err:#}")))
+    }
+
+    pub(crate) async fn block(
+        &self,
+        height: u64,
+        wait: Wait,
+    ) -> Result<BlockQueryData<SeqTypes>, Status> {
+        let deadline = wait.deadline();
+        let (item, _) = self
+            .stored(height, deadline, |parts| parts.payload_info.is_some())
+            .await?;
+        let header = item.proposal.block_header();
+        let bytes = self.payload(height, header, None, deadline).await?;
+        let payload = Payload::from_bytes(&bytes, header.metadata());
+        Ok(BlockQueryData::new(header.clone(), payload))
+    }
+
+    /// The item of `height`, with what describes its payload, without reading the payload.
+    ///
+    /// It waits until the payload is in the object store, so a client can fetch the payload it
+    /// describes.
+    pub(crate) async fn described(
+        &self,
+        height: u64,
+        wait: Wait,
+    ) -> Result<(Item, PayloadInfo), Status> {
+        let deadline = wait.deadline();
+        let (item, parts) = self
+            .stored(height, deadline, |parts| parts.payload_info.is_some())
+            .await?;
+        let commitment = item.proposal.payload_commitment();
+        let not_stored = || format!("the payload of height {height} is not available yet");
+        crate::payload::until(deadline, not_stored, || async {
+            let status = self.store.payload_status(&commitment).await?;
+            Ok(status.stored.then_some(()))
+        })
+        .await?;
+        let info = parts.payload_info.expect("waited for the payload's info");
+        Ok((item, info))
+    }
+
+    pub(crate) async fn vid_common(
+        &self,
+        height: u64,
+        wait: Wait,
+    ) -> Result<VidCommonQueryData<SeqTypes>, Status> {
+        let (item, parts) = self
+            .stored(height, wait.deadline(), |parts| parts.vid_common.is_some())
+            .await?;
+        let common = parts.vid_common.expect("waited for the VID common data");
+        Ok(VidCommonQueryData::new(
+            item.proposal.block_header().clone(),
+            common,
+        ))
+    }
+
+    /// The proof of `namespace` in the block at `height`, empty if the block has no such
+    /// namespace. A namespace too large to carry inline is referenced as a range of the payload,
+    /// and its bytes are not read.
+    pub(crate) async fn namespace_proof(
+        &self,
+        height: u64,
+        namespace: NamespaceId,
+        wait: Wait,
+    ) -> Result<proto::NamespaceProofResponse, Status> {
+        let deadline = wait.deadline();
+        let (item, parts) = self
+            .stored(height, deadline, |parts| {
+                parts.vid_common.is_some() && parts.payload_info.is_some()
+            })
+            .await?;
+        let Some(VidCommon::V2(common)) = &parts.vid_common else {
+            return Err(Status::internal("the VID common data is not AvidmGf2's"));
+        };
+        let header = item.proposal.block_header();
+        let ns_table = header.ns_table();
+        let index = ns_table
+            .iter()
+            .position(|index| ns_table.read_ns_id_unchecked(&index) == namespace);
+        let Some(index) = index.filter(|&index| common.ns_lens().get(index) > Some(&0)) else {
+            return Ok(proto::NamespaceProofResponse::default());
+        };
+        // The proof needs the rest of the payload only through the namespace commitments in the
+        // VID common data, so at most the namespace's own bytes are read, and none of a namespace
+        // too large to carry inline.
+        let proving = |err| Status::internal(format!("proving the namespace failed: {err}"));
+        let range = AvidmGf2Scheme::namespace_range(common, index).map_err(proving)?;
+        let place = NsPlace {
+            payload_commitment: header.payload_commitment().to_string(),
+            range: range.start as u64..range.end as u64,
+        };
+        let (ns_proof, ns_payload) = match place.is_large() {
+            true => {
+                let proof = AvidmGf2Scheme::namespace_merkle_proof(common, index);
+                (proof.map_err(proving)?, Bytes::new())
+            },
+            false => {
+                let range = Some(place.range.clone());
+                let bytes = self.payload(height, header, range, deadline).await?;
+                let proof = AvidmGf2Scheme::namespace_proof_of(common, bytes.to_vec(), index);
+                (proof.map_err(proving)?.ns_proof, bytes)
+            },
+        };
+        let mut proof = proto::NsProofPayload {
+            ns_index: index as u64,
+            ns_proof: ns_proof.to_string(),
+            ns_payload,
+            ns_payload_ref: None,
+        };
+        proof.reference_if_large(&place);
+        Ok(proto::NamespaceProofResponse {
+            proof: Some(proto::NsProof {
+                proof: Some(proto::ns_proof::Proof::V2(proof)),
+            }),
+        })
+    }
+
+    /// The values `read` gives for the heights from `from` on, in order, each once the store has
+    /// it. The stream ends after the first error, so a subscriber cannot miss a height unawares.
+    pub(crate) fn stream<T, F, Fut>(
+        &self,
+        from: u64,
+        read: F,
+    ) -> BoxStream<'static, Result<T, Status>>
+    where
+        T: Send + 'static,
+        F: Fn(Reader, u64) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Status>> + Send + 'static,
+    {
+        let reader = self.clone();
+        let read = Arc::new(read);
+        stream::unfold(Some(from), move |height| {
+            let (reader, read) = (reader.clone(), read.clone());
+            async move {
+                let height = height?;
+                let value = read(reader, height).await;
+                let next = value.is_ok().then_some(height + 1);
+                Some((value, next))
+            }
+        })
+        .boxed()
+    }
+
+    /// The payload of the block at `height`, whose header is `header`, or `range` of it, once
+    /// the store serves it by `deadline`: a payload the store describes can still be on its way
+    /// to the object store.
+    async fn payload(
+        &self,
+        height: u64,
+        header: &espresso_types::Header,
+        range: Option<Range<u64>>,
+        deadline: Option<Instant>,
+    ) -> Result<Bytes, Status> {
+        let commitment = header.payload_commitment();
+        let not_stored = || format!("the payload of height {height} is not available yet");
+        crate::payload::until(deadline, not_stored, || {
+            crate::payload::read(&*self.store, &self.http, &commitment, range.clone())
+        })
+        .await
+    }
+
+    /// The item and parts of `height` once the parts are as `complete` requires.
+    ///
+    /// A height the store lacks is not found if `deadline` is given, and waited for otherwise. A
+    /// stored height whose parts are not complete is waited for until `deadline`.
+    async fn stored(
+        &self,
+        height: u64,
+        deadline: Option<Instant>,
+        complete: impl Fn(&Parts) -> bool,
+    ) -> Result<(Item, Parts), Status> {
+        let mut changes = self.bounds.clone();
+        loop {
+            // Marked seen before reading, so a change after the read is not missed.
+            changes.borrow_and_update();
+            let bounds = self.bounds().await?;
+            if height < bounds.floor.u64() {
+                return Err(Status::not_found(format!("height {height} is pruned")));
+            }
+            // A waiting read skips a height past the newest the follower has seen: the follower
+            // reads the bounds after each commit, so the next change says when it may be stored.
+            // A single read asks the store, which may be ahead of the follower.
+            let past_newest = bounds.newest.is_none_or(|newest| height > newest.u64());
+            let record = match past_newest && deadline.is_none() {
+                true => None,
+                false => self
+                    .store
+                    .record(BlockNumber::new(height))
+                    .await
+                    .map_err(to_status)?,
+            };
+            let lacking = match record {
+                Some(record) => {
+                    let parts = record.parts().map_err(to_status)?;
+                    if complete(&parts) {
+                        return Ok((record.item().map_err(to_status)?, parts));
+                    }
+                    format!("height {height} is not complete yet")
+                },
+                None if deadline.is_some() => {
+                    return Err(Status::not_found(format!("height {height} is not stored")));
+                },
+                None => String::new(),
+            };
+            let changed = match deadline {
+                Some(deadline) => timeout_at(deadline, changes.changed())
+                    .await
+                    .map_err(|_| Status::not_found(lacking))?,
+                None => changes.changed().await,
+            };
+            changed.map_err(|_| Status::unavailable("the store is no longer followed"))?;
+        }
+    }
+}
+
+impl Wait {
+    /// When a read that waits as this says gives up.
+    pub(crate) fn deadline(self) -> Option<Instant> {
+        match self {
+            Wait::Briefly => Some(Instant::now() + READ_TIMEOUT),
+            Wait::Forever => None,
+        }
+    }
+}
