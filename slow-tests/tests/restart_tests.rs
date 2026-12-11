@@ -26,6 +26,7 @@ use espresso_contract_deployer::{
     Contract, Contracts, builder::DeployerArgsBuilder,
     network_config::light_client_genesis_from_stake_table,
 };
+use espresso_genesis::{Genesis, L1Finalized, StakeTableConfig};
 #[cfg(not(feature = "sqlite"))]
 use espresso_node::api::sql::postgres::DataSource as SqlDataSource;
 #[cfg(feature = "sqlite")]
@@ -37,7 +38,6 @@ use espresso_node::{
         test_helpers::STAKE_TABLE_CAPACITY_FOR_TEST,
     },
     context::SequencerContext,
-    genesis::{Genesis, L1Finalized, StakeTableConfig},
     keyset::KeySet,
     options::{Modules, Options, PublicNodeConfig},
     run::{NodeContext, init_with_storage},
@@ -694,6 +694,7 @@ impl TestNetwork {
             // TODO we apparently have two `capacity` configurations
             stake_table: StakeTableConfig {
                 capacity: STAKE_TABLE_CAPACITY_FOR_TEST,
+                genesis: Vec::new(),
             },
             l1_finalized: L1Finalized::Number { number: 20 },
             header: Default::default(),
