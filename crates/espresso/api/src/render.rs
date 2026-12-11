@@ -1116,7 +1116,7 @@ impl TryFrom<&VidCommon> for proto::vid_common::Common {
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
-                ns_lens: namespaced.ns_lens.iter().map(|len| *len as u64).collect(),
+                ns_lens: namespaced.ns_lens().iter().map(|len| *len as u64).collect(),
             }),
         })
     }

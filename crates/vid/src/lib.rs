@@ -43,6 +43,9 @@ pub enum VidError {
     InvalidShare,
 }
 
+/// Its `Display` includes any inner error, so it has no `source`, which would print it twice.
+impl std::error::Error for VidError {}
+
 impl From<Poseidon2Error> for VidError {
     fn from(err: Poseidon2Error) -> Self {
         VidError::Internal(err.into())

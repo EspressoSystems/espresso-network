@@ -64,7 +64,7 @@ fuzz_target!(|input: Input| {
         .cloned()
         .collect();
     let recovered = NsAvidmGf2Scheme::recover(&received_common, &received_shares);
-    for ns_index in 0..received_common.ns_lens.len().min(MAX_NAMESPACES + 1) {
+    for ns_index in 0..received_common.ns_lens().len().min(MAX_NAMESPACES + 1) {
         let _ = NsAvidmGf2Scheme::ns_recover(&received_common, ns_index, &received_shares);
     }
 
