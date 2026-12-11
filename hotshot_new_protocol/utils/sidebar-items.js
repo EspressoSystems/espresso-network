@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["verify_new_protocol_leaf_chain"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_LEAF_CHAIN_PARTS","MAX_NEARER_CERT2_TRIES"],"fn":["consecutive_run","extend_run","fetch_missing_parts","finish_at_nearer_leaf","verify_new_protocol_leaf_chain","verify_new_protocol_leaf_chain_parts","whole_part_end"]};
