@@ -45,7 +45,7 @@ use vbs::version::StaticVersion;
 /// in the deployment process. The generated .env file will include all the addresses passed in as
 /// well as those newly deployed.
 #[derive(Clone, Debug, Parser)]
-#[command(group = ArgGroup::new("timelock_trigger").args(["perform_timelock_operation", "upgrade_stake_table_v3"]).multiple(true))]
+#[command(group = ArgGroup::new("timelock_trigger").args(["perform_timelock_operation", "upgrade_stake_table_v3", "upgrade_stake_table_v4"]).multiple(true))]
 struct Options {
     /// A JSON-RPC endpoint for the L1 to deploy to.
     #[clap(
@@ -175,6 +175,14 @@ struct Options {
     /// Option to upgrade to StakeTable V3
     #[clap(long, default_value = "false")]
     upgrade_stake_table_v3: bool,
+
+    /// Option to upgrade to StakeTable V4 (the SLH-DSA consensus key)
+    ///
+    /// Run it on a live chain only after its nodes and staking-cli read the V4 events. V4 rejects
+    /// `registerValidatorV3` and `updateConsensusKeysV2`, so new validators and key updates then
+    /// appear only as V4 events.
+    #[clap(long, default_value = "false")]
+    upgrade_stake_table_v4: bool,
 
     /// Option to deploy RewardClaimV1 proxy
     #[clap(long, default_value = "false")]
@@ -738,17 +746,17 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         args_builder.use_timelock_owner(true);
     }
 
-    if opt.upgrade_stake_table_v3 && opt.use_timelock_owner {
+    if (opt.upgrade_stake_table_v3 || opt.upgrade_stake_table_v4) && opt.use_timelock_owner {
         let salt = opt.timelock_operation_salt.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "Must provide --timelock-operation-salt or ESPRESSO_TIMELOCK_OPERATION_SALT env \
-                 var when upgrading StakeTable to V3 with --use-timelock-owner"
+                 var when upgrading StakeTable to V3 or V4 with --use-timelock-owner"
             )
         })?;
         let delay = opt.timelock_operation_delay.ok_or_else(|| {
             anyhow::anyhow!(
                 "Must provide --timelock-operation-delay or ESPRESSO_TIMELOCK_OPERATION_DELAY env \
-                 var when upgrading StakeTable to V3 with --use-timelock-owner"
+                 var when upgrading StakeTable to V3 or V4 with --use-timelock-owner"
             )
         })?;
         args_builder.timelock_operation_salt(salt);
@@ -918,6 +926,9 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     }
     if opt.upgrade_stake_table_v3 {
         args.deploy(&mut contracts, Contract::StakeTableV3).await?;
+    }
+    if opt.upgrade_stake_table_v4 {
+        args.deploy(&mut contracts, Contract::StakeTableV4).await?;
     }
 
     // then perform the timelock operation if any
