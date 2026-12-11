@@ -323,7 +323,10 @@ async fn test_register_validator_v3_with_slh_dsa_key_fails() -> Result<()> {
 #[test_log::test(tokio::test)]
 async fn test_update_consensus_keys_v4() -> Result<()> {
     let system = registered_validator_upgraded_to_v4().await?;
-    let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]));
+    let new_keys = StakingKeySet {
+        bls: system.bls_key_pair.clone(),
+        ..TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]))
+    };
     let (key, key_arg) = slh_dsa_key();
 
     update_consensus_keys_cmd(&system, &new_keys)?
@@ -379,6 +382,181 @@ async fn test_update_consensus_keys_v3_with_slh_dsa_key_fails() -> Result<()> {
         .query()
         .await?;
     assert!(updated.is_empty());
+    Ok(())
+}
+
+/// `update-consensus-keys` on V4 rejects a new BLS key, which V4 would drop, instead of sending.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_new_bls_key_fails() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]));
+    let (_, key_arg) = slh_dsa_key();
+
+    let cmd = update_consensus_keys_cmd(&system, &new_keys)?
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+
+    assert_fails_with(cmd, "cannot change the BLS key");
+    let updated = StakeTableV4::new(system.stake_table, &system.provider)
+        .ConsensusKeysUpdatedV4_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    assert!(updated.is_empty());
+    Ok(())
+}
+
+/// A corrupted SLH-DSA key from `SLH_DSA_PRIVATE_KEY` is rejected without echoing the secret.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_corrupted_key_from_env_not_echoed() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let (_, key_arg) = slh_dsa_key();
+    let corrupted = corrupt_middle_char(&key_arg);
+
+    let cmd = update_slh_dsa_key_cmd(&system).env("SLH_DSA_PRIVATE_KEY", &corrupted);
+
+    assert_fails_without_echo(cmd, &corrupted);
+    Ok(())
+}
+
+/// A BLS private key passed as the SLH-DSA key is rejected without echoing the BLS secret.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_bls_key_not_echoed() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let bls_key = system.bls_private_key_str()?;
+
+    let cmd = update_slh_dsa_key_cmd(&system)
+        .arg("--slh-dsa-private-key")
+        .arg(&bls_key);
+
+    assert_fails_without_echo(cmd, &bls_key);
+    Ok(())
+}
+
+/// `stake-table-entry` shows a validator registered on V4, with its Schnorr and SLH-DSA keys.
+#[test_log::test(tokio::test)]
+async fn test_stake_table_entry_register_validator_v4() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let (key, key_arg) = slh_dsa_key();
+    register_validator_v4_cmd(&system)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success();
+
+    let validator = stake_table_entry_validator(&system)?;
+
+    assert!(!validator.is_null(), "no validator entry");
+    assert_eq!(
+        validator["slh_dsa_public_key"],
+        key.public_key().to_string()
+    );
+    assert_eq!(
+        validator["state_public_key"],
+        system.state_key_pair.ver_key().to_string()
+    );
+    assert_eq!(validator["consensus_public_key"], serde_json::Value::Null);
+    assert_eq!(validator["authenticated"], true);
+    assert_eq!(validator["commission"], "12.34 %");
+    assert_eq!(
+        validator["x25519_public_key"],
+        system.x25519_public_key_str()
+    );
+    assert_eq!(validator["p2p_addr"], P2P_ADDR);
+    assert_eq!(validator["metadata_uri"], METADATA_URI);
+    let text = stake_table_entry_text(&system)?;
+    assert!(!text.contains("Validator: not registered"), "{text}");
+    assert!(
+        text.contains(&format!("  SLH-DSA public key: {}", key.public_key())),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// `stake-table-entry` shows the SLH-DSA key set after the upgrade to V4, and keeps the BLS key.
+#[test_log::test(tokio::test)]
+async fn test_stake_table_entry_update_slh_dsa_key() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let (key, key_arg) = slh_dsa_key();
+    update_slh_dsa_key_cmd(&system)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success();
+
+    let validator = stake_table_entry_validator(&system)?;
+
+    assert_eq!(
+        validator["slh_dsa_public_key"],
+        key.public_key().to_string()
+    );
+    assert_eq!(
+        validator["consensus_public_key"],
+        system.bls_public_key_str()
+    );
+    let text = stake_table_entry_text(&system)?;
+    let state_line = text
+        .find("  State public key: ")
+        .with_context(|| format!("no state key line in:\n{text}"))?;
+    let slh_dsa_line = text
+        .find(&format!("  SLH-DSA public key: {}", key.public_key()))
+        .with_context(|| format!("no SLH-DSA key line in:\n{text}"))?;
+    assert!(state_line < slh_dsa_line, "{text}");
+    Ok(())
+}
+
+/// `stake-table-entry` replays a V4 key update: the new Schnorr and SLH-DSA keys, the BLS key kept.
+#[test_log::test(tokio::test)]
+async fn test_stake_table_entry_update_consensus_keys_v4() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let (_, first_key_arg) = slh_dsa_key();
+    update_slh_dsa_key_cmd(&system)
+        .arg("--slh-dsa-private-key")
+        .arg(&first_key_arg)
+        .assert()
+        .success();
+    let new_keys = StakingKeySet {
+        bls: system.bls_key_pair.clone(),
+        ..TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]))
+    };
+    let (key, key_arg) = slh_dsa_key();
+    update_consensus_keys_cmd(&system, &new_keys)?
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success();
+
+    let validator = stake_table_entry_validator(&system)?;
+
+    assert_eq!(
+        validator["state_public_key"],
+        new_keys.state.ver_key().to_string()
+    );
+    assert_eq!(
+        validator["slh_dsa_public_key"],
+        key.public_key().to_string()
+    );
+    assert_eq!(
+        validator["consensus_public_key"],
+        system.bls_public_key_str()
+    );
+    Ok(())
+}
+
+/// `stake-table-entry` reports a validator without an SLH-DSA key as `null` and `not set`.
+#[test_log::test(tokio::test)]
+async fn test_stake_table_entry_without_slh_dsa_key() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+
+    let validator = stake_table_entry_validator(&system)?;
+
+    assert_eq!(
+        validator.get("slh_dsa_public_key"),
+        Some(&serde_json::Value::Null),
+        "{validator}"
+    );
+    let text = stake_table_entry_text(&system)?;
+    assert!(text.contains("  SLH-DSA public key: not set"), "{text}");
     Ok(())
 }
 
@@ -449,4 +627,58 @@ fn update_consensus_keys_cmd<'a>(
         .arg(keys.bls.sign_key_ref().to_tagged_base64()?.to_string())
         .arg("--state-private-key")
         .arg(keys.state.sign_key().to_tagged_base64()?.to_string()))
+}
+
+/// The command fails on `--slh-dsa-private-key`, and stderr shows no part of the key after its tag.
+fn assert_fails_without_echo(cmd: TestCommand<'_>, key_arg: &str) {
+    let (_, secret) = key_arg.split_once('~').expect("a tagged base64 key");
+    cmd.assert().failure().stderr(
+        str::contains("--slh-dsa-private-key")
+            .and(str::contains(secret).not())
+            .and(str::contains("panicked").not()),
+    );
+}
+
+/// `key_arg` with the middle character of its base64 part changed, so that it no longer parses.
+fn corrupt_middle_char(key_arg: &str) -> String {
+    let (tag, body) = key_arg.split_once('~').expect("a tagged base64 key");
+    let middle = body.len() / 2;
+    let replacement = match &body[middle..=middle] {
+        "A" => "B",
+        _ => "A",
+    };
+    format!(
+        "{tag}~{}{replacement}{}",
+        &body[..middle],
+        &body[middle + 1..]
+    )
+}
+
+/// The `validator` object of `stake-table-entry --format json` for the wallet's address.
+fn stake_table_entry_validator(system: &TestSystem) -> Result<serde_json::Value> {
+    let output = system
+        .cmd(Signer::Mnemonic)
+        .args(["stake-table-entry", "--format", "json", "--address"])
+        .arg(system.deployer_address.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let entry: serde_json::Value = serde_json::from_slice(&output)?;
+    Ok(entry["validator"].clone())
+}
+
+/// The human-readable output of `stake-table-entry` for the wallet's address.
+fn stake_table_entry_text(system: &TestSystem) -> Result<String> {
+    let output = system
+        .cmd(Signer::Mnemonic)
+        .args(["stake-table-entry", "--address"])
+        .arg(system.deployer_address.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    Ok(String::from_utf8(output)?)
 }
