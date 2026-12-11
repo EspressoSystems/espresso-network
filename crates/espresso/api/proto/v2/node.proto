@@ -320,6 +320,11 @@ message Validator {
   // "host:port", with an IPv6 literal left unbracketed. Absent for a validator that registered
   // no network address
   optional string p2p_addr = 9;
+
+  // The SLH-DSA key the validator registered on L1, which names it in the stake table of an epoch
+  // that signs with SLH-DSA. v1 writes the same 32 bytes as 0x-prefixed hex. Absent for a
+  // validator that registered none
+  optional SlhDsaPublicKey slh_dsa_key = 10;
 }
 
 message GetValidatorsRequest {
