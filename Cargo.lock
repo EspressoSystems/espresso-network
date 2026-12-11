@@ -3969,6 +3969,7 @@ dependencies = [
  "jf-signature",
  "light-client",
  "moka",
+ "node-metrics",
  "parking_lot",
  "pretty_assertions",
  "priority-queue",
