@@ -16,10 +16,10 @@ use clap::Parser;
 use espresso_types::{
     AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, Payload, RegisteredValidatorMap,
     SeqTypes, StakeTableHash,
-    traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
+    traits::{EventsPersistenceRead, EventsScan, MembershipPersistence, StakeTuple},
     v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{
-        AuthenticatedValidator, EventKey, IndexedStake, RegisteredValidator, RewardAmount,
+        AuthenticatedValidator, EventKey, Fetcher, IndexedStake, RegisteredValidator, RewardAmount,
         StakeTableEvent,
     },
 };
@@ -1784,7 +1784,7 @@ impl MembershipPersistence for Persistence {
         let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
 
         // check if the last l1 events is higher than the incoming one
-        if last_l1_finalized_path.exists() {
+        let event_set = if last_l1_finalized_path.exists() {
             let bytes = fs::read(&last_l1_finalized_path).with_context(|| {
                 format!("Failed to read file at path: {last_l1_finalized_path:?}")
             })?;
@@ -1800,9 +1800,16 @@ impl MembershipPersistence for Persistence {
                 tracing::debug!(?persisted_l1_block, ?to_l1_block, "stored l1 is greater");
                 return Ok(());
             }
-        }
+            read_event_set(&events_dir, persisted_l1_block)?
+        } else {
+            // A new scan covers the events this release asks for.
+            Fetcher::EVENT_SET_VERSION
+        };
 
         write_events(&mut inner, &events_dir, events)?;
+        // Before the cursor: a cursor past the block of the event set is the scan of a release
+        // that wrote none.
+        write_event_set(&mut inner, &events_dir, event_set, to_l1_block)?;
 
         // update the l1 block for which we have processed events
         inner.replace(
@@ -1924,6 +1931,38 @@ impl MembershipPersistence for Persistence {
                 events,
             ))
         }
+    }
+
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        let inner = self.inner.read().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
+        if !last_l1_finalized_path.exists() {
+            return Ok(None);
+        }
+        let last_l1_block = u64::from_le_bytes(read_bytes(&last_l1_finalized_path)?);
+
+        Ok(Some(EventsScan {
+            last_l1_block,
+            event_set: read_event_set(&events_dir, last_l1_block)?,
+        }))
+    }
+
+    async fn store_rescanned_events(
+        &self,
+        event_set: u32,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.write().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
+        let last_l1_block = u64::from_le_bytes(
+            read_bytes(&last_l1_finalized_path).context("no scan of stake table events")?,
+        );
+
+        // The event set last: it is never recorded without the events.
+        write_events(&mut inner, &events_dir, events)?;
+        write_event_set(&mut inner, &events_dir, event_set, last_l1_block)
     }
 
     async fn delete_stake_tables(&self) -> anyhow::Result<()> {
@@ -2050,6 +2089,56 @@ fn write_events(
             .context("Failed to write event to file")?;
     }
     Ok(())
+}
+
+/// The file that holds the event set which the stored scan of stake table events covers.
+fn event_set_path(events_dir: &Path) -> PathBuf {
+    events_dir.join("event_set_version").with_extension("bin")
+}
+
+/// Record that the scan covers `event_set` up to the L1 block `scanned_to`.
+fn write_event_set(
+    inner: &mut Inner,
+    events_dir: &Path,
+    event_set: u32,
+    scanned_to: u64,
+) -> anyhow::Result<()> {
+    let mut bytes = event_set.to_le_bytes().to_vec();
+    bytes.extend(scanned_to.to_le_bytes());
+    inner
+        .replace(
+            &event_set_path(events_dir),
+            |_| Ok(true),
+            |mut file| Ok(file.write_all(&bytes)?),
+        )
+        .context("Failed to write the event set version")
+}
+
+/// The event set that the scan with the cursor at `last_l1_block` covers.
+///
+/// A release that knows no event set moves the cursor and leaves this file, or wrote none. So a
+/// cursor past the block in the file, or one with no file, is of a scan that covers only the
+/// first event set.
+fn read_event_set(events_dir: &Path, last_l1_block: u64) -> anyhow::Result<u32> {
+    let path = event_set_path(events_dir);
+    if !path.exists() {
+        return Ok(1);
+    }
+    let bytes: [u8; 12] = read_bytes(&path)?;
+    let (event_set, scanned_to) = bytes.split_at(4);
+    if last_l1_block > u64::from_le_bytes(scanned_to.try_into()?) {
+        return Ok(1);
+    }
+    Ok(u32::from_le_bytes(event_set.try_into()?))
+}
+
+/// The first `N` bytes of the file at `path`.
+fn read_bytes<const N: usize>(path: &Path) -> anyhow::Result<[u8; N]> {
+    let mut buf = [0; N];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .with_context(|| format!("Failed to read {N} bytes from file at path: {path:?}"))?;
+    Ok(buf)
 }
 
 /// Get all paths under `dir` whose name is of the form <view number>.txt.
@@ -2420,6 +2509,73 @@ mod test {
                 (Some(EventsPersistenceRead::UntilL1Block(i)), vec![])
             );
         }
+    }
+
+    /// A cursor with no event set file is of a release that knew the first event set.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_stored_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        storage.store_events(7, vec![]).await.unwrap();
+        let events_dir = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("events");
+        fs::remove_file(event_set_path(&events_dir)).unwrap();
+
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            Some(EventsScan {
+                last_l1_block: 7,
+                event_set: 1
+            })
+        );
+    }
+
+    /// A release that knows no event set moves the cursor and leaves the event set file. The
+    /// blocks it scanned must be scanned again.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_continued_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+        let scan = |last_l1_block, event_set| {
+            Some(EventsScan {
+                last_l1_block,
+                event_set,
+            })
+        };
+
+        storage.store_events(7, vec![]).await.unwrap();
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            scan(7, Fetcher::EVENT_SET_VERSION)
+        );
+
+        let events_dir = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("events");
+        fs::write(events_dir.join("last_l1_finalized.bin"), 9u64.to_le_bytes()).unwrap();
+        assert_eq!(storage.load_events_scan().await.unwrap(), scan(9, 1));
+
+        storage.store_events(10, vec![]).await.unwrap();
+        assert_eq!(storage.load_events_scan().await.unwrap(), scan(10, 1));
+
+        storage
+            .store_rescanned_events(Fetcher::EVENT_SET_VERSION, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            scan(10, Fetcher::EVENT_SET_VERSION)
+        );
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
