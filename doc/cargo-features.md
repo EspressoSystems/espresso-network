@@ -8,7 +8,7 @@ features they need explicitly in their manifests.
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | espresso-types              | `node`        | L1 client, persistence traits, Fetcher L1 methods, block proposal, full alloy                                                           |
 | hotshot-metrics             | `prometheus`  | the Prometheus backend (`PrometheusMetrics`); the `Metrics` traits and `NoMetrics` stay                                                 |
-| hotshot-types               | `openssl`     | SLH-DSA key generation, signing and verification through OpenSSL; the key, signature and certificate types in `slh_dsa` stay            |
+| hotshot-types               | `openssl`     | SLH-DSA key generation and signing, and verification through OpenSSL; without it `fips205` verifies; the types in `slh_dsa` stay        |
 | hotshot-query-service-types | `sqlx`, `web` | sql storage types; events-service error conversion and `http_client::ClientError` impl (error types stay unconditional via disco-types) |
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
@@ -41,15 +41,26 @@ cluster): calling them without `node` is a compile error, not a panic.
 
 ## Footguns: SLH-DSA without `openssl`
 
-`PublicKey::verify` and `SecretKey::sign` in `hotshot_types::slh_dsa` keep their signatures without the feature and
-return `Error::Unsupported`, so every SLH-DSA signature and certificate fails to verify in a zkVM build. Key generation
-is compiled out, and a parsed secret key's public half is not checked against its secret half.
+Without the feature, `PublicKey::verify` in `hotshot_types::slh_dsa` verifies with the `fips205` crate, which is plain
+Rust, so a zkVM build checks SLH-DSA signatures and certificates. `SecretKey::sign` keeps its signature and returns
+`Error::Unsupported`. Key generation is compiled out, and a parsed secret key's public half is not checked against its
+secret half.
 
-A caller that reduces verification to yes or no reads `Unsupported` as an invalid signature, so a node built without the
-feature rejects every SLH-DSA message and reports nothing else. Tests do not catch a crate that forgot the feature:
-`hotshot-types` turns it on for its own tests through a dev-dependency on itself, and Cargo unifies features across a
-workspace test build, while `cargo build -p <binary>` does not. `hotshot_types::slh_dsa::SUPPORTED` is the feature as a
-constant. A binary that verifies SLH-DSA asserts it at compile time:
+Nodes verify with OpenSSL, so two implementations answer the same question. Whatever a zkVM light client derives from an
+SLH-DSA signature, such as whether it accepts a certificate, matches the nodes only while `fips205` and OpenSSL agree on
+every input. A disagreement would split guest light clients from nodes. The test
+`backends_agree_on_valid_and_malformed_inputs` in `crates/hotshot/types/src/slh_dsa.rs` compares the two on a valid
+signature and on malformed input for every parameter set, which is evidence and not a proof.
+
+`fips205` is a dependency in every build, with its default features off: verification draws no random numbers, and
+`default-rng` would add a use of `getrandom`, which has no zkVM backend. The workspace entry in the root `Cargo.toml`
+sets `default-features = false`, since Cargo ignores it on the inheriting crate alone.
+
+A node must not be built without the feature: it cannot sign, and it would verify with `fips205` where the rest of the
+network uses OpenSSL. Tests do not catch a crate that forgot the feature: `hotshot-types` turns it on for its own tests
+through a dev-dependency on itself, and Cargo unifies features across a workspace test build, while
+`cargo build -p <binary>` does not. `hotshot_types::slh_dsa::SUPPORTED` is the feature as a constant. A host binary that
+signs or verifies SLH-DSA asserts it at compile time:
 
 ```rust
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);

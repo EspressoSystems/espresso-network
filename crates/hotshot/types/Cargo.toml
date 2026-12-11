@@ -13,7 +13,8 @@ path = "bin/mnemonic.rs"
 [features]
 gpu-vid = ["jf-advz/gpu-vid"]
 # SLH-DSA signing and verification through OpenSSL; leave off for constrained
-# targets (e.g. SP1 zkVM), where OpenSSL does not build.
+# targets (e.g. SP1 zkVM), where OpenSSL does not build. Without it `fips205`
+# verifies and nothing signs.
 openssl = ["dep:foreign-types", "dep:openssl", "dep:openssl-sys"]
 rlp = ["alloy-primitives/rlp", "alloy-rlp"]
 test-srs = ["jf-advz/test-srs"]
@@ -38,6 +39,23 @@ committable = { workspace = true }
 derive_more = { workspace = true }
 digest = { workspace = true }
 displaydoc = { workspace = true }
+# SLH-DSA verification for builds without `openssl`. The workspace entry turns
+# the default features off: `default-rng` uses `getrandom`, which has no zkVM
+# backend. The parameter sets are those of `slh_dsa/params.rs`.
+fips205 = { workspace = true, features = [
+    "slh-dsa-sha2-128f",
+    "slh-dsa-sha2-128s",
+    "slh-dsa-sha2-192f",
+    "slh-dsa-sha2-192s",
+    "slh-dsa-sha2-256f",
+    "slh-dsa-sha2-256s",
+    "slh-dsa-shake-128f",
+    "slh-dsa-shake-128s",
+    "slh-dsa-shake-192f",
+    "slh-dsa-shake-192s",
+    "slh-dsa-shake-256f",
+    "slh-dsa-shake-256s",
+] }
 foreign-types = { workspace = true, optional = true }
 futures = { workspace = true }
 generic-array = { workspace = true }
@@ -82,8 +100,9 @@ ark-srs = { workspace = true }
 jf-pcs = { workspace = true }
 
 [dev-dependencies]
-# An independent SLH-DSA implementation, to check the OpenSSL one against.
-fips205 = { workspace = true }
+# The tests sign with `fips205` to check OpenSSL against it, which draws from
+# the OS random number generator.
+fips205 = { workspace = true, features = ["default-rng"] }
 # Turns on `openssl` for this crate's own tests.
 hotshot-types = { path = ".", features = ["openssl"] }
 quickcheck.workspace = true
