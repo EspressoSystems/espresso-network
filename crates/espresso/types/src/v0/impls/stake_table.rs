@@ -41,12 +41,17 @@ use hotshot_contract_adapter::sol_types::{
     LightClientStateSol, LightClientV3, StakeTableV3,
 };
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{
-        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-        StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
-        ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    sol_types::{
+        EdOnBN254PointSol,
+        StakeTableV3::{
+            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+            P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit,
+            ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
+            X25519KeyUpdated,
+        },
+        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
-    stake_table::StakeTableSolError,
+    stake_table::{SlhDsaKeyBytes, StakeTableSolError},
 };
 #[cfg(feature = "node")]
 use hotshot_types::light_client::LightClientState;
@@ -246,21 +251,29 @@ pub struct StakeTableState {
     used_bls_keys: HashSet<BLSPubKey>,
     used_schnorr_keys: HashSet<SchnorrPubKey>,
     used_x25519_keys: HashSet<x25519::PublicKey>,
+    /// The SLH-DSA keys that have been on a validator record: those whose proof of possession
+    /// verified. The contract also remembers keys with a failed proof, which never get here.
+    used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
 mod stake_table_state_rlp {
+    use alloy::primitives::FixedBytes;
     use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 
     use super::*;
 
     #[derive(RlpEncodable, RlpDecodable)]
+    #[rlp(trailing(canonical))]
     struct StakeTableStateRlp {
         validators: Vec<RegisteredValidator<BLSPubKey>>,
         validator_exits: Vec<Address>,
         used_bls_keys: Vec<Vec<u8>>,
         used_schnorr_keys: Vec<Vec<u8>>,
         used_x25519_keys: Vec<Vec<u8>>,
+        // `None` for the empty set, so a state without SLH-DSA keys keeps the bytes it had before
+        // the set existed. Decoding rejects an empty list.
+        used_slh_dsa_keys: Option<Vec<FixedBytes<32>>>,
     }
 
     impl TryFrom<&StakeTableState> for StakeTableStateRlp {
@@ -299,12 +312,20 @@ mod stake_table_state_rlp {
                 .context("serializing used_x25519_keys")?;
             used_x25519_keys.sort();
 
+            let mut used_slh_dsa_keys = state
+                .used_slh_dsa_keys
+                .iter()
+                .map(|key| FixedBytes::<32>::from(<[u8; 32]>::from(*key)))
+                .collect::<Vec<_>>();
+            used_slh_dsa_keys.sort();
+
             Ok(Self {
                 validators,
                 validator_exits,
                 used_bls_keys,
                 used_schnorr_keys,
                 used_x25519_keys,
+                used_slh_dsa_keys: (!used_slh_dsa_keys.is_empty()).then_some(used_slh_dsa_keys),
             })
         }
     }
@@ -313,6 +334,13 @@ mod stake_table_state_rlp {
         type Error = anyhow::Error;
 
         fn try_from(state: StakeTableStateRlp) -> Result<Self, Self::Error> {
+            ensure!(
+                state
+                    .used_slh_dsa_keys
+                    .as_ref()
+                    .is_none_or(|keys| !keys.is_empty()),
+                "an empty used_slh_dsa_keys must be omitted"
+            );
             Ok(Self {
                 validators: state
                     .validators
@@ -338,6 +366,12 @@ mod stake_table_state_rlp {
                     .map(|bytes| bincode::deserialize(bytes))
                     .collect::<Result<HashSet<_>, _>>()
                     .context("deserializing used_x25519_keys")?,
+                used_slh_dsa_keys: state
+                    .used_slh_dsa_keys
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|key| SlhDsaKeyBytes::from(key.0))
+                    .collect(),
             })
         }
     }
@@ -403,6 +437,15 @@ impl Committable for StakeTableState {
             }
         }
 
+        // Likewise only when non-empty: the set is empty until the first StakeTableV4 event with
+        // a valid SLH-DSA proof, and every commitment before it keeps its value.
+        if !self.used_slh_dsa_keys.is_empty() {
+            builder = builder.constant_str("used_slh_dsa_keys");
+            for key in self.used_slh_dsa_keys.iter().sorted() {
+                builder = builder.var_size_bytes(key.as_slice());
+            }
+        }
+
         builder = builder.constant_str("validator_exits");
 
         for key in self.validator_exits.iter().sorted() {
@@ -424,6 +467,7 @@ impl StakeTableState {
         used_bls_keys: HashSet<BLSPubKey>,
         used_schnorr_keys: HashSet<SchnorrPubKey>,
         used_x25519_keys: HashSet<x25519::PublicKey>,
+        used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
     ) -> Self {
         Self {
             validators,
@@ -431,6 +475,7 @@ impl StakeTableState {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
+            used_slh_dsa_keys,
         }
     }
 
@@ -452,6 +497,10 @@ impl StakeTableState {
 
     pub fn used_x25519_keys(&self) -> &HashSet<x25519::PublicKey> {
         &self.used_x25519_keys
+    }
+
+    pub fn used_slh_dsa_keys(&self) -> &HashSet<SlhDsaKeyBytes> {
+        &self.used_slh_dsa_keys
     }
 
     pub fn validator_exits(&self) -> &HashSet<Address> {
@@ -958,10 +1007,218 @@ impl StakeTableState {
                     },
                 }
             },
+
+            StakeTableEvent::RegisterV4(ref reg) => self.register_v4(reg)?,
+            StakeTableEvent::SlhDsaKeyUpdate(ref update) => self.update_slh_dsa_key(update)?,
+            StakeTableEvent::KeyUpdateV4(ref update) => return self.update_keys_v4(update),
         }
 
         Ok(Ok(()))
     }
+
+    /// Register a validator of StakeTableV4: a Schnorr key and an SLH-DSA key, no BLS key.
+    ///
+    /// The contract checks neither proof, and a registration cannot be dropped because later
+    /// events name the account. So a failed Schnorr proof registers the validator
+    /// unauthenticated, as for `RegisterV3`, and a failed SLH-DSA proof registers it without an
+    /// SLH-DSA key, which `SlhDsaKeyUpdated` can set later.
+    fn register_v4(&mut self, reg: &ValidatorRegisteredV4) -> Result<(), StakeTableError> {
+        let ValidatorRegisteredV4 {
+            account,
+            commission,
+            x25519Key,
+            p2pAddr,
+            ..
+        } = reg;
+
+        let (state_ver_key, authenticated) = match reg.authenticate_schnorr() {
+            Ok(schnorr) => (Some(schnorr), true),
+            Err(e) => {
+                tracing::warn!(?account, %e, "registering unauthenticated validator");
+                let key = EdOnBN254PointSol::from(reg.schnorrVK.clone());
+                (SchnorrPubKey::try_from(key).ok(), false)
+            },
+        };
+
+        let slh_dsa_key = registered_slh_dsa_key(reg.authenticate_slh_dsa())?;
+        if slh_dsa_key.is_none() {
+            tracing::warn!(?account, "registering validator without SLH-DSA key");
+        }
+
+        let x25519_key = parse_x25519_key(x25519Key.0)
+            .inspect_err(|e| tracing::warn!(%e, ?account, "Invalid x25519 key"))
+            .ok();
+
+        let p2p_addr = match p2pAddr.parse::<NetAddr>() {
+            Ok(addr) => Some(addr),
+            Err(e) => {
+                if !p2pAddr.is_empty() {
+                    tracing::warn!(%e, ?account, "Failed to parse p2p addr");
+                }
+                None
+            },
+        };
+
+        if self.validator_exits.contains(account) {
+            return Err(StakeTableError::ValidatorAlreadyExited(*account));
+        }
+
+        if self.validators.contains_key(account) {
+            return Err(StakeTableError::AlreadyRegistered(*account));
+        }
+
+        // The contract enforces that each SLH-DSA key is used once.
+        if let Some(k) = slh_dsa_key.as_ref()
+            && self.used_slh_dsa_keys.contains(k)
+        {
+            return Err(slh_dsa_key_already_used(k));
+        }
+
+        if let Some(k) = x25519_key.as_ref()
+            && self.used_x25519_keys.contains(k)
+        {
+            return Err(StakeTableError::X25519KeyAlreadyUsed(k.to_string()));
+        }
+
+        let (state_ver_key, authenticated) = match state_ver_key {
+            Some(k) if self.used_schnorr_keys.contains(&k) => {
+                tracing::warn!(
+                    ?account,
+                    schnorr_key = %k,
+                    "registering unauthenticated validator (schnorr key already used)"
+                );
+                (None, false)
+            },
+            key => (key, authenticated),
+        };
+
+        // All checks ok, applying changes
+        if let Some(k) = state_ver_key.as_ref() {
+            self.used_schnorr_keys.insert(k.clone());
+        }
+        if let Some(k) = x25519_key.as_ref() {
+            self.used_x25519_keys.insert(*k);
+        }
+        if let Some(k) = slh_dsa_key.as_ref() {
+            self.used_slh_dsa_keys.insert(*k);
+        }
+
+        self.validators.insert(
+            *account,
+            RegisteredValidator {
+                account: *account,
+                stake_table_key: None,
+                state_ver_key,
+                stake: U256::ZERO,
+                commission: *commission,
+                delegators: HashMap::new(),
+                authenticated,
+                x25519_key,
+                p2p_addr,
+                slh_dsa_key,
+            },
+        );
+        Ok(())
+    }
+
+    /// Set the SLH-DSA key of a validator.
+    ///
+    /// The fetch from L1 drops an update with a failed proof, so here one is fatal, as a
+    /// `KeyUpdateV2` with a failed signature is.
+    fn update_slh_dsa_key(&mut self, update: &SlhDsaKeyUpdated) -> Result<(), StakeTableError> {
+        let slh_dsa_key = update.authenticate().map_err(failed_key_update)?;
+        let account = update.validator;
+
+        if !self.validators.contains_key(&account) {
+            return Err(StakeTableError::ValidatorNotFound(account));
+        }
+
+        if self.used_slh_dsa_keys.contains(&slh_dsa_key) {
+            return Err(slh_dsa_key_already_used(&slh_dsa_key));
+        }
+
+        // All checks ok, applying changes. The replaced key stays used, as on L1.
+        self.used_slh_dsa_keys.insert(slh_dsa_key);
+        let validator = self
+            .validators
+            .get_mut(&account)
+            .unwrap_or_else(|| panic!("validator {account} must exist after contains_key check"));
+        validator.slh_dsa_key = Some(slh_dsa_key);
+        Ok(())
+    }
+
+    /// Replace the Schnorr key and the SLH-DSA key of a validator, both or neither.
+    ///
+    /// The Schnorr key is handled as `KeyUpdateV2` handles it.
+    fn update_keys_v4(&mut self, update: &ConsensusKeysUpdatedV4) -> ApplyEventResult<()> {
+        let (state_ver_key, slh_dsa_key) = match update.authenticate() {
+            Ok(keys) => keys,
+            Err(StakeTableSolError::InvalidSchnorrKey) => {
+                return Ok(Err(ExpectedStakeTableError::InvalidSchnorrKey));
+            },
+            Err(e) => return Err(failed_key_update(e)),
+        };
+        let account = update.account;
+
+        if !self.validators.contains_key(&account) {
+            return Err(StakeTableError::ValidatorNotFound(account));
+        }
+
+        if self.used_slh_dsa_keys.contains(&slh_dsa_key) {
+            return Err(slh_dsa_key_already_used(&slh_dsa_key));
+        }
+
+        if self.used_schnorr_keys.contains(&state_ver_key) {
+            return Ok(Err(ExpectedStakeTableError::SchnorrKeyAlreadyUsed(
+                state_ver_key.to_string(),
+            )));
+        }
+
+        // All checks ok, applying changes. The replaced keys stay used, as on L1.
+        self.used_schnorr_keys.insert(state_ver_key.clone());
+        self.used_slh_dsa_keys.insert(slh_dsa_key);
+        let validator = self
+            .validators
+            .get_mut(&account)
+            .unwrap_or_else(|| panic!("validator {account} must exist after contains_key check"));
+        validator.state_ver_key = Some(state_ver_key);
+        validator.slh_dsa_key = Some(slh_dsa_key);
+        validator.authenticated = true;
+        Ok(Ok(()))
+    }
+}
+
+/// The SLH-DSA key a registration puts on the record: none if its proof is invalid.
+///
+/// A verifier that could not run says nothing about the proof, so that is fatal and never read
+/// as an invalid proof.
+fn registered_slh_dsa_key(
+    proof: Result<SlhDsaKeyBytes, StakeTableSolError>,
+) -> Result<Option<SlhDsaKeyBytes>, StakeTableError> {
+    match proof {
+        Ok(key) => Ok(Some(key)),
+        Err(StakeTableSolError::InvalidSlhDsaSignature(e)) => {
+            tracing::warn!(%e, "invalid SLH-DSA proof of possession");
+            Ok(None)
+        },
+        Err(e) => Err(StakeTableError::SlhDsaProofNotChecked(e.to_string())),
+    }
+}
+
+/// The fatal error for a key update whose proofs did not verify.
+///
+/// A verifier that could not run says nothing about the proof, so it gets its own error.
+fn failed_key_update(err: StakeTableSolError) -> StakeTableError {
+    match err {
+        StakeTableSolError::SlhDsaUnsupported | StakeTableSolError::SlhDsaInternal(_) => {
+            StakeTableError::SlhDsaProofNotChecked(err.to_string())
+        },
+        _ => StakeTableError::AuthenticationFailed(err.to_string()),
+    }
+}
+
+fn slh_dsa_key_already_used(key: &SlhDsaKeyBytes) -> StakeTableError {
+    StakeTableError::SlhDsaKeyAlreadyUsed(alloy::hex::encode_prefixed(key.as_slice()))
 }
 
 /// Decode a network key from a stake table event.
@@ -1192,6 +1449,11 @@ impl std::fmt::Debug for StakeTableEvent {
             StakeTableEvent::P2pAddrUpdate(event) => {
                 write!(f, "P2pAddrUpdate({:?})", event.validator)
             },
+            StakeTableEvent::RegisterV4(event) => write!(f, "RegisterV4({:?})", event.account),
+            StakeTableEvent::SlhDsaKeyUpdate(event) => {
+                write!(f, "SlhDsaKeyUpdate({:?})", event.validator)
+            },
+            StakeTableEvent::KeyUpdateV4(event) => write!(f, "KeyUpdateV4({:?})", event.account),
         }
     }
 }
@@ -3700,6 +3962,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         let active_commit = active_state.commit();
 
@@ -5850,6 +6113,85 @@ mod proptest_x25519_key {
     }
 }
 
+#[cfg(test)]
+mod slh_dsa_proof_tests {
+    use hotshot_types::slh_dsa;
+
+    use super::*;
+
+    /// The verifier did not run: no OpenSSL in the build, or a failure inside it.
+    fn not_checked() -> [StakeTableSolError; 2] {
+        [
+            StakeTableSolError::SlhDsaUnsupported,
+            StakeTableSolError::SlhDsaInternal(slh_dsa::Error::PublicKeyMismatch),
+        ]
+    }
+
+    fn invalid() -> StakeTableSolError {
+        StakeTableSolError::InvalidSlhDsaSignature(slh_dsa::Error::InvalidSignature)
+    }
+
+    /// Reading it as an invalid proof would register the validator without its key on this node
+    /// only, and the nodes would disagree on the stake table.
+    #[test]
+    fn test_registration_with_unchecked_slh_dsa_proof_is_fatal() {
+        for err in not_checked() {
+            assert!(matches!(
+                registered_slh_dsa_key(Err(err)),
+                Err(StakeTableError::SlhDsaProofNotChecked(_))
+            ));
+        }
+        assert!(matches!(registered_slh_dsa_key(Err(invalid())), Ok(None)));
+        let key = SlhDsaKeyBytes::from([1; 32]);
+        assert!(matches!(registered_slh_dsa_key(Ok(key)), Ok(Some(k)) if k == key));
+    }
+
+    #[test]
+    fn test_key_update_with_unchecked_slh_dsa_proof_is_its_own_error() {
+        for err in not_checked() {
+            assert!(matches!(
+                failed_key_update(err),
+                StakeTableError::SlhDsaProofNotChecked(_)
+            ));
+        }
+        assert!(matches!(
+            failed_key_update(invalid()),
+            StakeTableError::AuthenticationFailed(_)
+        ));
+    }
+
+    #[test]
+    fn test_debug_of_v4_events_names_the_account() {
+        let account = Address::repeat_byte(0x11);
+        let events: [StakeTableEvent; 3] = [
+            ValidatorRegisteredV4 {
+                account,
+                ..Default::default()
+            }
+            .into(),
+            SlhDsaKeyUpdated {
+                validator: account,
+                ..Default::default()
+            }
+            .into(),
+            ConsensusKeysUpdatedV4 {
+                account,
+                ..Default::default()
+            }
+            .into(),
+        ];
+        let debug = events.map(|event| format!("{event:?}"));
+        assert_eq!(
+            debug,
+            [
+                format!("RegisterV4({account:?})"),
+                format!("SlhDsaKeyUpdate({account:?})"),
+                format!("KeyUpdateV4({account:?})"),
+            ]
+        );
+    }
+}
+
 #[cfg(all(test, feature = "rlp"))]
 mod rlp_tests {
     use alloy_rlp::{Decodable, Encodable};
@@ -5940,6 +6282,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys1,
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
+            used_slh_dsa_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -5952,6 +6295,7 @@ mod rlp_tests {
             used_bls_keys: used_bls_keys2,
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
+            used_slh_dsa_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());

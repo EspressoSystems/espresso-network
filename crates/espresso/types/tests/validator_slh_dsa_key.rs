@@ -254,6 +254,7 @@ fn active_set_needs_slh_dsa_key_only_from_slh_dsa_version() {
         HashSet::new(),
         HashSet::new(),
         HashSet::new(),
+        HashSet::new(),
     );
 
     assert_eq!(
