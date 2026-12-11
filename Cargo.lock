@@ -983,11 +983,13 @@ dependencies = [
  "consensus-api",
  "consensus-store",
  "espresso-api",
+ "espresso-contract-deployer",
  "espresso-genesis",
  "espresso-types",
  "futures",
  "hotshot-query-service-types",
  "hotshot-types",
+ "http-client",
  "http-wire",
  "membership",
  "object_store",
@@ -1003,6 +1005,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "url",
+ "vbs",
  "versions",
 ]
 

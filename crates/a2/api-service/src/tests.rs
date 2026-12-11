@@ -752,7 +752,7 @@ fn service() -> (LocalStore, Arc<ApiService>) {
     (store, Arc::new(api))
 }
 
-fn memory_store() -> LocalStore {
+pub(crate) fn memory_store() -> LocalStore {
     let objects = Objects::new(Arc::new(InMemory::new()), "payloads", None).unwrap();
     let payloads = PayloadStore::memory(ChainStore::memory(), objects);
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
@@ -766,7 +766,7 @@ fn api(store: &LocalStore) -> ApiService {
 }
 
 /// The genesis item at `height`, its certificate certifying it.
-async fn item_at(height: u64) -> Item {
+pub(crate) async fn item_at(height: u64) -> Item {
     let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
     let state = ValidatedState {
         chain_config: instance.chain_config.into(),
