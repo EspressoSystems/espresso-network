@@ -1785,6 +1785,17 @@ impl MembershipSnapshot<SeqTypes> for EpochSnapshot {
         self.inner.da_committee.indexed_committee.get(key).cloned()
     }
 
+    /// Read from the validator record the committee was selected with. The genesis committee,
+    /// which runs the first two epochs, keeps no records.
+    fn registered_slh_dsa_key(&self, key: &PubKey) -> Option<PubKey> {
+        let committee = &self.inner.committee;
+        let address = committee.address_mapping.get(key)?;
+        committee
+            .validators
+            .get(address)?
+            .consensus_key(SchemeId::SlhDsa)
+    }
+
     fn has_stake(&self, key: &PubKey) -> bool {
         self.stake(key)
             .map(|x| x.stake_table_entry.stake() > U256::ZERO)

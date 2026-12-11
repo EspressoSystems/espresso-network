@@ -311,6 +311,13 @@ impl UpgradeProposalData2 {
         }
     }
 
+    /// Whether the upgrade crosses the signing version, below it before and at or above it after,
+    /// so that its votes and its certificate need both a BLS and an SLH-DSA signature.
+    pub fn crosses_signing_version(&self) -> bool {
+        self.old_version < versions::SLH_DSA_VERSION
+            && versions::SLH_DSA_VERSION <= self.new_version
+    }
+
     /// Inverse of [`Self::strip_epoch`].
     pub fn restore_epoch(data: UpgradeProposalData, epoch: EpochNumber) -> Self {
         Self {
@@ -458,6 +465,41 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
                 .sign(epoch, commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
+        );
+
+        Ok(Self {
+            signature,
+            data,
+            view_number: view,
+        })
+    }
+
+    /// Creates a vote signed by `signer` with both its BLS and its SLH-DSA key, naming its BLS
+    /// key, for an upgrade to the signing version in the epoch of `data`.
+    ///
+    /// # Errors
+    /// If `data` has no epoch, or the signer cannot sign with both keys there (see
+    /// [`Signer::sign_dual`]).
+    pub fn create_dual_signed_vote(
+        data: DATA,
+        view: ViewNumber,
+        signer: &Signer<TYPES>,
+        upgrade_lock: &UpgradeLock<TYPES>,
+    ) -> Result<Self>
+    where
+        DATA: HasEpoch,
+    {
+        let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
+
+        let Some(epoch) = data.epoch() else {
+            bail!(error!("A dual-signed vote needs an epoch"));
+        };
+        let signature = (
+            signer.id(Some(epoch)).clone(),
+            signer
+                .sign_dual(epoch, commit.as_ref())
+                .wrap()
+                .context(error!("Failed to sign vote with both keys"))?,
         );
 
         Ok(Self {

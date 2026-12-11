@@ -32,6 +32,14 @@ pub trait ParameterSet:
     /// The tag of a certificate's signatures in their `TaggedBase64` form.
     const CERTIFICATE_TAG: &'static str;
 
+    /// The tag of a dual signature, a BLS and an SLH-DSA signature over the same data, in its
+    /// `TaggedBase64` form.
+    const DUAL_SIGNATURE_TAG: &'static str;
+
+    /// The tag of a dual certificate's BLS aggregate and SLH-DSA signatures in their
+    /// `TaggedBase64` form.
+    const DUAL_CERTIFICATE_TAG: &'static str;
+
     /// Length of a public key, in bytes: `PK.seed` and `PK.root`.
     const PUBLIC_KEY_LEN: usize = 2 * Self::N;
 
@@ -67,6 +75,8 @@ macro_rules! parameter_sets {
             type PublicKeyBytes = [u8; 2 * $n];
 
             const CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_QC");
+            const DUAL_CERTIFICATE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_QC");
+            const DUAL_SIGNATURE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_SIG");
             const N: usize = $n;
             const NAME: &'static CStr = nul_terminated(concat!($name, "\0"));
             const PUBLIC_KEY_TAG: &'static str = concat!("SLH_DSA_", $tag, "_VER_KEY");

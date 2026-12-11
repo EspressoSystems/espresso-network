@@ -78,15 +78,39 @@ impl SignatureKey for BLSPubKey {
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         match signature {
             // This is the validation for QC partial signature before append().
-            ConsensusSignature::Bls(signature) => {
-                BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
-            },
-            ConsensusSignature::SlhDsa(_) => false,
+            ConsensusSignature::Bls(signature) => verify_bls(self, data, signature),
+            ConsensusSignature::SlhDsa(_) | ConsensusSignature::Dual(..) => false,
         }
     }
 
     fn scheme(&self) -> SchemeId {
         SchemeId::Bls
+    }
+
+    /// A BLS key has no SLH-DSA form, so it has no dual form either.
+    fn sign_dual(
+        _private_key: &Self::PrivateKey,
+        _data: &[u8],
+    ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
+        Err(not_bls("a dual signature"))
+    }
+
+    fn validate_dual(
+        &self,
+        _registered: &Self,
+        _signature: &Self::PureAssembledSignatureType,
+        _data: &[u8],
+    ) -> bool {
+        false
+    }
+
+    fn check_dual(
+        _real_qc_pp: &Self::QcParams<'_>,
+        _registered: &[Option<Self>],
+        _data: &[u8],
+        _qc: &Self::QcType,
+    ) -> Result<(), SignatureError> {
+        Err(not_bls("a dual certificate"))
     }
 
     fn sign(
@@ -205,6 +229,7 @@ impl SignatureKey for BLSPubKey {
             .map(|signature| match signature {
                 ConsensusSignature::Bls(signature) => Ok(signature.clone()),
                 ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
+                ConsensusSignature::Dual(..) => Err(not_bls("a dual signature")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
@@ -221,11 +246,17 @@ impl SignatureKey for BLSPubKey {
     }
 }
 
+/// Whether `signature` is `key`'s BLS signature over `data`.
+pub(crate) fn verify_bls(key: &BLSPubKey, data: &[u8], signature: &BLSSignature) -> bool {
+    BLSOverBN254CurveSignatureScheme::verify(&(), key, data, signature).is_ok()
+}
+
 /// The bare pair a BLS certificate is, which the BLS quorum certificate scheme checks.
 fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> {
     match qc {
         ConsensusQc::Bls(signature, signers) => Ok((signature.clone(), signers.clone())),
         ConsensusQc::SlhDsa(_) => Err(not_bls("an SLH-DSA certificate")),
+        ConsensusQc::Dual(..) => Err(not_bls("a dual certificate")),
     }
 }
 
