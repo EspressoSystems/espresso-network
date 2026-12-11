@@ -270,7 +270,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/free-disk-space
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # TODO: this downloads all (available) artifacts, which is a bit wasteful but artifact
       # downloads always fail if I try to select a subset.
       - name: Download artifacts
@@ -457,7 +457,7 @@ jobs:
       - name: Post/update PR comment
         if: ${{ github.event_name == 'pull_request' }}
         continue-on-error: true
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v3.0.0
         with:
           header: nextest-test
           path: junit-artifacts/pr-comment.md
