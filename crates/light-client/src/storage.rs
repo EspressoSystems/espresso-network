@@ -12,7 +12,7 @@ use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 use std::{future::Future, sync::Arc};
 
 #[cfg(feature = "client")]
-use alloy::primitives::Address;
+use alloy::primitives::{Address, FixedBytes};
 #[cfg(feature = "client")]
 use anyhow::Context;
 use anyhow::Result;
@@ -24,6 +24,8 @@ use espresso_types::{BackoffParams, Ratio, v0_3::RegisteredValidator};
 use espresso_types::{SeqTypes, StakeTableState};
 #[cfg(feature = "client")]
 use futures::TryStreamExt;
+#[cfg(feature = "client")]
+use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 #[cfg(feature = "client")]
 use hotshot_query_service::data_source::storage::sql::release_only_idle;
 #[cfg(feature = "client")]
@@ -763,6 +765,19 @@ impl Storage for SqlStorage {
             .await
             .context(format!("loading x25519 keys for epoch {epoch}"))?;
 
+            let used_slh_dsa_keys = query_as::<_, (String,)>(
+                "SELECT key FROM stake_table_slh_dsa_key WHERE epoch <= $1",
+            )
+            .bind(epoch)
+            .fetch(tx.as_mut())
+            .map_err(anyhow::Error::new)
+            .and_then(
+                |(s,)| async move { Ok(SlhDsaKeyBytes::from(FixedBytes::<32>::from_str(&s)?.0)) },
+            )
+            .try_collect()
+            .await
+            .context(format!("loading SLH-DSA keys for epoch {epoch}"))?;
+
             Ok(Some((
                 EpochNumber::new(epoch as u64),
                 StakeTableState::new(
@@ -771,7 +786,8 @@ impl Storage for SqlStorage {
                     used_bls_keys,
                     used_schnorr_keys,
                     used_x25519_keys,
-                ),
+                )
+                .with_used_slh_dsa_keys(used_slh_dsa_keys),
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
             )))
@@ -886,6 +902,27 @@ impl Storage for SqlStorage {
                                 .await
                                 .context(format!(
                                     "inserting newly used x25519 keys for epoch {epoch}"
+                                ))?;
+                        }
+
+                        // Insert only newly used SLH-DSA keys.
+                        if !stake_table.used_slh_dsa_keys().is_empty() {
+                            QueryBuilder::new("INSERT INTO stake_table_slh_dsa_key (epoch, key) ")
+                                .push_values(stake_table.used_slh_dsa_keys(), |mut q, key| {
+                                    let key = FixedBytes::<32>::from(<[u8; 32]>::from(*key));
+                                    q.push_bind(epoch).push_bind(key.to_string());
+                                })
+                                // If we insert keys out of order, make sure `epoch` reflects the earliest
+                                // time when this key was added to the state.
+                                .push(
+                                    " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch \
+                                     WHERE excluded.epoch < stake_table_slh_dsa_key.epoch",
+                                )
+                                .build()
+                                .execute(tx.as_mut())
+                                .await
+                                .context(format!(
+                                    "inserting newly used SLH-DSA keys for epoch {epoch}"
                                 ))?;
                         }
 

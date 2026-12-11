@@ -24,6 +24,7 @@ node = [
     "alloy/signer-ledger",
     "dep:hotshot-new-protocol",
     "espresso-utils/full",
+    "hotshot-types/openssl",
     "hotshot-query-service-types/sqlx",
     "hotshot-query-service-types/web",
 ]
