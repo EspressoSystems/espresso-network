@@ -389,16 +389,21 @@ impl StakeTableV4::ConsensusKeysUpdatedV4 {
 
 #[cfg(test)]
 mod test {
-    use alloy::primitives::{Address, U256};
+    use alloy::primitives::{Address, Bytes, FixedBytes, U256};
     use hotshot_types::{
         light_client::{StateKeyPair, StateVerKey},
         signature_key::{BLSKeyPair, BLSPrivKey, BLSPubKey},
+        slh_dsa::{self, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     };
 
-    use super::{StateSignatureSol, sign_address_bls, sign_address_schnorr};
+    use super::{
+        SlhDsaKeyBytes, StakeTableSolError, StateSignatureSol, authenticate_slh_dsa_sig,
+        sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+    };
     use crate::sol_types::{
         EdOnBN254PointSol, G1PointSol, G2PointSol,
         StakeTableV3::{ConsensusKeysUpdatedV2, ValidatorRegisteredV2},
+        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     };
 
     fn check_round_trip(pk: BLSPubKey) {
@@ -586,6 +591,291 @@ mod test {
         let vk = StateKeyPair::generate().ver_key();
         let sol: EdOnBN254PointSol = vk.clone().into();
         assert_eq!(StateVerKey::try_from(sol).expect("valid key"), vk);
+    }
+
+    /// The contract checks a proof only by this length, so a consensus parameter set with another
+    /// signature length could not register a key.
+    #[test]
+    fn test_slh_dsa_lengths_match_stake_table_v4() {
+        // `SLH_DSA_SIG_LENGTH` and the `bytes32` key of `StakeTableV4`.
+        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 17_088);
+        assert_eq!(ConsensusParameterSet::PUBLIC_KEY_LEN, 32);
+    }
+
+    /// The proof signs what the BLS proof signs: the address as `abi.encode` pads it to a word.
+    #[test]
+    fn test_slh_dsa_proof_signs_the_abi_encoded_address() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let word = [&[0u8; 12][..], address.as_slice()].concat();
+
+        let proof = key.sign(&word).unwrap();
+        authenticate_slh_dsa_sig(&key_bytes(&key), address, proof.as_bytes()).unwrap();
+        let signed = sign_address_slh_dsa(&key, address).unwrap();
+        key.public_key().verify(&word, &signed).unwrap();
+
+        let unpadded = key.sign(address.as_slice()).unwrap();
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            address,
+            unpadded.as_bytes(),
+        ));
+    }
+
+    #[test]
+    fn test_authenticate_slh_dsa_sig() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let proof = slh_dsa_proof(&key, address);
+
+        authenticate_slh_dsa_sig(&key_bytes(&key), address, &proof).unwrap();
+
+        // A proof made for another address.
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            Address::random(),
+            &proof,
+        ));
+
+        // A proof under another key.
+        let other_key = SlhDsaPrivKey::generate().unwrap();
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&other_key),
+            address,
+            &proof,
+        ));
+
+        // A proof with one bit flipped.
+        let mut tampered = proof.to_vec();
+        tampered[0] ^= 0x01;
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            address,
+            &tampered,
+        ));
+    }
+
+    /// The contract rejects these lengths, so they reach a node only through a bug. They must
+    /// still be an error and not a panic.
+    #[test]
+    fn test_authenticate_slh_dsa_sig_wrong_length_is_err() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let proof = slh_dsa_proof(&key, address);
+
+        let mut too_long = proof.to_vec();
+        too_long.push(0);
+        for wrong_length in [&[][..], &proof[..proof.len() - 1], &too_long[..]] {
+            let result = authenticate_slh_dsa_sig(&key_bytes(&key), address, wrong_length);
+            assert!(
+                matches!(
+                    result,
+                    Err(StakeTableSolError::InvalidSlhDsaSignature(
+                        slh_dsa::Error::SignatureLength { .. }
+                    ))
+                ),
+                "length {}: {result:?}",
+                wrong_length.len()
+            );
+        }
+    }
+
+    /// The contract accepts the all-zero key. It is one more key whose proof fails.
+    #[test]
+    fn test_authenticate_slh_dsa_sig_zero_key_is_err() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let zero_key = SlhDsaKeyBytes::from([0u8; 32]);
+
+        let proof = slh_dsa_proof(&key, address);
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(&zero_key, address, &proof));
+
+        let zero_proof = vec![0u8; ConsensusParameterSet::SIGNATURE_LEN];
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(&zero_key, address, &zero_proof));
+    }
+
+    /// A build that cannot verify must not report a failed proof: a validator would lose its key
+    /// on that node only.
+    #[test]
+    fn test_slh_dsa_unsupported_is_not_an_invalid_signature() {
+        assert!(matches!(
+            StakeTableSolError::from(slh_dsa::Error::Unsupported),
+            StakeTableSolError::SlhDsaUnsupported
+        ));
+        assert_invalid_slh_dsa_sig(Err::<(), _>(slh_dsa::Error::InvalidSignature.into()));
+    }
+
+    /// Only an error that the bytes of an event decide is a failed proof. Any other, such as an
+    /// OpenSSL failure, would drop a key on this node only.
+    #[test]
+    fn test_slh_dsa_internal_error_is_not_an_invalid_signature() {
+        // Stands for an error no verification of an event returns; the test cannot build an
+        // OpenSSL one.
+        assert!(matches!(
+            StakeTableSolError::from(slh_dsa::Error::PublicKeyMismatch),
+            StakeTableSolError::SlhDsaInternal(slh_dsa::Error::PublicKeyMismatch)
+        ));
+        let length = slh_dsa::Error::PublicKeyLength {
+            expected: 32,
+            actual: 0,
+        };
+        assert_invalid_slh_dsa_sig(Err::<(), _>(length.into()));
+    }
+
+    #[test]
+    fn test_validator_registered_v4_event_authentication() {
+        let schnorr_key_pair = StateKeyPair::generate();
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = ValidatorRegisteredV4 {
+            account: address,
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()).into(),
+            commission: 1000, // 10%
+            schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
+                .into(),
+            metadataUri: "dummy-meta".to_string(),
+            x25519Key: FixedBytes([1u8; 32]),
+            p2pAddr: "127.0.0.1:8080".to_string(),
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        let (schnorr, slh_dsa) = valid_event.authenticate().expect("valid proofs");
+        assert_eq!(schnorr, schnorr_key_pair.ver_key());
+        assert_eq!(slh_dsa, key_bytes(&slh_dsa_key));
+        assert_eq!(valid_event.authenticate_schnorr().unwrap(), schnorr);
+        assert_eq!(valid_event.authenticate_slh_dsa().unwrap(), slh_dsa);
+
+        // A bad Schnorr proof does not hide a good SLH-DSA proof.
+        let mut bad_schnorr_event = valid_event.clone();
+        bad_schnorr_event.schnorrSig =
+            StateSignatureSol::from(sign_address_schnorr(&StateKeyPair::generate(), address))
+                .into();
+        assert!(matches!(
+            bad_schnorr_event.authenticate_schnorr(),
+            Err(StakeTableSolError::InvalidSchnorrSignature(_))
+        ));
+        assert_eq!(bad_schnorr_event.authenticate_slh_dsa().unwrap(), slh_dsa);
+        assert!(matches!(
+            bad_schnorr_event.authenticate(),
+            Err(StakeTableSolError::InvalidSchnorrSignature(_))
+        ));
+
+        // A bad SLH-DSA proof does not hide a good Schnorr proof.
+        let mut bad_slh_dsa_event = valid_event.clone();
+        bad_slh_dsa_event.slhDsaSig = slh_dsa_proof(&SlhDsaPrivKey::generate().unwrap(), address);
+        assert_eq!(bad_slh_dsa_event.authenticate_schnorr().unwrap(), schnorr);
+        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate_slh_dsa());
+        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate());
+
+        // Both proofs are bound to the account.
+        let mut other_account_event = valid_event.clone();
+        other_account_event.account = Address::random();
+        assert!(other_account_event.authenticate_schnorr().is_err());
+        assert_invalid_slh_dsa_sig(other_account_event.authenticate_slh_dsa());
+    }
+
+    #[test]
+    fn test_slh_dsa_key_updated_event_authentication() {
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = SlhDsaKeyUpdated {
+            validator: address,
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        assert_eq!(
+            valid_event.authenticate().expect("valid proof"),
+            key_bytes(&slh_dsa_key)
+        );
+
+        let mut other_validator_event = valid_event.clone();
+        other_validator_event.validator = Address::random();
+        assert_invalid_slh_dsa_sig(other_validator_event.authenticate());
+
+        let mut other_key_event = valid_event.clone();
+        other_key_event.slhDsaVK =
+            FixedBytes(key_bytes(&SlhDsaPrivKey::generate().unwrap()).into());
+        assert_invalid_slh_dsa_sig(other_key_event.authenticate());
+
+        let mut zero_key_event = valid_event.clone();
+        zero_key_event.slhDsaVK = FixedBytes::ZERO;
+        assert_invalid_slh_dsa_sig(zero_key_event.authenticate());
+
+        let mut short_sig_event = valid_event.clone();
+        short_sig_event.slhDsaSig = Bytes::copy_from_slice(&valid_event.slhDsaSig[1..]);
+        assert_invalid_slh_dsa_sig(short_sig_event.authenticate());
+    }
+
+    #[test]
+    fn test_consensus_keys_updated_v4_event_authentication() {
+        let schnorr_key_pair = StateKeyPair::generate();
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = ConsensusKeysUpdatedV4 {
+            account: address,
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()).into(),
+            schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
+                .into(),
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        let (schnorr, slh_dsa) = valid_event.authenticate().expect("valid proofs");
+        assert_eq!(schnorr, schnorr_key_pair.ver_key());
+        assert_eq!(slh_dsa, key_bytes(&slh_dsa_key));
+
+        // One good proof does not carry a bad one, in either direction.
+        let mut bad_schnorr_event = valid_event.clone();
+        bad_schnorr_event.schnorrSig =
+            StateSignatureSol::from(sign_address_schnorr(&StateKeyPair::generate(), address))
+                .into();
+        assert!(matches!(
+            bad_schnorr_event.authenticate(),
+            Err(StakeTableSolError::InvalidSchnorrSignature(_))
+        ));
+
+        let mut bad_slh_dsa_event = valid_event.clone();
+        bad_slh_dsa_event.slhDsaSig = slh_dsa_proof(&SlhDsaPrivKey::generate().unwrap(), address);
+        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate());
+
+        let mut zero_slh_dsa_key_event = valid_event.clone();
+        zero_slh_dsa_key_event.slhDsaVK = FixedBytes::ZERO;
+        assert_invalid_slh_dsa_sig(zero_slh_dsa_key_event.authenticate());
+
+        let mut zero_schnorr_key_event = valid_event.clone();
+        zero_schnorr_key_event.schnorrVK = EdOnBN254PointSol {
+            x: U256::ZERO,
+            y: U256::ZERO,
+        }
+        .into();
+        assert!(matches!(
+            zero_schnorr_key_event.authenticate(),
+            Err(StakeTableSolError::InvalidSchnorrKey)
+        ));
+
+        let mut other_account_event = valid_event.clone();
+        other_account_event.account = Address::random();
+        assert!(other_account_event.authenticate().is_err());
+    }
+
+    fn key_bytes(key: &SlhDsaPrivKey) -> SlhDsaKeyBytes {
+        let bytes: [u8; 32] = key.public_key().as_bytes().try_into().unwrap();
+        bytes.into()
+    }
+
+    fn slh_dsa_proof(key: &SlhDsaPrivKey, address: Address) -> Bytes {
+        let signature = sign_address_slh_dsa(key, address).unwrap();
+        signature.as_bytes().to_vec().into()
+    }
+
+    #[track_caller]
+    fn assert_invalid_slh_dsa_sig<T: std::fmt::Debug>(result: Result<T, StakeTableSolError>) {
+        assert!(
+            matches!(result, Err(StakeTableSolError::InvalidSlhDsaSignature(_))),
+            "{result:?}"
+        );
     }
 }
 
