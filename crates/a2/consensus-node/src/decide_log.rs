@@ -9,6 +9,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     pin::Pin,
     sync::Arc,
@@ -62,6 +63,13 @@ const RECORDS_INTERVAL: Duration = match cfg!(test) {
     false => Duration::from_secs(5),
 };
 
+/// How often a subscription looks again at the stored membership of recent epochs, which
+/// membership stores an epoch after its stake table.
+const MEMBERSHIP_INTERVAL: Duration = match cfg!(test) {
+    true => Duration::from_millis(100),
+    false => Duration::from_secs(5),
+};
+
 /// How long the dispatcher waits before reading the store again after a read failed.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -101,8 +109,9 @@ trait Source: Send + Sync + 'static {
     /// Frees the entries of the heights in `ranges`.
     async fn ack(&self, ranges: Vec<Range<u64>>) -> anyhow::Result<()>;
 
-    /// The encoded stake table of `epoch`, if this node has built it.
-    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<Bytes>>;
+    /// The encoded stake table of `epoch` and what this node stores of the epoch's membership, if
+    /// this node has built the table.
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>>;
 
     /// The encoded service records this node holds for `epoch`.
     async fn service_records(&self, epoch: u64) -> anyhow::Result<Vec<Bytes>>;
@@ -162,7 +171,8 @@ impl<S: Source> DecideLog for Service<S> {
                 queue: self.work.clone(),
             },
             epochs: None,
-            stake_tables: BTreeSet::new(),
+            stake_tables: BTreeMap::new(),
+            membership_checked: Instant::now(),
             records: None,
         };
         let feed = stream::once(feed.run()).filter_map(|()| async { None });
@@ -363,8 +373,11 @@ struct Feed<S> {
     /// The epochs of the first and of the newest entry sent.
     epochs: Option<(u64, u64)>,
 
-    /// The epochs whose stake tables are sent.
-    stake_tables: BTreeSet<u64>,
+    /// The epochs whose stake tables are sent, each with a digest of the membership sent with it.
+    stake_tables: BTreeMap<u64, u64>,
+
+    /// When the membership of recent epochs was last looked at again.
+    membership_checked: Instant,
 
     /// The epoch whose records were last sent, how many, and when they were last looked for.
     records: Option<(u64, usize, Instant)>,
@@ -449,20 +462,34 @@ impl<S: Source> Feed<S> {
 
     /// Sends the stake tables of the epochs from the first entry's to two after the newest
     /// entry's, the furthest one the node can know, as the node builds them.
+    ///
+    /// Membership stores an epoch's stake and validators only once it installs the next epoch, so
+    /// the table of an epoch from the one before the newest on is sent again, looked at at most
+    /// every [`MEMBERSHIP_INTERVAL`], when the membership stored with it has changed.
     async fn send_stake_tables(&mut self) -> Result<(), Stop> {
         let Some((first, newest)) = self.epochs else {
             return Ok(());
         };
+        let recheck = self.membership_checked.elapsed() >= MEMBERSHIP_INTERVAL;
+        if recheck {
+            self.membership_checked = Instant::now();
+        }
         for epoch in first..=newest + 2 {
-            if self.stake_tables.contains(&epoch) {
+            let sent = self.stake_tables.get(&epoch).copied();
+            if sent.is_some() && !(recheck && epoch + 1 >= newest) {
                 continue;
             }
             let Some(table) = self.ok(self.source.stake_table(epoch).await).await? else {
                 continue;
             };
-            self.send(Event::StakeTable(StakeTable { epoch, table }))
-                .await?;
-            self.stake_tables.insert(epoch);
+            let mut hasher = DefaultHasher::new();
+            table.membership.hash(&mut hasher);
+            let digest = hasher.finish();
+            if sent == Some(digest) {
+                continue;
+            }
+            self.send(Event::StakeTable(table)).await?;
+            self.stake_tables.insert(epoch, digest);
         }
         Ok(())
     }

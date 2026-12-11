@@ -32,6 +32,7 @@ struct MemSource {
     changes: watch::Sender<u64>,
     acked: Mutex<Vec<Range<u64>>>,
     stake_tables: Mutex<BTreeMap<u64, Bytes>>,
+    memberships: Mutex<BTreeMap<u64, Bytes>>,
     records: Mutex<BTreeMap<u64, Vec<Bytes>>>,
 }
 
@@ -42,6 +43,7 @@ impl MemSource {
             changes: watch::channel(0).0,
             acked: Mutex::default(),
             stake_tables: Mutex::default(),
+            memberships: Mutex::default(),
             records: Mutex::default(),
         })
     }
@@ -80,8 +82,14 @@ impl Source for MemSource {
         Ok(())
     }
 
-    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<Bytes>> {
-        Ok(self.stake_tables.lock().unwrap().get(&epoch).cloned())
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>> {
+        let table = self.stake_tables.lock().unwrap().get(&epoch).cloned();
+        let membership = self.memberships.lock().unwrap().get(&epoch).cloned();
+        Ok(table.map(|table| StakeTable {
+            epoch,
+            table,
+            membership: membership.unwrap_or_default(),
+        }))
     }
 
     async fn service_records(&self, epoch: u64) -> anyhow::Result<Vec<Bytes>> {
@@ -295,6 +303,63 @@ async fn final_heights_get_nothing_late() {
     assert!(quiet(&mut stream).await, "a final height gets nothing");
 }
 
+/// A stake table is sent again once the membership stored with it changes, which membership
+/// stores an epoch after its table, and not again while it stays the same.
+#[tokio::test]
+async fn a_stake_table_follows_its_membership() {
+    let source = MemSource::new();
+    source
+        .stake_tables
+        .lock()
+        .unwrap()
+        .insert(3, Bytes::from_static(b"t3"));
+    let mut decided = entry(0);
+    decided.epoch = 3;
+    source.entries.lock().unwrap().insert(0, decided.clone());
+    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut stream = subscribe(&mut client, Some(0)).await;
+    assert_eq!(next_event(&mut stream).await, Some(Event::Decided(decided)));
+    let stake_table = |membership: &'static [u8]| {
+        Some(Event::StakeTable(StakeTable {
+            epoch: 3,
+            table: Bytes::from_static(b"t3"),
+            membership: Bytes::from_static(membership),
+        }))
+    };
+    assert_eq!(next_event(&mut stream).await, stake_table(b""));
+
+    source
+        .memberships
+        .lock()
+        .unwrap()
+        .insert(3, Bytes::from_static(b"m3"));
+    // The table may come before or after the entry that follows the change.
+    tokio::time::sleep(MEMBERSHIP_INTERVAL).await;
+    let mut next = entry(1);
+    next.epoch = 3;
+    source.entries.lock().unwrap().insert(1, next);
+    source.changes.send_modify(|n| *n += 1);
+    let events = [next_event(&mut stream).await, next_event(&mut stream).await];
+    assert!(events.contains(&stake_table(b"m3")), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Some(Event::Decided(d)) if d.height == 1))
+    );
+
+    tokio::time::sleep(MEMBERSHIP_INTERVAL).await;
+    let mut next = entry(2);
+    next.epoch = 3;
+    source.entries.lock().unwrap().insert(2, next);
+    source.changes.send_modify(|n| *n += 1);
+    let decided = next_event(&mut stream).await;
+    assert!(matches!(decided, Some(Event::Decided(d)) if d.height == 2));
+    assert!(
+        quiet(&mut stream).await,
+        "the same membership is not sent again"
+    );
+}
+
 /// After the entries, the stream sends the stake tables of their epochs up to two after the
 /// newest, as the node has them, and the records of the newest epoch, again once there are more.
 #[tokio::test]
@@ -322,6 +387,7 @@ async fn stake_tables_and_records_follow_the_entries() {
         Some(Event::StakeTable(StakeTable {
             epoch,
             table: Bytes::from_static(table),
+            membership: Bytes::new(),
         }))
     };
     assert_eq!(next_event(&mut stream).await, stake_table(3, b"t3"));
@@ -539,7 +605,7 @@ async fn serves_the_store_as_stores_read_it() {
 
     #[async_trait]
     impl StakeTables for NoStakeTables {
-        async fn stake_table(&self, _: EpochNumber) -> anyhow::Result<Option<Bytes>> {
+        async fn stake_table(&self, _: EpochNumber) -> anyhow::Result<Option<StakeTable>> {
             Ok(None)
         }
     }

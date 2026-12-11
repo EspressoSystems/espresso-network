@@ -42,7 +42,7 @@ use hotshot_types::{
 };
 use jf_advz::VidScheme;
 use serde::de::DeserializeOwned;
-use store_api::{BlockState, Item, Parts, Store, wire};
+use store_api::{BlockState, EpochMembership, Item, Parts, Store, wire};
 use tokio::time::{interval, sleep};
 use tonic::transport::Channel;
 
@@ -179,20 +179,36 @@ async fn begin(store: &LocalStore, chain: &mut Chain, start: Start) -> anyhow::R
     Ok(())
 }
 
-/// Stores the stake table of `table`, unless it does not decode.
+/// Stores the stake table of `table`, and the epoch's membership it carries, unless they do not
+/// decode.
 async fn save_stake_table(store: &LocalStore, table: StakeTable) -> anyhow::Result<()> {
     let epoch = table.epoch;
     match wire::decode::<Vec<PeerConfig<SeqTypes>>>(&table.table) {
         Ok(decoded) => {
             store
                 .save_stake_table(EpochNumber::new(epoch), &decoded)
+                .await?
+        },
+        Err(err) => tracing::warn!(
+            epoch,
+            err = %with_causes(&err),
+            "ignoring a stake table that does not decode",
+        ),
+    }
+    if table.membership.is_empty() {
+        return Ok(());
+    }
+    match wire::decode::<EpochMembership>(&table.membership) {
+        Ok(membership) => {
+            store
+                .save_membership(EpochNumber::new(epoch), membership)
                 .await
         },
         Err(err) => {
             tracing::warn!(
                 epoch,
                 err = %with_causes(&err),
-                "ignoring a stake table that does not decode",
+                "ignoring a membership that does not decode",
             );
             Ok(())
         },

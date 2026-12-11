@@ -283,7 +283,10 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
     let (addr, server) = api::bind(
         consensus_store,
         initializer.epoch_height(),
-        membership,
+        api::MembershipStakeTables {
+            membership,
+            store: membership_store,
+        },
         payloads,
         coordinator.client_api().clone(),
         max_message,
