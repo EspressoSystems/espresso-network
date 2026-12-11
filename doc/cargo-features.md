@@ -56,9 +56,9 @@ const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 ```
 
 Applying a stake table event that carries an SLH-DSA key (`StakeTableV4`) verifies its proof of possession. Without the
-feature that is a fatal `StakeTableError::SlhDsaUnsupported`, never a rejected key, so a build that cannot verify stops
-instead of deriving another stake table hash. `espresso-types`' `node` feature turns the feature on for every native
-build; a zkVM light client stops at the first such event.
+feature, or when OpenSSL fails, that is a fatal `StakeTableError::SlhDsaUnavailable`, never a rejected key, so a node
+that cannot verify stops instead of deriving another stake table hash. `espresso-types`' `node` feature turns the
+feature on for every native build; a zkVM light client stops at the first such event.
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses

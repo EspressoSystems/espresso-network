@@ -560,10 +560,8 @@ pub enum StakeTableError {
     StakeTableEventDecodeError(#[from] alloy::sol_types::Error),
     #[error("Stake table events sorting error: {0}")]
     EventSortingError(#[from] EventSortingError),
-    #[error(
-        "this build cannot verify SLH-DSA proofs; it needs the hotshot-types `openssl` feature"
-    )]
-    SlhDsaUnsupported,
+    #[error("this node cannot verify SLH-DSA proofs: {0}")]
+    SlhDsaUnavailable(String),
 }
 
 #[derive(Debug, Error)]

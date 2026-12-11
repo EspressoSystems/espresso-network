@@ -1104,7 +1104,7 @@ impl StakeTableState {
     }
 
     /// The SLH-DSA key a V4 registration stores: `None` if the key was used before or its proof
-    /// fails. Fatal only in a build that cannot verify SLH-DSA.
+    /// fails. Fatal only when this node cannot verify SLH-DSA.
     fn register_v4_slh_dsa_key(
         &self,
         reg: &ValidatorRegisteredV4,
@@ -1116,7 +1116,9 @@ impl StakeTableState {
         }
         match reg.authenticate_slh_dsa() {
             Ok(key) => Ok(Some(key)),
-            Err(StakeTableSolError::SlhDsaUnsupported) => Err(StakeTableError::SlhDsaUnsupported),
+            Err(StakeTableSolError::SlhDsaUnavailable(e)) => {
+                Err(StakeTableError::SlhDsaUnavailable(e))
+            },
             Err(e) => {
                 tracing::warn!(account = ?reg.account, %e, "SLH-DSA proof failed, key not stored");
                 Ok(None)
@@ -1195,7 +1197,9 @@ impl StakeTableState {
         }
         match authenticate() {
             Ok(key) => Ok(Ok(key)),
-            Err(StakeTableSolError::SlhDsaUnsupported) => Err(StakeTableError::SlhDsaUnsupported),
+            Err(StakeTableSolError::SlhDsaUnavailable(e)) => {
+                Err(StakeTableError::SlhDsaUnavailable(e))
+            },
             Err(_) => Ok(Err(ExpectedStakeTableError::InvalidSlhDsaProof)),
         }
     }

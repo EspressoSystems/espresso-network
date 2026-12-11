@@ -227,10 +227,8 @@ pub enum StakeTableSolError {
     InvalidSchnorrKey,
     #[error("SLH-DSA proof of possession invalid")]
     InvalidSlhDsaSignature,
-    #[error(
-        "this build cannot verify SLH-DSA signatures; it needs the hotshot-types `openssl` feature"
-    )]
-    SlhDsaUnsupported,
+    #[error("this node cannot verify SLH-DSA signatures: {0}")]
+    SlhDsaUnavailable(String),
 }
 
 /// Sign `abi.encode(address)` with an SLH-DSA key: the proof of possession `StakeTableV4` takes.
@@ -243,8 +241,11 @@ pub fn sign_address_slh_dsa(
 
 /// Authenticate an SLH-DSA proof of possession over an Ethereum address.
 ///
-/// A build without the hotshot-types `openssl` feature cannot verify and returns
-/// [`StakeTableSolError::SlhDsaUnsupported`]; any other failure is an invalid proof.
+/// A proof that does not verify, or has the wrong length, is
+/// [`StakeTableSolError::InvalidSlhDsaSignature`]. Any other failure means this node cannot run
+/// the check (a build without the hotshot-types `openssl` feature, or an OpenSSL error) and is
+/// [`StakeTableSolError::SlhDsaUnavailable`], so the caller can stop instead of rejecting a key
+/// that other nodes accept.
 pub fn authenticate_slh_dsa_sig(
     key: &SlhDsaKeyBytes,
     address: Address,
@@ -258,8 +259,10 @@ pub fn authenticate_slh_dsa_sig(
 
 fn slh_dsa_proof_error(err: slh_dsa::Error) -> StakeTableSolError {
     match err {
-        slh_dsa::Error::Unsupported => StakeTableSolError::SlhDsaUnsupported,
-        _ => StakeTableSolError::InvalidSlhDsaSignature,
+        slh_dsa::Error::InvalidSignature
+        | slh_dsa::Error::PublicKeyLength { .. }
+        | slh_dsa::Error::SignatureLength { .. } => StakeTableSolError::InvalidSlhDsaSignature,
+        err => StakeTableSolError::SlhDsaUnavailable(err.to_string()),
     }
 }
 
