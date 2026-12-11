@@ -11,6 +11,7 @@ mod lc_contract;
 pub mod reward;
 mod stake_table;
 mod state;
+mod state_cert;
 mod transaction;
 
 pub use block::{IndexRefusal, PayloadScan, ScanError, ScannedNamespace, ScannedPayload};
@@ -31,3 +32,4 @@ pub use state::{
     BuilderValidationError, ProposalValidationError, StateValidationError, ValidatedState,
     get_l1_deposits,
 };
+pub use state_cert::validate_state_cert;
