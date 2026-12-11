@@ -142,6 +142,20 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
     where
         Fut: TryFuture<Error: Display>,
     {
+        self.fetch_checked(retry, f, Ok).await
+    }
+
+    /// Like [`Self::fetch`], but an answer that `check` rejects is dropped and the next peer is
+    /// asked, without counting that request for or against the peer that gave it.
+    async fn fetch_checked<Fut>(
+        &self,
+        retry: usize,
+        f: impl Fn(Client<ApiVer>) -> Fut,
+        check: impl Fn(Fut::Ok) -> anyhow::Result<Fut::Ok>,
+    ) -> anyhow::Result<Fut::Ok>
+    where
+        Fut: TryFuture<Error: Display>,
+    {
         // Since we have generally have multiple peers we can catch up from, we want a fairly
         // aggressive timeout for requests: if a peer is not responding quickly, we're better off
         // just trying the next one rather than waiting, and this prevents a malicious peer from
@@ -169,11 +183,21 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
             let client = &self.clients[id];
             tracing::debug!("fetching from {}", client.url);
             match timeout(timeout_dur, TryFutureExt::into_future(f(client.clone()))).await {
-                Ok(Ok(t)) => {
-                    requests.insert(id, true);
-                    res = Ok(t);
-                    logs = Vec::new();
-                    break;
+                Ok(Ok(t)) => match check(t) {
+                    Ok(t) => {
+                        requests.insert(id, true);
+                        res = Ok(t);
+                        logs = Vec::new();
+                        break;
+                    },
+                    Err(err) => {
+                        tracing::debug!(id, ?score, peer = %client.url, "answer rejected: {err:#}");
+                        logs.push(format!(
+                            "Answer from peer {} with id {id} and score {score:?} rejected: \
+                             {err:#}",
+                            client.url
+                        ));
+                    },
                 },
                 Ok(Err(err)) => {
                     tracing::debug!(id, ?score, peer = %client.url, "error from peer: {err:#}");
@@ -280,13 +304,19 @@ impl<ApiVer: StaticVersionType> StatePeers<ApiVer> {
         height: u64,
         parent: Option<Commitment<Leaf2>>,
     ) -> anyhow::Result<Vec<Leaf2>> {
-        self.fetch(retry, |client| async move {
-            let chain = client
-                .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
-                .send()
-                .await?;
-            leaf_chain_from(height, parent, chain)
-        })
+        self.fetch_checked(
+            retry,
+            |client| async move {
+                let chain = client
+                    .get::<Vec<Leaf2>>(&paths::catchup_leafchain(height))
+                    .send()
+                    .await?;
+                leaf_chain_starting_at(height, chain)
+            },
+            // A part that does not link to the chain so far may come from either side's fork, so
+            // it is skipped without counting against the peer.
+            |chain| leaf_chain_from(height, parent, chain),
+        )
         .await
         .with_context(|| format!("failed to fetch leaf chain at height {height}"))
     }
