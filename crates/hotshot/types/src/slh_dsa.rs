@@ -1,10 +1,11 @@
 //! SLH-DSA (FIPS 205), the stateless hash-based signature scheme.
 //!
 //! Keys and signatures hold raw bytes, so they compare, hash and serialize without a
-//! cryptographic library. Signing and verifying call OpenSSL and need the `openssl` feature.
-//! Builds for constrained targets leave it off: there every signing and every verification fails
-//! with [`Error::Unsupported`], and keys cannot be generated. [`SUPPORTED`] tells the two builds
-//! apart at compile time.
+//! cryptographic library. Signing and key generation call OpenSSL and need the `openssl` feature.
+//! Verification calls OpenSSL with the feature, and without it the `fips205` crate, which is
+//! plain Rust. Builds for constrained targets leave the feature off: there signatures verify,
+//! every signing fails with [`Error::Unsupported`], and keys cannot be generated. [`SUPPORTED`]
+//! tells the two builds apart at compile time.
 //!
 //! Signatures are the pure, hedged variant of FIPS 205, under the empty context string.
 
@@ -32,16 +33,15 @@ mod certificate;
 #[cfg(feature = "openssl")]
 mod ossl;
 mod params;
-#[cfg(test)]
 mod pure;
 
-/// Whether this build signs and verifies: whether it has the `openssl` feature.
+/// Whether OpenSSL is linked: whether this build has the `openssl` feature.
 ///
-/// Without the feature every signature fails to verify. A caller that reduces verification to yes
-/// or no cannot tell that from a forged signature, so a node built that way rejects every SLH-DSA
-/// message and reports nothing else. The crate's own tests turn the feature on, and Cargo unifies
-/// features across a workspace test build, so tests pass for a binary that forgot it. A binary
-/// that verifies SLH-DSA therefore asserts this when it is compiled:
+/// Without the feature a build verifies with the `fips205` crate and cannot sign, which is meant
+/// for zkVM guests. A node built that way could not vote, and would verify with another
+/// implementation than the rest of the network. The crate's own tests turn the feature on, and
+/// Cargo unifies features across a workspace test build, so tests pass for a binary that forgot
+/// it. A host binary that signs or verifies SLH-DSA therefore asserts this when it is compiled:
 ///
 /// ```
 /// const _: () = assert!(
@@ -124,7 +124,7 @@ pub enum Error {
     PublicKeyMismatch,
     #[error("invalid SLH-DSA signature")]
     InvalidSignature,
-    #[error("this build has no SLH-DSA implementation; it needs the `openssl` feature")]
+    #[error("this build cannot sign with SLH-DSA; it needs the `openssl` feature")]
     Unsupported,
     #[cfg(feature = "openssl")]
     #[error("OpenSSL failed: {0}")]
@@ -139,15 +139,15 @@ impl<P: ParameterSet> PublicKey<P> {
     ///
     /// A valid signature shows only that the holder of this key signed. The caller looks the key
     /// up in a stake table to learn whether that matters.
+    ///
+    /// OpenSSL verifies where it is linked, and the `fips205` crate where it is not. The two
+    /// must give the same verdict on every input.
     pub fn verify(&self, message: &[u8], signature: &Signature<P>) -> Result<(), Error> {
         #[cfg(feature = "openssl")]
         return ossl::verify(self, message, signature);
 
         #[cfg(not(feature = "openssl"))]
-        {
-            let _ = (message, signature);
-            Err(Error::Unsupported)
-        }
+        pure::verify(self, message, signature)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -277,8 +277,8 @@ impl<P: ParameterSet> TryFrom<&[u8]> for SecretKey<P> {
     /// [`SecretKey::public_key`] names a key the node cannot sign for. The public half is
     /// therefore derived again and compared, which costs one key generation.
     ///
-    /// Without the `openssl` feature nothing can derive it, and the halves are not compared. Such
-    /// a build cannot sign either.
+    /// Without the `openssl` feature the halves are not compared. Such a build cannot sign
+    /// either.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let key = Self::from_bytes_unchecked(bytes)?;
         #[cfg(feature = "openssl")]

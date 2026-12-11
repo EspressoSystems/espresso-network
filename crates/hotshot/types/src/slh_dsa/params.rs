@@ -101,10 +101,6 @@ const fn nul_terminated(name: &'static str) -> &'static CStr {
 }
 
 mod sealed {
-    #[cfg(not(test))]
-    pub trait Sealed {}
-
-    /// Where the `fips205` verifier is compiled, a set must also name its module there.
-    #[cfg(test)]
+    /// A set must also name its module in `fips205`, which verifies where OpenSSL is not linked.
     pub trait Sealed: super::super::pure::Verify {}
 }

@@ -1,6 +1,10 @@
 //! SLH-DSA verification through the `fips205` crate, which is plain Rust.
 //!
-//! Verification only. Signing and key generation stay with OpenSSL.
+//! This is the verifier of a build without OpenSSL, such as a zkVM guest. Verification only:
+//! signing and key generation stay with OpenSSL.
+//!
+//! A build with OpenSSL compiles this module too, though only its tests call it. Cargo cannot
+//! leave `fips205` out of that build, and would report it as an unused dependency.
 
 use fips205::traits::{SerDes, Verifier};
 
@@ -11,6 +15,7 @@ const CONTEXT: &[u8] = b"";
 
 /// Checks what `ossl::verify` checks: a signature of the pure (not pre-hashed) variant, under
 /// the empty context string.
+#[cfg_attr(all(feature = "openssl", not(test)), allow(dead_code))]
 pub(super) fn verify<P: ParameterSet>(
     key: &PublicKey<P>,
     message: &[u8],
