@@ -611,10 +611,14 @@ where
                 // threshold attests to is that the view timed out, and the
                 // node answers under its own committee.
                 Some(out) = self.timeout_one_honest_collector.next() => {
-                    return Ok(ConsensusInput::TimeoutOneHonest(out.view_number()))
+                    if let Some(input) = self.one_honest_input(out.view_number()) {
+                        return Ok(input)
+                    }
                 }
                 Some(out) = self.timeout_one_honest3_collector.next() => {
-                    return Ok(ConsensusInput::TimeoutOneHonest(out.view_number()))
+                    if let Some(input) = self.one_honest_input(out.view_number()) {
+                        return Ok(input)
+                    }
                 }
                 Some(cert1) = self.vote1_collector.next() => {
                     self.cert_verifiers
@@ -2432,6 +2436,22 @@ where
             CatchupEvidence::Tc(tc) => ConsensusMessage::TimeoutCertificate(tc),
             CatchupEvidence::Tc3(tc) => ConsensusMessage::TimeoutCertificate3(tc),
         })
+    }
+
+    /// The one-honest indication for `view`, unless this node has already
+    /// sent its own timeout vote for the view.
+    ///
+    /// The indication asks the node for that vote, so a second one is a
+    /// duplicate, and in SLH-DSA epochs a large one. The specification lets
+    /// the network keep the indication from such a node
+    /// (`Synchrony.timeoutOneHonest`), and the timer still re-sends the vote
+    /// every period.
+    fn one_honest_input(&self, view: ViewNumber) -> Option<ConsensusInput<T>> {
+        if self.consensus.has_sent_timeout_vote(view) {
+            debug!(node = %self.node_id, %view, "one-honest indication after own timeout vote");
+            return None;
+        }
+        Some(ConsensusInput::TimeoutOneHonest(view))
     }
 
     fn on_timeout_vote(
