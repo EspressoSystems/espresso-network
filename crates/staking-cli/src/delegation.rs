@@ -76,6 +76,7 @@ mod test {
                 let expected_unlock = block.header.timestamp + system.exit_escrow_period.as_secs();
                 assert_eq!(event.unlocksAt, U256::from(expected_unlock));
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         }
 
         Ok(())

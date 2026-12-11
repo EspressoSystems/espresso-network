@@ -929,6 +929,9 @@ impl TestNetwork {
             StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(&mut contracts).await,
             StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(&mut contracts).await,
             StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(&mut contracts).await,
+            StakeTableContractVersion::V4 => Err(anyhow::anyhow!(
+                "deploying StakeTableV4 is not supported yet"
+            )),
         }
         .context("failed to deploy contracts")?;
 

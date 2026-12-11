@@ -771,6 +771,7 @@ async fn test_cli_claim_withdrawal(#[case] version: StakeTableContractVersion) -
     let expected_event = match version {
         StakeTableContractVersion::V1 => "Withdrawal",
         StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => "WithdrawalClaimed",
+        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
     };
     system
         .cmd(Signer::Mnemonic)
@@ -795,6 +796,7 @@ async fn test_cli_claim_validator_exit(#[case] version: StakeTableContractVersio
     let expected_event = match version {
         StakeTableContractVersion::V1 => "Withdrawal",
         StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => "ValidatorExitClaimed",
+        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
     };
     system
         .cmd(Signer::Mnemonic)
@@ -876,6 +878,7 @@ async fn assert_demo_metadata_uris(
             .into_iter()
             .map(|(event, _)| (event.account, event.metadataUri))
             .collect(),
+        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
     };
 
     assert_eq!(registered.len(), num_validators as usize);
@@ -3596,6 +3599,7 @@ async fn test_cli_stake_table_entry_all_versions(
                 ))
                 .stdout(str::contains("  p2p address: 127.0.0.1:8080"));
         },
+        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
     }
 
     Ok(())
