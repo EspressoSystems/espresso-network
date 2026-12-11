@@ -406,8 +406,10 @@ impl<P: Provider + Clone> TransactionProcessor<P> {
                 metadata_uri,
             } => {
                 let (x25519_key, p2p_addr) = match self.version {
-                    StakeTableContractVersion::V3 => (Some(x25519_key), Some(p2p_addr)),
-                    _ => (None, None),
+                    StakeTableContractVersion::V3 | StakeTableContractVersion::V4 => {
+                        (Some(x25519_key), Some(p2p_addr))
+                    },
+                    StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => (None, None),
                 };
                 Transaction::RegisterValidator {
                     stake_table: self.stake_table,
@@ -955,10 +957,7 @@ impl StakingTransactions<HttpProviderWithWallet> {
                  not be registered"
             );
         }
-        if matches!(
-            version,
-            StakeTableContractVersion::V2 | StakeTableContractVersion::V3
-        ) {
+        if !matches!(version, StakeTableContractVersion::V1) {
             let min_delegate_amount = st.minDelegateAmount().call().await?;
             for delegator in &delegator_info {
                 if delegator.delegate_amount < min_delegate_amount {
