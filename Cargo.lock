@@ -3755,6 +3755,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "espresso-catchup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-lock",
+ "async-trait",
+ "bincode",
+ "committable",
+ "espresso-api",
+ "espresso-types",
+ "futures",
+ "hotshot-metrics",
+ "hotshot-new-protocol",
+ "hotshot-types",
+ "http-client",
+ "itertools 0.14.0",
+ "jf-merkle-tree-compat",
+ "light-client",
+ "parking_lot",
+ "priority-queue",
+ "reqwest 0.12.28",
+ "serde",
+ "test-log",
+ "test-utils",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "vbs",
+ "versions",
+]
+
+[[package]]
 name = "espresso-contract-deployer"
 version = "0.1.0"
 dependencies = [
@@ -3941,6 +3974,7 @@ dependencies = [
  "either",
  "escargot",
  "espresso-api",
+ "espresso-catchup",
  "espresso-contract-deployer",
  "espresso-keyset",
  "espresso-macros",
@@ -3970,7 +4004,6 @@ dependencies = [
  "moka",
  "parking_lot",
  "pretty_assertions",
- "priority-queue",
  "process-metrics",
  "prometheus",
  "prost",

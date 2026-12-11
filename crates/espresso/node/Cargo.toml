@@ -51,6 +51,7 @@ dotenvy = { workspace = true }
 dyn-clone = { workspace = true }
 either = { workspace = true }
 espresso-api = { path = "../api" }
+espresso-catchup = { workspace = true }
 espresso-contract-deployer = { workspace = true }
 espresso-keyset = { workspace = true }
 espresso-telemetry = { workspace = true }
@@ -76,7 +77,6 @@ jf-signature = { workspace = true }
 light-client = { workspace = true, features = ["client", "rlp"] }
 moka = { workspace = true }
 parking_lot = { workspace = true }
-priority-queue = { workspace = true }
 process-metrics = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
