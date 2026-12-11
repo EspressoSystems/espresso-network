@@ -6,7 +6,6 @@ use alloy::{
         utils::{format_ether, parse_ether},
     },
     providers::Provider as _,
-    signers::local::coins_bip39::{English, Mnemonic},
 };
 use anyhow::{Context as _, Result};
 use common::{MetadataCommand, Signer, TestSystemExt, base_cmd};
@@ -46,12 +45,6 @@ struct TestSignerConfig {
     account_index: Option<u32>,
     #[serde(default)]
     ledger: bool,
-}
-
-fn random_mnemonic() -> String {
-    Mnemonic::<English>::new(&mut rand::thread_rng())
-        .to_phrase()
-        .to_string()
 }
 
 mod common;
@@ -136,7 +129,7 @@ async fn test_cli_private_key_without_account_index() -> Result<()> {
 fn test_cli_create_and_remove_config_file_mnemonic() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     assert!(!config_path.exists());
 
@@ -2592,7 +2585,7 @@ async fn test_cli_export_calldata_all_operations_manual_inspect() -> Result<()> 
 fn test_cli_init_network_mainnet() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2625,7 +2618,7 @@ fn test_cli_init_network_mainnet() -> anyhow::Result<()> {
 fn test_cli_init_network_decaf() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2658,7 +2651,7 @@ fn test_cli_init_network_decaf() -> anyhow::Result<()> {
 fn test_cli_init_network_required() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")
@@ -2674,7 +2667,7 @@ fn test_cli_init_network_required() -> anyhow::Result<()> {
 
 #[test_log::test]
 fn test_cli_init_network_invalid() -> anyhow::Result<()> {
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("init")
@@ -2691,7 +2684,7 @@ fn test_cli_init_network_invalid() -> anyhow::Result<()> {
 fn test_cli_init_network_local() -> anyhow::Result<()> {
     let tmpdir = tempfile::tempdir()?;
     let config_path = tmpdir.path().join("config.toml");
-    let mnemonic = random_mnemonic();
+    let mnemonic = DEV_MNEMONIC.to_string();
 
     base_cmd()
         .arg("-c")

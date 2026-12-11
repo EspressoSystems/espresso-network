@@ -269,7 +269,7 @@ fn certificate_with_an_unknown_tag_is_rejected() {
         BitVec::from_bitslice(bits![0, 1, 1, 0]),
     );
 
-    assert_does_not_decode_as::<ConsensusQc, _>(&pair);
+    assert_certificate_rejected(&pair, "unknown tag NOT_A_QC");
 }
 
 /// The bytes of a valid certificate of one signer, under the tag of a signature.
@@ -280,7 +280,20 @@ fn certificate_with_a_signature_tag_is_rejected() {
         BitVec::from_bitslice(bits![0, 1, 0, 0]),
     );
 
-    assert_does_not_decode_as::<ConsensusQc, _>(&pair);
+    assert_certificate_rejected(&pair, "unknown tag SLH_DSA_SHA2_128F_SIG");
+}
+
+/// A known tag over bytes that are not a certificate of its scheme.
+#[test]
+fn certificate_with_a_known_tag_and_bad_bytes_is_rejected() {
+    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_QC"] {
+        let pair = (
+            TaggedBase64::new(tag, &[7; 3]).unwrap(),
+            BitVec::from_bitslice(bits![0, 1, 1, 0]),
+        );
+
+        assert_certificate_rejected(&pair, &format!("malformed {tag} value"));
+    }
 }
 
 #[test]
@@ -365,6 +378,17 @@ where
     let json = serde_json::to_string(encoded).unwrap();
     let result = serde_json::from_str::<T>(&json);
     assert!(result.is_err(), "JSON: {result:?}");
+}
+
+/// Asserts that `pair` decodes as no `ConsensusQc`, and that the error names `reason`.
+fn assert_certificate_rejected(pair: &(TaggedBase64, BitVec), reason: &str) {
+    assert_does_not_decode_as::<ConsensusQc, _>(pair);
+    let json = serde_json::to_string(pair).unwrap();
+    let error = serde_json::from_str::<ConsensusQc>(&json).unwrap_err();
+    assert!(error.to_string().contains(reason), "JSON: {error}");
+    let bytes = bincode::serialize(pair).unwrap();
+    let error = bincode::deserialize::<ConsensusQc>(&bytes).unwrap_err();
+    assert!(error.to_string().contains(reason), "bincode: {error}");
 }
 
 /// A pinned vector of protocol 0.7: its JSON, and the bytes `vbs` wrote, a version prefix and
