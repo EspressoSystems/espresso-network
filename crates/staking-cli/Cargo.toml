@@ -57,6 +57,8 @@ warp = { workspace = true, optional = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
+# The tests generate SLH-DSA keys.
+hotshot-types = { workspace = true, features = ["openssl"] }
 predicates = { workspace = true }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }

@@ -563,6 +563,7 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use alloy::{json_abi::Function, sol_types::SolCall};
+    use hotshot_contract_adapter::sol_types::StakeTableV4::updateSlhDsaKeyCall;
 
     use super::*;
 
@@ -616,6 +617,10 @@ mod tests {
                 updateX25519KeyCall::SELECTOR,
             ),
             ("updateP2pAddr(string p2pAddr)", updateP2pAddrCall::SELECTOR),
+            (
+                "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig)",
+                updateSlhDsaKeyCall::SELECTOR,
+            ),
         ];
 
         for (named_sig, expected_selector) in cases {
