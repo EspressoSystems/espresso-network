@@ -3610,6 +3610,7 @@ mod test {
     };
     use async_lock::Mutex;
     use committable::{Commitment, Committable};
+    use espresso_api::v1::node::StakeTablePeer;
     use espresso_contract_deployer::{
         Contract, Contracts, builder::DeployerArgsBuilder,
         network_config::light_client_genesis_from_stake_table,
@@ -9376,6 +9377,27 @@ mod test {
         for peer in &v2_configured.stake_table {
             assert_eq!(peer.account, None);
         }
+        // v1 names the same accounts, beside the fields a peer always had.
+        let v1_table: Vec<StakeTablePeer> = client
+            .get(&format!("node/stake-table/{epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v1 stake table");
+        assert_eq!(v1_table.len(), account_of.len());
+        for peer in &v1_table {
+            let key = peer.peer.stake_table_entry.stake_key.to_string();
+            let account = peer.account.map(|account| format!("{account:#x}"));
+            assert_eq!(account.as_deref(), Some(account_of[key.as_str()]));
+        }
+        let v1_configured: Vec<StakeTablePeer> = client
+            .get("node/stake-table/1")
+            .send()
+            .await
+            .expect("failed to get the v1 stake table of the first epoch");
+        assert!(!v1_configured.is_empty());
+        for peer in &v1_configured {
+            assert_eq!(peer.account, None);
+        }
 
         let v1_page: serde_json::Value = client
             .get(&format!("node/all-validators/{epoch}/0/1000"))
@@ -10067,6 +10089,7 @@ mod test {
                     v2_peer.state_ver_key.as_ref().unwrap().key,
                     v1_peer["state_ver_key"].as_str().unwrap()
                 );
+                assert_eq!(v2_peer.account.as_deref(), v1_peer["account"].as_str());
                 match (&v2_peer.connect_info, v1_peer["connect_info"].as_object()) {
                     (Some(v2_info), Some(v1_info)) => {
                         assert_eq!(v2_info.p2p_addr, v1_info["p2p_addr"].as_str().unwrap());

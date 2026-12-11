@@ -18,7 +18,7 @@ use espresso_api::{
     v1::{
         self, HotShotAvailabilityApi,
         database::{MigrationStatus, TableSize},
-        node::StakeTableWithEpochNumber,
+        node::{CurrentStakeTable, StakeTablePeer, StakeTableWithEpochNumber},
         status::NodePublicKeys,
     },
 };
@@ -1820,18 +1820,17 @@ where
         })
     }
 
-    async fn stake_table(
-        &self,
-        epoch: u64,
-    ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Vec<StakeTablePeer>> {
         let ds = &*self.data_source;
         let epoch = hotshot_types::data::EpochNumber::new(epoch);
-        Ok(ds.get_stake_table(epoch).await?.table.stake_table)
+        let StakeTableAccounts { table, accounts } = ds.get_stake_table(epoch).await?;
+        Ok(CurrentStakeTable::new(table, &accounts).stake_table)
     }
 
-    async fn stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
+    async fn stake_table_current(&self) -> anyhow::Result<CurrentStakeTable> {
         let ds = &*self.data_source;
-        Ok(ds.get_stake_table_current().await?.table)
+        let StakeTableAccounts { table, accounts } = ds.get_stake_table_current().await?;
+        Ok(CurrentStakeTable::new(table, &accounts))
     }
 
     async fn da_stake_table(
