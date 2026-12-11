@@ -16,6 +16,12 @@ message SchnorrPublicKey {
   string key = 1;
 }
 
+message SlhDsaPublicKey {
+  // TaggedBase64, whose tag names the parameter set consensus signs with, e.g.
+  // "SLH_DSA_SHA2_128F_VER_KEY~AAA..."
+  string key = 1;
+}
+
 message PeerConnectInfo {
   // "host:port", with an IPv6 literal left unbracketed as v1 writes it
   string p2p_addr = 1;
