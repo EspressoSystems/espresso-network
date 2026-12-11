@@ -565,6 +565,7 @@ impl InnerTestClient {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
+            Default::default(),
         );
         state.commit()
     }

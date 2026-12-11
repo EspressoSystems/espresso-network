@@ -771,6 +771,8 @@ impl Storage for SqlStorage {
                     used_bls_keys,
                     used_schnorr_keys,
                     used_x25519_keys,
+                    // Not stored yet: `insert_stake_table` refuses a state that has any.
+                    Default::default(),
                 ),
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
@@ -785,6 +787,11 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
+        // Storing the state without them would change its hash when it is loaded again.
+        anyhow::ensure!(
+            stake_table.used_slh_dsa_keys().is_empty(),
+            "storing the used SLH-DSA keys of a stake table is not supported yet"
+        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();
@@ -1670,6 +1677,7 @@ mod test {
             .into_iter()
             .collect(),
             [x25519_key].into_iter().collect(),
+            Default::default(),
         )
     }
 
@@ -1717,6 +1725,7 @@ mod test {
                 .chain([&new_x25519])
                 .cloned()
                 .collect(),
+            state.used_slh_dsa_keys().clone(),
         )
     }
 }
