@@ -1693,8 +1693,8 @@ mod test {
         }
     }
 
-    /// A nearer final leaf proves only the leaves that link to it: a first leaf that does not link
-    /// to the whole part is still rejected.
+    /// A first leaf that the parts do not link to is rejected: the whole part that names a nearer
+    /// final leaf does not link to it, so the fetch fails before a cert2 is fetched for that leaf.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_leaf_chain_parts_nearer_final_leaf_checks_the_first_leaf() {
         let quorum1 = quorum(0..5);
@@ -1735,12 +1735,13 @@ mod test {
             result.is_err(),
             "a first leaf that does not link to the chain was accepted"
         );
-        assert_eq!(cert2_calls, [5]);
+        assert_eq!(cert2_calls, Vec::<u64>::new());
+        assert_eq!(calls, [3]);
     }
 
-    /// A first leaf that does not link to the chain makes every try to finish at a nearer final
+    /// A nearer cert2 that does not finalize the part makes every try to finish at a nearer final
     /// leaf fail. A cert2 is fetched for at most `MAX_NEARER_CERT2_TRIES` whole parts; the later
-    /// parts are still fetched and kept, and the whole chain is rejected at the end.
+    /// parts are still fetched and kept, and the chain completes at the final leaf.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_leaf_chain_parts_tries_a_nearer_final_leaf_at_most_max_times() {
         // Nine whole parts, from 3, 5, ..., 19, each end below the final leaf at 20.
@@ -1750,37 +1751,27 @@ mod test {
         let upgrade_lock = upgrade_lock();
         let coordinator = coordinator(&quorum1, &quorum2);
         let (chain, cert2) = valid_chain(2..=20, &quorum1, &quorum2, &upgrade_lock);
-        let (forged_chain, _) = cert2_chain(
-            2..=2,
-            Commitment::from_raw([8; 32]),
-            &quorum1,
-            &quorum2,
-            &upgrade_lock,
-        );
-        let forged = forged_chain[0].clone();
-        assert_ne!(Committable::commit(&forged), Committable::commit(&chain[0]));
+        let fork = other_fork(2..=20, &quorum1, &quorum2, &upgrade_lock);
         let part_heights = |from: u64| from..=(from + 1).min(19);
 
         let mut calls = vec![];
         let mut cert2_calls = vec![];
         let result = verify_new_protocol_leaf_chain_parts(
-            vec![forged, leaves_at(&chain, [20])[0].clone()],
+            leaves_at(&chain, [2, 20]),
             &coordinator,
             2,
             &upgrade_lock,
             cert2,
             recording(&mut calls, |from| Ok(leaves_at(&chain, part_heights(from)))),
             recording_cert2(&mut cert2_calls, |height| {
-                let leaf = &leaves_at(&chain, [height])[0];
+                let leaf = &leaves_at(&fork, [height])[0];
                 let signers = quorum_of(epoch_of(height), &quorum1, &quorum2);
                 Ok(finalizing_cert2(leaf, signers, &upgrade_lock))
             }),
         )
         .await;
-        assert!(
-            result.is_err(),
-            "a first leaf that does not link to the chain was accepted"
-        );
+        let leaf = result.unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
         let part_starts: Vec<u64> = (3..20).step_by(2).collect();
         let tried: Vec<u64> = part_starts
             .iter()
