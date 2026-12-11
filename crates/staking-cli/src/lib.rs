@@ -13,6 +13,7 @@ pub(crate) use hotshot_types::{
     addr::NetAddr,
     light_client::StateSignKey,
     signature_key::{BLSPrivKey, BLSPubKey},
+    slh_dsa::SlhDsaPrivKey,
     x25519,
 };
 pub(crate) use jf_signature::bls_over_bn254::KeyPair as BLSKeyPair;
@@ -60,7 +61,7 @@ pub use parse::Commission;
 // Used by sequencer tests.
 pub use registration::{fetch_commission, update_commission, update_network_config};
 // Used by staking-cli integration tests.
-pub use signature::NodeSignatures;
+pub use signature::{NodeSignatures, SlhDsaProof};
 // Used by staking-cli integration tests.
 pub use transaction::Transaction;
 // Used by staking-cli integration tests.
@@ -430,11 +431,27 @@ pub(crate) enum Commands {
         /// Do not check if the address is reachable.
         #[clap(long)]
         skip_reachability_check: bool,
+
+        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
+        /// Required for V4 stake tables, rejected by older ones.
+        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        slh_dsa_private_key: Option<SlhDsaPrivKey>,
     },
     /// Update a validators Espresso consensus signing keys.
     UpdateConsensusKeys {
         #[clap(flatten)]
         signature_args: signature::NodeSignatureArgs,
+
+        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
+        /// Required for V4 stake tables, rejected by older ones.
+        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+    },
+    /// Set or replace a validator's SLH-DSA key. Needs a V4 stake table.
+    UpdateSlhDsaKey {
+        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
+        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        slh_dsa_private_key: SlhDsaPrivKey,
     },
     /// Deregister a validator.
     DeregisterValidator {},

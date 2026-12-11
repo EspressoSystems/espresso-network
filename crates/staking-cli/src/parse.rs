@@ -4,6 +4,7 @@ use derive_more::{Add, From};
 use hotshot_types::{
     light_client::StateSignKey,
     signature_key::{BLSPrivKey, BLSPubKey},
+    slh_dsa::SlhDsaPrivKey,
     x25519,
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive as _};
@@ -30,6 +31,13 @@ pub fn parse_x25519_key(s: &str) -> Result<x25519::PublicKey, String> {
 
 pub fn parse_x25519_priv_key(s: &str) -> Result<x25519::SecretKey, Tb64Error> {
     TaggedBase64::parse(s)?.try_into()
+}
+
+/// Parse an SLH-DSA secret key in the tagged base64 form `espresso-node` reads from
+/// `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`.
+pub fn parse_slh_dsa_priv_key(s: &str) -> Result<SlhDsaPrivKey, String> {
+    let tb64 = TaggedBase64::parse(s).map_err(|e| e.to_string())?;
+    SlhDsaPrivKey::try_from(&tb64).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Add)]

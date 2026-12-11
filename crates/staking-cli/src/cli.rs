@@ -5,7 +5,7 @@ use alloy::{
     self,
     eips::BlockId,
     network::{Ethereum, EthereumWallet, NetworkWallet},
-    primitives::{Address, U256},
+    primitives::{Address, FixedBytes, U256},
     providers::{Provider, ProviderBuilder},
     rpc::types::Log,
     sol_types::SolEventInterface,
@@ -18,8 +18,9 @@ use hotshot_contract_adapter::sol_types::{
     G2PointSol,
     RewardClaim::RewardClaimEvents,
     StakeTableV3::StakeTableV3Events,
+    StakeTableV4::StakeTableV4Events,
 };
-use hotshot_types::{light_client::StateVerKey, signature_key::BLSPubKey};
+use hotshot_types::{light_client::StateVerKey, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey};
 
 #[cfg(feature = "testing")]
 use crate::deploy::deploy_contracts_for_testing;
@@ -41,7 +42,7 @@ use crate::{
         output_warn,
     },
     p2p_addr::check_if_reachable,
-    signature::{NodeSignatureDestination, NodeSignatureInput, NodeSignatures},
+    signature::{NodeSignatureDestination, NodeSignatureInput, NodeSignatures, SlhDsaProof},
     transaction::Transaction,
 };
 
@@ -146,6 +147,42 @@ fn display_schnorr_vk(vk: hotshot_contract_adapter::sol_types::EdOnBN254PointSol
         .unwrap_or_else(|_| "<invalid>".to_string())
 }
 
+/// The events only StakeTableV4 emits; the others decode as V3 events first. The signatures are
+/// left out: an SLH-DSA signature is 17,088 bytes.
+fn display_v4_event(event: &StakeTableV4Events) {
+    match event {
+        StakeTableV4Events::ValidatorRegisteredV4(e) => output_success(format!(
+            "event: ValidatorRegisteredV4 {{ account: {}, schnorrVK: {}, commission: {}, \
+             metadataUri: {}, x25519Key: {}, p2pAddr: {}, slhDsaVK: {} }}",
+            e.account,
+            display_schnorr_vk(e.schnorrVK.clone().into()),
+            e.commission,
+            e.metadataUri,
+            e.x25519Key,
+            e.p2pAddr,
+            display_slh_dsa_vk(e.slhDsaVK)
+        )),
+        StakeTableV4Events::ConsensusKeysUpdatedV4(e) => output_success(format!(
+            "event: ConsensusKeysUpdatedV4 {{ account: {}, schnorrVK: {}, slhDsaVK: {} }}",
+            e.account,
+            display_schnorr_vk(e.schnorrVK.clone().into()),
+            display_slh_dsa_vk(e.slhDsaVK)
+        )),
+        StakeTableV4Events::SlhDsaKeyUpdated(e) => output_success(format!(
+            "event: SlhDsaKeyUpdated {{ validator: {}, slhDsaVK: {} }}",
+            e.validator,
+            display_slh_dsa_vk(e.slhDsaVK)
+        )),
+        _ => {},
+    }
+}
+
+fn display_slh_dsa_vk(vk: FixedBytes<32>) -> String {
+    SlhDsaPubKey::try_from(vk.as_slice())
+        .map(|k| k.to_string())
+        .unwrap_or_else(|_| "<invalid>".to_string())
+}
+
 // Events containing custom structs do not get the Debug derive, due to a bug in
 // foundry. We instead format those types nicely with tagged base64.
 fn decode_and_display_logs(logs: &[Log]) {
@@ -224,6 +261,8 @@ fn decode_and_display_logs(logs: &[Log]) {
                 | StakeTableV3Events::ExitEscrowPeriodUpdated(_)
                 | StakeTableV3Events::MinDelegateAmountUpdated(_) => {},
             }
+        } else if let Ok(decoded) = StakeTableV4Events::decode_log(log.as_ref()) {
+            display_v4_event(&decoded.data);
         } else if let Ok(decoded) = EspTokenEvents::decode_log(log.as_ref()) {
             match &decoded.data {
                 EspTokenEvents::Transfer(e) => output_success(format!("event: {e:?}")),
@@ -235,6 +274,19 @@ fn decode_and_display_logs(logs: &[Log]) {
         {
             output_success(format!("event: {e:?}"));
         }
+    }
+}
+
+/// A V4 stake table requires an SLH-DSA key, and older ones would drop it without a word.
+fn check_slh_dsa_key(version: StakeTableContractVersion, has_key: bool) -> Result<()> {
+    match (version, has_key) {
+        (StakeTableContractVersion::V4, false) => {
+            anyhow::bail!("StakeTable V4 requires --slh-dsa-private-key")
+        },
+        (StakeTableContractVersion::V4, true) | (_, false) => Ok(()),
+        (_, true) => anyhow::bail!(
+            "--slh-dsa-private-key needs StakeTable V4; the deployed contract is {version:?}"
+        ),
     }
 }
 
@@ -722,27 +774,32 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             x25519_key,
             p2p_addr,
             skip_reachability_check,
+            slh_dsa_private_key,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
+            check_slh_dsa_key(version, slh_dsa_private_key.is_some())?;
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
                      deprecated."
                 );
             }
-            // Only V3 records an x25519 key, and V1 and V2 reject one, so the mnemonic must not
-            // supply a key the contract cannot store.
-            let x25519_key = match version {
-                StakeTableContractVersion::V3 => signature_args
+            // Only V3 and V4 record an x25519 key, and V1 and V2 reject one, so the mnemonic must
+            // not supply a key the contract cannot store.
+            let records_network_config = matches!(
+                version,
+                StakeTableContractVersion::V3 | StakeTableContractVersion::V4
+            );
+            let x25519_key = if records_network_config {
+                signature_args
                     .espresso_key_args
-                    .resolve_x25519_key(*x25519_key)?,
-                _ => *x25519_key,
+                    .resolve_x25519_key(*x25519_key)?
+            } else {
+                *x25519_key
             };
-            if matches!(version, StakeTableContractVersion::V3)
-                && (x25519_key.is_none() || p2p_addr.is_none())
-            {
+            if records_network_config && (x25519_key.is_none() || p2p_addr.is_none()) {
                 anyhow::bail!(
-                    "V3 stake table requires --p2p-addr and either --x25519-key or \
+                    "{version:?} stake table requires --p2p-addr and either --x25519-key or \
                      --espresso-mnemonic for registration"
                 );
             }
@@ -772,18 +829,35 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 check_if_reachable(addr).await;
             }
 
-            Transaction::RegisterValidator {
-                stake_table: stake_table_addr,
-                commission: *commission,
-                metadata_uri,
-                payload,
-                version,
-                x25519_key,
-                p2p_addr: p2p_addr.clone(),
+            // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
+            match slh_dsa_private_key {
+                Some(key) => Transaction::RegisterValidatorV4 {
+                    stake_table: stake_table_addr,
+                    commission: *commission,
+                    metadata_uri,
+                    slh_dsa: SlhDsaProof::create(payload.address, key)?,
+                    schnorr_vk: payload.schnorr_vk,
+                    schnorr_signature: payload.schnorr_signature,
+                    x25519_key: x25519_key.context("checked above")?,
+                    p2p_addr: p2p_addr.clone().context("checked above")?,
+                },
+                None => Transaction::RegisterValidator {
+                    stake_table: stake_table_addr,
+                    commission: *commission,
+                    metadata_uri,
+                    payload,
+                    version,
+                    x25519_key,
+                    p2p_addr: p2p_addr.clone(),
+                },
             }
         },
-        Commands::UpdateConsensusKeys { signature_args } => {
+        Commands::UpdateConsensusKeys {
+            signature_args,
+            slh_dsa_private_key,
+        } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
+            check_slh_dsa_key(version, slh_dsa_private_key.is_some())?;
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
@@ -801,10 +875,49 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
-            Transaction::UpdateConsensusKeys {
+            // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
+            match slh_dsa_private_key {
+                Some(key) => {
+                    output_warn(
+                        "StakeTable V4 keeps the registered BLS key: the node must keep signing \
+                         with it until the network switches to SLH-DSA.",
+                    );
+                    Transaction::UpdateConsensusKeysV4 {
+                        stake_table: stake_table_addr,
+                        slh_dsa: SlhDsaProof::create(payload.address, key)?,
+                        schnorr_vk: payload.schnorr_vk,
+                        schnorr_signature: payload.schnorr_signature,
+                    }
+                },
+                None => Transaction::UpdateConsensusKeys {
+                    stake_table: stake_table_addr,
+                    payload,
+                    version,
+                },
+            }
+        },
+        Commands::UpdateSlhDsaKey {
+            slh_dsa_private_key,
+        } => {
+            let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
+            if !matches!(version, StakeTableContractVersion::V4) {
+                anyhow::bail!(
+                    "update-slh-dsa-key needs StakeTable V4; the deployed contract is {version:?}"
+                );
+            }
+            let validator = if config.export_calldata {
+                config.sender_address.context(
+                    "update-slh-dsa-key with --export-calldata requires --sender-address, the \
+                     validator address the SLH-DSA key signs",
+                )?
+            } else {
+                NetworkWallet::<Ethereum>::default_signer_address(
+                    wallet.as_ref().ok_or_else(require_wallet)?,
+                )
+            };
+            Transaction::UpdateSlhDsaKey {
                 stake_table: stake_table_addr,
-                payload,
-                version,
+                slh_dsa: SlhDsaProof::create(validator, slh_dsa_private_key)?,
             }
         },
         Commands::DeregisterValidator {} => Transaction::DeregisterValidator {
