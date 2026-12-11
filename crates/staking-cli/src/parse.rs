@@ -1,5 +1,6 @@
-use std::{fmt::Display, str::FromStr as _};
+use std::{ffi::OsStr, fmt::Display, str::FromStr as _};
 
+use clap::{builder::TypedValueParser, error::ErrorKind};
 use derive_more::{Add, From};
 use hotshot_types::{
     light_client::StateSignKey,
@@ -33,9 +34,38 @@ pub fn parse_x25519_priv_key(s: &str) -> Result<x25519::SecretKey, Tb64Error> {
     TaggedBase64::parse(s)?.try_into()
 }
 
+/// Parses `--slh-dsa-private-key` without quoting a rejected value: clap's own error for a value
+/// parser repeats the value, and this one is a secret.
+#[derive(Clone, Copy, Debug)]
+pub struct SlhDsaPrivKeyParser;
+
+impl TypedValueParser for SlhDsaPrivKeyParser {
+    type Value = SlhDsaPrivKey;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<SlhDsaPrivKey, clap::Error> {
+        let parsed = value
+            .to_str()
+            .ok_or_else(|| "not UTF-8".to_string())
+            .and_then(parse_slh_dsa_priv_key);
+        parsed.map_err(|reason| {
+            let arg = arg.map_or_else(|| "the SLH-DSA private key".to_string(), |a| a.to_string());
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value for '{arg}': {reason}\n"),
+            )
+            .with_cmd(cmd)
+        })
+    }
+}
+
 /// Parse an SLH-DSA secret key in the tagged base64 form `espresso-node` reads from
 /// `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`.
-pub fn parse_slh_dsa_priv_key(s: &str) -> Result<SlhDsaPrivKey, String> {
+fn parse_slh_dsa_priv_key(s: &str) -> Result<SlhDsaPrivKey, String> {
     let tb64 = TaggedBase64::parse(s).map_err(|e| e.to_string())?;
     SlhDsaPrivKey::try_from(&tb64).map_err(|e| e.to_string())
 }

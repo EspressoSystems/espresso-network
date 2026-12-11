@@ -434,7 +434,7 @@ pub(crate) enum Commands {
 
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
         /// Required for V4 stake tables, rejected by older ones.
-        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
         slh_dsa_private_key: Option<SlhDsaPrivKey>,
     },
     /// Update a validators Espresso consensus signing keys.
@@ -444,13 +444,13 @@ pub(crate) enum Commands {
 
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
         /// Required for V4 stake tables, rejected by older ones.
-        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
         slh_dsa_private_key: Option<SlhDsaPrivKey>,
     },
     /// Set or replace a validator's SLH-DSA key. Needs a V4 stake table.
     UpdateSlhDsaKey {
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        #[clap(long, value_parser = parse::parse_slh_dsa_priv_key, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
         slh_dsa_private_key: SlhDsaPrivKey,
     },
     /// Deregister a validator.
