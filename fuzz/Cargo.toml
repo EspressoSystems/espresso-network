@@ -42,6 +42,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "header_commit_binding"
+path = "fuzz_targets/header_commit_binding.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 alloy = { workspace = true }
 anyhow = { workspace = true }
@@ -59,6 +66,7 @@ libfuzzer-sys = "0.4"
 light-client = { workspace = true, features = ["testing"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tagged-base64 = { workspace = true }
 versions = { workspace = true }
 vid = { workspace = true }
 
