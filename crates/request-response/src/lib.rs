@@ -487,7 +487,7 @@ impl<
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                self.handle_request(request, incoming_requests);
+                self.handle_request(request, message.source_keys.clone(), incoming_requests);
             },
             MessageFrame::Response { request_hash, body } => {
                 self.handle_response(request_hash, body);
@@ -496,10 +496,11 @@ impl<
         Ok(())
     }
 
-    /// Handle a request sent to us
+    /// Handle a request sent to us from a transport source that holds `source_keys`
     fn handle_request(
         self: &Arc<Self>,
         request_message: RequestMessage<Req, K>,
+        source_keys: Vec<K>,
         incoming_requests: &mut IncomingRequests<K>,
     ) {
         trace!("Handling request {:?}", request_message);
@@ -536,11 +537,13 @@ impl<
         tokio::spawn(async move {
             let result = timeout(self_clone.config.incoming_request_timeout, async move {
                 // Validate the request message. This includes:
-                // - Checking the signature and making sure it's valid
+                // - Checking that its sender holds the key it names
+                // - Checking the signature and making sure it's valid, or that a request
+                //   without one is named by an SLH-DSA key
                 // - Checking the timestamp and making sure it's not too old
                 // - Calling the request's application-specific validation function
                 request_message
-                    .validate(self_clone.config.incoming_request_ttl)
+                    .validate_from(self_clone.config.incoming_request_ttl, &source_keys)
                     .with_context(|| "failed to validate request")?;
 
                 // Try to fetch the response data from the data source

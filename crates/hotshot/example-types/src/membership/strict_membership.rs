@@ -134,6 +134,9 @@ where
     /// Record `slh_dsa_key` as the SLH-DSA key registered for the validator that
     /// `key` names, in every epoch. Test setup only: in the node the key comes
     /// from the validator's record on L1.
+    ///
+    /// Register an SLH-DSA key for one BLS key only: `registered_bls_key` looks
+    /// the BLS key up from the SLH-DSA key, and would pick either of two.
     pub fn register_slh_dsa_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
         let mut inner = self.inner.write();
         Arc::make_mut(&mut inner.registered_slh_dsa_keys).insert(key, slh_dsa_key);
@@ -486,6 +489,19 @@ where
             return Some(key.clone());
         }
         self.registered_slh_dsa_keys.get(key).cloned()
+    }
+
+    /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
+    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded, which maps one BLS
+    /// key to each SLH-DSA key.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::Bls {
+            return Some(key.clone());
+        }
+        self.registered_slh_dsa_keys
+            .iter()
+            .find_map(|(bls_key, slh_dsa_key)| (slh_dsa_key == key).then(|| bls_key.clone()))
     }
 
     fn has_stake(&self, key: &T::SignatureKey) -> bool {

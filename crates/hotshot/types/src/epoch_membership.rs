@@ -309,6 +309,11 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
     /// table has fresh L1-derived info (e.g. during CLIQUENET cutover), so plain
     /// last-write-wins would clobber the live data.
     ///
+    /// A member that the table names by another key is also listed under the BLS key of its
+    /// validator record, with the same connect info. A node behind the switch to SLH-DSA keys
+    /// still names itself by that key, so its peers accept its messages and reply to it. The key
+    /// is not in the stake table and carries no stake.
+    ///
     /// Returns `None` if the stake table for `epoch` is unavailable
     /// (e.g. catchup is still in progress).
     pub fn epoch_peers(
@@ -329,7 +334,14 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
                 },
             };
         for m in membership.stake_table().chain(membership.da_stake_table()) {
-            merge(m.stake_table_entry.public_key(), m.connect_info.clone());
+            let key = m.stake_table_entry.public_key();
+            if let Some(bls_key) = membership
+                .registered_bls_key(&key)
+                .filter(|bls_key| *bls_key != key)
+            {
+                merge(bls_key, m.connect_info.clone());
+            }
+            merge(key, m.connect_info.clone());
         }
         Some(out)
     }
@@ -1030,6 +1042,12 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
     /// table. See [`MembershipSnapshot::registered_slh_dsa_key`].
     pub fn registered_slh_dsa_key(&self, key: &TYPES::SignatureKey) -> Option<TYPES::SignatureKey> {
         self.snapshot.registered_slh_dsa_key(key)
+    }
+
+    /// The BLS key registered for the validator that `key` names in this epoch's stake table.
+    /// See [`MembershipSnapshot::registered_bls_key`].
+    pub fn registered_bls_key(&self, key: &TYPES::SignatureKey) -> Option<TYPES::SignatureKey> {
+        self.snapshot.registered_bls_key(key)
     }
 
     pub fn has_da_stake(&self, key: &TYPES::SignatureKey) -> bool {
