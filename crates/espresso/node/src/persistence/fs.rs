@@ -16,10 +16,10 @@ use clap::Parser;
 use espresso_types::{
     AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, Payload, RegisteredValidatorMap,
     SeqTypes, StakeTableHash,
-    traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
+    traits::{EventsPersistenceRead, EventsScan, MembershipPersistence, StakeTuple},
     v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{
-        AuthenticatedValidator, EventKey, IndexedStake, RegisteredValidator, RewardAmount,
+        AuthenticatedValidator, EventKey, Fetcher, IndexedStake, RegisteredValidator, RewardAmount,
         StakeTableEvent,
     },
 };
@@ -1800,34 +1800,13 @@ impl MembershipPersistence for Persistence {
                 tracing::debug!(?persisted_l1_block, ?to_l1_block, "stored l1 is greater");
                 return Ok(());
             }
+        } else {
+            // A new scan covers the events this release asks for. Written before the cursor:
+            // a cursor with no event set file is the scan of a release that wrote none.
+            write_event_set(&mut inner, &events_dir, Fetcher::EVENT_SET_VERSION)?;
         }
 
-        // stores each event in a separate file
-        // this can cause performance issue when, for example, reading all the files
-        // However, the plan is to remove file system completely in future
-        for (event_key, event) in events {
-            let (block_number, event_index) = event_key;
-            // file name is like block_index.json
-            let filename = format!("{block_number}_{event_index}");
-            let file_path = events_dir.join(filename).with_extension("json");
-
-            if file_path.exists() {
-                continue;
-            }
-
-            inner
-                .replace(
-                    &file_path,
-                    |_| Ok(true),
-                    |file| {
-                        let writer = BufWriter::new(file);
-
-                        serde_json::to_writer_pretty(writer, &event)?;
-                        Ok(())
-                    },
-                )
-                .context("Failed to write event to file")?;
-        }
+        write_events(&mut inner, &events_dir, events)?;
 
         // update the l1 block for which we have processed events
         inner.replace(
@@ -1951,6 +1930,42 @@ impl MembershipPersistence for Persistence {
         }
     }
 
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        let inner = self.inner.read().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
+        if !last_l1_finalized_path.exists() {
+            return Ok(None);
+        }
+        let last_l1_block = u64::from_le_bytes(read_bytes(&last_l1_finalized_path)?);
+
+        // A release that knew only the first event set wrote no file.
+        let event_set_path = event_set_path(&events_dir);
+        let event_set = if event_set_path.exists() {
+            u32::from_le_bytes(read_bytes(&event_set_path)?)
+        } else {
+            1
+        };
+        Ok(Some(EventsScan {
+            last_l1_block,
+            event_set,
+        }))
+    }
+
+    async fn store_rescanned_events(
+        &self,
+        event_set: u32,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.write().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        fs::create_dir_all(&events_dir).context("failed to create events dir")?;
+
+        // The event set last: it is never recorded without the events.
+        write_events(&mut inner, &events_dir, events)?;
+        write_event_set(&mut inner, &events_dir, event_set)
+    }
+
     async fn delete_stake_tables(&self) -> anyhow::Result<()> {
         let inner = self.inner.write().await;
         let events_dir = inner.stake_table_dir_path().join("events");
@@ -2040,6 +2055,65 @@ impl MembershipPersistence for Persistence {
 
         Ok(values[start..end].to_vec())
     }
+}
+
+/// Write each stake table event to its own file, keeping the files that exist.
+fn write_events(
+    inner: &mut Inner,
+    events_dir: &Path,
+    events: Vec<(EventKey, StakeTableEvent)>,
+) -> anyhow::Result<()> {
+    // stores each event in a separate file
+    // this can cause performance issue when, for example, reading all the files
+    // However, the plan is to remove file system completely in future
+    for (event_key, event) in events {
+        let (block_number, event_index) = event_key;
+        // file name is like block_index.json
+        let filename = format!("{block_number}_{event_index}");
+        let file_path = events_dir.join(filename).with_extension("json");
+
+        if file_path.exists() {
+            continue;
+        }
+
+        inner
+            .replace(
+                &file_path,
+                |_| Ok(true),
+                |file| {
+                    let writer = BufWriter::new(file);
+
+                    serde_json::to_writer_pretty(writer, &event)?;
+                    Ok(())
+                },
+            )
+            .context("Failed to write event to file")?;
+    }
+    Ok(())
+}
+
+/// The file that holds the event set which the stored scan of stake table events covers.
+fn event_set_path(events_dir: &Path) -> PathBuf {
+    events_dir.join("event_set_version").with_extension("bin")
+}
+
+fn write_event_set(inner: &mut Inner, events_dir: &Path, event_set: u32) -> anyhow::Result<()> {
+    inner
+        .replace(
+            &event_set_path(events_dir),
+            |_| Ok(true),
+            |mut file| Ok(file.write_all(&event_set.to_le_bytes())?),
+        )
+        .context("Failed to write the event set version")
+}
+
+/// The first `N` bytes of the file at `path`.
+fn read_bytes<const N: usize>(path: &Path) -> anyhow::Result<[u8; N]> {
+    let mut buf = [0; N];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .with_context(|| format!("Failed to read {N} bytes from file at path: {path:?}"))?;
+    Ok(buf)
 }
 
 /// Get all paths under `dir` whose name is of the form <view number>.txt.
@@ -2410,6 +2484,31 @@ mod test {
                 (Some(EventsPersistenceRead::UntilL1Block(i)), vec![])
             );
         }
+    }
+
+    /// A cursor with no event set file is of a release that knew the first event set.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_stored_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        storage.store_events(7, vec![]).await.unwrap();
+        let events_dir = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("events");
+        fs::remove_file(event_set_path(&events_dir)).unwrap();
+
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            Some(EventsScan {
+                last_l1_block: 7,
+                event_set: 1
+            })
+        );
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]

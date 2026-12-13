@@ -6642,12 +6642,17 @@ mod tests {
     #[test]
     fn stake_table_events_carry_every_v1_field() {
         use espresso_types::{testing::TestValidator, v0_3::StakeTableEvent};
-        use hotshot_contract_adapter::sol_types::StakeTableV3::{
-            CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
+        use hotshot_contract_adapter::sol_types::{
+            StakeTableV3::{
+                CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
+            },
+            StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
         };
 
         let validator = TestValidator::random();
         let delegator = Address::repeat_byte(7);
+        // The length the contract requires. Nothing here verifies it.
+        let slh_dsa_sig = alloy::primitives::Bytes::from(vec![0xab; 17_088]);
         let events = [
             StakeTableEvent::Register((&validator).into()),
             StakeTableEvent::RegisterV2((&validator).into()),
@@ -6684,6 +6689,29 @@ mod tests {
             }),
             validator.x25519_update([9; 32]),
             validator.p2p_update("10.0.0.1:9000"),
+            StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
+                account: validator.account,
+                schnorrVK: validator.schnorr_vk.into(),
+                commission: 250,
+                schnorrSig: validator.schnorr_sig.clone(),
+                metadataUri: "https://example.com".to_string(),
+                x25519Key: [9; 32].into(),
+                p2pAddr: "10.0.0.1:9000".to_string(),
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig.clone(),
+            }),
+            StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
+                validator: validator.account,
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig.clone(),
+            }),
+            StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
+                account: validator.account,
+                schnorrVK: validator.schnorr_vk.into(),
+                schnorrSig: validator.schnorr_sig.clone(),
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig,
+            }),
         ];
         for event in &events {
             let v1 = serde_json::to_value(event).unwrap();

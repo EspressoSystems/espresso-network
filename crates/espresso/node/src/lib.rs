@@ -87,6 +87,10 @@ use crate::request_response::data_source::Storage as RequestResponseStorage;
 
 pub type SequencerApiVersion = StaticVersion<0, 1>;
 
+// The node signs and verifies with SLH-DSA from the signing version on. Without the `openssl`
+// feature of hotshot-types every SLH-DSA operation fails at run time (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
+
 #[derive(Clone, Debug)]
 pub struct NetworkParams {
     pub orchestrator_url: Url,
@@ -936,6 +940,9 @@ pub mod testing {
             StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(contracts).await,
             StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(contracts).await,
             StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(contracts).await,
+            StakeTableContractVersion::V4 => Err(anyhow::anyhow!(
+                "deploying StakeTableV4 is not supported yet"
+            )),
         }
     }
 

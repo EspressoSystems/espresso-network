@@ -57,5 +57,5 @@ const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
-OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and
-`sqlx`.
+OpenSSL from the system library to the vendored one. In `espresso-node` and `staking-cli` that is `native-tls`, under
+`reqwest` and `sqlx`.

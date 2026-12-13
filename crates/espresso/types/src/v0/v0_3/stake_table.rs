@@ -10,10 +10,13 @@ use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{
-        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-        Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
-        ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    sol_types::{
+        StakeTableV3::{
+            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+            P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
+            ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+        },
+        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
     stake_table::SlhDsaKeyBytes,
 };
@@ -554,6 +557,10 @@ pub enum StakeTableEvent {
     RegisterV3(ValidatorRegisteredV3),
     X25519KeyUpdate(X25519KeyUpdated),
     P2pAddrUpdate(P2pAddrUpdated),
+    // The StakeTableV4 events. Stored events name their variant, so new ones go at the end.
+    RegisterV4(ValidatorRegisteredV4),
+    SlhDsaKeyUpdate(SlhDsaKeyUpdated),
+    KeyUpdateV4(ConsensusKeysUpdatedV4),
 }
 
 #[derive(Debug, Error)]
@@ -590,6 +597,11 @@ pub enum StakeTableError {
     X25519KeyAlreadyUsed(String),
     #[error("Invalid x25519 key: {0}")]
     InvalidX25519Key(String),
+    #[error("SLH-DSA key already used: {0}")]
+    SlhDsaKeyAlreadyUsed(String),
+    /// The verifier could not run, so the proof is neither valid nor invalid.
+    #[error("SLH-DSA proof could not be checked: {0}")]
+    SlhDsaProofNotChecked(String),
     #[error("Stake table event decode error {0}")]
     StakeTableEventDecodeError(#[from] alloy::sol_types::Error),
     #[error("Stake table events sorting error: {0}")]
