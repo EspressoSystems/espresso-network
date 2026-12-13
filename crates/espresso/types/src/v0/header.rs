@@ -17,6 +17,8 @@ pub enum Header {
     V5(v0_5::Header),
     V6(v0_6::Header),
     V7(v0_7::Header),
+    /// Dev branch `bench-pq-water` only: 0.8 keeps the 0.7 fields.
+    V8(v0_7::Header),
 }
 
 /// Enum to represent the first field of different versions of a header

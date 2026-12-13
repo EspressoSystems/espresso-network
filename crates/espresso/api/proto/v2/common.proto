@@ -303,5 +303,7 @@ message HeaderResponse {
     HeaderV5 v5 = 5;
     HeaderV5 v6 = 6;
     HeaderV5 v7 = 7;
+    // Dev branch `bench-pq-water` only: 0.8 keeps the 0.7 header.
+    HeaderV5 v8 = 8;
   }
 }

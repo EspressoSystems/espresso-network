@@ -26,12 +26,9 @@ pub const CANONICAL_STAKE_TABLE_ORDER_VERSION: Version = TIMEOUT_EPOCH_VERSION;
 // The signing version: an epoch whose active set is selected at a root header of this version or
 // later signs with SLH-DSA. It stays above `MAX_SUPPORTED_VERSION` until the switch is complete.
 pub const SLH_DSA_VERSION: Version = version(0, 8);
-pub const MAX_SUPPORTED_VERSION: Version = TIMEOUT_EPOCH_VERSION;
-// A node must not accept an upgrade to the signing version before it can sign with SLH-DSA.
-const _: () = assert!(
-    MAX_SUPPORTED_VERSION.major == SLH_DSA_VERSION.major
-        && MAX_SUPPORTED_VERSION.minor < SLH_DSA_VERSION.minor
-);
+// Dev branch `bench-pq-water` only: 0.8 is supported, so a devnet can upgrade from 0.7 across the
+// SLH-DSA switch. On `main` the limit stays below `SLH_DSA_VERSION` until the switch is complete.
+pub const MAX_SUPPORTED_VERSION: Version = SLH_DSA_VERSION;
 
 // Known upgrade hashes:
 
