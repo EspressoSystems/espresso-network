@@ -64,17 +64,27 @@ pub fn peer_config(
     validator: &ValidatorConfig<TestTypesDualKey>,
     scheme: SchemeId,
 ) -> PeerConfig<TestTypesDualKey> {
-    // Every private key gives a BLS key, so only the SLH-DSA form can be missing.
-    let key = ConsensusPubKey::from_private_for(&validator.private_key, scheme)
-        .expect("the validator's private key holds no SLH-DSA secret");
     PeerConfig {
-        stake_table_entry: key.stake_table_entry(validator.stake_value),
+        stake_table_entry: key_of(validator, scheme).stake_table_entry(validator.stake_value),
         ..validator.public_config()
     }
 }
 
+/// The key of `scheme` of `validator`.
+///
+/// # Panics
+/// If the validator's private key holds no secret of `scheme`.
+fn key_of(validator: &ValidatorConfig<TestTypesDualKey>, scheme: SchemeId) -> ConsensusPubKey {
+    // Every private key gives a BLS key, so only the SLH-DSA form can be missing.
+    ConsensusPubKey::from_private_for(&validator.private_key, scheme)
+        .expect("the validator's private key holds no SLH-DSA secret")
+}
+
 /// A membership of `quorum` and `da` that names them by their BLS keys before
 /// `switch_epoch` and by their SLH-DSA keys from it on.
+///
+/// Each quorum validator's SLH-DSA key is registered for its BLS key, as its
+/// record on L1 would hold it.
 ///
 /// The views before the first epoch run on the BLS keys. As with
 /// `StrictMembership::new`, only `first_epoch` and the epoch after it hold
@@ -96,6 +106,12 @@ pub fn switching_membership(
         epoch_height,
         first_epoch,
     );
+    for validator in quorum {
+        membership.register_slh_dsa_key(
+            key_of(validator, SchemeId::Bls),
+            key_of(validator, SchemeId::SlhDsa),
+        );
+    }
     membership.add_quorum_committee(switch_epoch, peer_configs(quorum, SchemeId::SlhDsa));
     membership.add_da_committee(switch_epoch, peer_configs(da, SchemeId::SlhDsa));
     membership

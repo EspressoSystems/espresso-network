@@ -4,7 +4,7 @@
 //! as its signature key without changing a stored or sent byte.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
     str::FromStr,
@@ -23,7 +23,7 @@ use crate::{
     },
     light_client::{CircuitField, ToFieldsLightClientCompat},
     qc::QcParams,
-    signature_key::BLSPubKey,
+    signature_key::{BLSPubKey, verify_bls},
     slh_dsa::{
         CertificateError, CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey,
         SlhDsaQc, SlhDsaSignature,
@@ -59,8 +59,88 @@ impl SignatureKey for ConsensusPubKey {
                 key.verify(data, signature).is_ok()
             },
             (Self::Bls(_), ConsensusSignature::SlhDsa(_))
-            | (Self::SlhDsa(_), ConsensusSignature::Bls(_)) => false,
+            | (Self::SlhDsa(_), ConsensusSignature::Bls(_))
+            | (_, ConsensusSignature::Dual(..)) => false,
         }
+    }
+
+    fn sign_dual(
+        private_key: &Self::PrivateKey,
+        data: &[u8],
+    ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
+        let ConsensusSignature::SlhDsa(slh_dsa) = Self::sign(private_key, data, SchemeId::SlhDsa)?
+        else {
+            unreachable!("an SLH-DSA secret makes SLH-DSA signatures");
+        };
+        let ConsensusSignature::Bls(bls) = Self::sign(private_key, data, SchemeId::Bls)? else {
+            unreachable!("a BLS secret makes BLS signatures");
+        };
+        Ok(ConsensusSignature::Dual(bls, slh_dsa))
+    }
+
+    fn validate_dual(
+        &self,
+        registered: &Self,
+        signature: &Self::PureAssembledSignatureType,
+        data: &[u8],
+    ) -> bool {
+        match (self, registered, signature) {
+            (Self::Bls(key), Self::SlhDsa(registered), ConsensusSignature::Dual(bls, slh_dsa)) => {
+                verify_bls(key, data, bls) && registered.verify(data, slh_dsa).is_ok()
+            },
+            _ => false,
+        }
+    }
+
+    fn check_dual(
+        real_qc_pp: &Self::QcParams<'_>,
+        registered: &[Option<Self>],
+        data: &[u8],
+        qc: &Self::QcType,
+    ) -> Result<(), SignatureError> {
+        let ConsensusQc::Dual(aggregate, certificate) = qc else {
+            return Err(SignatureError::ParameterError(
+                "the certificate is not a dual certificate".to_string(),
+            ));
+        };
+        let entries = real_qc_pp.stake_entries;
+        if table_scheme(entries)? != SchemeId::Bls {
+            return Err(form_mismatch("certificate"));
+        }
+        if registered.len() != entries.len() {
+            return Err(SignatureError::ParameterError(format!(
+                "{} registered keys for a stake table of {} entries",
+                registered.len(),
+                entries.len()
+            )));
+        }
+        BLSPubKey::check(
+            &BLSPubKey::public_parameter(&bls_entries(entries)?, real_qc_pp.threshold),
+            data,
+            &ConsensusQc::Bls(aggregate.clone(), certificate.signers().to_bitvec()),
+        )?;
+        // Every voter signs the same data, so a signer whose record names another signer's key
+        // could count with a copy of that signer's SLH-DSA signature.
+        let mut used = BTreeSet::new();
+        let signers = certificate.signers().iter_ones();
+        for (entry, signature) in signers.zip(certificate.signatures()) {
+            let Some(Self::SlhDsa(key)) = registered[entry] else {
+                return Err(SignatureError::ParameterError(format!(
+                    "stake table entry {entry} signed without a registered SLH-DSA key"
+                )));
+            };
+            if !used.insert(key) {
+                return Err(SignatureError::ParameterError(format!(
+                    "stake table entry {entry} signed with the SLH-DSA key of another signer"
+                )));
+            }
+            key.verify(data, signature).map_err(|err| {
+                SignatureError::VerificationError(format!(
+                    "the SLH-DSA signature of stake table entry {entry} does not verify: {err}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     fn scheme(&self) -> SchemeId {
@@ -184,7 +264,8 @@ impl SignatureKey for ConsensusPubKey {
         qc: &Self::QcType,
     ) -> Result<Vec<Self>, SignatureError> {
         match (table_scheme(real_qc_pp.stake_entries)?, qc) {
-            (SchemeId::Bls, ConsensusQc::Bls(..)) | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_)) => {
+            (SchemeId::Bls, ConsensusQc::Bls(..) | ConsensusQc::Dual(..))
+            | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_)) => {
                 signers_by_bits(real_qc_pp.stake_entries, qc.signer_bits())
             },
             _ => Err(form_mismatch("certificate")),
@@ -204,6 +285,9 @@ impl SignatureKey for ConsensusPubKey {
         signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
     ) -> Result<Self::QcType, SignatureError> {
         match table_scheme(real_qc_pp.stake_entries)? {
+            SchemeId::Bls if signatures.values().any(is_dual) => {
+                assemble_dual(real_qc_pp, signatures)
+            },
             SchemeId::Bls => BLSPubKey::assemble(
                 &BLSPubKey::public_parameter(
                     &bls_entries(real_qc_pp.stake_entries)?,
@@ -419,9 +503,41 @@ fn slh_dsa_signatures(
         .iter()
         .map(|(&index, signature)| match signature {
             ConsensusSignature::SlhDsa(signature) => Ok((index, signature.clone())),
-            ConsensusSignature::Bls(_) => Err(form_mismatch("signature")),
+            ConsensusSignature::Bls(_) | ConsensusSignature::Dual(..) => {
+                Err(form_mismatch("signature"))
+            },
         })
         .collect()
+}
+
+fn is_dual(signature: &ConsensusSignature) -> bool {
+    matches!(signature, ConsensusSignature::Dual(..))
+}
+
+/// A dual certificate over a BLS table: the BLS aggregate of the signatures' BLS halves, which
+/// sets the signer bits and checks the stake, and their SLH-DSA halves in index order.
+fn assemble_dual(
+    real_qc_pp: &QcParams<'_, ConsensusPubKey, ()>,
+    signatures: &BTreeMap<usize, ConsensusSignature>,
+) -> Result<ConsensusQc, SignatureError> {
+    let mut bls = BTreeMap::new();
+    let mut slh_dsa = Vec::with_capacity(signatures.len());
+    for (&index, signature) in signatures {
+        let ConsensusSignature::Dual(bls_half, slh_dsa_half) = signature else {
+            return Err(SignatureError::ParameterError(
+                "a dual certificate needs dual signatures only".to_string(),
+            ));
+        };
+        bls.insert(index, ConsensusSignature::Bls(bls_half.clone()));
+        slh_dsa.push(slh_dsa_half.clone());
+    }
+    let entries = bls_entries(real_qc_pp.stake_entries)?;
+    let params = BLSPubKey::public_parameter(&entries, real_qc_pp.threshold);
+    let ConsensusQc::Bls(aggregate, signers) = BLSPubKey::assemble(&params, &bls)? else {
+        unreachable!("a BLS key assembles BLS certificates");
+    };
+    let certificate = SlhDsaQc::new(signers, slh_dsa).map_err(certificate_error)?;
+    Ok(ConsensusQc::Dual(aggregate, certificate))
 }
 
 fn certificate_error(error: CertificateError) -> SignatureError {
