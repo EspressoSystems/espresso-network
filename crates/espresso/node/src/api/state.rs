@@ -5004,6 +5004,14 @@ mod tests {
                     assert_shared_fields!(&header);
                     "v7"
                 },
+                Header::V8(header) => {
+                    assert_eq!(
+                        header.builder_commitment, "",
+                        "0.8 carries no builder commitment"
+                    );
+                    assert_shared_fields!(&header);
+                    "v8"
+                },
             };
             assert_eq!(arm, version, "{version} header selected the {arm} arm");
         }

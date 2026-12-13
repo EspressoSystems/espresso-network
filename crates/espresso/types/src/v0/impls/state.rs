@@ -1699,6 +1699,12 @@ mod test {
                     timestamp_millis,
                     ..parent.clone()
                 }),
+                Header::V8(parent) => Header::V8(v0_7::Header {
+                    height: parent.height + 1,
+                    timestamp,
+                    timestamp_millis,
+                    ..parent.clone()
+                }),
             }
         }
         /// Replaces builder signature w/ invalid one.
@@ -1741,6 +1747,11 @@ mod test {
                     ..header.clone()
                 }),
                 Header::V7(header) => Header::V7(v0_7::Header {
+                    fee_info,
+                    builder_signature: Some(sig),
+                    ..header.clone()
+                }),
+                Header::V8(header) => Header::V8(v0_7::Header {
                     fee_info,
                     builder_signature: Some(sig),
                     ..header.clone()
@@ -1795,6 +1806,11 @@ mod test {
                     ..parent.clone()
                 }),
                 Header::V7(parent) => Header::V7(v0_7::Header {
+                    fee_info,
+                    builder_signature,
+                    ..parent.clone()
+                }),
+                Header::V8(parent) => Header::V8(v0_7::Header {
                     fee_info,
                     builder_signature,
                     ..parent.clone()
@@ -2465,6 +2481,11 @@ mod test {
                 ..header
             }),
             Header::V7(header) => Header::V7(v0_7::Header {
+                builder_signature: Some(sig),
+                fee_info: FeeInfo::new(account, data),
+                ..header
+            }),
+            Header::V8(header) => Header::V8(v0_7::Header {
                 builder_signature: Some(sig),
                 fee_info: FeeInfo::new(account, data),
                 ..header
