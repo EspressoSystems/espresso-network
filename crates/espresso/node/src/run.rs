@@ -457,7 +457,10 @@ mod test {
         PubKey, Upgrade, UpgradeType,
         v0_1::{UpgradeMode, ViewBasedUpgrade},
     };
-    use hotshot_types::{light_client::StateKeyPair, traits::signature_key::SignatureKey, x25519};
+    use hotshot_types::{
+        light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+        x25519,
+    };
     use http_client::{Client, Url, error::ClientErr};
     use tagged_base64::TaggedBase64;
     use tempfile::TempDir;
@@ -542,6 +545,11 @@ mod test {
             "--private-x25519-key",
             &TaggedBase64::try_from(x25519_kp.secret_key())
                 .expect("valid key")
+                .to_string(),
+            "--private-slh-dsa-key",
+            &SlhDsaPrivKey::generate()
+                .unwrap()
+                .to_tagged_base64()
                 .to_string(),
             "--cliquenet-bind-address",
             &format!("127.0.0.1:{port2}"),
