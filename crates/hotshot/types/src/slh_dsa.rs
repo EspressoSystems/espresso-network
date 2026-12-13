@@ -56,7 +56,9 @@ pub const SUPPORTED: bool = cfg!(feature = "openssl");
 /// node signs at least twice in a view of about 550 ms, and an `s` set takes 176 ms or more for
 /// each signature. Changing it changes the length of every signature and the name in every tag,
 /// and with them the bytes on the wire.
-pub type ConsensusParameterSet = Sha2_128f;
+///
+/// Benchmark branch only: SHA2-128s, to measure the slow-signing `s` set against SHA2-128f.
+pub type ConsensusParameterSet = Sha2_128s;
 
 /// SLH-DSA public key used to verify a consensus signature.
 pub type SlhDsaPubKey = PublicKey<ConsensusParameterSet>;
