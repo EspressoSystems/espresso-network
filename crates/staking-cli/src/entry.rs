@@ -27,17 +27,26 @@ use alloy::{
 };
 use anyhow::{Context as _, Result};
 use chrono::DateTime;
-use hotshot_contract_adapter::sol_types::{
-    EdOnBN254PointSol, G2PointSol,
-    StakeTableV3::{
-        self, CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
-        MetadataUriUpdated, P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2,
-        ValidatorExit, ValidatorExitClaimed, ValidatorExitV2, ValidatorRegistered,
-        ValidatorRegisteredV2, ValidatorRegisteredV3, Withdrawal, WithdrawalClaimed,
-        X25519KeyUpdated,
+use hotshot_contract_adapter::{
+    sol_types::{
+        EdOnBN254PointSol, G2PointSol,
+        StakeTableV3::{
+            self, CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+            MetadataUriUpdated, P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2,
+            ValidatorExit, ValidatorExitClaimed, ValidatorExitV2, ValidatorRegistered,
+            ValidatorRegisteredV2, ValidatorRegisteredV3, Withdrawal, WithdrawalClaimed,
+            X25519KeyUpdated,
+        },
+        StakeTableV4::{
+            ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, StakeTableV4Events, ValidatorRegisteredV4,
+        },
     },
+    stake_table::SlhDsaKeyBytes,
 };
-use hotshot_types::{addr::NetAddr, light_client::StateVerKey, signature_key::BLSPubKey, x25519};
+use hotshot_types::{
+    addr::NetAddr, light_client::StateVerKey, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
+    x25519,
+};
 use serde::Serialize;
 
 use crate::{
@@ -129,6 +138,9 @@ pub struct ValidatorEntry {
     pub authenticated: bool,
     pub consensus_public_key: Option<BLSPubKey>,
     pub state_public_key: Option<StateVerKey>,
+    /// Set on StakeTable V4. Unset when the key's proof of possession failed, as the network
+    /// then registers the validator without it.
+    pub slh_dsa_public_key: Option<SlhDsaPubKey>,
     /// Serialized in the tagged form the CLI accepts, unlike the raw `x25519` serialization.
     #[serde(serialize_with = "serialize_display_opt")]
     pub x25519_public_key: Option<x25519::PublicKey>,
@@ -210,13 +222,7 @@ pub async fn fetch_stake_table_entry(
     l1_block_number: u64,
 ) -> Result<StakeTableEntry> {
     let block_range = configured_block_range()?;
-    let contract = StakeTableV3::new(stake_table_address, provider);
-    let from_block = contract
-        .initializedAtBlock()
-        .call()
-        .await
-        .context("failed to read the block the stake table was initialized at")?
-        .to::<u64>();
+    let from_block = initialized_at_block(provider, stake_table_address).await?;
 
     let fetch = |events: Vec<&'static str>, topic1: Option<Vec<B256>>, topic2: Option<B256>| {
         let mut filter = Filter::new()
@@ -278,6 +284,39 @@ pub async fn fetch_stake_table_entry(
         delegations,
         approximate,
     })
+}
+
+/// The address' registration as of `l1_block_number`, or `None` if it never registered. Unlike
+/// [`fetch_stake_table_entry`], it fetches only the registration events.
+pub(crate) async fn fetch_registration(
+    provider: &impl Provider,
+    stake_table_address: Address,
+    address: Address,
+    l1_block_number: u64,
+) -> Result<Option<Registration>> {
+    let from_block = initialized_at_block(provider, stake_table_address).await?;
+    let filter = Filter::new()
+        .address(stake_table_address)
+        .events(registration_events())
+        .from_block(from_block)
+        .to_block(l1_block_number)
+        .topic1(vec![address.into_word()]);
+    let block_range = configured_block_range()?;
+    let logs =
+        get_logs_adaptively(provider, filter, from_block, l1_block_number, block_range).await?;
+    fold_registration(&logs)
+}
+
+async fn initialized_at_block(
+    provider: &impl Provider,
+    stake_table_address: Address,
+) -> Result<u64> {
+    Ok(StakeTableV3::new(stake_table_address, provider)
+        .initializedAtBlock()
+        .call()
+        .await
+        .context("failed to read the block the stake table was initialized at")?
+        .to::<u64>())
 }
 
 /// Fetch a filter's logs in one request, splitting the range only if that is refused.
@@ -347,6 +386,9 @@ fn registration_events() -> Vec<&'static str> {
         ValidatorRegisteredV3::SIGNATURE,
         ConsensusKeysUpdated::SIGNATURE,
         ConsensusKeysUpdatedV2::SIGNATURE,
+        ValidatorRegisteredV4::SIGNATURE,
+        ConsensusKeysUpdatedV4::SIGNATURE,
+        SlhDsaKeyUpdated::SIGNATURE,
         CommissionUpdated::SIGNATURE,
         MetadataUriUpdated::SIGNATURE,
         X25519KeyUpdated::SIGNATURE,
@@ -467,11 +509,12 @@ fn fold_positions(
 
 /// Registration state as of the last event.
 #[derive(Debug, Default)]
-struct Registration {
+pub(crate) struct Registration {
     commission: u16,
     authenticated: bool,
-    consensus_public_key: Option<BLSPubKey>,
+    pub(crate) consensus_public_key: Option<BLSPubKey>,
     state_public_key: Option<StateVerKey>,
+    slh_dsa_public_key: Option<SlhDsaPubKey>,
     x25519_public_key: Option<x25519::PublicKey>,
     p2p_addr: Option<NetAddr>,
     metadata_uri: Option<String>,
@@ -495,6 +538,7 @@ impl Registration {
             authenticated: self.authenticated,
             consensus_public_key: self.consensus_public_key,
             state_public_key: self.state_public_key,
+            slh_dsa_public_key: self.slh_dsa_public_key,
             x25519_public_key: self.x25519_public_key,
             p2p_addr: self.p2p_addr,
             metadata_uri: self.metadata_uri,
@@ -518,7 +562,7 @@ impl Registration {
 fn fold_registration(logs: &[Log]) -> Result<Option<Registration>> {
     let mut registration: Option<Registration> = None;
     for log in logs {
-        let event = decode(log)?;
+        let event = decode_registration(log)?;
         // The contract rejects registering an address twice, so this only ever runs once. The
         // reset is defensive: a second registration must not inherit the first one's state.
         if let Some(block_number) = registration_block(&event, log)? {
@@ -531,17 +575,39 @@ fn fold_registration(logs: &[Log]) -> Result<Option<Registration>> {
             tracing::warn!(topics = ?log.topics(), "ignoring event before registration");
             continue;
         };
-        apply_registration_event(current, event);
+        match event {
+            RegistrationEvent::V3(event) => apply_registration_event(current, event),
+            RegistrationEvent::V4(event) => apply_v4_registration_event(current, event),
+        }
     }
     Ok(registration)
 }
 
-fn registration_block(event: &StakeTableV3Events, log: &Log) -> Result<Option<u64>> {
+/// A registration log. The V4 bindings decode the V3 events too, but as other types, which lack
+/// the V3 events' `authenticate` methods.
+enum RegistrationEvent {
+    V3(StakeTableV3Events),
+    /// An event that only StakeTableV4 emits.
+    V4(StakeTableV4Events),
+}
+
+fn decode_registration(log: &Log) -> Result<RegistrationEvent> {
+    match decode(log) {
+        Ok(event) => Ok(RegistrationEvent::V3(event)),
+        Err(_) => StakeTableV4Events::decode_raw_log(log.topics(), &log.data().data)
+            .map(RegistrationEvent::V4)
+            .context("failed to decode stake table event"),
+    }
+}
+
+fn registration_block(event: &RegistrationEvent, log: &Log) -> Result<Option<u64>> {
     let is_registration = matches!(
         event,
-        StakeTableV3Events::ValidatorRegistered(_)
-            | StakeTableV3Events::ValidatorRegisteredV2(_)
-            | StakeTableV3Events::ValidatorRegisteredV3(_)
+        RegistrationEvent::V3(
+            StakeTableV3Events::ValidatorRegistered(_)
+                | StakeTableV3Events::ValidatorRegisteredV2(_)
+                | StakeTableV3Events::ValidatorRegisteredV3(_)
+        ) | RegistrationEvent::V4(StakeTableV4Events::ValidatorRegisteredV4(_))
     );
     if !is_registration {
         return Ok(None);
@@ -603,6 +669,42 @@ fn apply_registration_event(current: &mut Registration, event: StakeTableV3Event
         },
         _ => tracing::warn!("ignoring unexpected stake table event"),
     }
+}
+
+/// Apply a V4 event as the network does: the Schnorr proof decides `authenticated`, a
+/// registration whose SLH-DSA proof fails keeps the validator without the key, and a key update
+/// that does not verify is skipped.
+fn apply_v4_registration_event(current: &mut Registration, event: StakeTableV4Events) {
+    match event {
+        StakeTableV4Events::ValidatorRegisteredV4(e) => {
+            let schnorr = e.authenticate_schnorr().ok();
+            current.slh_dsa_public_key = e.authenticate_slh_dsa().ok().and_then(slh_dsa_key);
+            current.authenticated = schnorr.is_some();
+            current.state_public_key = schnorr
+                .or_else(|| StateVerKey::try_from(EdOnBN254PointSol::from(e.schnorrVK)).ok());
+            current.commission = e.commission;
+            current.metadata_uri = Some(e.metadataUri);
+            current.x25519_public_key = parse_x25519_key(e.x25519Key.0);
+            current.p2p_addr = e.p2pAddr.parse().ok();
+        },
+        StakeTableV4Events::ConsensusKeysUpdatedV4(e) => {
+            if let Ok((schnorr, slh_dsa)) = e.authenticate() {
+                current.state_public_key = Some(schnorr);
+                current.slh_dsa_public_key = slh_dsa_key(slh_dsa);
+                current.authenticated = true;
+            }
+        },
+        StakeTableV4Events::SlhDsaKeyUpdated(e) => {
+            if let Ok(slh_dsa) = e.authenticate() {
+                current.slh_dsa_public_key = slh_dsa_key(slh_dsa);
+            }
+        },
+        _ => tracing::warn!("ignoring unexpected stake table event"),
+    }
+}
+
+fn slh_dsa_key(key: SlhDsaKeyBytes) -> Option<SlhDsaPubKey> {
+    SlhDsaPubKey::try_from(key.as_slice()).ok()
 }
 
 fn set_parsed_keys(current: &mut Registration, bls_vk: G2PointSol, schnorr_vk: EdOnBN254PointSol) {
@@ -722,6 +824,10 @@ fn display_validator(validator: &ValidatorEntry) {
     output_success(format!(
         "  State public key: {}",
         optional(&validator.state_public_key)
+    ));
+    output_success(format!(
+        "  SLH-DSA public key: {}",
+        optional(&validator.slh_dsa_public_key)
     ));
     output_success(format!(
         "  x25519 public key: {}",

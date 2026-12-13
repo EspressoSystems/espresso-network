@@ -14,7 +14,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
     sol_types::SolValue as _,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use espresso_contract_deployer::{
     Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, build_provider, build_signer,
     builder::DeployerArgsBuilder, network_config::light_client_genesis_from_stake_table,
@@ -29,7 +29,7 @@ use espresso_types::{
 use hotshot_contract_adapter::{
     sol_types::{
         EspToken::{self, EspTokenInstance},
-        LightClientV3Mock, StakeTableV3,
+        LightClientV3Mock, StakeTableV3, StakeTableV4,
     },
     stake_table::StakeTableContractVersion,
 };
@@ -117,14 +117,15 @@ where
         StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(&mut contracts).await?,
         StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(&mut contracts).await?,
         StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(&mut contracts).await?,
-        StakeTableContractVersion::V4 => {
-            anyhow::bail!("deploying StakeTableV4 is not supported yet")
-        },
+        StakeTableContractVersion::V4 => args.deploy_to_stake_table_v3(&mut contracts).await?,
     };
 
     let stake_table = contracts
         .address(Contract::StakeTableProxy)
         .ok_or_else(|| anyhow::anyhow!("StakeTableProxy not deployed"))?;
+    if matches!(stake_table_contract_version, StakeTableContractVersion::V4) {
+        upgrade_stake_table_to_v4(&provider, stake_table).await?;
+    }
     let token = contracts
         .address(Contract::EspTokenProxy)
         .ok_or_else(|| anyhow::anyhow!("EspTokenProxy not deployed"))?;
@@ -140,6 +141,31 @@ where
         stake_table,
         reward_claim,
     })
+}
+
+/// Upgrade a V3 stake table proxy to `StakeTableV4`.
+///
+/// The deployer has no V4 step yet, so the tests upgrade the proxy themselves.
+pub async fn upgrade_stake_table_to_v4(
+    provider: &impl Provider,
+    stake_table: Address,
+) -> Result<()> {
+    let v4 = StakeTableV4::deploy_builder(provider)
+        .deploy()
+        .await
+        .context("deploying StakeTableV4")?;
+    let init = StakeTableV4::new(Address::ZERO, provider)
+        .initializeV4()
+        .calldata()
+        .to_owned();
+    let receipt = StakeTableV4::new(stake_table, provider)
+        .upgradeToAndCall(v4, init)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+    anyhow::ensure!(receipt.status(), "upgrading the stake table to V4 failed");
+    Ok(())
 }
 
 pub async fn deploy_contracts_for_testing(
@@ -221,6 +247,13 @@ impl TestSystem {
             p2p_addr: "127.0.0.1:8080".parse().unwrap(),
             metadata_uri: None,
         }
+    }
+
+    /// Upgrade this system's stake table to V4, as a running network does.
+    pub async fn upgrade_to_v4(&mut self) -> Result<()> {
+        upgrade_stake_table_to_v4(&self.provider, self.stake_table).await?;
+        self.version = StakeTableContractVersion::V4;
+        Ok(())
     }
 
     pub async fn register_validator(&self) -> Result<()> {
