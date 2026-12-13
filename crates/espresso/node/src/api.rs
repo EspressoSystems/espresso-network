@@ -60,7 +60,10 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
-    traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
+    traits::{
+        election::{GenesisStakeTables, Membership, MembershipSnapshot},
+        signature_key::SchemeId,
+    },
     utils::epoch_from_block_number,
     vid::avidm::{AvidMScheme, init_avidm_param},
 };
@@ -1115,12 +1118,16 @@ impl NodeKeysDataSource for ApiState {
         let ctx = self.context().await;
         let config = ctx.validator_config()?;
         let consensus_key = config.public_key;
+        let own_keys = [
+            consensus_key,
+            crate::own_consensus_key(config, SchemeId::SlhDsa),
+        ];
         let eth_account = ctx
             .consensus()
             .membership_coordinator()
             .await
             .membership()
-            .latest_account(&consensus_key);
+            .latest_account_for(&own_keys);
         Some(NodePublicKeys {
             eth_account,
             consensus_key,
