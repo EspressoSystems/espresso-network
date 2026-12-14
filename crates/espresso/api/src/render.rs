@@ -17,8 +17,9 @@ use espresso_types::{
     },
     v0_6::AvidmGf2NsProof,
 };
-use hotshot_contract_adapter::sol_types::{
-    EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol,
+use hotshot_contract_adapter::{
+    sol_types::{EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol},
+    stake_table::SlhDsaKeyBytes,
 };
 use hotshot_query_service_types::{
     availability::{
@@ -43,6 +44,7 @@ use hotshot_types::{
         TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
     },
     simple_vote::{LockView, QuorumData2, Voteable},
+    slh_dsa::SlhDsaPubKey,
     traits::{EncodeBytes as _, signature_key::SignatureKey},
     vid::advz::{LargeRangeProofType, SmallRangeProofType},
 };
@@ -377,6 +379,7 @@ impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
                 .p2p_addr
                 .as_ref()
                 .map(|addr| addr.unbracketed_string()),
+            slh_dsa_key: registered.slh_dsa_key.map(Into::into),
         }
     }
 }
@@ -397,6 +400,16 @@ impl From<HashMap<PubKey, f64>> for proto::ParticipationResponse {
                     participation,
                 })
                 .collect(),
+        }
+    }
+}
+
+/// The key in the tagged form of [`SlhDsaPubKey`], which an SLH-DSA consensus key also takes, so
+/// a client can compare the two.
+impl From<SlhDsaKeyBytes> for proto::SlhDsaPublicKey {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        proto::SlhDsaPublicKey {
+            key: SlhDsaPubKey::from(key).to_string(),
         }
     }
 }
