@@ -309,16 +309,41 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
     /// table has fresh L1-derived info (e.g. during CLIQUENET cutover), so plain
     /// last-write-wins would clobber the live data.
     ///
-    /// A member that the table names by another key is also listed under the BLS key of its
-    /// validator record, with the same connect info. A node behind the switch to SLH-DSA keys
-    /// still names itself by that key, so its peers accept its messages and reply to it. The key
-    /// is not in the stake table and carries no stake.
-    ///
     /// Returns `None` if the stake table for `epoch` is unavailable
     /// (e.g. catchup is still in progress).
     pub fn epoch_peers(
         &self,
         epoch: EpochNumber,
+    ) -> Option<HashMap<TYPES::SignatureKey, Option<PeerConnectInfo>>> {
+        self.epoch_members_by(epoch, |_, key| Some(key))
+    }
+
+    /// The BLS entries of `epoch`: for each member of its stake table and DA committee that
+    /// they name by another key, the BLS key of its validator record, with its connect info
+    /// as in [`Self::epoch_peers`].
+    ///
+    /// A node behind the switch to SLH-DSA keys still names itself by its BLS key, so its
+    /// peers hear its requests and timeout votes under it, and reply to it. The key is not in
+    /// the stake table and carries no stake.
+    ///
+    /// Returns `None` if the stake table for `epoch` is unavailable.
+    pub fn epoch_bls_entries(
+        &self,
+        epoch: EpochNumber,
+    ) -> Option<HashMap<TYPES::SignatureKey, Option<PeerConnectInfo>>> {
+        self.epoch_members_by(epoch, |membership, key| {
+            membership
+                .registered_bls_key(&key)
+                .filter(|bls_key| *bls_key != key)
+        })
+    }
+
+    /// The members of `epoch`'s stake table and DA committee under the key `key_of` gives
+    /// for their table key, if any, with their connect info as in [`Self::epoch_peers`].
+    fn epoch_members_by(
+        &self,
+        epoch: EpochNumber,
+        key_of: impl Fn(&EpochMembership<TYPES>, TYPES::SignatureKey) -> Option<TYPES::SignatureKey>,
     ) -> Option<HashMap<TYPES::SignatureKey, Option<PeerConnectInfo>>> {
         let membership = self.stake_table_for_epoch(epoch).ok()?;
         let mut out: HashMap<TYPES::SignatureKey, Option<PeerConnectInfo>> = HashMap::new();
@@ -334,14 +359,9 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
                 },
             };
         for m in membership.stake_table().chain(membership.da_stake_table()) {
-            let key = m.stake_table_entry.public_key();
-            if let Some(bls_key) = membership
-                .registered_bls_key(&key)
-                .filter(|bls_key| *bls_key != key)
-            {
-                merge(bls_key, m.connect_info.clone());
+            if let Some(key) = key_of(&membership, m.stake_table_entry.public_key()) {
+                merge(key, m.connect_info.clone());
             }
-            merge(key, m.connect_info.clone());
         }
         Some(out)
     }
