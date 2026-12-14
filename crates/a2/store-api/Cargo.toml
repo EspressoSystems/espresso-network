@@ -19,6 +19,7 @@ membership     = { workspace = true }
 prost          = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
+tokio          = { workspace = true, features = ["rt", "sync"] }
 tonic          = { workspace = true }
 tonic-prost    = { workspace = true }
 tracing        = { workspace = true }

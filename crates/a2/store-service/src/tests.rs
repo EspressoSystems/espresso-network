@@ -202,6 +202,35 @@ async fn changes_come_at_once_and_after_writes() {
     timeout(wait, changes.next()).await.unwrap().unwrap();
 }
 
+/// Many writes while nobody reads the change stream come as one element, and leave the stream and
+/// the connection working: HTTP/2 closes a connection with many small unread frames.
+#[tokio::test]
+async fn unread_changes_come_as_one() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let mut changes = remote.changes().await.unwrap();
+    let wait = Duration::from_secs(10);
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+    for height in 0..500 {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        remote.save_block(&item, &Parts::default()).await.unwrap();
+    }
+    sleep(Duration::from_millis(200)).await;
+
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+    let more = timeout(Duration::from_millis(200), changes.next()).await;
+    assert!(
+        more.is_err(),
+        "the unread changes came as more than one element"
+    );
+    let newest = remote.bounds().await.unwrap().newest;
+    assert_eq!(newest, Some(BlockNumber::new(499)));
+    let mut item = genesis().await;
+    *item.proposal.block_header_mut().height_mut() = 500;
+    remote.save_block(&item, &Parts::default()).await.unwrap();
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+}
+
 /// Membership saved through the client reads back the same through both.
 #[tokio::test]
 async fn membership_reads_back_as_written() {

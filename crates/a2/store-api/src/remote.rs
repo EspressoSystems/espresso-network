@@ -2,6 +2,8 @@
 
 use std::{
     ops::{Range, RangeInclusive},
+    pin::Pin,
+    task::{self, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -15,7 +17,7 @@ use espresso_types::{
     v0_3::{EventKey, StakeTableEvent},
 };
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use hotshot_types::{
@@ -26,6 +28,7 @@ use hotshot_types::{
     traits::EncodeBytes,
 };
 use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
+use tokio::{sync::watch, task::JoinHandle};
 use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
@@ -85,16 +88,12 @@ impl RemoteStore {
 
 #[async_trait]
 impl Store for RemoteStore {
+    /// The stream reads the service's notifications as they come, and changes between two reads
+    /// of it come as one element; see [`Changes`].
     async fn changes(&self) -> anyhow::Result<BoxStream<'static, ()>> {
         let request = proto::ChangesRequest {};
         let responses = self.client().changes(request).await?.into_inner();
-        let changes = responses.scan((), |(), response| async move {
-            response
-                .inspect_err(|status| tracing::warn!("following the store's changes: {status}"))
-                .ok()
-                .map(drop)
-        });
-        Ok(changes.boxed())
+        Ok(Changes::new(responses).boxed())
     }
 
     async fn bounds(&self) -> anyhow::Result<Bounds> {
@@ -554,5 +553,57 @@ impl Store for RemoteStore {
             ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
         };
         Ok(self.client().lease(request).await?.into_inner().held)
+    }
+}
+
+/// The store's changes, read from the service's notifications as they come.
+///
+/// A reader takes the next element only once it has read what it follows, and all readers of a
+/// [`RemoteStore`] share its connection. Notifications left unread would pile up in it, and HTTP/2
+/// answers many small unread frames by closing the connection. So a task owned by the stream
+/// reads them at once, and the stream yields one element for all those since its last.
+///
+/// The stream ends when the task does: when the service ends its notifications, or they fail.
+/// Dropping the stream stops the task.
+struct Changes {
+    changes: BoxStream<'static, ()>,
+    task: JoinHandle<()>,
+}
+
+impl Changes {
+    fn new(mut responses: tonic::Streaming<proto::ChangesResponse>) -> Self {
+        let (changed, change) = watch::channel(());
+        let task = tokio::spawn(async move {
+            while let Some(response) = responses.next().await {
+                if let Err(status) = response {
+                    tracing::warn!("following the store's changes: {status}");
+                    return;
+                }
+                changed.send_replace(());
+            }
+        });
+        // A finished task drops the sender, which ends the stream, also when the task panicked.
+        let changes = stream::unfold(change, |mut change| async move {
+            change.changed().await.ok()?;
+            Some(((), change))
+        });
+        Self {
+            changes: changes.boxed(),
+            task,
+        }
+    }
+}
+
+impl Stream for Changes {
+    type Item = ();
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<()>> {
+        self.changes.poll_next_unpin(cx)
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
