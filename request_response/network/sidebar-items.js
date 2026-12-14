@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"trait":["Receiver","Sender"],"type":["Bytes"]};
+window.SIDEBAR_ITEMS = {"struct":["Received"],"trait":["Receiver","Sender"],"type":["Bytes"]};
