@@ -278,12 +278,14 @@ where
         return Ok(NodeContext::Follower(Box::new(ctx)));
     }
 
+    let keys: KeySet = opt.key_set.try_into()?;
+    keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION)?;
     let KeySet {
         staking,
         state,
         x25519,
         slh_dsa,
-    } = opt.key_set.try_into()?;
+    } = keys;
 
     let network_params = NetworkParams {
         cliquenet_bind_addr: opt.cliquenet_bind_address,

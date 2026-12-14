@@ -8,7 +8,7 @@ use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use espresso_keyset::{KeySet, KeySetOptions, slh_dsa_secret_required};
 use hotshot_types::{slh_dsa::SlhDsaPrivKey, traits::signature_key::PrivateSignatureKey};
 use tagged_base64::TaggedBase64;
-use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION, version};
+use versions::{SLH_DSA_VERSION, version};
 
 const PHRASE: &str = "test test test test test test test test test test test junk";
 const OTHER_PHRASE: &str =
@@ -181,24 +181,24 @@ fn key_file_with_a_bls_key_in_the_slh_dsa_entry_fails() {
 }
 
 #[test]
-fn key_file_without_slh_dsa_entry_loads_until_the_secret_is_required() {
+fn key_file_without_slh_dsa_entry_has_no_slh_dsa_secret() {
     let base = base_keys();
     let file = key_file(&base, None);
 
-    let result = KeySet::try_from(key_file_options(file.path().to_path_buf()));
+    let keys = KeySet::try_from(key_file_options(file.path().to_path_buf())).unwrap();
 
-    assert_loads_without_slh_dsa_secret_until_required(result);
+    assert!(keys.slh_dsa.is_none());
 }
 
 // e. No SLH-DSA key anywhere.
 
 #[test]
-fn explicit_keys_without_slh_dsa_key_load_until_the_secret_is_required() {
+fn explicit_keys_without_slh_dsa_key_have_no_slh_dsa_secret() {
     let base = base_keys();
 
-    let result = KeySet::try_from(explicit_options(&base));
+    let keys = KeySet::try_from(explicit_options(&base)).unwrap();
 
-    assert_loads_without_slh_dsa_secret_until_required(result);
+    assert!(keys.slh_dsa.is_none());
 }
 
 // f. When the SLH-DSA secret is required.
@@ -261,18 +261,53 @@ fn mnemonic_derivation_gives_pinned_slh_dsa_keys() {
     }
 }
 
-/// A key set without an SLH-DSA secret loads, holding none, while this binary cannot run the
-/// signing version; from the release that can, it fails. Either side of that release passes.
-fn assert_loads_without_slh_dsa_secret_until_required(result: anyhow::Result<KeySet>) {
-    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
-        let err = result.expect_err("a key set without an SLH-DSA secret loaded");
-        assert!(
-            err.to_string().contains("SLH-DSA"),
-            "unexpected error: {err:#}"
-        );
-    } else {
-        assert!(result.unwrap().slh_dsa.is_none());
+// h. The SLH-DSA check at node start-up.
+
+#[test]
+fn key_set_with_an_slh_dsa_secret_passes_the_start_up_check_at_every_version() {
+    let keys = KeySet::from_mnemonic(mnemonic(PHRASE), None).unwrap();
+
+    for max_supported in [version(0, 7), SLH_DSA_VERSION, version(0, 9)] {
+        keys.check_slh_dsa_secret(max_supported)
+            .unwrap_or_else(|err| panic!("check failed at {max_supported}: {err:#}"));
     }
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_passes_the_start_up_check_before_the_signing_version() {
+    let keys = KeySet::try_from(explicit_options(&base_keys())).unwrap();
+
+    keys.check_slh_dsa_secret(version(0, 7))
+        .unwrap_or_else(|err| panic!("check failed before the signing version: {err:#}"));
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_fails_the_start_up_check_at_the_signing_version() {
+    assert_start_up_check_fails_without_slh_dsa_secret(SLH_DSA_VERSION);
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_fails_the_start_up_check_after_the_signing_version() {
+    assert_start_up_check_fails_without_slh_dsa_secret(version(0, 9));
+}
+
+/// A key set of explicit staking and state keys only fails the start-up check at `max_supported`,
+/// with an error that names SLH-DSA.
+fn assert_start_up_check_fails_without_slh_dsa_secret(max_supported: versions::Version) {
+    let keys = KeySet::try_from(explicit_options(&base_keys())).unwrap();
+    assert!(
+        keys.slh_dsa.is_none(),
+        "the key set holds an SLH-DSA secret"
+    );
+
+    let err = keys
+        .check_slh_dsa_secret(max_supported)
+        .expect_err("a key set without an SLH-DSA secret passed the check");
+
+    assert!(
+        err.to_string().contains("SLH-DSA"),
+        "the error does not name SLH-DSA: {err:#}"
+    );
 }
 
 fn mnemonic(phrase: &str) -> Mnemonic<English> {
