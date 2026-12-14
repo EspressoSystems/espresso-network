@@ -66,12 +66,18 @@ use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
 use hotshot_types::{
     ValidatorConfig,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::ViewNumber,
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    traits::{node_implementation::NodeType, signature_key::SignatureKey, storage::Storage},
+    slh_dsa::SlhDsaPrivKey,
+    traits::{
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
+        storage::Storage,
+    },
     x25519,
 };
 use moka::future::Cache;
@@ -86,6 +92,10 @@ use vbs::version::StaticVersion;
 use crate::request_response::data_source::Storage as RequestResponseStorage;
 
 pub type SequencerApiVersion = StaticVersion<0, 1>;
+
+// The node signs and verifies with SLH-DSA from the signing version on. Without the `openssl`
+// feature of hotshot-types every SLH-DSA operation fails at run time (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 #[derive(Clone, Debug)]
 pub struct NetworkParams {
@@ -107,6 +117,8 @@ pub struct NetworkParams {
     pub cliquenet_advertise_addr: Option<NetAddr>,
     /// X25519 secret key.
     pub x25519_secret_key: x25519::SecretKey,
+    /// SLH-DSA secret key, the post-quantum consensus key, if one is configured.
+    pub private_slh_dsa_key: Option<SlhDsaPrivKey>,
 }
 
 pub struct L1Params {
@@ -297,6 +309,7 @@ where
 
     let validator_config = local_validator_config(
         network_params.private_staking_key,
+        network_params.private_slh_dsa_key,
         network_params.private_state_key,
         &network_params.x25519_secret_key,
         network_params.cliquenet_advertise_addr,
@@ -459,6 +472,7 @@ where
 /// [`orchestrator_registration`].
 fn local_validator_config(
     staking_key: BLSPrivKey,
+    slh_dsa_key: Option<SlhDsaPrivKey>,
     state_key: StateSignKey,
     x25519_key: &x25519::SecretKey,
     advertise_addr: Option<NetAddr>,
@@ -467,7 +481,7 @@ fn local_validator_config(
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
         public_key: PubKey::from(BLSPubKey::from(&staking_key)),
-        private_key: staking_key.into(),
+        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
@@ -475,6 +489,16 @@ fn local_validator_config(
         x25519_keypair: Some(x25519::Keypair::from(x25519_key)),
         p2p_addr: advertise_addr,
     }
+}
+
+/// The node's own key among the keys of `scheme`: its SLH-DSA key in an SLH-DSA stake table when it
+/// holds an SLH-DSA secret, and its BLS key otherwise.
+pub(crate) fn own_consensus_key(
+    validator_config: &ValidatorConfig<SeqTypes>,
+    scheme: SchemeId,
+) -> PubKey {
+    PubKey::from_private_for(&validator_config.private_key, scheme)
+        .unwrap_or(validator_config.public_key)
 }
 
 /// The config this node registers with the orchestrator. Its `public_config()` is also what
@@ -1854,6 +1878,7 @@ mod test {
 
         let with_addr = local_validator_config(
             keys.staking.clone(),
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -1868,7 +1893,7 @@ mod test {
         );
 
         let without_addr =
-            local_validator_config(keys.staking, keys.state, &keys.x25519, None, false);
+            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
         assert_eq!(
             without_addr
                 .x25519_keypair
@@ -1885,6 +1910,7 @@ mod test {
         let advertise: NetAddr = "node.example.com:9977".parse().unwrap();
         let config = local_validator_config(
             keys.staking.clone(),
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -1901,7 +1927,7 @@ mod test {
         );
 
         let unconfigured =
-            local_validator_config(keys.staking, keys.state, &keys.x25519, None, false);
+            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
         assert!(orchestrator_registration(&unconfigured).is_err());
     }
 
@@ -2092,5 +2118,115 @@ mod test {
             format!("{err:#}").contains("epoch_height"),
             "expected an epoch_height error, got: {err:#}"
         );
+    }
+
+    /// The node's SLH-DSA secret: carried by its validator config, and its key in a stake table of
+    /// SLH-DSA keys.
+    mod slh_dsa_key {
+        use hotshot_types::consensus_signature::ConsensusPrivKey;
+
+        use super::*;
+
+        #[test]
+        fn local_validator_config_holds_the_slh_dsa_secret() {
+            let keys = test_keys();
+            let secret = slh_dsa_secret();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                Some(secret.clone()),
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(config.private_key.slh_dsa(), Some(&secret));
+            assert_eq!(
+                PubKey::from_private_for(&config.private_key, SchemeId::SlhDsa),
+                Some(PubKey::SlhDsa(secret.public_key()))
+            );
+            assert_eq!(config.public_key, bls_key(&keys));
+        }
+
+        #[test]
+        fn local_validator_config_without_slh_dsa_secret_holds_none() {
+            let keys = test_keys();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert!(config.private_key.slh_dsa().is_none());
+            assert_eq!(config.public_key, bls_key(&keys));
+        }
+
+        #[test]
+        fn own_key_in_an_slh_dsa_table_is_the_slh_dsa_key_of_the_secret() {
+            let keys = test_keys();
+            let secret = slh_dsa_secret();
+            let config = config_with(&keys, Some(secret.clone()));
+
+            assert_eq!(
+                own_consensus_key(&config, SchemeId::SlhDsa),
+                PubKey::SlhDsa(secret.public_key())
+            );
+        }
+
+        #[test]
+        fn own_key_in_an_slh_dsa_table_without_secret_is_the_bls_key() {
+            let keys = test_keys();
+            let config = config_with(&keys, None);
+
+            assert_eq!(own_consensus_key(&config, SchemeId::SlhDsa), bls_key(&keys));
+        }
+
+        #[test]
+        fn own_key_in_a_bls_table_is_the_bls_key() {
+            let keys = test_keys();
+            let with_secret = config_with(&keys, Some(slh_dsa_secret()));
+            let without_secret = config_with(&keys, None);
+
+            assert_eq!(
+                own_consensus_key(&with_secret, SchemeId::Bls),
+                bls_key(&keys),
+                "with an SLH-DSA secret"
+            );
+            assert_eq!(
+                own_consensus_key(&without_secret, SchemeId::Bls),
+                bls_key(&keys),
+                "without an SLH-DSA secret"
+            );
+        }
+
+        /// The validator config of `keys`, whose private key holds `slh_dsa` beside the BLS
+        /// secret.
+        fn config_with(keys: &KeySet, slh_dsa: Option<SlhDsaPrivKey>) -> ValidatorConfig<SeqTypes> {
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+            ValidatorConfig {
+                private_key: ConsensusPrivKey::new(keys.staking.clone(), slh_dsa),
+                ..config
+            }
+        }
+
+        fn bls_key(keys: &KeySet) -> PubKey {
+            PubKey::Bls(BLSPubKey::from(&keys.staking))
+        }
+
+        fn slh_dsa_secret() -> SlhDsaPrivKey {
+            SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
     }
 }
