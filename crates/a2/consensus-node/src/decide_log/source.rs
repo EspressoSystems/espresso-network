@@ -10,7 +10,9 @@ use consensus_api::{
     proto::{Body, Decided as Entry, StakeTable, State},
 };
 use consensus_store::Store;
+use espresso_types::v0_3::EventKey;
 use hotshot_types::{data::EpochNumber, traits::node_implementation::NodeType};
+use membership::StakeEvents;
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -23,6 +25,10 @@ pub trait StakeTables: Send + Sync + 'static {
     /// The encoded stake table of `epoch` and what the node stores of the epoch's membership, if
     /// the node has built the table.
     async fn stake_table(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTable>>;
+
+    /// The first `limit` L1 stake-table events from `from` on that the node holds, and the L1
+    /// block up to which it holds every event.
+    async fn events(&self, from: EventKey, limit: usize) -> anyhow::Result<StakeEvents>;
 }
 
 /// The [`Source`] over a node's consensus store.
@@ -82,6 +88,10 @@ impl<T: NodeType, S: Store> Source for StoreSource<T, S> {
 
     async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>> {
         self.stake_tables.stake_table(EpochNumber::new(epoch)).await
+    }
+
+    async fn stake_events(&self, from: EventKey, limit: usize) -> anyhow::Result<StakeEvents> {
+        self.stake_tables.events(from, limit).await
     }
 
     async fn service_records(&self, epoch: u64) -> anyhow::Result<Vec<Bytes>> {

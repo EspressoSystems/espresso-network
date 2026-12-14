@@ -40,6 +40,7 @@ jf-advz                     = { workspace = true }
 membership                  = { workspace = true }
 object_store                = { workspace = true }
 serde                       = { workspace = true }
+serde_json                  = { workspace = true }
 sqlx                        = { workspace = true, optional = true }
 sqlx-refinery               = { workspace = true, optional = true }
 store-api                   = { workspace = true }

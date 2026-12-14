@@ -13,7 +13,7 @@ use consensus_api::{
     },
 };
 use consensus_store::Store;
-use espresso_types::SeqTypes;
+use espresso_types::{SeqTypes, v0_3::EventKey};
 use hotshot_new_protocol::{
     block::SubmitError,
     client::{ClientApi, QueryError},
@@ -23,7 +23,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     traits::election::{Membership as _, MembershipSnapshot as _},
 };
-use membership::{EpochMembership, MembershipStore};
+use membership::{EpochMembership, MembershipStore, StakeEvents};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -107,6 +107,10 @@ impl StakeTables for MembershipStakeTables {
             table: bincode::serialize(&table)?.into(),
             membership,
         }))
+    }
+
+    async fn events(&self, from: EventKey, limit: usize) -> anyhow::Result<StakeEvents> {
+        self.store.events(from, u64::MAX, limit).await
     }
 }
 
