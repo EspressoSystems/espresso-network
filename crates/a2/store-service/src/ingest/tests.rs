@@ -12,13 +12,15 @@ use consensus_api::{
     BODY_FORMAT, DecideLogServer,
     proto::{
         AckPayloadRequest, AckRequest, AckResponse, Body, Decided, PayloadChunk, PayloadHead,
-        PayloadOffer, Progress, ServiceRecords, StakeTable, Start, State, SubscribeRequest,
-        SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog, payload_offer,
-        subscribe_response::Event,
+        PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, State,
+        SubscribeRequest, SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
+        payload_offer, subscribe_response::Event,
     },
 };
 use espresso_types::{
-    ChainConfig, Leaf2, Payload, SeqTypes, v0_3::RewardAmount, v0_4::RewardAccountV2,
+    ChainConfig, Leaf2, Payload, SeqTypes,
+    v0_3::{EventKey, RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
 };
 use futures::{
     StreamExt, TryStreamExt,
@@ -200,6 +202,63 @@ async fn stores_the_state_stake_tables_and_records() {
     assert_eq!(stored, Some(state));
 }
 
+/// A subscription names the L1 block up to which the store holds every stake-table event, and
+/// the events sent are stored with their mark.
+#[tokio::test]
+async fn stores_the_stake_events_after_its_mark() {
+    let (log, entries, _offers) = FakeLog::new();
+    let held = vec![stake_event((1, 0))];
+    let store = memory_store(None);
+    store.save_events(2, held.clone()).await.unwrap();
+    let addr = serve(&log).await;
+    let ingesting = store.clone();
+    tokio::spawn(async move { super::run(addr, &ingesting).await });
+    let sent = vec![stake_event((3, 0)), stake_event((3, 1))];
+    let events = [
+        start(20, 0),
+        Event::StakeEvents(StakeEvents {
+            until: 4,
+            events: serde_json::to_vec(&sent).unwrap().into(),
+        }),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    eventually(async || store.events((0, 0), u64::MAX, 10).await.unwrap().until == Some(4)).await;
+    assert_eq!(log.events_until.lock().unwrap()[0], Some(2));
+    let stored = store.events((0, 0), u64::MAX, 10).await.unwrap().events;
+    assert_eq!(stored, [held, sent].concat());
+}
+
+/// Events that do not decode stop ingesting and leave the store's mark, as skipping them would
+/// claim events the store lacks.
+#[tokio::test]
+async fn unreadable_stake_events_stop_ingesting() {
+    let (log, entries, _offers) = FakeLog::new();
+    let events = [
+        start(20, 0),
+        Event::StakeEvents(StakeEvents {
+            until: 4,
+            events: Bytes::from_static(b"garbage"),
+        }),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    let store = memory_store(None);
+    let err = stopped(&log, &store).await;
+    assert!(err.is::<BadEntry>(), "{err:#}");
+    let held = store.events((0, 0), u64::MAX, 10).await.unwrap();
+    assert_eq!(held.until, None);
+}
+
+/// An L1 event at `key`.
+fn stake_event(key: EventKey) -> (EventKey, StakeTableEvent) {
+    let validator = alloy::primitives::Address::with_last_byte(key.1 as u8);
+    let exit = hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator };
+    (key, StakeTableEvent::Deregister(exit))
+}
+
 /// A block that differs from the one the store holds at its height stops ingesting, and the
 /// store keeps its block.
 #[tokio::test]
@@ -261,6 +320,7 @@ struct FakeLog {
     offers: Mutex<Option<UnboundedReceiver<payload_offer::Event>>>,
     acked: Mutex<Vec<(u64, u64)>>,
     acked_payloads: Mutex<Vec<(u64, Bytes)>>,
+    events_until: Mutex<Vec<Option<u64>>>,
 }
 
 impl FakeLog {
@@ -296,8 +356,10 @@ impl DecideLog for FakeLog {
 
     async fn subscribe(
         &self,
-        _: Request<SubscribeRequest>,
+        request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let events_until = request.into_inner().events_until;
+        self.events_until.lock().unwrap().push(events_until);
         let taken = self.entries.lock().unwrap().take();
         let events = match taken {
             Some(events) => events.boxed(),

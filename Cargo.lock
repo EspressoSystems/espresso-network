@@ -10172,6 +10172,7 @@ dependencies = [
  "membership",
  "object_store",
  "serde",
+ "serde_json",
  "sqlx",
  "sqlx-refinery",
  "store-api",
