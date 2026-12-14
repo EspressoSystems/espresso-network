@@ -313,23 +313,15 @@ impl Proof {
     /// Reads the key from a token's `sub` and the signature from its last segment, both in the
     /// scheme `algorithm` names.
     fn parse(algorithm: Algorithm, sub: &str, signature: &str) -> Result<Self, TokenParseError> {
-        let key =
-            TaggedBase64::parse(sub).map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?;
         match algorithm {
             Algorithm::BlsBn254 => {
-                let key = VerKey::try_from(key).map_err(|_| {
-                    TokenParseError::InvalidPayload("invalid BLS public key".into())
-                })?;
-                let signature =
-                    Signature::deserialize_compressed(&decode_signature(signature)?[..])
-                        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
+                let key = parse_bls_key(sub)?;
+                let signature = parse_bls_signature(&decode_signature(signature)?)?;
                 Ok(Self::Bls { key, signature })
             },
             Algorithm::SlhDsa => {
-                let key = SlhDsaPubKey::try_from(&key)
-                    .map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?;
-                let signature = SlhDsaSignature::try_from(decode_signature(signature)?)
-                    .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
+                let key = parse_slh_dsa_key(sub)?;
+                let signature = parse_slh_dsa_signature(&decode_signature(signature)?)?;
                 Ok(Self::SlhDsa { key, signature })
             },
         }
@@ -337,22 +329,14 @@ impl Proof {
 
     fn signature_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Bls { signature, .. } => {
-                let mut bytes = Vec::new();
-                signature
-                    .serialize_compressed(&mut bytes)
-                    .expect("signature serialization should not fail");
-                bytes
-            },
+            Self::Bls { signature, .. } => bls_signature_bytes(signature),
             Self::SlhDsa { signature, .. } => signature.as_bytes().to_vec(),
         }
     }
 
     fn verifies(&self, message: &[u8]) -> bool {
         match self {
-            Self::Bls { key, signature } => {
-                BLSOverBN254CurveSignatureScheme::verify(&(), key, message, signature).is_ok()
-            },
+            Self::Bls { key, signature } => bls_verifies(key, message, signature),
             Self::SlhDsa { key, signature } => key.verify(message, signature).is_ok(),
         }
     }
@@ -369,7 +353,7 @@ impl SigningKey<'_> {
     /// The public key in its tagged form, which is the token's `sub`.
     fn public_key(&self) -> String {
         match self {
-            Self::Bls(key) => TaggedBase64::from(&VerKey::from(*key)).to_string(),
+            Self::Bls(key) => bls_public_key(key),
             Self::SlhDsa(key) => key.public_key().to_string(),
         }
     }
@@ -378,12 +362,7 @@ impl SigningKey<'_> {
         match self {
             Self::Bls(key) => Ok(Proof::Bls {
                 key: VerKey::from(*key),
-                signature: BLSOverBN254CurveSignatureScheme::sign(
-                    &(),
-                    key,
-                    message,
-                    &mut rand::thread_rng(),
-                )?,
+                signature: bls_sign(key, message)?,
             }),
             Self::SlhDsa(key) => Ok(Proof::SlhDsa {
                 key: key.public_key(),
@@ -391,6 +370,53 @@ impl SigningKey<'_> {
             }),
         }
     }
+}
+
+fn bls_public_key(key: &SignKey) -> String {
+    TaggedBase64::from(&VerKey::from(key)).to_string()
+}
+
+fn bls_sign(key: &SignKey, message: &[u8]) -> anyhow::Result<Signature> {
+    Ok(BLSOverBN254CurveSignatureScheme::sign(
+        &(),
+        key,
+        message,
+        &mut rand::thread_rng(),
+    )?)
+}
+
+fn bls_verifies(key: &VerKey, message: &[u8], signature: &Signature) -> bool {
+    BLSOverBN254CurveSignatureScheme::verify(&(), key, message, signature).is_ok()
+}
+
+fn bls_signature_bytes(signature: &Signature) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    signature
+        .serialize_compressed(&mut bytes)
+        .expect("signature serialization should not fail");
+    bytes
+}
+
+fn parse_bls_key(tagged: &str) -> Result<VerKey, TokenParseError> {
+    TaggedBase64::parse(tagged)
+        .map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?
+        .try_into()
+        .map_err(|_| TokenParseError::InvalidPayload("invalid BLS public key".into()))
+}
+
+fn parse_bls_signature(bytes: &[u8]) -> Result<Signature, TokenParseError> {
+    Signature::deserialize_compressed(bytes)
+        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))
+}
+
+fn parse_slh_dsa_key(tagged: &str) -> Result<SlhDsaPubKey, TokenParseError> {
+    let tagged =
+        TaggedBase64::parse(tagged).map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?;
+    SlhDsaPubKey::try_from(&tagged).map_err(|e| TokenParseError::InvalidPayload(e.to_string()))
+}
+
+fn parse_slh_dsa_signature(bytes: &[u8]) -> Result<SlhDsaSignature, TokenParseError> {
+    SlhDsaSignature::try_from(bytes).map_err(|e| TokenParseError::InvalidSignature(e.to_string()))
 }
 
 fn decode_signature(segment: &str) -> Result<Vec<u8>, TokenParseError> {
