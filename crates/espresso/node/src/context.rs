@@ -196,7 +196,7 @@ where
                     .map(|cert| cert.data.old_version),
             ),
             &[
-                validator_config.public_key,
+                pub_key,
                 crate::own_consensus_key(&validator_config, SchemeId::SlhDsa),
             ],
             validator_config
