@@ -11,8 +11,11 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
   rejected at encode).
 - **Identity per request**: a JWT signed by a consensus key of the node, with that key as `sub`. Its `alg` is
   `BLS-BN254` under the BLS staking key, and the FIPS 205 name of the consensus parameter set (`SLH-DSA-SHA2-128f`)
-  under the SLH-DSA key. The node signs with its BLS key; the verifier accepts both. Optional `node_name` /
-  `company_name` claims. `service.instance.id = node_name` on log records.
+  under the SLH-DSA key. A token signed with both has `alg` `SLH-DSA-SHA2-128f+BLS-BN254`, the SLH-DSA key as `sub`, the
+  BLS key as `bls_key`, and both signatures of the same input in its last segment, the SLH-DSA one first. A verifier
+  that knows a node by either key can admit it, and reads from the verified token which keys signed. The node signs with
+  its BLS key; the verifier accepts all three. Optional `node_name` / `company_name` claims.
+  `service.instance.id = node_name` on log records.
 
 ## How we send it
 
