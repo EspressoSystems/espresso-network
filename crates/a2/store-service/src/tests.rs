@@ -28,7 +28,8 @@ use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
     BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    PayloadSource, PayloadStatus, RemoteStore, StateRow, Store, Totals, proto,
+    PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow, Store, StoredRewards, Totals,
+    proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
@@ -229,6 +230,37 @@ async fn unread_changes_come_as_one() {
     *item.proposal.block_header_mut().height_mut() = 500;
     remote.save_block(&item, &Parts::default()).await.unwrap();
     timeout(wait, changes.next()).await.unwrap().unwrap();
+}
+
+/// Pruning forgets the state after the heights it forgets, but keeps what the reward balances of
+/// the heights after are rebuilt from.
+#[tokio::test]
+async fn pruning_forgets_the_state_of_pruned_heights() {
+    let store = memory_store(None);
+    let row = StateRow {
+        frontier: None,
+        chain_config: ChainConfig::default(),
+    };
+    let rewards = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    for height in 0..5 {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        store.save_block(&item, &Parts::default()).await.unwrap();
+        let write = (height == 0).then(|| RewardWrite::All(rewards.clone()));
+        store
+            .save_state_row(BlockNumber::new(height), &row, write.as_ref())
+            .await
+            .unwrap();
+    }
+    store.prune(Duration::from_secs(60), 2).await.unwrap();
+    assert_eq!(store.bounds().await.unwrap().floor, BlockNumber::new(3));
+    assert_eq!(store.state_row(BlockNumber::new(2)).await.unwrap(), None);
+    assert_eq!(
+        store.state_row(BlockNumber::new(3)).await.unwrap(),
+        Some(row)
+    );
+    let kept = store.reward_balances(BlockNumber::new(4)).await.unwrap();
+    assert_eq!(kept.map(|kept| kept.balances), Some(rewards));
 }
 
 /// Membership saved through the client reads back the same through both.
@@ -492,19 +524,29 @@ async fn the_state_is_kept_through_the_service() {
     let row = StateRow {
         frontier: None,
         chain_config: ChainConfig::default(),
-        rewards_at: height,
     };
-    let rewards = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    let all = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    let changes = vec![(RewardAccountV2::default(), RewardAmount::from(4u64))];
     remote
-        .save_state_row(height, &row, Some(&rewards))
+        .save_state_row(height, &row, Some(&RewardWrite::All(all.clone())))
+        .await
+        .unwrap();
+    let next = BlockNumber::new(6);
+    remote
+        .save_state_row(next, &row, Some(&RewardWrite::Changes(changes.clone())))
         .await
         .unwrap();
     assert_eq!(remote.state_row(height).await.unwrap(), Some(row.clone()));
+    assert_eq!(remote.newest_state_row().await.unwrap(), Some((next, row)));
+    let stored = |balances, changes| Some(StoredRewards { balances, changes });
     assert_eq!(
-        remote.newest_state_row().await.unwrap(),
-        Some((height, row))
+        remote.reward_balances(height).await.unwrap(),
+        stored(all, 0)
     );
-    assert_eq!(remote.reward_balances(height).await.unwrap(), Some(rewards));
+    assert_eq!(
+        remote.reward_balances(next).await.unwrap(),
+        stored(changes, 1)
+    );
     let config = ChainConfig::default();
     assert_eq!(
         remote.chain_config(config.commit()).await.unwrap(),

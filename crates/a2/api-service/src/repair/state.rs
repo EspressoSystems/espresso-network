@@ -1,12 +1,19 @@
-//! Following the state after the store's newest heights, which catchup serves.
+//! Following the state after each of the store's heights, which catchup serves.
 //!
 //! Consensus sends the store the state after each block it decides: the frontier of the block
 //! tree, the chain config and the reward balances the block changed. The follower turns it into
-//! the state the store keeps for catchup. It applies the reward changes to the balances after
-//! the height before, and checks the frontier, the chain config and the balances against the
-//! height's header. A height without a sent state, or whose sent state does not check out, takes
-//! the state from a peer's catchup service instead, checked the same way. So does a store that
-//! keeps no state yet, unless it starts at genesis, whose state the genesis file gives.
+//! the state the store keeps for catchup, height by height. It applies the reward changes to the
+//! balances after the height before, and checks the frontier, the chain config and the balances
+//! against the height's header. A height without a sent state, or whose sent state does not check
+//! out, takes the state from a peer's catchup service instead, checked the same way.
+//!
+//! A store that keeps no state yet starts from genesis, whose state the genesis file gives, if it
+//! starts at genesis, and otherwise from a peer's state at its newest height. So does a follower
+//! whose next height the store has pruned, since the store prunes the state after a height with
+//! the height. The store has no state of the heights before, and serves none.
+//!
+//! The follower stores the reward balances a height changed, and every balance once the changes
+//! since it last did add up to as many balances as there are; see [`store_api::RewardWrite`].
 //!
 //! The fee balances do not change under the new protocol, so the store keeps one set. A header
 //! whose fee root is not that set's takes the fee balances from a peer.
@@ -38,7 +45,7 @@ use jf_merkle_tree_compat::{
     prelude::{MerkleNode, MerkleProof},
 };
 use store_api::{
-    BlockState, BlocksFrontier, FeeBalances, KEPT_STATES, RewardBalances, StateRow, Store,
+    BlockState, BlocksFrontier, FeeBalances, RewardBalances, RewardWrite, StateRow, Store,
 };
 use tagged_base64::TaggedBase64;
 use tokio::time::sleep;
@@ -60,6 +67,10 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// How long to wait after a height whose state no one had before trying it again.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// How many passes in a row may fail at one height before the follower skips it, about half a
+/// minute of [`RETRY_DELAY`]: well above how far the followers of peers trail the chain.
+const SKIP_AFTER_FAILURES: u32 = 6;
+
 /// The largest answer taken from a peer, above the reward tree of millions of accounts.
 const MAX_ANSWER_SIZE: usize = 256 << 20;
 
@@ -70,7 +81,7 @@ pub struct GenesisState {
     pub chain_config: ChainConfig,
 }
 
-/// Follows the state after the store's newest heights.
+/// Follows the state after each of the store's heights.
 pub struct StateFollower {
     store: Arc<dyn Store>,
     peers: Arc<Peers>,
@@ -81,14 +92,17 @@ pub struct StateFollower {
 
     /// The state after the newest height followed, to apply the next height's changes to.
     current: Option<Current>,
+
+    /// The height the latest passes failed at, and how many in a row did.
+    failed: Option<(u64, u32)>,
+
+    /// The next height to take the state after from a peer, skipping those before.
+    skip_to: Option<u64>,
 }
 
 /// The state after a height that the next height's changes apply to.
 struct Current {
     height: u64,
-
-    /// The height whose reward balances are those after `height`.
-    rewards_at: u64,
 
     /// The v2 reward balances after `height`, unless its header has a v1 reward root.
     rewards: Option<Rewards>,
@@ -100,6 +114,9 @@ struct Current {
 struct Rewards {
     balances: HashMap<RewardAccountV2, RewardAmount>,
     tree: RewardMerkleTreeV2,
+
+    /// How many changed balances the store keeps since its latest copy of every balance.
+    changes: u64,
 }
 
 /// The state after a height, checked against its header, ready to store.
@@ -119,8 +136,8 @@ enum Rewarded {
     /// The height's header has a v1 reward root, so there are no v2 balances.
     V1,
 
-    /// The height's changes were applied to the balances of [`Current`].
-    Applied,
+    /// The height's changes, which were applied to the balances of [`Current`].
+    Applied(RewardBalances),
 
     New(Rewards),
 }
@@ -138,6 +155,8 @@ impl StateFollower {
             genesis,
             holder,
             current: None,
+            failed: None,
+            skip_to: None,
         }
     }
 
@@ -197,17 +216,57 @@ impl StateFollower {
                 None => return Ok(()),
             },
         };
-        // Heights more than `KEPT_STATES` behind are forgotten as soon as they are stored.
-        if newest.saturating_sub(current.height) > KEPT_STATES {
-            self.jump(&mut current, newest).await?;
+        let floor = *self.store.bounds().await?.floor;
+        if current.height + 1 < floor {
+            // A prune came between reading the next height and storing the state after it.
+            self.skip_to = self.skip_to.max(Some(floor));
         }
+        if let Some(target) = self.skip_to.filter(|target| *target > current.height)
+            && (target > newest || !self.skip(&mut current, target).await?)
+        {
+            self.current = Some(current);
+            return Ok(());
+        }
+        self.skip_to = None;
         while current.height < newest && self.leased().await? {
-            if !self.advance(&mut current).await? {
-                break;
+            match self.advance(&mut current).await {
+                Ok(true) => self.failed = None,
+                Ok(false) => break,
+                Err(err) => return self.skip_if_stuck(current.height + 1, err),
             }
         }
         self.current = Some(current);
         Ok(())
+    }
+
+    /// Fails with `err`, the failure at `height`, unless the passes failed at it
+    /// [`SKIP_AFTER_FAILURES`] times in a row; then the next pass skips it.
+    fn skip_if_stuck(&mut self, height: u64, err: anyhow::Error) -> anyhow::Result<()> {
+        let failures = match self.failed {
+            Some((at, failures)) if at == height => failures + 1,
+            _ => 1,
+        };
+        if failures < SKIP_AFTER_FAILURES {
+            self.failed = Some((height, failures));
+            return Err(err);
+        }
+        tracing::warn!(height, "skipping the height: {err:#}");
+        self.failed = None;
+        self.skip_to = Some(height + 1);
+        Ok(())
+    }
+
+    /// Moves `current` to the state after `target` from a peer, stored, leaving the heights
+    /// between without state. Otherwise tries the height after `target` in the next pass, so a
+    /// pass fetches at most one state from peers, and returns false.
+    async fn skip(&mut self, current: &mut Current, target: u64) -> anyhow::Result<bool> {
+        let from = current.height + 1;
+        if self.jump(current, target).await? {
+            tracing::warn!(from, target, "skipped the heights before the target");
+            return Ok(true);
+        }
+        self.skip_to = Some(target + 1);
+        Ok(false)
     }
 
     async fn leased(&self) -> anyhow::Result<bool> {
@@ -221,12 +280,11 @@ impl StateFollower {
     /// The state to continue from: the newest the store keeps, else genesis if the store starts
     /// there, else a peer's at the newest height. `None` if no peer has it.
     async fn start(&self, newest: u64) -> anyhow::Result<Option<Current>> {
-        if let Some((height, row)) = self.store.newest_state_row().await? {
-            return self.resume(*height, row).await.map(Some);
+        if let Some((height, _)) = self.store.newest_state_row().await? {
+            return self.resume(*height).await.map(Some);
         }
         let mut current = Current {
             height: 0,
-            rewards_at: 0,
             rewards: None,
             fee_root: None,
         };
@@ -239,18 +297,20 @@ impl StateFollower {
         Ok(self.jump(&mut current, newest).await?.then_some(current))
     }
 
-    /// The state the store keeps after `height`, as stored in `row`.
-    async fn resume(&self, height: u64, row: StateRow) -> anyhow::Result<Current> {
+    /// The state the store keeps after `height`.
+    async fn resume(&self, height: u64) -> anyhow::Result<Current> {
         let header = self.header(height).await?;
         let rewards = match header.reward_merkle_tree_root() {
             Either::Left(_) => None,
             Either::Right(root) => {
-                let balances = self
+                let stored = self
                     .store
-                    .reward_balances(row.rewards_at)
+                    .reward_balances(BlockNumber::new(height))
                     .await?
-                    .with_context(|| format!("no reward balances at {}", row.rewards_at))?;
-                Some(rewards(balances, root)?)
+                    .with_context(|| format!("no reward balances after {height}"))?;
+                let mut rewards = rewards(stored.balances, root)?;
+                rewards.changes = stored.changes;
+                Some(rewards)
             },
         };
         let fee_root = match self.store.fee_balances().await? {
@@ -259,7 +319,6 @@ impl StateFollower {
         };
         Ok(Current {
             height,
-            rewards_at: *row.rewards_at,
             rewards,
             fee_root,
         })
@@ -268,6 +327,8 @@ impl StateFollower {
     /// Moves `current` to the state after `height` from a peer, stored. False if no peer has
     /// it.
     async fn jump(&self, current: &mut Current, height: u64) -> anyhow::Result<bool> {
+        // The balances of `current` may be those of a failed application, so all are stored.
+        current.rewards = None;
         let header = self.header(height).await?;
         let checked = match self.state_from_peers(&header, current.fee_root).await {
             Ok(checked) => checked,
@@ -292,7 +353,11 @@ impl StateFollower {
         let sent = self.store.state(BlockNumber::new(height)).await?;
         let applied = match sent {
             None => Err(anyhow::anyhow!("consensus sent no state")),
-            Some(sent) => apply(current, header, sent),
+            Some(sent) => apply(current, header, sent).inspect_err(|_| {
+                // The changes may be half applied, so the balances after the height before are
+                // no longer known, and those from a peer are stored whole.
+                current.rewards = None;
+            }),
         };
         let mut checked = match applied {
             Ok(checked) => checked,
@@ -316,7 +381,7 @@ impl StateFollower {
             fees.commitment() == header.fee_merkle_tree_root(),
             "the genesis fee balances are not the genesis header's"
         );
-        let row = check_row(header, None, self.genesis.chain_config, 0)?;
+        let row = check_row(header, None, self.genesis.chain_config)?;
         let rewards = match header.reward_merkle_tree_root() {
             Either::Left(_) => Rewarded::V1,
             Either::Right(root) => Rewarded::New(rewards(Vec::new(), root)?),
@@ -339,30 +404,52 @@ impl StateFollower {
             self.store.save_fee_balances(balances).await?;
             current.fee_root = Some(*root);
         }
-        let changed = match checked.rewards {
-            Rewarded::Unchanged => false,
+        let write = match checked.rewards {
+            Rewarded::Unchanged => None,
             Rewarded::V1 => {
                 current.rewards = None;
-                false
+                None
             },
-            Rewarded::Applied => true,
-            Rewarded::New(rewards) => {
+            Rewarded::Applied(changes) => {
+                let rewards = current
+                    .rewards
+                    .as_mut()
+                    .context("reward changes applied to no balances")?;
+                Some(rewards.write(changes))
+            },
+            Rewarded::New(mut rewards) => {
+                // Balances never go away, so those after the height before differ only in what
+                // this height changed.
+                let write = match current.rewards.take() {
+                    Some(before)
+                        if before
+                            .balances
+                            .keys()
+                            .all(|a| rewards.balances.contains_key(a)) =>
+                    {
+                        rewards.changes = before.changes;
+                        let changes = rewards
+                            .all()
+                            .into_iter()
+                            .filter(|(account, amount)| {
+                                before.balances.get(account) != Some(amount)
+                            })
+                            .collect();
+                        rewards.write(changes)
+                    },
+                    _ => RewardWrite::All(rewards.all()),
+                };
                 current.rewards = Some(rewards);
-                true
+                Some(write)
             },
-        };
-        let balances: Option<RewardBalances> = match (changed, &current.rewards) {
-            (true, Some(rewards)) => Some(rewards.balances.iter().map(|(a, b)| (*a, *b)).collect()),
-            _ => None,
         };
         self.store
             .save_chain_config(&checked.row.chain_config)
             .await?;
         self.store
-            .save_state_row(BlockNumber::new(height), &checked.row, balances.as_ref())
+            .save_state_row(BlockNumber::new(height), &checked.row, write.as_ref())
             .await?;
         current.height = height;
-        current.rewards_at = *checked.row.rewards_at;
         Ok(())
     }
 
@@ -435,7 +522,7 @@ impl StateFollower {
             false => Some(fee_balances_from(&mut client, header).await?),
         };
         Ok(Checked {
-            row: check_row(header, frontier, chain_config, height)?,
+            row: check_row(header, frontier, chain_config)?,
             rewards,
             fee_balances,
         })
@@ -470,18 +557,17 @@ impl StateFollower {
 /// The reward changes are applied to `current`'s balances in place, even if they do not check
 /// out, so on failure `current` is to be forgotten unless the state is taken from elsewhere.
 fn apply(current: &mut Current, header: &Header, sent: BlockState) -> anyhow::Result<Checked> {
-    let height = header.height();
-    let (rewards_at, rewards) = match header.reward_merkle_tree_root() {
-        Either::Left(_) => (height, Rewarded::V1),
+    let rewards = match header.reward_merkle_tree_root() {
+        Either::Left(_) => Rewarded::V1,
         Either::Right(root) => {
             let parent = current
                 .rewards
                 .as_mut()
                 .context("no v2 reward balances before the block")?;
             if sent.reward_changes.is_empty() && parent.tree.commitment() == root {
-                (current.rewards_at, Rewarded::Unchanged)
+                Rewarded::Unchanged
             } else {
-                for (account, amount) in sent.reward_changes {
+                for &(account, amount) in &sent.reward_changes {
                     parent.tree.update(account, amount)?;
                     parent.balances.insert(account, amount);
                 }
@@ -489,12 +575,12 @@ fn apply(current: &mut Current, header: &Header, sent: BlockState) -> anyhow::Re
                     parent.tree.commitment() == root,
                     "the reward changes do not make up the header's reward root"
                 );
-                (height, Rewarded::Applied)
+                Rewarded::Applied(sent.reward_changes)
             }
         },
     };
     Ok(Checked {
-        row: check_row(header, sent.frontier, sent.chain_config, rewards_at)?,
+        row: check_row(header, sent.frontier, sent.chain_config)?,
         rewards,
         fee_balances: None,
     })
@@ -505,7 +591,6 @@ fn check_row(
     header: &Header,
     frontier: Option<BlocksFrontier>,
     chain_config: ChainConfig,
-    rewards_at: u64,
 ) -> anyhow::Result<StateRow> {
     let mut tree = BlockMerkleTree::from_commitment(header.block_merkle_tree_root());
     match (tree.num_leaves().checked_sub(1), &frontier) {
@@ -525,7 +610,6 @@ fn check_row(
     Ok(StateRow {
         frontier,
         chain_config,
-        rewards_at: BlockNumber::new(rewards_at),
     })
 }
 
@@ -543,7 +627,30 @@ fn rewards(
     Ok(Rewards {
         balances: balances.into_iter().collect(),
         tree,
+        changes: 0,
     })
+}
+
+impl Rewards {
+    /// What to store of these balances, after `changes` from those of the height before: the
+    /// changes, or every balance once the changes since it was last stored add up to as many as
+    /// there are balances.
+    fn write(&mut self, changes: RewardBalances) -> RewardWrite {
+        self.changes += changes.len() as u64;
+        if self.changes < self.balances.len() as u64 {
+            RewardWrite::Changes(changes)
+        } else {
+            self.changes = 0;
+            RewardWrite::All(self.all())
+        }
+    }
+
+    /// Every balance, in account order.
+    fn all(&self) -> RewardBalances {
+        let mut all: RewardBalances = self.balances.iter().map(|(a, b)| (*a, *b)).collect();
+        all.sort_unstable_by_key(|(account, _)| *account);
+        all
+    }
 }
 
 fn fee_tree(balances: &FeeBalances) -> anyhow::Result<FeeMerkleTree> {

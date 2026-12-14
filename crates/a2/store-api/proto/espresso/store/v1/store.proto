@@ -82,13 +82,13 @@ service Store {
   // The service records of an epoch, or of the latest epoch with records.
   rpc GetServiceRecords(GetServiceRecordsRequest) returns (GetServiceRecordsResponse);
 
-  // The kept row of the state after a height.
+  // The row of the state after a height, if the store keeps it.
   rpc GetStateRow(GetStateRowRequest) returns (GetStateRowResponse);
 
   // The row of the newest height the store keeps the state after.
   rpc GetNewestStateRow(GetNewestStateRowRequest) returns (GetNewestStateRowResponse);
 
-  // The reward balances stored under a height.
+  // The reward balances after a height.
   rpc GetRewardBalances(GetRewardBalancesRequest) returns (GetRewardBalancesResponse);
 
   // The chain config with a commitment.
@@ -97,9 +97,8 @@ service Store {
   // The fee balances of the state.
   rpc GetFeeBalances(GetFeeBalancesRequest) returns (GetFeeBalancesResponse);
 
-  // Stores the row of the state after a height and its chain config, and reward balances under
-  // the height if given, in one commit. Forgets the rows no longer among the newest kept, and the
-  // reward balances no kept row refers to.
+  // Stores the row of the state after a height, its chain config, and the reward balances if the
+  // height changed them, in one commit. What is already stored for the height is kept.
   rpc SaveStateRow(SaveStateRowRequest) returns (SaveStateRowResponse);
 
   // Stores a chain config apart from the rows.
@@ -578,12 +577,12 @@ message GetNewestStateRowResponse {
 }
 
 message GetRewardBalancesRequest {
-  uint64 at = 1;
+  uint64 height = 1;
 }
 
 message GetRewardBalancesResponse {
-  // The balances, by account.
-  optional bytes balances = 1;
+  // The `StoredRewards`, unless the store keeps no copy of every balance at or before the height.
+  optional bytes rewards = 1;
 }
 
 message GetChainConfigRequest {
@@ -606,7 +605,7 @@ message SaveStateRowRequest {
   uint64 height = 1;
   // The `StateRow`.
   bytes row = 2;
-  // The reward balances to store under the height, by account.
+  // The `RewardWrite`, if the height changed the reward balances.
   optional bytes rewards = 3;
 }
 

@@ -1,13 +1,17 @@
--- The state after each of the newest heights, besides what its header commits to.
+-- The state after each height the store follows, besides what its header commits to.
 CREATE TABLE state_rows (
     height INTEGER PRIMARY KEY,
-    -- The height of the reward balances of the state.
-    rewards_at INTEGER NOT NULL,
     row BLOB NOT NULL
 );
 
--- Every reward balance of a state, at the heights where they changed.
-CREATE TABLE state_rewards (
+-- The reward balances a height changed.
+CREATE TABLE state_reward_changes (
+    height INTEGER PRIMARY KEY,
+    changes BLOB NOT NULL
+);
+
+-- Every reward balance after a height, at the heights a writer stored them all.
+CREATE TABLE state_reward_balances (
     height INTEGER PRIMARY KEY,
     balances BLOB NOT NULL
 );

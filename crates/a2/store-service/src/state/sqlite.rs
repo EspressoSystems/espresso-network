@@ -1,10 +1,10 @@
-//! The state after the newest heights in SQLite, for a deployment in one process.
+//! The state after the heights followed, in SQLite, for a deployment in one process.
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use sqlx::SqlitePool;
 
-use super::{Backend, RowWrite};
+use super::{Backend, RewardRow, RowWrite};
 
 /// The table in which refinery records the migrations applied.
 const MIGRATIONS_TABLE: &str = "state_migrations";
@@ -55,13 +55,35 @@ impl Backend for Sqlite {
         }
     }
 
-    async fn rewards(&self, at: u64) -> anyhow::Result<Option<Bytes>> {
-        let balances: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT balances FROM state_rewards WHERE height = $1")
-                .bind(key(at))
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(balances.map(Bytes::from))
+    async fn rewards(&self, height: u64) -> anyhow::Result<Option<(Bytes, Vec<Bytes>)>> {
+        // One statement, so that a prune does not come between the copy and the changes.
+        let rows: Vec<(bool, Vec<u8>)> = sqlx::query_as(
+            "WITH copy AS (
+                 SELECT height, balances FROM state_reward_balances
+                  WHERE height <= $1 ORDER BY height DESC LIMIT 1
+             )
+             SELECT * FROM (
+                 SELECT TRUE AS whole, height, balances AS value FROM copy
+                 UNION ALL
+                 SELECT FALSE, c.height, c.changes FROM state_reward_changes c, copy
+                  WHERE c.height > copy.height AND c.height <= $1
+             ) AS rewards
+             ORDER BY whole DESC, height",
+        )
+        .bind(key(height))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|(whole, _, value): (bool, i64, Vec<u8>)| (whole, value))
+        .collect();
+        let mut rows = rows.into_iter();
+        match rows.next() {
+            Some((true, all)) => Ok(Some((
+                Bytes::from(all),
+                rows.map(|(_, changes)| Bytes::from(changes)).collect(),
+            ))),
+            _ => Ok(None),
+        }
     }
 
     async fn chain_config(&self, commitment: &[u8]) -> anyhow::Result<Option<Bytes>> {
@@ -85,11 +107,9 @@ impl Backend for Sqlite {
         let height = i64::try_from(write.height)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO state_rows (height, rewards_at, row) VALUES ($1, $2, $3)
-             ON CONFLICT (height) DO NOTHING",
+            "INSERT INTO state_rows (height, row) VALUES ($1, $2) ON CONFLICT (height) DO NOTHING",
         )
         .bind(height)
-        .bind(i64::try_from(write.rewards_at)?)
         .bind(&write.row[..])
         .execute(&mut *tx)
         .await?;
@@ -102,26 +122,26 @@ impl Backend for Sqlite {
         .bind(&config[..])
         .execute(&mut *tx)
         .await?;
-        if let Some(rewards) = &write.rewards {
-            sqlx::query(
-                "INSERT INTO state_rewards (height, balances) VALUES ($1, $2)
+        let rewards = match &write.rewards {
+            None => None,
+            Some(RewardRow::Changes(changes)) => Some((
+                "INSERT INTO state_reward_changes (height, changes) VALUES ($1, $2)
                  ON CONFLICT (height) DO NOTHING",
-            )
-            .bind(height)
-            .bind(&rewards[..])
-            .execute(&mut *tx)
-            .await?;
+                changes,
+            )),
+            Some(RewardRow::All(balances)) => Some((
+                "INSERT INTO state_reward_balances (height, balances) VALUES ($1, $2)
+                 ON CONFLICT (height) DO NOTHING",
+                balances,
+            )),
+        };
+        if let Some((insert, value)) = rewards {
+            sqlx::query(insert)
+                .bind(height)
+                .bind(&value[..])
+                .execute(&mut *tx)
+                .await?;
         }
-        sqlx::query("DELETE FROM state_rows WHERE height < $1")
-            .bind(i64::try_from(write.keep_from)?)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "DELETE FROM state_rewards
-              WHERE height < (SELECT MIN(rewards_at) FROM state_rows)",
-        )
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -146,6 +166,32 @@ impl Backend for Sqlite {
         .bind(&balances[..])
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn prune_below(&self, height: u64) -> anyhow::Result<()> {
+        let height = key(height);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM state_rows WHERE height < $1")
+            .bind(height)
+            .execute(&mut *tx)
+            .await?;
+        let copy: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(height) FROM state_reward_balances WHERE height <= $1")
+                .bind(height)
+                .fetch_one(&mut *tx)
+                .await?;
+        if let Some(copy) = copy {
+            sqlx::query("DELETE FROM state_reward_balances WHERE height < $1")
+                .bind(copy)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM state_reward_changes WHERE height <= $1")
+                .bind(copy)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }
