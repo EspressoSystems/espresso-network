@@ -12,7 +12,7 @@ use hotshot_types::{
     x25519,
 };
 use tagged_base64::TaggedBase64;
-use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION, Version};
+use versions::{SLH_DSA_VERSION, Version};
 
 /// Keys can be specified in one of three ways:
 /// * A mnemonic phrase
@@ -121,6 +121,27 @@ pub fn slh_dsa_secret_required(max_supported: Version) -> bool {
 }
 
 impl KeySet {
+    /// Checks that a node built with `max_supported` as its highest protocol version may start
+    /// with this key set: without an SLH-DSA secret it warns, and from the release that supports
+    /// the signing version it fails.
+    pub fn check_slh_dsa_secret(&self, max_supported: Version) -> anyhow::Result<()> {
+        if self.slh_dsa.is_some() {
+            return Ok(());
+        }
+        if slh_dsa_secret_required(max_supported) {
+            bail!(
+                "no SLH-DSA key provided: set ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, add it to the \
+                 key file, or use a mnemonic"
+            );
+        }
+        tracing::warn!(
+            "No SLH-DSA key is configured. No action is needed yet: a later release, which runs \
+             protocol {SLH_DSA_VERSION}, will need one (ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, the \
+             key file entry, or a mnemonic)."
+        );
+        Ok(())
+    }
+
     /// Derive a keyset from a mnemonic, at `index` or 0.
     pub fn from_mnemonic(mnemonic: Mnemonic<English>, index: Option<u64>) -> anyhow::Result<Self> {
         Self::try_from(KeySetOptions {
@@ -167,7 +188,7 @@ impl TryFrom<KeySetOptions> for KeySet {
             let entropy = mnemonic.to_seed(None).context("invalid mnemonic")?;
             let index = opt.index.unwrap_or_default();
             if staking.is_none() {
-                let seed = blake3::derive_key("espresso staking key", &entropy);
+                let seed = blake3::derive_key("espresso staking key", &entropy[..]);
                 staking = Some(
                     BLSPubKey::generated_from_seed_indexed(seed, index)
                         .1
@@ -176,7 +197,7 @@ impl TryFrom<KeySetOptions> for KeySet {
                 );
             }
             if state.is_none() {
-                let seed = blake3::derive_key("espresso state key", &entropy);
+                let seed = blake3::derive_key("espresso state key", &entropy[..]);
                 state = Some(
                     StateKeyPair::generate_from_seed_indexed(seed, index)
                         .0
@@ -184,7 +205,7 @@ impl TryFrom<KeySetOptions> for KeySet {
                 );
             }
             if x25519.is_none() {
-                let seed = blake3::derive_key("espresso x25519 key", &entropy);
+                let seed = blake3::derive_key("espresso x25519 key", &entropy[..]);
                 x25519 = Some(
                     x25519::Keypair::generated_from_seed_indexed(seed, index)
                         .context("generating x25519 key from mnemonic")?
@@ -252,9 +273,6 @@ impl TryFrom<KeySetOptions> for KeySet {
                     .secret_key()
             },
         };
-        if slh_dsa.is_none() {
-            missing_slh_dsa_key()?;
-        }
 
         Ok(Self {
             staking,
@@ -296,23 +314,6 @@ fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
     Ok(SlhDsaPrivKey::try_from(&TaggedBase64::parse(raw)?)?)
 }
 
-/// Warns that no SLH-DSA key is configured, or fails once this binary supports the signing
-/// version.
-fn missing_slh_dsa_key() -> anyhow::Result<()> {
-    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
-        bail!(
-            "no SLH-DSA key provided: set ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, add it to the key \
-             file, or use a mnemonic"
-        );
-    }
-    tracing::warn!(
-        "No SLH-DSA key provided. Protocol {SLH_DSA_VERSION} signs with SLH-DSA, and a release \
-         that supports it will not start without one (via ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, the \
-         key file or a mnemonic)."
-    );
-    Ok(())
-}
-
 /// Look up a key file variable by new name, falling back to the deprecated
 /// `ESPRESSO_SEQUENCER_` prefix if the new name is not found.
 fn lookup_key_file_var<'a>(vars: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
@@ -330,8 +331,46 @@ mod tests {
 
     use super::*;
 
+    /// The keys of a fixed mnemonic, which every version of `coins_bip39` can read.
     fn generate_keys() -> KeySet {
-        KeySet::from_mnemonic(Mnemonic::new(&mut rand::rngs::OsRng), None).unwrap()
+        let phrase = "test test test test test test test test test test test junk";
+        KeySet::from_mnemonic(Mnemonic::new_from_phrase(phrase).unwrap(), None).unwrap()
+    }
+
+    /// The public staking, state and x25519 keys of `keys`.
+    fn public_keys(keys: &KeySet) -> [String; 3] {
+        [
+            BLSPubKey::from(&keys.staking).to_string(),
+            StateKeyPair::from_sign_key(keys.state.clone())
+                .ver_key()
+                .to_string(),
+            x25519::Keypair::from(&keys.x25519).public_key().to_string(),
+        ]
+    }
+
+    /// A mnemonic yields the same keys whatever version of `coins_bip39` reads it.
+    #[test]
+    fn keys_from_a_mnemonic_are_pinned() {
+        let phrase = "test test test test test test test test test test test junk";
+        for (index, expected) in [(
+                0,
+                [
+                    "BLS_VER_KEY~j5hdedRSwWoc21z7g4s6lWGQMmge0WDWadZDGi_E3R05_PN8RXfbA_pEPBAPLYNWhN9oIczsMCuYcTFT7F6ZAA34TOE8UM_vtHUAVOn-BFIf4b_1cNhO0lzn14IuAikuJ9-jCbpPTpmlniC5nGBzuDzUIeBbxzvPYfVW_0P-vKg9",
+                    "SCHNORR_VER_KEY~q9OHhk4fZHeTxCFz9JXPLeGQ1enoqOMvAfC-uFRulgnTldjZCMzdR70k7AaWJfZKtxKlaqCJ5cmb1YrtHNbwLms",
+                    "X25519_PK~as2lEzqi9IfpaZNDYw9HqMk9YeG97kWxemJ5WwqWx3oi",
+                ],
+            ), (
+                7,
+                [
+                    "BLS_VER_KEY~rFTffh4DDCn0NQCAIk0hQKbhf_al7412Dx7BkrVWUCogjDAEDCQt6Jhx4WKWYawegbbJERPPDpsZqciT_UHcDoj8s9bR7IJuLMM5hbFuKYAsUlwZOeGY_SIN19tbKWkIeB9Vb1b71_zxyDE7vGew7A5-qbiLCz5gkbXrZkdGUKV1",
+                    "SCHNORR_VER_KEY~kCT1CXu8xICPUSHbPjUWdth7qLlkUMlV26lKUrbszwdw6PL22hYSsegzR70A8NfYN-eyv7kiL_4ZAo48m2pTDuw",
+                    "X25519_PK~XfZTX9r12OUcrgP2rhlNkNtpRFfTr2tM2UFpABPuEheF",
+                ],
+            )] {
+            let mnemonic = Mnemonic::new_from_phrase(phrase).unwrap();
+            let keys = KeySet::from_mnemonic(mnemonic, Some(index)).unwrap();
+            assert_eq!(public_keys(&keys), expected.map(String::from), "index {index}");
+        }
     }
 
     fn staking_tb64(keys: &KeySet) -> TaggedBase64 {

@@ -1619,17 +1619,7 @@ where
         let keys = <Self as v1::StatusApi>::keys(self)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::NodeKeysResponse {
-            eth_account: keys.eth_account.map(|account| format!("{account:#x}")),
-            consensus_key: Some(proto::BlsPublicKey {
-                key: keys.consensus_key.to_string(),
-            }),
-            state_ver_key: Some(proto::SchnorrPublicKey {
-                key: keys.state_ver_key.to_string(),
-            }),
-            x25519_key: keys.x25519_key.as_ref().map(ToString::to_string),
-            p2p_addr: keys.p2p_addr.as_ref().map(ToString::to_string),
-        }))
+        Ok(tonic::Response::new(keys.into()))
     }
 }
 

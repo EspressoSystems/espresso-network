@@ -3,8 +3,8 @@ use std::sync::Arc;
 use async_broadcast::Sender;
 use hotshot_example_types::{
     block_types::{TestBlockHeader, TestBlockPayload, TestTransaction},
-    dual_key::{DualKeyMembership, dual_key_validator, switching_membership},
-    membership::{TestableMembership, fetcher::ExternalMessage},
+    dual_key::{dual_key_validator, switching_membership},
+    membership::fetcher::ExternalMessage,
     node_stake::TestNodeStakes,
     node_types::{TestTypes, TestTypesDualKey},
     state_types::{TestInstanceState, TestValidatedState},
@@ -27,7 +27,7 @@ use hotshot_types::{
 use crate::{
     client::{ClientLeafFetcherNetwork, CoordinatorClient},
     tests::common::utils::{
-        StakeTableSchedule, epoch_length_or_single_epoch, mock_membership_with_client,
+        StakeTableSchedule, membership_coordinator, mock_membership_with_client,
         mock_membership_with_client_and_schedule,
     },
 };
@@ -163,7 +163,16 @@ impl RunnerTypes for TestTypesDualKey {
             switch_epoch,
         );
         let fetcher_key = slh_dsa_key_of(&validators, &own_key);
-        dual_key_membership_coordinator(membership, setup.epoch_height, fetcher_key, storage)
+        let client = CoordinatorClient::<Self>::default();
+        let leaf_fetcher_network = Arc::new(ClientLeafFetcherNetwork::new(client.handle().clone()));
+        let (coordinator, storage, external_events_tx) = membership_coordinator(
+            membership,
+            setup.epoch_height,
+            leaf_fetcher_network,
+            fetcher_key,
+            storage,
+        );
+        (coordinator, storage, client, external_events_tx)
     }
 }
 
@@ -176,14 +185,22 @@ fn dual_key_test_validator(index: usize) -> ValidatorConfig<TestTypesDualKey> {
 
 /// `validator` with the x25519 key of its private key and the address of
 /// `connect_info`.
+///
+/// # Panics
+/// If that x25519 key is not the one in `connect_info`, the key the runner
+/// gave the node's network.
 fn with_connect_info(
     mut validator: ValidatorConfig<TestTypesDualKey>,
     connect_info: &PeerConnectInfo,
 ) -> ValidatorConfig<TestTypesDualKey> {
-    validator.x25519_keypair = Some(
-        Keypair::derive_from::<ConsensusPubKey>(&validator.private_key)
-            .expect("a test key derives an x25519 key"),
+    let keypair = Keypair::derive_from::<ConsensusPubKey>(&validator.private_key)
+        .expect("a test key derives an x25519 key");
+    assert_eq!(
+        keypair.public_key(),
+        connect_info.x25519_key,
+        "the membership's x25519 key differs from the network's"
     );
+    validator.x25519_keypair = Some(keypair);
     validator.p2p_addr = Some(connect_info.p2p_addr.clone());
     validator
 }
@@ -208,36 +225,4 @@ fn slh_dsa_key_of(
         .expect("a node's genesis key is a validator's BLS key");
     ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
         .expect("a dual-key validator holds an SLH-DSA secret")
-}
-
-/// `membership` with a leaf fetcher sending under `fetcher_key`, as a
-/// coordinator that computes DRB results instantly: the steps
-/// `mock_membership_core` takes for [`TestTypes`].
-fn dual_key_membership_coordinator(
-    membership: DualKeyMembership,
-    epoch_height: u64,
-    fetcher_key: ConsensusPubKey,
-    storage: TestStorage<TestTypesDualKey>,
-) -> NodeMembership<TestTypesDualKey> {
-    let client = CoordinatorClient::<TestTypesDualKey>::default();
-    let leaf_fetcher_network = Arc::new(ClientLeafFetcherNetwork::new(client.handle().clone()));
-    // Overflow is enabled so slow listeners don't stall the Coordinator.
-    let (mut external_events_tx, mut external_events_rx) =
-        async_broadcast::broadcast::<ExternalMessage>(1024);
-    external_events_tx.set_overflow(true);
-    external_events_rx.set_overflow(true);
-    membership.set_leaf_fetcher(
-        leaf_fetcher_network,
-        storage.clone(),
-        fetcher_key,
-        external_events_rx,
-    );
-
-    let coordinator = EpochMembershipCoordinator::new(
-        membership,
-        epoch_length_or_single_epoch(epoch_height),
-        &TestStorage::default(),
-    );
-    coordinator.set_drb_difficulty_selector(Arc::new(|_version| Box::pin(async { 0u64 })));
-    (coordinator, storage, client, external_events_tx)
 }
