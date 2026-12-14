@@ -6308,17 +6308,6 @@ mod fetch_v4_tests {
         );
     }
 
-    #[test]
-    fn test_filter_asks_for_the_v4_events() {
-        let filter = Fetcher::events_filter(Address::ZERO, 0, 1);
-        let signatures = &filter.topics[0];
-
-        assert!(signatures.contains(&ValidatorRegisteredV4::SIGNATURE_HASH));
-        assert!(signatures.contains(&SlhDsaKeyUpdated::SIGNATURE_HASH));
-        assert!(signatures.contains(&ConsensusKeysUpdatedV4::SIGNATURE_HASH));
-        assert_eq!(signatures.len(), 16);
-    }
-
     /// A store records the event set its scan covered, so the filter must not change without
     /// [`Fetcher::EVENT_SET_VERSION`]. To change the filter: raise the version, teach
     /// `rescan_skipped_events` which contract emits the new events, then update this list.
