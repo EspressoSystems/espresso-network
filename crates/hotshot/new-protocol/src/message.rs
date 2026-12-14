@@ -669,6 +669,7 @@ impl<T: NodeType> ProposalFetchRequest<T> {
     /// [`SignatureKey::placeholder_signature`]: a request from the network is
     /// checked with [`ProposalFetchRequest::validate_from`], which knows the
     /// keys of the request's transport source.
+    #[cfg(test)]
     pub fn validate_sender(&self, sender: &T::SignatureKey) -> bool {
         &self.payload.key == sender
             && self
