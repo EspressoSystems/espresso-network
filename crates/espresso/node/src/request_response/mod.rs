@@ -1,6 +1,5 @@
 use std::future::Future;
 
-use anyhow::anyhow;
 use data_source::DataSource;
 use derive_more::derive::Deref;
 use espresso_types::{PubKey, traits::SequencerPersistence};
@@ -11,10 +10,7 @@ use hotshot_types::{
 use network::Sender;
 use recipient_source::RecipientSource;
 use request::{Request, Response};
-use request_response::{
-    RequestError, RequestResponse, RequestResponseConfig, message::RequestMessage,
-    network::Received,
-};
+use request_response::{RequestError, RequestResponse, RequestResponseConfig, network::Received};
 use tokio::sync::mpsc::Receiver;
 
 pub mod catchup;
@@ -100,37 +96,24 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
         Fut: Future<Output = anyhow::Result<O>> + Send + Sync + 'static,
         O: Send + Sync + 'static + Clone,
     {
-        loop {
-            // Name each attempt by this node's key of the scheme its responders' stake table
-            // uses now, which is the key their peer maps hold for this node; a request that
-            // outlives the key switch then changes its name with it
-            let public_key = request_key(
-                &self.public_key,
+        // Name each attempt by this node's key of the scheme its responders' stake table uses
+        // now, which is the key their peer maps hold for this node; a request that outlives the
+        // key switch then changes its name with it
+        self.inner
+            .request_indefinitely(
+                || async {
+                    request_key(
+                        &self.public_key,
+                        &self.private_key,
+                        self.recipient_source.request_scheme().await,
+                    )
+                },
                 &self.private_key,
-                self.recipient_source.request_scheme().await,
-            );
-            let request_message =
-                RequestMessage::new_signed(&public_key, &self.private_key, &request).map_err(
-                    |e| {
-                        RequestError::InvalidRequest(anyhow!("failed to sign request message: {e}"))
-                    },
-                )?;
-
-            // Request from the inner protocol
-            match self
-                .inner
-                .request(
-                    request_message,
-                    self.config.incoming_request_ttl,
-                    response_validation_fn.clone(),
-                )
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(RequestError::Timeout) => continue,
-                Err(e) => return Err(e),
-            }
-        }
+                self.config.incoming_request_ttl,
+                request,
+                response_validation_fn,
+            )
+            .await
     }
 }
 
