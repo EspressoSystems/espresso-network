@@ -29,8 +29,13 @@
     - locks are ordered by epoch, then view
   - an epoch's last block without a `Certificate2` is committed by a re-vote (`ReVote`) at a later view; the next
     epoch's first block names the block's own `Certificate1`, persisted as `boundary_qc2` (migration `V1506`)
-- V0_8, `SLH_DSA_VERSION` (not supported yet, above `MAX_SUPPORTED_VERSION`): the signing version. An epoch whose active
-  set is selected at a root header of this version or later signs consensus messages with SLH-DSA, not BLS
+- V0_8, `SLH_DSA_VERSION` (not supported yet, above `MAX_SUPPORTED_VERSION`): the signing version
+  - a stake table selected at a root header of this version or later names its members by SLH-DSA key, not BLS key
+    (`consensus_scheme`); eligibility requires an SLH-DSA key (`AuthenticatedValidator::ensure_eligible`),
+    registered on `StakeTableV4`
+  - an epoch signs with the scheme of its stake table's keys (`EpochMembership::signature_scheme`), so the two epochs
+    after the upgrade still sign with BLS
+  - stored stake tables record their key form (`stake_scheme`, migration `V1603`)
 
 What a network runs: `base_version` and `upgrade_version` in `data/genesis/<network>.toml`. Live confirmation is
 `consensus_genesis{base_version,upgrade_version}` from `/v1/status/metrics`, see `doc/agents/live-chains.md`.
