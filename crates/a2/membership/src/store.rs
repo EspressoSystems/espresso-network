@@ -2,17 +2,17 @@
 //! and its progress, and the root header; and the L1 stake-table events.
 //!
 //! A consensus store keeps per-epoch data for the most recent [`RETAINED_EPOCHS`] epochs, so that
-//! a consensus node stays small; Postgres keeps every epoch, so that the API services hold the
-//! history. The events are kept in full, since a stake table is computed from all events before
-//! its epoch.
+//! a consensus node stays small; Postgres and SQLite keep the epochs until they are told to forget
+//! them. A stake table is computed from all events before its epoch, so the events are kept in
+//! full, unless a [`Checkpoint`] holds the state the earlier ones build.
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use espresso_types::{
-    Header, RegisteredValidatorMap, SeqTypes,
+    Header, RegisteredValidatorMap, SeqTypes, StakeTableState,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -58,6 +58,40 @@ pub struct StakeEvents {
 
     /// The page's events, none after `until`, in L1 order.
     pub events: Vec<(EventKey, StakeTableEvent)>,
+}
+
+/// The stake-table state that the events up to an L1 block build, from which the events after it
+/// continue.
+///
+/// A store that keeps only recent epochs keeps it in place of the events up to its block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Checkpoint {
+    /// The epoch whose stake table the state defines.
+    pub epoch: EpochNumber,
+
+    /// The L1 block up to which the state applies the events: the `l1_finalized` block of the root
+    /// of the epoch two before [`Self::epoch`].
+    pub l1_block: u64,
+
+    pub state: StakeTableState,
+}
+
+impl Checkpoint {
+    pub fn new(epoch: EpochNumber, l1_block: u64, state: StakeTableState) -> Self {
+        Self {
+            epoch,
+            l1_block,
+            state,
+        }
+    }
+}
+
+/// The checkpoint a store holds is not the one a replacement expected: another writer moved it.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored checkpoint is not the expected one, of epoch {expected:?}")]
+pub struct CheckpointMoved {
+    pub expected: Option<EpochNumber>,
 }
 
 /// Membership as a store keeps it: in a consensus store, in Postgres or in SQLite.
@@ -192,6 +226,8 @@ impl MembershipStore {
 
     /// The first `limit` events from `from` on, up to L1 block `to` included, that the store
     /// holds, in L1 order. The next page starts after the last event returned.
+    ///
+    /// A store with a [`Checkpoint`] holds no events up to its block.
     pub async fn events(
         &self,
         from: EventKey,
@@ -238,6 +274,49 @@ impl MembershipStore {
             .await
     }
 
+    /// The checkpoint the store holds, if any.
+    pub async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        let Some((epoch, value)) = self.backend.checkpoint().await? else {
+            return Ok(None);
+        };
+        let checkpoint: Checkpoint = unformatted(&value)
+            .and_then(|json| Ok(serde_json::from_slice(json)?))
+            .context("decoding the checkpoint")?;
+        ensure!(
+            checkpoint.epoch == epoch,
+            "the checkpoint of epoch {} is stored as of epoch {epoch}",
+            checkpoint.epoch
+        );
+        Ok(Some(checkpoint))
+    }
+
+    /// Replaces the checkpoint of epoch `expected`, or none, with `checkpoint`, and deletes the
+    /// events up to its block, in one commit.
+    ///
+    /// Fails with [`CheckpointMoved`] and changes nothing if the store holds another checkpoint
+    /// than `expected`, as when another writer moved it first.
+    pub async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()> {
+        let mut value = vec![FORMAT];
+        serde_json::to_writer(&mut value, checkpoint)?;
+        self.backend
+            .write(vec![Write::Checkpoint {
+                expected,
+                epoch: checkpoint.epoch,
+                l1_block: checkpoint.l1_block,
+                value: value.into(),
+            }])
+            .await
+    }
+
+    /// Forgets every part of the epochs before `epoch`.
+    pub async fn forget_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        self.backend.write(vec![Write::ForgetBefore(epoch)]).await
+    }
+
     /// The progress of the DRB computation of `epoch`.
     pub async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
         self.get_part(Part::DrbInput, EpochNumber::new(epoch)).await
@@ -248,9 +327,9 @@ impl MembershipStore {
         self.backend.write(vec![Write::DrbInput(input)]).await
     }
 
-    /// Forgets the events and every epoch's stake table, validators, DRB result and root, so that
-    /// the stake tables are derived again from L1. DRB progress is kept: it does not follow from
-    /// L1.
+    /// Forgets the events, the checkpoint and every epoch's stake table, validators, DRB result and
+    /// root, so that the stake tables are derived again from L1. DRB progress is kept: it does not
+    /// follow from L1.
     pub(crate) async fn clear_stake_tables(&self) -> anyhow::Result<()> {
         let mut writes = vec![Write::ClearEvents];
         writes
@@ -316,6 +395,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
         to: u64,
         limit: usize,
     ) -> anyhow::Result<(Option<u64>, Vec<(EventKey, Bytes)>)>;
+
+    /// The epoch of the stored checkpoint and its value.
+    async fn checkpoint(&self) -> anyhow::Result<Option<(EpochNumber, Bytes)>>;
 
     /// Applies `writes` in order, in one commit. The writes that depend on what is stored read it
     /// in the same commit, and no other write of this or another process comes in between.
@@ -401,7 +483,17 @@ pub(crate) enum Write {
         until: u64,
     },
 
-    /// Deletes the events, and the record of how far they go.
+    /// Stores the checkpoint `value` of `epoch` and deletes the events up to `l1_block`, if the
+    /// stored checkpoint is of epoch `expected`, or none is stored and `expected` is none; fails
+    /// with [`CheckpointMoved`] otherwise.
+    Checkpoint {
+        expected: Option<EpochNumber>,
+        epoch: EpochNumber,
+        l1_block: u64,
+        value: Bytes,
+    },
+
+    /// Deletes the events, the record of how far they go, and the checkpoint.
     ClearEvents,
 }
 
@@ -429,6 +521,17 @@ impl Write {
             hash.or(stored_hash),
             scheme,
         ))
+    }
+
+    /// Checks that the checkpoint of epoch `stored` is the one a [`Write::Checkpoint`] `expected`.
+    pub(crate) fn check_checkpoint(
+        expected: Option<EpochNumber>,
+        stored: Option<EpochNumber>,
+    ) -> Result<(), CheckpointMoved> {
+        match expected == stored {
+            true => Ok(()),
+            false => Err(CheckpointMoved { expected }),
+        }
     }
 
     /// The DRB progress to store over `stored`: an error if older progress of the same
@@ -461,6 +564,7 @@ fn unformatted(bytes: &[u8]) -> anyhow::Result<&[u8]> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use committable::Committable;
     use espresso_types::{
         StakeTableHash,
         traits::{EventsPersistenceRead, MembershipPersistence},
@@ -491,6 +595,8 @@ pub(crate) mod tests {
         numbers_past_the_stored_range_find_nothing(fresh().await).await;
         the_drb_result_is_the_stored_one(fresh().await).await;
         events_with_the_same_key_keep_the_last(fresh().await).await;
+        a_checkpoint_replaces_the_events_up_to_its_block(fresh().await).await;
+        a_moved_checkpoint_is_not_replaced(fresh().await).await;
     }
 
     /// Storing a stake table forgets the per-epoch data of epochs that fall out of what the store
@@ -876,6 +982,89 @@ pub(crate) mod tests {
         store.save_events(5, events).await.unwrap();
         let read = store.events((0, 0), 5, 10).await.unwrap();
         assert_eq!(read.events, vec![((3, 0), event(2))]);
+    }
+
+    /// A stored checkpoint reads back with the same commitment, the events up to its block are
+    /// deleted and later ones kept, and clearing the stake tables forgets it.
+    async fn a_checkpoint_replaces_the_events_up_to_its_block(store: MembershipStore) {
+        let events: Vec<_> = (1..=4)
+            .map(|block| deregister(block, block as u8))
+            .collect();
+        store.save_events(4, events.clone()).await.unwrap();
+        let checkpoint = checkpoint(7, 2);
+        store.save_checkpoint(None, &checkpoint).await.unwrap();
+
+        let stored = store.checkpoint().await.unwrap().unwrap();
+        assert_eq!(stored.state.commit(), checkpoint.state.commit());
+        assert_eq!(stored, checkpoint);
+        let read = store.events((0, 0), u64::MAX, 10).await.unwrap();
+        assert_eq!((read.until, read.events), (Some(4), events[2..].to_vec()));
+
+        store.clear_stake_tables().await.unwrap();
+        assert_eq!(store.checkpoint().await.unwrap(), None);
+    }
+
+    /// A checkpoint replaces only the one its writer expected, so that of writers that both move
+    /// it, the later one changes nothing.
+    async fn a_moved_checkpoint_is_not_replaced(store: MembershipStore) {
+        let events: Vec<_> = (1..=4)
+            .map(|block| deregister(block, block as u8))
+            .collect();
+        store.save_events(4, events.clone()).await.unwrap();
+        let first = checkpoint(7, 1);
+        store.save_checkpoint(None, &first).await.unwrap();
+
+        let err = store
+            .save_checkpoint(None, &checkpoint(8, 3))
+            .await
+            .unwrap_err();
+        assert!(err.is::<CheckpointMoved>(), "{err:#}");
+        let err = store
+            .save_checkpoint(Some(EpochNumber::new(6)), &checkpoint(8, 3))
+            .await
+            .unwrap_err();
+        assert!(err.is::<CheckpointMoved>(), "{err:#}");
+        assert_eq!(store.checkpoint().await.unwrap(), Some(first));
+        let read = store.events((0, 0), u64::MAX, 10).await.unwrap();
+        assert_eq!(read.events, events[1..].to_vec());
+
+        let second = checkpoint(8, 3);
+        store
+            .save_checkpoint(Some(EpochNumber::new(7)), &second)
+            .await
+            .unwrap();
+        assert_eq!(store.checkpoint().await.unwrap(), Some(second));
+    }
+
+    /// An event at L1 block `block` that deregisters the validator ending in `byte`.
+    fn deregister(block: u64, byte: u8) -> (EventKey, StakeTableEvent) {
+        let validator = alloy::primitives::Address::with_last_byte(byte);
+        let exit = hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator };
+        ((block, 0), StakeTableEvent::Deregister(exit))
+    }
+
+    /// A checkpoint of `epoch` at L1 block `l1_block`, of a state with validators, an exit and
+    /// used keys.
+    fn checkpoint(epoch: u64, l1_block: u64) -> Checkpoint {
+        use espresso_types::v0_3::RegisteredValidator;
+
+        let validators: RegisteredValidatorMap = (0..2)
+            .map(|_| {
+                let validator = RegisteredValidator::mock();
+                (validator.account, validator)
+            })
+            .collect();
+        let bls = validators
+            .values()
+            .filter_map(|v| v.stake_table_key)
+            .collect();
+        let schnorr = validators
+            .values()
+            .filter_map(|v| v.state_ver_key.clone())
+            .collect();
+        let exits = [alloy::primitives::Address::with_last_byte(9)].into();
+        let state = StakeTableState::new(validators, exits, bls, schnorr, Default::default());
+        Checkpoint::new(EpochNumber::new(epoch), l1_block, state)
     }
 
     /// The bytes the store keeps of each part and of an event.

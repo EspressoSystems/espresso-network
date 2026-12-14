@@ -152,25 +152,13 @@ impl EpochCommittee {
         let stake_table = validators
             .values()
             .map(|v| {
-                let key = v.consensus_key(scheme).ok_or(MissingConsensusKey {
+                let config = peer_config(v, scheme).ok_or(MissingConsensusKey {
                     account: v.account,
                     scheme,
                 })?;
+                let key = PubKey::public_key(&config.stake_table_entry);
                 address_mapping.insert(key, v.account);
-                Ok((
-                    key,
-                    PeerConfig {
-                        stake_table_entry: key.stake_table_entry(v.stake),
-                        state_ver_key: v.state_ver_key().clone(),
-                        connect_info: v.x25519_key.and_then(|p| {
-                            let a = v.p2p_addr.clone()?;
-                            Some(PeerConnectInfo {
-                                x25519_key: p,
-                                p2p_addr: a,
-                            })
-                        }),
-                    },
-                ))
+                Ok((key, config))
             })
             .collect::<Result<IndexMap<PubKey, PeerConfig<SeqTypes>>, _>>()?;
 
@@ -325,26 +313,9 @@ impl EpochCommittees {
             return Ok(None);
         }
 
-        let previous_reward_distributed = header
-            .total_reward_distributed()
-            .context("Invalid block header: missing total_reward_distributed field")?;
-
-        // Calculate total stake across all active validators
-        let total_stake: U256 = validators.values().map(|v| v.stake).sum();
         let initial_supply = self.fetcher.initial_supply_or_fetch().await?;
-        let total_supply = initial_supply
-            .checked_add(previous_reward_distributed.0)
-            .context("initial_supply + previous_reward_distributed overflow")?;
-
-        // Calculate average block time over the last epoch
-        let curr_ts = header.timestamp_millis_internal();
-        debug!(?epoch, "curr_ts={curr_ts:?}");
-
-        // If the node starts from epoch version V4, there is no preceding epoch root available.
-        // In this case, we assume a fixed average block time of 2000 milli seconds (2s)
-        // for the first epoch in which reward id distributed
-        let average_block_time_ms = if previous_epoch <= first_epoch + 1 {
-            ASSUMED_BLOCK_TIME_SECONDS as u64 * 1000 // 2 seconds in milliseconds
+        let preceding_ts = if previous_epoch <= first_epoch + 1 {
+            None
         } else {
             // We are calculating rewards for epoch `epoch`, so the current epoch should be `epoch - 2`.
             // We need to calculate the average block time for the current epoch, so we need to know
@@ -389,21 +360,17 @@ impl EpochCommittees {
                     }
                 },
             };
-
-            let time_diff = curr_ts.checked_sub(prev_ts).context(
-                "Current timestamp is earlier than previous. underflow in block time calculation",
-            )?;
-
-            time_diff
-                .checked_div(*epoch_height)
-                .context("Epoch height is zero. cannot compute average block time")?
+            Some(prev_ts)
         };
-        debug!(?epoch, %total_supply, %total_stake, %average_block_time_ms,
-                       "dynamic block reward parameters");
-
-        let block_reward =
-            compute_block_reward(epoch, total_supply, total_stake, average_block_time_ms)?;
-
+        let block_reward = dynamic_block_reward(
+            epoch,
+            header,
+            validators,
+            initial_supply,
+            preceding_ts,
+            EpochNumber::new(first_epoch),
+            *epoch_height,
+        )?;
         Ok(Some(block_reward))
     }
 
@@ -1063,6 +1030,71 @@ impl EpochCommittees {
 
         Some(generate_stake_cdf(leaders, drb))
     }
+}
+
+/// The stake table entry of `validator` under its key of `scheme`, as consensus orders its stake
+/// table by the active validators. None if the validator has no key of `scheme`.
+pub fn peer_config(
+    validator: &AuthenticatedValidator<BLSPubKey>,
+    scheme: SchemeId,
+) -> Option<PeerConfig<SeqTypes>> {
+    let key = validator.consensus_key(scheme)?;
+    Some(PeerConfig {
+        stake_table_entry: key.stake_table_entry(validator.stake),
+        state_ver_key: validator.state_ver_key().clone(),
+        connect_info: validator.x25519_key.and_then(|x25519_key| {
+            Some(PeerConnectInfo {
+                x25519_key,
+                p2p_addr: validator.p2p_addr.clone()?,
+            })
+        }),
+    })
+}
+
+/// The dynamic block reward of `epoch`, whose stake table the epoch root `root` defines, with
+/// `validators` the table's active validators and `initial_supply` the token's initial supply.
+///
+/// The reward follows from the share of the supply that is staked and from the average block
+/// time over the epoch of `root`. That time needs `preceding_ts`, the timestamp of the epoch root
+/// before `root`, except in the first two epochs from `first_epoch`, which assume a block time of
+/// [`ASSUMED_BLOCK_TIME_SECONDS`].
+pub fn dynamic_block_reward(
+    epoch: EpochNumber,
+    root: &Header,
+    validators: &AuthenticatedValidatorMap,
+    initial_supply: U256,
+    preceding_ts: Option<u64>,
+    first_epoch: EpochNumber,
+    epoch_height: u64,
+) -> anyhow::Result<RewardAmount> {
+    let previous_epoch = epoch_from_block_number(root.height(), epoch_height)
+        .checked_sub(1)
+        .context("underflow: cannot get previous epoch when current_epoch is 0")?;
+    let previous_reward_distributed = root
+        .total_reward_distributed()
+        .context("Invalid block header: missing total_reward_distributed field")?;
+    let total_stake: U256 = validators.values().map(|v| v.stake).sum();
+    let total_supply = initial_supply
+        .checked_add(previous_reward_distributed.0)
+        .context("initial_supply + previous_reward_distributed overflow")?;
+    let average_block_time_ms = if previous_epoch <= *first_epoch + 1 {
+        ASSUMED_BLOCK_TIME_SECONDS as u64 * 1000
+    } else {
+        let preceding_ts = preceding_ts
+            .with_context(|| format!("no preceding epoch root for the block reward of {epoch}"))?;
+        let time_diff = root
+            .timestamp_millis_internal()
+            .checked_sub(preceding_ts)
+            .context(
+                "Current timestamp is earlier than previous. underflow in block time calculation",
+            )?;
+        time_diff
+            .checked_div(epoch_height)
+            .context("Epoch height is zero. cannot compute average block time")?
+    };
+    debug!(?epoch, %total_supply, %total_stake, %average_block_time_ms,
+                   "dynamic block reward parameters");
+    compute_block_reward(epoch, total_supply, total_stake, average_block_time_ms)
 }
 
 /// returns the block reward for the given epoch.

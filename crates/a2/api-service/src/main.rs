@@ -59,11 +59,13 @@ async fn main() -> anyhow::Result<()> {
         .context("loading the genesis file")?;
     let config = genesis.unstaked_network_config()?;
     let epoch_height = config.config.epoch_height;
+    let first_epoch = *genesis.first_epoch()?;
     let repair = (!options.no_repair).then(|| {
         let repair = Repair {
             bootstrap: options.bootstrap,
             public_url: options.public_url,
             epoch_height,
+            first_epoch,
             genesis: GenesisState {
                 fee_balances: genesis.accounts.iter().map(|(a, b)| (*a, *b)).collect(),
                 chain_config: genesis.chain_config,

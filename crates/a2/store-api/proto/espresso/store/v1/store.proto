@@ -63,6 +63,9 @@ service Store {
   // The L1 stake-table events the store holds of a range of L1 blocks, a page at a time.
   rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
 
+  // The checkpoint the store holds in place of the L1 stake-table events up to its L1 block.
+  rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
+
   // The progress of the DRB computation of an epoch.
   rpc GetDrbInput(GetDrbInputRequest) returns (GetDrbInputResponse);
 
@@ -126,6 +129,16 @@ service Store {
 
   // Stores the progress of a DRB computation; an error if older than the progress stored.
   rpc SaveDrbInput(SaveDrbInputRequest) returns (SaveDrbInputResponse);
+
+  // Stores the stake table of an epoch.
+  rpc SaveStakeTable(SaveStakeTableRequest) returns (SaveStakeTableResponse);
+
+  // Replaces the checkpoint the caller expects with another, and deletes the events up to its L1
+  // block, in one commit. ABORTED, changing nothing, if the store holds another checkpoint.
+  rpc SaveCheckpoint(SaveCheckpointRequest) returns (SaveCheckpointResponse);
+
+  // Forgets the stake tables and the membership of the epochs before an epoch.
+  rpc ForgetEpochsBefore(ForgetEpochsBeforeRequest) returns (ForgetEpochsBeforeResponse);
 
   // Forgets the events and every epoch's stake table, validators, DRB result and root. Not served
   // yet.
@@ -351,6 +364,13 @@ message GetEventsResponse {
   bytes events = 1;
 }
 
+message GetCheckpointRequest {}
+
+message GetCheckpointResponse {
+  // A JSON-encoded `Checkpoint` of the `membership` crate.
+  optional bytes checkpoint = 1;
+}
+
 message GetDrbInputRequest {
   uint64 epoch = 1;
 }
@@ -493,6 +513,31 @@ message SaveEventsRequest {
 }
 
 message SaveEventsResponse {}
+
+message SaveStakeTableRequest {
+  uint64 epoch = 1;
+
+  // The stake table's entries, encoded as `GetStakeTableResponse.table`.
+  bytes table = 2;
+}
+
+message SaveStakeTableResponse {}
+
+message SaveCheckpointRequest {
+  // The epoch of the checkpoint the caller expects the store to hold; none if none.
+  optional uint64 expected = 1;
+
+  // A JSON-encoded `Checkpoint` of the `membership` crate.
+  bytes checkpoint = 2;
+}
+
+message SaveCheckpointResponse {}
+
+message ForgetEpochsBeforeRequest {
+  uint64 epoch = 1;
+}
+
+message ForgetEpochsBeforeResponse {}
 
 message SaveDrbInputRequest {
   bytes input = 1;
