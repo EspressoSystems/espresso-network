@@ -6,9 +6,15 @@
 //! from an outage) names its messages by its BLS key. So a node past the switch
 //! also lists each member under the BLS key of its validator record, on the
 //! x25519 key and address of the member's SLH-DSA key. Then it accepts the
-//! messages of a node behind the switch, and it can reply to them.
+//! timeout votes and the requests of a node behind the switch, and it can reply
+//! to them.
+//!
+//! That BLS key is no consensus key. A node past the switch rejects every other
+//! consensus message and every block message named by it, and a timeout vote
+//! signed by it carries no stake.
 
 use std::{
+    any::type_name,
     collections::HashSet,
     marker::PhantomData,
     net::Ipv4Addr,
@@ -16,61 +22,104 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy::primitives::U256;
 use committable::{Commitment, Committable};
 use hotshot_example_types::{
-    membership::fetcher::ExternalMessage, node_types::TestTypesDualKey, storage_types::TestStorage,
+    block_types::{TestBlockHeader, TestMetadata, TestTransaction},
+    membership::fetcher::ExternalMessage,
+    node_types::TestTypesDualKey,
+    storage_types::TestStorage,
 };
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
     consensus_pub_key::ConsensusPubKey,
-    consensus_signature::ConsensusPrivKey,
-    data::{EpochNumber, ViewNumber},
+    consensus_signature::{ConsensusPrivKey, ConsensusSignature},
+    data::{
+        EpochNumber, UpgradeProposal2, VidCommitment, VidDisperseShare2, ViewNumber,
+        vid_disperse::AvidmGf2DisperseShareFragment,
+    },
     drb::INITIAL_DRB_RESULT,
     epoch_membership::EpochMembershipCoordinator,
-    message::{EXTERNAL_MESSAGE_VERSION, MessageKind},
+    message::{EXTERNAL_MESSAGE_VERSION, MessageKind, Proposal as SignedProposal, UpgradeLock},
     request_response::ProposalRequestPayload,
-    simple_vote::QuorumData2,
-    traits::signature_key::{SchemeId, SignatureKey},
+    signature_key::BLSPubKey,
+    signer::Signer,
+    simple_certificate::{
+        OneHonestThreshold, SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3,
+    },
+    simple_vote::{
+        QuorumData2, SimpleVote, TimeoutData2, TimeoutData3, TimeoutVote2, UpgradeProposalData2,
+        VersionedVoteData, Vote2Data, Voteable,
+    },
+    traits::{
+        election::Membership,
+        signature_key::{SchemeId, SignatureKey},
+    },
+    utils::BuilderCommitment,
     x25519::Keypair,
 };
 use tokio::time::timeout;
+use vbs::version::Version;
 
 use super::common::{
     runner::{DropInbound, NetworkRunner, NodeAction, NodeChange},
     runner_types::{MembershipSetup, RunnerTypes},
+    utils::{TestData, vid_fragments},
     views,
 };
 use crate::{
     client::CoordinatorClient,
-    helpers::test_upgrade_lock,
+    helpers::{test_timeout_epoch_lock, test_upgrade_lock},
     message::{
-        Certificate1, ConsensusMessage, Message, MessageType, ProposalFetchMessage,
-        ProposalFetchRequest, Unchecked, Validated,
+        BlockMessage, Certificate1, Certificate2, ConsensusMessage, DedupManifest,
+        EpochChangeMessage, Message, MessageType, Proposal, ProposalFetchMessage,
+        ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutBallot,
+        TimeoutVoteMessage, TimeoutVoteMessage3, TransactionMessage, Unchecked, Validated, Vote1,
+        fetch::{Request, Response},
+        payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
     },
-    network::Cliquenet,
+    network::{Cliquenet, Inbound, NetworkError},
+    vote::{Ballot, SimpleTally, Tally, TimeoutTally, VoteCollector},
 };
 
 const NUM_NODES: usize = 5;
 /// Above 5, because an epoch's root is 5 blocks before its boundary.
 const EPOCH_HEIGHT: u64 = 10;
+/// The last epoch whose stake table names validators by their BLS keys.
+const LAST_BLS_EPOCH: EpochNumber = EpochNumber::new(2);
 /// Epochs 1 and 2 are BLS; from epoch 3 on, stake tables name validators by
 /// their SLH-DSA keys.
 const SWITCH_EPOCH: EpochNumber = EpochNumber::new(3);
 /// An epoch past the switch: its peer window, epochs 3 to 5, holds only
 /// stake tables named by SLH-DSA keys.
 const PAST_SWITCH_EPOCH: EpochNumber = EpochNumber::new(4);
-/// The last epoch [`PastSwitch`] holds a stake table for.
-const LAST_EPOCH: EpochNumber = EpochNumber::new(5);
+/// In a membership with a leaver, the first epoch whose committees leave it
+/// out.
+const LEAVE_EPOCH: EpochNumber = EpochNumber::new(5);
+/// The last epoch [`memberships`] holds a stake table for: the window of the
+/// epoch after [`LEAVE_EPOCH`] ends there.
+const LAST_EPOCH: EpochNumber = EpochNumber::new(7);
 /// The node past the switch.
 const OBSERVER: usize = 0;
 /// A member of every epoch, whose network runs as a node behind the switch.
 const MEMBER: usize = 1;
+/// Another member of every epoch.
+const OTHER_MEMBER: usize = 2;
 /// A view in [`PAST_SWITCH_EPOCH`].
 const VIEW: ViewNumber = ViewNumber::new(41);
+/// The view of a member's first marker, above the view of every other
+/// message a test sends.
+const MARKER_VIEW: ViewNumber = ViewNumber::new(1000);
 /// How long a test waits for a message to arrive.
 const ARRIVAL: Duration = Duration::from_secs(10);
+/// How long a test waits for a message that must not arrive.
+const STRAY: Duration = Duration::from_millis(250);
+/// How long a test waits to see that votes form no certificate.
+const NO_CERTIFICATE: Duration = Duration::from_millis(500);
+/// How long a test waits for votes to form a certificate.
+const CERTIFICATE: Duration = Duration::from_secs(10);
 /// Networks handshake only with networks of the same name.
 const NETWORK_NAME: &str = "test-peer-map-bls-entry";
 
@@ -114,39 +163,175 @@ async fn peer_map_of_an_slh_dsa_epoch_lists_each_member_under_its_bls_key() {
     }
 }
 
+/// A member that leaves after the switch leaves the peer map under both its
+/// keys once no stake table of the window names it. Its x25519 party goes with
+/// them, so nothing it sends arrives any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn member_that_leaves_after_the_switch_leaves_the_peer_map_under_both_keys() {
+    let mut past = PastSwitch::with_leaver(MEMBER, LEAVE_EPOCH).await;
+    let member_keys = past.nodes[MEMBER].keys();
+    let observer_key = past.nodes[OBSERVER].slh_dsa_key;
+    let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
+    let mut other_net = MemberNet::start(&past.nodes[OTHER_MEMBER], &past.nodes[OBSERVER]).await;
+    let before_leaving = high_qc(past.nodes[MEMBER].slh_dsa_key, VIEW);
+    let delivery = past.deliver(&mut member_net, &before_leaving).await;
+    assert!(
+        matches!(delivery, Delivery::Accepted(_)),
+        "setup: the observer receives from member {MEMBER} before it leaves: {}",
+        delivery.describe()
+    );
+
+    past.apply_epoch(LEAVE_EPOCH);
+    let peer_keys = past.network.sender().peer_keys();
+    assert!(
+        member_keys.iter().all(|key| peer_keys.contains(key)),
+        "setup: epoch {} names member {MEMBER}, so the peer map of epoch {LEAVE_EPOCH} keeps both \
+         its keys; peer keys: {peer_keys:?}",
+        LEAVE_EPOCH - 1
+    );
+    let left = LEAVE_EPOCH + 1;
+    past.apply_epoch(left);
+    let peer_keys = past.network.sender().peer_keys();
+    for key in member_keys {
+        assert!(
+            !peer_keys.contains(&key),
+            "no stake table of the window of epoch {left} names member {MEMBER}, but its peer map \
+             still lists the member under its {:?} key; peer keys: {peer_keys:?}",
+            key.scheme()
+        );
+    }
+
+    member_net.send(
+        &observer_key,
+        &high_qc(past.nodes[MEMBER].slh_dsa_key, VIEW + 1),
+    );
+    let marker = other_net.send_marker(&observer_key);
+    let before_marker = past.results_until(&marker).await;
+    assert!(
+        before_marker.is_empty(),
+        "the observer still receives from member {MEMBER}'s x25519 party after it left: \
+         {before_marker:?}"
+    );
+    let stray = timeout(STRAY, past.network.receive()).await;
+    assert!(
+        stray.is_err(),
+        "the observer still receives from member {MEMBER}'s x25519 party after it left: {stray:?}"
+    );
+}
+
+// The windows that cross the switch.
+
+/// In the windows of epochs 2 and 3, a member's BLS key is its key in the
+/// stake table of epoch 2, so it is a full peer, as before the switch. The
+/// observer accepts a message of every kind named by it from the member's
+/// source.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_key_is_a_full_peer_in_the_windows_across_the_switch() {
+    for epoch in [LAST_BLS_EPOCH, SWITCH_EPOCH] {
+        let mut past = PastSwitch::at(epoch).await;
+        let bls_key = past.nodes[MEMBER].bls_key;
+        let stake_table = past
+            .membership
+            .stake_table_for_epoch(LAST_BLS_EPOCH)
+            .expect("setup: the stake table of the epoch is registered");
+        assert!(
+            stake_table.has_stake(&bls_key),
+            "setup: member {MEMBER} has stake under its BLS key in epoch {LAST_BLS_EPOCH}"
+        );
+        let peer_keys = past.network.sender().peer_keys();
+        assert!(
+            peer_keys.contains(&bls_key),
+            "the peer map of epoch {epoch} does not list member {MEMBER} under its BLS key; peer \
+             keys: {peer_keys:?}"
+        );
+        let kinds = Kinds::new(&past.nodes[MEMBER], &past.membership).await;
+        let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
+
+        let deliveries = past
+            .bls_named_deliveries(&mut member_net, |named| kinds.all(named))
+            .await;
+        let not_accepted = not_accepted(&deliveries);
+        assert!(
+            not_accepted.is_empty(),
+            "in the window of epoch {epoch}, the observer does not accept these messages named by \
+             member {MEMBER}'s BLS key from its source: {not_accepted:#?}"
+        );
+    }
+}
+
 // Messages from a node behind the switch.
 
-/// A consensus message that names a member's BLS key, from that member's
-/// transport source, is accepted after the switch. A node behind the switch
-/// names its timeout votes so.
+/// After the switch, a member's BLS key is no consensus key. The observer
+/// rejects every consensus message but a timeout vote named by it, even from
+/// the member's own source.
 #[tokio::test(flavor = "multi_thread")]
-async fn bls_named_consensus_message_from_a_members_source_is_accepted_after_the_switch() {
+async fn bls_named_consensus_messages_but_timeout_votes_are_rejected_after_the_switch() {
     let mut past = PastSwitch::new().await;
-    let observer = &past.nodes[OBSERVER];
-    let member = &past.nodes[MEMBER];
-    let member_net = member.start_behind_the_switch(observer).await;
-    let message = high_qc(member.bls_key, VIEW);
+    let kinds = Kinds::new(&past.nodes[MEMBER], &past.membership).await;
+    let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
 
-    member_net
-        .sender()
-        .unicast(VIEW, &observer.slh_dsa_key, &message)
-        .expect("the network should take the message");
-    let inbound = timeout(ARRIVAL, past.network.receive())
-        .await
-        .expect("no message arrived from the member")
-        .unwrap_or_else(|err| {
-            panic!(
-                "the consensus message named by member {MEMBER}'s BLS key, from its source, is \
-                 rejected: {err}"
-            )
-        });
-
-    assert_eq!(inbound.message, message.into_unchecked());
+    let deliveries = past
+        .bls_named_deliveries(&mut member_net, |named| kinds.consensus(named))
+        .await;
+    let not_rejected = not_rejected(&deliveries);
     assert!(
-        inbound.source_keys.contains(&member.bls_key),
-        "source keys: {:?}",
-        inbound.source_keys
+        not_rejected.is_empty(),
+        "after the switch, the observer does not reject these consensus messages named by member \
+         {MEMBER}'s BLS key from its source: {not_rejected:#?}"
     );
+}
+
+/// After the switch, the observer rejects a block message named by a
+/// member's BLS key, even from the member's own source.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_named_block_messages_are_rejected_after_the_switch() {
+    let mut past = PastSwitch::new().await;
+    let kinds = Kinds::new(&past.nodes[MEMBER], &past.membership).await;
+    let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
+
+    let deliveries = past
+        .bls_named_deliveries(&mut member_net, |named| kinds.block(named))
+        .await;
+    let not_rejected = not_rejected(&deliveries);
+    assert!(
+        not_rejected.is_empty(),
+        "after the switch, the observer does not reject these block messages named by member \
+         {MEMBER}'s BLS key from its source: {not_rejected:#?}"
+    );
+}
+
+/// After the switch, the observer accepts a timeout vote named by a member's
+/// BLS key from its source, so a node behind the switch gets catchup evidence
+/// for it. Payload and proposal fetch messages so named are accepted too, and
+/// each carries the BLS key among its source keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_named_timeout_votes_and_fetch_messages_are_accepted_after_the_switch() {
+    let mut past = PastSwitch::new().await;
+    let bls_key = past.nodes[MEMBER].bls_key;
+    let kinds = Kinds::new(&past.nodes[MEMBER], &past.membership).await;
+    let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
+
+    let deliveries = past
+        .bls_named_deliveries(&mut member_net, |named| {
+            [kinds.timeout_votes(named), kinds.fetches(named)].concat()
+        })
+        .await;
+    let not_accepted = not_accepted(&deliveries);
+    assert!(
+        not_accepted.is_empty(),
+        "after the switch, the observer does not accept these messages named by member {MEMBER}'s \
+         BLS key from its source: {not_accepted:#?}"
+    );
+    for (kind, delivery) in &deliveries {
+        if let Delivery::Accepted(inbound) = delivery {
+            assert!(
+                inbound.source_keys.contains(&bls_key),
+                "the {kind} named by member {MEMBER}'s BLS key does not carry that key among its \
+                 source keys: {:?}",
+                inbound.source_keys
+            );
+        }
+    }
 }
 
 /// A request that names a member's BLS key, from that member's transport
@@ -217,6 +402,46 @@ async fn unicast_to_a_members_bls_key_reaches_it_after_the_switch() {
         "the message to member {MEMBER}'s BLS key did not arrive before the marker; received: \
          {received:#?}"
     );
+}
+
+// Timeout votes signed by BLS keys.
+
+/// In an SLH-DSA epoch, timeout votes signed by the validators' BLS keys add
+/// no weight to a timeout certificate, of either threshold. The same votes
+/// signed by their SLH-DSA keys form one.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_signed_timeout_votes_add_no_weight_in_an_slh_dsa_epoch() {
+    let lock = test_timeout_epoch_lock();
+    let ballot = |node: &Node, scheme| timeout_ballot(node, scheme, &lock);
+    assert_bls_signed_votes_add_no_weight::<
+        TimeoutTally<TestTypesDualKey, SuccessThreshold>,
+        SuccessThreshold,
+    >(lock.clone(), ballot)
+    .await;
+    assert_bls_signed_votes_add_no_weight::<
+        TimeoutTally<TestTypesDualKey, OneHonestThreshold>,
+        OneHonestThreshold,
+    >(lock.clone(), ballot)
+    .await;
+}
+
+/// The same for timeout votes of the form without a lock: in an SLH-DSA
+/// epoch, those signed by the validators' BLS keys add no weight, and those
+/// signed by their SLH-DSA keys form a certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_signed_lockless_timeout_votes_add_no_weight_in_an_slh_dsa_epoch() {
+    let lock = test_upgrade_lock();
+    let vote = |node: &Node, scheme| timeout2_vote(node, scheme, &lock);
+    assert_bls_signed_votes_add_no_weight::<
+        SimpleTally<TestTypesDualKey, TimeoutVote2<TestTypesDualKey>, SuccessThreshold>,
+        SuccessThreshold,
+    >(lock.clone(), vote)
+    .await;
+    assert_bls_signed_votes_add_no_weight::<
+        SimpleTally<TestTypesDualKey, TimeoutVote2<TestTypesDualKey>, OneHonestThreshold>,
+        OneHonestThreshold,
+    >(lock.clone(), vote)
+    .await;
 }
 
 // A network across the key switch.
@@ -308,6 +533,19 @@ impl Node {
         }
     }
 
+    /// Both its keys, the BLS key first.
+    fn keys(&self) -> [ConsensusPubKey; 2] {
+        [self.bls_key, self.slh_dsa_key]
+    }
+
+    /// Its key of `scheme`.
+    fn key(&self, scheme: SchemeId) -> ConsensusPubKey {
+        match scheme {
+            SchemeId::Bls => self.bls_key,
+            SchemeId::SlhDsa => self.slh_dsa_key,
+        }
+    }
+
     /// Start this node's network as a node behind the switch has it: named by
     /// its BLS key, with `peer` among its peers under both of `peer`'s keys.
     async fn start_behind_the_switch(&self, peer: &Node) -> Cliquenet<TestTypesDualKey> {
@@ -327,43 +565,84 @@ impl Node {
     }
 }
 
+/// A member's network, which runs as a node behind the switch runs it, and the
+/// markers it has sent.
+struct MemberNet {
+    network: Cliquenet<TestTypesDualKey>,
+    bls_key: ConsensusPubKey,
+    /// Names the member's markers.
+    slh_dsa_key: ConsensusPubKey,
+    markers: u64,
+}
+
+impl MemberNet {
+    /// Start `member`'s network behind the switch, with `observer` among its
+    /// peers.
+    async fn start(member: &Node, observer: &Node) -> Self {
+        Self {
+            network: member.start_behind_the_switch(observer).await,
+            bls_key: member.bls_key,
+            slh_dsa_key: member.slh_dsa_key,
+            markers: 0,
+        }
+    }
+
+    /// Send `message` to `to`, in the slot of [`VIEW`].
+    fn send(&self, to: &ConsensusPubKey, message: &Message<TestTypesDualKey, Validated>) {
+        self.network
+            .sender()
+            .unicast(VIEW, to, message)
+            .expect("the network should take the message");
+    }
+
+    /// Send `to` a marker, which arrives after every message sent before it.
+    ///
+    /// It is a message no other one equals, named by the member's SLH-DSA
+    /// key, which a node on either side of the switch accepts from the member.
+    fn send_marker(&mut self, to: &ConsensusPubKey) -> Message<TestTypesDualKey, Unchecked> {
+        let marker = high_qc(self.slh_dsa_key, MARKER_VIEW + self.markers);
+        self.markers += 1;
+        self.send(to, &marker);
+        marker.into_unchecked()
+    }
+}
+
 /// Node [`OBSERVER`] of a network that switches to SLH-DSA keys at
-/// [`SWITCH_EPOCH`], whose network has applied every epoch up to
-/// [`PAST_SWITCH_EPOCH`].
+/// [`SWITCH_EPOCH`], whose network has applied every epoch up to a given one.
 struct PastSwitch {
     /// Every node of the network, by index.
     nodes: Vec<Node>,
-    /// The memberships the observer's network applied its epochs from: every
-    /// node is a member of every epoch, at its own address.
+    /// The memberships the observer's network applies its epochs from.
     membership: EpochMembershipCoordinator<TestTypesDualKey>,
     network: Cliquenet<TestTypesDualKey>,
     /// Kept open for the leaf fetcher of the membership.
-    _leaf_fetcher: (
-        CoordinatorClient<TestTypesDualKey>,
-        async_broadcast::Sender<ExternalMessage>,
-    ),
+    _leaf_fetcher: LeafFetcher,
 }
 
 impl PastSwitch {
+    /// The observer at [`PAST_SWITCH_EPOCH`], in a network whose nodes are
+    /// members of every epoch.
     async fn new() -> Self {
+        Self::at(PAST_SWITCH_EPOCH).await
+    }
+
+    /// The observer at `epoch`, in a network whose nodes are members of every
+    /// epoch.
+    async fn at(epoch: EpochNumber) -> Self {
+        Self::start(epoch, None).await
+    }
+
+    /// The observer at [`PAST_SWITCH_EPOCH`], in a network where node `leaver`
+    /// is in no committee from `leave_epoch` on.
+    async fn with_leaver(leaver: usize, leave_epoch: EpochNumber) -> Self {
+        Self::start(PAST_SWITCH_EPOCH, Some((leaver, leave_epoch))).await
+    }
+
+    async fn start(epoch: EpochNumber, leaver: Option<(usize, EpochNumber)>) -> Self {
         let nodes: Vec<_> = (0..NUM_NODES).map(Node::new).collect();
-        let connect_infos: Vec<_> = nodes.iter().map(|node| node.info.clone()).collect();
-        let setup = MembershipSetup {
-            num_nodes: NUM_NODES,
-            epoch_height: EPOCH_HEIGHT,
-            schedule: None,
-            connect_infos: &connect_infos,
-            key_switch_epoch: Some(SWITCH_EPOCH),
-        };
+        let (membership, leaf_fetcher) = memberships(&nodes, leaver);
         let observer = &nodes[OBSERVER];
-        let (membership, _storage, client, external_tx) =
-            TestTypesDualKey::membership(&setup, observer.bls_key, TestStorage::default());
-        for epoch in *SWITCH_EPOCH..=*LAST_EPOCH {
-            membership
-                .membership()
-                .register_epoch(EpochNumber::new(epoch), INITIAL_DRB_RESULT);
-        }
-        let mut network = Cliquenet::create(
+        let network = Cliquenet::create(
             NETWORK_NAME,
             observer.bls_key,
             observer.keypair.clone(),
@@ -375,17 +654,22 @@ impl PastSwitch {
         )
         .await
         .expect("cliquenet creation should succeed");
-        for epoch in *EpochNumber::genesis()..=*PAST_SWITCH_EPOCH {
-            network
-                .apply_epoch(EpochNumber::new(epoch), &membership)
-                .expect("the network applies the epoch");
-        }
-        Self {
+        let mut past = Self {
             nodes,
             membership,
             network,
-            _leaf_fetcher: (client, external_tx),
+            _leaf_fetcher: leaf_fetcher,
+        };
+        for epoch in *EpochNumber::genesis()..=*epoch {
+            past.apply_epoch(EpochNumber::new(epoch));
         }
+        past
+    }
+
+    fn apply_epoch(&mut self, epoch: EpochNumber) {
+        self.network
+            .apply_epoch(epoch, &self.membership)
+            .expect("the network applies the epoch");
     }
 
     /// Every node but the observer, with its index.
@@ -395,21 +679,595 @@ impl PastSwitch {
             .enumerate()
             .filter(|(index, _)| *index != OBSERVER)
     }
+
+    /// How the observer takes each message `messages` builds named by
+    /// `member`'s BLS key, sent from the member's source, by kind.
+    ///
+    /// The message of each kind named by the member's SLH-DSA key goes first
+    /// and must be accepted: so the message is well formed, and its source is
+    /// the member's.
+    async fn bls_named_deliveries(
+        &mut self,
+        member: &mut MemberNet,
+        messages: impl Fn(ConsensusPubKey) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)>,
+    ) -> Vec<(&'static str, Delivery)> {
+        let by_slh_dsa_key = messages(member.slh_dsa_key);
+        let by_bls_key = messages(member.bls_key);
+        let mut deliveries = Vec::new();
+        for ((kind, control), (_, message)) in by_slh_dsa_key.iter().zip(&by_bls_key) {
+            let delivery = self.deliver(member, control).await;
+            assert!(
+                matches!(delivery, Delivery::Accepted(_)),
+                "setup: the {kind} named by member's SLH-DSA key, from its source, is accepted: {}",
+                delivery.describe()
+            );
+            deliveries.push((*kind, self.deliver(member, message).await));
+        }
+        deliveries
+    }
+
+    /// How the observer takes `message`, sent from `member`'s source.
+    ///
+    /// A marker follows the message, so one that `receive` neither accepts nor
+    /// rejects shows as lost.
+    async fn deliver(
+        &mut self,
+        member: &mut MemberNet,
+        message: &Message<TestTypesDualKey, Validated>,
+    ) -> Delivery {
+        let observer = self.nodes[OBSERVER].slh_dsa_key;
+        member.send(&observer, message);
+        let marker = member.send_marker(&observer);
+        let sent = message.clone().into_unchecked();
+        let mut delivery = Delivery::Lost;
+        for result in self.results_until(&marker).await {
+            match result {
+                Ok(inbound) if inbound.message == sent => {
+                    delivery = Delivery::Accepted(Box::new(inbound))
+                },
+                // Delivery is at least once: an earlier message may arrive again.
+                Ok(_) => {},
+                Err(err) if !matches!(delivery, Delivery::Accepted(_)) => {
+                    delivery = Delivery::Rejected(err)
+                },
+                Err(_) => {},
+            }
+        }
+        delivery
+    }
+
+    /// Every result of the observer's `receive` before `marker`.
+    async fn results_until(
+        &mut self,
+        marker: &Message<TestTypesDualKey, Unchecked>,
+    ) -> Vec<Result<Inbound<TestTypesDualKey>, NetworkError>> {
+        let mut results = Vec::new();
+        loop {
+            let result = timeout(ARRIVAL, self.network.receive())
+                .await
+                .expect("the marker should arrive");
+            if matches!(&result, Ok(inbound) if inbound.message == *marker) {
+                return results;
+            }
+            results.push(result);
+        }
+    }
+}
+
+/// How the observer's network took a message.
+enum Delivery {
+    /// `receive` gave it.
+    Accepted(Box<Inbound<TestTypesDualKey>>),
+    /// `receive` gave an error for it.
+    Rejected(NetworkError),
+    /// `receive` gave neither.
+    Lost,
+}
+
+impl Delivery {
+    /// The delivery in a few words, for a failure message.
+    fn describe(&self) -> String {
+        match self {
+            Self::Accepted(inbound) => {
+                format!("accepted, with source keys {:?}", inbound.source_keys)
+            },
+            Self::Rejected(err) if err.is_critical() => format!("rejected, critically: {err}"),
+            Self::Rejected(err) => format!("rejected: {err}"),
+            Self::Lost => "neither accepted nor rejected".to_string(),
+        }
+    }
+}
+
+/// The kinds among `deliveries` that `receive` did not reject with a
+/// non-critical error, and how it took them.
+fn not_rejected(deliveries: &[(&'static str, Delivery)]) -> Vec<(&'static str, String)> {
+    deliveries
+        .iter()
+        .filter(|(_, delivery)| !matches!(delivery, Delivery::Rejected(err) if !err.is_critical()))
+        .map(|(kind, delivery)| (*kind, delivery.describe()))
+        .collect()
+}
+
+/// The kinds among `deliveries` that `receive` did not accept, and how it
+/// took them.
+fn not_accepted(deliveries: &[(&'static str, Delivery)]) -> Vec<(&'static str, String)> {
+    deliveries
+        .iter()
+        .filter(|(_, delivery)| !matches!(delivery, Delivery::Accepted(_)))
+        .map(|(kind, delivery)| (*kind, delivery.describe()))
+        .collect()
+}
+
+/// What the membership's leaf fetcher needs kept open.
+type LeafFetcher = (
+    CoordinatorClient<TestTypesDualKey>,
+    async_broadcast::Sender<ExternalMessage>,
+);
+
+/// The memberships the observer holds, of a network of `nodes` that switches
+/// to SLH-DSA keys at [`SWITCH_EPOCH`], with a stake table for every epoch up
+/// to [`LAST_EPOCH`].
+///
+/// Every node is a member of every epoch, at its own address, except
+/// `leaver`, if given: that node is in no committee from its epoch on.
+fn memberships(
+    nodes: &[Node],
+    leaver: Option<(usize, EpochNumber)>,
+) -> (EpochMembershipCoordinator<TestTypesDualKey>, LeafFetcher) {
+    let connect_infos: Vec<_> = nodes.iter().map(|node| node.info.clone()).collect();
+    let setup = MembershipSetup {
+        num_nodes: NUM_NODES,
+        epoch_height: EPOCH_HEIGHT,
+        schedule: None,
+        connect_infos: &connect_infos,
+        key_switch_epoch: Some(SWITCH_EPOCH),
+    };
+    let (membership, _storage, client, external_tx) =
+        TestTypesDualKey::membership(&setup, nodes[OBSERVER].bls_key, TestStorage::default());
+    // Epochs 0 and 1 hold stake tables from the start.
+    for epoch in *LAST_BLS_EPOCH..=*LAST_EPOCH {
+        membership
+            .membership()
+            .register_epoch(EpochNumber::new(epoch), INITIAL_DRB_RESULT);
+    }
+    if let Some((leaver, leave_epoch)) = leaver {
+        leave(&membership, nodes[leaver].slh_dsa_key, leave_epoch);
+    }
+    (membership, (client, external_tx))
+}
+
+/// Leave the member named by `key` out of every committee from `epoch` on.
+fn leave(
+    memberships: &EpochMembershipCoordinator<TestTypesDualKey>,
+    key: ConsensusPubKey,
+    epoch: EpochNumber,
+) {
+    let before = memberships
+        .stake_table_for_epoch(epoch - 1)
+        .expect("setup: the stake table of the epoch before is registered");
+    let quorum: Vec<_> = before
+        .stake_table()
+        .filter(|peer| peer.stake_table_entry.stake_key != key)
+        .cloned()
+        .collect();
+    let da: Vec<_> = before
+        .da_stake_table()
+        .filter(|peer| peer.stake_table_entry.stake_key != key)
+        .cloned()
+        .collect();
+    assert_eq!(
+        quorum.len(),
+        NUM_NODES - 1,
+        "setup: the leaver was a member"
+    );
+    memberships.membership().add_quorum_committee(epoch, quorum);
+    memberships.membership().add_da_committee(epoch, da);
+}
+
+/// What a member builds a message of each kind from, before it names the
+/// message by one of its keys.
+///
+/// The transport checks no signature, so one signature of the member's serves
+/// every message.
+struct Kinds {
+    signature: ConsensusSignature,
+    revote: ReVoteMessage<TestTypesDualKey, Validated>,
+    timeout_certificate3: TimeoutCertificate3<TestTypesDualKey>,
+    vid_share: VidDisperseShare2<TestTypesDualKey>,
+    vid_fragment: AvidmGf2DisperseShareFragment<TestTypesDualKey>,
+}
+
+impl Kinds {
+    async fn new(
+        member: &Node,
+        memberships: &EpochMembershipCoordinator<TestTypesDualKey>,
+    ) -> Self {
+        let signature =
+            ConsensusPubKey::sign(&member.private_key, b"peer map BLS entry", SchemeId::Bls)
+                .expect("the key signs");
+        let revote = ReVote {
+            view: VIEW,
+            epoch: PAST_SWITCH_EPOCH,
+            cert1: certificate1(VIEW - 1),
+            timeout: None,
+        };
+        let signer = Signer::new(member.private_key.clone(), memberships.clone());
+        let revote = ReVoteMessage::new(revote, &signer).expect("the key signs");
+        let timeout_certificate3 = TimeoutCertificate3::assemble(
+            VIEW,
+            PAST_SWITCH_EPOCH,
+            &[member.bls_key.stake_table_entry(U256::from(1))],
+            [(None, member.bls_key, signature.clone())],
+            None,
+        )
+        .expect("one vote assembles");
+        let (vid_share, vid_fragment) = vid_share_and_fragment(member.bls_key).await;
+        Self {
+            signature,
+            revote,
+            timeout_certificate3,
+            vid_share,
+            vid_fragment,
+        }
+    }
+
+    /// A message of every kind but the external messages and the proposal
+    /// fetch requests, named by `named`.
+    fn all(
+        &self,
+        named: ConsensusPubKey,
+    ) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+        [
+            self.consensus(named),
+            self.timeout_votes(named),
+            self.block(named),
+            self.fetches(named),
+        ]
+        .concat()
+    }
+
+    /// A consensus message of every kind but the timeout votes, named by
+    /// `named`.
+    fn consensus(
+        &self,
+        named: ConsensusPubKey,
+    ) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+        let signed_proposal = SignedProposal::new(proposal(VIEW), self.signature.clone());
+        let upgrade_proposal = UpgradeProposal2 {
+            upgrade_proposal: upgrade_data(),
+            view_number: VIEW,
+        };
+        let mut vid_fragment = self.vid_fragment.clone();
+        vid_fragment.recipient_key = named;
+        let mut vid_share = self.vid_share.clone();
+        vid_share.recipient_key = named;
+        let messages = [
+            (
+                "Proposal",
+                ConsensusMessage::Proposal(ProposalMessage::validated(signed_proposal)),
+            ),
+            (
+                "Vote1",
+                ConsensusMessage::Vote1(Vote1 {
+                    vote: self.vote(named, quorum_data(VIEW)),
+                    state_vote: None,
+                }),
+            ),
+            (
+                "Vote2",
+                ConsensusMessage::Vote2(self.vote(named, vote2_data(VIEW))),
+            ),
+            (
+                "Certificate1",
+                ConsensusMessage::Certificate1(certificate1(VIEW), named),
+            ),
+            (
+                "Certificate2",
+                ConsensusMessage::Certificate2(certificate2(VIEW), named),
+            ),
+            (
+                "TimeoutCertificate",
+                ConsensusMessage::TimeoutCertificate(timeout_certificate2(VIEW)),
+            ),
+            (
+                "EpochChange",
+                ConsensusMessage::EpochChange(EpochChangeMessage::validated(
+                    certificate1(VIEW),
+                    certificate2(VIEW),
+                    proposal(VIEW),
+                )),
+            ),
+            (
+                "VidShareFragment",
+                ConsensusMessage::VidShareFragment(SignedProposal::new(
+                    vid_fragment,
+                    self.signature.clone(),
+                )),
+            ),
+            (
+                "VidShareBroadcast",
+                ConsensusMessage::VidShareBroadcast(vid_share),
+            ),
+            ("HighQc", ConsensusMessage::HighQc(certificate1(VIEW))),
+            (
+                "TimeoutCertificate3",
+                ConsensusMessage::TimeoutCertificate3(self.timeout_certificate3.clone()),
+            ),
+            (
+                "UpgradeProposal",
+                ConsensusMessage::UpgradeProposal(SignedProposal::new(
+                    upgrade_proposal,
+                    self.signature.clone(),
+                )),
+            ),
+            (
+                "UpgradeVote",
+                ConsensusMessage::UpgradeVote(self.vote(named, upgrade_data())),
+            ),
+            ("ReVote", ConsensusMessage::ReVote(self.revote.clone())),
+        ];
+        named_by(
+            named,
+            messages.map(|(kind, message)| (kind, MessageType::Consensus(message))),
+        )
+    }
+
+    /// A timeout vote of either form, named by `named`.
+    fn timeout_votes(
+        &self,
+        named: ConsensusPubKey,
+    ) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+        let data = TimeoutData2 {
+            view: VIEW,
+            epoch: Some(PAST_SWITCH_EPOCH),
+        };
+        let messages = [
+            (
+                "TimeoutVote",
+                ConsensusMessage::TimeoutVote(TimeoutVoteMessage {
+                    vote: self.vote(named, data),
+                    evidence: None,
+                }),
+            ),
+            (
+                "TimeoutVote3",
+                ConsensusMessage::TimeoutVote3(TimeoutVoteMessage3 {
+                    signer: named,
+                    signature: self.signature.clone(),
+                    view: VIEW,
+                    epoch: PAST_SWITCH_EPOCH,
+                    lock: None,
+                    evidence: None,
+                }),
+            ),
+        ];
+        named_by(
+            named,
+            messages.map(|(kind, message)| (kind, MessageType::Consensus(message))),
+        )
+    }
+
+    /// A block message of either kind, named by `named`.
+    fn block(
+        &self,
+        named: ConsensusPubKey,
+    ) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+        let transaction = TestTransaction::new(vec![1, 2, 3]);
+        named_by(
+            named,
+            [
+                (
+                    "Transactions",
+                    MessageType::Block(BlockMessage::Transactions(TransactionMessage {
+                        view: VIEW,
+                        transactions: vec![transaction.clone()],
+                    })),
+                ),
+                (
+                    "DedupManifest",
+                    MessageType::Block(BlockMessage::DedupManifest(DedupManifest {
+                        view: VIEW,
+                        epoch: PAST_SWITCH_EPOCH,
+                        hashes: vec![transaction.commit()],
+                    })),
+                ),
+            ],
+        )
+    }
+
+    /// A payload fetch request and response, and a proposal fetch response,
+    /// named by `named`.
+    fn fetches(
+        &self,
+        named: ConsensusPubKey,
+    ) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+        named_by(
+            named,
+            [
+                (
+                    "payload fetch request",
+                    MessageType::PayloadFetch(PayloadFetchMessage::Req(Request::new(
+                        VIEW,
+                        PayloadRequestBody,
+                    ))),
+                ),
+                (
+                    "payload fetch response",
+                    MessageType::PayloadFetch(PayloadFetchMessage::Res(Response::new(
+                        VIEW,
+                        PayloadResponseBody::NotAvailable,
+                    ))),
+                ),
+                (
+                    "proposal fetch response",
+                    MessageType::ProposalFetch(ProposalFetchMessage::Response(Box::new(
+                        SignedProposal::new(proposal(VIEW), self.signature.clone()),
+                    ))),
+                ),
+            ],
+        )
+    }
+
+    /// A vote for `data` at [`VIEW`], cast under `named`.
+    fn vote<D: Voteable<TestTypesDualKey>>(
+        &self,
+        named: ConsensusPubKey,
+        data: D,
+    ) -> SimpleVote<TestTypesDualKey, D> {
+        SimpleVote {
+            signature: (named, self.signature.clone()),
+            data,
+            view_number: VIEW,
+        }
+    }
+}
+
+/// `messages`, each named by `named`, by kind.
+fn named_by<const N: usize>(
+    named: ConsensusPubKey,
+    messages: [(&'static str, MessageType<TestTypesDualKey, Validated>); N],
+) -> Vec<(&'static str, Message<TestTypesDualKey, Validated>)> {
+    messages
+        .into_iter()
+        .map(|(kind, message_type)| {
+            (
+                kind,
+                Message {
+                    sender: named,
+                    message_type,
+                },
+            )
+        })
+        .collect()
 }
 
 /// A consensus message naming `named`: a certificate of `view` that only this
 /// test makes.
 fn high_qc(named: ConsensusPubKey, view: ViewNumber) -> Message<TestTypesDualKey, Validated> {
-    let data = QuorumData2 {
+    Message {
+        sender: named,
+        message_type: MessageType::Consensus(ConsensusMessage::HighQc(certificate1(view))),
+    }
+}
+
+/// The data of a vote for a block of `view` that only this test makes.
+fn quorum_data(view: ViewNumber) -> QuorumData2<TestTypesDualKey> {
+    QuorumData2 {
         leaf_commit: Commitment::from_raw([*view as u8; 32]),
         epoch: Some(PAST_SWITCH_EPOCH),
         block_number: Some(*view),
-    };
-    let certificate = Certificate1::new(data, data.commit(), view, None, PhantomData);
-    Message {
-        sender: named,
-        message_type: MessageType::Consensus(ConsensusMessage::HighQc(certificate)),
     }
+}
+
+/// The data of a second vote for the block of [`quorum_data`].
+fn vote2_data(view: ViewNumber) -> Vote2Data<TestTypesDualKey> {
+    Vote2Data {
+        leaf_commit: Commitment::from_raw([*view as u8; 32]),
+        epoch: PAST_SWITCH_EPOCH,
+        block_number: *view,
+    }
+}
+
+/// A certificate for the block of [`quorum_data`], without signatures.
+fn certificate1(view: ViewNumber) -> Certificate1<TestTypesDualKey> {
+    let data = quorum_data(view);
+    let commit = data.commit();
+    Certificate1::new(data, commit, view, None, PhantomData)
+}
+
+/// A second certificate for the block of [`quorum_data`], without
+/// signatures.
+fn certificate2(view: ViewNumber) -> Certificate2<TestTypesDualKey> {
+    let data = vote2_data(view);
+    let commit = data.commit();
+    Certificate2::new(data, commit, view, None, PhantomData)
+}
+
+/// A timeout certificate of the form without a lock for `view`, without
+/// signatures.
+fn timeout_certificate2(view: ViewNumber) -> TimeoutCertificate2<TestTypesDualKey> {
+    let data = TimeoutData2 {
+        view,
+        epoch: Some(PAST_SWITCH_EPOCH),
+    };
+    let commit = data.commit();
+    TimeoutCertificate2::new(data, commit, view, None, PhantomData)
+}
+
+/// A proposal of a block of `view` in [`PAST_SWITCH_EPOCH`].
+fn proposal(view: ViewNumber) -> Proposal<TestTypesDualKey> {
+    Proposal {
+        block_header: TestBlockHeader {
+            block_number: *view,
+            payload_commitment: VidCommitment::default(),
+            builder_commitment: BuilderCommitment::from_bytes([]),
+            metadata: TestMetadata {
+                num_transactions: 0,
+            },
+            timestamp: 0,
+            timestamp_millis: 0,
+            random: 0,
+            version: Version { major: 0, minor: 1 },
+        },
+        view_number: view,
+        epoch: PAST_SWITCH_EPOCH,
+        justify_qc: certificate1(view - 1),
+        next_epoch_justify_qc: None,
+        upgrade_certificate: None,
+        view_change_evidence: None,
+        next_drb_result: None,
+        state_cert: None,
+    }
+}
+
+/// An upgrade to the SLH-DSA version, voted on in [`PAST_SWITCH_EPOCH`].
+fn upgrade_data() -> UpgradeProposalData2 {
+    UpgradeProposalData2 {
+        old_version: versions::TIMEOUT_EPOCH_VERSION,
+        new_version: versions::SLH_DSA_VERSION,
+        decide_by: VIEW + 10,
+        new_version_hash: vec![1; 32],
+        old_version_last_view: VIEW + 20,
+        new_version_first_view: VIEW + 21,
+        epoch: PAST_SWITCH_EPOCH,
+    }
+}
+
+/// A VID share and one of its namespace fragments, of [`VIEW`] in
+/// [`PAST_SWITCH_EPOCH`], for `recipient`: those of a test view, moved there.
+async fn vid_share_and_fragment(
+    recipient: ConsensusPubKey,
+) -> (
+    VidDisperseShare2<TestTypesDualKey>,
+    AvidmGf2DisperseShareFragment<TestTypesDualKey>,
+) {
+    let test_data = TestData::new(1).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    let share = test_data.views[0].vid_share_for(&node_key);
+    let fragment = vid_fragments(&share)
+        .next()
+        .expect("a share has a namespace");
+    let epoch = Some(PAST_SWITCH_EPOCH);
+    let fragment = AvidmGf2DisperseShareFragment {
+        view_number: VIEW,
+        epoch,
+        target_epoch: epoch,
+        payload_commitment: fragment.payload_commitment,
+        recipient_key: recipient,
+        param: fragment.param,
+        num_namespaces: fragment.num_namespaces,
+        namespaces: fragment.namespaces,
+    };
+    let share = VidDisperseShare2 {
+        view_number: VIEW,
+        epoch,
+        target_epoch: epoch,
+        payload_commitment: share.payload_commitment,
+        share: share.share,
+        recipient_key: recipient,
+        common: share.common,
+    };
+    (share, fragment)
 }
 
 /// A proposal fetch request for [`VIEW`] as a node behind the switch sends it:
@@ -464,6 +1322,125 @@ async fn received_until(
         }
         received.push(message);
     }
+}
+
+/// Feed a vote collector of tally `S` the timeout votes in [`VIEW`] of every
+/// node, signed by its BLS key, and those of one node fewer than threshold `Th`
+/// asks for, signed by their SLH-DSA keys. They must form no certificate, and
+/// one more SLH-DSA-signed vote must form one.
+///
+/// `vote` builds a node's vote, signed by its key of the scheme.
+async fn assert_bls_signed_votes_add_no_weight<S, Th>(
+    upgrade_lock: UpgradeLock<TestTypesDualKey>,
+    vote: impl Fn(&Node, SchemeId) -> S::Vote,
+) where
+    S: Tally<TestTypesDualKey>,
+    S::Vote: Ballot<Signer = ConsensusPubKey>,
+    Th: Threshold<TestTypesDualKey>,
+{
+    let nodes: Vec<_> = (0..NUM_NODES).map(Node::new).collect();
+    let (memberships, _leaf_fetcher) = memberships(&nodes, None);
+    let membership = memberships
+        .membership_for_epoch(PAST_SWITCH_EPOCH)
+        .expect("setup: the stake table of the epoch is registered");
+    // Every node has a stake of 1.
+    let quorum = usize::try_from(Th::threshold(&membership)).expect("a small threshold");
+    assert!(
+        (1..=NUM_NODES).contains(&quorum),
+        "setup: {quorum} nodes form a certificate"
+    );
+    let threshold = type_name::<Th>();
+    let mut collector = VoteCollector::<TestTypesDualKey, S>::new(memberships, upgrade_lock);
+
+    for node in &nodes {
+        collector.accumulate_vote(vote(node, SchemeId::Bls));
+    }
+    for node in &nodes[..quorum - 1] {
+        collector.accumulate_vote(vote(node, SchemeId::SlhDsa));
+    }
+    let formed = timeout(NO_CERTIFICATE, collector.next())
+        .await
+        .is_ok_and(|certificate| certificate.is_some());
+    assert!(
+        !formed,
+        "in epoch {PAST_SWITCH_EPOCH}, BLS-signed timeout votes of every node and SLH-DSA-signed \
+         ones of {} nodes formed a certificate of {threshold}",
+        quorum - 1
+    );
+
+    collector.accumulate_vote(vote(&nodes[quorum - 1], SchemeId::SlhDsa));
+    let certificate = timeout(CERTIFICATE, collector.next())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "in epoch {PAST_SWITCH_EPOCH}, SLH-DSA-signed timeout votes of {quorum} nodes, \
+                 beside BLS-signed ones, formed no certificate of {threshold} in time"
+            )
+        });
+    assert!(
+        certificate.is_some(),
+        "in epoch {PAST_SWITCH_EPOCH}, SLH-DSA-signed timeout votes of {quorum} nodes, beside \
+         BLS-signed ones, formed no certificate of {threshold}"
+    );
+}
+
+/// `node`'s timeout vote for [`VIEW`] in [`PAST_SWITCH_EPOCH`], locked on
+/// nothing but genesis and signed by its key of `scheme`.
+fn timeout_ballot(
+    node: &Node,
+    scheme: SchemeId,
+    upgrade_lock: &UpgradeLock<TestTypesDualKey>,
+) -> TimeoutBallot<TestTypesDualKey> {
+    let data = TimeoutData3 {
+        view: VIEW,
+        epoch: PAST_SWITCH_EPOCH,
+        lock: None,
+    };
+    TimeoutVoteMessage3 {
+        signer: node.key(scheme),
+        signature: sign_vote(node, scheme, data, upgrade_lock),
+        view: VIEW,
+        epoch: PAST_SWITCH_EPOCH,
+        lock: None,
+        evidence: None,
+    }
+    .ballot()
+    .expect("a vote locked on nothing but genesis is a ballot")
+}
+
+/// `node`'s timeout vote of the form without a lock for [`VIEW`] in
+/// [`PAST_SWITCH_EPOCH`], signed by its key of `scheme`.
+fn timeout2_vote(
+    node: &Node,
+    scheme: SchemeId,
+    upgrade_lock: &UpgradeLock<TestTypesDualKey>,
+) -> TimeoutVote2<TestTypesDualKey> {
+    let data = TimeoutData2 {
+        view: VIEW,
+        epoch: Some(PAST_SWITCH_EPOCH),
+    };
+    SimpleVote {
+        signature: (
+            node.key(scheme),
+            sign_vote(node, scheme, data.clone(), upgrade_lock),
+        ),
+        data,
+        view_number: VIEW,
+    }
+}
+
+/// `node`'s signature with its key of `scheme` over a vote for `data` at
+/// [`VIEW`].
+fn sign_vote<D: Voteable<TestTypesDualKey>>(
+    node: &Node,
+    scheme: SchemeId,
+    data: D,
+    upgrade_lock: &UpgradeLock<TestTypesDualKey>,
+) -> ConsensusSignature {
+    let commit = VersionedVoteData::<TestTypesDualKey, _>::new(data, VIEW, upgrade_lock)
+        .expect("the vote data takes the version of the view")
+        .commit();
+    ConsensusPubKey::sign(&node.private_key, commit.as_ref(), scheme).expect("the key signs")
 }
 
 /// What [`catchup_tap`] saw, and when.
