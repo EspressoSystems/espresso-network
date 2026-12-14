@@ -10,6 +10,7 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPubKey},
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -55,6 +56,21 @@ impl From<SlhDsaKeyBytes> for [u8; 32] {
         key.0.0
     }
 }
+
+/// The key as consensus names a validator by it.
+impl From<SlhDsaKeyBytes> for SlhDsaPubKey {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        SlhDsaPubKey::try_from(key.as_slice())
+            .expect("the contract's SLH-DSA keys have the length of a consensus key")
+    }
+}
+
+// A consensus parameter set with another key length fails the build here rather than panicking in
+// the `expect` above.
+const _: () = assert!(
+    ConsensusParameterSet::PUBLIC_KEY_LEN == 32,
+    "the contract's SLH-DSA keys must have the length of a consensus key"
+);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
