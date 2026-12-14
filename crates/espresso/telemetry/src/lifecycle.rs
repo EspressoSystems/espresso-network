@@ -1,8 +1,8 @@
 //! In-process OTel logs export plus a periodic Prometheus remote-write push for
-//! metrics. Both pipelines share one six-month BLS-BN254 JWT minted from the
-//! staking key. Tracing events go through an OTLP/HTTP batch exporter; an
-//! externally supplied `prometheus::Registry` is scraped on a tokio interval and
-//! POSTed to `/api/v1/write` as snappy-compressed protobuf.
+//! metrics. Both pipelines share one six-month JWT signed with the node's
+//! consensus key, BLS or SLH-DSA. Tracing events go through an OTLP/HTTP batch
+//! exporter; an externally supplied `prometheus::Registry` is scraped on a tokio
+//! interval and POSTed to `/api/v1/write` as snappy-compressed protobuf.
 //!
 //! Failure modes:
 //! - Proxy down: `BatchLogProcessor` queue fills (~2k records) then drops;
@@ -39,10 +39,17 @@ use crate::{
 const SERVICE_NAME: &str = "espresso-node";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-const PUBKEY_SLUG_LEN: usize = 24;
+/// Characters of the key itself that an instance id keeps, after the tag that names the scheme.
+const PUBKEY_SLUG_KEY_LEN: usize = 12;
 
-fn pubkey_slug(pubkey: &str) -> String {
-    pubkey.chars().take(PUBKEY_SLUG_LEN).collect()
+/// The tag of a tagged public key and the start of the key.
+///
+/// The tags differ in length, so a slug of fixed length would cut an SLH-DSA key inside its tag
+/// and give every node the same one.
+fn pubkey_slug(pubkey: &str) -> &str {
+    let tag_len = pubkey.find('~').map_or(0, |separator| separator + 1);
+    let len = (tag_len + PUBKEY_SLUG_KEY_LEN).min(pubkey.len());
+    &pubkey[..len]
 }
 
 fn segment(value: Option<&str>) -> String {
@@ -455,6 +462,7 @@ fn build_logger_provider(
 
 #[cfg(test)]
 mod tests {
+    use hotshot_types::slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey};
     use jf_signature::{SignatureScheme, bls_over_bn254::BLSOverBN254CurveSignatureScheme};
 
     use super::*;
@@ -466,7 +474,7 @@ mod tests {
             .1
             .to_string();
         let slug = pubkey_slug(&key);
-        assert_eq!(slug.len(), PUBKEY_SLUG_LEN);
+        assert_eq!(slug.len(), 24);
         assert!(slug.starts_with("BLS_VER_KEY~"));
 
         let slug = slug.to_lowercase();
@@ -479,5 +487,23 @@ mod tests {
             instance_id(Some("  "), Some("node-1"), &key),
             format!("unk-node-1-{slug}")
         );
+    }
+
+    #[test]
+    fn pubkey_slug_of_an_slh_dsa_key_keeps_key_characters() {
+        let key = || SlhDsaPrivKey::generate().unwrap().public_key().to_string();
+        let (first, second) = (key(), key());
+
+        let slug = pubkey_slug(&first);
+        let (tag, start) = slug.split_once('~').unwrap();
+        assert_eq!(tag, SlhDsaPubKey::TAG);
+        assert_eq!(start.len(), PUBKEY_SLUG_KEY_LEN);
+        assert_ne!(slug, pubkey_slug(&second));
+    }
+
+    #[test]
+    fn pubkey_slug_of_an_untagged_or_short_key_is_its_start() {
+        assert_eq!(pubkey_slug("0123456789abcdef"), "0123456789ab");
+        assert_eq!(pubkey_slug("TAG~abc"), "TAG~abc");
     }
 }
