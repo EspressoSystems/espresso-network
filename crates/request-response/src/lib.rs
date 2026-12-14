@@ -235,14 +235,18 @@ impl<
 > RequestResponseInner<S, R, Req, RS, DS, K>
 {
     /// Request something from the protocol indefinitely until we get a response
-    /// or there was a critical error (e.g. the request could not be signed)
+    /// or there was a critical error (e.g. the request could not be signed).
+    ///
+    /// Each attempt is named by the key `public_key` gives at that moment, so a
+    /// request that outlives a change of the node's key changes its name with it.
     ///
     /// # Errors
     /// - If the request was invalid
     /// - If there was a critical error (e.g. the channel was closed)
-    pub async fn request_indefinitely<F, Fut, O>(
+    pub async fn request_indefinitely<KF, KFut, F, Fut, O>(
         self: &Arc<Self>,
-        public_key: &K,
+        // The key to name the next attempt by
+        public_key: KF,
         private_key: &K::PrivateKey,
         // The estimated TTL of other participants. This is used to decide when to
         // stop making requests and sign a new one
@@ -253,18 +257,22 @@ impl<
         response_validation_fn: F,
     ) -> std::result::Result<O, RequestError>
     where
+        KF: Fn() -> KFut + Send + Sync,
+        KFut: Future<Output = K> + Send,
         F: Fn(&Req, Req::Response) -> Fut + Send + Sync + Clone,
         Fut: Future<Output = anyhow::Result<O>> + Send,
         O: Send,
     {
         loop {
-            // Sign a request message
-            let request_message = RequestMessage::new_signed(public_key, private_key, &request)
-                .map_err(|e| {
-                    RequestError::InvalidRequest(anyhow::anyhow!(
-                        "failed to sign request message: {e}"
-                    ))
-                })?;
+            // Sign a request message, named by the key of this attempt
+            let request_message = RequestMessage::new_signed(
+                &public_key().await,
+                private_key,
+                &request,
+            )
+            .map_err(|e| {
+                RequestError::InvalidRequest(anyhow::anyhow!("failed to sign request message: {e}"))
+            })?;
 
             // Request the data, handling the errors appropriately
             match self

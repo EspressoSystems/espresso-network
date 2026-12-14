@@ -10,6 +10,7 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPubKey},
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -29,16 +30,14 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSignatureSol(pub Bytes);
 
-/// Length of an SLH-DSA public key, as `StakeTableV4` checks it.
-pub const SLH_DSA_KEY_LENGTH: usize = 32;
-
-/// An SLH-DSA public key as the stake table contract stores it: raw bytes, not parsed.
+/// An SLH-DSA public key as the stake table contract stores it: 32 raw bytes, not parsed.
 ///
-/// Any 32 bytes are a well-formed public key of a 128-bit parameter set, so only the length is
-/// checked. JSON shows the key as a 0x hex string, like other L1 values.
+/// `StakeTableV4` takes the key as a `bytes32`: every 128-bit SLH-DSA parameter set has a 32-byte
+/// public key, and any 32 bytes are a well-formed key. JSON shows the key as a 0x hex string, like
+/// other L1 values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SlhDsaKeyBytes(FixedBytes<SLH_DSA_KEY_LENGTH>);
+pub struct SlhDsaKeyBytes(FixedBytes<32>);
 
 impl SlhDsaKeyBytes {
     pub fn as_slice(&self) -> &[u8] {
@@ -46,26 +45,32 @@ impl SlhDsaKeyBytes {
     }
 }
 
-impl From<[u8; SLH_DSA_KEY_LENGTH]> for SlhDsaKeyBytes {
-    fn from(bytes: [u8; SLH_DSA_KEY_LENGTH]) -> Self {
+impl From<[u8; 32]> for SlhDsaKeyBytes {
+    fn from(bytes: [u8; 32]) -> Self {
         Self(FixedBytes(bytes))
     }
 }
 
-impl TryFrom<&[u8]> for SlhDsaKeyBytes {
-    type Error = SlhDsaKeyLengthError;
-
-    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        FixedBytes::try_from(bytes)
-            .map(Self)
-            .map_err(|_| SlhDsaKeyLengthError(bytes.len()))
+impl From<SlhDsaKeyBytes> for [u8; 32] {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        key.0.0
     }
 }
 
-/// An SLH-DSA key whose length is not [`SLH_DSA_KEY_LENGTH`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("SLH-DSA key has {0} bytes, expected {SLH_DSA_KEY_LENGTH}")]
-pub struct SlhDsaKeyLengthError(pub usize);
+/// The key as consensus names a validator by it.
+impl From<SlhDsaKeyBytes> for SlhDsaPubKey {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        SlhDsaPubKey::try_from(key.as_slice())
+            .expect("the contract's SLH-DSA keys have the length of a consensus key")
+    }
+}
+
+// A consensus parameter set with another key length fails the build here rather than panicking in
+// the `expect` above.
+const _: () = assert!(
+    ConsensusParameterSet::PUBLIC_KEY_LEN == 32,
+    "the contract's SLH-DSA keys must have the length of a consensus key"
+);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
