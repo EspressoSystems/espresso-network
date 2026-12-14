@@ -12,7 +12,7 @@ use hotshot_types::{
     x25519,
 };
 use tagged_base64::TaggedBase64;
-use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION, Version};
+use versions::{SLH_DSA_VERSION, Version};
 
 /// Keys can be specified in one of three ways:
 /// * A mnemonic phrase
@@ -121,6 +121,27 @@ pub fn slh_dsa_secret_required(max_supported: Version) -> bool {
 }
 
 impl KeySet {
+    /// Checks that a node built with `max_supported` as its highest protocol version may start
+    /// with this key set: without an SLH-DSA secret it warns, and from the release that supports
+    /// the signing version it fails.
+    pub fn check_slh_dsa_secret(&self, max_supported: Version) -> anyhow::Result<()> {
+        if self.slh_dsa.is_some() {
+            return Ok(());
+        }
+        if slh_dsa_secret_required(max_supported) {
+            bail!(
+                "no SLH-DSA key provided: set ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, add it to the \
+                 key file, or use a mnemonic"
+            );
+        }
+        tracing::warn!(
+            "No SLH-DSA key is configured. No action is needed yet: a later release, which runs \
+             protocol {SLH_DSA_VERSION}, will need one (ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, the \
+             key file entry, or a mnemonic)."
+        );
+        Ok(())
+    }
+
     /// Derive a keyset from a mnemonic, at `index` or 0.
     pub fn from_mnemonic(mnemonic: Mnemonic<English>, index: Option<u64>) -> anyhow::Result<Self> {
         Self::try_from(KeySetOptions {
@@ -252,9 +273,6 @@ impl TryFrom<KeySetOptions> for KeySet {
                     .secret_key()
             },
         };
-        if slh_dsa.is_none() {
-            missing_slh_dsa_key()?;
-        }
 
         Ok(Self {
             staking,
@@ -294,23 +312,6 @@ fn slh_dsa_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<SlhDs
 
 fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
     Ok(SlhDsaPrivKey::try_from(&TaggedBase64::parse(raw)?)?)
-}
-
-/// Warns that no SLH-DSA key is configured, or fails once this binary supports the signing
-/// version.
-fn missing_slh_dsa_key() -> anyhow::Result<()> {
-    if slh_dsa_secret_required(MAX_SUPPORTED_VERSION) {
-        bail!(
-            "no SLH-DSA key provided: set ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, add it to the key \
-             file, or use a mnemonic"
-        );
-    }
-    tracing::warn!(
-        "No SLH-DSA key provided. Protocol {SLH_DSA_VERSION} signs with SLH-DSA, and a release \
-         that supports it will not start without one (via ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY, the \
-         key file or a mnemonic)."
-    );
-    Ok(())
 }
 
 /// Look up a key file variable by new name, falling back to the deprecated
