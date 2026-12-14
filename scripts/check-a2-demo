@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Checks of the local a2 network of process-compose-a2.yaml.
+#
+#   check-a2-demo wait-for-height URL HEIGHT
+#       Waits until the API service at URL has decided HEIGHT.
+#   check-a2-demo check REFERENCE URL EPOCH_HEIGHT
+#       Waits until the API service at URL, whose deployment started late with an empty store,
+#       serves what the one at REFERENCE does: every header, and the stake table of every epoch.
+#
+# Dependencies: curl, jq.
+set -euo pipefail
+
+readonly POLL_INTERVAL=2
+readonly TIMEOUT=${A2_CHECK_TIMEOUT:-600}
+
+log() {
+  echo "[check-a2-demo] $*" >&2
+}
+
+get() {
+  curl -sSf "$1"
+}
+
+height() {
+  get "$1/v2/status/block-height" 2>/dev/null | jq -r '.height // empty' || true
+}
+
+wait_for_height() {
+  local url=$1 target=$2 waited=0 h
+  until h=$(height "$url") && [ -n "$h" ] && [ "$h" -ge "$target" ]; do
+    [ "$waited" -ge "$TIMEOUT" ] && { log "$url is at height ${h:-none}, not $target"; return 1; }
+    sleep "$POLL_INTERVAL"
+    waited=$((waited + POLL_INTERVAL))
+  done
+  log "$url is at height $h"
+}
+
+# The response of PATH from URL, or nothing; with the retries a repair still in progress needs.
+same_at() {
+  local reference=$1 url=$2 path=$3 waited=0 want got
+  want=$(get "$reference$path" | jq -S .)
+  until got=$(get "$url$path" 2>/dev/null | jq -S .) && [ "$got" = "$want" ]; do
+    if [ "$waited" -ge "$TIMEOUT" ]; then
+      log "$url$path differs from $reference$path"
+      diff <(echo "$want") <(echo "$got") | head -20 >&2 || true
+      return 1
+    fi
+    sleep "$POLL_INTERVAL"
+    waited=$((waited + POLL_INTERVAL))
+  done
+}
+
+check() {
+  local reference=$1 url=$2 epoch_height=$3 newest epoch last_epoch
+  newest=$(height "$reference")
+  wait_for_height "$url" "$newest"
+  # Decided heights end one before the block height.
+  newest=$((newest - 1))
+  log "comparing the headers of heights 0 to $newest"
+  for ((h = 0; h <= newest; h++)); do
+    same_at "$reference" "$url" "/v2/availability/header?height=$h"
+  done
+  # The newest epoch whose stake table both have: the one after the newest height's.
+  last_epoch=$((newest / epoch_height + 1))
+  log "comparing the stake tables of epochs 1 to $last_epoch"
+  for ((epoch = 1; epoch <= last_epoch; epoch++)); do
+    same_at "$reference" "$url" "/v2/node/stake-table?epoch=$epoch"
+  done
+  log "comparing the catchup state at height $newest"
+  same_at "$reference" "$url" "/v2/catchup/blocks-frontier?height=$newest"
+  log "all checks passed"
+}
+
+case "${1:-}" in
+  wait-for-height) wait_for_height "$2" "$3" ;;
+  check) check "$2" "$3" "$4" ;;
+  *) echo "usage: $0 wait-for-height URL HEIGHT | check REFERENCE URL EPOCH_HEIGHT" >&2; exit 2 ;;
+esac

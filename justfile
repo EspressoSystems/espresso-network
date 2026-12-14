@@ -153,6 +153,18 @@ demo-native-ff *args: (build "test" "--no-default-features")
 bench-block-build *args:
     scripts/bench-block-build "$@"
 
+# The binaries of the a2 demo
+build-a2:
+    cargo build --profile test -p consensus-node -p store-service -p api-service -p espresso-deploy -p staking-cli --bins --features store-service/postgres
+
+# A local a2 network of five deployments, see process-compose-a2.yaml
+demo-a2 *args: build-a2
+    scripts/demo-native -f process-compose-a2.yaml {{args}}
+
+# Runs the a2 demo until node 4's late deployment serves what node 0's does
+test-demo-a2: build-a2
+    scripts/test-demo-a2
+
 demo-native-benchmark:
     cargo build --release --features benchmarking
     scripts/demo-native
