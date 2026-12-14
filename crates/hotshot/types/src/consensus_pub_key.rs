@@ -4,7 +4,7 @@
 //! as its signature key without changing a stored or sent byte.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
     str::FromStr,
@@ -119,6 +119,9 @@ impl SignatureKey for ConsensusPubKey {
             data,
             &ConsensusQc::Bls(aggregate.clone(), certificate.signers().to_bitvec()),
         )?;
+        // Every voter signs the same data, so a signer whose record names another signer's key
+        // could count with a copy of that signer's SLH-DSA signature.
+        let mut used = BTreeSet::new();
         let signers = certificate.signers().iter_ones();
         for (entry, signature) in signers.zip(certificate.signatures()) {
             let Some(Self::SlhDsa(key)) = registered[entry] else {
@@ -126,6 +129,11 @@ impl SignatureKey for ConsensusPubKey {
                     "stake table entry {entry} signed without a registered SLH-DSA key"
                 )));
             };
+            if !used.insert(key) {
+                return Err(SignatureError::ParameterError(format!(
+                    "stake table entry {entry} signed with the SLH-DSA key of another signer"
+                )));
+            }
             key.verify(data, signature).map_err(|err| {
                 SignatureError::VerificationError(format!(
                     "the SLH-DSA signature of stake table entry {entry} does not verify: {err}"
