@@ -17,7 +17,7 @@ use hotshot_types::data::EpochNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction};
 
 use crate::{
-    sql::{EVENTS_UNTIL, code, int, last_before, start, uint},
+    sql::{CHECKPOINT, CHECKPOINT_EPOCH, EVENTS_UNTIL, code, int, last_before, start, uint},
     store::{Backend, Part, Write},
 };
 
@@ -145,6 +145,22 @@ impl Backend for Postgres {
         Ok((Some(until), events))
     }
 
+    async fn checkpoint(&self) -> anyhow::Result<Option<(EpochNumber, Bytes)>> {
+        // Both reads see the database as of the first.
+        let mut txn = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *txn)
+            .await?;
+        let Some(epoch) = checkpoint_epoch(&mut txn).await? else {
+            return Ok(None);
+        };
+        let value = meta(&mut txn, CHECKPOINT)
+            .await?
+            .context("checkpoint missing")?;
+        txn.commit().await?;
+        Ok(Some((epoch, value.into())))
+    }
+
     async fn write(&self, writes: Vec<Write>) -> anyhow::Result<()> {
         let mut txn = locked(&self.pool).await?;
         for write in writes {
@@ -210,12 +226,29 @@ impl Backend for Postgres {
                     .execute(&mut *txn)
                     .await?;
                 },
+                Write::Checkpoint {
+                    expected,
+                    epoch,
+                    l1_block,
+                    value,
+                } => {
+                    Write::check_checkpoint(expected, checkpoint_epoch(&mut txn).await?)?;
+                    put_meta(&mut txn, CHECKPOINT_EPOCH, &key::u64(*epoch)).await?;
+                    put_meta(&mut txn, CHECKPOINT, &value).await?;
+                    // Every stored block fits a 64-bit integer.
+                    sqlx::query("DELETE FROM membership_events WHERE l1_block <= $1")
+                        .bind(i64::try_from(l1_block).unwrap_or(i64::MAX))
+                        .execute(&mut *txn)
+                        .await?;
+                },
                 Write::ClearEvents => {
                     sqlx::query("DELETE FROM membership_events")
                         .execute(&mut *txn)
                         .await?;
-                    sqlx::query("DELETE FROM membership_meta WHERE key = $1")
+                    sqlx::query("DELETE FROM membership_meta WHERE key IN ($1, $2, $3)")
                         .bind(EVENTS_UNTIL)
+                        .bind(CHECKPOINT_EPOCH)
+                        .bind(CHECKPOINT)
                         .execute(&mut *txn)
                         .await?;
                 },
@@ -269,6 +302,38 @@ async fn put(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// The value of `key` in `membership_meta`.
+async fn meta(conn: &mut sqlx::PgConnection, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let row = sqlx::query("SELECT value FROM membership_meta WHERE key = $1")
+        .bind(key)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+async fn put_meta(conn: &mut sqlx::PgConnection, key: &str, value: &[u8]) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO membership_meta (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The epoch of the stored checkpoint.
+async fn checkpoint_epoch(conn: &mut sqlx::PgConnection) -> anyhow::Result<Option<EpochNumber>> {
+    meta(conn, CHECKPOINT_EPOCH)
+        .await?
+        .map(|value| {
+            let epoch = key::decode_u64(&value).context("malformed checkpoint epoch")?;
+            Ok(EpochNumber::new(epoch))
+        })
+        .transpose()
 }
 
 /// The L1 block up to which every event is stored.

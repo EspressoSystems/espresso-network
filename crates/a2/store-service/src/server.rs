@@ -10,7 +10,8 @@ use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardBalances, Store,
+    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardBalances,
+    Store,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
@@ -272,6 +273,17 @@ impl proto::store_server::Store for Service {
         }))
     }
 
+    async fn get_checkpoint(
+        &self,
+        _: Request<proto::GetCheckpointRequest>,
+    ) -> Answer<proto::GetCheckpointResponse> {
+        let checkpoint = self.store.checkpoint().await.map_err(internal)?;
+        let checkpoint = checkpoint.as_ref().map(encode_json).transpose();
+        Ok(Response::new(proto::GetCheckpointResponse {
+            checkpoint: checkpoint.map_err(internal)?,
+        }))
+    }
+
     async fn get_drb_input(
         &self,
         request: Request<proto::GetDrbInputRequest>,
@@ -444,6 +456,44 @@ impl proto::store_server::Store for Service {
         let input = decode(&request.into_inner().input).map_err(invalid)?;
         self.store.save_drb_input(input).await.map_err(internal)?;
         Ok(Response::new(proto::SaveDrbInputResponse {}))
+    }
+
+    async fn save_stake_table(
+        &self,
+        request: Request<proto::SaveStakeTableRequest>,
+    ) -> Answer<proto::SaveStakeTableResponse> {
+        let request = request.into_inner();
+        let table: Vec<_> = decode(&request.table).map_err(invalid)?;
+        let epoch = EpochNumber::new(request.epoch);
+        self.store
+            .save_stake_table(epoch, &table)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveStakeTableResponse {}))
+    }
+
+    async fn save_checkpoint(
+        &self,
+        request: Request<proto::SaveCheckpointRequest>,
+    ) -> Answer<proto::SaveCheckpointResponse> {
+        let request = request.into_inner();
+        let checkpoint = decode_json(&request.checkpoint).map_err(invalid)?;
+        let expected = request.expected.map(EpochNumber::new);
+        match self.store.save_checkpoint(expected, &checkpoint).await {
+            Ok(()) => Ok(Response::new(proto::SaveCheckpointResponse {})),
+            Err(err) if err.is::<CheckpointMoved>() => Err(Status::aborted(format!("{err:#}"))),
+            Err(err) => Err(internal(err)),
+        }
+    }
+
+    async fn forget_epochs_before(
+        &self,
+        request: Request<proto::ForgetEpochsBeforeRequest>,
+    ) -> Answer<proto::ForgetEpochsBeforeResponse> {
+        let epoch = EpochNumber::new(request.into_inner().epoch);
+        let forgotten = self.store.forget_epochs_before(epoch).await;
+        forgotten.map_err(internal)?;
+        Ok(Response::new(proto::ForgetEpochsBeforeResponse {}))
     }
 
     async fn get_state_row(

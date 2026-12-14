@@ -1,8 +1,8 @@
 //! What consensus sends about each epoch besides the chain.
 //!
 //! Consensus sends the stake table of each epoch, and the service records the validators signed
-//! for an epoch, with the decide log. The store keeps every stake table, and the service records
-//! of the latest [`RETAINED_EPOCHS`] epochs.
+//! for an epoch, with the decide log. The store keeps the stake tables until it is told to forget
+//! those of old epochs, and the service records of the latest [`RETAINED_EPOCHS`] epochs.
 //!
 //! The node sends an epoch's records again whenever it holds more, each time to whichever store
 //! service takes them, so they can arrive out of order. The store therefore joins the records it
@@ -104,6 +104,11 @@ impl EpochStore {
         self.backend.put_stake_table(*epoch, encode(&table)?).await
     }
 
+    /// Forgets the stake tables of the epochs before `epoch`.
+    pub async fn forget_stake_tables_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        self.backend.delete_stake_tables_before(*epoch).await
+    }
+
     /// Joins the service records of `epoch`, each an encoded `SignedServiceRecord`, with those
     /// stored, as [`merge`] does.
     ///
@@ -183,6 +188,8 @@ trait Backend: Send + Sync + 'static {
 
     async fn put_stake_table(&self, epoch: u64, table: Bytes) -> anyhow::Result<()>;
 
+    async fn delete_stake_tables_before(&self, epoch: u64) -> anyhow::Result<()>;
+
     /// Joins `records` with those of `epoch`, as [`merge`] does, and forgets the records of the
     /// epochs before `keep_from`.
     ///
@@ -234,12 +241,18 @@ pub(crate) mod tests {
         conformance(|| async { EpochStore::memory() }).await;
     }
 
+    /// Stake tables are kept until those of the epochs before a given one are forgotten.
     async fn keeps_stake_tables(store: EpochStore) {
         let table: Vec<PeerConfig<SeqTypes>> = Vec::new();
         let epoch = EpochNumber::new(3);
         store.save_stake_table(epoch, &table).await.unwrap();
-        assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table));
+        assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table.clone()));
         assert_eq!(store.stake_table(epoch + 1).await.unwrap(), None);
+
+        store.save_stake_table(epoch + 2, &table).await.unwrap();
+        store.forget_stake_tables_before(epoch + 1).await.unwrap();
+        assert_eq!(store.stake_table(epoch).await.unwrap(), None);
+        assert_eq!(store.stake_table(epoch + 2).await.unwrap(), Some(table));
     }
 
     async fn keeps_the_records_of_the_latest_epochs(store: EpochStore) {

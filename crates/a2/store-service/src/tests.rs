@@ -24,7 +24,7 @@ use hotshot_types::{
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
     traits::block_contents::BlockHeader,
 };
-use membership::{EpochMembership, MembershipStore};
+use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
     BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
@@ -393,6 +393,52 @@ async fn stake_tables_and_records_read_back_as_saved() {
         assert_eq!(store.service_records(Some(epoch)).await.unwrap(), latest);
         assert_eq!(store.service_records(Some(epoch + 1)).await.unwrap(), None);
     }
+}
+
+/// A checkpoint saved through a store service replaces the events up to its block, one saved
+/// over another than the expected comes back as moved, and old epochs are forgotten.
+#[tokio::test]
+async fn checkpoints_and_old_epochs_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let exit = |block: u64| {
+        let validator = Address::with_last_byte(block as u8);
+        let exit = StakeTableEvent::Deregister(StakeTableV3::ValidatorExit { validator });
+        ((block, 0), exit)
+    };
+    let events: Vec<_> = (1..=4).map(exit).collect();
+    remote.save_events(4, events.clone()).await.unwrap();
+    let table: Vec<PeerConfig<espresso_types::SeqTypes>> = Vec::new();
+    let mut membership = EpochMembership::default();
+    membership.stake = Some((Default::default(), None, None));
+    for epoch in [5, 8] {
+        let epoch = EpochNumber::new(epoch);
+        remote.save_stake_table(epoch, &table).await.unwrap();
+        remote
+            .save_membership(epoch, membership.clone())
+            .await
+            .unwrap();
+    }
+
+    let checkpoint = Checkpoint::new(EpochNumber::new(8), 2, Default::default());
+    remote.save_checkpoint(None, &checkpoint).await.unwrap();
+    assert_eq!(remote.checkpoint().await.unwrap(), Some(checkpoint.clone()));
+    let read = remote.events((0, 0), u64::MAX, 10).await.unwrap();
+    assert_eq!(read.events, events[2..].to_vec());
+    let err = remote.save_checkpoint(None, &checkpoint).await.unwrap_err();
+    assert!(err.is::<CheckpointMoved>(), "{err:#}");
+
+    remote
+        .forget_epochs_before(EpochNumber::new(6))
+        .await
+        .unwrap();
+    let (old, kept) = (EpochNumber::new(5), EpochNumber::new(8));
+    assert_eq!(remote.stake_table(old).await.unwrap(), None);
+    assert_eq!(remote.stake_table(kept).await.unwrap(), Some(table));
+    assert_eq!(
+        remote.membership(old).await.unwrap(),
+        EpochMembership::default()
+    );
+    assert_eq!(remote.membership(kept).await.unwrap(), membership);
 }
 
 /// A lease taken through a store service is held by its holder alone until its time runs out.

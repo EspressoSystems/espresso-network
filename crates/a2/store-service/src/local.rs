@@ -24,7 +24,7 @@ use hotshot_types::{
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
-use membership::{EpochMembership, MembershipStore, StakeEvents};
+use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
     BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
     PayloadStatus, RangeTotals, Record, RewardBalances, StateRow, Store,
@@ -72,15 +72,6 @@ impl LocalStore {
         chunks: impl Stream<Item = anyhow::Result<Bytes>>,
     ) -> anyhow::Result<()> {
         self.payloads.hold(commitment, ns_table, size, chunks).await
-    }
-
-    /// Stores the stake table of `epoch` as consensus sent it.
-    pub async fn save_stake_table(
-        &self,
-        epoch: EpochNumber,
-        table: &[PeerConfig<SeqTypes>],
-    ) -> anyhow::Result<()> {
-        self.epochs.save_stake_table(epoch, table).await
     }
 
     /// Joins the service records of `epoch` that consensus sent with those stored.
@@ -210,6 +201,10 @@ impl Store for LocalStore {
         self.membership.events(from, to, limit).await
     }
 
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        self.membership.checkpoint().await
+    }
+
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
         self.membership.drb_input(epoch).await
     }
@@ -318,6 +313,27 @@ impl Store for LocalStore {
 
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()> {
         self.membership.save_drb_input(input).await
+    }
+
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()> {
+        self.epochs.save_stake_table(epoch, table).await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()> {
+        self.membership.save_checkpoint(expected, checkpoint).await
+    }
+
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        self.epochs.forget_stake_tables_before(epoch).await?;
+        self.membership.forget_before(epoch).await
     }
 
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {

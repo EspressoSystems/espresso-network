@@ -25,7 +25,7 @@ use hotshot_types::{
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
     traits::EncodeBytes,
 };
-use membership::{EpochMembership, StakeEvents};
+use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
 use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
@@ -275,6 +275,16 @@ impl Store for RemoteStore {
         decode_json(&response.events).context("decoding stake-table events")
     }
 
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        let request = proto::GetCheckpointRequest {};
+        let response = self.client().get_checkpoint(request).await?.into_inner();
+        let checkpoint = response
+            .checkpoint
+            .map(|json| decode_json(&json))
+            .transpose();
+        checkpoint.context("decoding the checkpoint")
+    }
+
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
         let request = proto::GetDrbInputRequest { epoch };
         let response = self.client().get_drb_input(request).await?.into_inner();
@@ -497,6 +507,43 @@ impl Store for RemoteStore {
             input: encode(&input)?,
         };
         self.client().save_drb_input(request).await?;
+        Ok(())
+    }
+
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveStakeTableRequest {
+            epoch: *epoch,
+            table: encode(&table)?,
+        };
+        self.client().save_stake_table(request).await?;
+        Ok(())
+    }
+
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveCheckpointRequest {
+            expected: expected.map(|epoch| *epoch),
+            checkpoint: encode_json(checkpoint)?,
+        };
+        match self.client().save_checkpoint(request).await {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                Err(CheckpointMoved { expected }.into())
+            },
+            Err(status) => Err(status.into()),
+        }
+    }
+
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        let request = proto::ForgetEpochsBeforeRequest { epoch: *epoch };
+        self.client().forget_epochs_before(request).await?;
         Ok(())
     }
 

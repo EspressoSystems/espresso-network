@@ -40,7 +40,7 @@ use hotshot_types::{
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
-pub use membership::{EpochMembership, StakeEvents};
+pub use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
 
 pub use crate::{
     chain::{
@@ -176,6 +176,9 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// store holds every event. The next page starts after the last event returned.
     async fn events(&self, from: EventKey, to: u64, limit: usize) -> anyhow::Result<StakeEvents>;
 
+    /// The checkpoint the store holds in place of the events up to its L1 block, if any.
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>>;
+
     /// The progress of the DRB computation of `epoch`.
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>>;
 
@@ -297,6 +300,28 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     ///
     /// It is an error if it is older than the progress stored.
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()>;
+
+    /// Stores the stake table of `epoch`, replacing one stored.
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()>;
+
+    /// Replaces the checkpoint of epoch `expected`, or none, with `checkpoint`, and deletes the
+    /// events up to its L1 block, in one commit.
+    ///
+    /// Fails with [`CheckpointMoved`] and changes nothing if the store holds another checkpoint,
+    /// as when another writer moved it first.
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()>;
+
+    /// Forgets the stake tables, and what the store keeps of the membership, of the epochs before
+    /// `epoch`.
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()>;
 
     /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
     /// it now.

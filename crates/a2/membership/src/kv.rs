@@ -23,6 +23,12 @@ pub(crate) struct Kv<S> {
 /// The key of how far the events go in [`meta_table`].
 const EVENTS_UNTIL: &[u8] = b"events-until";
 
+/// The key of the checkpoint's epoch in [`meta_table`].
+const CHECKPOINT_EPOCH: &[u8] = b"checkpoint-epoch";
+
+/// The key of the checkpoint in [`meta_table`].
+const CHECKPOINT: &[u8] = b"checkpoint";
+
 impl<S: Store> Kv<S> {
     pub(crate) fn new(store: Arc<S>) -> Self {
         Self { store }
@@ -77,6 +83,17 @@ impl<S: Store> Backend for Kv<S> {
                 .take(limit)
                 .map(|(epoch, v)| (epoch, Bytes::copy_from_slice(v.as_ref())))
                 .collect())
+        })
+        .await
+    }
+
+    async fn checkpoint(&self) -> anyhow::Result<Option<(EpochNumber, Bytes)>> {
+        self.read(|snapshot| {
+            let Some(epoch) = checkpoint_epoch(snapshot)? else {
+                return Ok(None);
+            };
+            let value = get(snapshot, &meta_table(), CHECKPOINT)?.context("checkpoint missing")?;
+            Ok(Some((epoch, value)))
         })
         .await
     }
@@ -172,9 +189,23 @@ fn batch(snapshot: &impl Snapshot, writes: Vec<Write>) -> anyhow::Result<Batch> 
                 }
                 batch.put(&meta_table(), EVENTS_UNTIL, key::u64(until).to_vec());
             },
+            Write::Checkpoint {
+                expected,
+                epoch,
+                l1_block,
+                value,
+            } => {
+                Write::check_checkpoint(expected, checkpoint_epoch(snapshot)?)?;
+                batch.put(&meta_table(), CHECKPOINT_EPOCH, key::u64(*epoch).to_vec());
+                batch.put(&meta_table(), CHECKPOINT, value);
+                let after = key::u64_pair(l1_block.saturating_add(1), 0).to_vec();
+                batch.delete_range(&events_table(), KeyRange::before(after));
+            },
             Write::ClearEvents => {
                 batch.drop_table(&events_table());
                 batch.delete(&meta_table(), EVENTS_UNTIL);
+                batch.delete(&meta_table(), CHECKPOINT_EPOCH);
+                batch.delete(&meta_table(), CHECKPOINT);
             },
         }
     }
@@ -206,6 +237,13 @@ fn get(snapshot: &impl Snapshot, table: &Table, key: &[u8]) -> anyhow::Result<Op
 fn events_until(snapshot: &impl Snapshot) -> anyhow::Result<Option<u64>> {
     get(snapshot, &meta_table(), EVENTS_UNTIL)?
         .map(|value| key::decode_u64(&value).context("malformed event mark"))
+        .transpose()
+}
+
+/// The epoch of the stored checkpoint.
+fn checkpoint_epoch(snapshot: &impl Snapshot) -> anyhow::Result<Option<EpochNumber>> {
+    get(snapshot, &meta_table(), CHECKPOINT_EPOCH)?
+        .map(|value| epoch(&value))
         .transpose()
 }
 
