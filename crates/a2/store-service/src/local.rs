@@ -27,7 +27,7 @@ use hotshot_types::{
 use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
     BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
-    PayloadStatus, RangeTotals, Record, RewardBalances, StateRow, Store,
+    PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
 };
 
 use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore};
@@ -87,11 +87,14 @@ impl LocalStore {
     }
 
     /// Forgets the heights whose blocks are older than `retention`, but never the newest `keep`,
-    /// and the payloads no kept block has that were last in use before `retention`.
+    /// with the state after them, and the payloads no kept block has that were last in use before
+    /// `retention`.
     ///
     /// Returns how many payloads it deleted.
     pub async fn prune(&self, retention: Duration, keep: u64) -> anyhow::Result<usize> {
         self.chain.prune(retention, keep).await?;
+        let floor = self.chain.bounds().await?.floor;
+        self.states.prune_below(floor).await?;
         let unused_since = SystemTime::now()
             .checked_sub(retention)
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -243,8 +246,8 @@ impl Store for LocalStore {
         self.states.newest_row().await
     }
 
-    async fn reward_balances(&self, at: BlockNumber) -> anyhow::Result<Option<RewardBalances>> {
-        self.states.reward_balances(at).await
+    async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>> {
+        self.states.reward_balances(height).await
     }
 
     async fn chain_config(
@@ -262,7 +265,7 @@ impl Store for LocalStore {
         &self,
         height: BlockNumber,
         row: &StateRow,
-        rewards: Option<&RewardBalances>,
+        rewards: Option<&RewardWrite>,
     ) -> anyhow::Result<()> {
         self.states.save_row(height, row, rewards).await
     }

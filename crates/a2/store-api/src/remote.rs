@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::{
     BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
-    PayloadStatus, RangeTotals, Record, RewardBalances, StateRow, Store, Totals,
+    PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards, Totals,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
@@ -379,10 +379,10 @@ impl Store for RemoteStore {
             .map(|(height, row)| (BlockNumber::new(height), row)))
     }
 
-    async fn reward_balances(&self, at: BlockNumber) -> anyhow::Result<Option<RewardBalances>> {
-        let request = proto::GetRewardBalancesRequest { at: *at };
+    async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>> {
+        let request = proto::GetRewardBalancesRequest { height: *height };
         let response = self.client().get_reward_balances(request).await?;
-        decode_maybe(response.into_inner().balances).context("decoding reward balances")
+        decode_maybe(response.into_inner().rewards).context("decoding reward balances")
     }
 
     async fn chain_config(
@@ -406,7 +406,7 @@ impl Store for RemoteStore {
         &self,
         height: BlockNumber,
         row: &StateRow,
-        rewards: Option<&RewardBalances>,
+        rewards: Option<&RewardWrite>,
     ) -> anyhow::Result<()> {
         let request = proto::SaveStateRowRequest {
             height: *height,

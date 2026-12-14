@@ -1,11 +1,15 @@
-//! The state after the newest heights in memory.
+//! The state after the heights followed, in memory.
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    ops::Bound::{Excluded, Included},
+    sync::Mutex,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use super::{Backend, RowWrite};
+use super::{Backend, RewardRow, RowWrite};
 
 #[derive(Debug, Default)]
 pub(super) struct Mem {
@@ -14,9 +18,9 @@ pub(super) struct Mem {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The rows by height, each with its `rewards_at`.
-    rows: BTreeMap<u64, (u64, Bytes)>,
-    rewards: BTreeMap<u64, Bytes>,
+    rows: BTreeMap<u64, Bytes>,
+    reward_changes: BTreeMap<u64, Bytes>,
+    reward_balances: BTreeMap<u64, Bytes>,
     chain_configs: BTreeMap<Bytes, Bytes>,
     fee_balances: Option<Bytes>,
 }
@@ -24,28 +28,30 @@ struct State {
 #[async_trait]
 impl Backend for Mem {
     async fn row(&self, height: u64) -> anyhow::Result<Option<Bytes>> {
-        let state = self.state.lock().unwrap();
-        Ok(state.rows.get(&height).map(|(_, row)| row.clone()))
+        Ok(self.state.lock().unwrap().rows.get(&height).cloned())
     }
 
     async fn newest_row(&self) -> anyhow::Result<Option<(u64, Bytes)>> {
         let state = self.state.lock().unwrap();
         let newest = state.rows.last_key_value();
-        Ok(newest.map(|(height, (_, row))| (*height, row.clone())))
+        Ok(newest.map(|(height, row)| (*height, row.clone())))
     }
 
-    async fn rewards(&self, at: u64) -> anyhow::Result<Option<Bytes>> {
-        Ok(self.state.lock().unwrap().rewards.get(&at).cloned())
+    async fn rewards(&self, height: u64) -> anyhow::Result<Option<(Bytes, Vec<Bytes>)>> {
+        let state = self.state.lock().unwrap();
+        let Some((&at, all)) = state.reward_balances.range(..=height).next_back() else {
+            return Ok(None);
+        };
+        let changes = state.reward_changes.range((Excluded(at), Included(height)));
+        Ok(Some((
+            all.clone(),
+            changes.map(|(_, c)| c.clone()).collect(),
+        )))
     }
 
     async fn chain_config(&self, commitment: &[u8]) -> anyhow::Result<Option<Bytes>> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .chain_configs
-            .get(commitment)
-            .cloned())
+        let state = self.state.lock().unwrap();
+        Ok(state.chain_configs.get(commitment).cloned())
     }
 
     async fn fee_balances(&self) -> anyhow::Result<Option<Bytes>> {
@@ -54,18 +60,20 @@ impl Backend for Mem {
 
     async fn put_row(&self, write: RowWrite) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state
-            .rows
-            .entry(write.height)
-            .or_insert((write.rewards_at, write.row));
+        state.rows.entry(write.height).or_insert(write.row);
         let (commitment, config) = write.config;
         state.chain_configs.entry(commitment).or_insert(config);
-        if let Some(rewards) = write.rewards {
-            state.rewards.entry(write.height).or_insert(rewards);
-        }
-        state.rows = state.rows.split_off(&write.keep_from);
-        if let Some(oldest) = state.rows.values().map(|(at, _)| *at).min() {
-            state.rewards = state.rewards.split_off(&oldest);
+        match write.rewards {
+            None => {},
+            Some(RewardRow::Changes(changes)) => {
+                state.reward_changes.entry(write.height).or_insert(changes);
+            },
+            Some(RewardRow::All(balances)) => {
+                state
+                    .reward_balances
+                    .entry(write.height)
+                    .or_insert(balances);
+            },
         }
         Ok(())
     }
@@ -78,6 +86,22 @@ impl Backend for Mem {
 
     async fn put_fee_balances(&self, balances: Bytes) -> anyhow::Result<()> {
         self.state.lock().unwrap().fee_balances = Some(balances);
+        Ok(())
+    }
+
+    async fn prune_below(&self, height: u64) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.rows = state.rows.split_off(&height);
+        let Some(&at) = state
+            .reward_balances
+            .range(..=height)
+            .next_back()
+            .map(|(h, _)| h)
+        else {
+            return Ok(());
+        };
+        state.reward_balances = state.reward_balances.split_off(&at);
+        state.reward_changes = state.reward_changes.split_off(&(at + 1));
         Ok(())
     }
 }

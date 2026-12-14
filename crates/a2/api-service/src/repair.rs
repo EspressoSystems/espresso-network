@@ -6,8 +6,8 @@
 //! takes only what checks against the store: an item continues the stored chain, a payload and
 //! VID common data recompute the payload commitment of their header, and certificates have a
 //! quorum of the stake table the store holds for their epoch. A read of a certificate the store
-//! lacks asks peers for it too, through [`Certs`]. A [`StateFollower`] keeps the state after the
-//! newest heights, which catchup serves, and a [`StakeTableBuilder`] builds the stake tables of
+//! lacks asks peers for it too, through [`Certs`]. A [`StateFollower`] keeps the state after each
+//! height, which catchup serves, and a [`StakeTableBuilder`] builds the stake tables of
 //! the epochs consensus sent none of, from the L1 stake-table events.
 //!
 //! The API services of a deployment share one store, and each repairs it. They share the work

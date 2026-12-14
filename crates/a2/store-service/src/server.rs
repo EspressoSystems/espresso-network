@@ -10,8 +10,7 @@ use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardBalances,
-    Store,
+    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardWrite, Store,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
@@ -526,14 +525,10 @@ impl proto::store_server::Store for Service {
         &self,
         request: Request<proto::GetRewardBalancesRequest>,
     ) -> Answer<proto::GetRewardBalancesResponse> {
-        let at = BlockNumber::new(request.into_inner().at);
-        let balances = self.store.reward_balances(at).await.map_err(internal)?;
+        let height = BlockNumber::new(request.into_inner().height);
+        let rewards = self.store.reward_balances(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetRewardBalancesResponse {
-            balances: balances
-                .as_ref()
-                .map(encode)
-                .transpose()
-                .map_err(internal)?,
+            rewards: rewards.as_ref().map(encode).transpose().map_err(internal)?,
         }))
     }
 
@@ -572,7 +567,7 @@ impl proto::store_server::Store for Service {
     ) -> Answer<proto::SaveStateRowResponse> {
         let request = request.into_inner();
         let row = decode(&request.row).map_err(invalid)?;
-        let rewards: Option<RewardBalances> = request
+        let rewards: Option<RewardWrite> = request
             .rewards
             .as_deref()
             .map(decode)

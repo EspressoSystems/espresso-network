@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy::primitives::Address;
 use committable::Committable;
@@ -11,7 +11,7 @@ use espresso_types::{
 };
 use hotshot_types::{data::BlockNumber, traits::states::ValidatedState as _};
 use jf_merkle_tree_compat::{AppendableMerkleTreeScheme, MerkleTreeScheme};
-use store_api::{BlockState, Item, KEPT_STATES, Parts, StateRow, Store};
+use store_api::{BlockState, Item, Parts, RewardWrite, StateRow, Store};
 use store_service::LocalStore;
 use tokio::net::TcpListener;
 use tonic::{Code, Request};
@@ -37,28 +37,28 @@ async fn follows_the_sent_states_from_genesis() {
         store.fee_balances().await.unwrap(),
         Some(chain.fees.clone())
     );
-    let mut balances = store
-        .reward_balances(BlockNumber::new(4))
-        .await
-        .unwrap()
-        .unwrap();
-    balances.sort();
-    assert_eq!(balances, chain.balances(4));
+    assert_eq!(rewards_after(&store, 4).await.0, chain.balances(4));
 }
 
-/// A height that changes no reward balance refers to the balances of the height before.
+/// The follower stores the balances a height changed, and every balance once the changes since
+/// it last did add up to as many balances as there are; a height that changes none stores none.
 #[tokio::test]
-async fn shares_unchanged_reward_balances() {
-    let chain = Chain::new(4, |h| h != 2).await;
+async fn stores_reward_changes_and_copies_of_every_balance() {
+    let credited = [None, Some(1), Some(2), Some(1), None, Some(1), Some(2)];
+    let chain = Chain::crediting(&credited).await;
     let store = chain.store(|_| true).await;
     chain.follower(&store, vec![]).pass().await.unwrap();
-    chain.assert_followed(&store, 3).await;
-    let row = store.state_row(BlockNumber::new(2)).await.unwrap().unwrap();
-    assert_eq!(*row.rewards_at, 1);
-    assert_eq!(
-        store.reward_balances(BlockNumber::new(2)).await.unwrap(),
-        None
-    );
+    chain.assert_followed(&store, 6).await;
+    // After height 1 there is one balance, after height 2 there are two.
+    let changes = [0, 0, 1, 0, 0, 1, 0];
+    for (h, changes) in changes.into_iter().enumerate() {
+        let h = h as u64;
+        assert_eq!(
+            rewards_after(&store, h).await,
+            (chain.balances(h), changes),
+            "{h}"
+        );
+    }
 }
 
 /// A follower continues from the state the store keeps, as another follower left it.
@@ -78,7 +78,8 @@ async fn resumes_from_the_stored_state() {
     chain.assert_followed(&store, 5).await;
 }
 
-/// A height without a sent state takes the state from a peer's catchup service.
+/// A height without a sent state takes the state from a peer's catchup service, and stores only
+/// the reward balances that differ from those of the height before.
 #[tokio::test]
 async fn takes_a_missing_state_from_a_peer() {
     let chain = Chain::new(5, |_| true).await;
@@ -86,6 +87,7 @@ async fn takes_a_missing_state_from_a_peer() {
     let store = chain.store(|h| h != 3).await;
     chain.follower(&store, vec![peer]).pass().await.unwrap();
     chain.assert_followed(&store, 4).await;
+    assert_eq!(rewards_after(&store, 3).await, (chain.balances(3), 2));
 }
 
 /// A sent state whose reward changes do not make up the header's root is refused, and without
@@ -142,9 +144,7 @@ async fn refuses_a_peer_state_that_does_not_match() {
     for block in &chain.blocks {
         block.save(&liar, false).await;
     }
-    let mut lying_row = row.clone();
-    lying_row.rewards_at = BlockNumber::new(3);
-    liar.save_state_row(BlockNumber::new(3), &lying_row, Some(&wrong))
+    liar.save_state_row(BlockNumber::new(3), &row, Some(&RewardWrite::All(wrong)))
         .await
         .unwrap();
     liar.save_chain_config(&row.chain_config).await.unwrap();
@@ -155,18 +155,90 @@ async fn refuses_a_peer_state_that_does_not_match() {
     assert_eq!(store.state_row(BlockNumber::new(3)).await.unwrap(), None);
 }
 
-/// A store far behind its newest height takes the newest height's state from a peer rather
-/// than applying every height before.
+/// A follower far behind follows every height, so the store keeps the state after each.
 #[tokio::test]
-async fn jumps_to_the_newest_height_from_a_peer() {
-    let n = KEPT_STATES + 5;
-    let chain = Chain::new(n, |_| true).await;
+async fn follows_every_height_however_far_behind() {
+    let chain = Chain::new(12, |_| true).await;
     let peer = chain.followed_peer().await;
-    // Only genesis has a sent state, so applying would need the peer at every height.
+    // Only genesis has a sent state, so every later height comes from the peer.
     let store = chain.store(|h| h == 0).await;
     chain.follower(&store, vec![peer]).pass().await.unwrap();
-    chain.assert_followed(&store, n - 1).await;
-    assert_eq!(store.state_row(BlockNumber::new(1)).await.unwrap(), None);
+    chain.assert_followed(&store, 11).await;
+    for h in 0..12 {
+        assert!(
+            store
+                .state_row(BlockNumber::new(h))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// A store that pruned the heights after the state it followed starts again from a peer's state
+/// at its newest height, and has no state of the heights before.
+#[tokio::test]
+async fn starts_again_from_a_peer_past_pruned_heights() {
+    let chain = Chain::new(10, |_| true).await;
+    let peer = chain.followed_peer().await;
+    let store = memory_store();
+    for block in &chain.blocks[..3] {
+        block.save(&store, true).await;
+    }
+    chain.follower(&store, vec![]).pass().await.unwrap();
+    for block in &chain.blocks[3..] {
+        block.save(&store, false).await;
+    }
+    store.prune(Duration::from_secs(60), 2).await.unwrap();
+    assert_eq!(*store.bounds().await.unwrap().floor, 8);
+
+    chain.follower(&store, vec![peer]).pass().await.unwrap();
+    chain.assert_followed(&store, 9).await;
+    assert_eq!(store.state_row(BlockNumber::new(8)).await.unwrap(), None);
+}
+
+/// A height whose state no one has stops the follower until enough passes failed at it; then it
+/// skips to the first later height a peer has the state after, one height per pass, and goes on
+/// from there with the states consensus sent.
+#[tokio::test]
+async fn skips_the_heights_whose_state_no_one_has() {
+    let chain = Chain::new(7, |_| true).await;
+    // The peer has the state after every height but 3 and 4, where its reward balances are wrong.
+    let liar = memory_store();
+    for block in &chain.blocks {
+        block.save(&liar, false).await;
+    }
+    liar.save_fee_balances(&chain.fees).await.unwrap();
+    for (h, block) in chain.blocks.iter().enumerate() {
+        let h = h as u64;
+        let row = StateRow {
+            frontier: block.state.frontier.clone(),
+            chain_config: block.state.chain_config,
+        };
+        let balances = chain.balances(if (3..=4).contains(&h) { 2 } else { h });
+        liar.save_state_row(BlockNumber::new(h), &row, Some(&RewardWrite::All(balances)))
+            .await
+            .unwrap();
+    }
+    let peer = http_api(&liar).await.parse().unwrap();
+
+    let store = chain.store(|h| !(3..=4).contains(&h)).await;
+    let mut follower = chain.follower(&store, vec![peer]);
+    for _ in 1..super::SKIP_AFTER_FAILURES {
+        assert!(follower.pass().await.is_err());
+    }
+    follower.pass().await.unwrap();
+    chain.assert_followed(&store, 2).await;
+    // The peer lacks 4 too, so the next pass skips no further.
+    follower.pass().await.unwrap();
+    chain.assert_followed(&store, 2).await;
+    follower.pass().await.unwrap();
+    chain.assert_followed(&store, 6).await;
+    for h in [3, 4] {
+        assert_eq!(store.state_row(BlockNumber::new(h)).await.unwrap(), None);
+    }
+    assert_eq!(rewards_after(&store, 5).await, (chain.balances(5), 0));
+    assert_eq!(rewards_after(&store, 6).await, (chain.balances(6), 1));
 }
 
 /// Only the holder of the lease follows the state.
@@ -276,12 +348,14 @@ async fn serves_the_v2_fee_tree() {
     assert_eq!(status.code(), Code::NotFound, "no state is kept");
 }
 
-/// A chain from genesis in which height `h` credits `account(h)` with `h`, where `rewarded`.
+/// A chain from genesis in which height `h` sets the balance of the account it credits to `h`.
 struct Chain {
     blocks: Vec<ChainBlock>,
     fees: Vec<(FeeAccount, FeeAmount)>,
     genesis: GenesisState,
-    rewarded: Vec<bool>,
+
+    /// The account each height credits, if any.
+    credited: Vec<Option<u64>>,
 }
 
 #[derive(Clone)]
@@ -301,7 +375,16 @@ impl ChainBlock {
 }
 
 impl Chain {
+    /// A chain of `n` heights, in which height `h` credits `account(h)` where `rewarded`.
     async fn new(n: u64, rewarded: impl Fn(u64) -> bool) -> Self {
+        let credited: Vec<_> = (0..n)
+            .map(|h| (h > 0 && rewarded(h)).then_some(h))
+            .collect();
+        Self::crediting(&credited).await
+    }
+
+    /// A chain in which height `h` credits `account(credited[h])`, if any.
+    async fn crediting(credited: &[Option<u64>]) -> Self {
         let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
         let genesis_state = ValidatedState::genesis(&instance).0;
         let fees: Vec<_> = genesis_state
@@ -317,17 +400,16 @@ impl Chain {
             .resolve()
             .unwrap();
         let mut blocks_tree = BlockMerkleTree::new(BLOCK_MERKLE_TREE_HEIGHT);
-        let mut balances = Vec::new();
+        let mut balances = std::collections::BTreeMap::new();
         let mut blocks: Vec<ChainBlock> = Vec::new();
-        let mut flags = Vec::new();
-        for h in 0..n {
+        for (h, credit) in credited.iter().enumerate() {
+            let h = h as u64;
             let mut changes = Vec::new();
-            let credit = h > 0 && rewarded(h);
-            if credit {
-                changes.push((account(h), RewardAmount::from(h)));
-                balances.push((account(h), RewardAmount::from(h)));
+            if let Some(credit) = credit {
+                changes.push((account(*credit), RewardAmount::from(h)));
+                balances.insert(account(*credit), RewardAmount::from(h));
             }
-            flags.push(credit);
+            let balances: Vec<_> = balances.iter().map(|(a, b)| (*a, *b)).collect();
             if let Some(parent) = blocks.last() {
                 blocks_tree
                     .push(parent.item.proposal.block_header().commit())
@@ -361,7 +443,7 @@ impl Chain {
                 chain_config,
             },
             fees,
-            rewarded: flags,
+            credited: credited.to_vec(),
         }
     }
 
@@ -385,14 +467,15 @@ impl Chain {
         follower(store, peers, self.genesis.clone())
     }
 
-    /// The reward balances after `height`, sorted.
+    /// The reward balances after `height`, in account order.
     fn balances(&self, height: u64) -> Vec<(RewardAccountV2, RewardAmount)> {
-        let mut balances: Vec<_> = (1..=height)
-            .filter(|h| self.rewarded[*h as usize])
-            .map(|h| (account(h), RewardAmount::from(h)))
-            .collect();
-        balances.sort();
-        balances
+        let mut balances = std::collections::BTreeMap::new();
+        for (h, credit) in self.credited[..=height as usize].iter().enumerate() {
+            if let Some(credit) = credit {
+                balances.insert(account(*credit), RewardAmount::from(h as u64));
+            }
+        }
+        balances.into_iter().collect()
     }
 
     /// Asserts that `store` keeps the state after `newest` as the newest, as the chain has it.
@@ -400,16 +483,11 @@ impl Chain {
         let (height, row) = store.newest_state_row().await.unwrap().unwrap();
         assert_eq!(*height, newest);
         let state = &self.blocks[newest as usize].state;
-        let rewards_at = (0..=newest)
-            .rev()
-            .find(|h| *h == 0 || self.rewarded[*h as usize])
-            .unwrap();
         assert_eq!(
             row,
             StateRow {
                 frontier: state.frontier.clone(),
                 chain_config: state.chain_config,
-                rewards_at: BlockNumber::new(rewards_at),
             }
         );
         let commitment = state.chain_config.commit();
@@ -418,6 +496,19 @@ impl Chain {
             Some(state.chain_config)
         );
     }
+}
+
+/// The reward balances `store` keeps after `height`, with how many changes it applied.
+async fn rewards_after(
+    store: &LocalStore,
+    height: u64,
+) -> (Vec<(RewardAccountV2, RewardAmount)>, u64) {
+    let stored = store
+        .reward_balances(BlockNumber::new(height))
+        .await
+        .unwrap();
+    let stored = stored.expect("reward balances");
+    (stored.balances, stored.changes)
 }
 
 fn follower(store: &LocalStore, peers: Vec<Url>, genesis: GenesisState) -> StateFollower {

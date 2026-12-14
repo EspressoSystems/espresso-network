@@ -1,11 +1,11 @@
 //! Catchup from the store, for nodes that fall behind and for other API services.
 //!
 //! It serves the v2 catchup service and the v1 catchup paths main's nodes ask, both by decided
-//! height: a v1 path's view is ignored. The state after a height is served only while the store
-//! keeps it, for its newest [`KEPT_STATES`](store_api::KEPT_STATES) heights, as the state
-//! follower of [`repair`](crate::repair) wrote it after checking it against the height's header.
-//! Older heights are not found. The v1 paths over the v1 reward tree and over single reward
-//! accounts are not found either, since the store keeps the v2 reward balances only.
+//! height: a v1 path's view is ignored. The state after a height is served only if the store
+//! keeps it, as the state follower of [`repair`](crate::repair) wrote it after checking it against
+//! the height's header. Other heights are not found. The v1 paths over the v1 reward tree and
+//! over single reward accounts are not found either, since the store keeps the v2 reward balances
+//! only.
 
 use std::sync::Arc;
 
@@ -101,11 +101,11 @@ impl Catchup {
         if let Either::Left(_) = self.header(height).await?.reward_merkle_tree_root() {
             return Err(not_found(format!("height {height} has no v2 reward tree")));
         }
-        let row = self.row(height).await?;
-        self.store
-            .reward_balances(row.rewards_at)
-            .await?
-            .ok_or_else(|| not_found(format!("no reward balances after height {height}")))
+        self.row(height).await?;
+        let stored = self.store.reward_balances(BlockNumber::new(height)).await?;
+        let stored =
+            stored.ok_or_else(|| not_found(format!("no reward balances after height {height}")))?;
+        Ok(stored.balances)
     }
 
     async fn chain_config(&self, commitment: &str) -> anyhow::Result<ChainConfig> {
