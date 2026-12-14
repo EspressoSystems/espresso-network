@@ -153,7 +153,12 @@ fn state_cert(epoch: u64) -> LightClientStateUpdateCertificateV2<TestTypes> {
 
 /// The views of the state certificates the store holds pending.
 fn pending_state_cert_views(store: &ConsensusStore<TestTypes, FlakyStore>) -> Vec<Vec<u8>> {
-    let table = Table::new("pending-state-certs").unwrap();
+    table_keys(store, "pending-state-certs")
+}
+
+/// The keys of `table` in `store`, in order.
+fn table_keys(store: &ConsensusStore<TestTypes, FlakyStore>, table: &str) -> Vec<Vec<u8>> {
+    let table = Table::new(table).unwrap();
     let snap = store.store().snapshot().unwrap();
     snap.range(&table, &KeyRange::all())
         .unwrap()
@@ -562,6 +567,10 @@ async fn decides_state_certificates() {
     assert_eq!(log[1].state_cert, Some(state_cert(3)));
     assert_eq!(store.load().unwrap().state_cert, Some(state_cert(3)));
     assert!(pending_state_cert_views(&store).is_empty());
+    assert_eq!(
+        table_keys(&store, "state-certs"),
+        [3u64.to_be_bytes().to_vec()]
+    );
 }
 
 /// A decide that skips an epoch root leaves its state certificate to the decide that fills the
