@@ -529,6 +529,15 @@ pub(crate) fn decide_state_cert<T: NodeType>(
     Ok(())
 }
 
+/// Deletes the certificates of the epochs before `epoch`, since a restart resumes with the latest
+/// only.
+pub(crate) fn forget_state_certs_before(batch: &mut Batch, epoch: EpochNumber) {
+    batch.delete_range(
+        &STATE_CERTS,
+        KeyRange::before(Bytes::copy_from_slice(&key::u64(*epoch))),
+    );
+}
+
 /// The state certificate of the epoch root proposed in `view`, as `snap` holds it pending.
 pub(crate) fn pending_state_cert<T: NodeType>(
     snap: &impl Snapshot,

@@ -746,6 +746,7 @@ impl<T: NodeType> Decide<T> {
     ) -> Result<(), WriterError> {
         let decided = self.cert1.view_number();
         let context = |err: anyhow::Error| err.context(format!("leaves decided in view {decided}"));
+        let mut newest_cert_epoch = None;
         for (i, leaf) in self.leaves.iter().enumerate() {
             let view = leaf.view_number();
             let state_cert = match self.state_certs.get(&view) {
@@ -756,6 +757,7 @@ impl<T: NodeType> Decide<T> {
             if let Some(cert) = &state_cert {
                 store::decide_state_cert(batch, view, cert)
                     .map_err(|err| WriterError::Encoding(context(err)))?;
+                newest_cert_epoch = newest_cert_epoch.max(Some(cert.epoch));
             }
             // Leaves are newest first: the one before in the slice is the child.
             let cert1 = match i {
@@ -773,6 +775,9 @@ impl<T: NodeType> Decide<T> {
                 leaf: leaf.clone(),
             };
             store::put_decided(batch, &entry).map_err(|err| WriterError::Encoding(context(err)))?;
+        }
+        if let Some(epoch) = newest_cert_epoch {
+            store::forget_state_certs_before(batch, epoch);
         }
         Ok(())
     }
