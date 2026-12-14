@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Debug},
+    hash::Hash,
     sync::Arc,
 };
 
@@ -48,7 +49,7 @@ where
 struct Inner<T: NodeType, S> {
     table: S,
     /// The SLH-DSA key registered for each validator, by its BLS key, for every epoch.
-    registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
+    registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     first_epoch: EpochNumber,
     epochs: HashSet<EpochNumber>,
     drbs: HashSet<EpochNumber>,
@@ -90,7 +91,7 @@ where
                     quorum_members.into_iter().map(Into::into).collect(),
                     da_members.into_iter().map(Into::into).collect(),
                 ),
-                registered_slh_dsa_keys: Arc::default(),
+                registered_keys: Arc::default(),
                 first_epoch,
                 epochs: HashSet::new(),
                 drbs: HashSet::new(),
@@ -135,11 +136,11 @@ where
     /// `key` names, in every epoch. Test setup only: in the node the key comes
     /// from the validator's record on L1.
     ///
-    /// Register an SLH-DSA key for one BLS key only: `registered_bls_key` looks
-    /// the BLS key up from the SLH-DSA key, and would pick either of two.
+    /// Two BLS keys may register one SLH-DSA key, as a record that claims another
+    /// validator's key does: `registered_bls_key` then gives no BLS key for it.
     pub fn register_slh_dsa_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
         let mut inner = self.inner.write();
-        Arc::make_mut(&mut inner.registered_slh_dsa_keys).insert(key, slh_dsa_key);
+        Arc::make_mut(&mut inner.registered_keys).register(key, slh_dsa_key);
     }
 
     /// Mark `epoch` as having a stake table and DRB result, bypassing the
@@ -197,7 +198,7 @@ where
             inner.first_epoch,
             has_drb,
             inner.table.clone(),
-            Arc::clone(&inner.registered_slh_dsa_keys),
+            Arc::clone(&inner.registered_keys),
         ))
     }
 
@@ -352,7 +353,7 @@ where
     committee_keys: Vec<T::SignatureKey>,
     da_committee_keys: Vec<T::SignatureKey>,
     table: S,
-    registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
+    registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -366,7 +367,7 @@ where
         first_epoch: EpochNumber,
         has_drb: bool,
         table: S,
-        registered_slh_dsa_keys: Arc<HashMap<T::SignatureKey, T::SignatureKey>>,
+        registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     ) -> Self {
         let stake_entries = table.stake_table(*epoch);
         let da_entries = table.da_stake_table(*epoch);
@@ -386,7 +387,7 @@ where
             committee_keys,
             da_committee_keys,
             table,
-            registered_slh_dsa_keys,
+            registered_keys,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -407,7 +408,7 @@ where
             committee_keys: self.committee_keys.clone(),
             da_committee_keys: self.da_committee_keys.clone(),
             table: self.table.clone(),
-            registered_slh_dsa_keys: Arc::clone(&self.registered_slh_dsa_keys),
+            registered_keys: Arc::clone(&self.registered_keys),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -488,20 +489,17 @@ where
         if key.scheme() == SchemeId::SlhDsa {
             return Some(key.clone());
         }
-        self.registered_slh_dsa_keys.get(key).cloned()
+        self.registered_keys.slh_dsa_key(key).cloned()
     }
 
     /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
-    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded, which maps one BLS
-    /// key to each SLH-DSA key.
+    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded.
     fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
         self.stake(key)?;
         if key.scheme() == SchemeId::Bls {
             return Some(key.clone());
         }
-        self.registered_slh_dsa_keys
-            .iter()
-            .find_map(|(bls_key, slh_dsa_key)| (slh_dsa_key == key).then(|| bls_key.clone()))
+        self.registered_keys.bls_key(key).cloned()
     }
 
     fn has_stake(&self, key: &T::SignatureKey) -> bool {
@@ -642,5 +640,55 @@ mod tests {
         >(&quorum, &da);
         add_da_committees(&members);
         assert_genesis_stake_tables(&members, &quorum, &da);
+    }
+}
+
+/// The SLH-DSA key each validator registered, by its BLS key, and the reverse.
+#[derive(Clone, Debug)]
+struct RegisteredKeys<K> {
+    slh_dsa_by_bls: HashMap<K, K>,
+    /// The BLS keys that registered each SLH-DSA key.
+    bls_by_slh_dsa: HashMap<K, HashSet<K>>,
+}
+
+impl<K> Default for RegisteredKeys<K> {
+    fn default() -> Self {
+        Self {
+            slh_dsa_by_bls: HashMap::new(),
+            bls_by_slh_dsa: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> RegisteredKeys<K> {
+    /// Register `slh_dsa_key` for `bls_key`, in place of the key it registered before.
+    fn register(&mut self, bls_key: K, slh_dsa_key: K) {
+        if let Some(old) = self
+            .slh_dsa_by_bls
+            .insert(bls_key.clone(), slh_dsa_key.clone())
+            && let Some(holders) = self.bls_by_slh_dsa.get_mut(&old)
+        {
+            holders.remove(&bls_key);
+            if holders.is_empty() {
+                self.bls_by_slh_dsa.remove(&old);
+            }
+        }
+        self.bls_by_slh_dsa
+            .entry(slh_dsa_key)
+            .or_default()
+            .insert(bls_key);
+    }
+
+    fn slh_dsa_key(&self, bls_key: &K) -> Option<&K> {
+        self.slh_dsa_by_bls.get(bls_key)
+    }
+
+    /// The one BLS key that registered `slh_dsa_key`; `None` when none or several did.
+    fn bls_key(&self, slh_dsa_key: &K) -> Option<&K> {
+        let mut holders = self.bls_by_slh_dsa.get(slh_dsa_key)?.iter();
+        match (holders.next(), holders.next()) {
+            (Some(bls_key), None) => Some(bls_key),
+            _ => None,
+        }
     }
 }
