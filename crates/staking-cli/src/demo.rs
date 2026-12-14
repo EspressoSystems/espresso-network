@@ -9,7 +9,7 @@ use alloy::{
     contract::Error as ContractError,
     network::{Ethereum, EthereumWallet, TransactionBuilder as _},
     primitives::{
-        Address, U256,
+        Address, FixedBytes, U256,
         utils::{format_ether, parse_ether},
     },
     providers::{PendingTransactionBuilder, Provider, ProviderBuilder, WalletProvider},
@@ -30,10 +30,13 @@ use espresso_keyset::KeySet;
 use espresso_types::parse_duration;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use hotshot_contract_adapter::{
-    sol_types::{EspToken, StakeTableV3},
+    sol_types::{EspToken, StakeTableV3, StakeTableV4},
     stake_table::StakeTableContractVersion,
 };
-use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, x25519};
+use hotshot_types::{
+    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+    x25519,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use thiserror::Error;
@@ -41,14 +44,14 @@ use url::Url;
 
 use crate::{
     Config, DEMO_VALIDATOR_START_INDEX,
-    info::fetch_token_address,
+    info::{fetch_stake_table_version, fetch_token_address},
     metadata::MetadataUri,
     parse::{
         Commission, ParseCommissionError, parse_bls_priv_key, parse_state_priv_key,
         parse_x25519_priv_key,
     },
     receipt::ReceiptExt as _,
-    signature::NodeSignatures,
+    signature::{NodeSignatures, SlhDsaProof},
     transaction::Transaction,
     tx_log::{TxInput, TxLog, TxPhase, execute_signed_tx_log, sign_all_transactions},
 };
@@ -180,6 +183,15 @@ pub enum DemoCommands {
         /// Number of concurrent transaction submissions
         #[clap(long, default_value_t = crate::tx_log::DEFAULT_CONCURRENCY)]
         concurrency: usize,
+    },
+    /// Set the SLH-DSA key of every demo validator on StakeTable V4.
+    ///
+    /// Water test only: the keys come from `ESPRESSO_NODE_KEY_MNEMONIC` at the indices `demo
+    /// stake` uses, so they are the keys the nodes derive.
+    UpdateSlhDsaKeys {
+        /// The number of validators to update.
+        #[clap(long, default_value_t = 5)]
+        num_validators: u16,
     },
     /// Deploy staking contracts for testing (requires --features testing)
     #[cfg(feature = "testing")]
@@ -1758,6 +1770,61 @@ pub struct ChurnParams {
     pub max_amount: U256,
     pub delay: Duration,
     pub concurrency: usize,
+}
+
+/// Sets the SLH-DSA key of demo validators `0..num_validators` on StakeTable V4, sending from the
+/// accounts `demo stake` registers. Each key is the one the validator's node derives from
+/// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A key already in use is skipped, so a failed
+/// run can be repeated: the contract never frees a key, and rejects one that is in use.
+pub(crate) async fn update_slh_dsa_keys_for_demo(
+    config: &Config,
+    num_validators: u16,
+) -> Result<()> {
+    let node_mnemonic = dotenv_require("ESPRESSO_NODE_KEY_MNEMONIC")?;
+    let eth_mnemonic = config.signer.mnemonic.clone().context(
+        "demo update-slh-dsa-keys needs --mnemonic (MNEMONIC), the mnemonic of the demo validator \
+         accounts",
+    )?;
+    let readonly = ProviderBuilder::new().connect_http(config.rpc_url.clone());
+    let version = fetch_stake_table_version(&readonly, config.stake_table_address).await?;
+    if !matches!(version, StakeTableContractVersion::V4) {
+        bail!("demo update-slh-dsa-keys needs StakeTable V4; the deployed contract is {version:?}");
+    }
+    let stake_table = StakeTableV4::new(config.stake_table_address, &readonly);
+
+    for val_index in 0..num_validators {
+        let index = DEMO_VALIDATOR_START_INDEX + u32::from(val_index);
+        let signer = build_signer(&eth_mnemonic, index);
+        let address = signer.address();
+        let proof = SlhDsaProof::create(address, &derive_slh_dsa_key(&node_mnemonic, index)?)?;
+        let key_word = FixedBytes(proof.key_bytes()?.into());
+        if stake_table.slhDsaKeys(key_word).call().await? {
+            tracing::info!(val_index, %address, "SLH-DSA key already set, skipping");
+            continue;
+        }
+        let provider = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(signer))
+            .connect_http(config.rpc_url.clone());
+        Transaction::UpdateSlhDsaKey {
+            stake_table: config.stake_table_address,
+            slh_dsa: proof,
+        }
+        .send(&provider)
+        .await?
+        .assert_success()
+        .await?;
+        tracing::info!(val_index, %address, "SLH-DSA key set");
+    }
+    Ok(())
+}
+
+/// The SLH-DSA key a node derives from `mnemonic` at `index`, as `ESPRESSO_NODE_KEY_MNEMONIC` and
+/// `ESPRESSO_NODE_KEY_INDEX`.
+fn derive_slh_dsa_key(mnemonic: &str, index: u32) -> Result<SlhDsaPrivKey> {
+    let mnemonic = Mnemonic::<English>::new_from_phrase(mnemonic)?;
+    KeySet::from_mnemonic(mnemonic, Some(u64::from(index)))?
+        .slh_dsa
+        .context("the node key mnemonic derives no SLH-DSA key")
 }
 
 pub(crate) async fn churn_for_demo(config: &Config, params: ChurnParams) -> Result<()> {
