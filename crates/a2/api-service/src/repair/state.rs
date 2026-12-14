@@ -24,17 +24,16 @@
 use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail, ensure};
-use ark_serialize::CanonicalDeserialize;
 use committable::Committable;
 use either::Either;
 use espresso_api::proto::{
-    self, GetCatchupBlocksFrontierRequest, GetCatchupChainConfigRequest,
-    GetCatchupFeeBalancesRequest, GetCatchupRewardMerkleTreeV2Request, advz_merkle_node::Node,
-    catchup_service_client::CatchupServiceClient,
+    GetCatchupBlocksFrontierRequest, GetCatchupChainConfigRequest, GetCatchupFeeBalancesRequest,
+    GetCatchupRewardMerkleTreeV2Request, catchup_service_client::CatchupServiceClient,
 };
+use espresso_catchup::api_services::{chain_config, merkle_proof};
 use espresso_types::{
-    BlockMerkleTree, ChainConfig, ChainId, FEE_MERKLE_TREE_HEIGHT, FeeMerkleCommitment,
-    FeeMerkleTree, Header,
+    BlockMerkleTree, ChainConfig, FEE_MERKLE_TREE_HEIGHT, FeeMerkleCommitment, FeeMerkleTree,
+    Header,
     v0_3::RewardAmount,
     v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardAccountV2, RewardMerkleTreeV2},
 };
@@ -42,12 +41,10 @@ use futures::{FutureExt, StreamExt};
 use hotshot_types::data::BlockNumber;
 use jf_merkle_tree_compat::{
     ForgetableMerkleTreeScheme, MerkleTreeScheme, UniversalMerkleTreeScheme,
-    prelude::{MerkleNode, MerkleProof},
 };
 use store_api::{
     BlockState, BlocksFrontier, FeeBalances, RewardBalances, RewardWrite, StateRow, Store,
 };
-use tagged_base64::TaggedBase64;
 use tokio::time::sleep;
 
 use crate::repair::peers::{Peer, Peers};
@@ -683,70 +680,6 @@ async fn fee_balances_from(
 
 fn client(peer: &Peer) -> CatchupServiceClient<tonic::transport::Channel> {
     CatchupServiceClient::new(peer.channel.clone()).max_decoding_message_size(MAX_ANSWER_SIZE)
-}
-
-/// A chain config as the v2 API renders it.
-fn chain_config(config: proto::ChainConfig) -> anyhow::Result<ChainConfig> {
-    Ok(ChainConfig {
-        chain_id: ChainId(config.chain_id.parse()?),
-        max_block_size: config.max_block_size.into(),
-        base_fee: config.base_fee.parse()?,
-        fee_contract: config.fee_contract.map(|a| a.parse()).transpose()?,
-        fee_recipient: config.fee_recipient.parse()?,
-        stake_table_contract: config.stake_table_contract.map(|a| a.parse()).transpose()?,
-    })
-}
-
-/// A Merkle proof as the v2 API renders it: its position and nodes as compressed
-/// TaggedBase64 `FIELD` values.
-fn merkle_proof<E, I, T, const ARITY: usize>(
-    pos: &str,
-    nodes: &[proto::AdvzMerkleNode],
-) -> anyhow::Result<MerkleProof<E, I, T, ARITY>>
-where
-    E: CanonicalDeserialize + jf_merkle_tree_compat::Element,
-    I: CanonicalDeserialize + jf_merkle_tree_compat::Index,
-    T: CanonicalDeserialize + jf_merkle_tree_compat::NodeValue,
-{
-    Ok(MerkleProof {
-        pos: field(pos)?,
-        proof: nodes.iter().map(merkle_node).collect::<Result<_, _>>()?,
-    })
-}
-
-fn merkle_node<E, I, T>(node: &proto::AdvzMerkleNode) -> anyhow::Result<MerkleNode<E, I, T>>
-where
-    E: CanonicalDeserialize + jf_merkle_tree_compat::Element,
-    I: CanonicalDeserialize + jf_merkle_tree_compat::Index,
-    T: CanonicalDeserialize + jf_merkle_tree_compat::NodeValue,
-{
-    Ok(
-        match node.node.as_ref().context("a node without its kind")? {
-            Node::Empty(_) => MerkleNode::Empty,
-            Node::Branch(branch) => MerkleNode::Branch {
-                value: field(&branch.value)?,
-                children: branch
-                    .children
-                    .iter()
-                    .map(|child| merkle_node(child).map(Arc::new))
-                    .collect::<Result<_, _>>()?,
-            },
-            Node::Leaf(leaf) => MerkleNode::Leaf {
-                value: field(&leaf.value)?,
-                pos: field(&leaf.pos)?,
-                elem: field(&leaf.elem)?,
-            },
-            Node::ForgottenSubtree(subtree) => MerkleNode::ForgettenSubtree {
-                value: field(&subtree.value)?,
-            },
-        },
-    )
-}
-
-fn field<T: CanonicalDeserialize>(value: &str) -> anyhow::Result<T> {
-    let value: TaggedBase64 = value.parse()?;
-    ensure!(value.tag() == "FIELD", "a value tagged {}", value.tag());
-    Ok(T::deserialize_compressed(&*value.value())?)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use consensus_api::discovery::ServiceRecord;
 use consensus_store_redb::RedbStore;
-use espresso_catchup::{NullStateCatchup, StatePeers};
+use espresso_catchup::{ParallelStateCatchup, StatePeers, api_services::ApiServices};
 use espresso_genesis::Genesis;
 use espresso_types::{
     BackoffParams, PubKey, SeqTypes, startup_selection_versions, startup_validators,
@@ -66,6 +66,10 @@ const SIGNER_QUEUE: usize = 128;
 /// How long a view may take before the node times out.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the API services have to answer a catchup request before the state peers are
+/// asked too.
+const STATE_PEERS_DELAY: Duration = Duration::from_secs(2);
+
 /// The version of the HTTP catchup API of the state peers.
 type CatchupApiVersion = vbs::version::StaticVersion<0, 1>;
 
@@ -88,10 +92,13 @@ pub struct Config {
     pub api: SocketAddr,
 
     /// The URL of the deployment's API service, which the node's signed record tells the other
-    /// validators.
+    /// validators. The node catches up on state and payloads from it first, then from the API
+    /// services of the other validators' records and those the deployment's API service starts
+    /// from.
     pub api_url: Url,
 
-    /// The nodes to catch up on state from, over their HTTP catchup API.
+    /// Nodes that serve the HTTP catchup API, asked for state too when the API services do not
+    /// answer soon, for networks whose nodes do not all run API services.
     pub state_peers: Vec<Url>,
 
     /// How long a catchup request to a state peer may take at first.
@@ -155,24 +162,34 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         })
     })
     .await?;
-    // A restarted node resumes from a state that holds only what the anchor's header commits to.
-    ensure!(
-        !state_peers.is_empty() || loaded.anchor.is_none(),
-        "the consensus store holds a decided leaf, so the node needs state peers to catch up on \
-         the state after it"
-    );
     let membership_store = MembershipStore::kv(store);
 
-    // Without state peers the node starts from genesis, whose state it holds in full.
-    let catchup: Arc<dyn StateCatchup> = if state_peers.is_empty() {
-        Arc::new(NullStateCatchup::default())
+    let records = consensus_store.clone();
+    let api_services = Arc::new(ApiServices::new(
+        api_url.clone(),
+        move || {
+            records.api_service_urls().unwrap_or_else(|err| {
+                tracing::warn!("reading the API services of the records failed: {err:#}");
+                Vec::new()
+            })
+        },
+        BackoffParams::default(),
+    )?);
+    let catchup: Arc<dyn StateCatchup> = api_services.clone();
+    let catchup = if state_peers.is_empty() {
+        catchup
     } else {
-        Arc::new(StatePeers::<CatchupApiVersion>::from_urls(
+        // No provider is local, so the local timeout applies to none.
+        let catchup = ParallelStateCatchup::new(&[catchup], Duration::ZERO)
+            .with_fallback_delay(STATE_PEERS_DELAY)
+            .with_backoff(BackoffParams::default());
+        catchup.add_fallback_provider(Arc::new(StatePeers::<CatchupApiVersion>::from_urls(
             state_peers,
             BackoffParams::default(),
             catchup_base_timeout,
             &*metrics,
-        ))
+        )));
+        Arc::new(catchup)
     };
     let state = node_state(
         &genesis,
@@ -278,6 +295,7 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         .storage(writer)
         .restored(restored)
         .payload_mode(PayloadMode::StoredRecovering)
+        .payload_source(api_services)
         .service_record(record)
         .metrics(&*metrics)
         .consensus_metrics(ConsensusMetricsValue::new(&*metrics))
@@ -494,6 +512,3 @@ async fn connect_startup_peers(
         .add_peers(Role::Active, targets)
         .context("dialing the validators active on L1")
 }
-
-#[cfg(test)]
-mod tests;

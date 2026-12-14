@@ -41,8 +41,9 @@ use hotshot_types::{
     network::BuilderType,
     signature_key::BLSPubKey,
     simple_certificate::{
-        Certificate2, CertificatePair, SimpleCertificate, SuccessThreshold, Threshold,
-        TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
+        Certificate2, CertificatePair, LightClientStateUpdateCertificateV2, SimpleCertificate,
+        SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate,
+        ViewSyncFinalizeCertificate2,
     },
     simple_vote::{LockView, QuorumData2, Voteable},
     slh_dsa::SlhDsaPubKey,
@@ -583,15 +584,36 @@ impl From<&[BlockSummaryQueryData<SeqTypes>]> for proto::BlockSummaryRangeRespon
 
 /// The leaves, oldest first, with the certificate deciding the last one, which a chain before the
 /// new protocol does not have.
-impl From<(&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)>
+impl TryFrom<(&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)>
     for proto::CatchupLeafChainResponse
 {
-    fn from((leaves, certificate): (&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)) -> Self {
-        proto::CatchupLeafChainResponse {
-            leaves: leaves.iter().map(Into::into).collect(),
-            certificate: certificate.map(Into::into),
-        }
+    type Error = tonic::Status;
+
+    fn try_from(
+        (leaves, certificate): (&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>),
+    ) -> Result<Self, Self::Error> {
+        Ok(proto::CatchupLeafChainResponse {
+            leaves: bincode_bytes(&leaves)?,
+            certificate: certificate.map(bincode_bytes).transpose()?,
+        })
     }
+}
+
+impl TryFrom<&LightClientStateUpdateCertificateV2<SeqTypes>> for proto::CatchupStateCertResponse {
+    type Error = tonic::Status;
+
+    fn try_from(cert: &LightClientStateUpdateCertificateV2<SeqTypes>) -> Result<Self, Self::Error> {
+        Ok(proto::CatchupStateCertResponse {
+            certificate: bincode_bytes(cert)?,
+        })
+    }
+}
+
+/// `value` in bincode, as catchup answers values that only clients decode.
+fn bincode_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<Bytes, tonic::Status> {
+    bincode::serialize(value)
+        .map(Bytes::from)
+        .map_err(|err| tonic::Status::internal(format!("encoding: {err}")))
 }
 
 impl TryFrom<&[NamespaceProofQueryData]> for proto::NamespaceProofRangeResponse {

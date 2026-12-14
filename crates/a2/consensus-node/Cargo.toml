@@ -51,7 +51,6 @@ consensus-store       = { workspace = true, features = ["testing"] }
 espresso-types        = { workspace = true, features = ["testing"] }
 hotshot-example-types = { workspace = true }
 reqwest               = { workspace = true }
-tempfile              = { workspace = true }
 test-utils            = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 vid                   = { workspace = true, features = ["testing"] }

@@ -24,6 +24,7 @@ use hotshot_types::{
 };
 use store_api::{EpochMembership, Missing, Order, Part, Totals};
 use tonic::{Request, Response, Status};
+use url::Url;
 
 use crate::{
     ApiService,
@@ -254,6 +255,15 @@ impl NodeService for ApiService {
 
     /// The records of the epoch, or of the latest epoch with records, as the store got them from
     /// its consensus node, which checked them.
+    async fn get_bootstrap_peers(
+        &self,
+        _: Request<proto::GetBootstrapPeersRequest>,
+    ) -> Result<Response<proto::BootstrapPeersResponse>, Status> {
+        Ok(Response::new(proto::BootstrapPeersResponse {
+            urls: self.bootstrap.iter().map(Url::to_string).collect(),
+        }))
+    }
+
     async fn get_service_records(
         &self,
         request: Request<proto::GetServiceRecordsRequest>,
