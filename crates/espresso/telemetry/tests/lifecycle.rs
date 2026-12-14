@@ -6,8 +6,9 @@ use std::{
 
 use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse};
 use espresso_telemetry::{
-    TelemetryHandle, TelemetryOptions, UnauthenticatedToken, init,
+    TOKEN_LENGTH_HEADER, TelemetryHandle, TelemetryOptions, UnauthenticatedToken, init,
     remote_write::{TimeSeries, WriteRequest},
+    split_token_from_body,
 };
 use hotshot_types::slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey};
 use jf_signature::{
@@ -235,7 +236,7 @@ async fn telemetry_jwt_mint_ok() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn telemetry_ships_an_slh_dsa_token_with_both_signals() {
+async fn telemetry_ships_an_slh_dsa_token_in_the_body_of_both_signals() {
     let port = reserve_port();
     let captured = start_mock_otlp(port).await;
     let endpoint: Url = format!("http://127.0.0.1:{port}").parse().unwrap();
@@ -264,26 +265,74 @@ async fn telemetry_ships_an_slh_dsa_token_with_both_signals() {
     // The tag, its separator and twelve characters of the key.
     let slug_len = SlhDsaPubKey::TAG.len() + 13;
     let instance = format!("unk-unk-{}", &key.public_key().to_string()[..slug_len]).to_lowercase();
-    for (path, headers, _) in metrics.iter().chain(&logs) {
-        let jwt = headers
-            .get("authorization")
+    // A header of this size is refused by the load balancer in front of the proxy.
+    let payload_of = |(path, headers, body): &CapturedRequest| {
+        assert!(!headers.contains_key("authorization"), "{path}");
+        let length = headers
+            .get(TOKEN_LENGTH_HEADER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or_else(|| panic!("{path} carries no bearer token"));
+            .unwrap_or_else(|| panic!("{path} states no token length"));
+        let (jwt, payload) = split_token_from_body(length, body)
+            .unwrap_or_else(|| panic!("{path} body does not start with a token"));
         let authed = UnauthenticatedToken::parse(jwt)
             .expect("parseable JWT")
             .verify(60)
             .expect("token verifies");
         assert_eq!(authed.pubkey_str(), key.public_key().to_string(), "{path}");
-    }
+        payload.to_vec()
+    };
 
-    let write = decode_remote_write(&metrics[0].2);
+    let mut gunzipped = Vec::new();
+    let log_payload = payload_of(&logs[0]);
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(log_payload.as_slice()),
+        &mut gunzipped,
+    )
+    .expect("the log payload after the token is the gzip body");
+    assert!(String::from_utf8_lossy(&gunzipped).contains("hello from an SLH-DSA node"));
+
+    let write = decode_remote_write(&payload_of(&metrics[0]));
     assert!(write.timeseries.iter().all(|series| {
         series
             .labels
             .iter()
             .any(|label| label.name == "instance" && label.value == instance)
     }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telemetry_log_retry_resends_the_token_in_the_body() {
+    let port = reserve_port();
+    let captured = start_mock_otlp_with_failures(port, 2).await;
+    let endpoint: Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let (handle, _warnings) =
+        init(&telemetry_opts(60), &key, None, None, &endpoint, None).expect("init succeeds");
+    let handle = handle.expect("telemetry enabled returns handle");
+
+    let subscriber = build_subscriber(std::io::sink, handle.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("retry-with-body-token marker");
+    });
+    handle.shutdown();
+
+    let attempts = wait_for_path(&captured, "/v1/logs", 3, Duration::from_secs(5)).await;
+    assert!(
+        attempts.len() >= 3,
+        "expected 2 retries and 1 success, got {} POSTs",
+        attempts.len()
+    );
+    // Each attempt carries the token once, before the same payload.
+    let split = |(_, headers, body): &CapturedRequest| {
+        let length = headers[TOKEN_LENGTH_HEADER].to_str().unwrap();
+        let (jwt, payload) = split_token_from_body(length, body).expect("token at the front");
+        UnauthenticatedToken::parse(jwt).expect("parseable JWT");
+        payload.to_vec()
+    };
+    let payloads: Vec<_> = attempts.iter().map(split).collect();
+    assert!(payloads.iter().all(|payload| payload == &payloads[0]));
+    assert!(payloads[0].starts_with(&[0x1f, 0x8b]), "payload is gzip");
 }
 
 #[tokio::test(flavor = "multi_thread")]
