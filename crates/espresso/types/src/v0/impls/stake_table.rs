@@ -621,20 +621,12 @@ impl StakeTableState {
                     return Err(StakeTableError::BlsKeyAlreadyUsed(k.to_string()));
                 }
 
-                // The contract only remembers schnorr keys registered since its v2 upgrade, so a
-                // key from a v1 registration can be accepted on chain a second time. Decaf started
-                // on the v1 contract and mainnet on v2, so only decaf has v1 registrations.
-                let (state_ver_key, authenticated) = match state_ver_key {
-                    Some(k) if self.used_schnorr_keys.contains(&k) => {
-                        tracing::warn!(
-                            ?account,
-                            schnorr_key = %k,
-                            "registering unauthenticated validator (schnorr key already used)"
-                        );
-                        (None, false)
-                    },
-                    key => (key, authenticated),
-                };
+                let (state_ver_key, authenticated) = unused_schnorr_key(
+                    &self.used_schnorr_keys,
+                    account,
+                    state_ver_key,
+                    authenticated,
+                );
 
                 // All checks ok, applying changes
                 if let Some(k) = stake_table_key.as_ref() {
@@ -893,16 +885,7 @@ impl StakeTableState {
                     .inspect_err(|e| tracing::warn!(%e, ?account, "Invalid x25519 key"))
                     .ok();
 
-                // Parse p2p addr
-                let p2p_addr = match p2pAddr.parse::<NetAddr>() {
-                    Ok(addr) => Some(addr),
-                    Err(e) => {
-                        if !p2pAddr.is_empty() {
-                            tracing::warn!(%e, account = ?account, "Failed to parse p2p addr");
-                        }
-                        None
-                    },
-                };
+                let p2p_addr = parse_p2p_addr(p2pAddr, account);
 
                 if self.validator_exits.contains(account) {
                     return Err(StakeTableError::ValidatorAlreadyExited(*account));
@@ -926,17 +909,12 @@ impl StakeTableState {
                     return Err(StakeTableError::X25519KeyAlreadyUsed(k.to_string()));
                 }
 
-                let (state_ver_key, authenticated) = match state_ver_key {
-                    Some(k) if self.used_schnorr_keys.contains(&k) => {
-                        tracing::warn!(
-                            ?account,
-                            schnorr_key = %k,
-                            "registering unauthenticated validator (schnorr key already used)"
-                        );
-                        (None, false)
-                    },
-                    key => (key, authenticated),
-                };
+                let (state_ver_key, authenticated) = unused_schnorr_key(
+                    &self.used_schnorr_keys,
+                    account,
+                    state_ver_key,
+                    authenticated,
+                );
 
                 // All checks ok, applying changes
                 if let Some(k) = stake_table_key.as_ref() {
@@ -1018,6 +996,43 @@ impl StakeTableState {
 fn parse_x25519_key(bytes: [u8; 32]) -> anyhow::Result<x25519::PublicKey> {
     ensure!(bytes != [0u8; 32], "zero key");
     Ok(x25519::PublicKey::try_from(bytes.as_slice())?)
+}
+
+/// The p2p address of a registration, or `None` if it does not parse. An empty one is a
+/// validator that gave none.
+fn parse_p2p_addr(p2p_addr: &str, account: &Address) -> Option<NetAddr> {
+    p2p_addr
+        .parse()
+        .inspect_err(|e| {
+            if !p2p_addr.is_empty() {
+                tracing::warn!(%e, ?account, "Failed to parse p2p addr");
+            }
+        })
+        .ok()
+}
+
+/// The Schnorr key a registration goes on record with, and whether it is authenticated.
+///
+/// The contract only remembers schnorr keys registered since its v2 upgrade, so a key from a v1
+/// registration can be accepted on chain a second time. Decaf started on the v1 contract and
+/// mainnet on v2, so only decaf has v1 registrations.
+fn unused_schnorr_key(
+    used: &HashSet<SchnorrPubKey>,
+    account: &Address,
+    key: Option<SchnorrPubKey>,
+    authenticated: bool,
+) -> (Option<SchnorrPubKey>, bool) {
+    match key {
+        Some(k) if used.contains(&k) => {
+            tracing::warn!(
+                ?account,
+                schnorr_key = %k,
+                "registering unauthenticated validator (schnorr key already used)"
+            );
+            (None, false)
+        },
+        key => (key, authenticated),
+    }
 }
 
 pub fn validators_from_l1_events<I: Iterator<Item = StakeTableEvent>>(
