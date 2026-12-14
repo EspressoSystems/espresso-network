@@ -21,7 +21,6 @@ use std::{
 use anyhow::Context;
 use clap::Parser;
 use derivative::Derivative;
-use jf_signature::bls_over_bn254::{SignKey, VerKey};
 use opentelemetry::KeyValue;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{Compression, LogExporter, Protocol, WithExportConfig, WithHttpConfig};
@@ -33,7 +32,8 @@ use tracing_subscriber::{EnvFilter, Layer, registry::LookupSpan};
 use url::Url;
 
 use crate::{
-    UnauthenticatedToken, push_task, redact_exporter::RedactingLogExporter, remote_write::Label,
+    SigningKey, UnauthenticatedToken, push_task, redact_exporter::RedactingLogExporter,
+    remote_write::Label,
 };
 
 const SERVICE_NAME: &str = "espresso-node";
@@ -41,12 +41,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PUBKEY_SLUG_LEN: usize = 24;
 
-fn pubkey_slug(staking_key: &SignKey) -> String {
-    VerKey::from(staking_key)
-        .to_string()
-        .chars()
-        .take(PUBKEY_SLUG_LEN)
-        .collect()
+fn pubkey_slug(pubkey: &str) -> String {
+    pubkey.chars().take(PUBKEY_SLUG_LEN).collect()
 }
 
 fn segment(value: Option<&str>) -> String {
@@ -56,12 +52,12 @@ fn segment(value: Option<&str>) -> String {
     }
 }
 
-fn instance_id(company: Option<&str>, node: Option<&str>, staking_key: &SignKey) -> String {
+fn instance_id(company: Option<&str>, node: Option<&str>, pubkey: &str) -> String {
     format!(
         "{}-{}-{}",
         segment(company),
         segment(node),
-        pubkey_slug(staking_key)
+        pubkey_slug(pubkey)
     )
     .to_lowercase()
 }
@@ -346,9 +342,9 @@ impl TelemetryHandle {
 /// JWT mint failure). The returned warnings are produced before any subscriber is
 /// installed; callers MUST replay them via `tracing::warn!` afterward or they are
 /// lost.
-pub fn init(
+pub fn init<'a>(
     opts: &TelemetryOptions,
-    staking_key: &SignKey,
+    signing_key: impl Into<SigningKey<'a>>,
     node_name: Option<&str>,
     company_name: Option<&str>,
     endpoint: &Url,
@@ -371,9 +367,9 @@ pub fn init(
         ));
     }
 
-    let jwt = UnauthenticatedToken::generate_with(staking_key, node_name, company_name)
-        .context("mint telemetry JWT")?
-        .encode();
+    let token = UnauthenticatedToken::generate_with(signing_key, node_name, company_name)
+        .context("mint telemetry JWT")?;
+    let jwt = token.encode();
 
     // Both signals share this base URL. Reject non-http(s) so the metrics push
     // can't silently no-op later.
@@ -388,7 +384,7 @@ pub fn init(
     let telemetry_log_filter: Arc<String> = Arc::new(opts.log_filter.clone());
     let rate_limit_warned: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
-    let instance = instance_id(company_name, node_name, staking_key);
+    let instance = instance_id(company_name, node_name, token.pubkey_str());
 
     let logger_provider = if logs_on {
         Some(build_logger_provider(jwt.clone(), &endpoint, &instance)?)
@@ -467,7 +463,8 @@ mod tests {
     fn instance_id_appends_pubkey_slug() {
         let key = BLSOverBN254CurveSignatureScheme::key_gen(&(), &mut rand::thread_rng())
             .unwrap()
-            .0;
+            .1
+            .to_string();
         let slug = pubkey_slug(&key);
         assert_eq!(slug.len(), PUBKEY_SLUG_LEN);
         assert!(slug.starts_with("BLS_VER_KEY~"));

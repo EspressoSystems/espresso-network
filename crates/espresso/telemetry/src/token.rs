@@ -40,6 +40,18 @@ pub enum TokenVerifyError {
     SystemClock(String),
 }
 
+/// The secret a token is signed with. The token names its node by the public key of this secret.
+#[derive(Clone, Copy)]
+pub enum SigningKey<'a> {
+    Bls(&'a SignKey),
+}
+
+impl<'a> From<&'a SignKey> for SigningKey<'a> {
+    fn from(key: &'a SignKey) -> Self {
+        Self::Bls(key)
+    }
+}
+
 /// JWT header for BLS-BN254 tokens.
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -60,10 +72,9 @@ struct Payload {
 
 /// Parsed but unverified JWT token with BLS-BN254 signature.
 pub struct UnauthenticatedToken {
-    pubkey: VerKey,
     payload: Payload,
     signing_input: String,
-    signature: Signature,
+    proof: Proof,
 }
 
 impl UnauthenticatedToken {
@@ -108,27 +119,26 @@ impl Token {
 }
 
 impl UnauthenticatedToken {
-    /// Generate a JWT: sign the current timestamp with the BLS key.
-    pub fn generate(signing_key: &SignKey) -> anyhow::Result<Self> {
+    /// Generate a JWT: sign the current timestamp with `signing_key`.
+    pub fn generate<'a>(signing_key: impl Into<SigningKey<'a>>) -> anyhow::Result<Self> {
         Self::generate_with(signing_key, None, None)
     }
 
     /// Generate a JWT with optional `node_name` and `company_name` claims.
-    pub fn generate_with(
-        signing_key: &SignKey,
+    pub fn generate_with<'a>(
+        signing_key: impl Into<SigningKey<'a>>,
         node_name: Option<&str>,
         company_name: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let pubkey = VerKey::from(signing_key);
-        let pubkey_str = TaggedBase64::from(&pubkey).to_string();
+        let signing_key = signing_key.into();
         let iat = now_unix_secs()?;
 
         let header = Header {
-            alg: "BLS-BN254".to_string(),
-            typ: "JWT".to_string(),
+            alg: signing_key.algorithm().name().to_string(),
+            typ: TYP.to_string(),
         };
         let payload = Payload {
-            sub: pubkey_str,
+            sub: signing_key.public_key(),
             iat,
             node_name: node_name.map(str::to_owned),
             company_name: company_name.map(str::to_owned),
@@ -140,18 +150,12 @@ impl UnauthenticatedToken {
             B64.encode(serde_json::to_vec(&payload)?)
         );
 
-        let signature = BLSOverBN254CurveSignatureScheme::sign(
-            &(),
-            signing_key,
-            signing_input.as_bytes(),
-            &mut rand::thread_rng(),
-        )?;
+        let proof = signing_key.sign(signing_input.as_bytes())?;
 
         Ok(Self {
-            pubkey,
             payload,
             signing_input,
-            signature,
+            proof,
         })
     }
 
@@ -167,12 +171,13 @@ impl UnauthenticatedToken {
             .map_err(|e| TokenParseError::InvalidHeader(e.to_string()))?;
         let header: Header = serde_json::from_slice(&header_bytes)
             .map_err(|e| TokenParseError::InvalidHeader(e.to_string()))?;
-        if header.alg != "BLS-BN254" || header.typ != "JWT" {
+        let Some(algorithm) = Algorithm::from_name(&header.alg).filter(|_| header.typ == TYP)
+        else {
             return Err(TokenParseError::UnsupportedAlgorithm {
                 alg: header.alg,
                 typ: header.typ,
             });
-        }
+        };
 
         let payload_bytes = B64
             .decode(parts[1])
@@ -180,46 +185,31 @@ impl UnauthenticatedToken {
         let payload: Payload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?;
 
-        let pubkey: VerKey = TaggedBase64::parse(&payload.sub)
-            .map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?
-            .try_into()
-            .map_err(|_| TokenParseError::InvalidPayload("invalid BLS public key".into()))?;
-
-        let sig_bytes = B64
-            .decode(parts[2])
-            .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
-        let signature = Signature::deserialize_compressed(&sig_bytes[..])
-            .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
+        let proof = Proof::parse(algorithm, &payload.sub, parts[2])?;
 
         let signing_input = format!("{}.{}", parts[0], parts[1]);
 
         Ok(Self {
-            pubkey,
             payload,
             signing_input,
-            signature,
+            proof,
         })
     }
 
     /// Encode as JWT string (header.payload.signature).
     pub fn encode(&self) -> String {
-        let mut sig_bytes = Vec::new();
-        self.signature
-            .serialize_compressed(&mut sig_bytes)
-            .expect("signature serialization should not fail");
-
-        format!("{}.{}", self.signing_input, B64.encode(&sig_bytes))
+        format!(
+            "{}.{}",
+            self.signing_input,
+            B64.encode(self.proof.signature_bytes())
+        )
     }
 
     /// Verify signature and timestamp, returning an authenticated Token on success.
     pub fn verify(self, max_age_secs: u64) -> Result<Token, TokenVerifyError> {
-        BLSOverBN254CurveSignatureScheme::verify(
-            &(),
-            &self.pubkey,
-            self.signing_input.as_bytes(),
-            &self.signature,
-        )
-        .map_err(|_| TokenVerifyError::InvalidSignature)?;
+        if !self.proof.verifies(self.signing_input.as_bytes()) {
+            return Err(TokenVerifyError::InvalidSignature);
+        }
 
         let now = now_unix_secs().map_err(|e| TokenVerifyError::SystemClock(e.to_string()))?;
         if self.payload.iat > now + 60 {
@@ -257,6 +247,108 @@ pub fn load_bls_signing_key(path: &Path) -> anyhow::Result<SignKey> {
         .find(|line| !line.trim().is_empty())
         .ok_or_else(|| anyhow!("BLS key file is empty"))?;
     parse_bls_signing_key(key_str)
+}
+
+const TYP: &str = "JWT";
+
+/// How a token is signed: the `alg` of its header.
+#[derive(Clone, Copy)]
+enum Algorithm {
+    BlsBn254,
+}
+
+impl Algorithm {
+    fn name(self) -> &'static str {
+        match self {
+            Self::BlsBn254 => "BLS-BN254",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::BlsBn254]
+            .into_iter()
+            .find(|algorithm| algorithm.name() == name)
+    }
+}
+
+/// A token's signature with the key that checks it. One value holds both, so they are always of
+/// the same scheme.
+enum Proof {
+    Bls { key: VerKey, signature: Signature },
+}
+
+impl Proof {
+    /// Reads the key from a token's `sub` and the signature from its last segment, both in the
+    /// scheme `algorithm` names.
+    fn parse(algorithm: Algorithm, sub: &str, signature: &str) -> Result<Self, TokenParseError> {
+        let key =
+            TaggedBase64::parse(sub).map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?;
+        match algorithm {
+            Algorithm::BlsBn254 => {
+                let key = VerKey::try_from(key).map_err(|_| {
+                    TokenParseError::InvalidPayload("invalid BLS public key".into())
+                })?;
+                let signature =
+                    Signature::deserialize_compressed(&decode_signature(signature)?[..])
+                        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
+                Ok(Self::Bls { key, signature })
+            },
+        }
+    }
+
+    fn signature_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Bls { signature, .. } => {
+                let mut bytes = Vec::new();
+                signature
+                    .serialize_compressed(&mut bytes)
+                    .expect("signature serialization should not fail");
+                bytes
+            },
+        }
+    }
+
+    fn verifies(&self, message: &[u8]) -> bool {
+        match self {
+            Self::Bls { key, signature } => {
+                BLSOverBN254CurveSignatureScheme::verify(&(), key, message, signature).is_ok()
+            },
+        }
+    }
+}
+
+impl SigningKey<'_> {
+    fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Bls(_) => Algorithm::BlsBn254,
+        }
+    }
+
+    /// The public key in its tagged form, which is the token's `sub`.
+    fn public_key(&self) -> String {
+        match self {
+            Self::Bls(key) => TaggedBase64::from(&VerKey::from(*key)).to_string(),
+        }
+    }
+
+    fn sign(&self, message: &[u8]) -> anyhow::Result<Proof> {
+        match self {
+            Self::Bls(key) => Ok(Proof::Bls {
+                key: VerKey::from(*key),
+                signature: BLSOverBN254CurveSignatureScheme::sign(
+                    &(),
+                    key,
+                    message,
+                    &mut rand::thread_rng(),
+                )?,
+            }),
+        }
+    }
+}
+
+fn decode_signature(segment: &str) -> Result<Vec<u8>, TokenParseError> {
+    B64.decode(segment)
+        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))
 }
 
 fn now_unix_secs() -> anyhow::Result<u64> {
