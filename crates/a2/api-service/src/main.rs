@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use api_service::{ApiService, Compat, Repair, Store};
+use api_service::{ApiService, Compat, Repair, Store, repair::GenesisState};
 use clap::Parser;
 use espresso_genesis::{Genesis, GenesisSource};
 use store_api::RemoteStore;
@@ -64,6 +64,10 @@ async fn main() -> anyhow::Result<()> {
             bootstrap: options.bootstrap,
             public_url: options.public_url,
             epoch_height,
+            genesis: GenesisState {
+                fee_balances: genesis.accounts.iter().map(|(a, b)| (*a, *b)).collect(),
+                chain_config: genesis.chain_config,
+            },
         };
         repair.start(store.clone())
     });

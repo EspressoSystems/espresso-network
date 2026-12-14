@@ -12,7 +12,8 @@
 //! a payload arrives before its block is decided.
 //!
 //! The store services also keep what consensus sends besides the chain: the stake table of each
-//! epoch and the service records the validators signed.
+//! epoch and the service records the validators signed. And they keep the [`state`] after the
+//! newest heights, which an API service makes from what consensus sent with each block.
 //!
 //! The proto in `proto/espresso/store/v1/` also declares what the store does not serve yet:
 //! clearing the stake tables. That comes with its callers, and a store service answers it as
@@ -28,7 +29,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -48,11 +49,13 @@ pub use crate::{
         Totals,
     },
     remote::RemoteStore,
+    state::{FeeBalances, KEPT_STATES, RewardBalances, StateRow},
 };
 
 mod chain;
 pub mod encoding;
 mod remote;
+pub mod state;
 pub mod wire;
 
 /// Code generated from the proto definition.
@@ -203,6 +206,42 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         &self,
         epoch: Option<EpochNumber>,
     ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>>;
+
+    /// The [`StateRow`] of the state after `height`, if the store keeps it.
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>>;
+
+    /// The [`StateRow`] of the newest height the store keeps one of, with the height.
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>>;
+
+    /// The reward balances stored under `at`, the [`StateRow::rewards_at`] of a kept row.
+    async fn reward_balances(&self, at: BlockNumber) -> anyhow::Result<Option<RewardBalances>>;
+
+    /// The chain config whose commitment is `commitment`, from the kept rows or saved apart.
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>>;
+
+    /// The fee balances of the state.
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>>;
+
+    /// Stores `row`, the state after `height`, and its chain config; and `rewards` under
+    /// `height`, if given, which `row.rewards_at` then is. In one commit.
+    ///
+    /// A row already stored is kept. It forgets the rows of the heights [`KEPT_STATES`] or more
+    /// before `height`, and the reward balances no kept row refers to.
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardBalances>,
+    ) -> anyhow::Result<()>;
+
+    /// Stores `config` apart from the rows, so that it is found by its commitment for good.
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()>;
+
+    /// Stores the fee balances of the state, replacing those stored.
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()>;
 
     /// Stores `item` with `parts`.
     ///

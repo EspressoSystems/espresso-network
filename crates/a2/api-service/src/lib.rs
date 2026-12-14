@@ -18,7 +18,8 @@ use std::sync::Arc;
 use chain_api::ChainServer;
 use consensus_api::TransactionsClient;
 use espresso_api::proto::{
-    availability_service_server::AvailabilityServiceServer, node_service_server::NodeServiceServer,
+    availability_service_server::AvailabilityServiceServer,
+    catchup_service_server::CatchupServiceServer, node_service_server::NodeServiceServer,
     status_service_server::StatusServiceServer, submit_service_server::SubmitServiceServer,
 };
 pub use store_api::Store;
@@ -27,6 +28,7 @@ use tonic::transport::Channel;
 use url::Url;
 
 mod availability;
+mod catchup;
 mod chain;
 pub mod compat;
 mod node;
@@ -39,6 +41,7 @@ mod server;
 mod status;
 mod submit;
 
+use catchup::Catchup;
 pub use compat::Compat;
 use reader::{Follower, Reader};
 pub use repair::{Certs, Repair};
@@ -94,6 +97,11 @@ impl ApiService {
     pub async fn serve(mut self, listener: TcpListener) -> anyhow::Result<()> {
         let follower = self.follower.take().expect("an API service is served once");
         let compat = self.compat.clone();
+        let catchup = Arc::new(Catchup::new(
+            self.reader.store().clone(),
+            self.certs.clone(),
+            self.epoch_height,
+        ));
         let service = Arc::new(self);
         let mut rest = espresso_api::rest::availability_service_rest_router(service.clone())
             .merge(payload_route::router(service.clone()))
@@ -105,15 +113,21 @@ impl ApiService {
             ))
             .merge(espresso_api::rest::submit_service_rest_router(
                 service.clone(),
+            ))
+            .merge(espresso_api::rest::catchup_service_rest_router(
+                catchup.clone(),
             ));
         if let Some(compat) = compat {
-            rest = rest.merge(compat.router());
+            rest = rest
+                .merge(compat.router())
+                .merge(espresso_api::router_catchup_v1(catchup.clone()));
         }
         let mut grpc = tonic::service::Routes::builder();
         grpc.add_service(AvailabilityServiceServer::from_arc(service.clone()))
             .add_service(StatusServiceServer::from_arc(service.clone()))
             .add_service(NodeServiceServer::from_arc(service.clone()))
             .add_service(SubmitServiceServer::from_arc(service.clone()))
+            .add_service(CatchupServiceServer::from_arc(catchup))
             .add_service(ChainServer::from_arc(service));
         tokio::select! {
             served = server::serve(listener, rest, grpc) => served,

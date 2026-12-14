@@ -10,7 +10,7 @@ use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    Item, Lookup, Missing, Order, PayloadSource, Store,
+    FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardBalances, Store,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
@@ -444,6 +444,119 @@ impl proto::store_server::Store for Service {
         let input = decode(&request.into_inner().input).map_err(invalid)?;
         self.store.save_drb_input(input).await.map_err(internal)?;
         Ok(Response::new(proto::SaveDrbInputResponse {}))
+    }
+
+    async fn get_state_row(
+        &self,
+        request: Request<proto::GetStateRowRequest>,
+    ) -> Answer<proto::GetStateRowResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let row = self.store.state_row(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStateRowResponse {
+            row: row.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_newest_state_row(
+        &self,
+        _: Request<proto::GetNewestStateRowRequest>,
+    ) -> Answer<proto::GetNewestStateRowResponse> {
+        let newest = self.store.newest_state_row().await.map_err(internal)?;
+        let (height, row) = match newest {
+            Some((height, row)) => (Some(*height), Some(encode(&row).map_err(internal)?)),
+            None => (None, None),
+        };
+        Ok(Response::new(proto::GetNewestStateRowResponse {
+            height,
+            row,
+        }))
+    }
+
+    async fn get_reward_balances(
+        &self,
+        request: Request<proto::GetRewardBalancesRequest>,
+    ) -> Answer<proto::GetRewardBalancesResponse> {
+        let at = BlockNumber::new(request.into_inner().at);
+        let balances = self.store.reward_balances(at).await.map_err(internal)?;
+        Ok(Response::new(proto::GetRewardBalancesResponse {
+            balances: balances
+                .as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(internal)?,
+        }))
+    }
+
+    async fn get_chain_config(
+        &self,
+        request: Request<proto::GetChainConfigRequest>,
+    ) -> Answer<proto::GetChainConfigResponse> {
+        let commitment = decode(&request.into_inner().commitment).map_err(invalid)?;
+        let config = self
+            .store
+            .chain_config(commitment)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::GetChainConfigResponse {
+            chain_config: config.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_fee_balances(
+        &self,
+        _: Request<proto::GetFeeBalancesRequest>,
+    ) -> Answer<proto::GetFeeBalancesResponse> {
+        let balances = self.store.fee_balances().await.map_err(internal)?;
+        Ok(Response::new(proto::GetFeeBalancesResponse {
+            balances: balances
+                .as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(internal)?,
+        }))
+    }
+
+    async fn save_state_row(
+        &self,
+        request: Request<proto::SaveStateRowRequest>,
+    ) -> Answer<proto::SaveStateRowResponse> {
+        let request = request.into_inner();
+        let row = decode(&request.row).map_err(invalid)?;
+        let rewards: Option<RewardBalances> = request
+            .rewards
+            .as_deref()
+            .map(decode)
+            .transpose()
+            .map_err(invalid)?;
+        self.store
+            .save_state_row(BlockNumber::new(request.height), &row, rewards.as_ref())
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveStateRowResponse {}))
+    }
+
+    async fn save_chain_config(
+        &self,
+        request: Request<proto::SaveChainConfigRequest>,
+    ) -> Answer<proto::SaveChainConfigResponse> {
+        let config = decode(&request.into_inner().chain_config).map_err(invalid)?;
+        self.store
+            .save_chain_config(&config)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveChainConfigResponse {}))
+    }
+
+    async fn save_fee_balances(
+        &self,
+        request: Request<proto::SaveFeeBalancesRequest>,
+    ) -> Answer<proto::SaveFeeBalancesResponse> {
+        let balances: FeeBalances = decode(&request.into_inner().balances).map_err(invalid)?;
+        self.store
+            .save_fee_balances(&balances)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveFeeBalancesResponse {}))
     }
 
     async fn clear_stake_tables(

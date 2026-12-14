@@ -15,6 +15,7 @@ pub mod payload;
 mod server;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+pub mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "postgres"))]

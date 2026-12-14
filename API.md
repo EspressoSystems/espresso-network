@@ -92,15 +92,16 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   writes, currency code and all. Like the v1 module it is mounted only when the node enables `explorer`, and a disabled
   node answers its routes with a 404 in the v2 error envelope.
 - `CatchupService` serves the module peers fetch state from when they fall behind, and like the v1 module it is always
-  mounted on a SQL node. The routes over the fee, block and reward trees name the state they want by the
-  `(height, view)` the asking node is replaying, which is why these are not the snapshot selectors `merklized-state`
-  takes. The routes that name a set of accounts are POSTs with the set in the body. A tree built for a set of accounts
-  is served as opaque bincode bytes, a `FeeMerkleTree` or a `RewardMerkleTreeV1`, since a peer feeds it straight back
-  into the tree type and `merklized-state` already gives a caller a typed way to read one node. The whole v2 reward tree
-  is the same bincode bytes the `merklized-state` reward tree route serves, so every tree in the module decodes the same
-  way. v1's `reward-accounts-v2` and `reward-amounts` are not carried over, since both answer every request with a
-  deprecation 404. Like the reward balances, the fee balance is a decimal string, where v1 serves it as `0x`-prefixed
-  hex. Accounts in proofs are lowercase `0x`-prefixed hex.
+  mounted on a SQL node. The routes over the fee, block and reward trees name the state they want by the height of a
+  decided block alone, which is why these are not the snapshot selectors `merklized-state` takes; a node resolves the
+  view v1 takes with it from the leaf it decided at that height. The leaf chain comes with the certificate that decides
+  its last leaf directly, so v1's separate `cert2` route is not carried over. The route that names a set of accounts is
+  a POST with the set in the body. A fee tree is served as opaque `FeeMerkleTree` bincode bytes, since a peer feeds it
+  straight back into the tree type and `merklized-state` already gives a caller a typed way to read one node. The whole
+  v2 reward tree is the same bincode bytes the `merklized-state` reward tree route serves, so every tree in the module
+  decodes the same way. The whole fee tree and payloads by VID commitment are served by API services from their store,
+  for one another; a node answers them with `Unimplemented`. v1's single-account proofs, its v1 reward tree,
+  `reward-accounts-v2` and `reward-amounts` are not carried over.
 - `LightClientService` serves the proofs a light client checks against state it already trusts. Where v1 has a route per
   way of naming a leaf or header, v2 has one request with alternative fields, and a known-finalized height is an
   optional field rather than a second route. Every proof is typed, built from the messages `availability` and

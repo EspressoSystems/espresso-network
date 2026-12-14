@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -26,11 +26,11 @@ use hotshot_types::{
 };
 use membership::{EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
-    RangeTotals, Record, Store,
+    BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
+    PayloadStatus, RangeTotals, Record, RewardBalances, StateRow, Store,
 };
 
-use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore};
+use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore};
 
 /// The stores of a deployment in this process.
 ///
@@ -41,16 +41,24 @@ pub struct LocalStore {
     payloads: PayloadStore,
     epochs: EpochStore,
     membership: MembershipStore,
+    states: StateStore,
 }
 
 impl LocalStore {
-    /// The store over `payloads`, the chain they are the payloads of, `epochs` and `membership`.
-    pub fn new(payloads: PayloadStore, epochs: EpochStore, membership: MembershipStore) -> Self {
+    /// The store over `payloads`, the chain they are the payloads of, `epochs`, `membership` and
+    /// `states`.
+    pub fn new(
+        payloads: PayloadStore,
+        epochs: EpochStore,
+        membership: MembershipStore,
+        states: StateStore,
+    ) -> Self {
         Self {
             chain: payloads.chain().clone(),
             payloads,
             epochs,
             membership,
+            states,
         }
     }
 
@@ -230,6 +238,46 @@ impl Store for LocalStore {
         epoch: Option<EpochNumber>,
     ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>> {
         self.epochs.service_records(epoch).await
+    }
+
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>> {
+        self.states.row(height).await
+    }
+
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>> {
+        self.states.newest_row().await
+    }
+
+    async fn reward_balances(&self, at: BlockNumber) -> anyhow::Result<Option<RewardBalances>> {
+        self.states.reward_balances(at).await
+    }
+
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>> {
+        self.states.chain_config(commitment).await
+    }
+
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>> {
+        self.states.fee_balances().await
+    }
+
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardBalances>,
+    ) -> anyhow::Result<()> {
+        self.states.save_row(height, row, rewards).await
+    }
+
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()> {
+        self.states.save_chain_config(config).await
+    }
+
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()> {
+        self.states.save_fee_balances(balances).await
     }
 
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {

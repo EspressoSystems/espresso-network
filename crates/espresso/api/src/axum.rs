@@ -2610,6 +2610,33 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
         .with_state(state)
 }
 
+/// The v1 catchup routes, with the formats and errors this crate's servers give them.
+///
+/// Besides `/v1/catchup/...`, this serves the unversioned `/catchup/...` and `/v0/catchup/...`
+/// forms that peers address, which this crate's servers reach through `rewrite_legacy_uri`. It
+/// attaches no OpenAPI document and no body limit: the bulk routes take bodies over axum's
+/// default limit, so the caller applies `http_wire::body_limit_layer`.
+pub fn router_catchup_v1(state: Arc<dyn v1::CatchupApi + Send + Sync>) -> Router {
+    let router = Router::from(router_catchup(state));
+    let legacy = tower::service_fn({
+        let router = router.clone();
+        move |req: Request| {
+            // A fresh request, since the outer route's path parameters would otherwise reach the
+            // inner route's `Path` extractor too.
+            let (parts, body) = rewrite_legacy_uri(req).into_parts();
+            let mut fresh = Request::new(body);
+            *fresh.method_mut() = parts.method;
+            *fresh.uri_mut() = parts.uri;
+            *fresh.version_mut() = parts.version;
+            *fresh.headers_mut() = parts.headers;
+            tower::ServiceExt::oneshot(router.clone(), fresh)
+        }
+    });
+    router
+        .route_service("/catchup/{*path}", legacy.clone())
+        .route_service("/v0/catchup/{*path}", legacy)
+}
+
 pub(crate) fn router_submit(state: SubmitState) -> ApiRouter {
     // Submit handler: body is decoded as VBS (binary) or JSON based on Content-Type, matching
     // tide-disco's `body_auto`.
@@ -4951,6 +4978,42 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// The standalone catchup router answers every path form peers use as the full v1 server
+    /// does, and nothing outside the catchup module.
+    #[tokio::test]
+    async fn catchup_v1_router_serves_legacy_paths() {
+        async fn get(router: &Router, uri: &str) -> (StatusCode, String) {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::ACCEPT, "application/json")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(router.clone(), req)
+                .await
+                .unwrap();
+            (resp.status(), body_string(resp).await)
+        }
+
+        let catchup = router_catchup_v1(Arc::new(MockState));
+        let full = create_router_v1(MockState);
+        let path = "catchup/1/reward-amounts/10/0";
+        let (status, expected) = get(&full, &format!("/v1/{path}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(expected.contains("deprecated"), "{expected}");
+        for prefix in ["", "/v0", "/v1"] {
+            assert_eq!(
+                get(&catchup, &format!("{prefix}/{path}")).await,
+                (StatusCode::NOT_FOUND, expected.clone()),
+                "{prefix}"
+            );
+        }
+        for uri in ["/status/block-height", "/v2/catchup/state-cert?epoch=1"] {
+            let (status, body) = get(&catchup, uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert!(body.is_empty(), "{uri}: {body}");
+        }
+    }
+
     #[tokio::test]
     async fn v1_swagger_ui_serves_html() {
         let router = create_router_v1(MockState);
@@ -5117,17 +5180,15 @@ mod tests {
             "/v2/explorer/transactions",
             "/v2/explorer/summary",
             "/v2/explorer/search",
-            "/v2/catchup/fee-account",
+            "/v2/catchup/leaf-chain",
             "/v2/catchup/fee-accounts",
+            "/v2/catchup/fee-balances",
             "/v2/catchup/blocks-frontier",
             "/v2/catchup/chain-config",
-            "/v2/catchup/leaf-chain",
-            "/v2/catchup/cert2",
-            "/v2/catchup/reward-account",
-            "/v2/catchup/reward-accounts",
-            "/v2/catchup/reward-account-v2",
             "/v2/catchup/reward-merkle-tree-v2",
             "/v2/catchup/state-cert",
+            "/v2/catchup/payload",
+            "/v2/catchup/has-payload",
             "/v2/light-client/leaf",
             "/v2/light-client/header",
             "/v2/light-client/stake-table",
@@ -5779,16 +5840,24 @@ mod tests {
 
     #[tonic::async_trait]
     impl crate::proto::catchup_service_server::CatchupService for MockV2State {
-        async fn get_catchup_fee_account(
+        async fn get_catchup_leaf_chain(
             &self,
-            _request: tonic::Request<crate::proto::GetCatchupFeeAccountRequest>,
-        ) -> Result<tonic::Response<crate::proto::FeeAccountProofResponse>, tonic::Status> {
+            _request: tonic::Request<crate::proto::GetCatchupLeafChainRequest>,
+        ) -> Result<tonic::Response<crate::proto::CatchupLeafChainResponse>, tonic::Status>
+        {
             Err(tonic::Status::internal("mock"))
         }
 
         async fn get_catchup_fee_accounts(
             &self,
             _request: tonic::Request<crate::proto::GetCatchupFeeAccountsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FeeMerkleTreeResponse>, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+
+        async fn get_catchup_fee_balances(
+            &self,
+            _request: tonic::Request<crate::proto::GetCatchupFeeBalancesRequest>,
         ) -> Result<tonic::Response<crate::proto::FeeMerkleTreeResponse>, tonic::Status> {
             Err(tonic::Status::internal("mock"))
         }
@@ -5808,45 +5877,6 @@ mod tests {
             Err(tonic::Status::internal("mock"))
         }
 
-        async fn get_catchup_leaf_chain(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupLeafChainRequest>,
-        ) -> Result<tonic::Response<crate::proto::CatchupLeafChainResponse>, tonic::Status>
-        {
-            Err(tonic::Status::internal("mock"))
-        }
-
-        async fn get_catchup_cert2(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupCert2Request>,
-        ) -> Result<tonic::Response<crate::proto::Cert2Response>, tonic::Status> {
-            Err(tonic::Status::internal("mock"))
-        }
-
-        async fn get_catchup_reward_account(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupRewardAccountRequest>,
-        ) -> Result<tonic::Response<crate::proto::RewardAccountProofResponse>, tonic::Status>
-        {
-            Err(tonic::Status::internal("mock"))
-        }
-
-        async fn get_catchup_reward_accounts(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupRewardAccountsRequest>,
-        ) -> Result<tonic::Response<crate::proto::RewardMerkleTreeV1Response>, tonic::Status>
-        {
-            Err(tonic::Status::internal("mock"))
-        }
-
-        async fn get_catchup_reward_account_v2(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupRewardAccountV2Request>,
-        ) -> Result<tonic::Response<crate::proto::RewardAccountProofResponse>, tonic::Status>
-        {
-            Err(tonic::Status::internal("mock"))
-        }
-
         async fn get_catchup_reward_merkle_tree_v2(
             &self,
             _request: tonic::Request<crate::proto::GetCatchupRewardMerkleTreeV2Request>,
@@ -5859,6 +5889,21 @@ mod tests {
             &self,
             _request: tonic::Request<crate::proto::GetCatchupStateCertRequest>,
         ) -> Result<tonic::Response<crate::proto::StateCertV2Response>, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+
+        async fn get_catchup_payload(
+            &self,
+            _request: tonic::Request<crate::proto::GetCatchupPayloadRequest>,
+        ) -> Result<tonic::Response<crate::proto::CatchupPayloadResponse>, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+
+        async fn has_catchup_payload(
+            &self,
+            _request: tonic::Request<crate::proto::HasCatchupPayloadRequest>,
+        ) -> Result<tonic::Response<crate::proto::HasCatchupPayloadResponse>, tonic::Status>
+        {
             Err(tonic::Status::internal("mock"))
         }
     }

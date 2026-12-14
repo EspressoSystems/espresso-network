@@ -65,6 +65,7 @@ use jf_merkle_tree_compat::{MerkleTreeScheme, prelude::MerkleProof as JfMerklePr
 use prometheus::Encoder as _;
 use serde_json;
 use tagged_base64::TaggedBase64;
+use versions::NEW_PROTOCOL_VERSION;
 
 use super::{
     RewardMerkleTreeDataSource, RewardMerkleTreeV2Data as InternalRewardTreeData,
@@ -2531,17 +2532,31 @@ where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: CatchupDataSource + NodeStateDataSource + Send + Sync,
 {
-    async fn get_catchup_fee_account(
+    async fn get_catchup_leaf_chain(
         &self,
-        request: tonic::Request<proto::GetCatchupFeeAccountRequest>,
-    ) -> Result<tonic::Response<proto::FeeAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_account(self, height, view, address)
+        request: tonic::Request<proto::GetCatchupLeafChainRequest>,
+    ) -> Result<tonic::Response<proto::CatchupLeafChainResponse>, tonic::Status> {
+        let height = required(request.into_inner().height, "height")?;
+        let leaves = <Self as v1::CatchupApi>::get_leaf_chain(self, height)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
+        // Before the new protocol, a chain proves its decide by its QCs and has no cert2.
+        let certificate = match leaves.last() {
+            Some(last) if last.block_header().version() >= NEW_PROTOCOL_VERSION => {
+                match <Self as v1::CatchupApi>::get_cert2(self, last.height()).await {
+                    Ok(cert2) => Some(cert2),
+                    // A chain across the upgrade proves its decide by QCs and may have no cert2.
+                    Err(err) => match to_status(err) {
+                        status if status.code() == tonic::Code::NotFound => None,
+                        status => return Err(status),
+                    },
+                }
+            },
+            _ => None,
+        };
+        Ok(tonic::Response::new(
+            (leaves.as_slice(), certificate.as_ref()).into(),
+        ))
     }
 
     async fn get_catchup_fee_accounts(
@@ -2549,7 +2564,6 @@ where
         request: tonic::Request<proto::GetCatchupFeeAccountsRequest>,
     ) -> Result<tonic::Response<proto::FeeMerkleTreeResponse>, tonic::Status> {
         let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
         let accounts = request
             .addresses
             .iter()
@@ -2561,6 +2575,7 @@ where
                 })
             })
             .collect::<Result<Vec<espresso_types::FeeAccount>, _>>()?;
+        let (height, view) = catchup_at(&*self.data_source, request.height).await?;
         let tree = <Self as v1::CatchupApi>::get_accounts(self, height, view, accounts)
             .await
             .map_err(to_status)?;
@@ -2569,12 +2584,21 @@ where
         }))
     }
 
+    /// API services bootstrapping their store ask each other for this, never a node.
+    async fn get_catchup_fee_balances(
+        &self,
+        _request: tonic::Request<proto::GetCatchupFeeBalancesRequest>,
+    ) -> Result<tonic::Response<proto::FeeMerkleTreeResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "a node does not serve the whole fee tree",
+        ))
+    }
+
     async fn get_catchup_blocks_frontier(
         &self,
         request: tonic::Request<proto::GetCatchupBlocksFrontierRequest>,
     ) -> Result<tonic::Response<proto::MerklePathResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
+        let (height, view) = catchup_at(&*self.data_source, request.into_inner().height).await?;
         let frontier = <Self as v1::CatchupApi>::get_blocks_frontier(self, height, view)
             .await
             .map_err(to_status)?;
@@ -2594,87 +2618,11 @@ where
         }))
     }
 
-    async fn get_catchup_leaf_chain(
-        &self,
-        request: tonic::Request<proto::GetCatchupLeafChainRequest>,
-    ) -> Result<tonic::Response<proto::CatchupLeafChainResponse>, tonic::Status> {
-        let height = required(request.into_inner().height, "height")?;
-        let leaves = <Self as v1::CatchupApi>::get_leaf_chain(self, height)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(leaves.as_slice().into()))
-    }
-
-    async fn get_catchup_cert2(
-        &self,
-        request: tonic::Request<proto::GetCatchupCert2Request>,
-    ) -> Result<tonic::Response<proto::Cert2Response>, tonic::Status> {
-        let height = required(request.into_inner().height, "height")?;
-        let cert = <Self as v1::CatchupApi>::get_cert2(self, height)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::Cert2Response {
-            certificate: Some((&cert).into()),
-        }))
-    }
-
-    async fn get_catchup_reward_account(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountRequest>,
-    ) -> Result<tonic::Response<proto::RewardAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_reward_account_v1(self, height, view, address)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
-    }
-
-    async fn get_catchup_reward_accounts(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountsRequest>,
-    ) -> Result<tonic::Response<proto::RewardMerkleTreeV1Response>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let accounts = request
-            .addresses
-            .iter()
-            .map(|account| {
-                account.parse().map_err(|err| {
-                    tonic::Status::invalid_argument(format!(
-                        "malformed reward account {account}: {err}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<RewardAccountV1>, _>>()?;
-        let tree = <Self as v1::CatchupApi>::get_reward_accounts_v1(self, height, view, accounts)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::RewardMerkleTreeV1Response {
-            tree: serialize_tree(&tree)?.into(),
-        }))
-    }
-
-    async fn get_catchup_reward_account_v2(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountV2Request>,
-    ) -> Result<tonic::Response<proto::RewardAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_reward_account_v2(self, height, view, address)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
-    }
-
     async fn get_catchup_reward_merkle_tree_v2(
         &self,
         request: tonic::Request<proto::GetCatchupRewardMerkleTreeV2Request>,
     ) -> Result<tonic::Response<proto::RewardMerkleTreeV2Response>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
+        let (height, view) = catchup_at(&*self.data_source, request.into_inner().height).await?;
         // v1 wraps these bytes in a `serde_json::Value`, so take them from the source instead.
         let tree = self
             .data_source
@@ -2698,6 +2646,26 @@ where
             (&espresso_types::v0_4::StateCertQueryDataV2(cert)).into(),
         ))
     }
+
+    /// Served by API services from their store, never by a node.
+    async fn get_catchup_payload(
+        &self,
+        _request: tonic::Request<proto::GetCatchupPayloadRequest>,
+    ) -> Result<tonic::Response<proto::CatchupPayloadResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "a node does not serve payloads for catchup",
+        ))
+    }
+
+    /// Served by API services from their store, never by a node.
+    async fn has_catchup_payload(
+        &self,
+        _request: tonic::Request<proto::HasCatchupPayloadRequest>,
+    ) -> Result<tonic::Response<proto::HasCatchupPayloadResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "a node does not serve payloads for catchup",
+        ))
+    }
 }
 
 /// A tree travels as bincode, the encoding peers already decode from v1 and from the v2
@@ -2707,9 +2675,18 @@ fn serialize_tree<T: serde::Serialize>(tree: &T) -> Result<Vec<u8>, tonic::Statu
         .map_err(|err| tonic::Status::internal(format!("serializing tree: {err}")))
 }
 
-/// The `(height, view)` the catchup routes over a merkle tree are asked for.
-fn catchup_at(height: Option<u64>, view: Option<u64>) -> Result<(u64, u64), tonic::Status> {
-    Ok((required(height, "height")?, required(view, "view")?))
+/// The `(height, view)` the v1 catchup routes over a merkle tree take, for a v2 request naming
+/// the decided height alone.
+async fn catchup_at<T>(source: &T, height: Option<u64>) -> Result<(u64, u64), tonic::Status>
+where
+    T: CatchupDataSource + ?Sized,
+{
+    let height = required(height, "height")?;
+    let view = source
+        .get_decided_view(height)
+        .await
+        .map_err(|err| to_status(not_found(format!("{err:#}"))))?;
+    Ok((height, view.u64()))
 }
 
 #[async_trait]

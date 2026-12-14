@@ -10,7 +10,11 @@ use alloy::primitives::Address;
 use bytes::Bytes;
 use committable::{Commitment, Committable};
 use consensus_store::mem::MemStore;
-use espresso_types::{Leaf2, NamespaceId, NodeState, ValidatedState, v0_3::StakeTableEvent};
+use espresso_types::{
+    ChainConfig, FeeAccount, FeeAmount, Leaf2, NamespaceId, NodeState, ValidatedState,
+    v0_3::{RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
+};
 use futures::{StreamExt, TryStreamExt, stream};
 use hotshot_contract_adapter::sol_types::StakeTableV3;
 use hotshot_types::{
@@ -24,7 +28,7 @@ use membership::{EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
     BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    PayloadSource, PayloadStatus, RemoteStore, Store, Totals, proto,
+    PayloadSource, PayloadStatus, RemoteStore, StateRow, Store, Totals, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
@@ -43,6 +47,7 @@ use crate::{
     epochs::EpochStore,
     payload::{Objects, PayloadStore},
     server,
+    state::StateStore,
 };
 
 /// A block saved through the client reads back the same through both.
@@ -302,8 +307,9 @@ async fn a_store_in_one_sqlite_database_reads_back_as_saved() {
             .await
             .unwrap();
         let epochs = EpochStore::sqlite(pool.clone()).await.unwrap();
-        let membership = MembershipStore::sqlite(pool).await.unwrap();
-        LocalStore::new(payloads, epochs, membership)
+        let membership = MembershipStore::sqlite(pool.clone()).await.unwrap();
+        let states = StateStore::sqlite(pool).await.unwrap();
+        LocalStore::new(payloads, epochs, membership, states)
     };
     let item = genesis().await;
     let commitment = item.proposal.payload_commitment();
@@ -401,6 +407,49 @@ async fn a_lease_is_held_through_the_service() {
     assert!(remote.lease("work", "b", ttl).await.unwrap());
 }
 
+/// The state after a height, its reward balances, chain config and the fee balances are kept
+/// and read through a store service.
+#[tokio::test]
+async fn the_state_is_kept_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    assert_eq!(remote.newest_state_row().await.unwrap(), None);
+    let height = BlockNumber::new(5);
+    let row = StateRow {
+        frontier: None,
+        chain_config: ChainConfig::default(),
+        rewards_at: height,
+    };
+    let rewards = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    remote
+        .save_state_row(height, &row, Some(&rewards))
+        .await
+        .unwrap();
+    assert_eq!(remote.state_row(height).await.unwrap(), Some(row.clone()));
+    assert_eq!(
+        remote.newest_state_row().await.unwrap(),
+        Some((height, row))
+    );
+    assert_eq!(remote.reward_balances(height).await.unwrap(), Some(rewards));
+    let config = ChainConfig::default();
+    assert_eq!(
+        remote.chain_config(config.commit()).await.unwrap(),
+        Some(config)
+    );
+
+    let other = ChainConfig {
+        base_fee: 9u64.into(),
+        ..Default::default()
+    };
+    remote.save_chain_config(&other).await.unwrap();
+    assert_eq!(
+        remote.chain_config(other.commit()).await.unwrap(),
+        Some(other)
+    );
+    let fees = vec![(FeeAccount::default(), FeeAmount::from(4u64))];
+    remote.save_fee_balances(&fees).await.unwrap();
+    assert_eq!(remote.fee_balances().await.unwrap(), Some(fees));
+}
+
 /// What the store does not serve yet is answered as unimplemented.
 #[tokio::test]
 async fn what_is_not_served_is_unimplemented() {
@@ -443,7 +492,12 @@ pub(crate) fn memory_store(public_url: Option<&str>) -> LocalStore {
     let objects = Objects::new(Arc::new(InMemory::new()), "payloads", public_url).unwrap();
     let payloads = PayloadStore::memory(ChainStore::memory(), objects);
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    LocalStore::new(payloads, EpochStore::memory(), membership)
+    LocalStore::new(
+        payloads,
+        EpochStore::memory(),
+        membership,
+        StateStore::memory(),
+    )
 }
 
 /// A store service over `local`, a client of it, and its URL.

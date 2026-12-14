@@ -107,7 +107,7 @@ impl ApiService {
 }
 
 /// The status of a failed read of a certificate: unavailable if too many reads ask peers.
-fn cert_status(err: anyhow::Error) -> Status {
+pub(crate) fn cert_status(err: anyhow::Error) -> Status {
     match err.downcast_ref::<Busy>() {
         Some(busy) => Status::unavailable(busy.to_string()),
         None => to_status(err),

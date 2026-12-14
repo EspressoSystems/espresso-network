@@ -79,6 +79,32 @@ service Store {
   // The service records of an epoch, or of the latest epoch with records.
   rpc GetServiceRecords(GetServiceRecordsRequest) returns (GetServiceRecordsResponse);
 
+  // The kept row of the state after a height.
+  rpc GetStateRow(GetStateRowRequest) returns (GetStateRowResponse);
+
+  // The row of the newest height the store keeps the state after.
+  rpc GetNewestStateRow(GetNewestStateRowRequest) returns (GetNewestStateRowResponse);
+
+  // The reward balances stored under a height.
+  rpc GetRewardBalances(GetRewardBalancesRequest) returns (GetRewardBalancesResponse);
+
+  // The chain config with a commitment.
+  rpc GetChainConfig(GetChainConfigRequest) returns (GetChainConfigResponse);
+
+  // The fee balances of the state.
+  rpc GetFeeBalances(GetFeeBalancesRequest) returns (GetFeeBalancesResponse);
+
+  // Stores the row of the state after a height and its chain config, and reward balances under
+  // the height if given, in one commit. Forgets the rows no longer among the newest kept, and the
+  // reward balances no kept row refers to.
+  rpc SaveStateRow(SaveStateRowRequest) returns (SaveStateRowResponse);
+
+  // Stores a chain config apart from the rows.
+  rpc SaveChainConfig(SaveChainConfigRequest) returns (SaveChainConfigResponse);
+
+  // Stores the fee balances of the state, replacing those stored.
+  rpc SaveFeeBalances(SaveFeeBalancesRequest) returns (SaveFeeBalancesResponse);
+
   // Stores an item with parts. What is stored already is kept, and nothing is written before the
   // floor.
   rpc SaveBlock(SaveBlockRequest) returns (SaveBlockResponse);
@@ -487,3 +513,69 @@ message LeaseRequest {
 message LeaseResponse {
   bool held = 1;
 }
+
+message GetStateRowRequest {
+  uint64 height = 1;
+}
+
+message GetStateRowResponse {
+  // The `StateRow`.
+  optional bytes row = 1;
+}
+
+message GetNewestStateRowRequest {}
+
+message GetNewestStateRowResponse {
+  // Absent if the store keeps no row.
+  optional uint64 height = 1;
+  // The `StateRow`.
+  optional bytes row = 2;
+}
+
+message GetRewardBalancesRequest {
+  uint64 at = 1;
+}
+
+message GetRewardBalancesResponse {
+  // The balances, by account.
+  optional bytes balances = 1;
+}
+
+message GetChainConfigRequest {
+  // The commitment.
+  bytes commitment = 1;
+}
+
+message GetChainConfigResponse {
+  optional bytes chain_config = 1;
+}
+
+message GetFeeBalancesRequest {}
+
+message GetFeeBalancesResponse {
+  // The balances, by account.
+  optional bytes balances = 1;
+}
+
+message SaveStateRowRequest {
+  uint64 height = 1;
+  // The `StateRow`.
+  bytes row = 2;
+  // The reward balances to store under the height, by account.
+  optional bytes rewards = 3;
+}
+
+message SaveStateRowResponse {}
+
+message SaveChainConfigRequest {
+  bytes chain_config = 1;
+}
+
+message SaveChainConfigResponse {}
+
+message SaveFeeBalancesRequest {
+  // The balances, by account.
+  bytes balances = 1;
+}
+
+message SaveFeeBalancesResponse {}

@@ -8,68 +8,27 @@ import "v2/common.proto";
 import "v2/merklized_state.proto";
 import "v2/reward_state.proto";
 
-// Mirrors the tree's own presence or absence proof. Exactly one arm is set
-message FeeMerkleProof {
-  oneof proof {
-    MerklePathResponse presence = 1;
-    MerklePathResponse absence = 2;
-  }
-}
-
-message FeeAccountProof {
-  // Account the proof is for, lowercase `0x`-prefixed hex
-  string account = 1;
-
-  FeeMerkleProof proof = 2;
-}
-
-message FeeAccountProofResponse {
-  // Balance in wei, as a decimal string, matching how the reward balances are served. v1 serves
-  // this one as `0x`-prefixed hex, since it is a bare `U256` there. An absent account proves a
-  // zero balance, so this is `0` rather than missing
-  string balance = 1;
-
-  FeeAccountProof proof = 2;
-}
-
 message FeeMerkleTreeResponse {
-  // bincode-serialized `FeeMerkleTree` holding only the requested accounts, base64 in JSON
+  // bincode-serialized `FeeMerkleTree`, base64 in JSON
   bytes tree = 1;
-}
-
-message RewardMerkleTreeV1Response {
-  // bincode-serialized `RewardMerkleTreeV1` holding only the requested accounts, base64 in JSON
-  bytes tree = 1;
-}
-
-message GetCatchupFeeAccountRequest {
-  // Height the asking node is replaying. Required
-  optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
-
-  // Account to prove, hex with an optional `0x` prefix. Required
-  optional string address = 3;
 }
 
 message GetCatchupFeeAccountsRequest {
-  // Height the asking node is replaying. Required
+  // Height of the decided block whose state the asking node wants. Required
   optional uint64 height = 1;
 
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
-
   // Accounts to include in the returned tree, hex with an optional `0x` prefix
-  repeated string addresses = 3;
+  repeated string addresses = 2;
+}
+
+message GetCatchupFeeBalancesRequest {
+  // Height of the decided block whose state the asking node wants. Required
+  optional uint64 height = 1;
 }
 
 message GetCatchupBlocksFrontierRequest {
-  // Height the asking node is replaying. Required
+  // Height of the decided block whose state the asking node wants. Required
   optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
 }
 
 message GetCatchupChainConfigRequest {
@@ -87,54 +46,18 @@ message GetCatchupLeafChainRequest {
 }
 
 message CatchupLeafChainResponse {
-  // Oldest first, as v1 orders them
+  // Oldest first, as v1 orders them. The last leaf is the first one at or after the requested
+  // height that `certificate` decides directly
   repeated Leaf2 leaves = 1;
-}
 
-message GetCatchupCert2Request {
-  // Height the certificate finalizes. Required
-  optional uint64 height = 1;
-}
-
-message GetCatchupRewardAccountRequest {
-  // Height the asking node is replaying. Required
-  optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
-
-  // Account to prove, hex with an optional `0x` prefix. Required
-  optional string address = 3;
-}
-
-message GetCatchupRewardAccountV2Request {
-  // Height the asking node is replaying. Required
-  optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
-
-  // Account to prove, hex with an optional `0x` prefix. Required
-  optional string address = 3;
-}
-
-message GetCatchupRewardAccountsRequest {
-  // Height the asking node is replaying. Required
-  optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
-
-  // Accounts to include in the returned tree, hex with an optional `0x` prefix
-  repeated string addresses = 3;
+  // The phase-2 certificate deciding the last leaf. Absent for leaves before the new protocol,
+  // whose chain proves the decide by its QCs instead
+  Certificate2 certificate = 2;
 }
 
 message GetCatchupRewardMerkleTreeV2Request {
-  // Height the asking node is replaying. Required
+  // Height of the decided block whose state the asking node wants. Required
   optional uint64 height = 1;
-
-  // View the asking node is replaying. Required
-  optional uint64 view = 2;
 }
 
 message GetCatchupStateCertRequest {
@@ -142,19 +65,44 @@ message GetCatchupStateCertRequest {
   optional uint64 epoch = 1;
 }
 
+message GetCatchupPayloadRequest {
+  // VID commitment to the payload, the TaggedBase64 tag names the VID scheme. Required
+  optional string commitment = 1;
+}
+
+message CatchupPayloadResponse {
+  // The payload as consensus encodes it (`Payload::encode`), base64 in JSON
+  bytes payload = 1;
+}
+
+message HasCatchupPayloadRequest {
+  // VID commitment to the payload, the TaggedBase64 tag names the VID scheme. Required
+  optional string commitment = 1;
+}
+
+message HasCatchupPayloadResponse {
+  // Whether `GetCatchupPayload` would answer with the payload now
+  bool has = 1;
+
+  // Whether the store holds the payload durably, uploaded or still staged
+  bool held = 2;
+}
+
 // The module peers fetch state from when they fall behind. The routes over the fee, block and
-// reward trees name the state they want by the `(height, view)` the asking node is replaying,
-// which is why these are not the snapshot selectors the `merklized-state` module takes.
+// reward trees name the state they want by the height of a decided block, which is why these are
+// not the snapshot selectors the `merklized-state` module takes. A payload is named by its VID
+// commitment, decided or not.
 //
 // v1's `reward-accounts-v2` and `reward-amounts` are not carried over. Both are tombstones that
 // answer every request with a deprecation 404
 service CatchupService {
-  // Prove one fee account's balance at a height and view
-  rpc GetCatchupFeeAccount(GetCatchupFeeAccountRequest) returns (FeeAccountProofResponse) {
-    option (google.api.http) = {get: "/v2/catchup/fee-account"};
+  // Get the leaves from the given height up to the first one a phase-2 certificate decides
+  // directly, with that certificate
+  rpc GetCatchupLeafChain(GetCatchupLeafChainRequest) returns (CatchupLeafChainResponse) {
+    option (google.api.http) = {get: "/v2/catchup/leaf-chain"};
   }
 
-  // Get the fee merkle tree holding the given accounts at a height and view
+  // Get the fee merkle tree holding the given accounts after a decided height
   rpc GetCatchupFeeAccounts(GetCatchupFeeAccountsRequest) returns (FeeMerkleTreeResponse) {
     option (google.api.http) = {
       post: "/v2/catchup/fee-accounts"
@@ -162,7 +110,12 @@ service CatchupService {
     };
   }
 
-  // Get the block merkle tree frontier at a height and view
+  // Get the whole fee merkle tree after a decided height
+  rpc GetCatchupFeeBalances(GetCatchupFeeBalancesRequest) returns (FeeMerkleTreeResponse) {
+    option (google.api.http) = {get: "/v2/catchup/fee-balances"};
+  }
+
+  // Get the block merkle tree frontier after a decided height
   rpc GetCatchupBlocksFrontier(GetCatchupBlocksFrontierRequest) returns (MerklePathResponse) {
     option (google.api.http) = {get: "/v2/catchup/blocks-frontier"};
   }
@@ -172,37 +125,7 @@ service CatchupService {
     option (google.api.http) = {get: "/v2/catchup/chain-config"};
   }
 
-  // Get the leaves from the given height up to the next decide
-  rpc GetCatchupLeafChain(GetCatchupLeafChainRequest) returns (CatchupLeafChainResponse) {
-    option (google.api.http) = {get: "/v2/catchup/leaf-chain"};
-  }
-
-  // Get the phase-2 certificate finalizing a height
-  rpc GetCatchupCert2(GetCatchupCert2Request) returns (Cert2Response) {
-    option (google.api.http) = {get: "/v2/catchup/cert2"};
-  }
-
-  // Prove one reward account's balance in the v1 tree. An account with no entry gets an absence
-  // proof and a zero balance
-  rpc GetCatchupRewardAccount(GetCatchupRewardAccountRequest) returns (RewardAccountProofResponse) {
-    option (google.api.http) = {get: "/v2/catchup/reward-account"};
-  }
-
-  // Get the v1 reward merkle tree holding the given accounts
-  rpc GetCatchupRewardAccounts(GetCatchupRewardAccountsRequest) returns (RewardMerkleTreeV1Response) {
-    option (google.api.http) = {
-      post: "/v2/catchup/reward-accounts"
-      body: "*"
-    };
-  }
-
-  // Prove one reward account's balance in the v2 tree. An account with no entry gets an absence
-  // proof and a zero balance
-  rpc GetCatchupRewardAccountV2(GetCatchupRewardAccountV2Request) returns (RewardAccountProofResponse) {
-    option (google.api.http) = {get: "/v2/catchup/reward-account-v2"};
-  }
-
-  // Get the whole v2 reward merkle tree at a height and view, in the serialized form the
+  // Get the whole v2 reward merkle tree after a decided height, in the serialized form the
   // merklized-state reward tree route serves
   rpc GetCatchupRewardMerkleTreeV2(GetCatchupRewardMerkleTreeV2Request) returns (RewardMerkleTreeV2Response) {
     option (google.api.http) = {get: "/v2/catchup/reward-merkle-tree-v2"};
@@ -211,5 +134,15 @@ service CatchupService {
   // Get the certificate closing an epoch
   rpc GetCatchupStateCert(GetCatchupStateCertRequest) returns (StateCertV2Response) {
     option (google.api.http) = {get: "/v2/catchup/state-cert"};
+  }
+
+  // Get a payload by its VID commitment, decided or not
+  rpc GetCatchupPayload(GetCatchupPayloadRequest) returns (CatchupPayloadResponse) {
+    option (google.api.http) = {get: "/v2/catchup/payload"};
+  }
+
+  // Tell whether a payload is available, and whether it is held durably
+  rpc HasCatchupPayload(HasCatchupPayloadRequest) returns (HasCatchupPayloadResponse) {
+    option (google.api.http) = {get: "/v2/catchup/has-payload"};
   }
 }
