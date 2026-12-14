@@ -36,7 +36,8 @@ struct Options {
     no_repair: bool,
 
     /// API services to repair the store from until the store has the service records of the
-    /// current epoch, and to learn the records from, as comma-separated URLs.
+    /// current epoch, and to learn the records from, as comma-separated URLs. The API names them,
+    /// so that the deployment's consensus node starts from them too.
     #[arg(long, env = "ESPRESSO_API_SERVICE_BOOTSTRAP", value_delimiter = ',')]
     bootstrap: Vec<Url>,
 
@@ -62,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let first_epoch = *genesis.first_epoch()?;
     let repair = (!options.no_repair).then(|| {
         let repair = Repair {
-            bootstrap: options.bootstrap,
+            bootstrap: options.bootstrap.clone(),
             public_url: options.public_url,
             epoch_height,
             first_epoch,
@@ -73,7 +74,8 @@ async fn main() -> anyhow::Result<()> {
         };
         repair.start(store.clone())
     });
-    let mut api = ApiService::new(store.clone(), &options.consensus_api, epoch_height)?;
+    let mut api = ApiService::new(store.clone(), &options.consensus_api, epoch_height)?
+        .with_bootstrap(options.bootstrap);
     let mut compat = Compat::new(store.clone(), config);
     if let Some(repair) = &repair {
         api = api.with_certs(repair.certs());

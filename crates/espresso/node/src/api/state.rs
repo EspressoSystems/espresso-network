@@ -2165,6 +2165,16 @@ where
             "this node keeps no service records",
         ))
     }
+
+    /// A node starts from no API services.
+    async fn get_bootstrap_peers(
+        &self,
+        _request: tonic::Request<proto::GetBootstrapPeersRequest>,
+    ) -> Result<tonic::Response<proto::BootstrapPeersResponse>, tonic::Status> {
+        Ok(tonic::Response::new(
+            proto::BootstrapPeersResponse::default(),
+        ))
+    }
 }
 
 // These stay here rather than in the api crate's `render` for the same reason as the stake table
@@ -2555,7 +2565,7 @@ where
             _ => None,
         };
         Ok(tonic::Response::new(
-            (leaves.as_slice(), certificate.as_ref()).into(),
+            (leaves.as_slice(), certificate.as_ref()).try_into()?,
         ))
     }
 
@@ -2637,14 +2647,12 @@ where
     async fn get_catchup_state_cert(
         &self,
         request: tonic::Request<proto::GetCatchupStateCertRequest>,
-    ) -> Result<tonic::Response<proto::StateCertV2Response>, tonic::Status> {
+    ) -> Result<tonic::Response<proto::CatchupStateCertResponse>, tonic::Status> {
         let epoch = required(request.into_inner().epoch, "epoch")?;
         let cert = <Self as v1::CatchupApi>::get_state_cert(self, epoch)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            (&espresso_types::v0_4::StateCertQueryDataV2(cert)).into(),
-        ))
+        Ok(tonic::Response::new((&cert).try_into()?))
     }
 
     /// Served by API services from their store, never by a node.

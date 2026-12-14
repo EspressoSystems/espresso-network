@@ -29,6 +29,7 @@ use hotshot_types::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot, watch};
+use url::Url;
 
 /// The first byte of every stored value: the version of its encoding.
 pub const FORMAT: u8 = 1;
@@ -326,6 +327,24 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
             .into_iter()
             .map(|v| Ok(Bytes::copy_from_slice(unformatted(v.as_ref())?)))
             .collect()
+    }
+
+    /// The URLs the stored records of the API services name, each once.
+    ///
+    /// The records of every epoch the store keeps count, so that a validator that sends its
+    /// record for a later epoch early cannot be the only service named. The records were checked
+    /// against the stake table of their epoch when received.
+    pub fn api_service_urls(&self) -> anyhow::Result<Vec<Url>> {
+        let snap = self.store.snapshot()?;
+        let mut urls = Vec::new();
+        for value in values(&snap, &SERVICE_RECORDS, &KeyRange::all())? {
+            let signed = SignedServiceRecord::<T>::decode(unformatted(value.as_ref())?)?;
+            let url = ServiceRecord::decode(&signed.record)?.api_url;
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        Ok(urls)
     }
 
     /// Changes after each batch that adds decide log entries.

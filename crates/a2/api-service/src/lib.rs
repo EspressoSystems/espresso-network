@@ -64,6 +64,9 @@ pub struct ApiService {
 
     /// The certificates the store lacks, from peers, if the API asks them.
     certs: Option<Arc<Certs>>,
+
+    /// The API services this one was configured to start from, which the API names.
+    bootstrap: Vec<Url>,
 }
 
 impl ApiService {
@@ -78,12 +81,19 @@ impl ApiService {
             consensus: submit::client(consensus)?,
             compat: None,
             certs: None,
+            bootstrap: Vec::new(),
         })
     }
 
     /// Reads the certificates the store lacks from `certs`.
     pub fn with_certs(mut self, certs: Arc<Certs>) -> Self {
         self.certs = Some(certs);
+        self
+    }
+
+    /// Names `bootstrap` as the API services this one starts from.
+    pub fn with_bootstrap(mut self, bootstrap: Vec<Url>) -> Self {
+        self.bootstrap = bootstrap;
         self
     }
 

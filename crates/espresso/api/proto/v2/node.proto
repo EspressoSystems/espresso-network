@@ -365,6 +365,13 @@ message ParticipationResponse {
   repeated ParticipationEntry participation = 1;
 }
 
+message GetBootstrapPeersRequest {}
+
+message BootstrapPeersResponse {
+  // The URLs of the API services this one starts from while it knows no others, as configured
+  repeated string urls = 1;
+}
+
 message GetServiceRecordsRequest {
   // The latest epoch with records when absent
   optional uint64 epoch = 1;
@@ -469,5 +476,11 @@ service NodeService {
   // found if the epoch has none.
   rpc GetServiceRecords(GetServiceRecordsRequest) returns (ServiceRecordsResponse) {
     option (google.api.http) = {get: "/v2/node/service-records"};
+  }
+
+  // Get the API services this one was configured to start from. A node that holds no records yet
+  // finds its first peers through them. Empty if none were configured
+  rpc GetBootstrapPeers(GetBootstrapPeersRequest) returns (BootstrapPeersResponse) {
+    option (google.api.http) = {get: "/v2/node/bootstrap-peers"};
   }
 }

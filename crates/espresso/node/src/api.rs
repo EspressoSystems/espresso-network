@@ -10948,10 +10948,8 @@ mod test {
             .await
             .unwrap();
         assert!(!v1_chain.is_empty());
-        assert_eq!(
-            v2_chain.leaves,
-            v1_chain.iter().map(Into::into).collect::<Vec<_>>()
-        );
+        let v2_leaves: Vec<espresso_types::Leaf2> = bincode::deserialize(&v2_chain.leaves).unwrap();
+        assert_eq!(v2_leaves, v1_chain);
         let last = v1_chain.last().unwrap();
         if last.block_header().version() >= versions::NEW_PROTOCOL_VERSION {
             let v1_cert: espresso_types::Certificate2<SeqTypes> = client
@@ -10959,7 +10957,10 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(v2_chain.certificate, Some((&v1_cert).into()));
+            let v2_cert: Option<espresso_types::Certificate2<SeqTypes>> = v2_chain
+                .certificate
+                .map(|cert| bincode::deserialize(&cert).unwrap());
+            assert_eq!(v2_cert, Some(v1_cert));
         } else {
             assert_eq!(v2_chain.certificate, None);
         }
@@ -10971,11 +10972,11 @@ mod test {
             .send()
             .await;
         let v2 = client
-            .get::<espresso_api::proto::StateCertV2Response>("v2/catchup/state-cert?epoch=1")
+            .get::<espresso_api::proto::CatchupStateCertResponse>("v2/catchup/state-cert?epoch=1")
             .send()
             .await;
         if let Some((v1, v2)) = both_or_same_status("state-cert", v1, v2) {
-            assert_eq!(v2, (&espresso_types::v0_4::StateCertQueryDataV2(v1)).into());
+            assert_eq!(bincode::deserialize::<_>(&v2.certificate).ok(), Some(v1));
         }
 
         // API services serve these to each other from their store; a node does not.

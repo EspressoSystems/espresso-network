@@ -1,5 +1,7 @@
 //! Catching up on state from peers over their HTTP catchup endpoints, as Espresso nodes serve
-//! them, and combining several sources of state.
+//! them, or from API services, and combining several sources of state.
+
+pub mod api_services;
 
 use std::{
     cmp::Ordering,
@@ -892,6 +894,15 @@ impl ParallelStateCatchup {
     /// Delay before fallback providers start; see [`Provider::fallback`].
     pub fn with_fallback_delay(mut self, delay: Duration) -> Self {
         self.fallback_delay = delay;
+        self
+    }
+
+    /// Retries a failed request by `backoff`, which is disabled by default.
+    ///
+    /// It applies to the requests this type does not race through each provider's own retries:
+    /// those of the blocks frontier and the reward Merkle tree, and single attempts.
+    pub fn with_backoff(mut self, backoff: BackoffParams) -> Self {
+        self.backoff = backoff;
         self
     }
 

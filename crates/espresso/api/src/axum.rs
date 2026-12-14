@@ -5111,6 +5111,7 @@ mod tests {
             "/v2/node/all-validators",
             "/v2/node/block-height",
             "/v2/node/block-reward",
+            "/v2/node/bootstrap-peers",
             "/v2/node/header-window",
             "/v2/node/limits",
             "/v2/node/participation/proposal",
@@ -5383,6 +5384,13 @@ mod tests {
             &self,
             _request: tonic::Request<crate::proto::GetServiceRecordsRequest>,
         ) -> Result<tonic::Response<crate::proto::ServiceRecordsResponse>, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+
+        async fn get_bootstrap_peers(
+            &self,
+            _request: tonic::Request<crate::proto::GetBootstrapPeersRequest>,
+        ) -> Result<tonic::Response<crate::proto::BootstrapPeersResponse>, tonic::Status> {
             Err(tonic::Status::internal("mock"))
         }
     }
@@ -5888,7 +5896,8 @@ mod tests {
         async fn get_catchup_state_cert(
             &self,
             _request: tonic::Request<crate::proto::GetCatchupStateCertRequest>,
-        ) -> Result<tonic::Response<crate::proto::StateCertV2Response>, tonic::Status> {
+        ) -> Result<tonic::Response<crate::proto::CatchupStateCertResponse>, tonic::Status>
+        {
             Err(tonic::Status::internal("mock"))
         }
 

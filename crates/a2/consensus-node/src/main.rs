@@ -51,10 +51,14 @@ struct Options {
     api_address: SocketAddr,
 
     /// The URL of the deployment's API service, which the node's signed record tells the others.
+    ///
+    /// The node catches up on state and payloads from it first, then from the API services of the
+    /// other validators' records and those the deployment's API service starts from.
     #[arg(long, env = "ESPRESSO_CONSENSUS_PUBLIC_API_URL")]
     public_api_url: Url,
 
-    /// The nodes to catch up on state from, over their HTTP catchup API, comma-separated.
+    /// Nodes that serve the HTTP catchup API, comma-separated, asked for state too when the API
+    /// services do not answer soon.
     #[arg(long, env = "ESPRESSO_CONSENSUS_STATE_PEERS", value_delimiter = ',')]
     state_peers: Vec<Url>,
 

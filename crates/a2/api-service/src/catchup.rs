@@ -21,7 +21,7 @@ use espresso_types::{
     AccountQueryData, BlockMerkleTree, ChainConfig, FEE_MERKLE_TREE_HEIGHT, FeeAccount,
     FeeAccountProof, FeeMerkleTree, Header, Leaf2, SeqTypes,
     v0_3::{RewardAccountQueryDataV1, RewardAccountV1, RewardMerkleTreeV1},
-    v0_4::{RewardAccountQueryDataV2, StateCertQueryDataV2},
+    v0_4::RewardAccountQueryDataV2,
 };
 use hotshot_types::{
     data::{BlockNumber, VidCommitment},
@@ -189,7 +189,7 @@ impl CatchupService for Catchup {
     ) -> Result<Response<proto::CatchupLeafChainResponse>, Status> {
         let height = required(request.into_inner().height, "height")?;
         let (leaves, cert2) = self.leaf_chain(height).await.map_err(to_status)?;
-        Ok(Response::new((leaves.as_slice(), Some(&cert2)).into()))
+        Ok(Response::new((leaves.as_slice(), Some(&cert2)).try_into()?))
     }
 
     /// The whole fee tree: it holds every account asked for, or proves it absent.
@@ -259,10 +259,10 @@ impl CatchupService for Catchup {
     async fn get_catchup_state_cert(
         &self,
         request: Request<proto::GetCatchupStateCertRequest>,
-    ) -> Result<Response<proto::StateCertV2Response>, Status> {
+    ) -> Result<Response<proto::CatchupStateCertResponse>, Status> {
         let epoch = required(request.into_inner().epoch, "epoch")?;
         let cert = self.state_cert(epoch).await.map_err(cert_status)?;
-        Ok(Response::new((&StateCertQueryDataV2(cert)).into()))
+        Ok(Response::new((&cert).try_into()?))
     }
 
     async fn get_catchup_payload(

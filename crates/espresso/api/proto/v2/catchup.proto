@@ -46,13 +46,13 @@ message GetCatchupLeafChainRequest {
 }
 
 message CatchupLeafChainResponse {
-  // Oldest first, as v1 orders them. The last leaf is the first one at or after the requested
-  // height that `certificate` decides directly
-  repeated Leaf2 leaves = 1;
+  // The leaves as a bincode `Vec<Leaf2>`, oldest first, as v1 orders them. The last leaf is the
+  // first one at or after the requested height that `certificate` decides directly
+  bytes leaves = 1;
 
-  // The phase-2 certificate deciding the last leaf. Absent for leaves before the new protocol,
+  // The bincode `Certificate2` deciding the last leaf. Absent for leaves before the new protocol,
   // whose chain proves the decide by its QCs instead
-  Certificate2 certificate = 2;
+  optional bytes certificate = 2;
 }
 
 message GetCatchupRewardMerkleTreeV2Request {
@@ -63,6 +63,11 @@ message GetCatchupRewardMerkleTreeV2Request {
 message GetCatchupStateCertRequest {
   // Epoch the certificate closes. Required
   optional uint64 epoch = 1;
+}
+
+message CatchupStateCertResponse {
+  // The bincode `LightClientStateUpdateCertificateV2`
+  bytes certificate = 1;
 }
 
 message GetCatchupPayloadRequest {
@@ -132,7 +137,7 @@ service CatchupService {
   }
 
   // Get the certificate closing an epoch
-  rpc GetCatchupStateCert(GetCatchupStateCertRequest) returns (StateCertV2Response) {
+  rpc GetCatchupStateCert(GetCatchupStateCertRequest) returns (CatchupStateCertResponse) {
     option (google.api.http) = {get: "/v2/catchup/state-cert"};
   }
 
