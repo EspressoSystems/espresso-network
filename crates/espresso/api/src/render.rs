@@ -6,9 +6,8 @@ use ark_serialize::CanonicalSerialize;
 use bytes::Bytes;
 use committable::Committable;
 use espresso_types::{
-    AccountQueryData, BuilderSignature, FeeAccount, FeeAccountProof, FeeInfo, FeeMerkleProof,
-    Header, L1BlockInfo, NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction,
-    TxProof,
+    BuilderSignature, FeeAccount, FeeInfo, Header, L1BlockInfo, NamespaceProofQueryData, NsProof,
+    Payload, PubKey, SeqTypes, Transaction, TxProof,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -582,10 +581,15 @@ impl From<&[BlockSummaryQueryData<SeqTypes>]> for proto::BlockSummaryRangeRespon
     }
 }
 
-impl From<&[Leaf2<SeqTypes>]> for proto::CatchupLeafChainResponse {
-    fn from(leaves: &[Leaf2<SeqTypes>]) -> Self {
+/// The leaves, oldest first, with the certificate deciding the last one, which a chain before the
+/// new protocol does not have.
+impl From<(&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)>
+    for proto::CatchupLeafChainResponse
+{
+    fn from((leaves, certificate): (&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)) -> Self {
         proto::CatchupLeafChainResponse {
             leaves: leaves.iter().map(Into::into).collect(),
+            certificate: certificate.map(Into::into),
         }
     }
 }
@@ -693,30 +697,6 @@ impl From<v0_3::RewardAccountQueryDataV1> for proto::RewardAccountProofResponse 
             proof: Some(proto::RewardAccountProof {
                 account: format!("{account:#x}"),
                 proof: Some(proto::RewardMerkleProof { proof: Some(proof) }),
-            }),
-        }
-    }
-}
-
-impl From<AccountQueryData> for proto::FeeAccountProofResponse {
-    fn from(query: AccountQueryData) -> Self {
-        let AccountQueryData {
-            balance,
-            proof: FeeAccountProof { account, proof },
-        } = query;
-        let proof = match proof {
-            FeeMerkleProof::Presence(proof) => {
-                proto::fee_merkle_proof::Proof::Presence(proto::MerklePathResponse::from(&proof))
-            },
-            FeeMerkleProof::Absence(proof) => {
-                proto::fee_merkle_proof::Proof::Absence(proto::MerklePathResponse::from(&proof))
-            },
-        };
-        proto::FeeAccountProofResponse {
-            balance: balance.to_string(),
-            proof: Some(proto::FeeAccountProof {
-                account: format!("{account:#x}"),
-                proof: Some(proto::FeeMerkleProof { proof: Some(proof) }),
             }),
         }
     }

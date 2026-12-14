@@ -16,7 +16,9 @@ use store_service::{
     epochs::EpochStore,
     ingest,
     payload::{Objects, PayloadStore},
-    server, with_causes,
+    server,
+    state::StateStore,
+    with_causes,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
 use tonic::transport::{Server, server::TcpIncoming};
@@ -120,8 +122,9 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let epochs = EpochStore::postgres(pool.clone()).await?;
-    let membership = MembershipStore::postgres(pool).await?;
-    let store = LocalStore::new(payloads, epochs, membership);
+    let membership = MembershipStore::postgres(pool.clone()).await?;
+    let states = StateStore::postgres(pool).await?;
+    let store = LocalStore::new(payloads, epochs, membership, states);
     if let Some(retention) = options.retention {
         let store = store.clone();
         tasks.spawn(async move {

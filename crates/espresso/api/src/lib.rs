@@ -45,7 +45,7 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 use tower::Layer;
 
 // Re-exports
-pub use self::axum::{create_router_v1, routes};
+pub use self::axum::{create_router_v1, router_catchup_v1, routes};
 use self::proto::{
     availability_service_server::{AvailabilityService, AvailabilityServiceServer},
     catchup_service_server::{CatchupService, CatchupServiceServer},

@@ -47,6 +47,7 @@ use store_service::{
     chain::ChainStore,
     epochs::EpochStore,
     payload::{Objects, PayloadStore},
+    state::StateStore,
 };
 use tokio::{
     net::TcpListener,
@@ -454,7 +455,12 @@ async fn payloads_in_a_reachable_object_store_are_fetched() {
     let reachable = Objects::new(objects, "payloads", Some(objects_url.parse().unwrap()));
     let payloads = PayloadStore::memory(ChainStore::memory(), reachable.unwrap());
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    let store = LocalStore::new(payloads, EpochStore::memory(), membership);
+    let store = LocalStore::new(
+        payloads,
+        EpochStore::memory(),
+        membership,
+        StateStore::memory(),
+    );
     let mut transactions = several_namespaces();
     transactions.push(Transaction::new(
         NamespaceId::from(21u32),
@@ -756,7 +762,12 @@ pub(crate) fn memory_store() -> LocalStore {
     let objects = Objects::new(Arc::new(InMemory::new()), "payloads", None).unwrap();
     let payloads = PayloadStore::memory(ChainStore::memory(), objects);
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    LocalStore::new(payloads, EpochStore::memory(), membership)
+    LocalStore::new(
+        payloads,
+        EpochStore::memory(),
+        membership,
+        StateStore::memory(),
+    )
 }
 
 /// The API over `store`, whose consensus node cannot be reached: nothing listens on port 1.

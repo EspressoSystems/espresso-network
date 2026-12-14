@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -30,8 +30,8 @@ use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
 use crate::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
-    RangeTotals, Record, Store, Totals,
+    BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
+    PayloadStatus, RangeTotals, Record, RewardBalances, StateRow, Store, Totals,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
@@ -351,6 +351,77 @@ impl Store for RemoteStore {
         Ok(response
             .epoch
             .map(|epoch| (EpochNumber::new(epoch), response.records)))
+    }
+
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>> {
+        let request = proto::GetStateRowRequest { height: *height };
+        let response = self.client().get_state_row(request).await?.into_inner();
+        decode_maybe(response.row).context("decoding a state row")
+    }
+
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>> {
+        let request = proto::GetNewestStateRowRequest {};
+        let response = self.client().get_newest_state_row(request).await?;
+        let response = response.into_inner();
+        let row = decode_maybe(response.row).context("decoding a state row")?;
+        Ok(response
+            .height
+            .zip(row)
+            .map(|(height, row)| (BlockNumber::new(height), row)))
+    }
+
+    async fn reward_balances(&self, at: BlockNumber) -> anyhow::Result<Option<RewardBalances>> {
+        let request = proto::GetRewardBalancesRequest { at: *at };
+        let response = self.client().get_reward_balances(request).await?;
+        decode_maybe(response.into_inner().balances).context("decoding reward balances")
+    }
+
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>> {
+        let request = proto::GetChainConfigRequest {
+            commitment: encode(&commitment)?,
+        };
+        let response = self.client().get_chain_config(request).await?;
+        decode_maybe(response.into_inner().chain_config).context("decoding a chain config")
+    }
+
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>> {
+        let request = proto::GetFeeBalancesRequest {};
+        let response = self.client().get_fee_balances(request).await?;
+        decode_maybe(response.into_inner().balances).context("decoding fee balances")
+    }
+
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardBalances>,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveStateRowRequest {
+            height: *height,
+            row: encode(row)?,
+            rewards: rewards.map(encode).transpose()?,
+        };
+        self.client().save_state_row(request).await?;
+        Ok(())
+    }
+
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()> {
+        let request = proto::SaveChainConfigRequest {
+            chain_config: encode(config)?,
+        };
+        self.client().save_chain_config(request).await?;
+        Ok(())
+    }
+
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()> {
+        let request = proto::SaveFeeBalancesRequest {
+            balances: encode(balances)?,
+        };
+        self.client().save_fee_balances(request).await?;
+        Ok(())
     }
 
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {

@@ -6,7 +6,8 @@
 //! takes only what checks against the store: an item continues the stored chain, a payload and
 //! VID common data recompute the payload commitment of their header, and certificates have a
 //! quorum of the stake table the store holds for their epoch. A read of a certificate the store
-//! lacks asks peers for it too, through [`Certs`].
+//! lacks asks peers for it too, through [`Certs`]. A [`StateFollower`] keeps the state after the
+//! newest heights, which catchup serves.
 //!
 //! The API services of a deployment share one store, and each repairs it. They share the work
 //! through leases in the store, so a gap is filled by one of them at a time.
@@ -16,11 +17,17 @@ use std::{convert::Infallible, sync::Arc};
 use store_api::Store;
 use url::Url;
 
-pub use self::{certs::Certs, gaps::GapFiller, peers::Peers};
+pub use self::{
+    certs::Certs,
+    gaps::GapFiller,
+    peers::Peers,
+    state::{GenesisState, StateFollower},
+};
 
 pub(crate) mod certs;
 mod gaps;
 mod peers;
+mod state;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +43,9 @@ pub struct Repair {
 
     /// How many blocks an epoch has.
     pub epoch_height: u64,
+
+    /// The state at genesis, which a store that starts there follows the state from.
+    pub genesis: GenesisState,
 }
 
 impl Repair {
@@ -44,8 +54,14 @@ impl Repair {
         let holder = format!("{:016x}", rand::random::<u64>());
         let peers = Arc::new(Peers::new(store.clone(), self.bootstrap, self.public_url));
         let certs = Arc::new(Certs::new(store.clone(), peers.clone(), self.epoch_height));
-        let filler = GapFiller::new(store, peers, self.epoch_height).with_leases(holder);
-        Repairing { filler, certs }
+        let filler = GapFiller::new(store.clone(), peers.clone(), self.epoch_height)
+            .with_leases(holder.clone());
+        let state = StateFollower::new(store, peers, self.genesis, holder);
+        Repairing {
+            filler,
+            certs,
+            state,
+        }
     }
 }
 
@@ -53,6 +69,7 @@ impl Repair {
 pub struct Repairing {
     filler: GapFiller,
     certs: Arc<Certs>,
+    state: StateFollower,
 }
 
 impl Repairing {
@@ -63,6 +80,9 @@ impl Repairing {
     /// Repairs the store for good.
     pub async fn run(self) -> Infallible {
         tracing::info!("repairing the store");
-        self.filler.run().await
+        tokio::select! {
+            never = self.filler.run() => never,
+            never = self.state.run() => never,
+        }
     }
 }

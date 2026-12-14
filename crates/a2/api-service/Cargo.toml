@@ -7,6 +7,7 @@ edition     = { workspace = true }
 
 [dependencies]
 anyhow                      = { workspace = true }
+ark-serialize               = { workspace = true }
 axum                        = { workspace = true }
 bincode                     = { workspace = true }
 bytes                       = { workspace = true }
@@ -14,6 +15,7 @@ chain-api                   = { workspace = true }
 clap                        = { workspace = true }
 committable                 = { workspace = true }
 consensus-api               = { workspace = true }
+either                      = { workspace = true }
 espresso-api                = { workspace = true }
 espresso-genesis            = { workspace = true }
 espresso-types              = { workspace = true }
@@ -22,11 +24,13 @@ hotshot-query-service-types = { workspace = true }
 hotshot-types               = { workspace = true }
 http-wire                   = { workspace = true, features = ["server"] }
 jf-advz                     = { workspace = true }
+jf-merkle-tree-compat       = { workspace = true }
 light-client                = { workspace = true }
 rand                        = { workspace = true }
 reqwest                     = { workspace = true, features = ["stream"] }
 serde_json                  = { workspace = true }
 store-api                   = { workspace = true }
+tagged-base64               = { workspace = true }
 tokio                       = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tonic                       = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 tonic-reflection            = { workspace = true }
