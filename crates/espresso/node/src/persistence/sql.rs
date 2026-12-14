@@ -2091,16 +2091,7 @@ impl MembershipPersistence for Persistence {
         events: Vec<(EventKey, StakeTableEvent)>,
     ) -> anyhow::Result<()> {
         let l1_finalized_i64: i64 = l1_finalized.try_into()?;
-        let serialized_events = events
-            .into_iter()
-            .map(|((block_number, index), event)| {
-                Ok((
-                    i64::try_from(block_number)?,
-                    i64::try_from(index)?,
-                    serde_json::to_value(event).context("l1 event to value")?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let serialized_events = serialize_events(events)?;
 
         serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -2127,23 +2118,7 @@ impl MembershipPersistence for Persistence {
                 return Ok(());
             }
 
-            if !serialized_events.is_empty() {
-                let mut query_builder: sqlx::QueryBuilder<Db> = sqlx::QueryBuilder::new(
-                    "INSERT INTO stake_table_events (l1_block, log_index, event) ",
-                );
-
-                query_builder.push_values(
-                    serialized_events.iter().cloned(),
-                    |mut b, (l1_block, log_index, event)| {
-                        b.push_bind(l1_block).push_bind(log_index).push_bind(event);
-                    },
-                );
-
-                query_builder.push(" ON CONFLICT DO NOTHING");
-                let query = query_builder.build();
-
-                query.execute(tx.as_mut()).await?;
-            }
+            insert_events(&mut tx, &serialized_events).await?;
 
             // update l1 block
             tx.upsert(
@@ -2347,6 +2322,40 @@ impl MembershipPersistence for Persistence {
             })
             .collect()
     }
+}
+
+/// A stake table event as its row: L1 block, log index, event.
+type EventRow = (i64, i64, serde_json::Value);
+
+fn serialize_events(events: Vec<(EventKey, StakeTableEvent)>) -> anyhow::Result<Vec<EventRow>> {
+    events
+        .into_iter()
+        .map(|((block_number, index), event)| {
+            Ok((
+                i64::try_from(block_number)?,
+                i64::try_from(index)?,
+                serde_json::to_value(event).context("l1 event to value")?,
+            ))
+        })
+        .collect()
+}
+
+/// Insert stake table events, keeping the ones already stored.
+async fn insert_events(tx: &mut Transaction<Write>, events: &[EventRow]) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut query_builder: sqlx::QueryBuilder<Db> =
+        sqlx::QueryBuilder::new("INSERT INTO stake_table_events (l1_block, log_index, event) ");
+    query_builder.push_values(
+        events.iter().cloned(),
+        |mut b, (l1_block, log_index, event)| {
+            b.push_bind(l1_block).push_bind(log_index).push_bind(event);
+        },
+    );
+    query_builder.push(" ON CONFLICT DO NOTHING");
+    query_builder.build().execute(tx.as_mut()).await?;
+    Ok(())
 }
 
 #[async_trait]

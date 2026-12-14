@@ -1802,32 +1802,7 @@ impl MembershipPersistence for Persistence {
             }
         }
 
-        // stores each event in a separate file
-        // this can cause performance issue when, for example, reading all the files
-        // However, the plan is to remove file system completely in future
-        for (event_key, event) in events {
-            let (block_number, event_index) = event_key;
-            // file name is like block_index.json
-            let filename = format!("{block_number}_{event_index}");
-            let file_path = events_dir.join(filename).with_extension("json");
-
-            if file_path.exists() {
-                continue;
-            }
-
-            inner
-                .replace(
-                    &file_path,
-                    |_| Ok(true),
-                    |file| {
-                        let writer = BufWriter::new(file);
-
-                        serde_json::to_writer_pretty(writer, &event)?;
-                        Ok(())
-                    },
-                )
-                .context("Failed to write event to file")?;
-        }
+        write_events(&mut inner, &events_dir, events)?;
 
         // update the l1 block for which we have processed events
         inner.replace(
@@ -2040,6 +2015,41 @@ impl MembershipPersistence for Persistence {
 
         Ok(values[start..end].to_vec())
     }
+}
+
+/// Write each stake table event to its own file, keeping the files that exist.
+fn write_events(
+    inner: &mut Inner,
+    events_dir: &Path,
+    events: Vec<(EventKey, StakeTableEvent)>,
+) -> anyhow::Result<()> {
+    // stores each event in a separate file
+    // this can cause performance issue when, for example, reading all the files
+    // However, the plan is to remove file system completely in future
+    for (event_key, event) in events {
+        let (block_number, event_index) = event_key;
+        // file name is like block_index.json
+        let filename = format!("{block_number}_{event_index}");
+        let file_path = events_dir.join(filename).with_extension("json");
+
+        if file_path.exists() {
+            continue;
+        }
+
+        inner
+            .replace(
+                &file_path,
+                |_| Ok(true),
+                |file| {
+                    let writer = BufWriter::new(file);
+
+                    serde_json::to_writer_pretty(writer, &event)?;
+                    Ok(())
+                },
+            )
+            .context("Failed to write event to file")?;
+    }
+    Ok(())
 }
 
 /// Get all paths under `dir` whose name is of the form <view number>.txt.
