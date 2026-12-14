@@ -26,7 +26,7 @@ workflows:
     '.github/workflows/binary-upgrade-test.yml':
         - 'actions/checkout@v7'
         - 'actions/upload-artifact@v7'
-        - 'astral-sh/setup-uv@v10.0.1'
+        - 'astral-sh/setup-uv@v10.4.2'
         - 'taiki-e/install-action@v2'
     '.github/workflows/build-allocators.yml':
         - 'actions/checkout@v7'
@@ -49,7 +49,7 @@ workflows:
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
-        - 'astral-sh/setup-uv@v10.0.1'
+        - 'astral-sh/setup-uv@v10.4.2'
         - 'docker/metadata-action@v6'
         - 'nick-fields/retry@v4'
         - 'rui314/setup-mold@v1'
@@ -66,12 +66,12 @@ workflows:
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
-        - 'astral-sh/setup-uv@v10.3.2'
+        - 'astral-sh/setup-uv@v10.4.2'
     '.github/workflows/claude-review.yml': []
     '.github/workflows/claude.yml': []
     '.github/workflows/compile-metrics-command.yml':
         - 'actions/checkout@v7'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
     '.github/workflows/contracts-mutation-test.yml':
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
@@ -80,7 +80,7 @@ workflows:
         - 'taiki-e/install-action@v2'
     '.github/workflows/contracts.yml':
         - 'actions/checkout@v7'
-        - 'cachix/install-nix-action@v31'
+        - 'cachix/install-nix-action@v32'
         - 'taiki-e/install-action@v2'
     '.github/workflows/coverage.yml':
         - 'actions/checkout@v7'
@@ -111,31 +111,31 @@ workflows:
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
         - 'leanprover/lean-action@v1'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
     '.github/workflows/lint.yml':
         - 'actions/checkout@v7'
-        - 'astral-sh/setup-uv@v10.3.2'
-        - 'bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7'
+        - 'astral-sh/setup-uv@v10.4.2'
+        - 'bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6'
         - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
     '.github/workflows/network-bench-command.yml':
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
     '.github/workflows/network-bench.yml':
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
-        - 'astral-sh/setup-uv@v10.0.1'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'astral-sh/setup-uv@v10.4.2'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
         - 'taiki-e/install-action@v2'
     '.github/workflows/nix-env-macos-arm.yml':
         - 'actions/checkout@v7'
-        - 'cachix/install-nix-action@v31'
+        - 'cachix/install-nix-action@v32'
     '.github/workflows/nix-shells.yml':
         - 'actions/checkout@v7'
-        - 'cachix/install-nix-action@v31'
+        - 'cachix/install-nix-action@v32'
         - 'taiki-e/install-action@v2'
     '.github/workflows/release-branch.yml':
         - 'actions/checkout@v7'
@@ -143,7 +143,7 @@ workflows:
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
@@ -158,8 +158,8 @@ workflows:
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
-        - 'cachix/install-nix-action@v31'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'cachix/install-nix-action@v32'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2'
         - 'taiki-e/install-action@v2'
@@ -175,13 +175,13 @@ workflows:
         - 'actions/checkout@v7'
     '.github/workflows/update_nix.yml':
         - 'actions/checkout@v7'
-        - 'cachix/install-nix-action@v31'
-        - 'determinatesystems/update-flake-lock@v28'
+        - 'cachix/install-nix-action@v32'
+        - 'determinatesystems/update-flake-lock@v29'
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7'
     '.github/workflows/verify-proposals.yml':
         - 'actions/checkout@v7'
-        - 'marocchino/sticky-pull-request-comment@v3'
+        - 'marocchino/sticky-pull-request-comment@v3.0.0'
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2'
 dependencies:
@@ -220,24 +220,19 @@ dependencies:
         commit: 'sha1-a35287df135f3ad96ac80260c38ef78b71bdb8df'
         owner_id: 1257206
         repo_id: 641672205
-    'astral-sh/setup-uv@v10.0.1':
-        ref: 'v10.0.1'
-        commit: 'sha1-20cfd1bf945f4377ade1205e4dbc17946fc9a30d'
+    'astral-sh/setup-uv@v10.4.2':
+        ref: 'v10.4.2'
+        commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
-    'astral-sh/setup-uv@v10.3.2':
-        ref: 'v10.3.2'
-        commit: 'sha1-07a047e608db84b3d8c06cd9a7c7dcc9c355c18e'
-        owner_id: 115962839
-        repo_id: 846733598
-    'bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7':
-        ref: 'v1.6.0'
-        commit: 'sha1-85aebf73123b5c15fd5528aaecbf9129cddf7fa7'
+    'bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6':
+        ref: 'v1.7.0'
+        commit: 'sha1-37ac33d8960807670a6e9719080e885197b09cc6'
         owner_id: 54191850
         repo_id: 805538056
-    'cachix/install-nix-action@v31':
-        ref: 'v31'
-        commit: 'sha1-75c75c31ebece974e48ebc36b4ad125bd97bd97b'
+    'cachix/install-nix-action@v32':
+        ref: 'v32'
+        commit: 'sha1-382a9ed9481c7c1f94f68b72ef105b3417c73877'
         owner_id: 36824654
         repo_id: 212301524
     'coverallsapp/github-action@master':
@@ -245,9 +240,9 @@ dependencies:
         commit: 'sha1-09b709cf6a16e30b0808ba050c7a6e8a5ef13f8d'
         owner_id: 16691566
         repo_id: 200696780
-    'crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec':
-        ref: 'v6.3.0'
-        commit: 'sha1-e89d40939c28e39f97cf32126055eeae86ba74ec'
+    'crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd':
+        ref: 'v7.0.0'
+        commit: 'sha1-2dc316deee8e90f13e1a351ab510b4d5bc0c82cd'
         owner_id: 1951866
         repo_id: 260488959
     'damianreeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42':
@@ -260,17 +255,17 @@ dependencies:
         commit: 'sha1-25dd0e34f4fe68f24cc83900b1fe3fe149efef98'
         owner_id: 27347476
         repo_id: 371068214
-    'determinatesystems/update-flake-lock@v28':
-        ref: 'v28'
-        commit: 'sha1-834c491b2ece4de0bbd00d85214bb5e83b4da5c6'
+    'determinatesystems/update-flake-lock@v29':
+        ref: 'v29'
+        commit: 'sha1-da03c0f078bc4b2c37ee4f7e072d34bf8f188bb3'
         owner_id: 80991770
         repo_id: 418625766
         uses:
-            - 'crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec'
+            - 'crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd'
             - 'damianreeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42'
-            - 'juliangruber/read-file-action@b549046febe0fe86f8cb4f93c24e284433f9ab58'
+            - 'juliangruber/read-file-action@271ff311a4947af354c6abcd696a306553b9ec18'
             - 'pedrolamas/handlebars-action@2995d7eadacbc8f2f6ab8431a01d84a5fa3b8bb4'
-            - 'peter-evans/create-pull-request@84ae59a2cdc2258d6fa0732dd66352dddae2a412'
+            - 'peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1'
     'docker/build-push-action@v7':
         ref: 'v7'
         commit: 'sha1-c3c9e263c25d99ce0380d002d59b67737d91b0dc'
@@ -286,9 +281,9 @@ dependencies:
         commit: 'sha1-683b588c487a69d01f6c6ddf40f036ff682cc2c8'
         owner_id: 1940490
         repo_id: 260749683
-    'juliangruber/read-file-action@b549046febe0fe86f8cb4f93c24e284433f9ab58':
-        ref: 'v1.1.7'
-        commit: 'sha1-b549046febe0fe86f8cb4f93c24e284433f9ab58'
+    'juliangruber/read-file-action@271ff311a4947af354c6abcd696a306553b9ec18':
+        ref: 'v1.1.8'
+        commit: 'sha1-271ff311a4947af354c6abcd696a306553b9ec18'
         owner_id: 10247
         repo_id: 244608449
     'leanprover/lean-action@v1':
@@ -298,9 +293,9 @@ dependencies:
         repo_id: 795738301
         uses:
             - 'actions/cache@caa296126883cff596d87d8935842f9db880ef25'
-    'marocchino/sticky-pull-request-comment@v3':
-        ref: 'v3'
-        commit: 'sha1-5770ad5eb8f42dd2c4f34da00c94c5381e49af88'
+    'marocchino/sticky-pull-request-comment@v3.0.0':
+        ref: 'v3.0.0'
+        commit: 'sha1-447031a6bb83f7438d890bb0136932be78342022'
         owner_id: 128431
         repo_id: 223043916
     'nick-fields/retry@v4':
@@ -318,9 +313,9 @@ dependencies:
         commit: 'sha1-2995d7eadacbc8f2f6ab8431a01d84a5fa3b8bb4'
         owner_id: 85504
         repo_id: 304154389
-    'peter-evans/create-pull-request@84ae59a2cdc2258d6fa0732dd66352dddae2a412':
-        ref: 'v7.0.9'
-        commit: 'sha1-84ae59a2cdc2258d6fa0732dd66352dddae2a412'
+    'peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1':
+        ref: 'v8.1.1'
+        commit: 'sha1-5f6978faf089d4d20b00c7766989d076bb2fc7f1'
         owner_id: 18365890
         repo_id: 197176365
     'peter-evans/create-pull-request@v8':
