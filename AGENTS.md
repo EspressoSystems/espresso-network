@@ -100,16 +100,22 @@ implementation apart, commit by commit. CI shows that the implementation makes t
 - Every test change goes on the tests branch, including approved edits to existing tests. When an edit needs the
   implementation, such as a regenerated `reference` file or snapshot, generate it on the implementation branch and
   commit it on the tests branch.
+- Edits to existing tests go in their own commits, so the user and reviewers can read them alone. A commit on the tests
+  branch either adds new tests or edits existing tests, never both. A new test in an existing test file, with its `mod`
+  and `use` lines, counts as a new test.
+- The subject of such a commit names the existing tests it changes
+  (`test(types): regenerate reference vectors for Header V8`). The body says why the change needs the edit.
 - To update the PR, merge. Do not rebase or force-push. After a new commit on the tests branch, such as a test edit from
   step 3, merge the tests branch into the implementation branch.
 - Squash-merge the PR into `main`, so the commits that do not build stay out of `main`.
-- Skip the tests branch when the change adds no new tests: step 1 was skipped, or existing tests already cover a pure
-  refactor.
+- Skip the tests branch only when the change touches no test: it adds no new tests (step 1 was skipped, or existing
+  tests already cover a pure refactor), and it edits no existing test.
 
 ### Subagents and reports
 
 - When you brief a subagent that writes or changes code, include these rules in the brief.
-- In the final report, list the new tests. Also list every existing test you changed, and when the user approved it.
+- In the final report, list the new tests. Also list every existing test you changed, when the user approved it, and the
+  commit that changed it.
 
 ## Writing Reviewable Code
 
