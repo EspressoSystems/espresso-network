@@ -240,6 +240,12 @@ struct ApiOptions {
     /// from them too.
     #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_BOOTSTRAP", value_delimiter = ',')]
     bootstrap: Vec<Url>,
+
+    /// Serves what main's nodes ask of a peer too: the v1 catchup paths and the whole network
+    /// config. For a network where some nodes still run main's node. The v1 paths the relay server
+    /// and the prover read are served without it.
+    #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_COMPAT")]
+    compat: bool,
 }
 
 #[tokio::main]
@@ -435,7 +441,7 @@ async fn main() -> anyhow::Result<()> {
                 listener,
                 network,
                 repair,
-                api.bootstrap,
+                api,
                 api_metrics,
             );
             match served.await {
@@ -494,26 +500,32 @@ async fn take_payloads(
 
 /// Serves the API over `store` on `listener`, submitting transactions to the consensus node's API
 /// at `consensus`, and repairs the store with `repair`, if any, until either fails.
+///
+/// It names the bootstrap services of `options`, and serves what main's nodes ask of a peer if
+/// `options.compat` is set.
 async fn serve_api(
     store: Arc<dyn Store>,
     consensus: SocketAddr,
     listener: TcpListener,
     network: NetworkConfig<SeqTypes>,
     repair: Option<Repair>,
-    bootstrap: Vec<Url>,
+    options: ApiOptions,
     metrics: Option<Box<dyn Metrics>>,
 ) -> anyhow::Result<Infallible> {
     let consensus = Url::parse(&format!("http://{consensus}"))?;
     let epoch_height = network.config.epoch_height;
     let repair = repair.map(|repair| repair.start(store.clone()));
     let mut api =
-        ApiService::new(store.clone(), &consensus, epoch_height)?.with_bootstrap(bootstrap);
+        ApiService::new(store.clone(), &consensus, epoch_height)?.with_bootstrap(options.bootstrap);
     let mut compat = Compat::new(store, network);
     if let Some(repair) = &repair {
         api = api.with_certs(repair.certs());
         compat = compat.with_certs(repair.certs());
     }
     let mut api = api.with_compat(compat);
+    if options.compat {
+        api = api.with_main_nodes();
+    }
     if let Some(metrics) = &metrics {
         api = api.with_metrics(&**metrics);
     }

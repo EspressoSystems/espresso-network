@@ -3,7 +3,9 @@
 //! The API service serves v2, but the relay server and the prover ask for v1: the stake table of an
 //! epoch and the hotshot config, to know whose signatures count, and the state certificate of an
 //! epoch, which a proof carries across an epoch boundary. These paths answer them, in the format
-//! their clients decode, and nothing else of v1.
+//! their clients decode, and nothing else of v1. For main's nodes, which list the service among
+//! their config peers and start from what it answers, the hotshot config is the whole network
+//! config, which they complete from their genesis file as they would main's.
 
 use std::sync::Arc;
 
@@ -15,7 +17,7 @@ use axum::{
     routing::get,
 };
 use espresso_api::error::to_status;
-use espresso_types::{SeqTypes, v0_4::StateCertQueryDataV2};
+use espresso_types::{SeqTypes, config::PublicNetworkConfig, v0_4::StateCertQueryDataV2};
 use hotshot_types::{
     data::{BlockNumber, EpochNumber},
     network::NetworkConfig,
@@ -54,10 +56,17 @@ impl Compat {
 
     /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API
     /// serves them.
-    pub(crate) fn router(self: Arc<Self>) -> Router {
+    ///
+    /// For `main_nodes` the hotshot config is the whole network config.
+    pub(crate) fn router(self: Arc<Self>, main_nodes: bool) -> Router {
+        let config = if main_nodes {
+            get(network_config)
+        } else {
+            get(hotshot_config)
+        };
         let routes = Router::new()
             .route("/node/stake-table/{epoch}", get(stake_table))
-            .route("/config/hotshot", get(hotshot_config))
+            .route("/config/hotshot", config)
             .route("/availability/state-cert-v2/{epoch}", get(state_cert))
             .with_state(self);
         Router::new()
@@ -94,6 +103,14 @@ async fn hotshot_config(State(compat): State<Arc<Compat>>) -> Response {
     .into_response()
 }
 
+/// The whole network config, in the format main's API serves it.
+///
+/// It is the config of the genesis file's stake table and epochs. Main's nodes apply the rest of
+/// what their genesis file decides before they use it, as they do to the config main's API serves.
+async fn network_config(State(compat): State<Arc<Compat>>) -> Response {
+    Json(PublicNetworkConfig::from(compat.config.clone())).into_response()
+}
+
 async fn state_cert(State(compat): State<Arc<Compat>>, Path(epoch): Path<u64>) -> Response {
     let root = root_block_in_epoch(epoch, compat.config.config.epoch_height);
     let cert = match &compat.certs {
@@ -128,7 +145,7 @@ mod tests {
     };
     use espresso_types::PubKey;
     use hotshot_types::{
-        PeerConfig,
+        PeerConfig, ValidatorConfig,
         light_client::{StateKeyPair, StateVerKey},
         simple_certificate::LightClientStateUpdateCertificateV2,
         traits::signature_key::SignatureKey,
@@ -158,7 +175,7 @@ mod tests {
         let store = memory_store();
         let epoch = EpochNumber::new(2);
         store.save_stake_table(epoch, &committee()).await.unwrap();
-        let base = serve(&store).await;
+        let base = serve(&store, false).await;
         for prefix in PREFIXES {
             let url = base.join(prefix).unwrap();
             let config = fetch_epoch_config_from_sequencer(&url).await.unwrap();
@@ -177,6 +194,47 @@ mod tests {
             let text = response.text().await.unwrap();
             assert_eq!(text, "no stake table of epoch 3 yet", "{prefix}");
         }
+    }
+
+    /// A node of main's that lists the service among its config peers reads its whole network
+    /// config, and finds itself in the stake table, under each prefix it may be given. The relay
+    /// server reads it too. Without `with_main_nodes` only what the relay server reads is served.
+    #[tokio::test]
+    async fn answers_a_main_node_for_its_config() {
+        let base = serve(&memory_store(), true).await;
+        for prefix in PREFIXES {
+            let url = base.join(prefix).unwrap().join("config/hotshot").unwrap();
+            let public: PublicNetworkConfig = reqwest::get(url)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let validator =
+                ValidatorConfig::generated_from_seed_indexed([0; 32], 2, U256::from(100), true);
+            let config = public.into_network_config(validator).unwrap();
+            assert_eq!(config.node_index, 2, "{prefix}");
+            assert_eq!(
+                config.config.known_nodes_with_stake,
+                committee(),
+                "{prefix}"
+            );
+            assert_eq!(config.config.known_da_nodes, committee(), "{prefix}");
+            assert_eq!(config.config.epoch_height, EPOCH_HEIGHT, "{prefix}");
+            assert_eq!(config.config.epoch_start_block, 1, "{prefix}");
+            let relayed = fetch_epoch_config_from_sequencer(&base.join(prefix).unwrap()).await;
+            assert_eq!(relayed.unwrap(), (EPOCH_HEIGHT, 1), "{prefix}");
+        }
+        let base = serve(&memory_store(), false).await;
+        let url = base.join("v1/config/hotshot").unwrap();
+        let partial = reqwest::get(url)
+            .await
+            .unwrap()
+            .json::<PublicNetworkConfig>()
+            .await;
+        assert!(partial.is_err());
     }
 
     /// The prover reads the state certificate of an epoch as JSON, as here, under each prefix it
@@ -207,7 +265,7 @@ mod tests {
             .save_parts(BlockNumber::new(root), &parts)
             .await
             .unwrap();
-        let base = serve(&store).await;
+        let base = serve(&store, false).await;
 
         for prefix in PREFIXES {
             let client = Client::<ClientErr, StaticVersion<0, 1>>::new(base.join(prefix).unwrap());
@@ -240,9 +298,9 @@ mod tests {
             .collect()
     }
 
-    /// Serves the API with the v1 paths over `store`, returning its URL as the relay server is
-    /// given it.
-    async fn serve(store: &LocalStore) -> Url {
+    /// Serves the API with the v1 paths over `store`, and what main's nodes ask if `main_nodes`,
+    /// returning its URL as the relay server is given it.
+    async fn serve(store: &LocalStore, main_nodes: bool) -> Url {
         let mut config = NetworkConfig::<SeqTypes>::default();
         config.config.known_nodes_with_stake = committee();
         config.config.known_da_nodes = committee();
@@ -250,9 +308,12 @@ mod tests {
         config.config.epoch_start_block = 1;
         let store: Arc<dyn Store> = Arc::new(store.clone());
         let consensus = "http://127.0.0.1:1".parse().unwrap();
-        let service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
+        let mut service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
             .unwrap()
             .with_compat(Compat::new(store, config));
+        if main_nodes {
+            service = service.with_main_nodes();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(service.serve(listener));
