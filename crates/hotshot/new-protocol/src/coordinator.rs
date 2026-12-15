@@ -1954,10 +1954,7 @@ where
             warn!(%node, %peer, %view, %epoch, "certificate hint is out of range");
             return;
         }
-        let wanted = match id.kind {
-            CertificateKind::Certificate2 => self.consensus.wants_cert2(view, epoch),
-        };
-        if wanted {
+        if wants_certificate(&self.consensus, id.kind, view, epoch) {
             self.cert_fetcher
                 .hint(id, announcer, tokio::time::Instant::now());
         }
@@ -1969,8 +1966,8 @@ where
         let consensus = &self.consensus;
         let requests = self
             .cert_fetcher
-            .requests(tokio::time::Instant::now(), |view, epoch| {
-                consensus.wants_cert2(view, epoch)
+            .requests(tokio::time::Instant::now(), |kind, view, epoch| {
+                wants_certificate(consensus, kind, view, epoch)
             });
         for (peer, id) in requests {
             let view = id.view;
@@ -2809,6 +2806,19 @@ pub enum GcScope {
     Decided(ViewNumber),
     /// GC is invoked on a view that advanced via timeout certificate.
     Timeout(ViewNumber),
+}
+
+/// Whether `consensus` lacks the certificate of `kind` at `view` of `epoch`
+/// and would still act on it.
+fn wants_certificate<T: NodeType>(
+    consensus: &Consensus<T>,
+    kind: CertificateKind,
+    view: ViewNumber,
+    epoch: EpochNumber,
+) -> bool {
+    match kind {
+        CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
+    }
 }
 
 /// The admissible window around `current`.

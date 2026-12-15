@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    future::pending,
-    time::Duration,
-};
+use std::{collections::HashMap, future::pending, time::Duration};
 
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
@@ -11,7 +7,7 @@ use hotshot_types::{
 use rand::seq::IteratorRandom;
 use tokio::time::{Instant, sleep_until};
 
-use crate::{helpers::ViewEpoch, message::certificate::CertificateId};
+use crate::message::certificate::{CertificateId, CertificateKind};
 
 /// How long a node waits, after the first hint for a certificate, before it
 /// asks for it. Its own tally of the votes usually completes within this
@@ -49,7 +45,7 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// a peer that did not deliver is not listened to for [`SILENCE`].
 pub struct CertificateFetcher<T: NodeType> {
     /// The announced certificates this node does not hold.
-    fetches: BTreeMap<ViewEpoch, Fetch<T>>,
+    fetches: HashMap<FetchKey, Fetch<T>>,
     /// The peers that were asked for a certificate and did not deliver it,
     /// and until when their hints are ignored. Only a peer that was asked is
     /// here, so there are no more entries than peers.
@@ -59,7 +55,7 @@ pub struct CertificateFetcher<T: NodeType> {
 impl<T: NodeType> Default for CertificateFetcher<T> {
     fn default() -> Self {
         Self {
-            fetches: BTreeMap::new(),
+            fetches: HashMap::new(),
             silenced: HashMap::new(),
         }
     }
@@ -67,14 +63,15 @@ impl<T: NodeType> Default for CertificateFetcher<T> {
 
 impl<T: NodeType> CertificateFetcher<T> {
     /// Note that `announcer` says it holds the certificate `id`, which this
-    /// node wants. Only the first hint of a peer for a view and epoch counts.
+    /// node wants. Only the first hint of a peer for a kind of certificate at
+    /// a view and epoch counts.
     pub fn hint(&mut self, id: CertificateId<T>, announcer: T::SignatureKey, now: Instant) {
         if self.is_silenced(&announcer, now) {
             return;
         }
         let fetch = self
             .fetches
-            .entry(ViewEpoch(id.view, id.epoch))
+            .entry(FetchKey::of(&id))
             .or_insert_with(|| Fetch::starting(now + FETCH_GRACE));
         if !fetch.asked.contains_key(&announcer) {
             fetch.waiting.entry(announcer).or_insert(id);
@@ -92,15 +89,16 @@ impl<T: NodeType> CertificateFetcher<T> {
 
     /// The requests to send at `now`, as the peer to ask and what to ask for.
     ///
-    /// `wanted` says whether this node still lacks the certificate of a view
-    /// and epoch. A fetch of one it no longer lacks ends here, which is how a
-    /// certificate that arrives in time costs no request.
+    /// `wanted` says whether this node still lacks the certificate of a kind
+    /// at a view and epoch. A fetch of one it no longer lacks ends here, which
+    /// is how a certificate that arrives in time costs no request.
     pub fn requests(
         &mut self,
         now: Instant,
-        wanted: impl Fn(ViewNumber, EpochNumber) -> bool,
+        wanted: impl Fn(CertificateKind, ViewNumber, EpochNumber) -> bool,
     ) -> Vec<(T::SignatureKey, CertificateId<T>)> {
-        self.fetches.retain(|key, _| wanted(key.0, key.1));
+        self.fetches
+            .retain(|key, _| wanted(key.kind, key.view, key.epoch));
         self.silence_overdue(now);
         let requests = self
             .fetches
@@ -116,7 +114,7 @@ impl<T: NodeType> CertificateFetcher<T> {
     pub fn response(&mut self, id: &CertificateId<T>, sender: &T::SignatureKey) -> bool {
         let asked = self
             .fetches
-            .get_mut(&ViewEpoch(id.view, id.epoch))
+            .get_mut(&FetchKey::of(id))
             .and_then(|fetch| fetch.asked.get_mut(sender))
             .filter(|asked| asked.id == *id && !asked.answered);
         match asked {
@@ -131,7 +129,7 @@ impl<T: NodeType> CertificateFetcher<T> {
     /// Drop the fetches at or below `floor`, the decide floor, where consensus
     /// takes no certificate any more.
     pub fn gc(&mut self, floor: ViewNumber) {
-        self.fetches = self.fetches.split_off(&ViewEpoch::start(floor + 1));
+        self.fetches.retain(|key, _| key.view > floor);
     }
 
     fn is_silenced(&self, peer: &T::SignatureKey, now: Instant) -> bool {
@@ -170,7 +168,25 @@ impl<T: NodeType> CertificateFetcher<T> {
     }
 }
 
-/// The fetch of the certificate of one view and epoch.
+/// What a fetch is of: the certificate of one kind at one view and epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FetchKey {
+    kind: CertificateKind,
+    view: ViewNumber,
+    epoch: EpochNumber,
+}
+
+impl FetchKey {
+    fn of<T: NodeType>(id: &CertificateId<T>) -> Self {
+        Self {
+            kind: id.kind,
+            view: id.view,
+            epoch: id.epoch,
+        }
+    }
+}
+
+/// The fetch of one certificate.
 struct Fetch<T: NodeType> {
     /// When the grace period ends.
     ask_at: Instant,
@@ -271,11 +287,11 @@ mod tests {
         }
     }
 
-    fn always(_: ViewNumber, _: EpochNumber) -> bool {
+    fn always(_: CertificateKind, _: ViewNumber, _: EpochNumber) -> bool {
         true
     }
 
-    fn never(_: ViewNumber, _: EpochNumber) -> bool {
+    fn never(_: CertificateKind, _: ViewNumber, _: EpochNumber) -> bool {
         false
     }
 
@@ -369,8 +385,8 @@ mod tests {
         assert!(fetcher.silenced.is_empty(), "a silence that ended is kept");
     }
 
-    /// Only the first hint of a peer for a view and epoch counts: it cannot
-    /// name a second certificate there, nor be asked twice.
+    /// Only the first hint of a peer for a kind of certificate at a view and
+    /// epoch counts: it cannot name a second one there, nor be asked twice.
     #[tokio::test]
     async fn a_peer_gets_one_hint_for_a_view_and_epoch() {
         let start = Instant::now();
