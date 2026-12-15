@@ -32,6 +32,7 @@ mod certificate;
 #[cfg(feature = "openssl")]
 mod ossl;
 mod params;
+mod wire;
 
 /// Whether this build signs and verifies: whether it has the `openssl` feature.
 ///
@@ -118,6 +119,8 @@ pub enum Error {
         expected: &'static str,
         actual: String,
     },
+    #[error("a binary TaggedBase64 ends inside its {0}")]
+    Truncated(&'static str),
     #[error("the public half of an SLH-DSA secret key is not the one its secret half derives")]
     PublicKeyMismatch,
     #[error("invalid SLH-DSA signature")]
@@ -320,9 +323,10 @@ impl<P: ParameterSet> TryFrom<&TaggedBase64> for SecretKey<P> {
     }
 }
 
-/// Gives a public type its [`TaggedBase64`] form, and serde through it: a string in
-/// human-readable formats, and the tag with the bytes in binary ones. BLS keys and signatures
-/// are serialized the same way, so a reader can tell the two schemes apart by the tag.
+/// Gives a public type its [`TaggedBase64`] form, and serde in that form: a string in
+/// human-readable formats, and the tag with the bytes in binary ones, which [`wire`] writes and
+/// reads without building a `TaggedBase64`. BLS keys and signatures are serialized the same way,
+/// so a reader can tell the two schemes apart by the tag.
 macro_rules! tagged_base64 {
     ($ty:ident) => {
         impl<P: ParameterSet> From<&$ty<P>> for TaggedBase64 {
@@ -347,14 +351,21 @@ macro_rules! tagged_base64 {
 
         impl<P: ParameterSet> Serialize for $ty<P> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                TaggedBase64::from(self).serialize(serializer)
+                wire::Tagged {
+                    tag: Self::TAG,
+                    parts: &[self.as_bytes()],
+                }
+                .serialize(serializer)
             }
         }
 
         impl<'de, P: ParameterSet> Deserialize<'de> for $ty<P> {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = TaggedBase64::deserialize(deserializer)?;
-                Self::try_from(&value).map_err(D::Error::custom)
+                let value = wire::TaggedValue::deserialize(deserializer)?;
+                value
+                    .untagged(Self::TAG)
+                    .and_then(Self::try_from)
+                    .map_err(D::Error::custom)
             }
         }
     };
