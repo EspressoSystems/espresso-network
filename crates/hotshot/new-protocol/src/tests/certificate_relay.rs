@@ -4,7 +4,9 @@
 //! relay only repeats it. These tests withhold the relay from some epoch on
 //! and check what is left to a node that misses a view's votes: its
 //! `Certificate1` arrives in the next proposal, and a block whose
-//! `Certificate2` the node never forms is decided with a later one.
+//! `Certificate2` the node never forms is decided with a later one. The last
+//! block of an epoch is the exception: its `Certificate2` opens the next
+//! epoch, and reaches such a node in the `EpochChange` broadcast.
 //!
 //! A run passes when every node decides the target and a quorum decides each
 //! view, which one node that fell behind does not prevent. Each test therefore
@@ -14,7 +16,10 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -136,4 +141,66 @@ async fn node_without_vote2s_decides_with_a_later_block() {
     assert_no_timeouts(&runner);
 
     assert!(relayed.lock().unwrap().is_empty());
+}
+
+/// Runs a network past the first epoch boundary with `blind_node` receiving
+/// no vote2 of the epoch's last block.
+///
+/// The node cannot form that block's `Certificate2`, which the first block of
+/// the next epoch carries. The nodes that decide the last block broadcast the
+/// certificate in the `EpochChange`, which is not withheld.
+async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
+    /// The last block of the first epoch, and the view it is proposed in.
+    const EPOCH_HEIGHT: u64 = 10;
+
+    let relayed = RelayedEpochs::default();
+    let missed = Arc::new(AtomicUsize::new(0));
+    let blind = {
+        let missed = missed.clone();
+        move |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
+            let blind = node == blind_node
+                && matches!(
+                    message,
+                    ConsensusMessage::Vote2(vote) if *vote.view_number() == EPOCH_HEIGHT
+                );
+            if blind {
+                missed.fetch_add(1, Ordering::Relaxed);
+            }
+            blind
+        }
+    };
+
+    let mut runner = TestRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .target_decisions(15)
+        .view_timeout(VIEW_TIMEOUT)
+        .withhold_certificates_from(EpochNumber::genesis())
+        .drop_inbound(recording_relays(relayed.clone(), blind))
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
+
+    assert!(relayed.lock().unwrap().is_empty());
+    assert!(
+        missed.load(Ordering::Relaxed) > 0,
+        "node {blind_node} was sent no vote2 of view {EPOCH_HEIGHT} to miss"
+    );
+}
+
+/// A node that receives no vote2 of an epoch's last block still enters the
+/// next epoch with the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_without_the_last_vote2s_crosses_the_epoch_boundary() {
+    cross_the_boundary_without_its_vote2s(BLIND_NODE).await;
+}
+
+/// The leader of the next epoch's first view proposes only with the last
+/// block's `Certificate2`. With no vote2 of that block, the `EpochChange` is
+/// its one source of the certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn leader_without_the_last_vote2s_opens_the_next_epoch() {
+    /// Leads view 11, the first of the second epoch.
+    const OPENING_LEADER: usize = 1;
+    cross_the_boundary_without_its_vote2s(OPENING_LEADER).await;
 }
