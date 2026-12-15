@@ -9,7 +9,9 @@ use espresso_types::{
     v0_3::RewardAmount,
     v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardAccountV2, RewardMerkleTreeV2},
 };
-use hotshot_types::{data::BlockNumber, traits::states::ValidatedState as _};
+use hotshot_types::{
+    data::BlockNumber, network::NetworkConfig, traits::states::ValidatedState as _,
+};
 use jf_merkle_tree_compat::{AppendableMerkleTreeScheme, MerkleTreeScheme};
 use store_api::{BlockState, Item, Parts, RewardWrite, StateRow, Store};
 use store_service::LocalStore;
@@ -20,6 +22,7 @@ use versions::NEW_PROTOCOL_VERSION;
 
 use super::{GenesisState, StateFollower};
 use crate::{
+    ApiService, Compat,
     catchup::Catchup,
     repair::Peers,
     tests::{http_api, item_at, memory_store},
@@ -256,6 +259,28 @@ async fn follows_only_under_the_lease() {
     assert_eq!(store.newest_state_row().await.unwrap(), None);
 }
 
+/// Without `with_main_nodes` the API serves none of main's v1 catchup paths, though it serves
+/// the other v1 paths, of a [`Compat`]. The store has the state asked for, so not found is the
+/// missing path.
+#[tokio::test]
+async fn serves_no_v1_catchup_paths_unless_asked() {
+    let chain = Chain::new(4, |_| true).await;
+    let store = chain.store(|_| true).await;
+    chain.follower(&store, vec![]).pass().await.unwrap();
+    let url = v1_catchup(&store, false).await;
+    let config = chain.blocks[3].state.chain_config;
+    let status = reqwest::get(format!("{url}/v1/catchup/chain-config/{}", config.commit()))
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    let status = reqwest::get(format!("{url}/v1/catchup/3/0/blocks"))
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+}
+
 /// Catchup serves the state the store keeps over main's v1 paths, by height, and not that of
 /// heights it does not keep.
 #[tokio::test]
@@ -263,7 +288,7 @@ async fn serves_the_v1_catchup_paths() {
     let chain = Chain::new(4, |_| true).await;
     let store = chain.store(|_| true).await;
     chain.follower(&store, vec![]).pass().await.unwrap();
-    let url = v1_catchup(&store).await;
+    let url = v1_catchup(&store, true).await;
     let client = reqwest::Client::new();
 
     let frontier: serde_json::Value = client
@@ -517,13 +542,20 @@ fn follower(store: &LocalStore, peers: Vec<Url>, genesis: GenesisState) -> State
     StateFollower::new(store, peers, genesis, "me".into())
 }
 
-/// Serves main's v1 catchup paths over `store`, returning the base URL.
-async fn v1_catchup(store: &LocalStore) -> String {
-    let catchup = Arc::new(Catchup::new(Arc::new(store.clone()), None, 10));
-    let router = espresso_api::router_catchup_v1(catchup);
+/// Serves the API with the v1 paths of a [`Compat`] over `store`, and what main's nodes ask if
+/// `main_nodes`, returning the base URL.
+async fn v1_catchup(store: &LocalStore, main_nodes: bool) -> String {
+    let consensus = "http://127.0.0.1:1".parse().unwrap();
+    let store: Arc<dyn Store> = Arc::new(store.clone());
+    let mut api = ApiService::new(store.clone(), &consensus, 10)
+        .unwrap()
+        .with_compat(Compat::new(store, NetworkConfig::default()));
+    if main_nodes {
+        api = api.with_main_nodes();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
+    tokio::spawn(api.serve(listener));
     url
 }
 
