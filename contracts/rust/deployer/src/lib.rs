@@ -1476,8 +1476,10 @@ impl StakeTableUpgrade {
         contracts.deploy(self.implementation(), tx).await
     }
 
-    /// Fail unless the proxy is at `min_previous_major` or later.
-    pub(crate) async fn check_previous_major(
+    /// Fail unless the proxy is at a major version this upgrade applies to: from
+    /// `min_previous_major` up to the target, which a second run finds. A newer proxy would be
+    /// downgraded.
+    pub(crate) async fn check_current_major(
         self,
         provider: impl Provider,
         proxy_addr: Address,
@@ -1492,6 +1494,11 @@ impl StakeTableUpgrade {
             found >= min,
             "StakeTableProxy must be at major version >= {min} to upgrade to V{target}, found \
              {found}"
+        );
+        ensure!(
+            found <= target,
+            "StakeTableProxy is at major version {found}, past V{target}: the upgrade would \
+             downgrade it"
         );
         Ok(())
     }
@@ -1526,7 +1533,7 @@ pub async fn upgrade_stake_table(
         anyhow::bail!("StakeTableProxy not found, can't upgrade")
     };
 
-    upgrade.check_previous_major(&provider, proxy_addr).await?;
+    upgrade.check_current_major(&provider, proxy_addr).await?;
     let impl_addr = upgrade.deploy_implementation(&provider, contracts).await?;
     let init_data = upgrade.init_data(&provider, proxy_addr).await?;
 

@@ -449,7 +449,7 @@ pub async fn upgrade_stake_table_multisig_owner(
         );
     }
 
-    upgrade.check_previous_major(&provider, proxy_addr).await?;
+    upgrade.check_current_major(&provider, proxy_addr).await?;
     let impl_addr = upgrade.deploy_implementation(&provider, contracts).await?;
     let init_data = upgrade.init_data(&provider, proxy_addr).await?;
 
