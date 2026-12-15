@@ -341,7 +341,11 @@ impl ToFieldsLightClientCompat for ConsensusPubKey {
 
 /// The scheme of a stake table: the form of all its keys.
 ///
-/// An empty table counts as BLS, so it behaves as a bare BLS table does.
+/// An empty table counts as BLS, so it behaves as a bare BLS table does. A table with both forms
+/// is an error: a certificate holds signatures of one scheme, so the entries of the other form
+/// could never be checked. `epoch_membership::stake_table_scheme`, which picks the scheme a node
+/// signs with, takes the first key's form for such a table and only asserts in debug builds. The
+/// two agree on every table of one form, which is what committees hold.
 fn table_scheme(entries: &[StakeTableEntry<ConsensusPubKey>]) -> Result<SchemeId, SignatureError> {
     let mut schemes = entries.iter().map(|entry| entry.stake_key.scheme());
     let scheme = schemes.next().unwrap_or(SchemeId::Bls);

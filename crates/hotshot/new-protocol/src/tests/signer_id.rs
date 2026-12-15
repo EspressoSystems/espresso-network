@@ -65,19 +65,14 @@ async fn id_is_the_same_for_every_epoch() {
     }
 }
 
-/// What `sign` signs for an epoch whose stake table is in memory, or for no
-/// epoch, verifies under the id for the same epoch, and only over the data
-/// that was signed.
+/// What `sign` signs for an epoch verifies under the id for the same epoch,
+/// and only over the data that was signed.
 #[tokio::test]
 async fn id_validates_what_sign_signs_for_the_same_epoch() {
     let (_, private_key) = key_pair(3);
     let signer = test_signer(&private_key);
 
-    for epoch in [
-        None,
-        Some(EpochNumber::genesis()),
-        Some(EpochNumber::genesis() + 1),
-    ] {
+    for epoch in epochs() {
         let signature = signer.sign(epoch, DATA).expect("the signer signs");
 
         let id = signer.id(epoch);
