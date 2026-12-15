@@ -1558,6 +1558,7 @@ mod tests {
         primitives::{Address, B256, Bytes, U256},
         sol_types::SolCall,
     };
+    use hotshot_contract_adapter::sol_types::StakeTableV4;
     use rstest::rstest;
 
     use super::*;
