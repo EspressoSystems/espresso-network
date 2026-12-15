@@ -522,6 +522,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     let opt = Options::parse();
+    check_stake_table_upgrade_flags(&opt)?;
 
     opt.logging.init();
     espresso_utils::env_compat::log_migrated_env_vars(&migrated_envs);
@@ -973,6 +974,24 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         contracts.write(stdout())?;
     }
 
+    Ok(())
+}
+
+/// Refuse `--upgrade-stake-table-v3` together with `--upgrade-stake-table-v4` when the owner is a
+/// multisig or a timelock: both steps would write the same Safe batch file or proposal directory,
+/// and the V4 step would check a proxy that the V3 proposal has not upgraded yet. With an EOA owner
+/// the two run in order, which is how a fresh V4 chain is deployed.
+fn check_stake_table_upgrade_flags(opt: &Options) -> anyhow::Result<()> {
+    if opt.upgrade_stake_table_v3
+        && opt.upgrade_stake_table_v4
+        && (opt.use_multisig || opt.use_timelock_owner)
+    {
+        anyhow::bail!(
+            "--upgrade-stake-table-v3 and --upgrade-stake-table-v4 cannot be combined with \
+             --use-multisig or --use-timelock-owner: propose the V3 upgrade, execute it, then \
+             propose the V4 upgrade"
+        );
+    }
     Ok(())
 }
 
