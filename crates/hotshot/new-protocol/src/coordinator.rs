@@ -1998,12 +1998,16 @@ where
             warn!(%node, %peer, view = %id.view, "certificate response nobody asked for");
             return;
         }
-        match certificate {
-            FetchedCertificate::Certificate2(cert2) => {
-                if let Some(epoch) = self.cert_verifiers.cert2.verify(sender, cert2) {
-                    self.epoch_manager.request_drb_result(epoch);
-                }
+        let missing_epoch = match certificate {
+            FetchedCertificate::Certificate1(cert1) => {
+                self.cert_verifiers.cert1.verify(sender, cert1)
             },
+            FetchedCertificate::Certificate2(cert2) => {
+                self.cert_verifiers.cert2.verify(sender, cert2)
+            },
+        };
+        if let Some(epoch) = missing_epoch {
+            self.epoch_manager.request_drb_result(epoch);
         }
     }
 
@@ -2817,6 +2821,7 @@ fn wants_certificate<T: NodeType>(
     epoch: EpochNumber,
 ) -> bool {
     match kind {
+        CertificateKind::Certificate1 => consensus.wants_cert1(view, epoch),
         CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
     }
 }

@@ -42,7 +42,11 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 ///
 /// A hint is a claim nobody checked, so it only ever costs a request: one
 /// peer is asked first, [`MAX_ASKED`] at a time once one did not deliver, and
-/// a peer that did not deliver is not listened to for [`SILENCE`].
+/// a peer that did not deliver is not listened to for [`SILENCE`], whichever
+/// kind of certificate it announces.
+///
+/// The two certificates of a view are fetched separately: they are obtained
+/// at different times, and a node can lack either.
 pub struct CertificateFetcher<T: NodeType> {
     /// The announced certificates this node does not hold.
     fetches: HashMap<FetchKey, Fetch<T>>,
@@ -383,6 +387,50 @@ mod tests {
         let requests = fetcher.requests(heard + FETCH_GRACE, always);
         assert_eq!(requests, [(key(0), id(13, 2))]);
         assert!(fetcher.silenced.is_empty(), "a silence that ended is kept");
+    }
+
+    /// The two certificates of a view and epoch are fetched separately, and
+    /// each fetch ends when its own certificate is no longer wanted.
+    #[tokio::test]
+    async fn each_kind_of_certificate_has_its_own_fetch() {
+        let start = Instant::now();
+        let cert1 = CertificateId {
+            kind: CertificateKind::Certificate1,
+            ..id(3, 1)
+        };
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.hint(cert1, key(0), start);
+
+        let mut requests = fetcher.requests(start + FETCH_GRACE, always);
+        requests.sort_by_key(|(_, id)| id.kind == CertificateKind::Certificate2);
+        assert_eq!(requests, [(key(0), cert1), (key(0), id(3, 1))]);
+
+        assert!(fetcher.response(&cert1, &key(0)));
+        assert!(fetcher.response(&id(3, 1), &key(0)), "the other answer");
+
+        let lacks_cert2 = |kind, _, _| kind == CertificateKind::Certificate2;
+        fetcher.requests(start + FETCH_GRACE, lacks_cert2);
+        assert_eq!(fetcher.fetches.len(), 1);
+        assert!(!fetcher.response(&cert1, &key(0)), "that fetch has ended");
+    }
+
+    /// A peer silenced for one kind of certificate is not listened to for
+    /// the other either.
+    #[tokio::test]
+    async fn a_silenced_peer_is_ignored_for_every_kind() {
+        let start = Instant::now();
+        let cert1 = CertificateId {
+            kind: CertificateKind::Certificate1,
+            ..id(4, 1)
+        };
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(retry, always);
+
+        fetcher.hint(cert1, key(0), retry);
+
+        assert!(fetcher.fetches.is_empty());
     }
 
     /// Only the first hint of a peer for a kind of certificate at a view and
