@@ -16,10 +16,10 @@ use crate::{
 ///
 /// Feed it the payload's bytes in order, in pieces of any size, then finish it. It counts the
 /// transactions as [`Payload`](crate::Payload) counts them, whatever the namespace table. It also
-/// indexes the payload: the commitment of each transaction, in block order, and each namespace's
-/// byte length. It refuses to index a payload whose namespace table fails [`NsTable::validate`],
-/// since those namespaces can overlap, and one whose transactions together span more bytes than the
-/// payload has. Only overlapping transactions do that, and hashing them could take time that grows
+/// indexes the payload: the commitment and byte range of each transaction, in block order, and each
+/// namespace's byte length. It refuses to index a payload whose namespace table fails
+/// [`NsTable::validate`], since those namespaces can overlap, and one whose transactions together
+/// span more bytes than the payload has. Only overlapping transactions do that, and hashing them could take time that grows
 /// with the square of the payload's size.
 pub struct PayloadScan {
     byte_len: usize,
@@ -51,6 +51,9 @@ pub struct ScannedNamespace {
 
     /// The commitment of each transaction of the namespace, in order.
     pub transactions: Vec<Commitment<Transaction>>,
+
+    /// Where each transaction's bytes are in the payload, in the same order.
+    pub ranges: Vec<Range<usize>>,
 }
 
 /// Why [`PayloadScan`] did not index a payload.
@@ -320,14 +323,19 @@ impl Namespace {
     }
 
     fn finish(self) -> ScannedNamespace {
-        let transactions = self
+        let (transactions, ranges) = self
             .transactions
             .expect("a namespace's table ends within it")
             .finish();
+        let start = self.range.start;
         ScannedNamespace {
             id: self.id,
             byte_len: self.range.len(),
             transactions,
+            ranges: ranges
+                .into_iter()
+                .map(|range| start + range.start..start + range.end)
+                .collect(),
         }
     }
 }
@@ -444,11 +452,14 @@ impl Transactions {
             .u64(self.ranges[position].len() as u64)
     }
 
-    fn finish(self) -> Vec<Commitment<Transaction>> {
-        self.commitments
+    /// Each transaction's commitment, and where it is in the namespace.
+    fn finish(self) -> (Vec<Commitment<Transaction>>, Vec<Range<usize>>) {
+        let commitments = self
+            .commitments
             .into_iter()
             .map(|commitment| commitment.expect("every transaction ends within its namespace"))
-            .collect()
+            .collect();
+        (commitments, self.ranges)
     }
 }
 
@@ -484,24 +495,32 @@ mod tests {
     use crate::{NsTableBuilder, Payload, SeqTypes, v0_3::ChainConfig};
 
     /// What `Payload` reads from `bytes` with `ns_table`: the transaction count, and each
-    /// namespace's id, byte length and transaction commitments.
-    fn expected(bytes: &[u8], ns_table: &NsTable) -> (usize, Vec<ScannedNamespace>, usize) {
+    /// namespace's id, byte length and transaction commitments, with the transactions' bytes in
+    /// place of their ranges.
+    fn expected(
+        bytes: &[u8],
+        ns_table: &NsTable,
+    ) -> (usize, Vec<(ScannedNamespace, Vec<Vec<u8>>)>, usize) {
         let payload = Payload::from_bytes(bytes, ns_table);
         let byte_len = payload.byte_len();
-        let mut namespaces: Vec<ScannedNamespace> = ns_table
+        let mut namespaces: Vec<(ScannedNamespace, Vec<Vec<u8>>)> = ns_table
             .iter()
-            .map(|index| ScannedNamespace {
-                id: ns_table.read_ns_id_unchecked(&index),
-                byte_len: ns_table.ns_range(&index, &byte_len).as_block_range().len(),
-                transactions: Vec::new(),
+            .map(|index| {
+                let namespace = ScannedNamespace {
+                    id: ns_table.read_ns_id_unchecked(&index),
+                    byte_len: ns_table.ns_range(&index, &byte_len).as_block_range().len(),
+                    transactions: Vec::new(),
+                    ranges: Vec::new(),
+                };
+                (namespace, Vec::new())
             })
             .collect();
         let mut spanned = 0;
         for (index, transaction) in QueryablePayload::<SeqTypes>::enumerate(&payload, ns_table) {
             spanned += transaction.payload().len();
-            namespaces[index.ns_index.0]
-                .transactions
-                .push(transaction.commit());
+            let (namespace, payloads) = &mut namespaces[index.ns_index.0];
+            namespace.transactions.push(transaction.commit());
+            payloads.push(transaction.payload().to_vec());
         }
         (payload.num_transactions(ns_table), namespaces, spanned)
     }
@@ -529,7 +548,19 @@ mod tests {
             Ok(()) if spanned > bytes.len() => {
                 assert_eq!(scanned.index, Err(IndexRefusal::OverlappingTransactions))
             },
-            Ok(()) => assert_eq!(scanned.index, Ok(namespaces)),
+            Ok(()) => {
+                let scanned = scanned.index.unwrap();
+                assert_eq!(scanned.len(), namespaces.len());
+                for (mut scanned, (namespace, payloads)) in scanned.into_iter().zip(namespaces) {
+                    let found: Vec<_> = scanned
+                        .ranges
+                        .drain(..)
+                        .map(|range| bytes[range].to_vec())
+                        .collect();
+                    assert_eq!(found, payloads);
+                    assert_eq!(scanned, namespace);
+                }
+            },
         }
     }
 

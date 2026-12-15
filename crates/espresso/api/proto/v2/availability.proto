@@ -309,10 +309,13 @@ message Cert2Response {
   Certificate2 certificate = 1;
 }
 
+// A block without its payload, whose raw bytes the API serves at
+// `/v2/availability/payload-data/{payload commitment}`, under the header's payload commitment
 message BlockResponse {
-  HeaderResponse header = 1;
+  reserved 2;
+  reserved "payload";
 
-  Payload payload = 2;
+  HeaderResponse header = 1;
 
   // Hash of the header, which is how a block is identified. TaggedBase64 `BLOCK~`
   string hash = 3;
@@ -321,24 +324,10 @@ message BlockResponse {
   uint64 size = 4;
 
   uint64 num_transactions = 5;
-}
-
-// A block as the block stream sends it: without its payload, whose raw bytes the API serves at
-// `/v2/availability/payload-data/{payload commitment}`, under the header's payload commitment
-message StreamedBlockResponse {
-  HeaderResponse header = 1;
-
-  // Hash of the header, which is how a block is identified. TaggedBase64 `BLOCK~`
-  string hash = 2;
-
-  // Payload size in bytes
-  uint64 size = 3;
-
-  uint64 num_transactions = 4;
 
   // BLAKE3 hash of the payload's raw bytes, lowercase hex, to check the bytes fetched. For a full
   // check, recompute the VID commitment from them.
-  string payload_blake3 = 5;
+  string payload_blake3 = 6;
 }
 
 message GetBlockRequest {
@@ -364,24 +353,11 @@ message BlockRangeResponse {
   repeated BlockResponse blocks = 1;
 }
 
+// A payload without its raw bytes, which the API serves at `/v2/availability/payload-data/{hash}`
 message PayloadResponse {
-  uint64 height = 1;
+  reserved 5;
+  reserved "data";
 
-  // TaggedBase64 `BLOCK~`
-  string block_hash = 2;
-
-  // VID commitment to the payload, the TaggedBase64 tag names the VID scheme
-  string hash = 3;
-
-  // Payload size in bytes
-  uint64 size = 4;
-
-  Payload data = 5;
-}
-
-// A payload as the payload stream sends it: without its raw bytes, which the API serves at
-// `/v2/availability/payload-data/{hash}`
-message StreamedPayloadResponse {
   uint64 height = 1;
 
   // TaggedBase64 `BLOCK~`
@@ -395,7 +371,7 @@ message StreamedPayloadResponse {
 
   // BLAKE3 hash of the payload's raw bytes, lowercase hex, to check the bytes fetched. For a full
   // check, recompute the VID commitment from them.
-  string blake3 = 5;
+  string blake3 = 6;
 }
 
 message GetPayloadRequest {
@@ -526,8 +502,9 @@ message NsProofPayload {
   // Merkle proof of those bytes, TaggedBase64 `MERKLE_PROOF~`
   string ns_proof = 3;
 
-  // Where the namespace's bytes are, for a namespace proof of a namespace too large to carry
-  // inline: the payload route serves them to a request with a `Range` header
+  // Where the namespace's bytes are, for a proof of a namespace too large to carry inline, as a
+  // namespace proof or within a transaction proof: the payload route serves them to a request
+  // with a `Range` header
   NsPayloadRef ns_payload_ref = 4;
 }
 
@@ -969,8 +946,8 @@ service AvailabilityService {
     option (google.api.http) = {get: "/v2/availability/cert2"};
   }
 
-  // Get one block, header and payload together. Exactly one of height, hash or payload_hash selects
-  // it. None or several is a 400
+  // Get one block, its header and what describes its payload, whose bytes the payload route
+  // serves. Exactly one of height, hash or payload_hash selects it. None or several is a 400
   rpc GetBlock(GetBlockRequest) returns (BlockResponse) {
     option (google.api.http) = {get: "/v2/availability/block"};
   }
@@ -989,7 +966,8 @@ service AvailabilityService {
     };
   }
 
-  // Get one payload. Exactly one of height, hash or block_hash selects it. None or several is a 400
+  // Get what describes one payload, whose bytes the payload route serves. Exactly one of height,
+  // hash or block_hash selects it. None or several is a 400
   rpc GetPayload(GetPayloadRequest) returns (PayloadResponse) {
     option (google.api.http) = {get: "/v2/availability/payload"};
   }
@@ -1026,7 +1004,8 @@ service AvailabilityService {
   }
 
   // Get one transaction with its inclusion proof. Either height and index together, or hash,
-  // selects it. Anything else is a 400
+  // selects it. Anything else is a 400. A proof of a transaction in a namespace too large to carry
+  // inline may reference the namespace's bytes instead of carrying them
   rpc GetTransactionProof(GetTransactionProofRequest) returns (TransactionWithProofResponse) {
     option (google.api.http) = {get: "/v2/availability/transaction-proof"};
   }
@@ -1080,13 +1059,13 @@ service AvailabilityService {
 
   // Subscribe to blocks from a height onward, as server-sent events. Each block comes without its
   // payload, so the stream stays small whatever the blocks hold.
-  rpc StreamBlocks(StreamBlocksRequest) returns (stream StreamedBlockResponse) {
+  rpc StreamBlocks(StreamBlocksRequest) returns (stream BlockResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/blocks"};
   }
 
   // Subscribe to payloads from a height onward, as server-sent events. Each payload comes without
   // its bytes, so the stream stays small whatever the blocks hold.
-  rpc StreamPayloads(StreamPayloadsRequest) returns (stream StreamedPayloadResponse) {
+  rpc StreamPayloads(StreamPayloadsRequest) returns (stream PayloadResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/payloads"};
   }
 

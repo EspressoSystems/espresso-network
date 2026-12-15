@@ -2,21 +2,14 @@
 
 use std::{future::Future, ops::Range};
 
-use committable::Commitment;
 use espresso_api::{
     error::to_status,
     proto::{self, availability_service_server::AvailabilityService},
 };
-use espresso_types::{
-    NamespaceId, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2, Transaction,
-};
+use espresso_types::{NamespaceId, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2};
 use futures::stream::{self, BoxStream, StreamExt};
-use hotshot_query_service_types::{
-    HeightIndexed,
-    availability::{
-        BlockQueryData, BlockSummaryQueryData, PayloadQueryData, QueryablePayload,
-        TransactionIndex, TransactionQueryData, TransactionWithProofQueryData,
-    },
+use hotshot_query_service_types::availability::{
+    BlockQueryData, BlockSummaryQueryData, TransactionQueryData,
 };
 use hotshot_types::{data::BlockNumber, utils::root_block_in_epoch};
 use tonic::{Request, Response, Status};
@@ -25,7 +18,7 @@ use crate::{
     ApiService,
     reader::{Reader, Wait},
     repair::certs::Busy,
-    request::{BlockKey, block_key, namespace, parse, range, required},
+    request::{BlockKey, block_key, namespace, parse, range, required, transaction_key},
 };
 
 /// The most small objects (leaves, headers, VID common data) a range request returns.
@@ -69,28 +62,6 @@ impl ApiService {
         Ok(values)
     }
 
-    /// The block height and position in it of the transaction a request names, by those or by
-    /// its hash; by its hash, the earliest block that holds it.
-    async fn position(
-        &self,
-        height: Option<u64>,
-        index: Option<u64>,
-        hash: Option<String>,
-    ) -> Result<(u64, u64), Status> {
-        match (height, index, hash) {
-            (Some(height), Some(index), None) => Ok((height, index)),
-            (None, None, Some(hash)) => self
-                .reader
-                .store()
-                .find_transaction(&parse::<Commitment<Transaction>>(&hash, "hash")?)
-                .await
-                .map_err(to_status)?
-                .map(|(height, index)| (height.u64(), index))
-                .ok_or_else(|| Status::not_found(format!("no stored block holds {hash}"))),
-            _ => Err(Status::invalid_argument("set height and index, or hash")),
-        }
-    }
-
     /// The light client state certificate of `epoch`, which the store keeps at the epoch's root
     /// block.
     async fn state_cert(&self, epoch: u64) -> Result<StateCertQueryDataV2<SeqTypes>, Status> {
@@ -127,25 +98,16 @@ fn ranges(ranges: Vec<proto::HeightRange>) -> Result<Vec<Range<u64>>, Status> {
         .collect()
 }
 
-/// The transaction at `index` in `block`, with where it is in the payload.
-fn transaction_at(
-    block: &BlockQueryData<SeqTypes>,
-    index: u64,
-) -> Result<(TransactionIndex<SeqTypes>, TransactionQueryData<SeqTypes>), Status> {
-    let not_found = || {
-        Status::not_found(format!(
-            "block {} has no transaction {index}",
-            block.height()
-        ))
-    };
-    let position = block
-        .payload()
-        .nth(block.metadata(), index as usize)
-        .ok_or_else(not_found)?;
-    let transaction = block.transaction(&position).ok_or_else(not_found)?;
-    let data = TransactionQueryData::new(transaction, block, &position, index)
-        .ok_or_else(|| Status::internal(format!("transaction {index} of {}", block.height())))?;
-    Ok((position, data))
+/// The summary of the block at `height`, from the store's totals of its namespaces, or else from
+/// its payload.
+async fn block_summary(reader: Reader, height: u64) -> Result<proto::BlockSummaryResponse, Status> {
+    if let Some(summary) = reader.block_summary(height, Wait::Briefly).await? {
+        return Ok(summary);
+    }
+    let block = reader.block(height, Wait::Briefly).await?;
+    Ok(proto::BlockSummaryResponse::from(
+        &BlockSummaryQueryData::from(block),
+    ))
 }
 
 /// The transactions of `block`, those of `namespace` only if given.
@@ -280,8 +242,9 @@ impl AvailabilityService for ApiService {
             .reader
             .height(&block_key(r.height, r.hash, r.payload_hash)?)
             .await?;
-        let block = self.reader.block(height, Wait::Briefly).await?;
-        Ok(Response::new(proto::BlockResponse::from(&block)))
+        Ok(Response::new(
+            self.reader.block_response(height, Wait::Briefly).await?,
+        ))
     }
 
     async fn get_block_range(
@@ -292,10 +255,10 @@ impl AvailabilityService for ApiService {
         let range = range(r.from, r.until, LARGE_RANGE_LIMIT)?;
         let blocks = self
             .read_ranges([range], LARGE_RANGE_LIMIT, |reader, height| async move {
-                reader.block(height, Wait::Briefly).await
+                reader.block_response(height, Wait::Briefly).await
             })
             .await?;
-        Ok(Response::new(proto::BlockRangeResponse::from(&*blocks)))
+        Ok(Response::new(proto::BlockRangeResponse { blocks }))
     }
 
     async fn get_block_ranges(
@@ -305,10 +268,10 @@ impl AvailabilityService for ApiService {
         let ranges = ranges(request.into_inner().ranges)?;
         let blocks = self
             .read_ranges(ranges, LARGE_RANGE_LIMIT, |reader, height| async move {
-                reader.block(height, Wait::Briefly).await
+                reader.block_response(height, Wait::Briefly).await
             })
             .await?;
-        Ok(Response::new(proto::BlockRangeResponse::from(&*blocks)))
+        Ok(Response::new(proto::BlockRangeResponse { blocks }))
     }
 
     async fn get_payload(
@@ -327,8 +290,9 @@ impl AvailabilityService for ApiService {
             },
         };
         let height = self.reader.height(&key).await?;
-        let payload = PayloadQueryData::from(self.reader.block(height, Wait::Briefly).await?);
-        Ok(Response::new(proto::PayloadResponse::from(&payload)))
+        Ok(Response::new(
+            self.reader.payload_response(height, Wait::Briefly).await?,
+        ))
     }
 
     async fn get_payload_range(
@@ -339,12 +303,10 @@ impl AvailabilityService for ApiService {
         let range = range(r.from, r.until, LARGE_RANGE_LIMIT)?;
         let payloads = self
             .read_ranges([range], LARGE_RANGE_LIMIT, |reader, height| async move {
-                Ok(PayloadQueryData::from(
-                    reader.block(height, Wait::Briefly).await?,
-                ))
+                reader.payload_response(height, Wait::Briefly).await
             })
             .await?;
-        Ok(Response::new(proto::PayloadRangeResponse::from(&*payloads)))
+        Ok(Response::new(proto::PayloadRangeResponse { payloads }))
     }
 
     async fn get_vid_common(
@@ -396,12 +358,10 @@ impl AvailabilityService for ApiService {
         request: Request<proto::GetTransactionRequest>,
     ) -> Result<Response<proto::TransactionResponse>, Status> {
         let r = request.into_inner();
-        let (height, index) = self.position(r.height, r.index, r.hash).await?;
-        let block = self.reader.block(height, Wait::Briefly).await?;
-        let (_, transaction) = transaction_at(&block, index)?;
-        Ok(Response::new(proto::TransactionResponse::from(
-            &transaction,
-        )))
+        let key = transaction_key(r.height, r.index, r.hash)?;
+        let place = self.reader.place(&key, Wait::Briefly).await?;
+        let transaction = self.reader.transaction(&place, Wait::Briefly).await?;
+        Ok(Response::new(transaction))
     }
 
     async fn get_transaction_proof(
@@ -409,21 +369,10 @@ impl AvailabilityService for ApiService {
         request: Request<proto::GetTransactionProofRequest>,
     ) -> Result<Response<proto::TransactionWithProofResponse>, Status> {
         let r = request.into_inner();
-        let (height, index) = self.position(r.height, r.index, r.hash).await?;
-        let (block, common) = futures::try_join!(
-            self.reader.block(height, Wait::Briefly),
-            self.reader.vid_common(height, Wait::Briefly),
-        )?;
-        let (position, transaction) = transaction_at(&block, index)?;
-        let proof = block.transaction_proof(&common, &position).ok_or_else(|| {
-            Status::internal(format!("no proof of transaction {index} of {height}"))
-        })?;
-        Ok(Response::new(
-            proto::TransactionWithProofResponse::try_from(&TransactionWithProofQueryData::new(
-                transaction,
-                proof,
-            ))?,
-        ))
+        let key = transaction_key(r.height, r.index, r.hash)?;
+        let place = self.reader.place(&key, Wait::Briefly).await?;
+        let proof = self.reader.transaction_proof(&place, Wait::Briefly).await?;
+        Ok(Response::new(proof))
     }
 
     async fn get_block_summary(
@@ -431,10 +380,9 @@ impl AvailabilityService for ApiService {
         request: Request<proto::GetBlockSummaryRequest>,
     ) -> Result<Response<proto::BlockSummaryResponse>, Status> {
         let height = required(request.into_inner().height, "height")?;
-        let block = self.reader.block(height, Wait::Briefly).await?;
-        Ok(Response::new(proto::BlockSummaryResponse::from(
-            &BlockSummaryQueryData::from(block),
-        )))
+        Ok(Response::new(
+            block_summary(self.reader.clone(), height).await?,
+        ))
     }
 
     async fn get_block_summary_range(
@@ -444,15 +392,11 @@ impl AvailabilityService for ApiService {
         let r = request.into_inner();
         let range = range(r.from, r.until, LARGE_RANGE_LIMIT)?;
         let summaries = self
-            .read_ranges([range], LARGE_RANGE_LIMIT, |reader, height| async move {
-                Ok(BlockSummaryQueryData::from(
-                    reader.block(height, Wait::Briefly).await?,
-                ))
-            })
+            .read_ranges([range], LARGE_RANGE_LIMIT, block_summary)
             .await?;
-        Ok(Response::new(proto::BlockSummaryRangeResponse::from(
-            &*summaries,
-        )))
+        Ok(Response::new(proto::BlockSummaryRangeResponse {
+            summaries,
+        }))
     }
 
     async fn get_namespace_proof(
@@ -552,45 +496,32 @@ impl AvailabilityService for ApiService {
         )))
     }
 
-    type StreamBlocksStream = Stream<proto::StreamedBlockResponse>;
+    type StreamBlocksStream = Stream<proto::BlockResponse>;
 
     async fn stream_blocks(
         &self,
         request: Request<proto::StreamBlocksRequest>,
     ) -> Result<Response<Self::StreamBlocksStream>, Status> {
         let from = required(request.into_inner().from, "from")?;
-        Ok(Response::new(self.reader.stream(
-            from,
-            |reader, height| async move {
-                let (item, info) = reader.described(height, Wait::Forever).await?;
-                Ok(espresso_api::block_by_info(
-                    item.proposal.block_header(),
-                    &info.blake3,
-                    info.size,
-                    info.num_transactions,
-                ))
-            },
-        )))
+        Ok(Response::new(
+            self.reader.stream(from, |reader, height| async move {
+                reader.block_response(height, Wait::Forever).await
+            }),
+        ))
     }
 
-    type StreamPayloadsStream = Stream<proto::StreamedPayloadResponse>;
+    type StreamPayloadsStream = Stream<proto::PayloadResponse>;
 
     async fn stream_payloads(
         &self,
         request: Request<proto::StreamPayloadsRequest>,
     ) -> Result<Response<Self::StreamPayloadsStream>, Status> {
         let from = required(request.into_inner().from, "from")?;
-        Ok(Response::new(self.reader.stream(
-            from,
-            |reader, height| async move {
-                let (item, info) = reader.described(height, Wait::Forever).await?;
-                Ok(espresso_api::payload_by_info(
-                    item.proposal.block_header(),
-                    &info.blake3,
-                    info.size,
-                ))
-            },
-        )))
+        Ok(Response::new(
+            self.reader.stream(from, |reader, height| async move {
+                reader.payload_response(height, Wait::Forever).await
+            }),
+        ))
     }
 
     type StreamVidCommonStream = Stream<proto::VidCommonResponse>;
@@ -619,6 +550,12 @@ impl AvailabilityService for ApiService {
         let from = required(r.from, "from")?;
         let namespace = r.namespace.map(|ns| namespace(Some(ns))).transpose()?;
         let blocks = self.reader.stream(from, move |reader, height| async move {
+            if let Some(namespace) = namespace {
+                let read = reader.namespace_transactions(height, namespace, Wait::Forever);
+                if let Some(transactions) = read.await? {
+                    return Ok(transactions.into_iter().map(Ok).collect());
+                }
+            }
             let block = reader.block(height, Wait::Forever).await?;
             Ok(transactions(&block, namespace)
                 .iter()

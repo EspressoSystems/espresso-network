@@ -27,9 +27,9 @@ use hotshot_types::{
 use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow, Store, StoredRewards, Totals,
-    proto,
+    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
+    PayloadInfo, PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow, Store,
+    StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
@@ -65,6 +65,7 @@ async fn a_block_reads_back_as_written() {
         namespaces: vec![(NamespaceId(5), total)],
         total,
         refused: None,
+        ranges: vec![Range { start: 0, end: 9 }],
     };
     let parts = Parts {
         payload_info: Some(PayloadInfo {
@@ -135,8 +136,25 @@ async fn a_block_reads_back_as_written() {
         assert_eq!(store.height_of(&unknown).await.unwrap(), None);
         let before_genesis = Lookup::Before(SystemTime::UNIX_EPOCH);
         assert_eq!(store.height_of(&before_genesis).await.unwrap(), None);
+        let place = TransactionPlace {
+            height,
+            position: 0,
+            location: TransactionLocation {
+                namespace: NamespaceId(5),
+                index_in_namespace: 0,
+                range: 0..9,
+            },
+        };
         let found = store.find_transaction(&index.transactions[0]).await;
-        assert_eq!(found.unwrap(), Some((height, 0)));
+        assert_eq!(found.unwrap(), Some(place.clone()));
+        assert_eq!(store.transaction_at(height, 0).await.unwrap(), Some(place));
+        assert_eq!(store.transaction_at(height, 1).await.unwrap(), None);
+        let counted = HeightTotals {
+            namespaces: vec![(NamespaceId(5), total)],
+            refused: false,
+        };
+        assert_eq!(store.height_totals(height).await.unwrap(), Some(counted));
+        assert_eq!(store.height_totals(height + 1).await.unwrap(), None);
         let unknown = Commitment::from_raw([8; 32]);
         assert_eq!(store.find_transaction(&unknown).await.unwrap(), None);
         let totals = store.totals(height..=height, Some(NamespaceId(5))).await;

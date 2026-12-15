@@ -12,7 +12,9 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
-use store_api::{Bounds, Lookup, Missing, Order, Part, RangeTotals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, RangeTotals, TransactionPlace,
+};
 use tokio::sync::watch;
 
 /// Where a [`ChainStore`](super::ChainStore) keeps its data.
@@ -74,14 +76,22 @@ pub(crate) trait Backend: Send + Sync + 'static {
 
     /// Looks up a transaction by its hash.
     ///
-    /// Returns the height of the block that holds the transaction, and the transaction's position
-    /// in that block: its index in block order, starting at 0. If several blocks hold the same
-    /// transaction, it returns the earliest. Only heights with an item and a [`Part::Index`] are
-    /// searched.
+    /// If several blocks hold the same transaction, it returns the earliest. Only heights with an
+    /// item and a [`Part::Index`] are searched.
     async fn find_transaction(
         &self,
         hash: Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>>;
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// See [`ChainStore::transaction_at`](super::ChainStore::transaction_at).
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// See [`ChainStore::height_totals`](super::ChainStore::height_totals).
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>>;
 
     /// The transactions and payload bytes of the heights in `heights`.
     ///

@@ -26,8 +26,9 @@ use hotshot_types::{
 };
 use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
-    BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
-    PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
+    BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
+    PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
+    TransactionPlace,
 };
 
 use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore};
@@ -168,8 +169,20 @@ impl Store for LocalStore {
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         self.chain.find_transaction(hash).await
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        self.chain.transaction_at(height, position).await
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        self.chain.height_totals(height).await
     }
 
     async fn totals(

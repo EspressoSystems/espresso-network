@@ -44,9 +44,9 @@ pub use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
 
 pub use crate::{
     chain::{
-        BlockState, BlocksFrontier, Bounds, IndexRefusal, Item, Lookup, Missing, Order, Part,
-        Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals, Record,
-        Totals,
+        BlockState, BlocksFrontier, Bounds, HeightTotals, IndexRefusal, Item, Lookup, Missing,
+        Order, Part, Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals,
+        Record, Totals, TransactionLocation, TransactionPlace,
     },
     remote::RemoteStore,
     state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
@@ -125,15 +125,26 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         order: Order,
     ) -> anyhow::Result<Vec<Range<BlockNumber>>>;
 
-    /// The height of the block with the transaction `hash`, and its position there.
+    /// Where the transaction `hash` is.
     ///
-    /// The position is the transaction's index in block order, starting at 0. If several blocks
-    /// hold the same transaction, this is the earliest. Only heights with both an item and a
-    /// payload index are searched.
+    /// If several blocks hold the same transaction, this is the earliest. Only heights with both
+    /// an item and a payload index are searched.
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>>;
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// Where the transaction at `position` of `height` is, in block order from 0; `None` if the
+    /// height has no item or payload index, or fewer transactions.
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// The transactions and payload bytes of each namespace of `height`; `None` if the height has
+    /// no item or payload index.
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>>;
 
     /// The transactions and payload bytes of the heights in `heights`.
     ///

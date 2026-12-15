@@ -27,6 +27,9 @@ use espresso_types::{
     v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
 };
 use futures::{StreamExt, TryStreamExt};
+use hotshot_query_service_types::availability::{
+    BlockSummaryQueryData, TransactionQueryData, TransactionWithProofQueryData,
+};
 use hotshot_types::{
     PeerConfig,
     consensus_pub_key::ConsensusPubKey,
@@ -56,7 +59,7 @@ use tokio::{
 use tonic::{Code, Request};
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
-use crate::{ApiService, reader::Wait};
+use crate::{ApiService, reader::Wait, request::TransactionKey};
 
 /// How long a test waits for what should come.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -199,6 +202,79 @@ async fn namespace_proofs_match_the_generic_proof() {
         assert_eq!(referenced, namespace == NamespaceId::from(15u32));
         let proof = api.reader.namespace_proof(0, namespace, Wait::Briefly);
         assert_eq!(proof.await.unwrap(), expected, "namespace {namespace:?}");
+    }
+}
+
+/// A transaction read through its location in the store, with or without its proof, a block
+/// summary from the store's totals, and a namespace's transactions read alone match what the whole
+/// block gives; a proof of a transaction in a namespace too large to carry inline references the
+/// namespace's bytes.
+#[tokio::test]
+async fn reads_of_parts_of_a_payload_match_the_whole_block() {
+    let (store, api) = service();
+    let block = Block::new(0, 0, &several_namespaces()).await;
+    block.save(&store).await;
+    let whole = api.reader.block(0, Wait::Briefly).await.unwrap();
+    let common = api.reader.vid_common(0, Wait::Briefly).await.unwrap();
+    let header = whole.header();
+    for (index, (position, transaction)) in whole.enumerate().enumerate() {
+        let index = index as u64;
+        let by_position = TransactionKey::Position(0, index);
+        let place = api.reader.place(&by_position, Wait::Briefly).await.unwrap();
+        let by_hash = TransactionKey::Hash(transaction.commit());
+        let found = api.reader.place(&by_hash, Wait::Briefly).await.unwrap();
+        assert_eq!(found, place);
+        let location = &place.location;
+        let data = TransactionQueryData::new(transaction, &whole, &position, index).unwrap();
+        let read = api.reader.transaction(&place, Wait::Briefly);
+        assert_eq!(read.await.unwrap(), proto::TransactionResponse::from(&data));
+
+        let proof = whole.transaction_proof(&common, &position).unwrap();
+        let generic = TransactionWithProofQueryData::new(data, proof);
+        let mut expected = proto::TransactionWithProofResponse::try_from(&generic).unwrap();
+        if let Some(proto::TxProof {
+            proof: Some(proto::tx_proof::Proof::V2(proof)),
+        }) = &mut expected.proof
+        {
+            let ns_table = header.ns_table();
+            let ns_index = ns_table.find_ns_id(&location.namespace).unwrap();
+            let range = ns_table
+                .ns_range(&ns_index, &block.payload.byte_len())
+                .as_block_range();
+            let place = NsPlace {
+                payload_commitment: header.payload_commitment().to_string(),
+                range: range.start as u64..range.end as u64,
+            };
+            let ns_proof = proof.ns_proof.as_mut().unwrap();
+            ns_proof.reference_if_large(&place);
+            let large = location.namespace == NamespaceId::from(15u32);
+            assert_eq!(ns_proof.ns_payload_ref.is_some(), large);
+        }
+        let read = api.reader.transaction_proof(&place, Wait::Briefly);
+        assert_eq!(read.await.unwrap(), expected, "transaction {index}");
+    }
+    let beyond = TransactionKey::Position(0, 7);
+    let status = api.reader.place(&beyond, Wait::Briefly).await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+
+    let summary = api.reader.block_summary(0, Wait::Briefly).await.unwrap();
+    let expected = proto::BlockSummaryResponse::from(&BlockSummaryQueryData::from(whole.clone()));
+    assert_eq!(summary, Some(expected));
+
+    for namespace in [7u32, 9, 11, 13, 15].map(NamespaceId::from) {
+        let expected: Vec<_> = whole
+            .enumerate()
+            .enumerate()
+            .filter(|(_, (_, transaction))| transaction.namespace() == namespace)
+            .map(|(index, (position, transaction))| {
+                let data = TransactionQueryData::new(transaction, &whole, &position, index as u64);
+                proto::TransactionResponse::from(&data.unwrap())
+            })
+            .collect();
+        let read = api
+            .reader
+            .namespace_transactions(0, namespace, Wait::Briefly);
+        assert_eq!(read.await.unwrap(), Some(expected), "{namespace:?}");
     }
 }
 

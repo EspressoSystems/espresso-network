@@ -363,6 +363,11 @@ impl PayloadByteLen {
         self.0 == expected
     }
 
+    /// The length of a payload of `n` bytes.
+    pub fn from_usize(n: usize) -> Self {
+        Self(n)
+    }
+
     pub fn as_usize(&self) -> usize {
         self.0
     }

@@ -1357,6 +1357,29 @@ where
     }
 }
 
+/// The payload route's bytes, from the v1 payload read.
+#[async_trait]
+impl<D> espresso_api::payload_data::PayloadBytes for NodeApiStateImpl<D>
+where
+    D: Deref + Clone + Send + Sync + 'static,
+    D::Target: AvailabilityDataSource<SeqTypes>
+        + hotshot_query_service::data_source::VersionedDataSource
+        + Send
+        + Sync,
+    for<'a> <D::Target as hotshot_query_service::data_source::VersionedDataSource>::ReadOnly<'a>:
+        hotshot_query_service::data_source::storage::AvailabilityStorage<SeqTypes>,
+{
+    async fn payload_bytes(&self, hash: String) -> Result<bytes::Bytes, tonic::Status> {
+        let payload = <Self as HotShotAvailabilityApi>::get_payload(
+            self,
+            v1::availability::PayloadId::Hash(hash),
+        )
+        .await
+        .map_err(to_status)?;
+        Ok(bytes::Bytes::copy_from_slice(payload.data().raw_payload()))
+    }
+}
+
 fn block_id_to_hs(id: v1::availability::BlockId) -> anyhow::Result<HsBlockId<SeqTypes>> {
     match id {
         v1::availability::BlockId::Height(h) => Ok(HsBlockId::Number(h as usize)),
@@ -4476,8 +4499,7 @@ where
         ))
     }
 
-    type StreamBlocksStream =
-        BoxStream<'static, Result<proto::StreamedBlockResponse, tonic::Status>>;
+    type StreamBlocksStream = BoxStream<'static, Result<proto::BlockResponse, tonic::Status>>;
 
     async fn stream_blocks(
         &self,
@@ -4489,13 +4511,12 @@ where
             .map_err(to_status)?;
         Ok(tonic::Response::new(
             blocks
-                .map(|block| Ok(proto::StreamedBlockResponse::from(&block)))
+                .map(|block| Ok(proto::BlockResponse::from(&block)))
                 .boxed(),
         ))
     }
 
-    type StreamPayloadsStream =
-        BoxStream<'static, Result<proto::StreamedPayloadResponse, tonic::Status>>;
+    type StreamPayloadsStream = BoxStream<'static, Result<proto::PayloadResponse, tonic::Status>>;
 
     async fn stream_payloads(
         &self,
@@ -4507,7 +4528,7 @@ where
             .map_err(to_status)?;
         Ok(tonic::Response::new(
             payloads
-                .map(|payload| Ok(proto::StreamedPayloadResponse::from(&payload)))
+                .map(|payload| Ok(proto::PayloadResponse::from(&payload)))
                 .boxed(),
         ))
     }
@@ -4819,8 +4840,16 @@ mod tests {
     /// Fields in which v2 departs from v1 on purpose, by message: a namespace proof references the
     /// bytes of a large namespace rather than carrying them, and leaves out the transactions, which
     /// its namespace bytes hold.
-    const ONLY_V2: &[(&str, &str)] = &[("NsProofPayload", "ns_payload_ref")];
-    const ONLY_V1: &[(&str, &str)] = &[("NamespaceProofResponse", "transactions")];
+    const ONLY_V2: &[(&str, &str)] = &[
+        ("NsProofPayload", "ns_payload_ref"),
+        ("BlockResponse", "payload_blake3"),
+        ("PayloadResponse", "blake3"),
+    ];
+    const ONLY_V1: &[(&str, &str)] = &[
+        ("NamespaceProofResponse", "transactions"),
+        ("BlockResponse", "payload"),
+        ("PayloadResponse", "data"),
+    ];
 
     /// Fails when the proto message and the reference vector disagree about which fields exist,
     /// which value-by-value assertions cannot catch: they only check the fields already declared.
@@ -5790,12 +5819,15 @@ mod tests {
         assert_eq!(gf2.ns_lens, expected_lens);
     }
 
-    /// The payload bytes and namespace table are compared through base64, which is how v1 renders
-    /// them and how protoJSON renders `bytes`.
+    /// v1 carries the payload bytes, base64-encoded, where v2 carries their BLAKE3 hash.
     #[test]
     fn block_and_payload_mirror_the_reference_vectors() {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
+        let blake3_of = |raw: &serde_json::Value| {
+            let bytes = b64.decode(raw.as_str().unwrap()).unwrap();
+            blake3::hash(&bytes).to_hex().to_string()
+        };
 
         let json: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string("../../../data/v1/block_query_data.json").unwrap(),
@@ -5814,14 +5846,9 @@ mod tests {
             panic!("an unwrapped 0.1-shaped header must convert to the V1 arm");
         };
         assert_eq!(header.height, json["header"]["height"].as_u64().unwrap());
-        let payload = block.payload.unwrap();
         assert_eq!(
-            b64.encode(&payload.raw_payload),
-            json["payload"]["raw_payload"].as_str().unwrap()
-        );
-        assert_eq!(
-            b64.encode(&payload.ns_table.unwrap().bytes),
-            json["payload"]["ns_table"]["bytes"].as_str().unwrap()
+            block.payload_blake3,
+            blake3_of(&json["payload"]["raw_payload"])
         );
 
         let json: serde_json::Value = serde_json::from_str(
@@ -5835,15 +5862,7 @@ mod tests {
         assert_eq!(payload.block_hash, json["block_hash"]);
         assert_eq!(payload.hash, json["hash"]);
         assert_eq!(payload.size, json["size"].as_u64().unwrap());
-        let data = payload.data.unwrap();
-        assert_eq!(
-            b64.encode(&data.raw_payload),
-            json["data"]["raw_payload"].as_str().unwrap()
-        );
-        assert_eq!(
-            b64.encode(&data.ns_table.unwrap().bytes),
-            json["data"]["ns_table"]["bytes"].as_str().unwrap()
-        );
+        assert_eq!(payload.blake3, blake3_of(&json["data"]["raw_payload"]));
     }
 
     /// The per-namespace map is the one summary field that comes from the payload, so no header

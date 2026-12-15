@@ -5213,6 +5213,13 @@ mod tests {
     #[derive(Clone)]
     struct MockV2State;
 
+    #[async_trait::async_trait]
+    impl crate::payload_data::PayloadBytes for MockV2State {
+        async fn payload_bytes(&self, _hash: String) -> Result<bytes::Bytes, tonic::Status> {
+            Err(tonic::Status::internal("mock"))
+        }
+    }
+
     #[tonic::async_trait]
     impl crate::proto::status_service_server::StatusService for MockV2State {
         async fn get_block_height(
@@ -5616,7 +5623,7 @@ mod tests {
         }
 
         type StreamBlocksStream =
-            BoxStream<'static, Result<crate::proto::StreamedBlockResponse, tonic::Status>>;
+            BoxStream<'static, Result<crate::proto::BlockResponse, tonic::Status>>;
 
         async fn stream_blocks(
             &self,
@@ -5626,7 +5633,7 @@ mod tests {
         }
 
         type StreamPayloadsStream =
-            BoxStream<'static, Result<crate::proto::StreamedPayloadResponse, tonic::Status>>;
+            BoxStream<'static, Result<crate::proto::PayloadResponse, tonic::Status>>;
 
         async fn stream_payloads(
             &self,

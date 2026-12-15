@@ -11,10 +11,10 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment, vid_commitment};
 use store_api::{
-    Bounds, IndexRefusal, Lookup, Missing,
+    Bounds, HeightTotals, IndexRefusal, Lookup, Missing,
     Order::{NewestFirst, OldestFirst},
     Part::{self, Cert2, CertsKnown, Index, StateCert, VidCommon},
-    PayloadIndex, RangeTotals, Totals,
+    PayloadIndex, RangeTotals, Totals, TransactionLocation, TransactionPlace,
 };
 use versions::NEW_PROTOCOL_VERSION;
 
@@ -45,6 +45,7 @@ where
     a_refused_index_counts_apart(&fresh().await).await;
     a_write_with_a_bad_index_writes_nothing(&fresh().await).await;
     a_lease_has_one_holder_until_it_runs_out(&fresh().await).await;
+    the_index_locates_transactions(&fresh().await).await;
 }
 
 /// The row of `height`, with payload `payload`, from time `height`.
@@ -336,7 +337,7 @@ async fn gaps_fill_in_any_order(backend: &dyn Backend) {
 async fn the_index_is_an_empty_part(backend: &dyn Backend) {
     put(backend, 1, 0, &[]).await;
     backend
-        .put(h(2), Some(row(2, 0)), vec![index(b"a", &[])])
+        .put(h(2), Some(row(2, 0)), vec![index(b"a", &[(7, 1, 1)])])
         .await
         .unwrap();
     let missing = || backend.missing(Missing::Part(Index), h(0)..h(10), 10, OldestFirst);
@@ -345,11 +346,11 @@ async fn the_index_is_an_empty_part(backend: &dyn Backend) {
     assert_eq!(part(backend, 1, Index).await, None);
 
     for hash in *b"bx" {
-        let parts = vec![index(&[hash], &[])];
+        let parts = vec![index(&[hash], &[(7, 1, 1)])];
         backend.put(h(1), None, parts).await.unwrap();
     }
     assert!(missing().await.unwrap().is_empty());
-    let position = |hash| backend.find_transaction(hash);
+    let position = |hash| found(backend, hash);
     assert_eq!(position(tx(b'b')).await.unwrap(), Some((h(1), 0)));
     assert_eq!(position(tx(b'x')).await.unwrap(), None, "the first is kept");
 }
@@ -364,7 +365,7 @@ async fn the_index_finds_transactions_and_counts_them(backend: &dyn Backend) {
     let parts = vec![index(b"b", &[(9, 1, 4)])];
     backend.put(h(12), Some(row(12, 0)), parts).await.unwrap();
 
-    let position = |hash| backend.find_transaction(hash);
+    let position = |hash| found(backend, hash);
     assert_eq!(
         position(tx(b'b')).await.unwrap(),
         Some((h(10), 1)),
@@ -401,7 +402,7 @@ async fn the_index_finds_transactions_and_counts_them(backend: &dyn Backend) {
 async fn an_index_counts_once_its_item_comes(backend: &dyn Backend) {
     let parts = vec![index(b"a", &[(7, 1, 3)])];
     backend.put(h(1), None, parts).await.unwrap();
-    let position = || backend.find_transaction(tx(b'a'));
+    let position = || found(backend, tx(b'a'));
     let totals = |namespace: Option<u64>| backend.totals(h(0)..=h(9), namespace.map(NamespaceId));
     assert_eq!(position().await.unwrap(), None);
     assert_eq!(totals(None).await.unwrap(), RangeTotals::default());
@@ -451,11 +452,22 @@ async fn a_refused_index_counts_apart(backend: &dyn Backend) {
     assert_eq!(only_second.refused, 0);
 }
 
-/// A write with an index that does not decode writes nothing.
+/// A write with an index that does not decode, or whose ranges do not match its transactions,
+/// writes nothing.
 ///
 /// Neither its row nor its other parts are kept.
 async fn a_write_with_a_bad_index_writes_nothing(backend: &dyn Backend) {
     let parts = vec![(VidCommon, bytes("v1")), (Index, bytes("not an index"))];
+    let write = backend.put(h(1), Some(row(1, 0)), parts);
+    assert!(write.await.is_err());
+    assert_eq!(backend.read(h(1), &Part::ALL).await.unwrap(), None);
+
+    // An index whose ranges do not match its transactions.
+    let (_, data) = index(b"ab", &[(7, 2, 20)]);
+    let mut short: PayloadIndex = store_api::encoding::decode(&data).unwrap();
+    short.ranges.pop();
+    let data = store_api::encoding::encode(&short).unwrap();
+    let parts = vec![(VidCommon, bytes("v1")), (Index, data)];
     let write = backend.put(h(1), Some(row(1, 0)), parts);
     assert!(write.await.is_err());
     assert_eq!(backend.read(h(1), &Part::ALL).await.unwrap(), None);
@@ -508,8 +520,70 @@ pub(crate) fn index(transactions: &[u8], namespaces: &[(u64, u64, u64)]) -> (Par
             bytes: namespaces.iter().map(|&(_, _, bytes)| bytes).sum(),
         },
         refused: None,
+        ranges: (0..transactions.len() as u64).map(range_of).collect(),
     };
     (Index, store_api::encoding::encode(&index).unwrap())
+}
+
+/// The bytes [`index`] gives the transaction at `position`.
+fn range_of(position: u64) -> Range<u64> {
+    10 * position..10 * position + 1 + position
+}
+
+/// The height and position of the transaction `hash`, as [`Backend::find_transaction`] finds it.
+async fn found(
+    backend: &dyn Backend,
+    hash: Commitment<Transaction>,
+) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    let place = backend.find_transaction(hash).await?;
+    Ok(place.map(|place| (place.height, place.position)))
+}
+
+/// Each indexed transaction is found with its namespace, its index there, and its bytes, by hash
+/// and by position; and each namespace of a height is counted.
+async fn the_index_locates_transactions(backend: &dyn Backend) {
+    let parts = vec![index(b"abc", &[(7, 2, 20), (9, 1, 5)])];
+    backend.put(h(10), Some(row(10, 0)), parts).await.unwrap();
+    let location = |namespace, index_in_namespace, position| TransactionLocation {
+        namespace: NamespaceId(namespace),
+        index_in_namespace,
+        range: range_of(position),
+    };
+    let c = TransactionPlace {
+        height: h(10),
+        position: 2,
+        location: location(9, 0, 2),
+    };
+    assert_eq!(
+        backend.find_transaction(tx(b'c')).await.unwrap(),
+        Some(c.clone())
+    );
+    assert_eq!(backend.transaction_at(h(10), 2).await.unwrap(), Some(c));
+    let b = backend.transaction_at(h(10), 1).await.unwrap().unwrap();
+    assert_eq!(b.location, location(7, 1, 1));
+    assert_eq!(backend.transaction_at(h(10), 3).await.unwrap(), None);
+    assert_eq!(backend.transaction_at(h(11), 0).await.unwrap(), None);
+
+    let mut totals = backend.height_totals(h(10)).await.unwrap().unwrap();
+    totals.namespaces.sort_by_key(|(namespace, _)| namespace.0);
+    let of = |transactions, bytes| Totals {
+        transactions,
+        bytes,
+    };
+    assert_eq!(
+        totals,
+        HeightTotals {
+            namespaces: vec![(NamespaceId(7), of(2, 20)), (NamespaceId(9), of(1, 5))],
+            refused: false,
+        }
+    );
+    assert_eq!(backend.height_totals(h(11)).await.unwrap(), None);
+
+    // Neither counts before the item comes.
+    let parts = vec![index(b"d", &[(7, 1, 3)])];
+    backend.put(h(12), None, parts).await.unwrap();
+    assert_eq!(backend.transaction_at(h(12), 0).await.unwrap(), None);
+    assert_eq!(backend.height_totals(h(12)).await.unwrap(), None);
 }
 
 fn bytes(s: &str) -> Bytes {

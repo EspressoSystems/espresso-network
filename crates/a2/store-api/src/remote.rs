@@ -33,12 +33,13 @@ use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
 use crate::{
-    BlockState, Bounds, FeeBalances, Item, Lookup, Missing, Order, Parts, PayloadSource,
-    PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards, Totals,
+    BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
+    PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
+    Totals, TransactionPlace,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
-        part_from, part_to, parts_to, range_from, range_to,
+        part_from, part_to, parts_to, place_from, range_from, range_to,
     },
 };
 
@@ -201,14 +202,52 @@ impl Store for RemoteStore {
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         let request = proto::FindTransactionRequest {
             hash: encode(hash)?,
         };
         let response = self.client().find_transaction(request).await?.into_inner();
-        Ok(response
-            .height
-            .map(|height| (BlockNumber::new(height), response.position)))
+        place_from(response)
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let request = proto::GetTransactionAtRequest {
+            height: *height,
+            position,
+        };
+        let response = self
+            .client()
+            .get_transaction_at(request)
+            .await?
+            .into_inner();
+        place_from(response)
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        let request = proto::GetHeightTotalsRequest { height: *height };
+        let response = self.client().get_height_totals(request).await?.into_inner();
+        if !response.indexed {
+            return Ok(None);
+        }
+        let namespaces = response
+            .namespaces
+            .into_iter()
+            .map(|totals| {
+                let counts = Totals {
+                    transactions: totals.transactions,
+                    bytes: totals.bytes,
+                };
+                (NamespaceId(totals.namespace), counts)
+            })
+            .collect();
+        Ok(Some(HeightTotals {
+            namespaces,
+            refused: response.refused,
+        }))
     }
 
     async fn totals(
