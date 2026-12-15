@@ -3814,6 +3814,7 @@ dependencies = [
  "espresso-utils",
  "hotshot-types",
  "http-client",
+ "rstest",
  "tokio",
  "tracing",
  "url",
