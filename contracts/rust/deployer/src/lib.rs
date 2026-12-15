@@ -4878,6 +4878,31 @@ mod tests {
         #[case::v3(StakeTableUpgrade::V3)]
         #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
+        async fn test_upgrade_stake_table_rejects_newer_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
+            let (_anvil, provider, _l1_client) =
+                ProviderBuilder::new().connect_anvil_with_l1_client()?;
+            let mut contracts = Contracts::new();
+            let newer_major = expected.target_major + 1;
+            install_proxy_stub(&provider, &mut contracts, newer_major).await?;
+
+            let result = upgrade_stake_table(&provider, &mut contracts, upgrade).await;
+            assert_eq!(
+                contracts.address(expected.implementation),
+                None,
+                "no implementation may be deployed for a V{newer_major} proxy"
+            );
+            assert!(result.is_err(), "a V{newer_major} proxy must be refused");
+
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
+        #[test_log::test(tokio::test)]
         async fn test_upgrade_stake_table_requires_stake_table_proxy(
             #[case] upgrade: StakeTableUpgrade,
         ) -> Result<()> {
@@ -5465,6 +5490,40 @@ mod tests {
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
+        #[test_log::test(tokio::test)]
+        async fn test_upgrade_stake_table_multisig_owner_rejects_newer_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
+            let (_anvil, provider, _l1_client) =
+                ProviderBuilder::new().connect_anvil_with_l1_client()?;
+            let mut contracts = Contracts::new();
+            let newer_major = expected.target_major + 1;
+            let owner = install_proxy_stub(&provider, &mut contracts, newer_major).await?;
+
+            let result = upgrade_stake_table_multisig_owner(
+                &provider,
+                &mut contracts,
+                upgrade,
+                StakeTableUpgradeParams {
+                    multisig_address: owner,
+                },
+                MultisigOwnerCheck::Skip,
+            )
+            .await;
+            assert_eq!(
+                contracts.address(expected.implementation),
+                None,
+                "no implementation may be deployed for a V{newer_major} proxy"
+            );
+            assert!(result.is_err(), "a V{newer_major} proxy must be refused");
+
+            Ok(())
+        }
+
         // ── upgrade_stake_table_timelock_proposal ────────────────────────────
 
         #[rstest]
@@ -5629,6 +5688,41 @@ mod tests {
                 version(&provider, stack.proxy).await?,
                 (expected.too_old_major, 0, 0)
             );
+
+            Ok(())
+        }
+
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
+        #[test_log::test(tokio::test)]
+        async fn test_upgrade_stake_table_timelock_proposal_rejects_newer_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
+            let (_anvil, provider, _l1_client) =
+                ProviderBuilder::new().connect_anvil_with_l1_client()?;
+            let mut contracts = Contracts::new();
+            let newer_major = expected.target_major + 1;
+            let owner = install_proxy_stub(&provider, &mut contracts, newer_major).await?;
+            contracts.insert(Contract::OpsTimelock, owner);
+
+            let result = upgrade_stake_table_timelock_proposal(
+                &provider,
+                &mut contracts,
+                upgrade,
+                StakeTableTimelockProposalParams {
+                    salt: B256::repeat_byte(0x44),
+                    delay: U256::ZERO,
+                },
+            )
+            .await;
+            assert_eq!(
+                contracts.address(expected.implementation),
+                None,
+                "no implementation may be deployed for a V{newer_major} proxy"
+            );
+            assert!(result.is_err(), "a V{newer_major} proxy must be refused");
 
             Ok(())
         }
@@ -5903,6 +5997,32 @@ mod tests {
         fn nonce_stub(n: u8) -> Bytes {
             Bytes::from(vec![
                 0x60, n, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+            ])
+        }
+
+        /// Record a stub as the `StakeTableProxy` in `contracts`. No stake table above V4
+        /// exists, so the stub stands in for a proxy at `major`: it answers every call with
+        /// `(major, 0, 0)`. Returns the owner the stub reports.
+        async fn install_proxy_stub(
+            provider: &HttpProviderWithWallet,
+            contracts: &mut Contracts,
+            major: u8,
+        ) -> Result<Address> {
+            let proxy = Address::random();
+            provider.anvil_set_code(proxy, version_stub(major)).await?;
+            contracts.insert(Contract::StakeTableProxy, proxy);
+
+            let owner = StakeTableV3::new(proxy, provider).owner().call().await?;
+            assert_eq!(owner, Address::with_last_byte(major));
+            assert_eq!(version(provider, proxy).await?, (major, 0, 0));
+            Ok(owner)
+        }
+
+        /// Runtime code that returns the 96 bytes `(major, 0, 0)` for every call:
+        /// PUSH1 major, PUSH1 0, MSTORE, PUSH1 96, PUSH1 0, RETURN.
+        fn version_stub(major: u8) -> Bytes {
+            Bytes::from(vec![
+                0x60, major, 0x60, 0x00, 0x52, 0x60, 0x60, 0x60, 0x00, 0xf3,
             ])
         }
     }

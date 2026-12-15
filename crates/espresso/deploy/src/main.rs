@@ -964,3 +964,43 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Both upgrade steps write the same Safe batch file or proposal directory.
+    #[rstest]
+    #[case::both_with_multisig(&[
+        "--upgrade-stake-table-v3",
+        "--upgrade-stake-table-v4",
+        "--use-multisig",
+    ])]
+    #[case::both_with_timelock_owner(&[
+        "--upgrade-stake-table-v3",
+        "--upgrade-stake-table-v4",
+        "--use-timelock-owner",
+    ])]
+    fn test_check_stake_table_upgrade_flags_rejects_both_upgrades_with_one_output(
+        #[case] flags: &[&str],
+    ) {
+        assert!(check_stake_table_upgrade_flags(&parse(flags)).is_err());
+    }
+
+    #[rstest]
+    #[case::both_with_eoa_owner(&["--upgrade-stake-table-v3", "--upgrade-stake-table-v4"])]
+    #[case::v3_with_multisig(&["--upgrade-stake-table-v3", "--use-multisig"])]
+    #[case::v4_with_multisig(&["--upgrade-stake-table-v4", "--use-multisig"])]
+    #[case::v3_with_timelock_owner(&["--upgrade-stake-table-v3", "--use-timelock-owner"])]
+    #[case::v4_with_timelock_owner(&["--upgrade-stake-table-v4", "--use-timelock-owner"])]
+    fn test_check_stake_table_upgrade_flags_allows(#[case] flags: &[&str]) {
+        check_stake_table_upgrade_flags(&parse(flags)).unwrap();
+    }
+
+    fn parse(flags: &[&str]) -> Options {
+        Options::try_parse_from(std::iter::once("deploy").chain(flags.iter().copied()))
+            .expect("the flags parse")
+    }
+}
