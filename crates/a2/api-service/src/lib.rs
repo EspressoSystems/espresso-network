@@ -22,6 +22,8 @@ use espresso_api::proto::{
     catchup_service_server::CatchupServiceServer, node_service_server::NodeServiceServer,
     status_service_server::StatusServiceServer, submit_service_server::SubmitServiceServer,
 };
+use hotshot_metrics::Metrics;
+use ops::ApiMetrics;
 pub use store_api::Store;
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
@@ -32,6 +34,7 @@ mod catchup;
 mod chain;
 pub mod compat;
 mod node;
+pub mod ops;
 mod payload;
 mod payload_route;
 mod reader;
@@ -67,6 +70,9 @@ pub struct ApiService {
 
     /// The API services this one was configured to start from, which the API names.
     bootstrap: Vec<Url>,
+
+    /// What the service counts, if anything reads it.
+    metrics: Option<Arc<ApiMetrics>>,
 }
 
 impl ApiService {
@@ -82,6 +88,7 @@ impl ApiService {
             compat: None,
             certs: None,
             bootstrap: Vec::new(),
+            metrics: None,
         })
     }
 
@@ -94,6 +101,12 @@ impl ApiService {
     /// Names `bootstrap` as the API services this one starts from.
     pub fn with_bootstrap(mut self, bootstrap: Vec<Url>) -> Self {
         self.bootstrap = bootstrap;
+        self
+    }
+
+    /// Keeps its metrics in `metrics`.
+    pub fn with_metrics(mut self, metrics: &dyn Metrics) -> Self {
+        self.metrics = Some(Arc::new(ApiMetrics::new(metrics)));
         self
     }
 
@@ -112,8 +125,12 @@ impl ApiService {
             self.certs.clone(),
             self.epoch_height,
         ));
+        let metrics = self.metrics.clone();
         let service = Arc::new(self);
-        let mut rest = espresso_api::rest::availability_service_rest_router(service.clone())
+        let mut rest = ops::routes()
+            .merge(espresso_api::rest::availability_service_rest_router(
+                service.clone(),
+            ))
             .merge(payload_route::router(service.clone()))
             .merge(espresso_api::rest::status_service_rest_router(
                 service.clone(),
@@ -138,10 +155,17 @@ impl ApiService {
             .add_service(NodeServiceServer::from_arc(service.clone()))
             .add_service(SubmitServiceServer::from_arc(service.clone()))
             .add_service(CatchupServiceServer::from_arc(catchup))
-            .add_service(ChainServer::from_arc(service));
+            .add_service(ChainServer::from_arc(service.clone()));
+        let sampled = async {
+            match &metrics {
+                Some(metrics) => metrics.sample(&service.reader).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            served = server::serve(listener, rest, grpc) => served,
+            served = server::serve(listener, rest, grpc, metrics.clone()) => served,
             never = follower.run() => match never {},
+            never = sampled => match never {},
         }
     }
 }

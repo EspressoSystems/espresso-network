@@ -1,11 +1,12 @@
 //! An API service: serves the v2 API from its deployment's store.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, anyhow};
-use api_service::{ApiService, Compat, Repair, Store, repair::GenesisState};
+use api_service::{ApiService, Compat, Repair, Store, ops, repair::GenesisState};
 use clap::Parser;
 use espresso_genesis::{Genesis, GenesisSource};
+use hotshot_metrics::{Metrics, prometheus::PrometheusMetrics};
 use store_api::RemoteStore;
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
@@ -44,6 +45,11 @@ struct Options {
     /// The URL other services reach this deployment's API services at, which repair never asks.
     #[arg(long, env = "ESPRESSO_API_SERVICE_PUBLIC_URL")]
     public_url: Option<Url>,
+
+    /// Where to serve the service's metrics, in the Prometheus text format at `/metrics`. None
+    /// are kept if unset.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_METRICS_ADDRESS")]
+    metrics_address: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -81,7 +87,19 @@ async fn main() -> anyhow::Result<()> {
         api = api.with_certs(repair.certs());
         compat = compat.with_certs(repair.certs());
     }
-    let api = api.with_compat(compat);
+    let mut api = api.with_compat(compat);
+    let registry = options
+        .metrics_address
+        .map(|_| PrometheusMetrics::default());
+    if let Some(registry) = &registry {
+        api = api.with_metrics(&*registry.subgroup("api".into()));
+    }
+    let metrics = async {
+        match options.metrics_address.zip(registry) {
+            Some((address, registry)) => ops::serve_metrics(address, registry).await,
+            None => std::future::pending().await,
+        }
+    };
     let repairing = async {
         match repair {
             None => std::future::pending().await,
@@ -94,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
             Err(err) => Err(err.context("serving the API")),
         },
         never = repairing => match never {},
+        served = metrics => Err(served.err().unwrap_or_else(|| anyhow!("the metrics server stopped"))),
     }
 }
 
