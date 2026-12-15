@@ -2793,7 +2793,7 @@ mod tests {
         st.insert(validator.account, validator);
 
         storage
-            .store_stake(EpochNumber::new(10), st.clone(), None, None)
+            .store_stake(EpochNumber::new(10), st.clone(), None, None, SchemeId::Bls)
             .await?;
 
         let (table, ..) = storage.load_stake(EpochNumber::new(10)).await?.unwrap();
@@ -2803,44 +2803,72 @@ mod tests {
         let mut st2 = IndexMap::new();
         st2.insert(val2.account, val2);
         storage
-            .store_stake(EpochNumber::new(11), st2.clone(), None, None)
+            .store_stake(EpochNumber::new(11), st2.clone(), None, None, SchemeId::Bls)
             .await?;
 
         let tables = storage.load_latest_stake(4).await?.unwrap();
         let mut iter = tables.iter();
         assert_eq!(
-            Some(&(EpochNumber::new(11), (st2.clone(), None), None)),
+            Some(&(
+                EpochNumber::new(11),
+                (st2.clone(), None),
+                None,
+                SchemeId::Bls
+            )),
             iter.next()
         );
-        assert_eq!(Some(&(EpochNumber::new(10), (st, None), None)), iter.next());
+        assert_eq!(
+            Some(&(EpochNumber::new(10), (st, None), None, SchemeId::Bls)),
+            iter.next()
+        );
         assert_eq!(None, iter.next());
 
         for i in 0..=20 {
             storage
-                .store_stake(EpochNumber::new(i), st2.clone(), None, None)
+                .store_stake(EpochNumber::new(i), st2.clone(), None, None, SchemeId::Bls)
                 .await?;
         }
 
         let tables = storage.load_latest_stake(5).await?.unwrap();
         let mut iter = tables.iter();
         assert_eq!(
-            Some(&(EpochNumber::new(20), (st2.clone(), None), None)),
+            Some(&(
+                EpochNumber::new(20),
+                (st2.clone(), None),
+                None,
+                SchemeId::Bls
+            )),
             iter.next()
         );
         assert_eq!(
-            Some(&(EpochNumber::new(19), (st2.clone(), None), None)),
+            Some(&(
+                EpochNumber::new(19),
+                (st2.clone(), None),
+                None,
+                SchemeId::Bls
+            )),
             iter.next()
         );
         assert_eq!(
-            Some(&(EpochNumber::new(18), (st2.clone(), None), None)),
+            Some(&(
+                EpochNumber::new(18),
+                (st2.clone(), None),
+                None,
+                SchemeId::Bls
+            )),
             iter.next()
         );
         assert_eq!(
-            Some(&(EpochNumber::new(17), (st2.clone(), None), None)),
+            Some(&(
+                EpochNumber::new(17),
+                (st2.clone(), None),
+                None,
+                SchemeId::Bls
+            )),
             iter.next()
         );
         assert_eq!(
-            Some(&(EpochNumber::new(16), (st2, None), None)),
+            Some(&(EpochNumber::new(16), (st2, None), None, SchemeId::Bls)),
             iter.next()
         );
         assert_eq!(None, iter.next());
@@ -2874,7 +2902,13 @@ mod tests {
             .await?;
         for epoch in [7, 3, 5] {
             storage
-                .store_stake(EpochNumber::new(epoch), stake.clone(), None, None)
+                .store_stake(
+                    EpochNumber::new(epoch),
+                    stake.clone(),
+                    None,
+                    None,
+                    SchemeId::Bls,
+                )
                 .await?;
         }
 
@@ -2899,16 +2933,22 @@ mod tests {
         let epoch = EpochNumber::new(4);
 
         storage
-            .store_stake(epoch, stake.clone(), None, None)
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::Bls)
             .await?;
         storage
-            .store_stake(epoch, stake.clone(), Some(reward), Some(hash))
+            .store_stake(
+                epoch,
+                stake.clone(),
+                Some(reward),
+                Some(hash),
+                SchemeId::Bls,
+            )
             .await?;
         let loaded = storage.load_stake(epoch).await?.unwrap();
         assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
 
         storage
-            .store_stake(epoch, stake.clone(), None, None)
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::Bls)
             .await?;
         let loaded = storage.load_stake(epoch).await?.unwrap();
         assert_eq!((loaded.1, loaded.2), (Some(reward), Some(hash)));
@@ -2916,7 +2956,13 @@ mod tests {
         let new_reward = RewardAmount::from(9u64);
         let new_hash = Commitment::from_raw([9; 32]);
         storage
-            .store_stake(epoch, stake.clone(), Some(new_reward), Some(new_hash))
+            .store_stake(
+                epoch,
+                stake.clone(),
+                Some(new_reward),
+                Some(new_hash),
+                SchemeId::Bls,
+            )
             .await?;
         let loaded = storage.load_stake(epoch).await?.unwrap();
         assert_eq!((loaded.1, loaded.2), (Some(new_reward), Some(new_hash)));
@@ -2941,16 +2987,163 @@ mod tests {
         let reward = Some(RewardAmount(U256::from(54_321)));
         let hash = Some(espresso_types::StakeTableState::default().commit());
         storage
-            .store_stake(EpochNumber::new(4), stake.clone(), reward, hash)
+            .store_stake(
+                EpochNumber::new(4),
+                stake.clone(),
+                reward,
+                hash,
+                SchemeId::Bls,
+            )
             .await?;
 
         let loaded = storage.load_stake(EpochNumber::new(4)).await?.unwrap();
         assert!(loaded.0.values().all(|v| v.slh_dsa_key.is_some()));
-        assert_eq!(loaded, (stake.clone(), reward, hash));
+        assert_eq!(loaded, (stake.clone(), reward, hash, SchemeId::Bls));
 
         let latest = storage.load_latest_stake(10).await?.unwrap();
-        assert_eq!(latest, vec![(EpochNumber::new(4), (stake, reward), hash)]);
+        assert_eq!(
+            latest,
+            vec![(EpochNumber::new(4), (stake, reward), hash, SchemeId::Bls)]
+        );
         Ok(())
+    }
+
+    /// A stake table keeps the scheme of the keys that name its validators.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_scheme<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = Some(RewardAmount::from(11u64));
+        let hash = Some(Commitment::from_raw([11; 32]));
+        let bls_epoch = EpochNumber::new(4);
+        let slh_dsa_epoch = EpochNumber::new(5);
+        storage
+            .store_stake(bls_epoch, stake.clone(), reward, hash, SchemeId::Bls)
+            .await?;
+        storage
+            .store_stake(slh_dsa_epoch, stake.clone(), reward, hash, SchemeId::SlhDsa)
+            .await?;
+
+        assert_eq!(
+            storage.load_stake(slh_dsa_epoch).await?,
+            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+        );
+        assert_eq!(
+            storage.load_stake(bls_epoch).await?,
+            Some((stake.clone(), reward, hash, SchemeId::Bls))
+        );
+
+        let latest = storage.load_latest_stake(10).await?.unwrap();
+        assert_eq!(
+            latest,
+            vec![
+                (
+                    slh_dsa_epoch,
+                    (stake.clone(), reward),
+                    hash,
+                    SchemeId::SlhDsa
+                ),
+                (bls_epoch, (stake, reward), hash, SchemeId::Bls),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A write without a block reward or stake table hash keeps the stored ones, and stores the
+    /// scheme it is given.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_without_reward_and_hash_stores_scheme<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = RewardAmount::from(12u64);
+        let hash = Commitment::from_raw([12; 32]);
+        let epoch = EpochNumber::new(6);
+        storage
+            .store_stake(
+                epoch,
+                stake.clone(),
+                Some(reward),
+                Some(hash),
+                SchemeId::Bls,
+            )
+            .await?;
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::SlhDsa)
+            .await?;
+        assert_eq!(
+            storage.load_stake(epoch).await?,
+            Some((stake.clone(), Some(reward), Some(hash), SchemeId::SlhDsa))
+        );
+        assert_eq!(
+            storage.load_latest_stake(10).await?.unwrap(),
+            vec![(
+                epoch,
+                (stake.clone(), Some(reward)),
+                Some(hash),
+                SchemeId::SlhDsa
+            )]
+        );
+
+        storage
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::Bls)
+            .await?;
+        assert_eq!(
+            storage.load_stake(epoch).await?,
+            Some((stake, Some(reward), Some(hash), SchemeId::Bls))
+        );
+        Ok(())
+    }
+
+    /// A validator with an SLH-DSA key and no BLS key is stored and loaded like any other.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_validator_without_bls_key<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let [both_keys, other] = validators_with_both_keys();
+        let without_bls_key = RegisteredValidator {
+            stake_table_key: None,
+            ..other
+        };
+        let stake = authenticated_map([without_bls_key.clone(), both_keys]);
+        assert_eq!(stake[&without_bls_key.account].stake_table_key, None);
+        let reward = Some(RewardAmount::from(13u64));
+        let hash = Some(Commitment::from_raw([13; 32]));
+        let epoch = EpochNumber::new(7);
+        storage
+            .store_stake(epoch, stake.clone(), reward, hash, SchemeId::SlhDsa)
+            .await?;
+
+        assert_eq!(
+            storage.load_stake(epoch).await?,
+            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+        );
+        assert_eq!(
+            storage.load_latest_stake(10).await?.unwrap(),
+            vec![(epoch, (stake, reward), hash, SchemeId::SlhDsa)]
+        );
+        Ok(())
+    }
+
+    /// The validators of [`slh_dsa_test_validators`], each with an SLH-DSA key beside its BLS key.
+    pub fn validators_with_both_keys() -> [RegisteredValidator<BLSPubKey>; 2] {
+        slh_dsa_test_validators().map(|v| RegisteredValidator {
+            slh_dsa_key: Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+                [v.account[0].wrapping_add(50); 32],
+            )),
+            ..v
+        })
     }
 
     /// `RegisteredValidator<BLSPubKey>` as stored before the SLH-DSA key: the same fields in the same
@@ -3081,7 +3274,7 @@ mod tests {
         // A stake table alone, likewise.
         let epoch2 = EpochNumber::new(2);
         storage
-            .store_stake(epoch2, stake.clone(), None, None)
+            .store_stake(epoch2, stake.clone(), None, None, SchemeId::Bls)
             .await?;
         assert!(storage.load_stake(epoch2).await?.is_some());
         assert!(storage.load_drb_result(epoch2).await?.is_none());
@@ -3091,7 +3284,7 @@ mod tests {
         // value and none has clobbered the others.
         storage.store_epoch_root(epoch, header.clone()).await?;
         storage
-            .store_stake(epoch, stake.clone(), None, None)
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::Bls)
             .await?;
         let (table, ..) = storage.load_stake(epoch).await?.unwrap();
         assert_eq!(stake, table);
