@@ -10983,7 +10983,6 @@ mod test {
         let unknown_payload = tagged_base64::TaggedBase64::new("AvidMCommit", &[0; 32]).unwrap();
         for path in [
             format!("v2/catchup/fee-balances?height={catchup_height}"),
-            format!("v2/catchup/payload?commitment={unknown_payload}"),
             format!("v2/catchup/has-payload?commitment={unknown_payload}"),
         ] {
             let err = client

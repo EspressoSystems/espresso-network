@@ -2656,16 +2656,6 @@ where
     }
 
     /// Served by API services from their store, never by a node.
-    async fn get_catchup_payload(
-        &self,
-        _request: tonic::Request<proto::GetCatchupPayloadRequest>,
-    ) -> Result<tonic::Response<proto::CatchupPayloadResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "a node does not serve payloads for catchup",
-        ))
-    }
-
-    /// Served by API services from their store, never by a node.
     async fn has_catchup_payload(
         &self,
         _request: tonic::Request<proto::HasCatchupPayloadRequest>,

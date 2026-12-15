@@ -3925,6 +3925,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "async-lock",
  "async-trait",
+ "axum",
  "bincode",
  "bytes",
  "committable",
