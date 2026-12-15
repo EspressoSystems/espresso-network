@@ -156,12 +156,12 @@ impl<T: NodeType> UpgradeProtocol<T> {
             warn!(%view, ?data, "upgrade proposal data differs from the expected data");
             return None;
         }
-        let sign = if data.crosses_signing_version() {
-            UpgradeVote2::<T>::create_dual_signed_vote
-        } else {
-            UpgradeVote2::<T>::create_signed_vote
-        };
-        let vote = match sign(data.clone(), view, &self.signer, &self.upgrade_lock) {
+        let vote = match UpgradeVote2::create_upgrade_vote(
+            data.clone(),
+            view,
+            &self.signer,
+            &self.upgrade_lock,
+        ) {
             Ok(vote) => vote,
             Err(err) => {
                 warn!(%view, %err, "failed to sign upgrade vote");
