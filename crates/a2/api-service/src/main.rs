@@ -46,6 +46,12 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_PUBLIC_URL")]
     public_url: Option<Url>,
 
+    /// Serves what main's nodes ask of a peer too: the v1 catchup paths and the whole network
+    /// config. For a network where some nodes still run main's node. The v1 paths the relay server
+    /// and the prover read are served without it.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_COMPAT")]
+    compat: bool,
+
     /// Where to serve the service's metrics, in the Prometheus text format at `/metrics`. None
     /// are kept if unset.
     #[arg(long, env = "ESPRESSO_API_SERVICE_METRICS_ADDRESS")]
@@ -88,6 +94,9 @@ async fn main() -> anyhow::Result<()> {
         compat = compat.with_certs(repair.certs());
     }
     let mut api = api.with_compat(compat);
+    if options.compat {
+        api = api.with_main_nodes();
+    }
     let registry = options
         .metrics_address
         .map(|_| PrometheusMetrics::default());

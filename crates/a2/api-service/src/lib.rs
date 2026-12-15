@@ -9,9 +9,11 @@
 //!
 //! Besides the v2 services of `espresso-api`, it serves the chain service of `chain-api` over gRPC,
 //! which other API services fill the gaps of their stores from, and, if given a [`Compat`], the v1
-//! paths the state relay server and the light client prover read. A [`Repair`] fills the gaps of
-//! its own store from them, and with [`Certs`] a read of a certificate the store lacks asks them
-//! for it.
+//! paths the state relay server and the light client prover read. In a network where some nodes
+//! still run main's node, it can also serve what those nodes ask of a peer: the v1 catchup paths,
+//! for state, and the whole network config, to start from. A
+//! [`Repair`] fills the gaps of its own store from them, and with [`Certs`] a read of a
+//! certificate the store lacks asks them for it.
 
 use std::sync::Arc;
 
@@ -65,6 +67,9 @@ pub struct ApiService {
     /// The v1 paths, if served.
     compat: Option<Arc<Compat>>,
 
+    /// Whether what main's nodes ask of a peer is served.
+    main_nodes: bool,
+
     /// The certificates the store lacks, from peers, if the API asks them.
     certs: Option<Arc<Certs>>,
 
@@ -86,6 +91,7 @@ impl ApiService {
             epoch_height,
             consensus: submit::client(consensus)?,
             compat: None,
+            main_nodes: false,
             certs: None,
             bootstrap: Vec::new(),
             metrics: None,
@@ -116,10 +122,20 @@ impl ApiService {
         self
     }
 
+    /// Also serves what main's nodes ask of a peer, for a network where some still run main's node.
+    ///
+    /// These are the v1 catchup paths, which they ask for state when they list this service among
+    /// their state peers, and the whole network config at the v1 hotshot config path of
+    /// [`Compat`], which they start from when they list it among their config peers.
+    pub fn with_main_nodes(mut self) -> Self {
+        self.main_nodes = true;
+        self
+    }
+
     /// Serves the API on `listener`, and follows the store, until serving fails.
     pub async fn serve(mut self, listener: TcpListener) -> anyhow::Result<()> {
         let follower = self.follower.take().expect("an API service is served once");
-        let compat = self.compat.clone();
+        let (compat, main_nodes) = (self.compat.clone(), self.main_nodes);
         let catchup = Arc::new(Catchup::new(
             self.reader.store().clone(),
             self.certs.clone(),
@@ -145,9 +161,10 @@ impl ApiService {
                 catchup.clone(),
             ));
         if let Some(compat) = compat {
-            rest = rest
-                .merge(compat.router())
-                .merge(espresso_api::router_catchup_v1(catchup.clone()));
+            rest = rest.merge(compat.router(main_nodes));
+        }
+        if main_nodes {
+            rest = rest.merge(espresso_api::router_catchup_v1(catchup.clone()));
         }
         let mut grpc = tonic::service::Routes::builder();
         grpc.add_service(AvailabilityServiceServer::from_arc(service.clone()))
