@@ -1,0 +1,37 @@
+[package]
+name        = "validator-node"
+description = "A whole a2 validator in one process: consensus, its store and its API"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+anyhow             = { workspace = true }
+api-service        = { path = "../api-service" }
+bytesize           = { workspace = true }
+clap               = { workspace = true }
+consensus-node     = { path = "../consensus-node" }
+espresso-genesis   = { workspace = true }
+espresso-keyset    = { workspace = true }
+espresso-types     = { workspace = true }
+futures            = { workspace = true }
+hotshot-metrics    = { workspace = true, features = ["prometheus"] }
+hotshot-types      = { workspace = true }
+humantime          = { workspace = true }
+membership         = { workspace = true, features = ["postgres", "sqlite"] }
+sqlx               = { workspace = true }
+store-service      = { workspace = true, features = ["postgres", "sqlite"] }
+tokio              = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+url                = { workspace = true }
+
+[dev-dependencies]
+bytes           = { workspace = true }
+consensus-store = { workspace = true, features = ["testing"] }
+object_store    = { workspace = true }
+store-api       = { workspace = true }
+vid             = { workspace = true }
+
+[lints]
+workspace = true

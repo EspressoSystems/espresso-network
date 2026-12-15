@@ -43,6 +43,7 @@ where
     saving_again_fills_what_a_stopped_write_left(store(fresh().await)).await;
     a_payload_that_cannot_be_indexed_is_marked(store(fresh().await)).await;
     uploads_staged_payloads_also_after_a_restart(store(fresh().await)).await;
+    serves_recent_payloads_from_memory(store(fresh().await)).await;
     prunes_only_payloads_no_block_has(store(fresh().await)).await;
 }
 
@@ -53,6 +54,7 @@ fn store(records: impl Records) -> PayloadStore {
         objects: Objects::new(Arc::new(InMemory::new()), "payloads", None).unwrap(),
         records: Arc::new(records),
         staging: None,
+        recent: None,
     }
 }
 
@@ -292,6 +294,45 @@ async fn hold(
     let size = payload.len() as u64;
     let held = store.hold(commitment, ns_table, size, futures::stream::iter(chunks));
     held.await.unwrap();
+}
+
+/// A store that keeps recent payloads serves one from the buffers it was written from once it is
+/// durable, before it is uploaded and rather than its URL, whole or in part. One larger than the
+/// cache is served only once uploaded.
+async fn serves_recent_payloads_from_memory(store: PayloadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://objects.example/".parse().unwrap();
+    let objects = Objects::new(Arc::new(InMemory::new()), "payloads", Some(url)).unwrap();
+    let limit = 2 * store_api::wire::CHUNK_SIZE as u64;
+    let store = PayloadStore { objects, ..store }.with_recent_payloads(limit);
+    // Not run: the payloads stay staged.
+    let (store, _uploader) = store.staged(dir.path().into()).await.unwrap();
+    let ns_table = empty_ns_table();
+
+    let (kept, large) = (commitment(5), commitment(6));
+    let payload = Bytes::from(vec![7; store_api::wire::CHUNK_SIZE + 10]);
+    let size = payload.len() as u64;
+    let chunks = futures::stream::iter([Ok(payload.clone())]);
+    store.hold(&kept, &ns_table, size, chunks).await.unwrap();
+    assert!(!store.status(&kept).await.unwrap().stored);
+    assert_eq!(read(&store, &kept, None).await, payload);
+    let Some(PayloadSource::Chunks(part)) = store.read(&kept, Some(5..8)).await.unwrap() else {
+        panic!("the kept payload is served from memory");
+    };
+    let part: Vec<Bytes> = part.try_collect().await.unwrap();
+    assert_eq!(part, [payload.slice(5..8)]);
+    assert_eq!(
+        part[0].as_ptr(),
+        payload[5..].as_ptr(),
+        "the written buffer"
+    );
+    assert_eq!(read(&store, &kept, Some(3..3)).await, Bytes::new());
+
+    let payload = Bytes::from(vec![8; limit as usize + 1]);
+    let size = payload.len() as u64;
+    let chunks = futures::stream::iter([Ok(payload)]);
+    store.hold(&large, &ns_table, size, chunks).await.unwrap();
+    assert!(store.read(&large, None).await.unwrap().is_none());
 }
 
 /// Saves `item` as [`LocalStore`](crate::LocalStore) does.

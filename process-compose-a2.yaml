@@ -4,8 +4,9 @@ version: "3"
 # scripts/cleanup-process-compose.
 
 # A local a2 network: five validators, each a deployment of a consensus node, a store service and
-# an API service over its own database. The deployment of node 4 starts once the chain is a few
-# epochs old, with an empty store, and catches up from the others.
+# an API service over its own database, but node 3, which runs its deployment as one
+# validator-node process over a SQLite store. The deployment of node 4 starts once the chain is a
+# few epochs old, with an empty store, and catches up from the others.
 #
 # Run with `just demo-a2`. `just test-demo-a2` runs it until `scripts/check-a2-demo` finds that
 # node 4's API service serves what node 0's does.
@@ -90,7 +91,7 @@ processes:
 
   a2-databases:
     command: >-
-      for i in 0 1 2 3 4; do
+      for i in 0 1 2 4; do
       psql -h localhost -p 25300 -U root -d espresso -c "CREATE DATABASE store$i" || exit 1;
       done
     namespace: setup
@@ -288,53 +289,27 @@ processes:
         condition: process_started
     availability: *run-forever
 
-  consensus-node-3:
-    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-3 && consensus-node
-    log_location: logs/a2-consensus-3.log
+  # Node 3 runs its deployment as one validator-node process, over a SQLite store, writing each
+  # payload once, straight to its file object store.
+  validator-node-3:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads && validator-node
+    log_location: logs/a2-validator-3.log
     environment:
-      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
-      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
-      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-3/consensus.redb
-      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_3}
-      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25003
-      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25203/
-      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_VALIDATOR_NODE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_VALIDATOR_NODE_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_VALIDATOR_NODE_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-3/consensus.redb
+      - ESPRESSO_VALIDATOR_NODE_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_3}
+      - ESPRESSO_VALIDATOR_NODE_CONSENSUS_API_ADDRESS=127.0.0.1:25003
+      - ESPRESSO_VALIDATOR_NODE_PUBLIC_API_URL=http://localhost:25203
+      - ESPRESSO_VALIDATOR_NODE_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_VALIDATOR_NODE_DATABASE=sqlite://${ESPRESSO_BASE_STORAGE_PATH}/a2-3/store.db
+      - ESPRESSO_VALIDATOR_NODE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads
+      - ESPRESSO_VALIDATOR_NODE_UPLOAD_BEFORE_ACK=true
+      - ESPRESSO_VALIDATOR_NODE_API_PORT=25203
+      - ESPRESSO_VALIDATOR_NODE_BOOTSTRAP=http://localhost:25200,http://localhost:25201,http://localhost:25202,http://localhost:25204
       - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_3}
       - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_3}
       - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_3}
-    depends_on:
-      a2-databases:
-        condition: process_completed
-      wait-for-l1-finalized:
-        condition: process_completed
-    availability: *run-forever
-
-  store-service-3:
-    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-3/staged && store-service
-    log_location: logs/a2-store-3.log
-    environment:
-      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25103
-      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store3
-      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads
-      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-3/staged
-      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25003
-    depends_on:
-      a2-databases:
-        condition: process_completed
-      wait-for-l1-finalized:
-        condition: process_completed
-    availability: *run-forever
-
-  api-service-3:
-    command: api-service
-    log_location: logs/a2-api-3.log
-    environment:
-      - ESPRESSO_API_SERVICE_PORT=25203
-      - ESPRESSO_API_SERVICE_STORE=http://localhost:25103
-      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25003
-      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
-      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25200,http://localhost:25201,http://localhost:25202,http://localhost:25204
-      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25203
     readiness_probe:
       http_get:
         scheme: http
@@ -344,8 +319,8 @@ processes:
       period_seconds: 1
       failure_threshold: 100
     depends_on:
-      store-service-3:
-        condition: process_started
+      wait-for-l1-finalized:
+        condition: process_completed
     availability: *run-forever
 
   consensus-node-4:
