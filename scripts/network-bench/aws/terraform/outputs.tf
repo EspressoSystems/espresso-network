@@ -28,10 +28,10 @@ output "rds" {
 }
 
 output "payload_bucket" {
-  description = "The payload bucket of an `--a2` fleet and the VPC endpoint it is read through; null without one."
-  value = local.a2 ? {
-    name         = aws_s3_bucket.payloads[0].id
+  description = "The payload bucket, which an `--a2` fleet keeps payloads in, and the VPC endpoint it is read through."
+  value = {
+    name         = aws_s3_bucket.payloads.id
     region       = var.region
-    vpc_endpoint = local.s3_endpoint
-  } : null
+    vpc_endpoint = aws_vpc_endpoint.s3.id
+  }
 }

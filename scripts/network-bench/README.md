@@ -190,8 +190,10 @@ just bench aws run --fleet --query-db volume --node-env ESPRESSO_QUERY_PAYLOAD_D
   preparation and runs on any fleet; it requires `--node-env ESPRESSO_QUERY_PAYLOAD_DIR=...` so payloads stay out of the
   tmpfs.
 - A fleet with `rds` refuses `--pg-iops` and `--pg-mbps` values other than the defaults.
-- `rds` needs IAM rights `iam:CreateRole`, `iam:PutRolePolicy`, `iam:PassRole`, `scheduler:CreateSchedule`. Without them
-  apply fails, the fleet is destroyed, exit 3.
+- Every fleet needs IAM rights `iam:CreateRole`, `iam:PutRolePolicy`, `iam:CreateInstanceProfile`,
+  `iam:AddRoleToInstanceProfile`, `iam:PassRole`, the S3 rights to create a bucket with a policy and a lifecycle rule,
+  and `ec2:CreateVpcEndpoint`; `rds` also `scheduler:CreateSchedule`. Without them apply fails, the fleet is destroyed,
+  exit 3.
 - The query node mounts `/data/pg/payload` as `/payload`. `ESPRESSO_QUERY_PAYLOAD_DIR=/payload` (experimental image
   feature, off by default) puts payload and VID share files there: on the `volume` store in `volume` mode, on node0's
   root disk otherwise. Size collected as `du-payload.txt`.
@@ -985,12 +987,12 @@ real-world RTT. Without it, nodes see about 0.1 ms (one AZ).
 - `destroy --orphans` covers fleets past expiry, in a terminal phase, or of this owner without `fleet.json`. It never
   touches a live fleet with state.
 - Sweep order: delete schedule group, instances, rds instance (waits), its subnet and parameter groups, volumes,
-  security group, key pair, scheduler IAM role (path `/espresso-bench/`).
-- The IAM role is not in the tag API. `status --all` lists roles by path and shows a role whose fleet has no other
+  security group, key pair, IAM roles and instance profile (path `/espresso-bench/`).
+- IAM roles are not in the tag API. `status --all` lists roles by path and shows the roles of a fleet that has no other
   resource as `role without resources`. Without `iam:ListRoles` roles are not listed (warning).
 - A fleet whose `fleet.json` was renamed or deleted is `no local state` for its owner. `destroy --orphans` sweeps it.
 - `prune` deletes a fleet dir, results included, only when: older than `DAYS` (>= 1), phase `planned`, `done` or
-  `swept`, no `fleet.lock`, and AWS lists no resource or scheduler role tagged with its name. It needs AWS credentials.
+  `swept`, no `fleet.lock`, and AWS lists no resource or role of its name. It needs AWS credentials.
   Other old dirs are kept and listed with the reason. The prompt states the dir and run count. `INDEX.md` keeps the
   rows.
 
@@ -1070,10 +1072,11 @@ just bench aws run --a2 --tag bench-x --steps 20,40,80 --max-usd 30
   and `api-service` images CI pushes for `--tag`, and Postgres in a container on the root volume. CI builds them for
   `main`, `release-*` and `bench-*` branches; to measure a change, push it as a `bench-*` branch and pass its name.
 - Payloads live in an S3 bucket per fleet, one prefix per node, written with the hosts' instance profile. API instances
-  fetch large payloads by URL through the default VPC's S3 gateway endpoint, which the bucket policy allows reads
-  through. A default VPC that has such an endpoint keeps it; otherwise the fleet creates one, so only one `--a2` fleet
-  runs per region at a time. Objects expire after a
-  day; `down`, `destroy` and the orphan sweep empty and delete the bucket.
+  fetch large payloads by URL through the fleet's S3 gateway endpoint, which the bucket policy allows reads through.
+  Every fleet creates the bucket, the endpoint and the instance profile (`terraform/payloads.tf`); one without `--a2`
+  leaves the bucket empty. A route table takes one S3 endpoint, so preflight refuses a default VPC that has one already,
+  and one fleet runs per region at a time; `plan` is refused while one is up. Objects expire after a day; `down`,
+  `destroy` and the orphan sweep empty and delete the bucket.
 - ctl runs anvil and `deploy` from the `--tag` images, and `stake-for-demo` with `--epoch-height`. There is no
   orchestrator: the genesis file lists the demo nodes of `data/genesis/demo-ff.toml` at the nodes' addresses, and the
   nodes run with the demo keys of `.env`. So at most 5 nodes.

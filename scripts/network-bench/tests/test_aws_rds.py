@@ -701,11 +701,12 @@ def test_another_fleets_role_is_left_alone():
     assert ("iam", "delete-role") not in aws_verbs(runner)
 
 
-def test_a_fleet_without_rds_touches_no_iam():
+def test_the_sweep_of_a_fleet_without_rds_deletes_its_hosts_role():
     mappings = [mapping(arn("ec2", "security-group/sg-1"), "fleet1", None, None)]
-    runner = rds_tag_runner(mappings, [])
+    runner = rds_tag_runner(mappings, [], roles=[f"{ROLE_ARN}{awsb.HOST_ROLE_SUFFIX}"])
     awsb.sweep(FakeSystem(run=runner), awsb.REGION, "fleet1")
-    assert not any(service == "iam" for service, _ in aws_verbs(runner))
+    assert ("iam", "delete-role") in aws_verbs(runner)
+    assert runner.ran("delete-role", "espresso-bench-fleet1.host")
 
 
 def test_no_iam_permission_lists_no_roles():
