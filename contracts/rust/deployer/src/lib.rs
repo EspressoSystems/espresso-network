@@ -17,9 +17,10 @@ use alloy::{
         ledger::LedgerSigner,
         local::{MnemonicBuilder, PrivateKeySigner, coins_bip39::English},
     },
+    sol_types::SolCall,
     transports::http::reqwest::Url,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, ValueEnum, builder::OsStr};
 use derive_more::Display;
 use espresso_types::{v0_1::L1Client, v0_3::Fetcher};
@@ -1384,138 +1385,176 @@ pub async fn upgrade_stake_table_v2(
     Ok(receipt)
 }
 
-/// Upgrade the stake table proxy from V2 to V3.
-///
-/// V3 adds x25519 key and p2p address registration. No data migration needed.
-pub async fn upgrade_stake_table_v3(
+/// A stake table upgrade. Every version takes the same steps, with the values of this type:
+/// V4 is V3 with each of them one version higher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StakeTableUpgrade {
+    /// V2 -> V3: the x25519 key and the p2p address.
+    V3,
+    /// V3 -> V4: the SLH-DSA consensus key. After it, new validators and consensus key updates
+    /// appear only as V4 events, so upgrade a live chain only after its nodes and staking-cli
+    /// read them.
+    V4,
+}
+
+impl StakeTableUpgrade {
+    /// The major version of the proxy after the upgrade.
+    pub fn target_major(self) -> u8 {
+        match self {
+            Self::V3 => 3,
+            Self::V4 => 4,
+        }
+    }
+
+    /// The lowest major version the proxy may have before the upgrade:
+    /// V1 -> V2 -> V3 -> V4 is the only supported path.
+    pub fn min_previous_major(self) -> u8 {
+        match self {
+            Self::V3 => 2,
+            Self::V4 => 3,
+        }
+    }
+
+    /// The implementation the proxy points to after the upgrade.
+    pub fn implementation(self) -> Contract {
+        match self {
+            Self::V3 => Contract::StakeTableV3,
+            Self::V4 => Contract::StakeTableV4,
+        }
+    }
+
+    /// The name of the implementation contract.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::V3 => "StakeTableV3",
+            Self::V4 => "StakeTableV4",
+        }
+    }
+
+    /// The deployed bytecode of the implementation.
+    pub fn deployed_bytecode(self) -> &'static [u8] {
+        match self {
+            Self::V3 => &StakeTableV3::DEPLOYED_BYTECODE,
+            Self::V4 => &StakeTableV4::DEPLOYED_BYTECODE,
+        }
+    }
+
+    /// The reinitializer call, `initializeV3()` or `initializeV4()`.
+    pub fn initialize_calldata(self) -> Bytes {
+        match self {
+            Self::V3 => StakeTableV3::initializeV3Call {}.abi_encode().into(),
+            Self::V4 => StakeTableV4::initializeV4Call {}.abi_encode().into(),
+        }
+    }
+
+    /// The selector of the reinitializer.
+    pub fn initialize_selector(self) -> [u8; 4] {
+        match self {
+            Self::V3 => StakeTableV3::initializeV3Call::SELECTOR,
+            Self::V4 => StakeTableV4::initializeV4Call::SELECTOR,
+        }
+    }
+
+    /// The contract kind of a proposal and of `verify-proposal`.
+    pub fn proposal_kind(self) -> &'static str {
+        match self {
+            Self::V3 => "stake-table-v3",
+            Self::V4 => "stake-table-v4",
+        }
+    }
+
+    /// Deploy the implementation, unless `contracts` already records one.
+    pub(crate) async fn deploy_implementation(
+        self,
+        provider: impl Provider,
+        contracts: &mut Contracts,
+    ) -> Result<Address> {
+        let tx = match self {
+            Self::V3 => StakeTableV3::deploy_builder(&provider),
+            Self::V4 => StakeTableV4::deploy_builder(&provider),
+        };
+        contracts.deploy(self.implementation(), tx).await
+    }
+
+    /// Fail unless the proxy is at `min_previous_major` or later.
+    pub(crate) async fn check_previous_major(
+        self,
+        provider: impl Provider,
+        proxy_addr: Address,
+    ) -> Result<()> {
+        let found = StakeTableV3::new(proxy_addr, &provider)
+            .getVersion()
+            .call()
+            .await?
+            .majorVersion;
+        let (min, target) = (self.min_previous_major(), self.target_major());
+        ensure!(
+            found >= min,
+            "StakeTableProxy must be at major version >= {min} to upgrade to V{target}, found \
+             {found}"
+        );
+        Ok(())
+    }
+
+    /// The reinitializer call, or no call when the proxy already ran it, so that a second run
+    /// of the upgrade does not revert with "already initialized".
+    pub(crate) async fn init_data(
+        self,
+        provider: impl Provider,
+        proxy_addr: Address,
+    ) -> Result<Bytes> {
+        let target = self.target_major();
+        if already_initialized(&provider, proxy_addr, target).await? {
+            tracing::info!(
+                "StakeTableProxy already initialized at V{target}, skipping its initializer"
+            );
+            return Ok(Bytes::new());
+        }
+        Ok(self.initialize_calldata())
+    }
+}
+/// Upgrade the stake table proxy to `upgrade`, as its owner (the deployer). No data migration
+/// is needed.
+pub async fn upgrade_stake_table(
     provider: impl Provider,
     contracts: &mut Contracts,
+    upgrade: StakeTableUpgrade,
 ) -> Result<TransactionReceipt> {
-    tracing::info!("Upgrading StakeTableProxy to StakeTableV3");
+    let target = upgrade.target_major();
+    tracing::info!("Upgrading StakeTableProxy to {}", upgrade.name());
     let Some(proxy_addr) = contracts.address(Contract::StakeTableProxy) else {
         anyhow::bail!("StakeTableProxy not found, can't upgrade")
     };
+
+    upgrade.check_previous_major(&provider, proxy_addr).await?;
+    let impl_addr = upgrade.deploy_implementation(&provider, contracts).await?;
+    let init_data = upgrade.init_data(&provider, proxy_addr).await?;
 
     let proxy = StakeTableV3::new(proxy_addr, &provider);
-
-    // V3 requires V2 as a prerequisite. V1 -> V2 -> V3 is the only supported path.
-    let version = proxy.getVersion().call().await?;
-    if version.majorVersion < 2 {
-        anyhow::bail!(
-            "StakeTableProxy must be at major version >= 2 to upgrade to V3, found {}",
-            version.majorVersion
-        );
-    }
-
-    let v3_addr = contracts
-        .deploy(
-            Contract::StakeTableV3,
-            StakeTableV3::deploy_builder(&provider),
-        )
-        .await?;
-
-    // If already initialized at V3, skip initializeV3() to avoid the "already
-    // initialized" revert. Mirrors upgrade_light_client_v3 behavior.
-    let init_data = if already_initialized(&provider, proxy_addr, 3).await? {
-        tracing::info!("StakeTableProxy already initialized at V3, skipping initializeV3()");
-        vec![].into()
-    } else {
-        StakeTableV3::new(Address::ZERO, &provider)
-            .initializeV3()
-            .calldata()
-            .to_owned()
-    };
-
     let receipt = proxy
-        .upgradeToAndCall(v3_addr, init_data)
+        .upgradeToAndCall(impl_addr, init_data)
         .send()
         .await?
         .get_receipt()
         .await?;
+    ensure!(
+        receipt.inner.is_success(),
+        "StakeTable V{target} upgrade failed: {receipt:?}"
+    );
 
-    if receipt.inner.is_success() {
-        let version_is_v3 = retry_until_true("StakeTableProxy V3 version check", || async {
-            Ok(proxy.getVersion().call().await?.majorVersion == 3)
-        })
-        .await?;
-        if !version_is_v3 {
-            anyhow::bail!("StakeTableProxy version check failed after retries: expected V3");
-        }
-        tracing::info!(%v3_addr, "StakeTable successfully upgraded to V3");
-    } else {
-        anyhow::bail!("StakeTable V3 upgrade failed: {:?}", receipt);
-    }
-
-    Ok(receipt)
-}
-
-/// Upgrade the stake table proxy from V3 to V4.
-///
-/// V4 adds the SLH-DSA consensus key. No data migration needed. After the upgrade, new
-/// validators and consensus key updates appear only as V4 events, so upgrade a live chain only
-/// after its nodes and staking-cli read them.
-pub async fn upgrade_stake_table_v4(
-    provider: impl Provider,
-    contracts: &mut Contracts,
-) -> Result<TransactionReceipt> {
-    tracing::info!("Upgrading StakeTableProxy to StakeTableV4");
-    let Some(proxy_addr) = contracts.address(Contract::StakeTableProxy) else {
-        anyhow::bail!("StakeTableProxy not found, can't upgrade")
-    };
-
-    let proxy = StakeTableV4::new(proxy_addr, &provider);
-
-    // V4 requires V3 as a prerequisite. V1 -> V2 -> V3 -> V4 is the only supported path.
-    let version = proxy.getVersion().call().await?;
-    if version.majorVersion < 3 {
-        anyhow::bail!(
-            "StakeTableProxy must be at major version >= 3 to upgrade to V4, found {}",
-            version.majorVersion
-        );
-    }
-
-    let v4_addr = contracts
-        .deploy(
-            Contract::StakeTableV4,
-            StakeTableV4::deploy_builder(&provider),
-        )
-        .await?;
-
-    // If already initialized at V4, skip initializeV4() to avoid the "already
-    // initialized" revert. Mirrors upgrade_stake_table_v3 behavior.
-    let init_data = if already_initialized(&provider, proxy_addr, 4).await? {
-        tracing::info!("StakeTableProxy already initialized at V4, skipping initializeV4()");
-        vec![].into()
-    } else {
-        StakeTableV4::new(Address::ZERO, &provider)
-            .initializeV4()
-            .calldata()
-            .to_owned()
-    };
-
-    let receipt = proxy
-        .upgradeToAndCall(v4_addr, init_data)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-
-    if receipt.inner.is_success() {
-        let version_is_v4 = retry_until_true("StakeTableProxy V4 version check", || async {
-            Ok(proxy.getVersion().call().await?.majorVersion == 4)
-        })
-        .await?;
-        if !version_is_v4 {
-            anyhow::bail!("StakeTableProxy version check failed after retries: expected V4");
-        }
-        tracing::info!(%v4_addr, "StakeTable successfully upgraded to V4");
-    } else {
-        anyhow::bail!("StakeTable V4 upgrade failed: {:?}", receipt);
-    }
+    let upgraded = retry_until_true(
+        &format!("StakeTableProxy V{target} version check"),
+        || async { Ok(proxy.getVersion().call().await?.majorVersion == target) },
+    )
+    .await?;
+    ensure!(
+        upgraded,
+        "StakeTableProxy version check failed after retries: expected V{target}"
+    );
+    tracing::info!(%impl_addr, "StakeTable successfully upgraded to V{target}");
 
     Ok(receipt)
 }
-
 /// Upgrade the fee contract from V1.x.x to V1.0.1
 /// This is for fee contracts owned by an EOA
 pub async fn upgrade_fee_v1(

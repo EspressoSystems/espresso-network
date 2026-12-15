@@ -236,24 +236,8 @@ async fn resolve_toml_phases(
 /// Create the proposal directory, write `schedule.json`, `execute.json`, and `proposal.toml`.
 ///
 /// Fails if the Safe set is ambiguous or any nonce query fails; no partial output.
-pub async fn write_stake_table_v3_proposal_dir(
-    params: WriteProposalParams,
-    provider: &impl Provider,
-) -> Result<PathBuf> {
-    write_proposal_dir("stake-table-v3", params, provider).await
-}
-
-/// Same as [`write_stake_table_v3_proposal_dir`], for the StakeTable V3 -> V4 upgrade.
-pub async fn write_stake_table_v4_proposal_dir(
-    params: WriteProposalParams,
-    provider: &impl Provider,
-) -> Result<PathBuf> {
-    write_proposal_dir("stake-table-v4", params, provider).await
-}
-
-/// Write the proposal directory; `contract` is the kind recorded in `proposal.toml`.
-async fn write_proposal_dir(
-    contract: &str,
+pub async fn write_stake_table_proposal_dir(
+    upgrade: crate::StakeTableUpgrade,
     params: WriteProposalParams,
     provider: &impl Provider,
 ) -> Result<PathBuf> {
@@ -277,7 +261,7 @@ async fn write_proposal_dir(
     let delay_u64: u64 = params.delay.try_into().context("delay overflows u64")?;
 
     let toml = ProposalToml {
-        contract: contract.to_owned(),
+        contract: upgrade.proposal_kind().to_owned(),
         network: params.network.clone(),
         chain_id: params.chain_id,
         proxy: params.proxy,

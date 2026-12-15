@@ -19,16 +19,19 @@ use alloy::{
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
 use hotshot_contract_adapter::sol_types::{
-    EspTokenV2, FeeContract, OpsTimelock, RewardClaim, StakeTableV2, StakeTableV3, StakeTableV4,
+    EspTokenV2, FeeContract, OpsTimelock, RewardClaim, StakeTableV2, StakeTableV3,
 };
 use serde::Deserialize;
 use url::Url;
 
-use crate::proposals::{
-    deployment_info::{deployment_info, member_addresses, member_name},
-    proposal_toml::ProposalToml,
-    safe_hash::{SafeTxHashes, safe_tx_hashes},
-    write::{ISafe, default_rpc_url},
+use crate::{
+    StakeTableUpgrade,
+    proposals::{
+        deployment_info::{deployment_info, member_addresses, member_name},
+        proposal_toml::ProposalToml,
+        safe_hash::{SafeTxHashes, safe_tx_hashes},
+        write::{ISafe, default_rpc_url},
+    },
 };
 
 // ── JSON deserialization ─────────────────────────────────────────────────────
@@ -336,30 +339,8 @@ pub fn contract_kind(arg: ContractKindArg) -> ContractKind {
             expected_prev_major: Some(1),
             self_windows: 3,
         },
-        ContractKindArg::StakeTableV3 => ContractKind {
-            name: "StakeTableV3",
-            deployed_bytecode: &StakeTableV3::DEPLOYED_BYTECODE,
-            expected_init: Some(ExpectedInit {
-                selector: StakeTableV3::initializeV3Call::SELECTOR,
-                target_major: 3,
-            }),
-            owner_accessor: OwnerAccessor::Owner,
-            timelock_kind: TimelockKind::Ops,
-            expected_prev_major: Some(2),
-            self_windows: 3,
-        },
-        ContractKindArg::StakeTableV4 => ContractKind {
-            name: "StakeTableV4",
-            deployed_bytecode: &StakeTableV4::DEPLOYED_BYTECODE,
-            expected_init: Some(ExpectedInit {
-                selector: StakeTableV4::initializeV4Call::SELECTOR,
-                target_major: 4,
-            }),
-            owner_accessor: OwnerAccessor::Owner,
-            timelock_kind: TimelockKind::Ops,
-            expected_prev_major: Some(3),
-            self_windows: 3,
-        },
+        ContractKindArg::StakeTableV3 => stake_table_kind(StakeTableUpgrade::V3),
+        ContractKindArg::StakeTableV4 => stake_table_kind(StakeTableUpgrade::V4),
         ContractKindArg::EspTokenV2 => ContractKind {
             name: "EspTokenV2",
             deployed_bytecode: &EspTokenV2::DEPLOYED_BYTECODE,
@@ -390,6 +371,22 @@ pub fn contract_kind(arg: ContractKindArg) -> ContractKind {
             expected_prev_major: None,
             self_windows: 3,
         },
+    }
+}
+
+/// The kind of a stake table upgrade: the same for every version, with the values of `upgrade`.
+fn stake_table_kind(upgrade: StakeTableUpgrade) -> ContractKind {
+    ContractKind {
+        name: upgrade.name(),
+        deployed_bytecode: upgrade.deployed_bytecode(),
+        expected_init: Some(ExpectedInit {
+            selector: upgrade.initialize_selector(),
+            target_major: upgrade.target_major(),
+        }),
+        owner_accessor: OwnerAccessor::Owner,
+        timelock_kind: TimelockKind::Ops,
+        expected_prev_major: Some(upgrade.min_previous_major()),
+        self_windows: 3,
     }
 }
 

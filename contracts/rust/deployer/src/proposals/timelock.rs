@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use clap::ValueEnum;
 use hotshot_contract_adapter::sol_types::{
     EspToken, FeeContract, LightClient, OpsTimelock, RewardClaim, SafeExitTimelock, StakeTable,
-    StakeTableV3, StakeTableV4,
+    StakeTableV3,
 };
 
 use crate::{
@@ -511,46 +511,50 @@ async fn perform_timelock_operation_via_multisig(
     Ok(operation_id)
 }
 
-/// Parameters for proposing a StakeTable V3 upgrade through a timelock owner.
+/// Parameters for proposing a stake table upgrade through a timelock owner.
 #[derive(Clone, Debug)]
-pub struct StakeTableV3TimelockProposalParams {
+pub struct StakeTableTimelockProposalParams {
     /// Salt for the timelock `schedule`/`execute` operation.
     pub salt: B256,
     /// Delay for the timelock `schedule` operation (must be >= the timelock min delay).
     pub delay: U256,
 }
-
-/// Encoded timelock transactions for a StakeTable V3 upgrade.
+/// Encoded timelock transactions for a stake table upgrade.
 ///
 /// `schedule` is submitted first (by a timelock proposer), then after the delay
 /// elapses `execute` is submitted (by a timelock executor).
-pub struct StakeTableV3TimelockProposal {
+pub struct StakeTableTimelockProposal {
     pub schedule: CalldataInfo,
     pub execute: CalldataInfo,
-    /// Address of the freshly deployed StakeTableV3 implementation.
-    pub v3_impl_addr: Address,
+    /// Address of the freshly deployed implementation.
+    pub impl_addr: Address,
     /// Timelock address that must submit both txs.
     pub timelock_addr: Address,
     /// Proxy address being upgraded.
     pub proxy_addr: Address,
 }
-
-/// Encode timelock `schedule` + `execute` calldata wrapping a StakeTable V3 upgrade.
+/// Encode timelock `schedule` + `execute` calldata wrapping a stake table upgrade.
 ///
-/// The inner payload is `proxy.upgradeToAndCall(v3_impl, init_data)` where
-/// `init_data` is `initializeV3()` calldata (or empty if the proxy is already at V3).
+/// The inner payload is `proxy.upgradeToAndCall(impl, init_data)` where `init_data` is the
+/// reinitializer of `upgrade` (or empty if the proxy already ran it).
 ///
 /// This is a pure encoding helper: it does not deploy contracts or make RPC calls,
 /// which keeps it unit-testable without an Anvil instance.
-pub fn encode_stake_table_v3_timelock_proposal(
+pub fn encode_stake_table_timelock_proposal(
+    upgrade: crate::StakeTableUpgrade,
     proxy_addr: Address,
-    v3_impl_addr: Address,
+    impl_addr: Address,
     timelock_addr: Address,
     init_data: Bytes,
-    params: &StakeTableV3TimelockProposalParams,
-) -> Result<StakeTableV3TimelockProposal> {
-    // Inner call: proxy.upgradeToAndCall(v3_impl, init_data).
-    let upgrade_calldata = encode_upgrade_calldata(proxy_addr, v3_impl_addr, init_data)?;
+    params: &StakeTableTimelockProposalParams,
+) -> Result<StakeTableTimelockProposal> {
+    // Inner call: proxy.upgradeToAndCall(impl, init_data).
+    let upgrade_calldata = encode_upgrade_calldata(proxy_addr, impl_addr, init_data)?;
+    let versions = format!(
+        "V{} -> V{}",
+        upgrade.min_previous_major(),
+        upgrade.target_major()
+    );
 
     let schedule = encode_generic_calldata(
         timelock_addr,
@@ -567,8 +571,8 @@ pub fn encode_stake_table_v3_timelock_proposal(
         U256::ZERO,
     )?
     .with_description(format!(
-        "Schedule StakeTable V2 -> V3 upgrade via timelock {timelock_addr:#x} (proxy \
-         {proxy_addr:#x}, impl {v3_impl_addr:#x})"
+        "Schedule StakeTable {versions} upgrade via timelock {timelock_addr:#x} (proxy \
+         {proxy_addr:#x}, impl {impl_addr:#x})"
     ));
 
     let execute = encode_generic_calldata(
@@ -584,41 +588,42 @@ pub fn encode_stake_table_v3_timelock_proposal(
         U256::ZERO,
     )?
     .with_description(format!(
-        "Execute StakeTable V2 -> V3 upgrade via timelock {timelock_addr:#x} (proxy \
-         {proxy_addr:#x}, impl {v3_impl_addr:#x})"
+        "Execute StakeTable {versions} upgrade via timelock {timelock_addr:#x} (proxy \
+         {proxy_addr:#x}, impl {impl_addr:#x})"
     ));
 
-    Ok(StakeTableV3TimelockProposal {
+    Ok(StakeTableTimelockProposal {
         schedule,
         execute,
-        v3_impl_addr,
+        impl_addr,
         timelock_addr,
         proxy_addr,
     })
 }
-
-/// Upgrade the stake table proxy to StakeTableV3 through a timelock owner.
+/// Upgrade the stake table proxy to `upgrade` through a timelock owner.
 ///
-/// Deploys the V3 implementation, then encodes `schedule(...)` and `execute(...)`
-/// timelock calldata. The inner payload is `upgradeToAndCall(v3_impl, initializeV3())`
-/// targeting the stake table proxy. Mirrors `upgrade_stake_table_v3_multisig_owner`
-/// but routes through the timelock instead of a multisig.
-pub async fn upgrade_stake_table_v3_timelock_proposal(
+/// Deploys the implementation, then encodes `schedule(...)` and `execute(...)` timelock
+/// calldata. The inner payload is `upgradeToAndCall(impl, <reinitializer>)` targeting the
+/// stake table proxy, as in the multisig path, but routed through the timelock.
+pub async fn upgrade_stake_table_timelock_proposal(
     provider: impl Provider,
     contracts: &mut Contracts,
-    params: StakeTableV3TimelockProposalParams,
-) -> Result<StakeTableV3TimelockProposal> {
-    let expected_major_version: u8 = 3;
-
-    tracing::info!("Encoding StakeTableProxy -> StakeTableV3 upgrade via timelock owner");
+    upgrade: crate::StakeTableUpgrade,
+    params: StakeTableTimelockProposalParams,
+) -> Result<StakeTableTimelockProposal> {
+    tracing::info!(
+        "Encoding StakeTableProxy -> {} upgrade via timelock owner",
+        upgrade.name()
+    );
     let proxy_addr = contracts
         .address(Contract::StakeTableProxy)
         .ok_or_else(|| anyhow!("StakeTableProxy not found, can't upgrade"))?;
 
-    let proxy = StakeTableV3::new(proxy_addr, &provider);
-
     // The proxy owner must be the OpsTimelock for this flow.
-    let owner_addr = proxy.owner().call().await?;
+    let owner_addr = StakeTableV3::new(proxy_addr, &provider)
+        .owner()
+        .call()
+        .await?;
     let timelock_addr =
         derive_timelock_address_from_contract_type(OwnableContract::StakeTableProxy, contracts)?;
     if owner_addr != timelock_addr {
@@ -627,201 +632,19 @@ pub async fn upgrade_stake_table_v3_timelock_proposal(
         );
     }
 
-    // V3 requires V2 as a prerequisite.
-    let version = proxy.getVersion().call().await?;
-    if version.majorVersion < 2 {
-        anyhow::bail!(
-            "StakeTableProxy must be at major version >= 2 to upgrade to V3, found {}",
-            version.majorVersion
-        );
-    }
+    upgrade.check_previous_major(&provider, proxy_addr).await?;
+    let impl_addr = upgrade.deploy_implementation(&provider, contracts).await?;
+    let init_data = upgrade.init_data(&provider, proxy_addr).await?;
 
-    let v3_impl_addr = contracts
-        .deploy(
-            Contract::StakeTableV3,
-            StakeTableV3::deploy_builder(&provider),
-        )
-        .await?;
-
-    // If already at V3, skip initializeV3() to avoid the "already initialized" revert.
-    let init_data =
-        if crate::already_initialized(&provider, proxy_addr, expected_major_version).await? {
-            tracing::info!(
-                "StakeTableProxy already initialized at V{expected_major_version}, skipping \
-                 initializeV3()"
-            );
-            Bytes::new()
-        } else {
-            StakeTableV3::new(Address::ZERO, &provider)
-                .initializeV3()
-                .calldata()
-                .to_owned()
-        };
-
-    encode_stake_table_v3_timelock_proposal(
+    encode_stake_table_timelock_proposal(
+        upgrade,
         proxy_addr,
-        v3_impl_addr,
+        impl_addr,
         timelock_addr,
         init_data,
         &params,
     )
 }
-
-/// Parameters for proposing a StakeTable V4 upgrade through a timelock owner.
-#[derive(Clone, Debug)]
-pub struct StakeTableV4TimelockProposalParams {
-    /// Salt for the timelock `schedule`/`execute` operation.
-    pub salt: B256,
-    /// Delay for the timelock `schedule` operation (must be >= the timelock min delay).
-    pub delay: U256,
-}
-
-/// Encoded timelock transactions for a StakeTable V4 upgrade.
-///
-/// `schedule` is submitted first (by a timelock proposer), then after the delay
-/// elapses `execute` is submitted (by a timelock executor).
-pub struct StakeTableV4TimelockProposal {
-    pub schedule: CalldataInfo,
-    pub execute: CalldataInfo,
-    /// Address of the freshly deployed StakeTableV4 implementation.
-    pub v4_impl_addr: Address,
-    /// Timelock address that must submit both txs.
-    pub timelock_addr: Address,
-    /// Proxy address being upgraded.
-    pub proxy_addr: Address,
-}
-
-/// Encode timelock `schedule` + `execute` calldata wrapping a StakeTable V4 upgrade.
-///
-/// The inner payload is `proxy.upgradeToAndCall(v4_impl, init_data)` where
-/// `init_data` is `initializeV4()` calldata (or empty if the proxy is already at V4).
-///
-/// This is a pure encoding helper: it does not deploy contracts or make RPC calls,
-/// which keeps it unit-testable without an Anvil instance.
-pub fn encode_stake_table_v4_timelock_proposal(
-    proxy_addr: Address,
-    v4_impl_addr: Address,
-    timelock_addr: Address,
-    init_data: Bytes,
-    params: &StakeTableV4TimelockProposalParams,
-) -> Result<StakeTableV4TimelockProposal> {
-    // Inner call: proxy.upgradeToAndCall(v4_impl, init_data).
-    let upgrade_calldata = encode_upgrade_calldata(proxy_addr, v4_impl_addr, init_data)?;
-
-    let schedule = encode_generic_calldata(
-        timelock_addr,
-        "schedule(address target, uint256 value, bytes data, bytes32 predecessor, bytes32 salt, \
-         uint256 delay)",
-        vec![
-            proxy_addr.to_string(),
-            U256::ZERO.to_string(),
-            upgrade_calldata.data.to_string(),
-            B256::ZERO.to_string(),
-            params.salt.to_string(),
-            params.delay.to_string(),
-        ],
-        U256::ZERO,
-    )?
-    .with_description(format!(
-        "Schedule StakeTable V3 -> V4 upgrade via timelock {timelock_addr:#x} (proxy \
-         {proxy_addr:#x}, impl {v4_impl_addr:#x})"
-    ));
-
-    let execute = encode_generic_calldata(
-        timelock_addr,
-        "execute(address target, uint256 value, bytes payload, bytes32 predecessor, bytes32 salt)",
-        vec![
-            proxy_addr.to_string(),
-            U256::ZERO.to_string(),
-            upgrade_calldata.data.to_string(),
-            B256::ZERO.to_string(),
-            params.salt.to_string(),
-        ],
-        U256::ZERO,
-    )?
-    .with_description(format!(
-        "Execute StakeTable V3 -> V4 upgrade via timelock {timelock_addr:#x} (proxy \
-         {proxy_addr:#x}, impl {v4_impl_addr:#x})"
-    ));
-
-    Ok(StakeTableV4TimelockProposal {
-        schedule,
-        execute,
-        v4_impl_addr,
-        timelock_addr,
-        proxy_addr,
-    })
-}
-
-/// Upgrade the stake table proxy to StakeTableV4 through a timelock owner.
-///
-/// Deploys the V4 implementation, then encodes `schedule(...)` and `execute(...)`
-/// timelock calldata. The inner payload is `upgradeToAndCall(v4_impl, initializeV4())`
-/// targeting the stake table proxy. Mirrors `upgrade_stake_table_v3_timelock_proposal`.
-pub async fn upgrade_stake_table_v4_timelock_proposal(
-    provider: impl Provider,
-    contracts: &mut Contracts,
-    params: StakeTableV4TimelockProposalParams,
-) -> Result<StakeTableV4TimelockProposal> {
-    let expected_major_version: u8 = 4;
-
-    tracing::info!("Encoding StakeTableProxy -> StakeTableV4 upgrade via timelock owner");
-    let proxy_addr = contracts
-        .address(Contract::StakeTableProxy)
-        .ok_or_else(|| anyhow!("StakeTableProxy not found, can't upgrade"))?;
-
-    let proxy = StakeTableV4::new(proxy_addr, &provider);
-
-    // The proxy owner must be the OpsTimelock for this flow.
-    let owner_addr = proxy.owner().call().await?;
-    let timelock_addr =
-        derive_timelock_address_from_contract_type(OwnableContract::StakeTableProxy, contracts)?;
-    if owner_addr != timelock_addr {
-        anyhow::bail!(
-            "StakeTableProxy owner {owner_addr:#x} is not the OpsTimelock {timelock_addr:#x}"
-        );
-    }
-
-    // V4 requires V3 as a prerequisite.
-    let version = proxy.getVersion().call().await?;
-    if version.majorVersion < 3 {
-        anyhow::bail!(
-            "StakeTableProxy must be at major version >= 3 to upgrade to V4, found {}",
-            version.majorVersion
-        );
-    }
-
-    let v4_impl_addr = contracts
-        .deploy(
-            Contract::StakeTableV4,
-            StakeTableV4::deploy_builder(&provider),
-        )
-        .await?;
-
-    // If already at V4, skip initializeV4() to avoid the "already initialized" revert.
-    let init_data =
-        if crate::already_initialized(&provider, proxy_addr, expected_major_version).await? {
-            tracing::info!(
-                "StakeTableProxy already initialized at V{expected_major_version}, skipping \
-                 initializeV4()"
-            );
-            Bytes::new()
-        } else {
-            StakeTableV4::new(Address::ZERO, &provider)
-                .initializeV4()
-                .calldata()
-                .to_owned()
-        };
-
-    encode_stake_table_v4_timelock_proposal(
-        proxy_addr,
-        v4_impl_addr,
-        timelock_addr,
-        init_data,
-        &params,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use alloy::{
