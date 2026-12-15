@@ -249,6 +249,33 @@ impl Backend for Mem {
         }))
     }
 
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            let (Some(_), Some(index)) = (state.rows.get(&height), state.indexes.get(&height))
+            else {
+                return Vec::new();
+            };
+            (from..index.transactions.len() as u64)
+                .filter_map(|position| {
+                    let location = index.location(position)?;
+                    let wanted = namespace.is_none_or(|ns| location.namespace == ns);
+                    wanted.then_some(TransactionPlace {
+                        height,
+                        position,
+                        location,
+                    })
+                })
+                .take(limit)
+                .collect()
+        }))
+    }
+
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
         Ok(self.read_state(|state| {
             state.rows.get(&height)?;

@@ -5,15 +5,13 @@
 //! to the store.
 
 use std::{
-    collections::HashMap, convert::Infallible, future::Future, ops::Range, sync::Arc,
+    collections::VecDeque, convert::Infallible, future::Future, ops::Range, sync::Arc,
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use espresso_api::{NsPlace, error::to_status, proto};
-use espresso_types::{
-    Header, NamespaceId, NsPayload, Payload, PayloadByteLen, SeqTypes, Transaction,
-};
+use espresso_types::{Header, NamespaceId, Payload, PayloadByteLen, SeqTypes, Transaction};
 use futures::stream::{self, BoxStream, StreamExt};
 use hotshot_query_service_types::availability::{
     BlockQueryData, LeafQueryData, VidCommonQueryData,
@@ -24,7 +22,8 @@ use hotshot_types::{
     vid::avidm_gf2::{AvidmGf2Common, AvidmGf2Scheme},
 };
 use store_api::{
-    Bounds, Item, Lookup, Parts, PayloadInfo, Store, TransactionLocation, TransactionPlace,
+    Bounds, Item, Lookup, Parts, PayloadInfo, Store, TRANSACTION_PLACES_LIMIT, TransactionLocation,
+    TransactionPlace,
 };
 use tokio::{
     sync::watch,
@@ -32,13 +31,23 @@ use tokio::{
 };
 use tonic::Status;
 
-use crate::request::{BlockKey, TransactionKey};
+use crate::{
+    payload::ByteStream,
+    request::{BlockKey, TransactionKey},
+};
 
 /// How long a single read waits for what the store lacks of a height it has.
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How many times in a row reading a payload's bytes for a transaction stream may fail before the
+/// stream gives up.
+const BYTE_READ_RETRIES: u32 = 5;
+
 /// How long the follower waits before following the store again after it failed.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Transactions as they are read.
+pub(crate) type TransactionStream = BoxStream<'static, Result<proto::TransactionResponse, Status>>;
 
 /// A reader of `store`, and the follower that keeps it informed of the store's bounds.
 pub(crate) fn follow(store: Arc<dyn Store>) -> (Follower, Reader) {
@@ -412,18 +421,19 @@ impl Reader {
         )))
     }
 
-    /// The transactions of `namespace` in the block at `height`, reading only the namespace's
-    /// bytes, or `None` if the store has no totals of the block's namespaces, as of a payload it
-    /// refused to index.
+    /// The transactions of the block at `height`, those of `namespace` only if given, or `None`
+    /// if the store has not indexed the block's payload, or refused to.
     ///
-    /// A transaction's index in the block counts the transactions of the namespaces before
-    /// `namespace` in the namespace table.
-    pub(crate) async fn namespace_transactions(
+    /// Each transaction is sent once its bytes have arrived. The bytes are read as a stream, from
+    /// the first byte a transaction needs, and dropped once passed, so the stream holds about one
+    /// transaction at a time. The places of the transactions come from the store a page at a
+    /// time, until as many as the store counted have come.
+    pub(crate) async fn transactions(
         &self,
         height: u64,
-        namespace: NamespaceId,
+        namespace: Option<NamespaceId>,
         wait: Wait,
-    ) -> Result<Option<Vec<proto::TransactionResponse>>, Status> {
+    ) -> Result<Option<TransactionStream>, Status> {
         let deadline = wait.deadline();
         let (item, parts) = self
             .stored(height, deadline, |parts| parts.payload_info.is_some())
@@ -433,48 +443,48 @@ impl Reader {
         let Some(totals) = totals.map_err(to_status)?.filter(|totals| !totals.refused) else {
             return Ok(None);
         };
-        let counts: HashMap<_, _> = totals
+        let counted: u64 = totals
             .namespaces
-            .into_iter()
-            .map(|(namespace, totals)| (namespace, totals.transactions))
-            .collect();
-        let header = item.proposal.block_header();
-        let ns_table = header.ns_table();
-        let mut before = 0;
-        let mut found = None;
-        for index in ns_table.iter() {
-            let id = ns_table.read_ns_id_unchecked(&index);
-            if id == namespace {
-                found = Some(index);
-                break;
-            }
-            before += counts.get(&id).copied().unwrap_or(0);
-        }
-        let Some(index) = found.filter(|_| counts.contains_key(&namespace)) else {
-            return Ok(Some(Vec::new()));
-        };
-        let size = usize::try_from(info.size).map_err(|_| Status::internal("payload too large"))?;
-        let range = ns_table
-            .ns_range(&index, &PayloadByteLen::from_usize(size))
-            .as_block_range();
-        let range = Some(range.start as u64..range.end as u64);
-        let bytes = self.payload(height, header, range, deadline).await?;
-        let transactions = NsPayload::from_bytes_slice(&bytes).export_all_txs(&namespace);
-        transactions
             .iter()
-            .enumerate()
-            .map(|(position, transaction)| {
-                let pos_in_namespace = u32::try_from(position)
-                    .map_err(|_| Status::internal("too many transactions in a namespace"))?;
-                Ok(espresso_api::transaction_by_place(
-                    header,
-                    transaction,
-                    before + position as u64,
-                    pos_in_namespace,
-                ))
-            })
-            .collect::<Result<_, _>>()
-            .map(Some)
+            .filter(|(id, _)| namespace.is_none_or(|namespace| *id == namespace))
+            .map(|(_, totals)| totals.transactions)
+            .sum();
+        if counted == 0 {
+            return Ok(Some(stream::empty().boxed()));
+        }
+        let header = item.proposal.block_header().clone();
+        let ns_table = header.ns_table();
+        let end = match namespace.and_then(|namespace| ns_table.find_ns_id(&namespace)) {
+            Some(index) => {
+                let size = usize::try_from(info.size)
+                    .map_err(|_| Status::internal("payload too large"))?;
+                let range = ns_table.ns_range(&index, &PayloadByteLen::from_usize(size));
+                range.as_block_range().end as u64
+            },
+            None => info.size,
+        };
+        let cutter = Cutter {
+            reader: self.clone(),
+            header,
+            namespace,
+            deadline,
+            end,
+            places: VecDeque::new(),
+            remaining: counted,
+            from: 0,
+            bytes: None,
+            buffer: BytesMut::new(),
+            buffer_start: 0,
+        };
+        let transactions = stream::unfold(Some(cutter), |cutter| async move {
+            let mut cutter = cutter?;
+            match cutter.next().await {
+                Ok(Some(transaction)) => Some((Ok(transaction), Some(cutter))),
+                Ok(None) => None,
+                Err(status) => Some((Err(status), None)),
+            }
+        });
+        Ok(Some(transactions.boxed()))
     }
 
     /// The values `read` gives for the heights from `from` on, in order, each once the store has
@@ -624,6 +634,131 @@ impl Wait {
             Wait::Briefly => Some(Instant::now() + READ_TIMEOUT),
             Wait::Forever => None,
         }
+    }
+}
+
+/// Cuts the transactions of one block out of its payload's bytes as they arrive.
+struct Cutter {
+    reader: Reader,
+    header: Header,
+
+    /// The namespace whose transactions are cut, or all if `None`.
+    namespace: Option<NamespaceId>,
+
+    /// Until when reads wait for the payload, if they give up.
+    deadline: Option<Instant>,
+
+    /// The byte after the last any transaction to cut may need.
+    end: u64,
+
+    /// The places of the transactions not cut yet, of the pages read so far.
+    places: VecDeque<TransactionPlace>,
+
+    /// How many places the store counted that have not been read yet, from position `from` on.
+    remaining: u64,
+    from: u64,
+
+    /// The payload's bytes as they arrive, once opened; `buffer` holds those arrived and not
+    /// passed yet, from `buffer_start` on.
+    bytes: Option<ByteStream>,
+    buffer: BytesMut,
+    buffer_start: u64,
+}
+
+impl Cutter {
+    /// The next transaction, or `None` after the last.
+    ///
+    /// Bytes before a transaction that no transaction holds are skipped as they arrive. When
+    /// reading the bytes fails, they are opened again from the first byte not read, up to
+    /// [`BYTE_READ_RETRIES`] times in a row.
+    async fn next(&mut self) -> Result<Option<proto::TransactionResponse>, Status> {
+        let height = self.header.height();
+        if self.places.is_empty() && self.remaining > 0 {
+            let page = self.reader.store.transaction_places(
+                BlockNumber::new(height),
+                self.namespace,
+                self.from,
+                TRANSACTION_PLACES_LIMIT,
+            );
+            let page = page.await.map_err(to_status)?;
+            let Some(last) = page.last() else {
+                return Err(Status::internal(format!(
+                    "the store has fewer transactions of height {height} than it counted"
+                )));
+            };
+            self.from = last.position + 1;
+            self.remaining = self.remaining.saturating_sub(page.len() as u64);
+            self.places.extend(page);
+        }
+        let Some(place) = self.places.pop_front() else {
+            return Ok(None);
+        };
+        let range = place.location.range.clone();
+        let bytes = if range.is_empty() {
+            Bytes::new()
+        } else if range.start < self.buffer_start {
+            // Only transactions that overlap start before bytes already passed.
+            let range = Some(range);
+            self.reader
+                .payload(height, &self.header, range, self.deadline)
+                .await?
+        } else {
+            let mut failures = 0;
+            while self.buffer_start + (self.buffer.len() as u64) < range.end {
+                if self.bytes.is_none() {
+                    if self.buffer.is_empty() {
+                        self.buffer_start = range.start;
+                    }
+                    let at = self.buffer_start + self.buffer.len() as u64;
+                    let commitment = self.header.payload_commitment();
+                    let reader = &self.reader;
+                    let not_stored =
+                        || format!("the payload of height {height} is not available yet");
+                    let opened = crate::payload::until(self.deadline, not_stored, || {
+                        let range = Some(at..self.end);
+                        crate::payload::open(&*reader.store, &reader.http, &commitment, range)
+                    });
+                    self.bytes = Some(opened.await?);
+                }
+                let bytes = self.bytes.as_mut().expect("opened");
+                match bytes.next().await {
+                    Some(Ok(mut chunk)) => {
+                        failures = 0;
+                        let at = self.buffer_start + self.buffer.len() as u64;
+                        if self.buffer.is_empty() && at < range.start {
+                            let skip = (range.start - at).min(chunk.len() as u64);
+                            chunk.advance(skip as usize);
+                            self.buffer_start = at + skip;
+                        }
+                        self.buffer.extend_from_slice(&chunk);
+                    },
+                    Some(Err(err)) if failures < BYTE_READ_RETRIES => {
+                        failures += 1;
+                        tracing::debug!("reading the payload of height {height} again: {err:#}");
+                        self.bytes = None;
+                    },
+                    Some(Err(err)) => return Err(to_status(err)),
+                    None => {
+                        return Err(Status::internal(format!(
+                            "the payload of height {height} ended before its transactions"
+                        )));
+                    },
+                }
+            }
+            self.buffer
+                .advance((range.start - self.buffer_start) as usize);
+            self.buffer_start = range.end;
+            self.buffer
+                .split_to((range.end - range.start) as usize)
+                .freeze()
+        };
+        let transaction = Transaction::new(place.location.namespace, bytes.to_vec());
+        Ok(Some(espresso_api::transaction_by_place(
+            &self.header,
+            &transaction,
+            place.position,
+            pos_in_namespace(&place.location)?,
+        )))
     }
 }
 

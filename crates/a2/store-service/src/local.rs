@@ -181,6 +181,18 @@ impl Store for LocalStore {
         self.chain.transaction_at(height, position).await
     }
 
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        self.chain
+            .transaction_places(height, namespace, from, limit)
+            .await
+    }
+
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
         self.chain.height_totals(height).await
     }

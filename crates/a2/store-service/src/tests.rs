@@ -147,8 +147,15 @@ async fn a_block_reads_back_as_written() {
         };
         let found = store.find_transaction(&index.transactions[0]).await;
         assert_eq!(found.unwrap(), Some(place.clone()));
-        assert_eq!(store.transaction_at(height, 0).await.unwrap(), Some(place));
+        assert_eq!(
+            store.transaction_at(height, 0).await.unwrap(),
+            Some(place.clone())
+        );
         assert_eq!(store.transaction_at(height, 1).await.unwrap(), None);
+        let places = store.transaction_places(height, Some(NamespaceId(5)), 0, 10);
+        assert_eq!(places.await.unwrap(), std::slice::from_ref(&place));
+        let places = store.transaction_places(height, Some(NamespaceId(6)), 0, 10);
+        assert_eq!(places.await.unwrap(), []);
         let counted = HeightTotals {
             namespaces: vec![(NamespaceId(5), total)],
             refused: false,

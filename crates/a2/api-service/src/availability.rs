@@ -7,7 +7,10 @@ use espresso_api::{
     proto::{self, availability_service_server::AvailabilityService},
 };
 use espresso_types::{NamespaceId, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2};
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::{
+    future,
+    stream::{self, BoxStream, StreamExt},
+};
 use hotshot_query_service_types::availability::{
     BlockQueryData, BlockSummaryQueryData, TransactionQueryData,
 };
@@ -550,26 +553,32 @@ impl AvailabilityService for ApiService {
         let from = required(r.from, "from")?;
         let namespace = r.namespace.map(|ns| namespace(Some(ns))).transpose()?;
         let blocks = self.reader.stream(from, move |reader, height| async move {
-            if let Some(namespace) = namespace {
-                let read = reader.namespace_transactions(height, namespace, Wait::Forever);
-                if let Some(transactions) = read.await? {
-                    return Ok(transactions.into_iter().map(Ok).collect());
-                }
+            let read = reader.transactions(height, namespace, Wait::Forever);
+            if let Some(transactions) = read.await? {
+                return Ok(transactions);
             }
             let block = reader.block(height, Wait::Forever).await?;
-            Ok(transactions(&block, namespace)
+            let transactions: Vec<_> = transactions(&block, namespace)
                 .iter()
                 .map(|transaction| Ok(proto::TransactionResponse::from(transaction)))
-                .collect::<Vec<_>>())
+                .collect();
+            Ok(stream::iter(transactions).boxed())
         });
-        Ok(Response::new(
-            blocks
-                .flat_map(|block| match block {
-                    Ok(transactions) => stream::iter(transactions),
-                    Err(status) => stream::iter(vec![Err(status)]),
-                })
-                .boxed(),
-        ))
+        // A block's transactions can fail midway, after which nothing more is sent, so that a
+        // subscriber cannot miss a transaction unawares.
+        let transactions = blocks
+            .flat_map(|block| match block {
+                Ok(transactions) => transactions,
+                Err(status) => stream::once(future::ready(Err(status))).boxed(),
+            })
+            .scan(false, |failed, transaction| {
+                if *failed {
+                    return future::ready(None);
+                }
+                *failed = transaction.is_err();
+                future::ready(Some(transaction))
+            });
+        Ok(Response::new(transactions.boxed()))
     }
 
     type StreamNamespaceProofsStream = Stream<proto::NamespaceProofResponse>;

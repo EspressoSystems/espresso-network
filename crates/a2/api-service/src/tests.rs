@@ -1,7 +1,13 @@
 //! The API service answers from its store: at once with what the store has, a moment later with
 //! what is still arriving of a stored height, and a stream with every height as it arrives.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use alloy::primitives::U256;
 use axum::{
@@ -22,13 +28,16 @@ use espresso_api::{
     },
 };
 use espresso_types::{
-    Leaf2, NamespaceId, NamespaceProofQueryData, NodeState, NsProof, Payload, PubKey, SeqTypes,
-    Transaction, ValidatedState,
+    Leaf2, NamespaceId, NamespaceProofQueryData, NodeState, NsProof, NsTable, Payload, PubKey,
+    SeqTypes, Transaction, ValidatedState,
     v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
 };
-use futures::{StreamExt, TryStreamExt};
-use hotshot_query_service_types::availability::{
-    BlockSummaryQueryData, TransactionQueryData, TransactionWithProofQueryData,
+use futures::{StreamExt, TryStreamExt, stream};
+use hotshot_query_service_types::{
+    HeightIndexed,
+    availability::{
+        BlockQueryData, BlockSummaryQueryData, TransactionQueryData, TransactionWithProofQueryData,
+    },
 };
 use hotshot_types::{
     PeerConfig,
@@ -37,14 +46,14 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateVerKey},
     signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
-    traits::{EncodeBytes, signature_key::SignatureKey},
+    traits::{EncodeBytes, block_contents::BlockPayload, signature_key::SignatureKey},
     utils::root_block_in_epoch,
     vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
 };
 use membership::MembershipStore;
 use object_store::{GetOptions, ObjectStore, memory::InMemory, path::Path as ObjectPath};
 use serde_json::Value;
-use store_api::{EpochMembership, Item, Parts, Store, wire::CHUNK_SIZE};
+use store_api::{EpochMembership, Item, Parts, Store, TRANSACTION_PLACES_LIMIT, wire::CHUNK_SIZE};
 use store_service::{
     LocalStore,
     chain::ChainStore,
@@ -261,20 +270,102 @@ async fn reads_of_parts_of_a_payload_match_the_whole_block() {
     let expected = proto::BlockSummaryResponse::from(&BlockSummaryQueryData::from(whole.clone()));
     assert_eq!(summary, Some(expected));
 
-    for namespace in [7u32, 9, 11, 13, 15].map(NamespaceId::from) {
+    assert_streamed_as_whole(&api, &whole).await;
+}
+
+/// Transactions are streamed as the whole block has them, for each namespace and for all, also
+/// across the chunks of a payload over [`CHUNK_SIZE`], read from the store or from its object
+/// store, also from an object store that ignores ranges or breaks off an answer.
+#[tokio::test]
+async fn transaction_streams_match_the_whole_block() {
+    let large = CHUNK_SIZE / 2 + 1;
+    let transactions: Vec<_> = [(7u32, 3, large), (9, 2, 10), (11, 1, large)]
+        .into_iter()
+        .flat_map(|(namespace, count, size)| {
+            (0..count).map(move |i| Transaction::new(NamespaceId::from(namespace), vec![i; size]))
+        })
+        .collect();
+    let block = Block::new(0, 0, &transactions).await;
+    assert!(block.bytes.len() > CHUNK_SIZE);
+    // Built rather than read, so that the first read of the object store is a stream's.
+    let header = block.item.proposal.block_header().clone();
+    let whole = BlockQueryData::new(header, block.payload.clone());
+    let mut stores = vec![memory_store()];
+    for serving in [Serving::Ranges, Serving::Whole, Serving::BreakingOnce] {
+        stores.push(reachable_store_serving(serving).await.0);
+    }
+    for store in stores {
+        block.save(&store).await;
+        assert_streamed_as_whole(&api(&store), &whole).await;
+    }
+}
+
+/// A block, and a namespace, with more transactions than one page of places are streamed whole.
+#[tokio::test]
+async fn transaction_streams_read_every_page_of_places() {
+    let count = TRANSACTION_PLACES_LIMIT as u32 + 1;
+    let transactions: Vec<_> = (0..count + 3)
+        .map(|i| Transaction::new(NamespaceId::from(7 + 2 * (i / count)), vec![i as u8]))
+        .collect();
+    let (store, api) = service();
+    Block::new(0, 0, &transactions).await.save(&store).await;
+    let whole = api.reader.block(0, Wait::Briefly).await.unwrap();
+    assert_streamed_as_whole(&api, &whole).await;
+}
+
+/// A transaction that overlaps one before it, which only a payload a leader built to that end
+/// holds, is streamed as the whole block has it.
+#[tokio::test]
+async fn transaction_streams_read_overlapping_transactions() {
+    // One namespace of three transactions whose table ends them at 10, 4 and 6 of 14 bytes: the
+    // first spans 0..10, the second is empty, and the third spans 4..6, within the first.
+    let namespace: Vec<u8> = [3u32, 10, 4, 6]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .chain(0..14)
+        .collect();
+    let ns_table: Vec<u8> = [1u32, 7, namespace.len() as u32]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let ns_table = NsTable::from_bytes_unchecked(&ns_table);
+    let payload = Payload::from_bytes(&namespace, &ns_table);
+    let (store, api) = service();
+    Block::of_payload(0, 0, payload, ns_table)
+        .await
+        .save(&store)
+        .await;
+    let totals = store.height_totals(BlockNumber::genesis()).await.unwrap();
+    assert!(!totals.unwrap().refused);
+    let whole = api.reader.block(0, Wait::Briefly).await.unwrap();
+    assert_eq!(whole.enumerate().count(), 3);
+    assert_streamed_as_whole(&api, &whole).await;
+}
+
+/// Asserts that the transactions `api` streams of `whole`, of each namespace and of all, are those
+/// the whole block has.
+async fn assert_streamed_as_whole(api: &ApiService, whole: &BlockQueryData<SeqTypes>) {
+    let height = whole.height();
+    let ns_table = whole.header().ns_table();
+    let namespaces = ns_table
+        .iter()
+        .map(|index| ns_table.read_ns_id_unchecked(&index));
+    let absent = NamespaceId::from(u32::MAX);
+    for namespace in namespaces.map(Some).chain([Some(absent), None]) {
         let expected: Vec<_> = whole
             .enumerate()
             .enumerate()
-            .filter(|(_, (_, transaction))| transaction.namespace() == namespace)
+            .filter(|(_, (_, transaction))| {
+                namespace.is_none_or(|ns| transaction.namespace() == ns)
+            })
             .map(|(index, (position, transaction))| {
-                let data = TransactionQueryData::new(transaction, &whole, &position, index as u64);
+                let data = TransactionQueryData::new(transaction, whole, &position, index as u64);
                 proto::TransactionResponse::from(&data.unwrap())
             })
             .collect();
-        let read = api
-            .reader
-            .namespace_transactions(0, namespace, Wait::Briefly);
-        assert_eq!(read.await.unwrap(), Some(expected), "{namespace:?}");
+        let read = api.reader.transactions(height, namespace, Wait::Briefly);
+        let streamed: Vec<_> = read.await.unwrap().unwrap().try_collect().await.unwrap();
+        assert_eq!(streamed, expected, "{namespace:?}");
     }
 }
 
@@ -534,7 +625,8 @@ async fn payloads_in_a_reachable_object_store_are_fetched() {
     assert_eq!(served.size, block.bytes.len() as u64);
     let object = location.parse().unwrap();
     let ranged = crate::payload::fetch(&crate::payload::client(), &object, Some(2..5)).await;
-    assert_eq!(ranged.unwrap().unwrap(), block.bytes.slice(2..5));
+    let ranged: Vec<Bytes> = ranged.unwrap().unwrap().try_collect().await.unwrap();
+    assert_eq!(ranged.concat(), block.bytes.slice(2..5));
 }
 
 /// Ranges that together cover more heights than the limit are refused, also when their sizes
@@ -850,17 +942,29 @@ pub(crate) struct Block {
 impl Block {
     /// The block at `height` with timestamp `timestamp` in seconds, holding `transactions`.
     pub(crate) async fn new(height: u64, timestamp: u64, transactions: &[Transaction]) -> Self {
-        let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
-        let state = ValidatedState {
-            chain_config: instance.chain_config.into(),
-            ..Default::default()
-        };
+        let instance = NodeState::mock();
         let chain_config = espresso_types::v0_3::ChainConfig {
             max_block_size: (8u64 << 20).into(),
             ..instance.chain_config
         };
         let (payload, ns_table) =
             Payload::from_transactions_sync(transactions, chain_config).unwrap();
+        Self::of_payload(height, timestamp, payload, ns_table).await
+    }
+
+    /// The block at `height` with timestamp `timestamp` in seconds, whose payload is `payload`
+    /// with the namespace table `ns_table`.
+    pub(crate) async fn of_payload(
+        height: u64,
+        timestamp: u64,
+        payload: Payload,
+        ns_table: NsTable,
+    ) -> Self {
+        let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
+        let state = ValidatedState {
+            chain_config: instance.chain_config.into(),
+            ..Default::default()
+        };
         let bytes = Bytes::from(payload.encode().to_vec());
         let ranges = parse_ns_table(bytes.len(), &ns_table.encode());
         let param = init_avidm_gf2_param(10).unwrap();
@@ -901,8 +1005,26 @@ impl Block {
 /// A store whose payloads are in an object store served over HTTP, so that a payload over
 /// [`CHUNK_SIZE`] is answered with its object's URL, and the object store's base URL.
 pub(crate) async fn reachable_store() -> (LocalStore, String) {
+    reachable_store_serving(Serving::Ranges).await
+}
+
+/// How the object store of [`reachable_store_serving`] answers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Serving {
+    /// The range asked for, if any, as an object store does.
+    Ranges,
+
+    /// The whole object in small chunks, whatever range was asked for.
+    Whole,
+
+    /// As [`Serving::Ranges`], but the first answer breaks off halfway.
+    BreakingOnce,
+}
+
+/// As [`reachable_store`], with an object store that answers as `serving` says.
+pub(crate) async fn reachable_store_serving(serving: Serving) -> (LocalStore, String) {
     let objects = Arc::new(InMemory::new());
-    let objects_url = serve_objects(objects.clone()).await;
+    let objects_url = serve_objects(objects.clone(), serving).await;
     let reachable = Objects::new(objects, "payloads", Some(objects_url.parse().unwrap()));
     let payloads = PayloadStore::memory(ChainStore::memory(), reachable.unwrap());
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
@@ -924,19 +1046,38 @@ pub(crate) async fn http_api(store: &LocalStore) -> String {
 }
 
 /// Serves the objects of `objects` over HTTP, with ranges, returning the base URL.
-async fn serve_objects(objects: Arc<InMemory>) -> String {
+async fn serve_objects(objects: Arc<InMemory>, serving: Serving) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
+    let broken = Arc::new(AtomicBool::new(false));
     let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
-        let objects = objects.clone();
+        let (objects, broken) = (objects.clone(), broken.clone());
         async move {
             let path = ObjectPath::from_url_path(uri.path()).unwrap();
-            match objects.get_opts(&path, GetOptions::default()).await {
-                Ok(object) => {
-                    let bytes = object.bytes().await.unwrap();
-                    payload_data::answer(bytes, ByteRange::of(&headers))
+            let Ok(object) = objects.get_opts(&path, GetOptions::default()).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let bytes = object.bytes().await.unwrap();
+            let answer = payload_data::answer(bytes.clone(), ByteRange::of(&headers));
+            match serving {
+                Serving::Ranges => answer,
+                Serving::Whole => {
+                    let chunks: Vec<Result<Bytes, std::io::Error>> = bytes
+                        .chunks(1000)
+                        .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                        .collect();
+                    axum::body::Body::from_stream(stream::iter(chunks)).into_response()
                 },
-                Err(_) => StatusCode::NOT_FOUND.into_response(),
+                Serving::BreakingOnce if broken.swap(true, Ordering::SeqCst) => answer,
+                Serving::BreakingOnce => {
+                    let (mut parts, body) = answer.into_parts();
+                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                    let sent = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    let half = sent.slice(..sent.len() / 2);
+                    let breaking = stream::iter([Ok(half), Err(std::io::Error::other("broken"))]);
+                    let body = axum::body::Body::from_stream(breaking);
+                    axum::response::Response::from_parts(parts, body)
+                },
             }
         }
     });

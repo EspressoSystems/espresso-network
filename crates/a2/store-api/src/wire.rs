@@ -103,13 +103,10 @@ pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
     })
 }
 
-/// The answer that says where a transaction is, or that none is found.
-pub fn place_to(place: Option<&TransactionPlace>) -> proto::FindTransactionResponse {
-    let Some(place) = place else {
-        return proto::FindTransactionResponse::default();
-    };
-    proto::FindTransactionResponse {
-        height: Some(*place.height),
+/// The place as sent.
+pub fn place_to(place: &TransactionPlace) -> proto::TransactionPlace {
+    proto::TransactionPlace {
+        height: *place.height,
         position: place.position,
         location: Some(proto::TransactionLocation {
             namespace: place.location.namespace.0,
@@ -120,25 +117,20 @@ pub fn place_to(place: Option<&TransactionPlace>) -> proto::FindTransactionRespo
     }
 }
 
-/// Where the answer says a transaction is, if anywhere.
-pub fn place_from(
-    response: proto::FindTransactionResponse,
-) -> anyhow::Result<Option<TransactionPlace>> {
-    let Some(height) = response.height else {
-        return Ok(None);
-    };
-    let location = response
+/// The place as received.
+pub fn place_from(place: proto::TransactionPlace) -> anyhow::Result<TransactionPlace> {
+    let location = place
         .location
-        .context("a found transaction without location")?;
-    Ok(Some(TransactionPlace {
-        height: BlockNumber::new(height),
-        position: response.position,
+        .context("a transaction place without location")?;
+    Ok(TransactionPlace {
+        height: BlockNumber::new(place.height),
+        position: place.position,
         location: TransactionLocation {
             namespace: espresso_types::NamespaceId(location.namespace),
             index_in_namespace: location.index_in_namespace,
             range: location.start..location.end,
         },
-    }))
+    })
 }
 
 /// `payload` in chunks of at most [`CHUNK_SIZE`], sharing its bytes.

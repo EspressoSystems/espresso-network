@@ -51,6 +51,10 @@ service Store {
   // payload index, or fewer transactions.
   rpc GetTransactionAt(GetTransactionAtRequest) returns (FindTransactionResponse);
 
+  // The places of the transactions of one height from a position on, in block order, optionally
+  // of one namespace only. Empty if the height has no item or payload index.
+  rpc GetTransactionPlaces(GetTransactionPlacesRequest) returns (GetTransactionPlacesResponse);
+
   // The transactions and payload bytes of each namespace of one height.
   rpc GetHeightTotals(GetHeightTotalsRequest) returns (GetHeightTotalsResponse);
 
@@ -304,12 +308,32 @@ message GetTransactionAtRequest {
 
 message FindTransactionResponse {
   // Absent if no stored block holds the transaction.
-  optional uint64 height = 1;
+  TransactionPlace place = 1;
+}
+
+message GetTransactionPlacesRequest {
+  uint64 height = 1;
+
+  optional uint64 namespace = 2;
+
+  // The first position to answer.
+  uint64 from = 3;
+
+  // The most places to answer; the store answers at most its own limit.
+  uint32 limit = 4;
+}
+
+message GetTransactionPlacesResponse {
+  repeated TransactionPlace places = 1;
+}
+
+// Where a stored transaction is.
+message TransactionPlace {
+  uint64 height = 1;
 
   // The transaction's index in block order, starting at 0.
   uint64 position = 2;
 
-  // Present if height is.
   TransactionLocation location = 3;
 }
 

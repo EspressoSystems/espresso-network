@@ -195,7 +195,9 @@ impl proto::store_server::Store for Service {
     ) -> Answer<proto::FindTransactionResponse> {
         let hash = decode(&request.into_inner().hash).map_err(invalid)?;
         let found = self.store.find_transaction(&hash).await.map_err(internal)?;
-        Ok(Response::new(place_to(found.as_ref())))
+        Ok(Response::new(proto::FindTransactionResponse {
+            place: found.as_ref().map(place_to),
+        }))
     }
 
     async fn get_transaction_at(
@@ -206,7 +208,27 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.height);
         let found = self.store.transaction_at(height, request.position);
         let found = found.await.map_err(internal)?;
-        Ok(Response::new(place_to(found.as_ref())))
+        Ok(Response::new(proto::FindTransactionResponse {
+            place: found.as_ref().map(place_to),
+        }))
+    }
+
+    async fn get_transaction_places(
+        &self,
+        request: Request<proto::GetTransactionPlacesRequest>,
+    ) -> Answer<proto::GetTransactionPlacesResponse> {
+        let r = request.into_inner();
+        let namespace = r.namespace.map(espresso_types::NamespaceId);
+        let places = self.store.transaction_places(
+            BlockNumber::new(r.height),
+            namespace,
+            r.from,
+            limit_from(r.limit),
+        );
+        let places = places.await.map_err(internal)?;
+        Ok(Response::new(proto::GetTransactionPlacesResponse {
+            places: places.iter().map(place_to).collect(),
+        }))
     }
 
     async fn get_height_totals(
