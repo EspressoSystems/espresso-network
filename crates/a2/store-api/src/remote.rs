@@ -207,7 +207,7 @@ impl Store for RemoteStore {
             hash: encode(hash)?,
         };
         let response = self.client().find_transaction(request).await?.into_inner();
-        place_from(response)
+        response.place.map(place_from).transpose()
     }
 
     async fn transaction_at(
@@ -224,7 +224,25 @@ impl Store for RemoteStore {
             .get_transaction_at(request)
             .await?
             .into_inner();
-        place_from(response)
+        response.place.map(place_from).transpose()
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let request = proto::GetTransactionPlacesRequest {
+            height: *height,
+            namespace: namespace.map(|namespace| namespace.0),
+            from,
+            limit: limit_to(limit),
+        };
+        let response = self.client().get_transaction_places(request).await?;
+        let places = response.into_inner().places.into_iter().map(place_from);
+        places.collect()
     }
 
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {

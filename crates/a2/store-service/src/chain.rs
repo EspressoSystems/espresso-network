@@ -35,7 +35,7 @@ use hotshot_types::{
 use serde::de::DeserializeOwned;
 use store_api::{
     BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
-    PayloadInfo, RangeTotals, Record, TransactionPlace,
+    PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -232,6 +232,23 @@ impl ChainStore {
         position: u64,
     ) -> anyhow::Result<Option<TransactionPlace>> {
         self.backend.transaction_at(height, position).await
+    }
+
+    /// The places of the transactions of `height` from position `from` on, in block order, those
+    /// of `namespace` only if given; at most `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Empty if the height has no item or payload index.
+    pub async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let limit = limit.min(TRANSACTION_PLACES_LIMIT);
+        self.backend
+            .transaction_places(height, namespace, from, limit)
+            .await
     }
 
     /// The transactions and payload bytes of each namespace of `height`.

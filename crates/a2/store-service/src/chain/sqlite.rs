@@ -451,6 +451,39 @@ impl Backend for Sqlite {
         row.map(place_of).transpose()
     }
 
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        // Every stored namespace fits a 64-bit integer, so none is stored under one that does not.
+        let namespace = match namespace {
+            None => None,
+            Some(namespace) => match i64::try_from(namespace.0) {
+                Ok(namespace) => Some(namespace),
+                Err(_) => return Ok(Vec::new()),
+            },
+        };
+        let rows: Vec<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position >= $2
+                AND ($3 IS NULL OR t.namespace = $3)
+                AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.position LIMIT $4",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(from))
+        .bind(namespace)
+        .bind(clamped(limit as u64))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(place_of).collect()
+    }
+
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
         let rows: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
             "SELECT t.namespace, t.transactions, t.bytes, t.refused

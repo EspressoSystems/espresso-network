@@ -1075,7 +1075,8 @@ service AvailabilityService {
   }
 
   // Subscribe to transactions from a height onward, optionally of one namespace, as server-sent
-  // events
+  // events. A client that follows a large namespace may rather use StreamNamespaceProofs, whose
+  // proofs reference the namespace's bytes for the payload route to serve
   rpc StreamTransactions(StreamTransactionsRequest) returns (stream TransactionResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/transactions"};
   }

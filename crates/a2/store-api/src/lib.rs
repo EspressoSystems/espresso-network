@@ -52,6 +52,9 @@ pub use crate::{
     state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
 };
 
+/// The most transaction places one [`Store::transaction_places`] answer holds.
+pub const TRANSACTION_PLACES_LIMIT: usize = 10_000;
+
 mod chain;
 pub mod encoding;
 mod remote;
@@ -141,6 +144,18 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         height: BlockNumber,
         position: u64,
     ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// The places of the transactions of `height` from position `from` on, in block order, those
+    /// of `namespace` only if given; at most `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Empty if the height has no item or payload index.
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
 
     /// The transactions and payload bytes of each namespace of `height`; `None` if the height has
     /// no item or payload index.

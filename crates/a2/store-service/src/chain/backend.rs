@@ -90,6 +90,15 @@ pub(crate) trait Backend: Send + Sync + 'static {
         position: u64,
     ) -> anyhow::Result<Option<TransactionPlace>>;
 
+    /// See [`ChainStore::transaction_places`](super::ChainStore::transaction_places).
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
     /// See [`ChainStore::height_totals`](super::ChainStore::height_totals).
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>>;
 

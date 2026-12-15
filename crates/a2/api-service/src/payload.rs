@@ -5,7 +5,10 @@ use std::{future::Future, ops::Range, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use espresso_api::error::to_status;
-use futures::TryStreamExt;
+use futures::{
+    StreamExt, TryStreamExt, future,
+    stream::{self, BoxStream},
+};
 use hotshot_types::data::VidCommitment;
 use reqwest::{StatusCode, header::RANGE};
 use store_api::{PayloadSource, Store};
@@ -26,6 +29,9 @@ const MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// How many asks in a row may fail before [`until`] gives up.
 const FAILED_ASKS: u32 = 5;
+
+/// Payload bytes as they arrive.
+pub(crate) type ByteStream = BoxStream<'static, anyhow::Result<Bytes>>;
 
 /// The client payloads are fetched with.
 pub(crate) fn client() -> reqwest::Client {
@@ -89,26 +95,39 @@ pub(crate) async fn read(
     commitment: &VidCommitment,
     range: Option<Range<u64>>,
 ) -> anyhow::Result<Option<Bytes>> {
+    let Some(bytes) = open(store, http, commitment, range).await? else {
+        return Ok(None);
+    };
+    let bytes: BytesMut = bytes.try_collect().await?;
+    Ok(Some(bytes.freeze()))
+}
+
+/// The bytes of the payload `commitment` names, or of `range` of it, as they arrive; `None` while
+/// the store serves none.
+pub(crate) async fn open(
+    store: &dyn Store,
+    http: &reqwest::Client,
+    commitment: &VidCommitment,
+    range: Option<Range<u64>>,
+) -> anyhow::Result<Option<ByteStream>> {
     match store.payload(commitment, range.clone()).await? {
         None => Ok(None),
-        Some(PayloadSource::Chunks(chunks)) => {
-            let bytes: BytesMut = chunks.try_collect().await?;
-            Ok(Some(bytes.freeze()))
-        },
+        Some(PayloadSource::Chunks(chunks)) => Ok(Some(chunks)),
         Some(PayloadSource::Url(url)) => fetch(http, &url, range).await,
     }
 }
 
-/// The object at `url`, or `range` of it; `None` while there is none.
+/// The bytes of the object at `url`, or of `range` of it, as they arrive; `None` while there is no
+/// such object.
 pub(crate) async fn fetch(
     http: &reqwest::Client,
     url: &Url,
     range: Option<Range<u64>>,
-) -> anyhow::Result<Option<Bytes>> {
+) -> anyhow::Result<Option<ByteStream>> {
     let mut request = http.get(url.clone());
     if let Some(range) = &range {
         if range.is_empty() {
-            return Ok(Some(Bytes::new()));
+            return Ok(Some(stream::empty().boxed()));
         }
         request = request.header(RANGE, format!("bytes={}-{}", range.start, range.end - 1));
     }
@@ -118,14 +137,25 @@ pub(crate) async fn fetch(
     }
     let response = response.error_for_status()?;
     let partial = response.status() == StatusCode::PARTIAL_CONTENT;
-    let bytes = response.bytes().await?;
-    match range {
-        // A server that does not take ranges sends the whole object.
-        Some(range) if !partial => {
-            let end = usize::try_from(range.end)?.min(bytes.len());
-            let start = usize::try_from(range.start)?.min(end);
-            Ok(Some(bytes.slice(start..end)))
-        },
-        _ => Ok(Some(bytes)),
-    }
+    let body = response.bytes_stream().map_err(anyhow::Error::from);
+    let Some(range) = range.filter(|_| !partial) else {
+        return Ok(Some(body.boxed()));
+    };
+    // A server that does not take ranges sends the whole object, of which only the range is kept.
+    let within = body.scan(0u64, move |offset, chunk| {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => return future::ready(Some(Err(err))),
+        };
+        let from = *offset;
+        *offset += chunk.len() as u64;
+        if from >= range.end {
+            return future::ready(None);
+        }
+        let start = range.start.clamp(from, *offset) - from;
+        let end = range.end.clamp(from, *offset) - from;
+        future::ready(Some(Ok(chunk.slice(start as usize..end as usize))))
+    });
+    let within = within.try_filter(|chunk| future::ready(!chunk.is_empty()));
+    Ok(Some(within.boxed()))
 }

@@ -539,8 +539,9 @@ async fn found(
     Ok(place.map(|place| (place.height, place.position)))
 }
 
-/// Each indexed transaction is found with its namespace, its index there, and its bytes, by hash
-/// and by position; and each namespace of a height is counted.
+/// Each indexed transaction is found with its namespace, its index there, and its bytes, by hash,
+/// by position, and among the transactions of its height or its namespace; and each namespace of a
+/// height is counted.
 async fn the_index_locates_transactions(backend: &dyn Backend) {
     let parts = vec![index(b"abc", &[(7, 2, 20), (9, 1, 5)])];
     backend.put(h(10), Some(row(10, 0)), parts).await.unwrap();
@@ -564,6 +565,29 @@ async fn the_index_locates_transactions(backend: &dyn Backend) {
     assert_eq!(backend.transaction_at(h(10), 3).await.unwrap(), None);
     assert_eq!(backend.transaction_at(h(11), 0).await.unwrap(), None);
 
+    let places = |height, namespace: Option<u64>, from, limit| async move {
+        let places = backend.transaction_places(h(height), namespace.map(NamespaceId), from, limit);
+        let places = places.await.unwrap();
+        places
+            .into_iter()
+            .inspect(|place| assert_eq!(place.height, h(height)))
+            .map(|place| (place.position, place.location))
+            .collect::<Vec<_>>()
+    };
+    let all = vec![
+        (0, location(7, 0, 0)),
+        (1, location(7, 1, 1)),
+        (2, location(9, 0, 2)),
+    ];
+    assert_eq!(places(10, None, 0, 10).await, all);
+    assert_eq!(places(10, None, 1, 1).await, all[1..2]);
+    assert_eq!(places(10, None, 3, 10).await, []);
+    assert_eq!(places(10, Some(7), 1, 10).await, all[1..2]);
+    assert_eq!(places(10, Some(9), 0, 10).await, all[2..]);
+    assert_eq!(places(10, Some(8), 0, 10).await, []);
+    assert_eq!(places(10, Some(u64::MAX), 0, 10).await, []);
+    assert_eq!(places(11, None, 0, 10).await, []);
+
     let mut totals = backend.height_totals(h(10)).await.unwrap().unwrap();
     totals.namespaces.sort_by_key(|(namespace, _)| namespace.0);
     let of = |transactions, bytes| Totals {
@@ -583,6 +607,7 @@ async fn the_index_locates_transactions(backend: &dyn Backend) {
     let parts = vec![index(b"d", &[(7, 1, 3)])];
     backend.put(h(12), None, parts).await.unwrap();
     assert_eq!(backend.transaction_at(h(12), 0).await.unwrap(), None);
+    assert_eq!(places(12, None, 0, 10).await, []);
     assert_eq!(backend.height_totals(h(12)).await.unwrap(), None);
 }
 
