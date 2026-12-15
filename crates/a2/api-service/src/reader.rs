@@ -99,10 +99,6 @@ impl Reader {
         &self.store
     }
 
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.http
-    }
-
     /// The store's bounds, from the follower once it has read them.
     pub(crate) async fn bounds(&self) -> Result<Bounds, Status> {
         let bounds = *self.bounds.borrow();

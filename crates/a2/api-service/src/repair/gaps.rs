@@ -12,11 +12,12 @@ use anyhow::{Context, anyhow, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use chain_api::{
     ChainClient,
-    proto::{GetPayloadRequest, GetRecordsRequest},
+    proto::GetRecordsRequest,
     records::{RECORD_RANGE_LIMIT, from_proto},
 };
 use committable::Committable;
 use consensus_api::FINALITY_VIEWS;
+use espresso_api::payload_data;
 use espresso_types::{Header, Payload};
 use futures::{FutureExt, StreamExt};
 use hotshot_types::{
@@ -32,6 +33,7 @@ use hotshot_types::{
     },
 };
 use jf_advz::VidScheme;
+use reqwest::StatusCode;
 use store_api::{
     Item, Missing, Order::NewestFirst, Part, Parts, Record, Store, wire::MAX_MESSAGE_SIZE,
 };
@@ -509,7 +511,11 @@ impl GapFiller {
             true => crate::payload::read(&*self.store, &self.http, &commitment, None)
                 .await?
                 .context("the store lost the payload")?,
-            false => fetch_payload(peer, &commitment).await?,
+            false => match fetch_payload(&self.http, peer, &commitment).await? {
+                Some(payload) => payload,
+                // Another peer may have it.
+                None => return Ok(()),
+            },
         };
         let (payload, common) = checked_parts(header.clone(), payload, common).await?;
         if stored.is_none() {
@@ -659,33 +665,45 @@ async fn fetch_records(
     Ok(records)
 }
 
-/// The payload `commitment` names, as `peer` sends it, unchecked. A peer that sends nothing for
-/// [`REQUEST_TIMEOUT`], or takes longer than [`PAYLOAD_DEADLINE`] in all, fails.
-async fn fetch_payload(peer: &Peer, commitment: &VidCommitment) -> anyhow::Result<Bytes> {
-    timeout(PAYLOAD_DEADLINE, fetch_payload_chunks(peer, commitment))
+/// The payload `commitment` names, unchecked, from `peer`'s payload route, or `None` if `peer` does
+/// not have it.
+///
+/// The route may redirect to an object store, which is read directly. A peer that sends nothing
+/// for the read timeout of `http`, or takes longer than [`PAYLOAD_DEADLINE`] in all, fails. The
+/// route is taken from the root of the peer's URL, as gRPC takes only its scheme and authority.
+async fn fetch_payload(
+    http: &reqwest::Client,
+    peer: &Peer,
+    commitment: &VidCommitment,
+) -> anyhow::Result<Option<Bytes>> {
+    let route = peer
+        .url
+        .join(&payload_data::path(&commitment.to_string()))?;
+    let read = async {
+        let mut response = http.get(route).send().await?;
+        match response.status() {
+            StatusCode::OK => {},
+            StatusCode::NOT_FOUND => return Ok(None),
+            status => bail!("{peer} answered {status} for a payload"),
+        }
+        let length = response.content_length().unwrap_or(0);
+        ensure!(
+            length <= MAX_PAYLOAD_SIZE as u64,
+            "{peer} sent a payload of {length} bytes, over {MAX_PAYLOAD_SIZE}"
+        );
+        let mut payload = BytesMut::with_capacity(length as usize);
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                payload.len() + chunk.len() <= MAX_PAYLOAD_SIZE,
+                "{peer} sent a payload over {MAX_PAYLOAD_SIZE} bytes"
+            );
+            payload.extend_from_slice(&chunk);
+        }
+        Ok(Some(payload.freeze()))
+    };
+    timeout(PAYLOAD_DEADLINE, read)
         .await
         .with_context(|| format!("{peer} took too long to send a payload"))?
-}
-
-async fn fetch_payload_chunks(peer: &Peer, commitment: &VidCommitment) -> anyhow::Result<Bytes> {
-    let mut client =
-        ChainClient::new(peer.channel.clone()).max_decoding_message_size(MAX_MESSAGE_SIZE);
-    let request = GetPayloadRequest {
-        commitment: bincode::serialize(commitment)?.into(),
-    };
-    let mut stream = client.get_payload(request).await?.into_inner();
-    let mut payload = BytesMut::new();
-    while let Some(chunk) = timeout(REQUEST_TIMEOUT, stream.message())
-        .await
-        .with_context(|| format!("{peer} stopped sending"))??
-    {
-        ensure!(
-            payload.len() + chunk.data.len() <= MAX_PAYLOAD_SIZE,
-            "{peer} sent a payload over {MAX_PAYLOAD_SIZE} bytes"
-        );
-        payload.extend_from_slice(&chunk.data);
-    }
-    Ok(payload.freeze())
 }
 
 /// The endpoint of the API service at `url`, with TLS for an `https` URL.

@@ -264,10 +264,9 @@ async fn the_payload_route_serves_ranges() {
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
-/// The chain service sends the stored records of a range, leaving out heights it lacks, and a
-/// stored payload in chunks.
+/// The chain service sends the stored records of a range, leaving out heights it lacks.
 #[tokio::test]
-async fn the_chain_service_sends_records_and_payloads() {
+async fn the_chain_service_sends_records() {
     let (store, api) = service();
     for height in [0, 2] {
         store
@@ -290,27 +289,6 @@ async fn the_chain_service_sends_records_and_payloads() {
         .unwrap();
     let heights: Vec<_> = records.iter().map(|record| record.height).collect();
     assert_eq!(heights, [0, 2]);
-
-    let block = Block::new(0, 0, &several_namespaces()).await;
-    block.save(&store).await;
-    let commitment = block.item.proposal.block_header().payload_commitment();
-    let request = |commitment: VidCommitment| {
-        Request::new(chain_api::proto::GetPayloadRequest {
-            commitment: bincode::serialize(&commitment).unwrap().into(),
-        })
-    };
-    let chunks: Vec<_> = Chain::get_payload(&*api, request(commitment))
-        .await
-        .unwrap()
-        .into_inner()
-        .map_ok(|chunk| chunk.data)
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(Bytes::from(chunks.concat()), block.bytes);
-    let unknown = VidCommitment::V2(Default::default());
-    let missing = Chain::get_payload(&*api, request(unknown)).await;
-    assert_eq!(missing.err().unwrap().code(), Code::NotFound);
 }
 
 /// The service records of an epoch, or of the latest epoch with records, come with what each
@@ -446,21 +424,10 @@ async fn a_stream_waits_for_a_part() {
 }
 
 /// With payloads in an object store that clients reach, the payload route redirects to a large
-/// payload's object, and the API service fetches it itself, whole or by range, for blocks and
-/// for other API services, in chunks they can decode.
+/// payload's object, and the API service fetches it itself, whole or by range, for blocks.
 #[tokio::test]
 async fn payloads_in_a_reachable_object_store_are_fetched() {
-    let objects = Arc::new(InMemory::new());
-    let objects_url = serve_objects(objects.clone()).await;
-    let reachable = Objects::new(objects, "payloads", Some(objects_url.parse().unwrap()));
-    let payloads = PayloadStore::memory(ChainStore::memory(), reachable.unwrap());
-    let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    let store = LocalStore::new(
-        payloads,
-        EpochStore::memory(),
-        membership,
-        StateStore::memory(),
-    );
+    let (store, objects_url) = reachable_store().await;
     let mut transactions = several_namespaces();
     transactions.push(Transaction::new(
         NamespaceId::from(21u32),
@@ -490,22 +457,8 @@ async fn payloads_in_a_reachable_object_store_are_fetched() {
     let served = api.get_block(request).await.unwrap().into_inner();
     assert_eq!(served.size, block.bytes.len() as u64);
     let object = location.parse().unwrap();
-    let ranged = crate::payload::fetch(api.reader.http(), &object, Some(2..5)).await;
+    let ranged = crate::payload::fetch(&crate::payload::client(), &object, Some(2..5)).await;
     assert_eq!(ranged.unwrap().unwrap(), block.bytes.slice(2..5));
-
-    let request = Request::new(chain_api::proto::GetPayloadRequest {
-        commitment: bincode::serialize(&commitment).unwrap().into(),
-    });
-    let chunks: Vec<Bytes> = Chain::get_payload(&api, request)
-        .await
-        .unwrap()
-        .into_inner()
-        .map_ok(|chunk| chunk.data)
-        .try_collect()
-        .await
-        .unwrap();
-    assert!(chunks.iter().all(|chunk| chunk.len() <= CHUNK_SIZE));
-    assert_eq!(Bytes::from(chunks.concat()), block.bytes);
 }
 
 /// Ranges that together cover more heights than the limit are refused, also when their sizes
@@ -867,6 +820,23 @@ impl Block {
             .await
             .unwrap();
     }
+}
+
+/// A store whose payloads are in an object store served over HTTP, so that a payload over
+/// [`CHUNK_SIZE`] is answered with its object's URL, and the object store's base URL.
+pub(crate) async fn reachable_store() -> (LocalStore, String) {
+    let objects = Arc::new(InMemory::new());
+    let objects_url = serve_objects(objects.clone()).await;
+    let reachable = Objects::new(objects, "payloads", Some(objects_url.parse().unwrap()));
+    let payloads = PayloadStore::memory(ChainStore::memory(), reachable.unwrap());
+    let membership = MembershipStore::kv(Arc::new(MemStore::new()));
+    let store = LocalStore::new(
+        payloads,
+        EpochStore::memory(),
+        membership,
+        StateStore::memory(),
+    );
+    (store, objects_url)
 }
 
 /// Serves the API over `store` over HTTP, returning its base URL.
