@@ -119,13 +119,7 @@ impl SignatureKey for BLSPubKey {
         scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
         match scheme {
-            SchemeId::Bls => BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
-                &(),
-                sk.bls(),
-                data,
-                &mut rand::thread_rng(),
-            )
-            .map(ConsensusSignature::Bls),
+            SchemeId::Bls => sign_bls(sk.bls(), data).map(ConsensusSignature::Bls),
             SchemeId::SlhDsa => Err(SignatureError::ParameterError(
                 "a BLS key signs only with its BLS secret".to_string(),
             )),
@@ -190,9 +184,7 @@ impl SignatureKey for BLSPubKey {
         data: &[u8],
         qc: &Self::QcType,
     ) -> Result<(), SignatureError> {
-        let msg = GenericArray::from_slice(data);
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, &bls_pair(qc)?)
-            .map(|_| ())
+        check_bls(real_qc_pp, data, &bls_pair(qc)?)
     }
 
     fn signers(
@@ -214,26 +206,15 @@ impl SignatureKey for BLSPubKey {
         real_qc_pp: &Self::QcParams<'_>,
         signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
     ) -> Result<Self::QcType, SignatureError> {
-        let total_nodes = real_qc_pp.stake_entries.len();
-        let mut signers = bitvec![0; total_nodes];
-        for &index in signatures.keys() {
-            if index >= total_nodes {
-                return Err(SignatureError::ParameterError(format!(
-                    "signer index {index} is outside the stake table of {total_nodes} entries"
-                )));
-            }
-            signers.set(index, true);
-        }
-        let sigs = signatures
-            .values()
-            .map(|signature| match signature {
-                ConsensusSignature::Bls(signature) => Ok(signature.clone()),
+        let signatures = signatures
+            .iter()
+            .map(|(&index, signature)| match signature {
+                ConsensusSignature::Bls(signature) => Ok((index, signature.clone())),
                 ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
                 ConsensusSignature::Dual(..) => Err(not_bls("a dual signature")),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
-            .map(ConsensusQc::from)
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        assemble_bls(real_qc_pp, &signatures).map(ConsensusQc::from)
     }
 
     fn genesis_proposer_pk() -> Self {
@@ -244,6 +225,50 @@ impl SignatureKey for BLSPubKey {
     fn to_verification_key(&self) -> Self::VerificationKeyType {
         *self
     }
+}
+
+/// `private_key`'s BLS signature over `data`.
+pub(crate) fn sign_bls(
+    private_key: &BLSPrivKey,
+    data: &[u8],
+) -> Result<BLSSignature, SignatureError> {
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
+        &(),
+        private_key,
+        data,
+        &mut rand::thread_rng(),
+    )
+}
+
+/// Checks the BLS certificate `qc`, an aggregate signature and its signer bits, against the stake
+/// table and threshold of `real_qc_pp`.
+pub(crate) fn check_bls(
+    real_qc_pp: &QcParams<'_, BLSPubKey, ()>,
+    data: &[u8],
+    qc: &(BLSSignature, BitVec),
+) -> Result<(), SignatureError> {
+    let msg = GenericArray::from_slice(data);
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, qc).map(|_| ())
+}
+
+/// The BLS certificate of `signatures`, keyed by stake table index: their aggregate and the
+/// signer bits.
+pub(crate) fn assemble_bls(
+    real_qc_pp: &QcParams<'_, BLSPubKey, ()>,
+    signatures: &BTreeMap<usize, BLSSignature>,
+) -> Result<(BLSSignature, BitVec), SignatureError> {
+    let total_nodes = real_qc_pp.stake_entries.len();
+    let mut signers = bitvec![0; total_nodes];
+    for &index in signatures.keys() {
+        if index >= total_nodes {
+            return Err(SignatureError::ParameterError(format!(
+                "signer index {index} is outside the stake table of {total_nodes} entries"
+            )));
+        }
+        signers.set(index, true);
+    }
+    let sigs: Vec<_> = signatures.values().cloned().collect();
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
 }
 
 /// Whether `signature` is `key`'s BLS signature over `data`.
