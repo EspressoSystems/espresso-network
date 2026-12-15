@@ -21,7 +21,7 @@ use store_api::wire::CHUNK_SIZE;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::sleep,
 };
 
@@ -43,6 +43,9 @@ pub(crate) struct Staging {
     dir: PathBuf,
     uploads: mpsc::UnboundedSender<String>,
 
+    /// How many bytes the staged files hold.
+    staged: Arc<watch::Sender<u64>>,
+
     /// The number of the next write.
     ///
     /// It starts from the time the staging area was opened, so that it does not reuse the name of
@@ -60,9 +63,10 @@ impl Staging {
             .await
             .with_context(|| format!("creating {}", dir.display()))?;
         // Before any write, which the removal of a previous run's partial writes would break.
-        let leftovers = leftovers(&dir)
+        let (leftovers, size) = leftovers(&dir)
             .await
             .with_context(|| format!("reading the staged payloads in {}", dir.display()))?;
+        let staged = Arc::new(watch::Sender::new(size));
         let (uploads, queue) = mpsc::unbounded_channel();
         let opened = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -70,15 +74,22 @@ impl Staging {
         let staging = Self {
             dir: dir.clone(),
             uploads,
+            staged: staged.clone(),
             writes: Arc::new(AtomicU64::new(opened)),
         };
         let uploader = Uploader {
             dir,
             payloads,
             queue,
+            staged,
             leftovers,
         };
         Ok((staging, uploader))
+    }
+
+    /// How many bytes are staged, as it changes.
+    pub(crate) fn staged_bytes(&self) -> StagedBytes {
+        StagedBytes(self.staged.subscribe())
     }
 
     /// A writer of the payload `commitment` to the staging directory, for its bytes in order.
@@ -92,12 +103,14 @@ impl Staging {
             name,
             partial,
             file,
+            written: 0,
+            staged: self.staged.clone(),
         })
     }
 
     /// Removes the staged file `name`, which is not to be uploaded.
     pub(crate) async fn discard(&self, name: &str) {
-        remove(&self.dir.join(name)).await;
+        unstage(&self.staged, &self.dir.join(name)).await;
     }
 
     /// Queues the staged file `name` for upload.
@@ -117,12 +130,19 @@ pub(crate) struct StagedWriter {
     name: String,
     partial: PathBuf,
     file: fs::File,
+
+    /// How many bytes it wrote.
+    written: u64,
+
+    /// The bytes staged, which the payload adds to once staged.
+    staged: Arc<watch::Sender<u64>>,
 }
 
 impl StagedWriter {
     /// Writes the next `bytes` of the payload.
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.file.write_all(bytes).await?;
+        self.written += bytes.len() as u64;
         Ok(())
     }
 
@@ -138,9 +158,13 @@ impl StagedWriter {
         }
         let staged = self.dir.join(&self.name);
         fs::rename(&self.partial, &staged).await?;
+        self.staged.send_modify(|staged| *staged += self.written);
         let synced = async { fs::File::open(&self.dir).await?.sync_all().await };
         if let Err(err) = synced.await {
-            remove(&staged).await;
+            if remove(&staged).await {
+                self.staged
+                    .send_modify(|staged| *staged = staged.saturating_sub(self.written));
+            }
             return Err(err.into());
         }
         Ok(self.name)
@@ -153,11 +177,50 @@ impl StagedWriter {
     }
 }
 
-/// Removes the staged or partial file at `path`, which no upload is to find.
-async fn remove(path: &Path) {
-    if let Err(err) = fs::remove_file(path).await {
-        let path = path.display();
-        tracing::warn!(%path, err = %with_causes(&err), "removing a staged file failed");
+/// How many bytes are staged, as it changes.
+#[derive(Clone, Debug)]
+pub struct StagedBytes(watch::Receiver<u64>);
+
+impl StagedBytes {
+    /// The bytes staged now.
+    pub fn now(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    /// The bytes staged as `staged` gives them.
+    #[cfg(test)]
+    pub(crate) fn from_receiver(staged: watch::Receiver<u64>) -> Self {
+        Self(staged)
+    }
+
+    /// Waits until fewer than `limit` bytes are staged.
+    ///
+    /// Returns at once if the staging area is gone, as its uploader then stopped, which stops the
+    /// service.
+    pub async fn below(&mut self, limit: u64) {
+        let _ = self.0.wait_for(|staged| *staged < limit).await;
+    }
+}
+
+/// Removes the staged file at `path`, taking its size off `staged`.
+async fn unstage(staged: &watch::Sender<u64>, path: &Path) {
+    let size = fs::metadata(path)
+        .await
+        .map_or(0, |metadata| metadata.len());
+    if remove(path).await {
+        staged.send_modify(|staged| *staged = staged.saturating_sub(size));
+    }
+}
+
+/// Removes the staged or partial file at `path`, which no upload is to find; whether it did.
+async fn remove(path: &Path) -> bool {
+    match fs::remove_file(path).await {
+        Ok(()) => true,
+        Err(err) => {
+            let path = path.display();
+            tracing::warn!(%path, err = %with_causes(&err), "removing a staged file failed");
+            false
+        },
     }
 }
 
@@ -166,6 +229,9 @@ pub struct Uploader {
     dir: PathBuf,
     payloads: PayloadStore,
     queue: mpsc::UnboundedReceiver<String>,
+
+    /// The bytes staged, which each upload takes its payload off.
+    staged: Arc<watch::Sender<u64>>,
 
     /// The payloads a previous run left staged.
     leftovers: Vec<String>,
@@ -207,10 +273,7 @@ impl Uploader {
     /// One no longer staged was uploaded already.
     async fn try_upload(&self, name: &str) -> anyhow::Result<()> {
         let path = self.dir.join(name);
-        let commitment = name
-            .split_once('.')
-            .map_or(name, |(commitment, _)| commitment);
-        let Ok(commitment) = commitment.parse::<VidCommitment>() else {
+        let Some(commitment) = staged_payload(name) else {
             tracing::warn!(name, "leaving a staged file that names no payload");
             return Ok(());
         };
@@ -229,13 +292,14 @@ impl Uploader {
             .record(&commitment)
             .await?
             .is_some_and(|record| record.info.is_some());
+        let size = file.metadata().await?.len();
         if !held {
             // The payload expired, or the write that staged it stopped before reporting it
             // durable.
             fs::remove_file(&path).await?;
+            self.unstaged(size);
             return Ok(());
         }
-        let size = file.metadata().await?.len();
         let mut writer = self.payloads.objects.writer(&commitment, size).await?;
         let copied = async {
             loop {
@@ -259,21 +323,44 @@ impl Uploader {
         // Before the staged copy goes, so that a failed fill is tried again.
         self.payloads.fill(&commitment).await?;
         fs::remove_file(&path).await?;
+        self.unstaged(size);
         Ok(())
+    }
+
+    /// Takes a staged file of `size` bytes, which is removed, off the bytes staged.
+    fn unstaged(&self, size: u64) {
+        self.staged
+            .send_modify(|staged| *staged = staged.saturating_sub(size));
     }
 }
 
-/// The payloads staged in `dir`, removing the partial writes, which were never reported durable.
-async fn leftovers(dir: &Path) -> anyhow::Result<Vec<String>> {
+/// The payloads staged in `dir` and how many bytes they hold, removing the partial writes, which
+/// were never reported durable.
+async fn leftovers(dir: &Path) -> anyhow::Result<(Vec<String>, u64)> {
     let mut staged = Vec::new();
+    let mut size = 0;
     let mut entries = fs::read_dir(dir).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             let _ = fs::remove_file(entry.path()).await;
         } else {
+            // Only staged payloads count, not what else the directory holds, such as a volume's
+            // `lost+found`, which the uploader leaves alone.
+            let metadata = entry.metadata().await?;
+            if metadata.is_file() && staged_payload(&name).is_some() {
+                size += metadata.len();
+            }
             staged.push(name);
         }
     }
-    Ok(staged)
+    Ok((staged, size))
+}
+
+/// The payload the staged file `name` holds, if it names one.
+fn staged_payload(name: &str) -> Option<VidCommitment> {
+    let commitment = name
+        .split_once('.')
+        .map_or(name, |(commitment, _)| commitment);
+    commitment.parse().ok()
 }

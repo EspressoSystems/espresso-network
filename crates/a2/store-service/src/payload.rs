@@ -36,7 +36,10 @@ use self::{
     records::{PayloadRecord, Records},
     staging::{StagedWriter, Staging},
 };
-pub use self::{objects::Objects, staging::Uploader};
+pub use self::{
+    objects::Objects,
+    staging::{StagedBytes, Uploader},
+};
 use crate::{chain::ChainStore, with_causes};
 
 #[cfg(test)]
@@ -129,6 +132,11 @@ impl PayloadStore {
         let (staging, uploader) = Staging::open(dir, self.clone()).await?;
         self.staging = Some(staging);
         Ok((self, uploader))
+    }
+
+    /// How many bytes the store has staged, as it changes, if it stages.
+    pub fn staged_bytes(&self) -> Option<StagedBytes> {
+        self.staging.as_ref().map(Staging::staged_bytes)
     }
 
     /// The chain whose heights the payloads describe.

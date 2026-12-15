@@ -2,7 +2,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,6 +40,7 @@ use store_api::{
 };
 use tokio::{
     net::TcpListener,
+    sync::watch,
     time::{sleep, timeout},
 };
 use tonic::{
@@ -49,6 +53,7 @@ use crate::{
     LocalStore,
     chain::conformance::payload_commitment,
     epochs::tests::signed_record,
+    payload::StagedBytes,
     tests::{genesis, memory_store},
 };
 
@@ -144,6 +149,50 @@ async fn takes_and_acknowledges_offered_payloads() {
         .unbounded_send(payload_offer::Event::Head(second))
         .unwrap();
     eventually(async || log.acked_payloads().len() == 3).await;
+}
+
+/// A service whose staging area is full gives its payload stream back after the acknowledgement
+/// that filled it, so that consensus hands the next payloads to other services, and takes
+/// payloads again once uploads bring it a quarter below the limit.
+#[tokio::test]
+async fn takes_no_payloads_while_the_staging_area_is_full() {
+    let (log, _entries, offers) = FakeLog::new();
+    let addr = serve(&log).await;
+    let (staged, staged_rx) = watch::channel(0);
+    let limit = payloads::StagingLimit {
+        staged: StagedBytes::from_receiver(staged_rx),
+        max: 10,
+    };
+    let store = memory_store(None);
+    tokio::spawn(async move { payloads::run(addr, &store, Some(limit)).await });
+    eventually(async || log.payload_streams.load(Ordering::SeqCst) == 1).await;
+
+    // The payload the service takes next fills its staging area.
+    staged.send_replace(10);
+    let empty = Payload::empty().1;
+    let encoded = wire::encode(&payload_commitment(8)).unwrap();
+    let head = PayloadHead {
+        view: 2,
+        payload_commitment: encoded.clone(),
+        ns_table: Bytes::copy_from_slice(&empty.encode()),
+        size: 0,
+    };
+    offers
+        .unbounded_send(payload_offer::Event::Head(head))
+        .unwrap();
+    eventually(async || log.acked_payloads() == vec![(2, encoded.clone())]).await;
+    eventually(async || offers.is_closed()).await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(log.payload_streams.load(Ordering::SeqCst), 1);
+
+    // Just below the limit is not room enough.
+    staged.send_replace(9);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(log.payload_streams.load(Ordering::SeqCst), 1);
+
+    // Uploads make room.
+    staged.send_replace(7);
+    eventually(async || log.payload_streams.load(Ordering::SeqCst) == 2).await;
 }
 
 /// The state after a block, the stake tables with the membership they carry, and the service
@@ -320,6 +369,9 @@ struct FakeLog {
     offers: Mutex<Option<UnboundedReceiver<payload_offer::Event>>>,
     acked: Mutex<Vec<(u64, u64)>>,
     acked_payloads: Mutex<Vec<(u64, Bytes)>>,
+
+    /// How many payload streams were opened.
+    payload_streams: AtomicUsize,
     events_until: Mutex<Vec<Option<u64>>>,
 }
 
@@ -380,6 +432,7 @@ impl DecideLog for FakeLog {
         &self,
         _: Request<TakePayloadsRequest>,
     ) -> Result<Response<Self::TakePayloadsStream>, Status> {
+        self.payload_streams.fetch_add(1, Ordering::SeqCst);
         let taken = self.offers.lock().unwrap().take();
         let events = match taken {
             Some(events) => events.boxed(),
@@ -407,7 +460,7 @@ async fn ingesting(log: &Arc<FakeLog>) -> LocalStore {
     let ingesting = store.clone();
     tokio::spawn(async move { super::run(addr, &ingesting).await });
     let taking = store.clone();
-    tokio::spawn(async move { payloads::run(addr, &taking).await });
+    tokio::spawn(async move { payloads::run(addr, &taking, None).await });
     store
 }
 

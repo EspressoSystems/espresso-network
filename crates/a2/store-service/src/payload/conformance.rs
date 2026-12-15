@@ -210,6 +210,8 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
     let (staged, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
     hold(&staged, &commitment, &ns_table, payload.clone()).await;
     drop(uploader);
+    let staged_bytes = staged.staged_bytes().expect("the store stages");
+    assert_eq!(staged_bytes.now(), payload.len() as u64);
     let held = PayloadStatus {
         held: true,
         stored: false,
@@ -221,8 +223,10 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
     // A partial write, never reported durable.
     std::fs::write(dir.path().join(".partial"), b"x").unwrap();
 
-    // The next run uploads what is staged.
-    let (_, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
+    // The next run counts what is staged, but not the partial write, and uploads it.
+    let (staged, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
+    let mut staged_bytes = staged.staged_bytes().expect("the store stages");
+    assert_eq!(staged_bytes.now(), payload.len() as u64);
     tokio::spawn(uploader.run());
     timeout(Duration::from_secs(10), async {
         while !store.status(&commitment).await.unwrap().stored {
@@ -240,6 +244,16 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
     })
     .await
     .expect("nothing is left staged");
+    timeout(Duration::from_secs(10), staged_bytes.below(1))
+        .await
+        .expect("the upload takes the payload off the bytes staged");
+
+    // What else the directory holds does not count as staged.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("lost+found")).unwrap();
+    std::fs::write(dir.path().join("notes"), b"not a payload").unwrap();
+    let (staged, _uploader) = store.clone().staged(dir.path().into()).await.unwrap();
+    assert_eq!(staged.staged_bytes().expect("the store stages").now(), 0);
 }
 
 async fn prunes_only_payloads_no_block_has(store: PayloadStore) {
