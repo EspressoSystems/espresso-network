@@ -1,6 +1,7 @@
 pub(crate) mod common;
 
 mod block;
+mod certificate_relay;
 mod cliquenet;
 mod consensus;
 mod decided_vid_shares;
@@ -31,5 +32,6 @@ mod timeout_epoch_split;
 mod trace_contract;
 mod trace_recorder;
 mod transactions;
+mod transport_sender;
 mod upgrade;
 mod vid;

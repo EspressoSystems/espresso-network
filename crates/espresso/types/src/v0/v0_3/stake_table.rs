@@ -9,10 +9,13 @@ use async_lock::OnceCell;
 use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
-use hotshot_contract_adapter::sol_types::StakeTableV3::{
-    CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-    Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
-    ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+use hotshot_contract_adapter::{
+    sol_types::StakeTableV3::{
+        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
+        Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
+        ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    },
+    stake_table::SlhDsaKeyBytes,
 };
 use hotshot_types::{
     PeerConfig,
@@ -20,7 +23,9 @@ use hotshot_types::{
     data::EpochNumber,
     light_client::StateVerKey,
     network::PeerConfigKeys,
-    traits::signature_key::SignatureKey,
+    signature_key::BLSPubKey,
+    slh_dsa::SlhDsaPubKey,
+    traits::signature_key::{SchemeId, SignatureKey},
     x25519,
 };
 use itertools::Itertools;
@@ -29,12 +34,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use vbs::version::Version;
-use versions::NEW_PROTOCOL_VERSION;
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
 
 #[cfg(feature = "node")]
 use super::L1Client;
 use crate::{
-    AuthenticatedValidatorMap, SeqTypes,
+    AuthenticatedValidatorMap, PubKey, SeqTypes,
     traits::{MembershipPersistence, StateCatchup},
     v0::{ChainConfig, impls::StakeTableHash},
     v0_3::RewardAmount,
@@ -85,10 +90,13 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
     pub x25519_key: Option<x25519::PublicKey>,
     /// Network address.
     pub p2p_addr: Option<NetAddr>,
+    /// SLH-DSA key, which signs consensus messages from `SLH_DSA_VERSION` on.
+    pub slh_dsa_key: Option<SlhDsaKeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
 mod registered_validator_rlp {
+    use alloy::primitives::FixedBytes;
     use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
     use anyhow::Context;
 
@@ -112,6 +120,8 @@ mod registered_validator_rlp {
         state_ver_key: Option<Vec<u8>>,
         x25519_key: Option<Vec<u8>>,
         p2p_addr: Option<Vec<u8>>,
+        // An RLP string of the 32 bytes L1 stores; decoding rejects any other length.
+        slh_dsa_key: Option<FixedBytes<32>>,
     }
 
     impl<KEY: SignatureKey> TryFrom<&RegisteredValidator<KEY>> for RegisteredValidatorRlp {
@@ -153,6 +163,7 @@ mod registered_validator_rlp {
                     Some(addr) => Some(bincode::serialize(addr).context("serializing p2p2_addr")?),
                     None => None,
                 },
+                slh_dsa_key: v.slh_dsa_key.map(|key| FixedBytes(<[u8; 32]>::from(key))),
             })
         }
     }
@@ -191,6 +202,7 @@ mod registered_validator_rlp {
                 } else {
                     None
                 },
+                slh_dsa_key: v.slh_dsa_key.map(|bytes| SlhDsaKeyBytes::from(bytes.0)),
             })
         }
     }
@@ -221,7 +233,8 @@ mod registered_validator_rlp {
 }
 
 /// Validator eligible for consensus participation.
-/// Guaranteed to have valid BLS and Schnorr signatures.
+/// Guaranteed to have a Schnorr key and at least one consensus key (BLS or SLH-DSA), with
+/// valid registration signatures.
 /// This is a newtype wrapper around RegisteredValidator that guarantees authenticated=true.
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedValidator<KEY: SignatureKey>(RegisteredValidator<KEY>);
@@ -237,9 +250,9 @@ impl<'de, KEY: SignatureKey> Deserialize<'de> for AuthenticatedValidator<KEY> {
                 "cannot deserialize unauthenticated validator as AuthenticatedValidator",
             ));
         }
-        if inner.stake_table_key.is_none() {
+        if !inner.has_consensus_key() {
             return Err(serde::de::Error::custom(
-                "cannot deserialize validator without BLS key as AuthenticatedValidator",
+                "cannot deserialize validator without a consensus key as AuthenticatedValidator",
             ));
         }
         if inner.state_ver_key.is_none() {
@@ -280,7 +293,24 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     ///
     /// Operators are warned at startup on the version immediately preceding
     /// NEW_PROTOCOL if their on-chain entry is missing network info.
+    ///
+    /// # The SLH-DSA key
+    ///
+    /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key. The same
+    /// two-epoch window applies: the sets for the first two epochs at that version were
+    /// selected before it, so they may hold validators without one. Those epochs still sign
+    /// with BLS: an epoch's signature scheme follows the keys of its stake table
+    /// (`EpochMembership::signature_scheme`), not the protocol version.
+    ///
+    /// # The BLS key
+    ///
+    /// Below [`SLH_DSA_VERSION`] a stake table names its members by BLS key (see
+    /// [`consensus_scheme`]), so a validator registered without one is not eligible there, at
+    /// any version.
     pub fn ensure_eligible(&self, protocol_version: Version) -> Result<(), IneligibleValidator> {
+        if protocol_version < SLH_DSA_VERSION && self.stake_table_key.is_none() {
+            return Err(IneligibleValidator::MissingBlsKey);
+        }
         if protocol_version < NEW_PROTOCOL_VERSION {
             return Ok(());
         }
@@ -295,14 +325,11 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
             .map_err(|source| IneligibleValidator::InvalidP2pAddr {
                 addr: addr.clone(),
                 source,
-            })
-    }
-
-    pub fn stake_table_key(&self) -> &KEY {
-        self.0
-            .stake_table_key
-            .as_ref()
-            .expect("AuthenticatedValidator invariant: key is Some")
+            })?;
+        if protocol_version >= SLH_DSA_VERSION && self.slh_dsa_key.is_none() {
+            return Err(IneligibleValidator::MissingSlhDsaKey);
+        }
+        Ok(())
     }
 
     pub fn state_ver_key(&self) -> &StateVerKey {
@@ -310,6 +337,32 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
             .state_ver_key
             .as_ref()
             .expect("AuthenticatedValidator invariant: state_ver_key is Some")
+    }
+}
+
+impl AuthenticatedValidator<BLSPubKey> {
+    /// The key that names this validator in a stake table of `scheme`, or `None` if it has no
+    /// key of that scheme.
+    pub fn consensus_key(&self, scheme: SchemeId) -> Option<PubKey> {
+        match scheme {
+            SchemeId::Bls => self.stake_table_key.map(PubKey::Bls),
+            SchemeId::SlhDsa => {
+                let key = self.slh_dsa_key?;
+                SlhDsaPubKey::try_from(key.as_slice())
+                    .ok()
+                    .map(PubKey::SlhDsa)
+            },
+        }
+    }
+}
+
+/// The scheme of the keys that name the validators of a stake table selected at
+/// `protocol_version`: SLH-DSA from [`SLH_DSA_VERSION`] on, BLS below it.
+pub fn consensus_scheme(protocol_version: Version) -> SchemeId {
+    if protocol_version >= SLH_DSA_VERSION {
+        SchemeId::SlhDsa
+    } else {
+        SchemeId::Bls
     }
 }
 
@@ -332,6 +385,10 @@ pub enum IneligibleValidator {
     MissingX25519Key,
     #[error("missing p2p address")]
     MissingP2pAddr,
+    #[error("missing SLH-DSA key")]
+    MissingSlhDsaKey,
+    #[error("missing BLS key")]
+    MissingBlsKey,
     #[error("invalid p2p address {addr:?}: {source}")]
     InvalidP2pAddr {
         addr: NetAddr,
@@ -339,11 +396,17 @@ pub enum IneligibleValidator {
     },
 }
 
+impl<KEY: SignatureKey> RegisteredValidator<KEY> {
+    fn has_consensus_key(&self) -> bool {
+        self.stake_table_key.is_some() || self.slh_dsa_key.is_some()
+    }
+}
+
 impl<KEY: SignatureKey + Clone> TryFrom<&RegisteredValidator<KEY>> for AuthenticatedValidator<KEY> {
     type Error = UnauthenticatedValidatorError;
 
     fn try_from(v: &RegisteredValidator<KEY>) -> Result<Self, Self::Error> {
-        if !v.authenticated || v.stake_table_key.is_none() || v.state_ver_key.is_none() {
+        if !v.authenticated || !v.has_consensus_key() || v.state_ver_key.is_none() {
             return Err(UnauthenticatedValidatorError(v.account));
         }
         Ok(AuthenticatedValidator(v.clone()))
@@ -354,7 +417,7 @@ impl<KEY: SignatureKey> TryFrom<RegisteredValidator<KEY>> for AuthenticatedValid
     type Error = UnauthenticatedValidatorError;
 
     fn try_from(v: RegisteredValidator<KEY>) -> Result<Self, Self::Error> {
-        if !v.authenticated || v.stake_table_key.is_none() || v.state_ver_key.is_none() {
+        if !v.authenticated || !v.has_consensus_key() || v.state_ver_key.is_none() {
             return Err(UnauthenticatedValidatorError(v.account));
         }
         Ok(AuthenticatedValidator(v))
@@ -400,6 +463,10 @@ impl<KEY: SignatureKey> Committable for RegisteredValidator<KEY> {
         if let Some(addr) = &self.p2p_addr {
             builder = builder.var_size_field("p2p_addr", addr.unbracketed_string().as_bytes());
         }
+        // Likewise, slh_dsa_key is None until StakeTableV4 is deployed and the validator sets it.
+        if let Some(key) = &self.slh_dsa_key {
+            builder = builder.var_size_field("slh_dsa_key", key.as_slice());
+        }
 
         builder = builder.constant_str("delegators");
         for (address, stake) in self.delegators.iter().sorted() {
@@ -434,6 +501,7 @@ pub type IndexedStake = (
     EpochNumber,
     (AuthenticatedValidatorMap, Option<RewardAmount>),
     Option<StakeTableHash>,
+    SchemeId,
 );
 
 #[derive(Clone, derive_more::derive::Debug)]
@@ -641,6 +709,7 @@ mod tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: Some(p2p_addr),
+            slh_dsa_key: None,
         };
         assert_eq!(
             validator.commit().to_string(),
@@ -669,6 +738,7 @@ mod tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let unauthenticated = RegisteredValidator {
@@ -681,6 +751,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let auth_commitment = authenticated.commit();
@@ -703,6 +774,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         let json = serde_json::to_string(&v).unwrap();
         let v2: RegisteredValidator<BLSPubKey> = serde_json::from_str(&json).unwrap();
@@ -722,6 +794,7 @@ mod tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         assert!(AuthenticatedValidator::try_from(&v).is_err());
         assert!(AuthenticatedValidator::try_from(v).is_err());
@@ -739,6 +812,7 @@ mod tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         assert!(AuthenticatedValidator::try_from(&v).is_err());
         assert!(AuthenticatedValidator::try_from(v).is_err());
@@ -760,6 +834,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         let without_key: RegisteredValidator<BLSPubKey> = RegisteredValidator {
             account,
@@ -771,6 +846,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         assert_ne!(
             with_key.commit().as_ref() as &[u8],
@@ -794,6 +870,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         let without_schnorr: RegisteredValidator<BLSPubKey> = RegisteredValidator {
             account,
@@ -805,6 +882,7 @@ mod tests {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         assert_ne!(
             with_schnorr.commit().as_ref() as &[u8],
@@ -838,6 +916,7 @@ mod rlp_tests {
             authenticated: true,
             x25519_key: Some(x25519::Keypair::generate().unwrap().public_key()),
             p2p_addr: Some(NetAddr::named("localhost", 8080)),
+            slh_dsa_key: None,
         };
 
         let mut bytes = vec![];
@@ -861,6 +940,7 @@ mod rlp_tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let mut bytes = vec![];
@@ -900,6 +980,7 @@ mod rlp_tests {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
         let validator2 = RegisteredValidator::<BLSPubKey> {
             delegators: delegators2,

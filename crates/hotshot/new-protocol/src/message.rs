@@ -895,6 +895,7 @@ impl<T: NodeType, S> HasViewNumber for Message<T, S> {
 }
 
 pub struct OpaqueMessage<K> {
-    pub sender: K,
+    /// The keys the peer map binds to the transport source of the message.
+    pub source_keys: Vec<K>,
     pub data: Vec<u8>,
 }
