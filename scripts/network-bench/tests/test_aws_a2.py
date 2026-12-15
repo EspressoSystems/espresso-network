@@ -294,33 +294,43 @@ def test_the_api_instance_starts_once_the_storage_instance_listens():
     assert awsb.start_command("query") == "sudo docker start espresso-node"
 
 
-@pytest.mark.parametrize(
-    ("endpoints", "expected"),
-    [
-        ([], None),
-        ([{"id": "vpce-1", "tags": None}], "vpce-1"),
-        ([{"id": "vpce-1", "tags": ["Name"]}], "vpce-1"),
-    ],
-)
-def test_an_a2_fleet_reads_through_the_vpcs_endpoint(
-    endpoints: list, expected: str | None
-):
+def endpoints_reply(endpoints: list) -> Any:
+    """A runner whose default VPC has `endpoints`."""
     replies = [json.dumps(["vpc-1"]), json.dumps(endpoints)]
 
     def run(argv: list[str], env: dict | None = None) -> Any:
         return completed(stdout=replies.pop(0))
 
-    assert awsb.existing_s3_endpoint(run, "eu-west-1") == expected
+    return run
 
 
-def test_an_a2_fleet_refuses_the_endpoint_of_another_fleet():
-    replies = [
-        json.dumps(["vpc-1"]),
-        json.dumps([{"id": "vpce-1", "tags": [awsb.TAG_RUN]}]),
-    ]
+def test_preflight_accepts_a_vpc_without_an_s3_endpoint():
+    awsb.refuse_an_s3_endpoint(endpoints_reply([]), "eu-west-1")
 
-    def run(argv: list[str], env: dict | None = None) -> Any:
-        return completed(stdout=replies.pop(0))
 
-    with pytest.raises(awsb.Refused, match="another --a2 fleet"):
-        awsb.existing_s3_endpoint(run, "eu-west-1")
+@pytest.mark.parametrize("tags", [None, ["Name"]])
+def test_preflight_refuses_a_vpc_with_an_s3_endpoint(tags: list | None):
+    run = endpoints_reply([{"id": "vpce-1", "tags": tags}])
+    with pytest.raises(awsb.Refused, match="has an S3 gateway endpoint, vpce-1"):
+        awsb.refuse_an_s3_endpoint(run, "eu-west-1")
+
+
+def test_preflight_refuses_the_s3_endpoint_of_another_fleet():
+    run = endpoints_reply([{"id": "vpce-1", "tags": [awsb.TAG_RUN]}])
+    with pytest.raises(
+        awsb.Refused, match="belongs to another fleet: destroy or sweep"
+    ):
+        awsb.refuse_an_s3_endpoint(run, "eu-west-1")
+
+
+@pytest.mark.parametrize(
+    ("role", "fleet"),
+    [
+        ("espresso-bench-fleet1", "fleet1"),
+        ("espresso-bench-fleet1.host", "fleet1"),
+        ("espresso-bench-fleet1-host", "fleet1-host"),
+    ],
+)
+def test_the_hosts_role_is_its_fleets(role: str, fleet: str):
+    arn = f"arn:aws:iam::1:role/espresso-bench/eu-west-1/{role}"
+    assert awsb.role_fleet(arn) == fleet

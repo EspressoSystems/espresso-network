@@ -914,6 +914,7 @@ def test_sweep_terminates_then_deletes_group_and_key() -> None:
         ["ec2", "wait"],
         ["ec2", "delete-security-group"],
         ["ec2", "delete-key-pair"],
+        ["iam", "list-roles"],
     ]
     assert runner.ran("Key=espresso-bench-run,Values=run1")
 
