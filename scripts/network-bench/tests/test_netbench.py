@@ -4,6 +4,7 @@ import collections
 import dataclasses
 import functools
 import http.client
+import http.server
 import inspect
 import itertools
 import json
@@ -2270,6 +2271,37 @@ def test_a_read_timeout_surfaces_as_response_lost():
             netbench.HttpPool().request("POST", url, b"{}", timeout=0.2)
 
 
+def test_the_pool_sends_the_query_and_follows_redirects():
+    seen: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            if self.path.startswith("/from"):
+                self.send_response(307)
+                self.send_header("Location", "/to?b=2")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/from?a=1"
+        assert netbench.HttpPool().request("GET", url) == (200, b"ok")
+        assert seen == ["/from?a=1", "/to?b=2"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_a_refused_connection_is_not_response_lost():
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
@@ -2392,7 +2424,7 @@ def run_counters(
     cluster = fakes.FakeCluster(clock, ["node0", "node1", "node2", "node3"], {"node3"})
     holder.append(cluster)
     counters: list[dict[str, Any]] = []
-    urls = [cluster.urls[n] for n in ("node0", "node1", "node2")]
+    urls = [cluster.urls[n] + netbench.V1_METRICS for n in ("node0", "node1", "node2")]
     tx = json.dumps({"namespace": 1, "payload": base64.b64encode(b"x" * 100).decode()})
 
     async def main() -> None:
@@ -2478,7 +2510,7 @@ def test_drive_load_splits_validators_from_query_nodes(
     )
     seen: list[Any] = []
 
-    async def spy(*args: Any) -> tuple[float, float]:
+    async def spy(*args: Any, **kwargs: Any) -> tuple[float, float]:
         seen.extend(args[1:4])
         return 0.0, 1.0
 
@@ -2503,7 +2535,7 @@ def test_drive_load_polls_consensus_on_every_node_when_all_are_query_nodes(
     cluster = fakes.FakeCluster(clock, names, set(names))
     seen: list[Any] = []
 
-    async def spy(*args: Any) -> tuple[float, float]:
+    async def spy(*args: Any, **kwargs: Any) -> tuple[float, float]:
         seen.extend(args[1:4])
         return 0.0, 1.0
 
@@ -2522,7 +2554,7 @@ def test_a_node_down_at_the_end_has_no_final_metrics(
     cluster = fakes.FakeCluster(clock, ["node0", "node1", "node2"], {"node0"})
     cluster.kill("node2")
 
-    async def done(*_: Any) -> tuple[float, float]:
+    async def done(*_: Any, **__: Any) -> tuple[float, float]:
         return 0.0, 1.0
 
     monkeypatch.setattr(netbench, "generate_load", done)
