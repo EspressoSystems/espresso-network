@@ -1,6 +1,7 @@
 //! `SlhDsaKeyBytes`: the SLH-DSA public key of a validator, as the stake table contract stores it.
 
 use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_types::slh_dsa::SlhDsaPubKey;
 
 #[test]
 fn from_array_keeps_the_32_bytes() {
@@ -39,6 +40,15 @@ fn bincode_round_trip_keeps_the_key() {
     let bytes = bincode::serialize(&key).unwrap();
     let decoded: SlhDsaKeyBytes = bincode::deserialize(&bytes).unwrap();
     assert_eq!(decoded, key);
+}
+
+#[test]
+fn consensus_key_has_the_same_bytes() {
+    let bytes = key_bytes(5);
+
+    let key = SlhDsaPubKey::from(SlhDsaKeyBytes::from(bytes));
+
+    assert_eq!(key.as_bytes(), bytes.as_slice());
 }
 
 /// 32 distinct bytes, with values above 0x9f so that their hex form has the digits `a` to `f`.

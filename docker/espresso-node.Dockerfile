@@ -41,5 +41,5 @@ RUN chmod +x /bin/espresso-node
 ENV ESPRESSO_NODE_STORAGE_PATH=/store/espresso
 
 CMD ["/bin/espresso-node", "--", "http"]
-HEALTHCHECK --interval=1s --timeout=1s --retries=100 CMD curl --fail http://localhost:${ESPRESSO_NODE_API_PORT}/healthcheck  || exit 1
+HEALTHCHECK --start-period=300s --start-interval=1s --interval=30s --timeout=3s --retries=6 CMD curl --fail http://localhost:${ESPRESSO_NODE_API_PORT}/healthcheck  || exit 1
 EXPOSE ${ESPRESSO_NODE_API_PORT}

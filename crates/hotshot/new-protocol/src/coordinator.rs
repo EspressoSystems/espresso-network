@@ -57,13 +57,13 @@ use crate::{
     fetch::{Fetcher, Retry},
     helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
     leader_trace::LeaderTracerHandle,
-    logging::KeyPrefix,
+    logging::{KeyPrefix, KeyPrefixes},
     message::{
         self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
         MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
-        TransactionMessage, Unchecked, Validated, Vote2, payload::PayloadFetchMessage,
+        TransactionMessage, Validated, Vote2, payload::PayloadFetchMessage,
     },
-    network::Cliquenet,
+    network::{Cliquenet, Inbound},
     outbox::Outbox,
     proposal::{MalformedProposal, ProposalValidator, VidShareValidator, well_formed},
     serve::Server,
@@ -315,9 +315,9 @@ where
         consensus.seed_signed_proposals(signed);
         consensus.seed_proposals(unsigned.into_iter().map(|p| p.data));
         // `seed_parent` sets the current epoch from the anchor proposal;
-        // `resume_from_restart` positions the view so the node never
-        // re-enters a view it may have voted or proposed in before it went
-        // down.
+        // `resume_from_restart` enters the view after the high QC and bars
+        // voting and proposing in every view the node may have acted in
+        // before it went down.
         consensus.seed_parent(cert1, parent_proposal, reconstructed_blocks);
         // Restore the persisted lock; it can be newer than the anchor QC, so
         // this must run after `seed_parent`.
@@ -464,14 +464,18 @@ where
             .build()
     }
 
-    /// Emit `ViewChanged(current_view + 1)` and, if leader, a
+    /// Emit `ViewChanged` for the view consensus is in and, if leader, a
     /// `RequestBlockAndHeader`.
+    ///
+    /// `Consensus::resume_from_restart` must have placed consensus in that
+    /// view: a new `Consensus` is in the genesis view, which is no view to
+    /// start in.
     pub fn start(&mut self) {
-        let cur_view = self.consensus.current_view();
-        let next_view = cur_view + 1;
+        let view = self.consensus.current_view();
+        let parent_view = ViewNumber::new(view.saturating_sub(1));
         // Client requests are served before the outbox reaches the builder, so it must know the
         // view before that first `ViewChanged`.
-        self.block_builder.start_at(next_view);
+        self.block_builder.start_at(view);
         let epoch = self.consensus.current_epoch();
 
         if self.consensus.last_decided_leaf().view_number() == ViewNumber::genesis() {
@@ -500,18 +504,18 @@ where
         }
 
         self.outbox
-            .push_back(ConsensusOutput::ViewChanged(next_view, epoch));
+            .push_back(ConsensusOutput::ViewChanged(view, epoch));
 
-        if let Some(leader) = self.leader(next_view, epoch)
+        if let Some(leader) = self.leader(view, epoch)
             && leader == *self.consensus.signer().id(Some(epoch))
         {
             // No parent proposal when restarting past the anchor view: the
             // node cannot propose off the anchor for a later view; the
             // timeout path takes over instead.
-            if let Some(parent_proposal) = self.consensus.proposal_at(cur_view).cloned() {
+            if let Some(parent_proposal) = self.consensus.proposal_at(parent_view).cloned() {
                 self.consensus.push_block_request(
                     BlockAndHeaderRequest {
-                        view: next_view,
+                        view,
                         epoch,
                         parent_proposal,
                     },
@@ -1380,10 +1384,11 @@ where
         }
     }
 
-    pub(crate) fn on_network_message(
-        &mut self,
-        message: Message<T, Unchecked>,
-    ) -> Option<ConsensusInput<T>> {
+    pub(crate) fn on_network_message(&mut self, inbound: Inbound<T>) -> Option<ConsensusInput<T>> {
+        let Inbound {
+            message,
+            source_keys,
+        } = inbound;
         let sender = KeyPrefix::from(&message.sender);
         let node = self.node_id;
         match message.message_type {
@@ -1795,11 +1800,23 @@ where
             },
             MessageType::ProposalFetch(ProposalFetchMessage::Request(request)) => {
                 let view = request.view_number();
-                debug!(%node, %sender, %view, "recv proposal fetch request");
-                if !request.validate_sender(&message.sender) {
+                let source = KeyPrefixes(&source_keys);
+                debug!(%node, %source, %view, "recv proposal fetch request");
+                let requester = &request.payload.key;
+                if !source_keys.contains(requester) {
                     warn!(
                         %node,
-                        sender = %message.sender,
+                        %source,
+                        requester = %KeyPrefix::from(requester),
+                        %view,
+                        "ignoring proposal fetch request for a key its sender does not hold"
+                    );
+                    return None;
+                }
+                if !request.validate_sender(requester) {
+                    warn!(
+                        %node,
+                        requester = %KeyPrefix::from(requester),
                         %view,
                         "ignoring invalid proposal fetch request signature"
                     );
@@ -1814,7 +1831,7 @@ where
                 for proposal in proposals {
                     if let Err(err) = self.unicast_in(
                         self.slot_for(view),
-                        &message.sender,
+                        requester,
                         MessageType::ProposalFetch(ProposalFetchMessage::Response(Box::new(
                             proposal,
                         ))),
@@ -1827,7 +1844,8 @@ where
             },
             MessageType::ProposalFetch(ProposalFetchMessage::Response(proposal)) => {
                 debug!(
-                    %node, %sender,
+                    %node,
+                    source = %KeyPrefixes(&source_keys),
                     view = %proposal.data.view_number,
                     "recv proposal fetch response"
                 );
@@ -1880,11 +1898,13 @@ where
                 None
             },
             MessageType::External(data) => {
-                debug!(%node, %sender, bytes = data.len(), "recv external message");
-                let _ = self.external_tx.send(OpaqueMessage {
-                    sender: message.sender,
-                    data,
-                });
+                debug!(
+                    %node,
+                    source = %KeyPrefixes(&source_keys),
+                    bytes = data.len(),
+                    "recv external message"
+                );
+                let _ = self.external_tx.send(OpaqueMessage { source_keys, data });
                 None
             },
         }

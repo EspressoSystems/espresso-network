@@ -426,7 +426,8 @@ async fn received_before_marker(
         let message = timeout(Duration::from_secs(30), network.receive())
             .await
             .expect("the marker should arrive")
-            .unwrap();
+            .unwrap()
+            .message;
         if matches!(
             &message.message_type,
             MessageType::Consensus(ConsensusMessage::HighQc(cert)) if *cert == marker_cert
