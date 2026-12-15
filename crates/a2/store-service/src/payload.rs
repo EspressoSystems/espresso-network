@@ -8,7 +8,8 @@
 //! block or the payload.
 //!
 //! A payload is durable before it is in the object store if the store stages it on local disk
-//! first; see [`Staging`].
+//! first; see [`Staging`]. A store can keep the newest payloads it wrote in memory, for readers in
+//! its process; see [`PayloadStore::with_recent_payloads`].
 
 use std::{
     ops::Range,
@@ -33,6 +34,7 @@ use store_api::{
 
 use self::{
     objects::ObjectWriter,
+    recent::RecentPayloads,
     records::{PayloadRecord, Records},
     staging::{StagedWriter, Staging},
 };
@@ -48,6 +50,7 @@ mod mem;
 mod objects;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod recent;
 mod records;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -65,6 +68,7 @@ pub struct PayloadStore {
     objects: Objects,
     records: Arc<dyn Records>,
     staging: Option<Staging>,
+    recent: Option<Arc<RecentPayloads>>,
 }
 
 impl std::fmt::Debug for PayloadStore {
@@ -81,6 +85,7 @@ impl PayloadStore {
             objects,
             records: Arc::new(mem::Mem::default()),
             staging: None,
+            recent: None,
         }
     }
 
@@ -99,6 +104,7 @@ impl PayloadStore {
             objects,
             records: Arc::new(postgres::Postgres::new(pool).await?),
             staging: None,
+            recent: None,
         })
     }
 
@@ -118,6 +124,7 @@ impl PayloadStore {
             objects,
             records: Arc::new(sqlite::Sqlite::new(pool).await?),
             staging: None,
+            recent: None,
         })
     }
 
@@ -126,12 +133,23 @@ impl PayloadStore {
     ///
     /// The uploader must run for as long as the store is written to. `dir` is this process's own,
     /// and must outlive it. Staging lets a payload be reported durable without waiting for the
-    /// object store, and suits a store on a machine of its own; a store in the consensus node's
-    /// process would only add a copy on the node's own machine, so it uploads instead.
+    /// object store.
     pub async fn staged(mut self, dir: PathBuf) -> anyhow::Result<(Self, Uploader)> {
         let (staging, uploader) = Staging::open(dir, self.clone()).await?;
         self.staging = Some(staging);
         Ok((self, uploader))
+    }
+
+    /// The store, keeping the newest payloads [`Self::hold`] writes in memory, up to `bytes` of
+    /// them, for its clones to read from the buffers they were written from.
+    ///
+    /// A kept payload is read from memory as soon as it is durable, staged or not, and wherever
+    /// readers could fetch it from the object store. Payloads [`Self::upload`] writes, such as
+    /// those repair fetches for old heights, are not kept, so that they do not push out the newest
+    /// ones. For a process that both takes payloads from consensus and serves them.
+    pub fn with_recent_payloads(mut self, bytes: u64) -> Self {
+        self.recent = Some(Arc::new(RecentPayloads::new(bytes)));
+        self
     }
 
     /// How many bytes the store has staged, as it changes, if it stages.
@@ -155,20 +173,34 @@ impl PayloadStore {
 
     /// The payload `commitment`, or the bytes in `range` of it, cut to the payload.
     ///
-    /// A request for more than a chunk gets the payload's URL, if readers can reach the object
-    /// store. `None` until the payload is in the object store.
+    /// A payload the store keeps in memory is read from there. Otherwise, a request for more than a
+    /// chunk gets the payload's URL, if readers can reach the object store. `None` until the
+    /// payload is in the object store, or, if kept in memory, durable.
     pub async fn read(
         &self,
         commitment: &VidCommitment,
         range: Option<Range<u64>>,
     ) -> anyhow::Result<Option<PayloadSource>> {
         let record = self.records.record(commitment).await?.unwrap_or_default();
-        let (Some(info), true) = (record.info, record.stored) else {
+        let Some(info) = record.info else {
             return Ok(None);
         };
         let range = range.unwrap_or(0..info.size);
         let end = range.end.min(info.size);
         let start = range.start.min(end);
+        let recent = self.recent.as_ref();
+        if let Some(slices) = recent.and_then(|recent| recent.get(commitment, start..end)) {
+            // An empty range is one empty chunk, as below; readers take no chunk at all as none.
+            let slices = match slices.is_empty() {
+                true => vec![Bytes::new()],
+                false => slices,
+            };
+            let chunked = slices.into_iter().flat_map(chunks).map(Ok);
+            return Ok(Some(PayloadSource::Chunks(stream::iter(chunked).boxed())));
+        }
+        if !record.stored {
+            return Ok(None);
+        }
         if end - start > CHUNK_SIZE as u64
             && let Some(url) = self.objects.url(commitment)
         {
@@ -323,6 +355,11 @@ impl PayloadStore {
             return self.fill(commitment).await;
         }
         let mut scan = Scan::new(ns_table, size)?;
+        let mut kept = self
+            .recent
+            .as_ref()
+            .filter(|recent| stage && size <= recent.limit())
+            .map(|_| Vec::new());
         let staging = self.staging.as_ref().filter(|_| stage);
         let mut writer = match staging {
             Some(staging) => Writer::Staged(staging.writer(commitment).await?),
@@ -331,6 +368,9 @@ impl PayloadStore {
         let written = async {
             while let Some(chunk) = chunks.try_next().await? {
                 scan.update(&chunk)?;
+                if let Some(kept) = &mut kept {
+                    kept.push(chunk.clone());
+                }
                 writer.write(chunk).await?;
             }
             scan.finish()
@@ -358,6 +398,9 @@ impl PayloadStore {
             }
         }
         recorded?;
+        if let Some((recent, kept)) = self.recent.as_ref().zip(kept) {
+            recent.insert(*commitment, kept);
+        }
         self.fill(commitment).await
     }
 
