@@ -686,9 +686,12 @@ REGISTRY_GET_ATTEMPTS = 3
 FREEZE_STOP_TIMEOUT_S = 30.0
 DESTROY_RETRIES = 3
 DESTROY_BACKOFF_S = 20.0
-# The rds instance, its subnet and parameter groups, delete schedule group and IAM role
-# (under `IAM_ROLE_PATH` and the region) are all named `<RDS_PREFIX><fleet>`.
+# The rds instance, its subnet and parameter groups, delete schedule group and scheduler role
+# (under `IAM_ROLE_PATH` and the region) are all named `<RDS_PREFIX><fleet>`, and the hosts'
+# role and instance profile `<RDS_PREFIX><fleet><HOST_ROLE_SUFFIX>`.
 RDS_PREFIX = "espresso-bench-"
+# A fleet name has no dot, so no name with this suffix is another fleet's (terraform/payloads.tf).
+HOST_ROLE_SUFFIX = ".host"
 S3_ARN_PREFIX = "arn:aws:s3:::"
 IAM_ROLE_PATH = "/espresso-bench/"
 # delete-security-group right after termination fails with DependencyViolation until the
@@ -861,8 +864,6 @@ class Preflight(TypedDict):
     images: dict[str, ImageInfo]
     # The engine minor `rds_orderable` resolved; present when the fleet has an rds mode.
     rds_engine_version: NotRequired[str]
-    # `--a2`: the default VPC's S3 gateway endpoint, if any.
-    s3_endpoint: NotRequired[str | None]
 
 
 class CostLine(TypedDict):
@@ -948,12 +949,13 @@ class FleetManifest(TypedDict):
     pg_volume_id: NotRequired[str]
     rds_spec: NotRequired[RdsSpec]
     rds: NotRequired[RdsInfo]
-    # `--a2`: from `tofu output` after apply.
+    # From `tofu output` after apply; read by `--a2` fleets.
     payload_bucket: NotRequired["PayloadBucket"]
 
 
 class PayloadBucket(TypedDict):
-    """The S3 bucket of an `--a2` fleet, and the VPC endpoint its objects are read through."""
+    """The S3 bucket of a fleet, which an `--a2` fleet keeps payloads in, and the VPC endpoint
+    its objects are read through."""
 
     name: str
     region: str
@@ -2289,7 +2291,7 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
         check_prover_ctl(memory_mib[cfg.ctl_type])
     if cfg.tcp_cc == "bbr3" and arch != "amd64":
         raise Refused("--tcp-cc bbr3 needs the XanMod kernel, which is x86_64 only")
-    s3_endpoint = existing_s3_endpoint(run, cfg.region) if cfg.a2 else None
+    refuse_an_s3_endpoint(run, cfg.region)
     prices = fetch_prices(run, cfg.region, types)
     az = capable_az(run, cfg.region, types)
     ami_id = resolve_ami(run, cfg.region, arch)
@@ -2306,15 +2308,13 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
     }
     if rds_minor is not None:
         pre["rds_engine_version"] = rds_minor
-    if cfg.a2:
-        pre["s3_endpoint"] = s3_endpoint
     return pre
 
 
-def existing_s3_endpoint(run: Runner, region: str) -> str | None:
-    """The S3 gateway endpoint of the default VPC, if it has one, which an `--a2` fleet reads
-    its bucket through instead of creating its own: a route table takes one per service.
-    Refuses one another fleet created, which goes when that fleet does."""
+def refuse_an_s3_endpoint(run: Runner, region: str) -> None:
+    """Refuses a default VPC that has an S3 gateway endpoint already: every fleet creates its
+    own, which its payload bucket is read through, and a route table takes one per service. One
+    a fleet created is gone once that fleet is destroyed or swept."""
     vpcs = aws_json(
         run,
         "ec2",
@@ -2335,18 +2335,24 @@ def existing_s3_endpoint(run: Runner, region: str) -> str | None:
         f"Name=vpc-id,Values={vpcs[0]}",
         f"Name=service-name,Values=com.amazonaws.{region}.s3",
         "Name=vpc-endpoint-type,Values=Gateway",
+        # A swept endpoint stays `deleting` for a while, and is no fleet's any more.
+        "Name=vpc-endpoint-state,Values=pendingAcceptance,pending,available",
         "--query",
         "VpcEndpoints[].{id:VpcEndpointId,tags:Tags[].Key}",
         region=region,
     )
     if not endpoints:
-        return None
+        return
+    endpoint = endpoints[0]["id"]
     if TAG_RUN in (endpoints[0]["tags"] or []):
         raise Refused(
-            f"the default VPC's S3 endpoint {endpoints[0]['id']} belongs to another --a2 fleet, "
-            "which deletes it when it goes: run one --a2 fleet per region at a time"
+            f"the default VPC's S3 endpoint {endpoint} belongs to another fleet: destroy or "
+            "sweep it first"
         )
-    return endpoints[0]["id"]
+    raise Refused(
+        f"the default VPC of {region} has an S3 gateway endpoint, {endpoint}, and a fleet "
+        "creates its own: delete it or run in another region"
+    )
 
 
 def terraform_env() -> dict[str, str]:
@@ -5861,8 +5867,6 @@ def render_fleet_dir(
     if rds is not None:
         expires = utc_now(system.clock) + timedelta(seconds=estimate["ttl_s"])
         tfvars.update(rds_tfvars(rds, secrets.token_urlsafe(24), expires))
-    if cfg.a2:
-        tfvars["a2"] = {"s3_endpoint": pre.get("s3_endpoint")}
     # The tfvars and state carry the rds password.
     tf_dir.chmod(0o700)
     write_private_json(tf_dir / "terraform.tfvars.json", tfvars)
@@ -8003,7 +8007,8 @@ def cmd_destroy(args: argparse.Namespace, system: System) -> int:
             log.info("sweeping %s", orphan["name"])
             sweep(system, args.region, orphan["name"])
             mark_swept(OUT_ROOT / orphan["name"])
-        # `sweep` removes the role of a fleet that still has rds resources.
+        # `sweep` removes the roles of the fleet it is named, or of one that still has rds
+        # resources.
         swept_rds = rds_fleets(arn for o in orphans for arn in o["arns"])
         with_role = {o["name"] for o in orphans if has_role(o)} - swept_rds
         if with_role:
@@ -8244,8 +8249,8 @@ def group_runs(
     """Groups tag-API `{arn, tags}` mappings by run, sorted by owner then name. A terminated
     instance still shows up in both APIs for about an hour and is dropped, and so is a volume
     that is not in `volumes`, the ids EC2 has. `roles` are the ARNs
-    of scheduler IAM roles: the tag API does not list them, and a fleet whose other resources
-    are gone still counts through its role."""
+    of the fleets' IAM roles: the tag API does not list them, and a fleet whose other resources
+    are gone still counts through its roles."""
     live = {i["id"]: i for i in instances if i["state"] != "terminated"}
     existing = set(volumes)
     runs: dict[str, TaggedRun] = {}
@@ -8288,8 +8293,11 @@ def later(a: str | None, b: str | None) -> str | None:
 
 
 def role_fleet(role_arn: str) -> str:
-    """`fleet1` of `arn:aws:iam::1:role/espresso-bench/espresso-bench-fleet1`."""
-    return arn_parts(role_arn)[1].rpartition("/")[2].removeprefix(RDS_PREFIX)
+    """`fleet1` of `arn:aws:iam::1:role/espresso-bench/espresso-bench-fleet1`, its rds
+    scheduler role, and of `espresso-bench-fleet1.host`, its hosts' role. A fleet name has no
+    dot, so neither name is another fleet's."""
+    name = arn_parts(role_arn)[1].rpartition("/")[2]
+    return name.removeprefix(RDS_PREFIX).removesuffix(HOST_ROLE_SUFFIX)
 
 
 def local_phase(out_root: Path, name: str) -> str | None:
@@ -8325,7 +8333,7 @@ def classify_orphan(
 
 
 def role_orphan(tagged: TaggedRun, phase: str | None) -> str | None:
-    """A scheduler role left behind by a fleet with no other resource and no local state.
+    """Roles left behind by a fleet with no other resource and no local state.
     Another machine's `up` is exposed for the seconds between creating its role and its
     first tagged resource."""
     only_roles = all(arn_parts(arn)[0] == "role" for arn in tagged["arns"])
@@ -9594,8 +9602,8 @@ def sweep_plan(arns: list[str]) -> list[SweepStep]:
 
 
 def sweep(system: System, region: str, name: str | None) -> list[str]:
-    """Deletes what `tagged_resources` finds as `sweep_plan` orders it, then the scheduler role
-    of an rds fleet. Returns every ARN found."""
+    """Deletes what `tagged_resources` finds as `sweep_plan` orders it, then the roles of fleet
+    `name`, which every fleet has, and of each rds fleet found. Returns every ARN found."""
     arns = tagged_resources(system.run, region, name)
     for step in sweep_plan(arns):
         if step["action"] == "aws":
@@ -9608,10 +9616,7 @@ def sweep(system: System, region: str, name: str | None) -> list[str]:
             delete_bucket(system.run, region, step["resource"])
         else:
             delete_security_group(system, region, step["resource"])
-    fleets = rds_fleets(arns)
-    # The bucket's name does not name its fleet; its instance profile does.
-    if name is not None and any(arn.startswith(S3_ARN_PREFIX) for arn in arns):
-        fleets.add(name)
+    fleets = rds_fleets(arns) | ({name} if name is not None else set())
     if fleets:
         sweep_iam(system.run, region, fleets)
     return arns
@@ -9700,8 +9705,9 @@ def role_region(role_arn: str) -> str:
 
 
 def list_scheduler_roles(run: Runner, region: str) -> list[str]:
-    """ARNs of the IAM roles under `IAM_ROLE_PATH` of `region`. A profile without
-    `iam:ListRoles` sees none; only rds fleets create roles, and they need IAM rights anyway."""
+    """ARNs of the IAM roles under `IAM_ROLE_PATH` of `region`: the rds scheduler roles and the
+    hosts' roles. A profile without `iam:ListRoles` sees none, though every fleet creates a
+    role; it cannot create one either."""
     out = aws_json(
         run,
         "iam",
@@ -9714,13 +9720,13 @@ def list_scheduler_roles(run: Runner, region: str) -> list[str]:
         tolerate="AccessDenied",
     )
     if out is None:
-        log.warning("iam:ListRoles denied: scheduler roles are not listed")
+        log.warning("iam:ListRoles denied: fleet roles are not listed")
         return []
     return [arn for arn in out if role_region(arn) == region]
 
 
 def sweep_iam(run: Runner, region: str, fleets: set[str]) -> None:
-    """Deletes the scheduler role of each fleet in `fleets` that has one, inline policies
+    """Deletes the roles of each fleet in `fleets`, inline policies and instance profiles
     first."""
     for arn in list_scheduler_roles(run, region):
         if role_fleet(arn) not in fleets:
