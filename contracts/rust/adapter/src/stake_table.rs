@@ -1,5 +1,5 @@
 use alloy::{
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, FixedBytes},
     sol_types::SolValue,
 };
 use ark_bn254::G2Affine;
@@ -10,6 +10,7 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPubKey},
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -17,6 +18,7 @@ use jf_signature::{
     constants::{CS_ID_BLS_BN254, CS_ID_SCHNORR},
     schnorr,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     field_to_u256,
@@ -27,6 +29,48 @@ use crate::{
 // Allows us to implement From on existing Bytes type
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSignatureSol(pub Bytes);
+
+/// An SLH-DSA public key as the stake table contract stores it: 32 raw bytes, not parsed.
+///
+/// `StakeTableV4` takes the key as a `bytes32`: every 128-bit SLH-DSA parameter set has a 32-byte
+/// public key, and any 32 bytes are a well-formed key. JSON shows the key as a 0x hex string, like
+/// other L1 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SlhDsaKeyBytes(FixedBytes<32>);
+
+impl SlhDsaKeyBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<[u8; 32]> for SlhDsaKeyBytes {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(FixedBytes(bytes))
+    }
+}
+
+impl From<SlhDsaKeyBytes> for [u8; 32] {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        key.0.0
+    }
+}
+
+/// The key as consensus names a validator by it.
+impl From<SlhDsaKeyBytes> for SlhDsaPubKey {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        SlhDsaPubKey::try_from(key.as_slice())
+            .expect("the contract's SLH-DSA keys have the length of a consensus key")
+    }
+}
+
+// A consensus parameter set with another key length fails the build here rather than panicking in
+// the `expect` above.
+const _: () = assert!(
+    ConsensusParameterSet::PUBLIC_KEY_LEN == 32,
+    "the contract's SLH-DSA keys must have the length of a consensus key"
+);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
