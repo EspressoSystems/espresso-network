@@ -1,0 +1,154 @@
+use std::collections::{BTreeMap, HashSet};
+
+use hotshot_types::{data::ViewNumber, traits::node_implementation::NodeType};
+
+use crate::{
+    consensus::Consensus,
+    helpers::ViewEpoch,
+    message::certificate::{CertificateId, CertificateKind, FetchedCertificate},
+};
+
+/// The serving half of certificate fetching.
+///
+/// A node that announced a certificate it does not relay hands it to the
+/// peers that ask. It keeps no copy of its own: it answers from the
+/// certificates consensus retains, for as long as consensus retains them.
+pub struct CertificateServer<T: NodeType> {
+    /// The peers each certificate was sent to. A peer needs a certificate
+    /// once, and asking again must not buy it another copy.
+    served: BTreeMap<ViewEpoch, HashSet<(CertificateKind, T::SignatureKey)>>,
+}
+
+impl<T: NodeType> Default for CertificateServer<T> {
+    fn default() -> Self {
+        Self {
+            served: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: NodeType> CertificateServer<T> {
+    /// The certificate to send `requester` in answer to its request for `id`.
+    ///
+    /// None if this node does not hold the certificate, or has sent it to
+    /// `requester` before. Nothing is recorded for a certificate this node
+    /// does not hold, so what is kept is bounded by what consensus retains.
+    pub fn response(
+        &mut self,
+        id: &CertificateId<T>,
+        requester: &T::SignatureKey,
+        consensus: &Consensus<T>,
+    ) -> Option<FetchedCertificate<T>> {
+        let certificate = match id.kind {
+            CertificateKind::Certificate2 => consensus
+                .cert2_in(id.view, id.epoch)
+                .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)
+                .cloned()
+                .map(FetchedCertificate::Certificate2)?,
+        };
+        self.served
+            .entry(ViewEpoch(id.view, id.epoch))
+            .or_default()
+            .insert((id.kind, requester.clone()))
+            .then_some(certificate)
+    }
+
+    /// Forget who was sent the certificates of views before `floor`, the
+    /// decide floor, which consensus has dropped.
+    pub fn gc(&mut self, floor: ViewNumber) {
+        self.served = self.served.split_off(&ViewEpoch::start(floor));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use committable::Commitment;
+    use hotshot_example_types::node_types::TestTypes;
+    use hotshot_types::{
+        data::ViewNumber, signature_key::BLSPubKey, traits::signature_key::SignatureKey,
+    };
+
+    use super::CertificateServer;
+    use crate::{
+        message::certificate::{CertificateId, FetchedCertificate},
+        tests::common::utils::{ConsensusHarness, TestData},
+    };
+
+    fn key(index: u64) -> BLSPubKey {
+        BLSPubKey::generated_from_seed_indexed([0; 32], index).0
+    }
+
+    /// A node that holds the `Certificate2` of view 1, and the name of it.
+    async fn holder() -> (ConsensusHarness, CertificateId<TestTypes>) {
+        let view = TestData::new(1).await.views.swap_remove(0);
+        let mut harness = ConsensusHarness::new(0).await;
+        harness.apply(view.cert2_input()).await;
+        (harness, CertificateId::of_certificate2(&view.cert2))
+    }
+
+    /// The certificate a request names is what the node answers with.
+    #[tokio::test]
+    async fn a_held_certificate_is_served() {
+        let (harness, id) = holder().await;
+        let mut server = CertificateServer::default();
+
+        let Some(FetchedCertificate::Certificate2(cert2)) =
+            server.response(&id, &key(1), &harness.consensus)
+        else {
+            panic!("the node answers with its Certificate2");
+        };
+        assert_eq!(CertificateId::of_certificate2(&cert2), id);
+    }
+
+    /// Each peer is sent a certificate once: asking again buys nothing, and
+    /// one peer asking does not use up another's answer.
+    #[tokio::test]
+    async fn a_peer_is_served_a_certificate_once() {
+        let (harness, id) = holder().await;
+        let mut server = CertificateServer::default();
+
+        assert!(server.response(&id, &key(1), &harness.consensus).is_some());
+        assert!(server.response(&id, &key(1), &harness.consensus).is_none());
+        assert!(server.response(&id, &key(2), &harness.consensus).is_some());
+    }
+
+    /// A request for a certificate the node does not hold gets no answer and
+    /// leaves nothing behind, whether it names another view or another leaf.
+    #[tokio::test]
+    async fn a_certificate_the_node_does_not_hold_is_not_served() {
+        let (harness, id) = holder().await;
+        let mut server = CertificateServer::default();
+        let other_view = CertificateId {
+            view: id.view + 1,
+            ..id
+        };
+        let other_leaf = CertificateId {
+            leaf_commit: Commitment::from_raw([7; 32]),
+            ..id
+        };
+
+        for id in [other_view, other_leaf] {
+            assert!(server.response(&id, &key(1), &harness.consensus).is_none());
+        }
+        assert!(server.served.is_empty());
+        assert!(
+            server.response(&id, &key(1), &harness.consensus).is_some(),
+            "the refused requests did not use up the peer's answer"
+        );
+    }
+
+    /// Garbage collection keeps the record of the views consensus still
+    /// holds certificates of, which start at the floor.
+    #[tokio::test]
+    async fn gc_keeps_the_record_from_the_floor_on() {
+        let (harness, id) = holder().await;
+        let mut server = CertificateServer::default();
+        server.response(&id, &key(1), &harness.consensus);
+
+        server.gc(id.view);
+        assert!(server.response(&id, &key(1), &harness.consensus).is_none());
+
+        server.gc(ViewNumber::new(id.view.u64() + 1));
+        assert!(server.served.is_empty());
+    }
+}
