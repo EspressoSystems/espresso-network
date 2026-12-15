@@ -4689,147 +4689,203 @@ mod tests {
         Ok(())
     }
 
-    /// Tests for the StakeTable V3 -> V4 upgrade tooling.
-    mod stake_table_v4 {
+    /// Tests for the StakeTable upgrade tooling (V2 -> V3 and V3 -> V4).
+    mod stake_table_upgrade {
         use std::path::{Path, PathBuf};
 
         use alloy::{rpc::types::TransactionRequest, sol_types::SolCall};
+        use rstest::rstest;
 
         use super::*;
-        use crate::proposals::{
-            deployment_info::{Multisig, deployment_info, member_address},
-            multisig::{StakeTableV4UpgradeParams, upgrade_stake_table_v4_multisig_owner},
-            proposal_toml::ProposalToml,
-            timelock::{
-                StakeTableV4TimelockProposalParams, upgrade_stake_table_v4_timelock_proposal,
+        use crate::{
+            StakeTableUpgrade,
+            proposals::{
+                deployment_info::{Multisig, deployment_info, member_address},
+                multisig::{StakeTableUpgradeParams, upgrade_stake_table_multisig_owner},
+                proposal_toml::ProposalToml,
+                timelock::{
+                    StakeTableTimelockProposalParams, upgrade_stake_table_timelock_proposal,
+                },
+                verify::{decode_proposal, load_proposal_dir},
             },
-            verify::{decode_proposal, load_proposal_dir},
+            upgrade_stake_table,
         };
 
-        // ── upgrade_stake_table_v4 (EOA owner) ───────────────────────────────
+        // ── upgrade_stake_table (EOA owner) ──────────────────────────────────
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_keeps_v3_state() -> Result<()> {
+        async fn test_upgrade_stake_table_keeps_state(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             let validator = register_validator_and_delegate(&provider, &stack).await?;
 
-            let st_v3 = StakeTableV3::new(stack.proxy, &provider);
-            let validator_before = st_v3.validators(validator).call().await?;
-            let delegation_before = st_v3.delegations(validator, stack.owner).call().await?;
-            let active_stake_before = st_v3.activeStake().call().await?;
+            // These functions have the same ABI in every stake table version.
+            let st = StakeTableV3::new(stack.proxy, &provider);
+            let validator_before = st.validators(validator).call().await?;
+            let delegation_before = st.delegations(validator, stack.owner).call().await?;
+            let active_stake_before = st.activeStake().call().await?;
             assert!(delegation_before > U256::ZERO);
 
-            let receipt = upgrade_stake_table_v4(&provider, &mut contracts).await?;
+            let receipt = upgrade_stake_table(&provider, &mut contracts, upgrade).await?;
             assert!(receipt.status());
 
-            let st_v4 = StakeTableV4::new(stack.proxy, &provider);
-            assert_eq!(st_v4.getVersion().call().await?, (4, 0, 0).into());
+            assert_eq!(
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
+            );
             assert_eq!(
                 get_proxy_initialized_version(&provider, stack.proxy).await?,
-                4,
-                "initializeV4() must run during the upgrade"
+                expected.target_major,
+                "the reinitializer must run during the upgrade"
             );
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
-            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, v4_impl);
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
+            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, new_impl);
 
-            assert_eq!(st_v4.owner().call().await?, stack.owner);
-            assert_eq!(st_v4.token().call().await?, stack.token);
-            assert_eq!(st_v4.lightClient().call().await?, stack.light_client);
+            assert_eq!(st.owner().call().await?, stack.owner);
+            assert_eq!(st.token().call().await?, stack.token);
+            assert_eq!(st.lightClient().call().await?, stack.light_client);
             assert_eq!(
-                st_v4.exitEscrowPeriod().call().await?,
+                st.exitEscrowPeriod().call().await?,
                 stack.exit_escrow_period
             );
-            assert_eq!(st_v3.validators(validator).call().await?, validator_before);
+            assert_eq!(st.validators(validator).call().await?, validator_before);
             assert_eq!(
-                st_v3.delegations(validator, stack.owner).call().await?,
+                st.delegations(validator, stack.owner).call().await?,
                 delegation_before
             );
-            assert_eq!(st_v3.activeStake().call().await?, active_stake_before);
+            assert_eq!(st.activeStake().call().await?, active_stake_before);
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_second_run_succeeds() -> Result<()> {
+        async fn test_upgrade_stake_table_second_run_succeeds(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
-            upgrade_stake_table_v4(&provider, &mut contracts).await?;
-            let receipt = upgrade_stake_table_v4(&provider, &mut contracts).await?;
+            upgrade_stake_table(&provider, &mut contracts, upgrade).await?;
+            let receipt = upgrade_stake_table(&provider, &mut contracts, upgrade).await?;
             assert!(receipt.status());
 
-            let st_v4 = StakeTableV4::new(stack.proxy, &provider);
-            assert_eq!(st_v4.getVersion().call().await?, (4, 0, 0).into());
+            assert_eq!(
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
+            );
             assert_eq!(
                 get_proxy_initialized_version(&provider, stack.proxy).await?,
-                4
+                expected.target_major
             );
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_reuses_recorded_impl() -> Result<()> {
+        async fn test_upgrade_stake_table_reuses_recorded_impl(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
-            let predeployed = *StakeTableV4::deploy(&provider).await?.address();
-            contracts.insert(Contract::StakeTableV4, predeployed);
+            let predeployed = deploy_implementation(&provider, upgrade).await?;
+            contracts.insert(expected.implementation, predeployed);
 
-            upgrade_stake_table_v4(&provider, &mut contracts).await?;
+            upgrade_stake_table(&provider, &mut contracts, upgrade).await?;
 
-            assert_eq!(contracts.address(Contract::StakeTableV4), Some(predeployed));
+            assert_eq!(
+                contracts.address(expected.implementation),
+                Some(predeployed)
+            );
             assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, predeployed);
             assert_eq!(
-                StakeTableV4::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (4, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
             );
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_rejects_v2_proxy() -> Result<()> {
+        async fn test_upgrade_stake_table_rejects_too_old_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 2).await?;
+            let stack =
+                deploy_stake_table(&provider, l1_client, &mut contracts, expected.too_old_major)
+                    .await?;
 
             assert!(
-                upgrade_stake_table_v4(&provider, &mut contracts)
+                upgrade_stake_table(&provider, &mut contracts, upgrade)
                     .await
                     .is_err()
             );
             assert_eq!(
-                StakeTableV2::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (2, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.too_old_major, 0, 0)
             );
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_requires_stake_table_proxy() -> Result<()> {
+        async fn test_upgrade_stake_table_requires_stake_table_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
             let provider = ProviderBuilder::new().connect_anvil_with_wallet();
             let mut contracts = Contracts::new();
 
             assert!(
-                upgrade_stake_table_v4(&provider, &mut contracts)
+                upgrade_stake_table(&provider, &mut contracts, upgrade)
                     .await
                     .is_err()
             );
@@ -4839,8 +4895,12 @@ mod tests {
 
         // ── DeployerArgs ─────────────────────────────────────────────────────
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_deploy_to_stake_table_v4() -> Result<()> {
+        async fn test_deploy_to_stake_table(#[case] upgrade: StakeTableUpgrade) -> Result<()> {
+            let expected = expected(upgrade);
             let (anvil, provider, _l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
@@ -4870,17 +4930,19 @@ mod tests {
                 .use_timelock_owner(false)
                 .build()?;
 
-            args.deploy_to_stake_table_v4(&mut contracts).await?;
+            match upgrade {
+                StakeTableUpgrade::V3 => args.deploy_to_stake_table_v3(&mut contracts).await?,
+                StakeTableUpgrade::V4 => args.deploy_to_stake_table_v4(&mut contracts).await?,
+            }
 
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
             let st_proxy = contracts
                 .address(Contract::StakeTableProxy)
                 .expect("StakeTableProxy deployed");
-            let st = StakeTableV4::new(st_proxy, &provider);
-            assert_eq!(st.getVersion().call().await?.majorVersion, 4);
-            assert_eq!(read_proxy_impl(&provider, st_proxy).await?, v4_impl);
+            assert_eq!(version(&provider, st_proxy).await?.0, expected.target_major);
+            assert_eq!(read_proxy_impl(&provider, st_proxy).await?, new_impl);
 
             assert!(contracts.address(Contract::RewardClaimProxy).is_some());
             assert!(contracts.address(Contract::EspTokenV2).is_some());
@@ -4910,40 +4972,61 @@ mod tests {
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_deploy_stake_table_v4_eoa_owner_upgrades_proxy() -> Result<()> {
+        async fn test_deploy_stake_table_eoa_owner_upgrades_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
             let args = DeployerArgsBuilder::default()
                 .deployer(provider.clone())
                 .rpc_url(anvil.endpoint_url())
                 .build()?;
-            args.deploy(&mut contracts, Contract::StakeTableV4).await?;
+            args.deploy(&mut contracts, expected.implementation).await?;
 
             assert_eq!(
-                StakeTableV4::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (4, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
             );
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
-            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, v4_impl);
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
+            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, new_impl);
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_deploy_stake_table_v4_timelock_owner_writes_proposal() -> Result<()> {
+        async fn test_deploy_stake_table_timelock_owner_writes_proposal(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             let timelock =
                 hand_to_decaf_ops_timelock(&provider, &mut contracts, stack.proxy).await?;
 
@@ -4959,57 +5042,65 @@ mod tests {
                 .network("decaf".to_string())
                 .proposals_root(tmp.path().to_path_buf())
                 .build()?;
-            args.deploy(&mut contracts, Contract::StakeTableV4).await?;
+            args.deploy(&mut contracts, expected.implementation).await?;
 
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3,
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major,
                 "the timelock path must not upgrade the proxy"
             );
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
 
             let dir = single_proposal_dir(&tmp.path().join("decaf"))?;
             let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
             let (date, slug) = dir_name.split_once('-').expect("<YYYYMMDD>-<slug>");
             assert_eq!(date.len(), 8, "{dir_name}");
             assert!(date.chars().all(|c| c.is_ascii_digit()), "{dir_name}");
-            assert_eq!(slug, "stake-table-v4");
+            assert_eq!(slug, expected.kind);
             for file in ["schedule.json", "execute.json", "proposal.toml"] {
                 assert!(dir.join(file).exists(), "{file} missing in {dir:?}");
             }
 
             let toml = ProposalToml::load(&dir)?;
-            assert_eq!(toml.contract, "stake-table-v4");
+            assert_eq!(toml.contract, expected.kind);
             assert_eq!(toml.network, "decaf");
             assert_eq!(toml.proxy, stack.proxy);
-            assert_eq!(toml.new_impl, v4_impl);
+            assert_eq!(toml.new_impl, new_impl);
             assert_eq!(toml.timelock, timelock);
             assert_eq!(toml.salt, salt);
             assert_eq!(toml.delay, 300);
 
-            let upgrade = decode_proposal(load_proposal_dir(&dir)?)?;
-            assert_eq!(upgrade.outer_to, timelock);
-            assert_eq!(upgrade.proxy, stack.proxy);
-            assert_eq!(upgrade.new_impl, v4_impl);
-            assert_eq!(upgrade.init_data, initialize_v4_calldata());
-            assert_eq!(upgrade.salt, salt);
-            assert_eq!(upgrade.delay, delay);
+            let proposal = decode_proposal(load_proposal_dir(&dir)?)?;
+            assert_eq!(proposal.outer_to, timelock);
+            assert_eq!(proposal.proxy, stack.proxy);
+            assert_eq!(proposal.new_impl, new_impl);
+            assert_eq!(proposal.init_data, expected.init_data);
+            assert_eq!(proposal.salt, salt);
+            assert_eq!(proposal.delay, delay);
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_deploy_stake_table_v4_timelock_owner_requires_salt_and_delay() -> Result<()> {
+        async fn test_deploy_stake_table_timelock_owner_requires_salt_and_delay(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             hand_to_decaf_ops_timelock(&provider, &mut contracts, stack.proxy).await?;
 
             let tmp = tempfile::tempdir()?;
@@ -5027,7 +5118,7 @@ mod tests {
 
             let no_salt = base_args().timelock_operation_delay(delay).build()?;
             let err = no_salt
-                .deploy(&mut contracts, Contract::StakeTableV4)
+                .deploy(&mut contracts, expected.implementation)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("salt"), "{err}");
@@ -5037,7 +5128,7 @@ mod tests {
                 .timelock_operation_delay(delay)
                 .build()?;
             let err = zero_salt
-                .deploy(&mut contracts, Contract::StakeTableV4)
+                .deploy(&mut contracts, expected.implementation)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("salt"), "{err}");
@@ -5046,37 +5137,45 @@ mod tests {
                 .timelock_operation_salt(B256::repeat_byte(0x11).to_string())
                 .build()?;
             let err = no_delay
-                .deploy(&mut contracts, Contract::StakeTableV4)
+                .deploy(&mut contracts, expected.implementation)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("delay"), "{err}");
 
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major
             );
             assert!(!tmp.path().join("decaf").exists());
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_deploy_stake_table_v4_multisig_writes_safe_tx() -> Result<()> {
+        async fn test_deploy_stake_table_multisig_writes_safe_tx(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
             let multisig = Address::random();
             provider.anvil_set_code(multisig, nonce_stub(0)).await?;
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, multisig).await?;
 
             let tmp = tempfile::tempdir()?;
-            let output_path = tmp.path().join("stake_table_v4.json");
+            let output_path = tmp.path().join("stake_table.json");
             let args = DeployerArgsBuilder::default()
                 .deployer(provider.clone())
                 .rpc_url(anvil.endpoint_url())
@@ -5084,20 +5183,16 @@ mod tests {
                 .multisig(multisig)
                 .output_path(output_path.clone())
                 .build()?;
-            args.deploy(&mut contracts, Contract::StakeTableV4).await?;
+            args.deploy(&mut contracts, expected.implementation).await?;
 
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3,
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major,
                 "the multisig path must not upgrade the proxy"
             );
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
 
             let text = std::fs::read_to_string(&output_path)?;
             let json: serde_json::Value = serde_json::from_str(&text)?;
@@ -5106,130 +5201,158 @@ mod tests {
             let to: Address = txs[0]["to"].as_str().expect("to").parse()?;
             assert_eq!(to, stack.proxy);
             assert!(
-                text.to_lowercase().contains(&alloy::hex::encode(v4_impl)),
-                "the V4 implementation address is missing in {text}"
+                text.to_lowercase().contains(&alloy::hex::encode(new_impl)),
+                "the implementation address is missing in {text}"
             );
 
             Ok(())
         }
 
-        // ── upgrade_stake_table_v4_multisig_owner ────────────────────────────
+        // ── upgrade_stake_table_multisig_owner ───────────────────────────────
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_multisig_owner_calldata_upgrades_proxy() -> Result<()>
-        {
+        async fn test_upgrade_stake_table_multisig_owner_calldata_upgrades_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             let multisig = provider.get_accounts().await?[1];
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, multisig).await?;
 
-            let calldata = upgrade_stake_table_v4_multisig_owner(
+            let calldata = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: multisig,
                 },
                 MultisigOwnerCheck::Skip,
             )
             .await?;
 
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
             assert_eq!(calldata.to, stack.proxy);
             assert_eq!(
                 calldata.data,
-                upgrade_to_and_call(v4_impl, initialize_v4_calldata())
+                upgrade_to_and_call(new_impl, expected.init_data.clone())
             );
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3,
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major,
                 "encoding the calldata must not upgrade the proxy"
             );
 
             send_calldata(&provider, multisig, calldata.to, calldata.data).await?;
 
             assert_eq!(
-                StakeTableV4::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (4, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
             );
             assert_eq!(
                 get_proxy_initialized_version(&provider, stack.proxy).await?,
-                4
+                expected.target_major
             );
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_multisig_owner_already_initialized() -> Result<()> {
+        async fn test_upgrade_stake_table_multisig_owner_already_initialized(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
-            let first_impl = *StakeTableV4::deploy(&provider).await?.address();
-            let receipt = StakeTableV4::new(stack.proxy, &provider)
-                .upgradeToAndCall(first_impl, initialize_v4_calldata())
-                .send()
-                .await?
-                .get_receipt()
-                .await?;
-            assert!(receipt.status());
+            let first_impl = deploy_implementation(&provider, upgrade).await?;
+            send_calldata(
+                &provider,
+                stack.owner,
+                stack.proxy,
+                upgrade_to_and_call(first_impl, expected.init_data.clone()),
+            )
+            .await?;
 
             let multisig = provider.get_accounts().await?[1];
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, multisig).await?;
 
-            let calldata = upgrade_stake_table_v4_multisig_owner(
+            let calldata = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: multisig,
                 },
                 MultisigOwnerCheck::Skip,
             )
             .await?;
 
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
             assert_eq!(calldata.to, stack.proxy);
-            assert_eq!(calldata.data, upgrade_to_and_call(v4_impl, Bytes::new()));
+            assert_eq!(calldata.data, upgrade_to_and_call(new_impl, Bytes::new()));
 
             send_calldata(&provider, multisig, calldata.to, calldata.data).await?;
             assert_eq!(
-                StakeTableV4::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (4, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
             );
-            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, v4_impl);
+            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, new_impl);
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_multisig_owner_rejects_wrong_owner() -> Result<()> {
+        async fn test_upgrade_stake_table_multisig_owner_rejects_wrong_owner(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             let not_owner = provider.get_accounts().await?[1];
 
-            let result = upgrade_stake_table_v4_multisig_owner(
+            let result = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: not_owner,
                 },
                 MultisigOwnerCheck::Skip,
@@ -5237,31 +5360,40 @@ mod tests {
             .await;
             assert!(result.is_err());
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major
             );
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_multisig_owner_require_contract() -> Result<()> {
+        async fn test_upgrade_stake_table_multisig_owner_require_contract(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
 
             let eoa_owner = provider.get_accounts().await?[1];
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, eoa_owner)
                 .await?;
-            let result = upgrade_stake_table_v4_multisig_owner(
+            let result = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: eoa_owner,
                 },
                 MultisigOwnerCheck::RequireContract,
@@ -5282,10 +5414,11 @@ mod tests {
                 .await?;
             assert!(receipt.status());
 
-            let calldata = upgrade_stake_table_v4_multisig_owner(
+            let calldata = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: contract_owner,
                 },
                 MultisigOwnerCheck::RequireContract,
@@ -5296,19 +5429,28 @@ mod tests {
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_multisig_owner_rejects_v2_proxy() -> Result<()> {
+        async fn test_upgrade_stake_table_multisig_owner_rejects_too_old_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 2).await?;
+            let stack =
+                deploy_stake_table(&provider, l1_client, &mut contracts, expected.too_old_major)
+                    .await?;
             let multisig = provider.get_accounts().await?[1];
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, multisig).await?;
 
-            let result = upgrade_stake_table_v4_multisig_owner(
+            let result = upgrade_stake_table_multisig_owner(
                 &provider,
                 &mut contracts,
-                StakeTableV4UpgradeParams {
+                upgrade,
+                StakeTableUpgradeParams {
                     multisig_address: multisig,
                 },
                 MultisigOwnerCheck::Skip,
@@ -5316,24 +5458,33 @@ mod tests {
             .await;
             assert!(result.is_err());
             assert_eq!(
-                StakeTableV2::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (2, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.too_old_major, 0, 0)
             );
 
             Ok(())
         }
 
-        // ── upgrade_stake_table_v4_timelock_proposal ─────────────────────────
+        // ── upgrade_stake_table_timelock_proposal ────────────────────────────
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_timelock_proposal_schedule_execute() -> Result<()> {
+        async fn test_upgrade_stake_table_timelock_proposal_schedule_execute(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             let timelock = deploy_ops_timelock(
                 &provider,
                 &mut contracts,
@@ -5346,22 +5497,23 @@ mod tests {
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, timelock).await?;
 
             let salt = B256::repeat_byte(0x44);
-            let proposal = upgrade_stake_table_v4_timelock_proposal(
+            let proposal = upgrade_stake_table_timelock_proposal(
                 &provider,
                 &mut contracts,
-                StakeTableV4TimelockProposalParams {
+                upgrade,
+                StakeTableTimelockProposalParams {
                     salt,
                     delay: U256::ZERO,
                 },
             )
             .await?;
 
-            let v4_impl = contracts
-                .address(Contract::StakeTableV4)
-                .expect("StakeTableV4 implementation recorded");
+            let new_impl = contracts
+                .address(expected.implementation)
+                .expect("implementation recorded");
             assert_eq!(proposal.proxy_addr, stack.proxy);
             assert_eq!(proposal.timelock_addr, timelock);
-            assert_eq!(proposal.v4_impl_addr, v4_impl);
+            assert_eq!(proposal.impl_addr, new_impl);
             assert_eq!(proposal.schedule.to, timelock);
             assert_eq!(proposal.execute.to, timelock);
 
@@ -5370,15 +5522,11 @@ mod tests {
             assert_eq!(schedule.salt, salt);
             assert_eq!(
                 schedule.data,
-                upgrade_to_and_call(v4_impl, initialize_v4_calldata())
+                upgrade_to_and_call(new_impl, expected.init_data.clone())
             );
             assert_eq!(
-                StakeTableV3::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                3,
+                version(&provider, stack.proxy).await?.0,
+                expected.previous_major,
                 "encoding the proposal must not upgrade the proxy"
             );
 
@@ -5386,28 +5534,36 @@ mod tests {
             send_calldata(&provider, stack.owner, timelock, proposal.execute.data).await?;
 
             assert_eq!(
-                StakeTableV4::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (4, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.target_major, 0, 0)
             );
             assert_eq!(
                 get_proxy_initialized_version(&provider, stack.proxy).await?,
-                4
+                expected.target_major
             );
-            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, v4_impl);
+            assert_eq!(read_proxy_impl(&provider, stack.proxy).await?, new_impl);
 
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_timelock_proposal_rejects_non_timelock_owner()
-        -> Result<()> {
+        async fn test_upgrade_stake_table_timelock_proposal_rejects_non_timelock_owner(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 3).await?;
+            let stack = deploy_stake_table(
+                &provider,
+                l1_client,
+                &mut contracts,
+                expected.previous_major,
+            )
+            .await?;
             deploy_ops_timelock(
                 &provider,
                 &mut contracts,
@@ -5418,10 +5574,11 @@ mod tests {
             )
             .await?;
 
-            let result = upgrade_stake_table_v4_timelock_proposal(
+            let result = upgrade_stake_table_timelock_proposal(
                 &provider,
                 &mut contracts,
-                StakeTableV4TimelockProposalParams {
+                upgrade,
+                StakeTableTimelockProposalParams {
                     salt: B256::repeat_byte(0x44),
                     delay: U256::ZERO,
                 },
@@ -5432,12 +5589,20 @@ mod tests {
             Ok(())
         }
 
+        #[rstest]
+        #[case::v3(StakeTableUpgrade::V3)]
+        #[case::v4(StakeTableUpgrade::V4)]
         #[test_log::test(tokio::test)]
-        async fn test_upgrade_stake_table_v4_timelock_proposal_rejects_v2_proxy() -> Result<()> {
+        async fn test_upgrade_stake_table_timelock_proposal_rejects_too_old_proxy(
+            #[case] upgrade: StakeTableUpgrade,
+        ) -> Result<()> {
+            let expected = expected(upgrade);
             let (_anvil, provider, l1_client) =
                 ProviderBuilder::new().connect_anvil_with_l1_client()?;
             let mut contracts = Contracts::new();
-            let stack = deploy_stake_table(&provider, l1_client, &mut contracts, 2).await?;
+            let stack =
+                deploy_stake_table(&provider, l1_client, &mut contracts, expected.too_old_major)
+                    .await?;
             let timelock = deploy_ops_timelock(
                 &provider,
                 &mut contracts,
@@ -5449,10 +5614,11 @@ mod tests {
             .await?;
             transfer_ownership(&provider, Contract::StakeTableProxy, stack.proxy, timelock).await?;
 
-            let result = upgrade_stake_table_v4_timelock_proposal(
+            let result = upgrade_stake_table_timelock_proposal(
                 &provider,
                 &mut contracts,
-                StakeTableV4TimelockProposalParams {
+                upgrade,
+                StakeTableTimelockProposalParams {
                     salt: B256::repeat_byte(0x44),
                     delay: U256::ZERO,
                 },
@@ -5460,11 +5626,8 @@ mod tests {
             .await;
             assert!(result.is_err());
             assert_eq!(
-                StakeTableV2::new(stack.proxy, &provider)
-                    .getVersion()
-                    .call()
-                    .await?,
-                (2, 0, 0).into()
+                version(&provider, stack.proxy).await?,
+                (expected.too_old_major, 0, 0)
             );
 
             Ok(())
@@ -5472,8 +5635,75 @@ mod tests {
 
         // ── Helpers ──────────────────────────────────────────────────────────
 
+        /// What an upgrade must do, written out for each version. The tests do not take
+        /// these values from `StakeTableUpgrade`, so they do not check the code with itself.
+        struct Expected {
+            /// A major version below the lowest one the upgrade accepts.
+            too_old_major: u8,
+            /// The major version of the proxy before the upgrade.
+            previous_major: u8,
+            /// The major version of the proxy after the upgrade.
+            target_major: u8,
+            /// The implementation recorded in `Contracts`, also the builder's deploy target.
+            implementation: Contract,
+            /// The reinitializer calldata of the target version.
+            init_data: Bytes,
+            /// The proposal kind: `proposal.toml` `contract` and the default slug.
+            kind: &'static str,
+        }
+
+        fn expected(upgrade: StakeTableUpgrade) -> Expected {
+            match upgrade {
+                StakeTableUpgrade::V3 => Expected {
+                    too_old_major: 1,
+                    previous_major: 2,
+                    target_major: 3,
+                    implementation: Contract::StakeTableV3,
+                    init_data: StakeTableV3::initializeV3Call {}.abi_encode().into(),
+                    kind: "stake-table-v3",
+                },
+                StakeTableUpgrade::V4 => Expected {
+                    too_old_major: 2,
+                    previous_major: 3,
+                    target_major: 4,
+                    implementation: Contract::StakeTableV4,
+                    init_data: StakeTableV4::initializeV4Call {}.abi_encode().into(),
+                    kind: "stake-table-v4",
+                },
+            }
+        }
+
+        /// Deploy an implementation of the upgrade's target version, without recording it
+        /// in `Contracts`.
+        async fn deploy_implementation(
+            provider: &HttpProviderWithWallet,
+            upgrade: StakeTableUpgrade,
+        ) -> Result<Address> {
+            Ok(match upgrade {
+                StakeTableUpgrade::V3 => *StakeTableV3::deploy(provider).await?.address(),
+                StakeTableUpgrade::V4 => *StakeTableV4::deploy(provider).await?.address(),
+            })
+        }
+
+        /// The proxy's `getVersion()`, which has the same ABI in every stake table version.
+        async fn version(
+            provider: &HttpProviderWithWallet,
+            proxy: Address,
+        ) -> Result<(u8, u8, u8)> {
+            let version = StakeTableV3::new(proxy, provider)
+                .getVersion()
+                .call()
+                .await?;
+            Ok((
+                version.majorVersion,
+                version.minorVersion,
+                version.patchVersion,
+            ))
+        }
+
         /// A stake table proxy owned by the deployer, and the contracts it points to.
         struct StakeTableStack {
+            major: u8,
             owner: Address,
             token: Address,
             light_client: Address,
@@ -5482,7 +5712,7 @@ mod tests {
         }
 
         /// Deploy a token, a light client and a stake table proxy owned by the deployer,
-        /// then bring the proxy to `major` (2 or 3) with the existing upgrade tooling.
+        /// then bring the proxy to `major` (1, 2 or 3).
         async fn deploy_stake_table(
             provider: &HttpProviderWithWallet,
             l1_client: L1Client,
@@ -5511,19 +5741,15 @@ mod tests {
                 owner,
             )
             .await?;
-            upgrade_stake_table_v2(provider, l1_client, contracts, owner, owner).await?;
-            if major >= 3 {
-                upgrade_stake_table_v3(provider, contracts).await?;
+            if major >= 2 {
+                upgrade_stake_table_v2(provider, l1_client, contracts, owner, owner).await?;
             }
-            assert_eq!(
-                StakeTableV3::new(proxy, provider)
-                    .getVersion()
-                    .call()
-                    .await?
-                    .majorVersion,
-                major
-            );
+            if major >= 3 {
+                upgrade_v2_proxy_to_v3(provider, contracts, proxy).await?;
+            }
+            assert_eq!(version(provider, proxy).await?, (major, 0, 0));
             Ok(StakeTableStack {
+                major,
                 owner,
                 token,
                 light_client,
@@ -5532,29 +5758,75 @@ mod tests {
             })
         }
 
-        /// Register the deployer as a validator with the V3 call and delegate to it.
+        /// Upgrade a V2 proxy to V3 with plain contract calls, so the setup does not use
+        /// the upgrade code under test.
+        async fn upgrade_v2_proxy_to_v3(
+            provider: &HttpProviderWithWallet,
+            contracts: &mut Contracts,
+            proxy: Address,
+        ) -> Result<()> {
+            let v3_impl = contracts
+                .deploy(
+                    Contract::StakeTableV3,
+                    StakeTableV3::deploy_builder(provider),
+                )
+                .await?;
+            let receipt = StakeTableV3::new(proxy, provider)
+                .upgradeToAndCall(
+                    v3_impl,
+                    StakeTableV3::initializeV3Call {}.abi_encode().into(),
+                )
+                .send()
+                .await?
+                .get_receipt()
+                .await?;
+            assert!(receipt.status());
+            Ok(())
+        }
+
+        /// Register the deployer as a validator with the registration call of the proxy's
+        /// version, and delegate to it.
         async fn register_validator_and_delegate(
             provider: &HttpProviderWithWallet,
             stack: &StakeTableStack,
         ) -> Result<Address> {
             let validator =
                 TestValidator::random_update_keys(stack.owner, 500).with_x25519_key([7u8; 32]);
+            // The V3 binding encodes `registerValidatorV2` the same way as the V2 binding.
             let st = StakeTableV3::new(stack.proxy, provider);
-            let receipt = st
-                .registerValidatorV3(
-                    validator.bls_vk,
-                    validator.schnorr_vk,
-                    validator.bls_sig.into(),
-                    validator.schnorr_sig.clone(),
-                    validator.commission,
-                    String::new(),
-                    B256::from(validator.x25519_key),
-                    validator.p2p_addr.clone(),
-                )
-                .send()
-                .await?
-                .get_receipt()
-                .await?;
+            let receipt = match stack.major {
+                2 => {
+                    st.registerValidatorV2(
+                        validator.bls_vk,
+                        validator.schnorr_vk,
+                        validator.bls_sig.into(),
+                        validator.schnorr_sig.clone(),
+                        validator.commission,
+                        String::new(),
+                    )
+                    .send()
+                    .await?
+                    .get_receipt()
+                    .await?
+                },
+                3 => {
+                    st.registerValidatorV3(
+                        validator.bls_vk,
+                        validator.schnorr_vk,
+                        validator.bls_sig.into(),
+                        validator.schnorr_sig.clone(),
+                        validator.commission,
+                        String::new(),
+                        B256::from(validator.x25519_key),
+                        validator.p2p_addr.clone(),
+                    )
+                    .send()
+                    .await?
+                    .get_receipt()
+                    .await?
+                },
+                major => panic!("no validator registration for a V{major} proxy"),
+            };
             assert!(receipt.status());
 
             let amount = parse_ether("100")?;
@@ -5615,10 +5887,6 @@ mod tests {
             let receipt = provider.send_transaction(tx).await?.get_receipt().await?;
             assert!(receipt.status(), "{receipt:?}");
             Ok(())
-        }
-
-        fn initialize_v4_calldata() -> Bytes {
-            StakeTableV4::initializeV4Call {}.abi_encode().into()
         }
 
         fn upgrade_to_and_call(new_impl: Address, data: Bytes) -> Bytes {

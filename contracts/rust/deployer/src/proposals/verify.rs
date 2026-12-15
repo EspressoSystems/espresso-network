@@ -1558,6 +1558,7 @@ mod tests {
         primitives::{Address, B256, Bytes, U256},
         sol_types::SolCall,
     };
+    use rstest::rstest;
 
     use super::*;
     use crate::proposals::proposal_toml::{PhaseToml, ProposalToml};
@@ -2539,87 +2540,152 @@ mod tests {
         cbor
     }
 
-    // ── StakeTable V4 ─────────────────────────────────────────────────────
+    // ── StakeTable V3 and V4 ──────────────────────────────────────────────
 
-    #[test]
-    fn test_verify_contract_kind_arg_stake_table_v4() {
-        assert_eq!(ContractKindArg::StakeTableV4.as_str(), "stake-table-v4");
-        assert_eq!(
-            ContractKindArg::from_str("stake-table-v4", false).unwrap(),
-            ContractKindArg::StakeTableV4
-        );
-        assert_eq!(
-            ContractKindArg::from_str(ContractKindArg::StakeTableV4.as_str(), true).unwrap(),
-            ContractKindArg::StakeTableV4
-        );
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, "stake-table-v3")]
+    #[case::v4(ContractKindArg::StakeTableV4, "stake-table-v4")]
+    fn test_verify_contract_kind_arg_stake_table(#[case] arg: ContractKindArg, #[case] kind: &str) {
+        assert_eq!(arg.as_str(), kind);
+        assert_eq!(ContractKindArg::from_str(kind, false).unwrap(), arg);
+        assert_eq!(ContractKindArg::from_str(arg.as_str(), true).unwrap(), arg);
     }
 
-    #[test]
-    fn test_verify_contract_kind_stake_table_v4() {
-        use hotshot_contract_adapter::sol_types::StakeTableV4;
-
-        let k = contract_kind(ContractKindArg::StakeTableV4);
-        assert_eq!(k.name, "StakeTableV4");
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        "StakeTableV3",
+        &StakeTableV3::DEPLOYED_BYTECODE[..],
+        StakeTableV3::initializeV3Call::SELECTOR,
+        3,
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        "StakeTableV4",
+        &StakeTableV4::DEPLOYED_BYTECODE[..],
+        StakeTableV4::initializeV4Call::SELECTOR,
+        4,
+        3
+    )]
+    fn test_verify_contract_kind_stake_table(
+        #[case] arg: ContractKindArg,
+        #[case] name: &str,
+        #[case] deployed_bytecode: &[u8],
+        #[case] selector: [u8; 4],
+        #[case] target_major: u8,
+        #[case] previous_major: u8,
+    ) {
+        let k = contract_kind(arg);
+        assert_eq!(k.name, name);
         assert!(
-            k.deployed_bytecode == &StakeTableV4::DEPLOYED_BYTECODE[..],
-            "deployed_bytecode is not StakeTableV4::DEPLOYED_BYTECODE"
+            k.deployed_bytecode == deployed_bytecode,
+            "deployed_bytecode is not the {name} binding's DEPLOYED_BYTECODE"
         );
         assert_eq!(
             k.expected_init,
             Some(ExpectedInit {
-                selector: StakeTableV4::initializeV4Call::SELECTOR,
-                target_major: 4,
+                selector,
+                target_major,
             })
         );
         assert_eq!(k.owner_accessor, OwnerAccessor::Owner);
         assert_eq!(k.timelock_kind, TimelockKind::Ops);
-        assert_eq!(k.expected_prev_major, Some(3));
+        assert_eq!(k.expected_prev_major, Some(previous_major));
     }
 
-    /// A V3 -> V4 proposal that calls initializeV4() passes.
-    #[test]
-    fn test_verify_stake_table_v4_initialize_v4_at_v3_ok() {
-        use hotshot_contract_adapter::sol_types::StakeTableV4;
-
-        let kind = contract_kind(ContractKindArg::StakeTableV4);
-        let data = Bytes::from(StakeTableV4::initializeV4Call {}.abi_encode());
-        let row = check_init_selector(&kind, &data, Some(3));
+    /// An upgrade proposal from the previous major that calls the target's
+    /// reinitializer passes.
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        StakeTableV3::initializeV3Call {}.abi_encode().into(),
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        StakeTableV4::initializeV4Call {}.abi_encode().into(),
+        3
+    )]
+    fn test_verify_stake_table_initializer_at_previous_major_ok(
+        #[case] arg: ContractKindArg,
+        #[case] init_data: Bytes,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &init_data, Some(previous_major));
         assert!(row.pass, "{}", row.detail);
     }
 
-    /// A V3 -> V4 proposal with empty init data would skip initializeV4(); must FAIL.
-    #[test]
-    fn test_verify_stake_table_v4_empty_init_at_v3_fails() {
-        let kind = contract_kind(ContractKindArg::StakeTableV4);
-        let row = check_init_selector(&kind, &Bytes::new(), Some(3));
+    /// An upgrade proposal from the previous major with empty init data would skip the
+    /// reinitializer; must FAIL.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, 2)]
+    #[case::v4(ContractKindArg::StakeTableV4, 3)]
+    fn test_verify_stake_table_empty_init_at_previous_major_fails(
+        #[case] arg: ContractKindArg,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &Bytes::new(), Some(previous_major));
         assert!(!row.pass, "{}", row.detail);
         assert!(row.detail.contains("would never run"), "{}", row.detail);
     }
 
-    /// Empty init data is fine once the proxy is already at V4.
-    #[test]
-    fn test_verify_stake_table_v4_empty_init_at_v4_ok() {
-        let kind = contract_kind(ContractKindArg::StakeTableV4);
-        let row = check_init_selector(&kind, &Bytes::new(), Some(4));
+    /// Empty init data is fine once the proxy is already at the target major.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, 3)]
+    #[case::v4(ContractKindArg::StakeTableV4, 4)]
+    fn test_verify_stake_table_empty_init_at_target_major_ok(
+        #[case] arg: ContractKindArg,
+        #[case] target_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &Bytes::new(), Some(target_major));
         assert!(row.pass, "{}", row.detail);
     }
 
-    /// A V4 proposal that calls the V3 reinitializer must FAIL.
-    #[test]
-    fn test_verify_stake_table_v4_initialize_v3_fails() {
-        let kind = contract_kind(ContractKindArg::StakeTableV4);
-        let data = Bytes::from(StakeTableV3::initializeV3Call {}.abi_encode());
-        let row = check_init_selector(&kind, &data, Some(3));
+    /// An upgrade proposal that calls the previous version's reinitializer must FAIL.
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        StakeTableV2::initializeV2Call {
+            pauser: Address::ZERO,
+            admin: Address::ZERO,
+            initialActiveStake: U256::ZERO,
+            initialCommissions: vec![],
+        }
+        .abi_encode()
+        .into(),
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        StakeTableV3::initializeV3Call {}.abi_encode().into(),
+        3
+    )]
+    fn test_verify_stake_table_previous_initializer_fails(
+        #[case] arg: ContractKindArg,
+        #[case] init_data: Bytes,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &init_data, Some(previous_major));
         assert!(!row.pass, "{}", row.detail);
     }
 
-    // A V4 proposal targets the same stake table proxy and OpsTimelock as a V3 one.
-    #[test]
-    fn test_verify_deployment_info_rows_stake_table_v4() {
+    /// V3 and V4 proposals target the same stake table proxy and OpsTimelock.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, "stake-table-v3")]
+    #[case::v4(ContractKindArg::StakeTableV4, "stake-table-v4")]
+    fn test_verify_deployment_info_rows_stake_table(
+        #[case] arg: ContractKindArg,
+        #[case] kind_str: &str,
+    ) {
         let mut toml = fixture_toml();
-        toml.contract = "stake-table-v4".to_owned();
+        toml.contract = kind_str.to_owned();
         let upgrade = decode_proposal(load_fixture_proposal()).unwrap();
-        let kind = contract_kind(ContractKindArg::StakeTableV4);
+        let kind = contract_kind(arg);
         let rows = deployment_info_rows(&toml, &upgrade, &kind);
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().all(|row| row.pass), "{rows:?}");

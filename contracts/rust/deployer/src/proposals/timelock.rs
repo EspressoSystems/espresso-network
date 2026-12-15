@@ -673,45 +673,76 @@ mod tests {
         primitives::{Address, U256},
         sol_types::SolCall,
     };
-    use hotshot_contract_adapter::sol_types::OpsTimelock;
+    use hotshot_contract_adapter::sol_types::{OpsTimelock, StakeTableV3, StakeTableV4};
+    use rstest::rstest;
 
     use super::*;
+    use crate::StakeTableUpgrade;
 
-    /// Verify that `encode_stake_table_v3_timelock_proposal` produces non-empty
+    /// Verify that `encode_stake_table_timelock_proposal` produces non-empty
     /// `schedule` + `execute` calldata targeting the timelock, with the inner
-    /// payload matching `proxy.upgradeToAndCall(v3_impl, initializeV3())`.
-    #[test]
-    fn test_encode_stake_table_v3_timelock_proposal() -> Result<()> {
+    /// payload matching `proxy.upgradeToAndCall(impl, initializeV<n>())`.
+    #[rstest]
+    #[case::v3(
+        StakeTableUpgrade::V3,
+        StakeTableV3::initializeV3Call {}.abi_encode().into()
+    )]
+    #[case::v4(
+        StakeTableUpgrade::V4,
+        StakeTableV4::initializeV4Call {}.abi_encode().into()
+    )]
+    fn test_encode_stake_table_timelock_proposal(
+        #[case] upgrade: StakeTableUpgrade,
+        #[case] init_data: Bytes,
+    ) -> Result<()> {
         let proxy_addr = Address::random();
-        let v3_impl_addr = Address::random();
+        let impl_addr = Address::random();
         let timelock_addr = Address::random();
         let salt = B256::repeat_byte(0x42);
         let delay = U256::from(3600);
-        let init_data: Bytes = StakeTableV3::initializeV3Call {}.abi_encode().into();
 
-        let proposal = encode_stake_table_v3_timelock_proposal(
+        let proposal = encode_stake_table_timelock_proposal(
+            upgrade,
             proxy_addr,
-            v3_impl_addr,
+            impl_addr,
             timelock_addr,
             init_data.clone(),
-            &StakeTableV3TimelockProposalParams { salt, delay },
+            &StakeTableTimelockProposalParams { salt, delay },
         )?;
 
+        assert_eq!(proposal.proxy_addr, proxy_addr);
+        assert_eq!(proposal.impl_addr, impl_addr);
         assert_eq!(proposal.timelock_addr, timelock_addr);
-        assert_eq!(proposal.v3_impl_addr, v3_impl_addr);
         assert_eq!(proposal.schedule.to, timelock_addr);
         assert_eq!(proposal.execute.to, timelock_addr);
+        assert_eq!(proposal.schedule.value, U256::ZERO);
+        assert_eq!(proposal.execute.value, U256::ZERO);
         assert!(proposal.schedule.data.len() > 4);
         assert!(proposal.execute.data.len() > 4);
 
         // The inner payload the timelock will run is
-        // `proxy.upgradeToAndCall(v3_impl, initializeV3())`.
-        let expected_inner: Bytes = StakeTableV3::upgradeToAndCallCall {
-            newImplementation: v3_impl_addr,
+        // `proxy.upgradeToAndCall(impl, initializeV<n>())`.
+        let expected_inner: Bytes = StakeTableV4::upgradeToAndCallCall {
+            newImplementation: impl_addr,
             data: init_data,
         }
         .abi_encode()
         .into();
+
+        let schedule = OpsTimelock::scheduleCall::abi_decode(&proposal.schedule.data)?;
+        assert_eq!(schedule.target, proxy_addr);
+        assert_eq!(schedule.value, U256::ZERO);
+        assert_eq!(schedule.data, expected_inner);
+        assert_eq!(schedule.predecessor, B256::ZERO);
+        assert_eq!(schedule.salt, salt);
+        assert_eq!(schedule.delay, delay);
+
+        let execute = OpsTimelock::executeCall::abi_decode(&proposal.execute.data)?;
+        assert_eq!(execute.target, proxy_addr);
+        assert_eq!(execute.value, U256::ZERO);
+        assert_eq!(execute.payload, expected_inner);
+        assert_eq!(execute.predecessor, B256::ZERO);
+        assert_eq!(execute.salt, salt);
 
         let expected_schedule = OpsTimelock::scheduleCall {
             target: proxy_addr,
@@ -737,121 +768,32 @@ mod tests {
         Ok(())
     }
 
-    /// When the proxy is already at V3, the inner `upgradeToAndCall` carries
-    /// empty init data so we don't re-run `initializeV3()`.
-    #[test]
-    fn test_encode_stake_table_v3_timelock_proposal_already_initialized() -> Result<()> {
+    /// When the proxy is already at the target version, the inner `upgradeToAndCall`
+    /// carries empty init data in both the `schedule` and the `execute` call, so the
+    /// reinitializer does not run again.
+    #[rstest]
+    #[case::v3(StakeTableUpgrade::V3, B256::ZERO)]
+    #[case::v4(StakeTableUpgrade::V4, B256::repeat_byte(0x07))]
+    fn test_encode_stake_table_timelock_proposal_already_initialized(
+        #[case] upgrade: StakeTableUpgrade,
+        #[case] salt: B256,
+    ) -> Result<()> {
         let proxy_addr = Address::random();
-        let v3_impl_addr = Address::random();
+        let impl_addr = Address::random();
         let timelock_addr = Address::random();
-        let salt = B256::ZERO;
         let delay = U256::ZERO;
 
-        let proposal = encode_stake_table_v3_timelock_proposal(
+        let proposal = encode_stake_table_timelock_proposal(
+            upgrade,
             proxy_addr,
-            v3_impl_addr,
+            impl_addr,
             timelock_addr,
             Bytes::new(),
-            &StakeTableV3TimelockProposalParams { salt, delay },
-        )?;
-
-        let expected_inner: Bytes = StakeTableV3::upgradeToAndCallCall {
-            newImplementation: v3_impl_addr,
-            data: Bytes::new(),
-        }
-        .abi_encode()
-        .into();
-
-        let expected_schedule = OpsTimelock::scheduleCall {
-            target: proxy_addr,
-            value: U256::ZERO,
-            data: expected_inner,
-            predecessor: B256::ZERO,
-            salt,
-            delay,
-        }
-        .abi_encode();
-        assert_eq!(proposal.schedule.data.to_vec(), expected_schedule);
-
-        Ok(())
-    }
-
-    /// The V4 proposal wraps `proxy.upgradeToAndCall(v4_impl, initializeV4())` in
-    /// timelock `schedule` + `execute` calls that both target the timelock.
-    #[test]
-    fn test_encode_stake_table_v4_timelock_proposal() -> Result<()> {
-        use hotshot_contract_adapter::sol_types::StakeTableV4;
-
-        let proxy_addr = Address::random();
-        let v4_impl_addr = Address::random();
-        let timelock_addr = Address::random();
-        let salt = B256::repeat_byte(0x42);
-        let delay = U256::from(3600);
-        let init_data: Bytes = StakeTableV4::initializeV4Call {}.abi_encode().into();
-
-        let proposal = encode_stake_table_v4_timelock_proposal(
-            proxy_addr,
-            v4_impl_addr,
-            timelock_addr,
-            init_data.clone(),
-            &StakeTableV4TimelockProposalParams { salt, delay },
-        )?;
-
-        assert_eq!(proposal.proxy_addr, proxy_addr);
-        assert_eq!(proposal.v4_impl_addr, v4_impl_addr);
-        assert_eq!(proposal.timelock_addr, timelock_addr);
-        assert_eq!(proposal.schedule.to, timelock_addr);
-        assert_eq!(proposal.execute.to, timelock_addr);
-        assert_eq!(proposal.schedule.value, U256::ZERO);
-        assert_eq!(proposal.execute.value, U256::ZERO);
-
-        let expected_inner: Bytes = StakeTableV4::upgradeToAndCallCall {
-            newImplementation: v4_impl_addr,
-            data: init_data,
-        }
-        .abi_encode()
-        .into();
-
-        let schedule = OpsTimelock::scheduleCall::abi_decode(&proposal.schedule.data)?;
-        assert_eq!(schedule.target, proxy_addr);
-        assert_eq!(schedule.value, U256::ZERO);
-        assert_eq!(schedule.data, expected_inner);
-        assert_eq!(schedule.predecessor, B256::ZERO);
-        assert_eq!(schedule.salt, salt);
-        assert_eq!(schedule.delay, delay);
-
-        let execute = OpsTimelock::executeCall::abi_decode(&proposal.execute.data)?;
-        assert_eq!(execute.target, proxy_addr);
-        assert_eq!(execute.value, U256::ZERO);
-        assert_eq!(execute.payload, expected_inner);
-        assert_eq!(execute.predecessor, B256::ZERO);
-        assert_eq!(execute.salt, salt);
-
-        Ok(())
-    }
-
-    /// When the proxy is already at V4, the inner `upgradeToAndCall` carries
-    /// empty init data in both the `schedule` and the `execute` call.
-    #[test]
-    fn test_encode_stake_table_v4_timelock_proposal_already_initialized() -> Result<()> {
-        use hotshot_contract_adapter::sol_types::StakeTableV4;
-
-        let proxy_addr = Address::random();
-        let v4_impl_addr = Address::random();
-        let timelock_addr = Address::random();
-        let salt = B256::repeat_byte(0x07);
-        let delay = U256::ZERO;
-
-        let proposal = encode_stake_table_v4_timelock_proposal(
-            proxy_addr,
-            v4_impl_addr,
-            timelock_addr,
-            Bytes::new(),
-            &StakeTableV4TimelockProposalParams { salt, delay },
+            &StakeTableTimelockProposalParams { salt, delay },
         )?;
 
         let expected_inner: Bytes = StakeTableV4::upgradeToAndCallCall {
-            newImplementation: v4_impl_addr,
+            newImplementation: impl_addr,
             data: Bytes::new(),
         }
         .abi_encode()
