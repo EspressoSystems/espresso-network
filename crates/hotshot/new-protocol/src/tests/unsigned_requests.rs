@@ -672,7 +672,6 @@ impl DualKeyNode {
                 lock: test_upgrade_lock(),
                 config: UpgradeConfig::default(),
             },
-            None,
             mpsc::unbounded_channel().0,
         )
         .await;
