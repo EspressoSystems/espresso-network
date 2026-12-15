@@ -1,14 +1,12 @@
-//! The chain service: the store's records and payloads, for other API services to fill their gaps
-//! from.
+//! The chain service: the store's records, for other API services to fill their gaps from.
 
 use chain_api::{
     proto::{self, chain_server::Chain},
     records::{RECORD_RANGE_LIMIT, to_proto},
 };
 use espresso_api::error::to_status;
-use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
-use hotshot_types::data::{BlockNumber, VidCommitment};
-use store_api::PayloadSource;
+use futures::stream::{self, BoxStream, StreamExt};
+use hotshot_types::data::BlockNumber;
 use tonic::{Request, Response, Status};
 
 use crate::ApiService;
@@ -16,7 +14,6 @@ use crate::ApiService;
 #[tonic::async_trait]
 impl Chain for ApiService {
     type GetRecordsStream = BoxStream<'static, Result<proto::Record, Status>>;
-    type GetPayloadStream = BoxStream<'static, Result<proto::PayloadChunk, Status>>;
 
     /// Reads one height at a time as the client takes them, and covers at most
     /// [`RECORD_RANGE_LIMIT`] heights, none past the newest stored.
@@ -46,32 +43,5 @@ impl Chain for ApiService {
             })
             .boxed();
         Ok(Response::new(records))
-    }
-
-    async fn get_payload(
-        &self,
-        request: Request<proto::GetPayloadRequest>,
-    ) -> Result<Response<Self::GetPayloadStream>, Status> {
-        let commitment: VidCommitment = bincode::deserialize(&request.into_inner().commitment)
-            .map_err(|err| Status::invalid_argument(format!("invalid commitment: {err}")))?;
-        let source = self
-            .reader
-            .store()
-            .payload(&commitment, None)
-            .await
-            .map_err(to_status)?;
-        let not_found = || Status::not_found(format!("no payload {commitment}"));
-        let chunks = match source.ok_or_else(not_found)? {
-            PayloadSource::Chunks(chunks) => chunks,
-            PayloadSource::Url(url) => crate::payload::stream(self.reader.http(), &url)
-                .await
-                .map_err(to_status)?
-                .ok_or_else(not_found)?,
-        };
-        let chunks = chunks
-            .map_ok(|data| proto::PayloadChunk { data })
-            .map_err(to_status)
-            .boxed();
-        Ok(Response::new(chunks))
     }
 }

@@ -29,7 +29,7 @@ use hotshot_types::{
     vote::Certificate,
 };
 use jf_advz::VidScheme;
-use store_api::{Item, Missing, Part, Parts, Store};
+use store_api::{Item, Missing, Part, Parts, Store, wire::CHUNK_SIZE};
 use store_service::LocalStore;
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
@@ -40,7 +40,7 @@ use super::{
     gaps::{GapFiller, Retries, block, checked_parts, runs},
     peers::Peers,
 };
-use crate::tests::{Block, http_api, memory_store};
+use crate::tests::{Block, http_api, memory_store, reachable_store};
 
 const EPOCH_HEIGHT: u64 = 10;
 const SIGNERS: u64 = 4;
@@ -79,6 +79,36 @@ async fn fills_heights_payloads_and_vid_common_from_a_peer() {
             .any(|(part, _)| *part == Part::CertsKnown),
         "the genesis block has no certificates to check"
     );
+}
+
+/// A payload the peer's payload route redirects to an object store for is fetched from there.
+#[tokio::test]
+async fn fills_a_payload_from_the_object_store_a_peer_redirects_to() {
+    let large = Transaction::new(NamespaceId::from(1u32), vec![7; 2 * CHUNK_SIZE]);
+    let blocks = chain_of(3, |height| match height {
+        1 => large.clone(),
+        _ => transaction(height),
+    })
+    .await;
+    let (peer_store, _) = reachable_store().await;
+    for block in &blocks {
+        block.save(&peer_store).await;
+    }
+    let peer: Url = http_api(&peer_store).await.parse().unwrap();
+    let store = memory_store();
+    store
+        .save_block(&blocks[2].item, &Parts::default())
+        .await
+        .unwrap();
+    let mut filler = filler(&store, vec![peer]);
+
+    passes_until(&mut filler, async || lacking(&store, 0..3).await == 0).await;
+    let commitment = blocks[1].item.proposal.block_header().payload_commitment();
+    let payload = crate::payload::read(&store, &crate::payload::client(), &commitment, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload, blocks[1].bytes);
 }
 
 /// A block that is not the parent of the stored block after it is not taken.
@@ -604,6 +634,12 @@ fn splits_heights_into_runs() {
 /// The first `n` blocks of a chain from genesis, each with its own payload, each certified by
 /// the parent certificate of the next.
 async fn chain(n: u64) -> Vec<Block> {
+    chain_of(n, transaction).await
+}
+
+/// The first `n` blocks of a chain from genesis, the block at each height holding the transaction
+/// `transaction` gives for it, each certified by the parent certificate of the next.
+async fn chain_of(n: u64, transaction: impl Fn(u64) -> Transaction) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     for height in 0..n {
         let mut block = Block::new(height, height, &[transaction(height)]).await;

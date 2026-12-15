@@ -5,19 +5,16 @@ use std::{future::Future, ops::Range, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use espresso_api::error::to_status;
-use futures::{
-    StreamExt, TryStreamExt,
-    stream::{self, BoxStream},
-};
+use futures::TryStreamExt;
 use hotshot_types::data::VidCommitment;
 use reqwest::{StatusCode, header::RANGE};
-use store_api::{PayloadSource, Store, wire::chunks};
+use store_api::{PayloadSource, Store};
 use tokio::time::{Instant, sleep};
 use tonic::Status;
 use url::Url;
 
-/// How long a payload fetch may wait for the next bytes. A whole fetch has no limit, as a client
-/// streaming a large payload may take its time.
+/// How long a payload fetch may wait for the next bytes. A whole fetch has no limit here, as a
+/// large payload takes its time to download.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,23 +128,4 @@ pub(crate) async fn fetch(
         },
         _ => Ok(Some(bytes)),
     }
-}
-
-/// The whole object at `url`, read as it is sent, in chunks of at most
-/// [`CHUNK_SIZE`](store_api::wire::CHUNK_SIZE); `None` while there is none.
-pub(crate) async fn stream(
-    http: &reqwest::Client,
-    url: &Url,
-) -> anyhow::Result<Option<BoxStream<'static, anyhow::Result<Bytes>>>> {
-    let response = http.get(url.clone()).send().await?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let body = response
-        .error_for_status()?
-        .bytes_stream()
-        .map_ok(|bytes| stream::iter(chunks(bytes).map(Ok)))
-        .map_err(anyhow::Error::from)
-        .try_flatten();
-    Ok(Some(body.boxed()))
 }
