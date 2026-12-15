@@ -42,7 +42,7 @@ use crate::{
     consensus::{ConsensusInput, ConsensusOutput},
     coordinator::{Coordinator, error::Severity},
     message::{ConsensusMessage, Message, MessageType, OpaqueMessage, Unchecked},
-    network::Cliquenet,
+    network::{Cliquenet, Inbound},
     tests::common::{
         coordinator_builder::{UpgradeSetup, build_test_coordinator},
         runner_types::{MembershipSetup, NodeKeys, NodeMembership, RunnerTypes},
@@ -201,6 +201,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// certs are not forwarded, so only the seeded nodes know them).
     #[builder(default)]
     initial_timeout_certs: BTreeMap<usize, Vec<TimeoutEvidence<T>>>,
+
+    /// Messages specific nodes receive before they start, each as from the
+    /// sender it names: what no node of the run would send.
+    #[builder(default)]
+    initial_messages: BTreeMap<usize, Vec<Message<T, Unchecked>>>,
 
     /// Unique transactions submitted while the network runs, round-robin over the live nodes.
     #[builder(default)]
@@ -608,6 +613,12 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                         }
                         let _ = coord.process_consensus_output(output);
                     }
+                }
+            }
+
+            for message in self.initial_messages.get(&i).into_iter().flatten() {
+                if let Some(input) = coord.on_network_message(Inbound::named(message.clone())) {
+                    coord.apply_consensus(input);
                 }
             }
 
