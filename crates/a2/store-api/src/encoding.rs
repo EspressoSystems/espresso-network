@@ -29,6 +29,8 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use committable::Commitment;
     use espresso_types::{Leaf2, NamespaceId, NodeState, ValidatedState};
     use hotshot_types::simple_certificate::QuorumCertificate2;
@@ -69,6 +71,7 @@ mod tests {
                 bytes: 5,
             },
             refused: None,
+            ranges: vec![Range { start: 6, end: 10 }],
         };
         let expected = [
             &[FORMAT][..],
@@ -81,8 +84,12 @@ mod tests {
             &1u64.to_le_bytes(),
             &5u64.to_le_bytes(),
             &[0],
+            &1u64.to_le_bytes(),
+            &6u64.to_le_bytes(),
+            &10u64.to_le_bytes(),
         ];
         assert_eq!(encode(&index).unwrap()[..], expected.concat());
+        assert_eq!(decode::<PayloadIndex>(&expected.concat()).unwrap(), index);
 
         let refused = PayloadIndex {
             refused: Some(IndexRefusal::OverlappingTransactions),
@@ -96,6 +103,7 @@ mod tests {
             &0u64.to_le_bytes(),
             &[1],
             &1u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
         ];
         assert_eq!(encode(&refused).unwrap()[..], expected.concat());
     }

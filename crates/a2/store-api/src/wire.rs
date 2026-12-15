@@ -9,7 +9,7 @@ use bytes::Bytes;
 use hotshot_types::data::BlockNumber;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Part, Parts, proto};
+use crate::{Part, Parts, TransactionLocation, TransactionPlace, proto};
 
 /// The largest message the client and the server send or accept.
 ///
@@ -101,6 +101,44 @@ pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
         certs_known: parts.certs_known,
         state: decode_maybe(parts.state).context("state")?,
     })
+}
+
+/// The answer that says where a transaction is, or that none is found.
+pub fn place_to(place: Option<&TransactionPlace>) -> proto::FindTransactionResponse {
+    let Some(place) = place else {
+        return proto::FindTransactionResponse::default();
+    };
+    proto::FindTransactionResponse {
+        height: Some(*place.height),
+        position: place.position,
+        location: Some(proto::TransactionLocation {
+            namespace: place.location.namespace.0,
+            index_in_namespace: place.location.index_in_namespace,
+            start: place.location.range.start,
+            end: place.location.range.end,
+        }),
+    }
+}
+
+/// Where the answer says a transaction is, if anywhere.
+pub fn place_from(
+    response: proto::FindTransactionResponse,
+) -> anyhow::Result<Option<TransactionPlace>> {
+    let Some(height) = response.height else {
+        return Ok(None);
+    };
+    let location = response
+        .location
+        .context("a found transaction without location")?;
+    Ok(Some(TransactionPlace {
+        height: BlockNumber::new(height),
+        position: response.position,
+        location: TransactionLocation {
+            namespace: espresso_types::NamespaceId(location.namespace),
+            index_in_namespace: location.index_in_namespace,
+            range: location.start..location.end,
+        },
+    }))
 }
 
 /// `payload` in chunks of at most [`CHUNK_SIZE`], sharing its bytes.

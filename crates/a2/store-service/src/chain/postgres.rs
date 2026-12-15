@@ -25,7 +25,10 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals,
+    TransactionPlace,
+};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -34,7 +37,10 @@ use tokio::{
 
 use super::{
     backend::{Backend, Row, seconds_up},
-    sql::{ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, block, clamped, id, int, uint},
+    sql::{
+        ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, block, clamped,
+        height_totals_of, id, int, location_columns, place_of, uint,
+    },
 };
 use crate::with_causes;
 
@@ -242,15 +248,27 @@ impl Backend for Postgres {
                     .map(|position| int(position as u64))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let hashes: Vec<&[u8]> = index.transactions.iter().map(AsRef::as_ref).collect();
+                let columns = index
+                    .locations()?
+                    .iter()
+                    .map(location_columns)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 sqlx::query(
-                    "INSERT INTO chain_transactions (hash, height, position)
-                     SELECT hash, $2, position
-                       FROM UNNEST($1::BYTEA[], $3::BIGINT[]) AS t (hash, position)
+                    "INSERT INTO chain_transactions
+                       (hash, height, position, namespace, in_namespace, start_byte, end_byte)
+                     SELECT hash, $2, position, namespace, in_namespace, start_byte, end_byte
+                       FROM UNNEST($1::BYTEA[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[],
+                                   $6::BIGINT[], $7::BIGINT[])
+                         AS t (hash, position, namespace, in_namespace, start_byte, end_byte)
                      ON CONFLICT DO NOTHING",
                 )
                 .bind(hashes)
                 .bind(height)
                 .bind(&positions)
+                .bind(columns.iter().map(|c| c.0).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.1).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.2).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.3).collect::<Vec<_>>())
                 .execute(&mut *tx)
                 .await?;
                 let mut namespaces = vec![ALL_NAMESPACES];
@@ -511,19 +529,52 @@ impl Backend for Postgres {
     async fn find_transaction(
         &self,
         hash: Commitment<EspressoTransaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
-        let position: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT t.height, t.position FROM chain_transactions t
-             JOIN chain_items i ON i.height = t.height
-             WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
-             ORDER BY t.height, t.position LIMIT 1",
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.height, t.position LIMIT 1",
         )
         .bind(AsRef::<[u8]>::as_ref(&hash))
         .fetch_optional(&self.pool)
         .await?;
-        position
-            .map(|(height, position)| Ok((block(height)?, uint(position)?)))
-            .transpose()
+        row.map(place_of).transpose()
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position = $2
+                AND t.height >= (SELECT height FROM chain_floor)
+              LIMIT 1",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(position))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(place_of).transpose()
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        let rows: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT t.namespace, t.transactions, t.bytes, t.refused
+               FROM chain_totals t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.namespace",
+        )
+        .bind(clamped(*height))
+        .fetch_all(&self.pool)
+        .await?;
+        height_totals_of(rows)
     }
 
     async fn totals(

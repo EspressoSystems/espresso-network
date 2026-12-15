@@ -6,8 +6,8 @@ use ark_serialize::CanonicalSerialize;
 use bytes::Bytes;
 use committable::Committable;
 use espresso_types::{
-    BuilderSignature, FeeAccount, FeeInfo, Header, L1BlockInfo, NamespaceProofQueryData, NsProof,
-    Payload, PubKey, SeqTypes, Transaction, TxProof,
+    BuilderSignature, FeeAccount, FeeInfo, Header, L1BlockInfo, NUM_TXS_BYTE_LEN, NamespaceId,
+    NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction, TxProof,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -1056,22 +1056,10 @@ impl From<&LeafQueryData<SeqTypes>> for proto::LeafResponse {
     }
 }
 
+/// `block` without its payload, whose bytes it hashes.
 impl From<&BlockQueryData<SeqTypes>> for proto::BlockResponse {
     fn from(block: &BlockQueryData<SeqTypes>) -> Self {
         proto::BlockResponse {
-            header: Some(block.header().into()),
-            payload: Some(block.payload().into()),
-            hash: block.hash().to_string(),
-            size: block.size(),
-            num_transactions: block.num_transactions(),
-        }
-    }
-}
-
-/// `block` as the block stream sends it: without its payload, whose bytes it hashes.
-impl From<&BlockQueryData<SeqTypes>> for proto::StreamedBlockResponse {
-    fn from(block: &BlockQueryData<SeqTypes>) -> Self {
-        proto::StreamedBlockResponse {
             header: Some(block.header().into()),
             hash: block.hash().to_string(),
             size: block.size(),
@@ -1083,22 +1071,10 @@ impl From<&BlockQueryData<SeqTypes>> for proto::StreamedBlockResponse {
     }
 }
 
+/// `payload` without its bytes, which it hashes.
 impl From<&PayloadQueryData<SeqTypes>> for proto::PayloadResponse {
     fn from(payload: &PayloadQueryData<SeqTypes>) -> Self {
         proto::PayloadResponse {
-            height: payload.height,
-            block_hash: payload.block_hash().to_string(),
-            hash: payload.hash().to_string(),
-            size: payload.size(),
-            data: Some(payload.data().into()),
-        }
-    }
-}
-
-/// `payload` as the payload stream sends it: without its bytes, which it hashes.
-impl From<&PayloadQueryData<SeqTypes>> for proto::StreamedPayloadResponse {
-    fn from(payload: &PayloadQueryData<SeqTypes>) -> Self {
-        proto::StreamedPayloadResponse {
             height: payload.height,
             block_hash: payload.block_hash().to_string(),
             hash: payload.hash().to_string(),
@@ -1110,15 +1086,15 @@ impl From<&PayloadQueryData<SeqTypes>> for proto::StreamedPayloadResponse {
     }
 }
 
-/// The block whose header is `header` as a stream sends it, from what describes its payload: the
-/// BLAKE3 hash `blake3` and `size` of its raw bytes, and how many transactions it holds.
+/// The block whose header is `header`, from what describes its payload: the BLAKE3 hash `blake3`
+/// and `size` of its raw bytes, and how many transactions it holds.
 pub fn block_by_info(
     header: &Header,
     blake3: &[u8; 32],
     size: u64,
     num_transactions: u64,
-) -> proto::StreamedBlockResponse {
-    proto::StreamedBlockResponse {
+) -> proto::BlockResponse {
+    proto::BlockResponse {
         header: Some(header.into()),
         hash: header.commit().to_string(),
         size,
@@ -1127,19 +1103,71 @@ pub fn block_by_info(
     }
 }
 
-/// The payload of the block whose header is `header` as a stream sends it, from the BLAKE3 hash
-/// `blake3` and `size` of its raw bytes.
-pub fn payload_by_info(
-    header: &Header,
-    blake3: &[u8; 32],
-    size: u64,
-) -> proto::StreamedPayloadResponse {
-    proto::StreamedPayloadResponse {
+/// The payload of the block whose header is `header`, from the BLAKE3 hash `blake3` and `size` of
+/// its raw bytes.
+pub fn payload_by_info(header: &Header, blake3: &[u8; 32], size: u64) -> proto::PayloadResponse {
+    proto::PayloadResponse {
         height: header.height(),
         block_hash: header.commit().to_string(),
         hash: header.payload_commitment().to_string(),
         size,
         blake3: blake3::Hash::from_bytes(*blake3).to_hex().to_string(),
+    }
+}
+
+/// The summary of the block whose header is `header`, from what describes its payload: its `size`
+/// in bytes, how many transactions it holds, and how many transactions and bytes each of its
+/// `namespaces` with a transaction holds.
+pub fn block_summary_by_info(
+    header: &Header,
+    size: u64,
+    num_transactions: u64,
+    namespaces: impl IntoIterator<Item = (NamespaceId, proto::NamespaceInfo)>,
+) -> proto::BlockSummaryResponse {
+    proto::BlockSummaryResponse {
+        header: Some(header.into()),
+        hash: header.commit().to_string(),
+        size,
+        num_transactions,
+        namespaces: namespaces
+            .into_iter()
+            .map(|(namespace, info)| (namespace.0, info))
+            .collect(),
+    }
+}
+
+/// The transaction `transaction` of the block whose header is `header`, at `index` of the block
+/// and at `pos_in_namespace` of its namespace.
+pub fn transaction_by_place(
+    header: &Header,
+    transaction: &Transaction,
+    index: u64,
+    pos_in_namespace: u32,
+) -> proto::TransactionResponse {
+    proto::TransactionResponse {
+        transaction: Some(transaction.into()),
+        hash: transaction.commit().to_string(),
+        index,
+        block_hash: header.commit().to_string(),
+        block_height: header.height(),
+        namespace: transaction.namespace().0,
+        pos_in_namespace,
+    }
+}
+
+/// The AvidmGf2 proof of the transaction at `pos_in_namespace` of the namespace that `ns_proof`
+/// proves.
+pub fn avidm_gf2_tx_proof(
+    pos_in_namespace: u32,
+    ns_proof: proto::NsProofPayload,
+) -> proto::TxProof {
+    // As `TxIndex::to_bytes` encodes it.
+    let tx_index = u64::from(pos_in_namespace).to_le_bytes()[..NUM_TXS_BYTE_LEN].to_vec();
+    proto::TxProof {
+        proof: Some(proto::tx_proof::Proof::V2(proto::AvidmGf2TxProof {
+            tx_index: tx_index.into(),
+            ns_proof: Some(ns_proof),
+        })),
     }
 }
 
@@ -1526,25 +1554,19 @@ impl TryFrom<&TransactionWithProofQueryData<SeqTypes>> for proto::TransactionWit
 
 impl From<&BlockSummaryQueryData<SeqTypes>> for proto::BlockSummaryResponse {
     fn from(summary: &BlockSummaryQueryData<SeqTypes>) -> Self {
-        proto::BlockSummaryResponse {
-            header: Some((&summary.header).into()),
-            hash: summary.hash.to_string(),
-            size: summary.size,
-            num_transactions: summary.num_transactions,
-            namespaces: summary
-                .namespaces
-                .iter()
-                .map(|(namespace, info)| {
-                    (
-                        namespace.0,
-                        proto::NamespaceInfo {
-                            num_transactions: info.num_transactions,
-                            size: info.size,
-                        },
-                    )
-                })
-                .collect(),
-        }
+        let namespaces = summary.namespaces.iter().map(|(namespace, info)| {
+            let info = proto::NamespaceInfo {
+                num_transactions: info.num_transactions,
+                size: info.size,
+            };
+            (*namespace, info)
+        });
+        block_summary_by_info(
+            &summary.header,
+            summary.size,
+            summary.num_transactions,
+            namespaces,
+        )
     }
 }
 

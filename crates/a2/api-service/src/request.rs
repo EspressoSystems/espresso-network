@@ -3,7 +3,7 @@
 use std::{ops::Range, str::FromStr};
 
 use committable::Commitment;
-use espresso_types::{Header, Leaf2, NamespaceId};
+use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::VidCommitment;
 use tonic::Status;
 
@@ -29,6 +29,27 @@ pub(crate) fn block_key(
         _ => Err(Status::invalid_argument(
             "set exactly one of height, hash or payload_hash",
         )),
+    }
+}
+
+/// How a request names a transaction.
+#[derive(Clone, Debug)]
+pub(crate) enum TransactionKey {
+    /// Its block's height and its index in the block.
+    Position(u64, u64),
+    Hash(Commitment<Transaction>),
+}
+
+/// A transaction named by its block's height and its index there together, or by its hash.
+pub(crate) fn transaction_key(
+    height: Option<u64>,
+    index: Option<u64>,
+    hash: Option<String>,
+) -> Result<TransactionKey, Status> {
+    match (height, index, hash) {
+        (Some(height), Some(index), None) => Ok(TransactionKey::Position(height, index)),
+        (None, None, Some(hash)) => Ok(TransactionKey::Hash(parse(&hash, "hash")?)),
+        _ => Err(Status::invalid_argument("set height and index, or hash")),
     }
 }
 

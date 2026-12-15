@@ -4156,6 +4156,7 @@ dependencies = [
  "blake3",
  "bs58",
  "byteorder",
+ "bytes",
  "chrono",
  "clap",
  "client",

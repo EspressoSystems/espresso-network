@@ -43,9 +43,16 @@ service Store {
   // Up to `limit` ranges of heights that miss an item or a part, as the store finds them.
   rpc GetMissing(GetMissingRequest) returns (GetMissingResponse);
 
-  // The height and position in its block of a transaction, by hash; the earliest if several
-  // blocks hold it. Only heights with an item and a payload index are searched.
+  // Where a transaction is, by hash; the earliest if several blocks hold it. Only heights with an
+  // item and a payload index are searched.
   rpc FindTransaction(FindTransactionRequest) returns (FindTransactionResponse);
+
+  // Where the transaction at a position of a height is. Absent if the height has no item or
+  // payload index, or fewer transactions.
+  rpc GetTransactionAt(GetTransactionAtRequest) returns (FindTransactionResponse);
+
+  // The transactions and payload bytes of each namespace of one height.
+  rpc GetHeightTotals(GetHeightTotalsRequest) returns (GetHeightTotalsResponse);
 
   // The transactions and payload bytes of a range of heights, of one namespace if given. Only
   // heights with an item and a payload index count.
@@ -288,12 +295,56 @@ message FindTransactionRequest {
   bytes hash = 1;
 }
 
+message GetTransactionAtRequest {
+  uint64 height = 1;
+
+  // The transaction's index in block order, starting at 0.
+  uint64 position = 2;
+}
+
 message FindTransactionResponse {
   // Absent if no stored block holds the transaction.
   optional uint64 height = 1;
 
   // The transaction's index in block order, starting at 0.
   uint64 position = 2;
+
+  // Present if height is.
+  TransactionLocation location = 3;
+}
+
+// Where a transaction's bytes are in its payload.
+message TransactionLocation {
+  uint64 namespace = 1;
+
+  // The transaction's index in its namespace, starting at 0.
+  uint64 index_in_namespace = 2;
+
+  // The first byte of the transaction in the payload.
+  uint64 start = 3;
+
+  // The byte after the transaction's last.
+  uint64 end = 4;
+}
+
+message GetHeightTotalsRequest {
+  uint64 height = 1;
+}
+
+message GetHeightTotalsResponse {
+  // False if the height has no item or payload index, and the rest is empty.
+  bool indexed = 1;
+
+  // Whether the store refused to index the payload, so that nothing of it is counted.
+  bool refused = 2;
+
+  repeated NamespaceTotals namespaces = 3;
+}
+
+message NamespaceTotals {
+  uint64 namespace = 1;
+  uint64 transactions = 2;
+  uint64 bytes = 3;
 }
 
 message GetTotalsRequest {

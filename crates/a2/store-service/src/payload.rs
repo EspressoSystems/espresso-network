@@ -486,6 +486,12 @@ impl Scan {
             };
             index.namespaces.push((namespace.id, totals));
             index.transactions.extend(namespace.transactions);
+            index.ranges.extend(
+                namespace
+                    .ranges
+                    .into_iter()
+                    .map(|range| range.start as u64..range.end as u64),
+            );
         }
         Ok((info, index))
     }

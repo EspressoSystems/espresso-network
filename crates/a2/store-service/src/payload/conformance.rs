@@ -119,10 +119,8 @@ async fn a_block_gets_its_payload_whichever_comes_first(store: PayloadStore) {
     assert_eq!(totals.totals, both);
     assert_eq!(totals.refused, 0);
     let (hash, _) = transactions();
-    assert_eq!(
-        chain.find_transaction(&hash).await.unwrap(),
-        Some((h(0), 0))
-    );
+    let found = chain.find_transaction(&hash).await.unwrap().unwrap();
+    assert_eq!((found.height, found.position), (h(0), 0));
     // Both are filled, so neither waits any more.
     assert!(store.records.waiting(&commitment).await.unwrap().is_empty());
 }

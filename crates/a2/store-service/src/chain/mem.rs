@@ -12,7 +12,9 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TransactionPlace,
+};
 use tokio::{sync::watch, time::Instant};
 
 use super::backend::{Backend, Row, seconds_up};
@@ -64,7 +66,9 @@ impl Backend for Mem {
             let mut index = None;
             for (part, data) in &parts {
                 if *part == Part::Index && !state.parts.contains_key(&(height, Part::Index)) {
-                    index = Some(store_api::encoding::decode::<PayloadIndex>(data)?);
+                    let decoded: PayloadIndex = store_api::encoding::decode(data)?;
+                    decoded.locations()?;
+                    index = Some(decoded);
                 }
             }
             let mut changed = false;
@@ -215,12 +219,43 @@ impl Backend for Mem {
     async fn find_transaction(
         &self,
         hash: Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         Ok(self.read_state(|state| {
             state.indexes.iter().find_map(|(&height, index)| {
                 state.rows.get(&height)?;
-                let position = index.transactions.iter().position(|tx| *tx == hash)?;
-                Some((height, position as u64))
+                let position = index.transactions.iter().position(|tx| *tx == hash)? as u64;
+                Some(TransactionPlace {
+                    height,
+                    position,
+                    location: index.location(position)?,
+                })
+            })
+        }))
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            state.rows.get(&height)?;
+            let index = state.indexes.get(&height)?;
+            Some(TransactionPlace {
+                height,
+                position,
+                location: index.location(position)?,
+            })
+        }))
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        Ok(self.read_state(|state| {
+            state.rows.get(&height)?;
+            let index = state.indexes.get(&height)?;
+            Some(HeightTotals {
+                namespaces: index.namespaces.clone(),
+                refused: index.refused.is_some(),
             })
         }))
     }

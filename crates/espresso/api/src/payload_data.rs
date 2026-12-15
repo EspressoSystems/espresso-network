@@ -1,6 +1,6 @@
 //! The raw bytes of a payload, addressed by its VID commitment.
 //!
-//! Streams send blocks and payloads without the payload's bytes, but with their BLAKE3 hash. The
+//! The block and payload answers come without the payload's bytes, but with their BLAKE3 hash. The
 //! bytes are served at this route of the same API, under the payload's VID commitment, which a
 //! block's header and a payload response name. A URL's content never changes, so it can be cached
 //! by anyone, and a server may redirect to another place that holds the bytes, such as an object
@@ -21,23 +21,28 @@ use axum::{
 use bytes::Bytes;
 use tonic_rest::RestError;
 
-use crate::proto::{self, availability_service_server::AvailabilityService};
-
 /// The route, which takes the payload's VID commitment as `hash`.
 pub const PAYLOAD_DATA_ROUTE: &str = "/v2/availability/payload-data/{hash}";
 
 /// How long a client may cache a payload: a year, since a URL's content never changes.
 const CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
+/// What serves a payload's raw bytes for the route.
+#[async_trait::async_trait]
+pub trait PayloadBytes: Send + Sync + 'static {
+    /// The raw bytes of the payload whose VID commitment is `hash`.
+    async fn payload_bytes(&self, hash: String) -> Result<Bytes, tonic::Status>;
+}
+
 /// The path of the payload whose VID commitment is `hash`.
 pub fn path(hash: &str) -> String {
     format!("/v2/availability/payload-data/{hash}")
 }
 
-/// The route, answered from `state`'s `GetPayload`.
+/// The route, answered from `state`'s payloads.
 pub fn router<S>(state: Arc<S>) -> Router
 where
-    S: AvailabilityService + Send + Sync + 'static,
+    S: PayloadBytes,
 {
     Router::new()
         .route(PAYLOAD_DATA_ROUTE, get(payload_data::<S>))
@@ -50,7 +55,7 @@ async fn payload_data<S>(
     headers: HeaderMap,
 ) -> Response
 where
-    S: AvailabilityService + Send + Sync + 'static,
+    S: PayloadBytes,
 {
     serve(state.as_ref(), hash, ByteRange::of(&headers)).await
 }
@@ -118,24 +123,15 @@ pub fn partial(bytes: Bytes, range: Range<u64>, len: Option<u64>) -> Response {
 }
 
 /// The answer to a request for the payload whose VID commitment is `hash`, or for `range` of it:
-/// its raw bytes, from `state`'s `GetPayload`, for a server that serves the route itself.
+/// its raw bytes, from `state`'s payloads, for a server that serves the route itself.
 pub async fn serve<S>(state: &S, hash: String, range: Option<ByteRange>) -> Response
 where
-    S: AvailabilityService + Send + Sync + 'static,
+    S: PayloadBytes,
 {
-    let request = proto::GetPayloadRequest {
-        hash: Some(hash),
-        ..Default::default()
-    };
-    let payload = match state.get_payload(tonic::Request::new(request)).await {
-        Ok(response) => response.into_inner(),
-        Err(status) => return RestError::from(status).into_response(),
-    };
-    let raw = payload
-        .data
-        .map(|data| data.raw_payload)
-        .unwrap_or_default();
-    answer(raw, range)
+    match state.payload_bytes(hash).await {
+        Ok(raw) => answer(raw, range),
+        Err(status) => RestError::from(status).into_response(),
+    }
 }
 
 /// The answer with the payload `raw`, or with `range` of it.

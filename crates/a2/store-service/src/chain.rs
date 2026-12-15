@@ -34,8 +34,8 @@ use hotshot_types::{
 };
 use serde::de::DeserializeOwned;
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    RangeTotals, Record,
+    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
+    PayloadInfo, RangeTotals, Record, TransactionPlace,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -214,15 +214,31 @@ impl ChainStore {
 
     /// Looks up a transaction by its hash.
     ///
-    /// Returns the height of the block that holds the transaction, and the transaction's position
-    /// in that block: its index in block order, starting at 0. If several blocks hold the same
-    /// transaction, it returns the earliest. Only heights with both an item and a payload index are
-    /// searched.
+    /// If several blocks hold the same transaction, it returns the earliest. Only heights with both
+    /// an item and a payload index are searched.
     pub async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         self.backend.find_transaction(*hash).await
+    }
+
+    /// Where the transaction at `position` of `height` is, in block order from 0.
+    ///
+    /// `None` if the height has no item or payload index, or fewer transactions.
+    pub async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        self.backend.transaction_at(height, position).await
+    }
+
+    /// The transactions and payload bytes of each namespace of `height`.
+    ///
+    /// `None` if the height has no item or payload index.
+    pub async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        self.backend.height_totals(height).await
     }
 
     /// The transactions and payload bytes of the heights in `heights`.
@@ -352,6 +368,8 @@ fn encoded(parts: &Parts) -> anyhow::Result<Vec<(Part, Bytes)>> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use espresso_types::{Leaf2, NodeState, ValidatedState};
     use hotshot_types::simple_certificate::QuorumCertificate2;
     use store_api::{PayloadIndex, PayloadInfo, Totals};
@@ -426,6 +444,7 @@ mod tests {
             namespaces: vec![(NamespaceId(5), total)],
             total,
             refused: None,
+            ranges: vec![Range { start: 0, end: 9 }],
         };
         let parts = Parts {
             payload_info: Some(info),
@@ -446,13 +465,9 @@ mod tests {
             }
         );
         assert_eq!(store.record(height + 1).await.unwrap(), None);
-        assert_eq!(
-            store
-                .find_transaction(&index.transactions[0])
-                .await
-                .unwrap(),
-            Some((height, 0))
-        );
+        let found = store.find_transaction(&index.transactions[0]).await;
+        let found = found.unwrap().unwrap();
+        assert_eq!((found.height, found.position), (height, 0));
         let totals = store.totals(height..=height, Some(NamespaceId(5)));
         assert_eq!(totals.await.unwrap().totals, total);
     }

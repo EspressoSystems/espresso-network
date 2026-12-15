@@ -1,6 +1,6 @@
 //! The chain as the store keeps it.
 
-use std::{fmt, time::SystemTime};
+use std::{fmt, ops::Range, time::SystemTime};
 
 use bytes::Bytes;
 use committable::Commitment;
@@ -251,6 +251,41 @@ impl std::ops::AddAssign for Totals {
     }
 }
 
+/// How many transactions and bytes each namespace of one height holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeightTotals {
+    /// Each namespace with transactions, in no particular order; empty if the payload was
+    /// refused.
+    pub namespaces: Vec<(NamespaceId, Totals)>,
+
+    /// Whether the store refused to index the payload, so that nothing of it is counted.
+    pub refused: bool,
+}
+
+/// Where a stored transaction is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransactionPlace {
+    pub height: BlockNumber,
+
+    /// The transaction's index in block order, starting at 0.
+    pub position: u64,
+
+    /// Where its bytes are.
+    pub location: TransactionLocation,
+}
+
+/// Where a transaction's bytes are in its payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransactionLocation {
+    pub namespace: NamespaceId,
+
+    /// The transaction's index in its namespace, starting at 0.
+    pub index_in_namespace: u64,
+
+    /// The transaction's bytes in the payload.
+    pub range: Range<u64>,
+}
+
 /// How many transactions, and how many payload bytes, a range of heights holds, and how many of
 /// its heights have a payload the store refused to index, whose transactions and bytes it does not
 /// count.
@@ -305,6 +340,58 @@ pub struct PayloadIndex {
 
     /// Why the store did not index the payload, if it did not.
     pub refused: Option<IndexRefusal>,
+
+    /// Where each transaction's bytes are in the payload, in the order of `transactions`.
+    pub ranges: Vec<Range<u64>>,
+}
+
+impl PayloadIndex {
+    /// Where the transaction at `position` is, or `None` if the index has fewer transactions.
+    pub fn location(&self, position: u64) -> Option<TransactionLocation> {
+        let range = self.ranges.get(usize::try_from(position).ok()?)?.clone();
+        let mut first = 0;
+        for (namespace, totals) in &self.namespaces {
+            if position < first + totals.transactions {
+                return Some(TransactionLocation {
+                    namespace: *namespace,
+                    index_in_namespace: position - first,
+                    range,
+                });
+            }
+            first += totals.transactions;
+        }
+        None
+    }
+
+    /// Where each transaction is, in block order.
+    ///
+    /// Fails unless the index has a range for each transaction, and its namespaces count them all.
+    pub fn locations(&self) -> anyhow::Result<Vec<TransactionLocation>> {
+        let counted: u64 = self
+            .namespaces
+            .iter()
+            .map(|(_, totals)| totals.transactions)
+            .sum();
+        let transactions = self.transactions.len() as u64;
+        anyhow::ensure!(
+            self.ranges.len() as u64 == transactions && counted == transactions,
+            "an index of {transactions} transactions with {} ranges, its namespaces counting \
+             {counted}",
+            self.ranges.len(),
+        );
+        let mut ranges = self.ranges.iter().cloned();
+        let mut locations = Vec::with_capacity(self.ranges.len());
+        for (namespace, totals) in &self.namespaces {
+            for index_in_namespace in 0..totals.transactions {
+                locations.push(TransactionLocation {
+                    namespace: *namespace,
+                    index_in_namespace,
+                    range: ranges.next().expect("counted"),
+                });
+            }
+        }
+        Ok(locations)
+    }
 }
 
 /// Why the store did not index a payload.

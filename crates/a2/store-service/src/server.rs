@@ -16,7 +16,7 @@ use store_api::{
     },
     wire::{
         MAX_MESSAGE_SIZE, decode, decode_json, encode, encode_json, limit_from, part_from, part_to,
-        parts_from, range_from, range_to,
+        parts_from, place_to, range_from, range_to,
     },
 };
 use tonic::{Request, Response, Status, Streaming};
@@ -195,9 +195,42 @@ impl proto::store_server::Store for Service {
     ) -> Answer<proto::FindTransactionResponse> {
         let hash = decode(&request.into_inner().hash).map_err(invalid)?;
         let found = self.store.find_transaction(&hash).await.map_err(internal)?;
-        Ok(Response::new(proto::FindTransactionResponse {
-            height: found.map(|(height, _)| *height),
-            position: found.map_or(0, |(_, position)| position),
+        Ok(Response::new(place_to(found.as_ref())))
+    }
+
+    async fn get_transaction_at(
+        &self,
+        request: Request<proto::GetTransactionAtRequest>,
+    ) -> Answer<proto::FindTransactionResponse> {
+        let request = request.into_inner();
+        let height = BlockNumber::new(request.height);
+        let found = self.store.transaction_at(height, request.position);
+        let found = found.await.map_err(internal)?;
+        Ok(Response::new(place_to(found.as_ref())))
+    }
+
+    async fn get_height_totals(
+        &self,
+        request: Request<proto::GetHeightTotalsRequest>,
+    ) -> Answer<proto::GetHeightTotalsResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let totals = self.store.height_totals(height).await.map_err(internal)?;
+        let Some(totals) = totals else {
+            return Ok(Response::new(proto::GetHeightTotalsResponse::default()));
+        };
+        let namespaces = totals
+            .namespaces
+            .iter()
+            .map(|(namespace, totals)| proto::NamespaceTotals {
+                namespace: namespace.0,
+                transactions: totals.transactions,
+                bytes: totals.bytes,
+            })
+            .collect();
+        Ok(Response::new(proto::GetHeightTotalsResponse {
+            indexed: true,
+            refused: totals.refused,
+            namespaces,
         }))
     }
 
