@@ -10165,6 +10165,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "bytesize",
  "clap",
  "committable",
  "consensus-api",
