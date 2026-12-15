@@ -1071,6 +1071,9 @@ class FakeConnection:
     def read(self) -> bytes:
         return self.body
 
+    def getheader(self, name: str) -> str | None:
+        return None
+
     def close(self) -> None:
         self.closed = True
 

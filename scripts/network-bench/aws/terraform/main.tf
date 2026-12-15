@@ -87,6 +87,7 @@ resource "aws_instance" "host" {
   key_name               = aws_key_pair.this.key_name
   vpc_security_group_ids = [aws_security_group.this.id]
   subnet_id              = local.pinned_subnet
+  iam_instance_profile   = local.a2 ? aws_iam_instance_profile.host[0].name : null
 
   associate_public_ip_address          = true
   instance_initiated_shutdown_behavior = "terminate"
@@ -309,4 +310,120 @@ resource "aws_scheduler_schedule" "rds_delete" {
   }
 
   depends_on = [aws_iam_role_policy.scheduler]
+}
+
+# `--a2`: the bucket the storage instances keep payloads in, which every host reads over
+# HTTPS through the default VPC's S3 gateway endpoint, and the instance profile they write it
+# with. The objects expire after a day, so a bucket whose fleet was never destroyed costs
+# nothing until a sweep deletes it. A route table takes one endpoint per service: a default VPC
+# that has one already keeps it, and the fleet reads through it.
+locals {
+  a2                 = var.a2 != null
+  create_s3_endpoint = local.a2 && try(var.a2.s3_endpoint, null) == null
+  s3_endpoint = !local.a2 ? null : (
+    local.create_s3_endpoint ? aws_vpc_endpoint.s3[0].id : var.a2.s3_endpoint
+  )
+}
+
+resource "aws_s3_bucket" "payloads" {
+  count = local.a2 ? 1 : 0
+
+  bucket_prefix = "espresso-bench-"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "payloads" {
+  count = local.a2 ? 1 : 0
+
+  bucket = aws_s3_bucket.payloads[0].id
+
+  rule {
+    id     = "expire"
+    status = "Enabled"
+    filter {}
+
+    expiration {
+      days = 1
+    }
+  }
+}
+
+data "aws_route_tables" "default" {
+  count = local.create_s3_endpoint ? 1 : 0
+
+  vpc_id = data.aws_vpc.default.id
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  count = local.create_s3_endpoint ? 1 : 0
+
+  vpc_id            = data.aws_vpc.default.id
+  service_name      = "com.amazonaws.${var.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = data.aws_route_tables.default[0].ids
+}
+
+# Reads through the endpoint need no credentials, so API instances fetch payloads by URL.
+resource "aws_s3_bucket_policy" "payloads" {
+  count = local.a2 ? 1 : 0
+
+  bucket = aws_s3_bucket.payloads[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "ReadThroughTheVpc"
+      Effect    = "Allow"
+      Principal = "*"
+      Action    = "s3:GetObject"
+      Resource  = "${aws_s3_bucket.payloads[0].arn}/*"
+      Condition = { StringEquals = { "aws:SourceVpce" = local.s3_endpoint } }
+    }]
+  })
+}
+
+# Named as the rds scheduler role is, which `aws-bench` sweeps by that name; an `--a2` fleet has
+# no rds instance.
+resource "aws_iam_role" "host" {
+  count = local.a2 ? 1 : 0
+
+  name = local.rds_name
+  path = "/espresso-bench/${var.region}/"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "host" {
+  count = local.a2 ? 1 : 0
+
+  name = "payloads"
+  role = aws_iam_role.host[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.payloads[0].arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "s3:ListBucket"
+        Resource = aws_s3_bucket.payloads[0].arn
+      },
+    ]
+  })
+}
+
+resource "aws_iam_instance_profile" "host" {
+  count = local.a2 ? 1 : 0
+
+  name = local.rds_name
+  path = "/espresso-bench/${var.region}/"
+  role = aws_iam_role.host[0].name
 }
