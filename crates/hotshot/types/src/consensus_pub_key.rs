@@ -124,7 +124,7 @@ impl SignatureKey for ConsensusPubKey {
         let mut used = BTreeSet::new();
         let signers = certificate.signers().iter_ones();
         for (entry, signature) in signers.zip(certificate.signatures()) {
-            let Some(Self::SlhDsa(key)) = registered[entry] else {
+            let Some(Some(Self::SlhDsa(key))) = registered.get(entry) else {
                 return Err(SignatureError::ParameterError(format!(
                     "stake table entry {entry} signed without a registered SLH-DSA key"
                 )));
