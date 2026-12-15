@@ -1043,7 +1043,7 @@ def test_the_clock_reaches_sampler_readiness_and_load(agent: Agent) -> None:
     def sampler(*args: Any) -> None:
         clocks.append(args[-1])
 
-    def ready(*args: Any) -> float:
+    def ready(*args: Any, **kwargs: Any) -> float:
         clocks.append(args[-1])
         pools.append(args[0])
         return 1.0
@@ -1070,7 +1070,7 @@ def test_agent_done_state_carries_ready_window_and_progress(
         netbench.log.info("height 7: 3 submitted")
         return (100.0, 200.0)
 
-    assert agent.run(lambda *a: 12.0, load) == awsb.EXIT_OK
+    assert agent.run(lambda *a, **k: 12.0, load) == awsb.EXIT_OK
     state = agent_state(agent_out)
     assert state["phase"] == "done"
     assert (state["ready_s"], state["t0"], state["t1"]) == (12.0, 100.0, 200.0)
@@ -1085,7 +1085,7 @@ def test_agent_done_state_carries_ready_window_and_progress(
             lambda *a: (1.0, 2.0),
             "network not ready after 5 s: heights {}",
         ),
-        (lambda *a: 1.0, raiser(KeyboardInterrupt()), "interrupted"),
+        (lambda *a, **k: 1.0, raiser(KeyboardInterrupt()), "interrupted"),
     ],
     ids=["not-ready", "interrupted"],
 )

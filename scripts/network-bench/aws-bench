@@ -281,6 +281,7 @@ ROLE_IMAGES: dict[str, tuple[str, ...]] = {
     ),
     "validator": ("espresso-node",),
     "query": ("espresso-node", "postgres"),
+    "a2": ("consensus-node", "store-service", "api-service", "postgres"),
 }
 
 # crates/staking-cli/src/lib.rs:101 DEMO_VALIDATOR_START_INDEX; same derivation stake-for-demo
@@ -366,7 +367,26 @@ SHIPPED_HOST_FILES = (
     "start.sh",
     "agent.json",
     "pg.json",
+    "a2.env",
 )
+
+# `--a2`: every node runs the a2 architecture instead of espresso-node: a consensus node, a
+# storage instance on a Postgres container of its own and an API instance, the deployment of
+# `crates/a2/scripts/local-network` with one storage and one API instance, each from the image
+# of the same name that CI pushes for `--tag`. Payloads live in the fleet's S3 bucket, one
+# prefix per node, and API instances fetch large ones by URL through the VPC's S3 endpoint.
+A2_BINARIES = ("consensus-node", "store-service", "api-service")
+# In start order; see `start_command`.
+A2_CONTAINERS = ("store-service", "consensus-node", "api-service")
+A2_DATA_DIR = "/data/a2"
+A2_CONSENSUS_API_PORT = 9978
+A2_STORE_PORT = 8070
+A2_METRICS_PORT = 9090
+# How long the storage instance may take to listen after it starts.
+A2_STORE_READY_S = 120
+# The genesis nodes of the demo chain, whose keys `.env` holds and `stake-for-demo` stakes.
+A2_DEMO_GENESIS = REPO_ROOT / "data" / "genesis" / "demo-ff.toml"
+A2_MAX_NODES = 5
 
 # `--prover`: the light-client prover on ctl, deployed and started by prover.sh once node0 serves
 # its API (the deploy reads the stake table from it). Its log has one `<epoch s> <step>` line per
@@ -615,6 +635,7 @@ FLEET_ONLY_FLAGS = (
     "--ttl-min",
     "--max-usd",
     "--region",
+    "--a2",
 )
 # Thread pool size for parallel ssh/rsync calls; also the espresso-deploy fan-out limit.
 REMOTE_POOL_SIZE = 16
@@ -668,6 +689,7 @@ DESTROY_BACKOFF_S = 20.0
 # The rds instance, its subnet and parameter groups, delete schedule group and IAM role
 # (under `IAM_ROLE_PATH` and the region) are all named `<RDS_PREFIX><fleet>`.
 RDS_PREFIX = "espresso-bench-"
+S3_ARN_PREFIX = "arn:aws:s3:::"
 IAM_ROLE_PATH = "/espresso-bench/"
 # delete-security-group right after termination fails with DependencyViolation until the
 # network interfaces detach.
@@ -783,9 +805,17 @@ Arch = Literal["amd64", "arm64"]
 EC2_ARCHS: dict[str, Arch] = {"x86_64": "amd64", "arm64": "arm64"}
 
 
+HostRole = Literal["ctl", "query", "validator", "a2"]
+
+
+def has_postgres(role: str) -> bool:
+    """Whether the hosts of `role` run a Postgres container: the query hosts and the a2 nodes."""
+    return role in ("query", "a2")
+
+
 class HostSpec(TypedDict):
     name: str
-    role: Literal["ctl", "query", "validator"]
+    role: HostRole
     instance_type: str
     root_gb: int
     root_iops: int
@@ -812,7 +842,7 @@ class HostInfo(TypedDict):
     since terraform's own copy is a plain passthrough of the tfvars input."""
 
     name: str
-    role: Literal["ctl", "query", "validator"]
+    role: HostRole
     public_ip: str
     private_ip: str
     private_dns: str
@@ -831,6 +861,8 @@ class Preflight(TypedDict):
     images: dict[str, ImageInfo]
     # The engine minor `rds_orderable` resolved; present when the fleet has an rds mode.
     rds_engine_version: NotRequired[str]
+    # `--a2`: the default VPC's S3 gateway endpoint, if any.
+    s3_endpoint: NotRequired[str | None]
 
 
 class CostLine(TypedDict):
@@ -916,6 +948,16 @@ class FleetManifest(TypedDict):
     pg_volume_id: NotRequired[str]
     rds_spec: NotRequired[RdsSpec]
     rds: NotRequired[RdsInfo]
+    # `--a2`: from `tofu output` after apply.
+    payload_bucket: NotRequired["PayloadBucket"]
+
+
+class PayloadBucket(TypedDict):
+    """The S3 bucket of an `--a2` fleet, and the VPC endpoint its objects are read through."""
+
+    name: str
+    region: str
+    vpc_endpoint: str
 
 
 class Manifest(FleetManifest):
@@ -1077,6 +1119,8 @@ class RunConfig:
     # a slower group on the same network.
     slow_nodes: int = 0
     slow_cores: int | None = None
+    # The a2 architecture instead of espresso-node; see `A2_BINARIES`.
+    a2: bool = False
 
 
 # Callers need the return code and stderr, unlike scripts/release's Runner, to report a
@@ -1291,7 +1335,7 @@ def check_fleet_disks(manifest: FleetManifest, cfg: RunConfig) -> None:
     for host in manifest["hosts"]:
         if host["role"] == "ctl":
             continue
-        need = node_root_gb(cfg, host["role"] == "query")
+        need = node_root_gb(cfg, has_postgres(host["role"]))
         if host["root_gb"] < need:
             raise Refused(
                 f"{host['name']} has a {host['root_gb']} GB root disk, --offered-gb "
@@ -1373,7 +1417,33 @@ def check_chaos(cfg: RunConfig) -> None:
         )
 
 
+def check_a2(cfg: RunConfig) -> None:
+    """What `--a2` does not run: the faults, prover and trace of espresso-node, the other query
+    stores, and the readers of the light-client API, which the a2 API service does not serve."""
+    if not cfg.a2:
+        return
+    if cfg.nodes > A2_MAX_NODES:
+        raise Refused(
+            f"--a2 runs at most {A2_MAX_NODES} nodes, the demo genesis nodes: {cfg.nodes}"
+        )
+    refused = {
+        "--chaos": cfg.chaos is not None,
+        "--prover": cfg.prover,
+        "--allocator": cfg.allocator is not None,
+        "--leader-trace": cfg.leader_trace,
+        "--slow-nodes": cfg.slow_nodes > 0,
+        "--prune": cfg.prune is not None,
+        "--clients": cfg.load.clients > 0,
+        "--query-engine sqlite": cfg.query_engine != "postgres",
+        "--query-db other than colocated": cfg.query_db != "colocated"
+        or set(cfg.db_modes) != {"colocated"},
+    }
+    if given := [flag for flag, on in refused.items() if on]:
+        raise Refused(f"--a2 does not support {', '.join(given)}")
+
+
 def plan_hosts(cfg: RunConfig) -> list[HostSpec]:
+    check_a2(cfg)
     check_rds_config(cfg)
     check_search(cfg)
     check_chaos(cfg)
@@ -1408,10 +1478,11 @@ def plan_hosts(cfg: RunConfig) -> list[HostSpec]:
     ]
     for i in range(cfg.nodes):
         query = i < cfg.query_nodes
+        role: HostRole = "a2" if cfg.a2 else "query" if query else "validator"
         hosts.append(
             {
                 "name": f"node{i}",
-                "role": "query" if query else "validator",
+                "role": role,
                 "instance_type": cfg.node_type,
                 "root_gb": node_root_gb(cfg, query),
                 "root_iops": cfg.pg_iops if query else VALIDATOR_ROOT_IOPS,
@@ -2054,6 +2125,8 @@ def image_refs(cfg: RunConfig, postgres_tag: str | None = None) -> dict[str, str
     """`postgres_tag` pins the container to the minor RDS runs, so both placements run the
     same one."""
     images = {c: f"{GHCR_ORG}/{c}:{cfg.tag}" for c in IMAGE_COMPONENTS}
+    if cfg.a2:
+        images |= {name: f"{GHCR_ORG}/{name}:{cfg.tag}" for name in A2_BINARIES}
     if cfg.allocator is not None:
         images["espresso-node"] = f"{ALLOC_REPOSITORY}:{cfg.tag}-{cfg.allocator}"
     images.update(SUPPORT_IMAGES)
@@ -2216,6 +2289,7 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
         check_prover_ctl(memory_mib[cfg.ctl_type])
     if cfg.tcp_cc == "bbr3" and arch != "amd64":
         raise Refused("--tcp-cc bbr3 needs the XanMod kernel, which is x86_64 only")
+    s3_endpoint = existing_s3_endpoint(run, cfg.region) if cfg.a2 else None
     prices = fetch_prices(run, cfg.region, types)
     az = capable_az(run, cfg.region, types)
     ami_id = resolve_ami(run, cfg.region, arch)
@@ -2232,7 +2306,47 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
     }
     if rds_minor is not None:
         pre["rds_engine_version"] = rds_minor
+    if cfg.a2:
+        pre["s3_endpoint"] = s3_endpoint
     return pre
+
+
+def existing_s3_endpoint(run: Runner, region: str) -> str | None:
+    """The S3 gateway endpoint of the default VPC, if it has one, which an `--a2` fleet reads
+    its bucket through instead of creating its own: a route table takes one per service.
+    Refuses one another fleet created, which goes when that fleet does."""
+    vpcs = aws_json(
+        run,
+        "ec2",
+        "describe-vpcs",
+        "--filters",
+        "Name=is-default,Values=true",
+        "--query",
+        "Vpcs[].VpcId",
+        region=region,
+    )
+    if not vpcs:
+        raise Refused(f"no default VPC in {region}")
+    endpoints = aws_json(
+        run,
+        "ec2",
+        "describe-vpc-endpoints",
+        "--filters",
+        f"Name=vpc-id,Values={vpcs[0]}",
+        f"Name=service-name,Values=com.amazonaws.{region}.s3",
+        "Name=vpc-endpoint-type,Values=Gateway",
+        "--query",
+        "VpcEndpoints[].{id:VpcEndpointId,tags:Tags[].Key}",
+        region=region,
+    )
+    if not endpoints:
+        return None
+    if TAG_RUN in (endpoints[0]["tags"] or []):
+        raise Refused(
+            f"the default VPC's S3 endpoint {endpoints[0]['id']} belongs to another --a2 fleet, "
+            "which deletes it when it goes: run one --a2 fleet per region at a time"
+        )
+    return endpoints[0]["id"]
 
 
 def terraform_env() -> dict[str, str]:
@@ -2453,6 +2567,10 @@ def _query_names(hosts: dict[str, HostInfo]) -> list[str]:
     return [name for name in _node_names(hosts) if hosts[name]["role"] == "query"]
 
 
+def _postgres_names(hosts: dict[str, HostInfo]) -> list[str]:
+    return [name for name in _node_names(hosts) if has_postgres(hosts[name]["role"])]
+
+
 def _node_names(hosts: dict[str, HostInfo]) -> list[str]:
     return sorted(
         (name for name in hosts if name != "ctl"),
@@ -2622,7 +2740,7 @@ def run_pg_tuning(manifest: Manifest) -> PgTuning:
     the reference values on the separately sized RDS class."""
     if manifest["query_db"] == "rds":
         return pg_tuning(PG_REFERENCE_MIB)
-    node0 = next(h for h in manifest["hosts"] if h["role"] == "query")
+    node0 = next(h for h in manifest["hosts"] if has_postgres(h["role"]))
     return pg_tuning(manifest["memory_mib"][node0["instance_type"]])
 
 
@@ -2671,6 +2789,18 @@ def render_stake_env(hosts: dict[str, HostInfo], dotenv: dict[str, str]) -> str:
     return "".join(f"{key}={value}\n" for key, value in env.items())
 
 
+def render_a2_stake_env(hosts: dict[str, HostInfo], dotenv: dict[str, str]) -> str:
+    """`render_stake_env` for the a2 nodes, which run with the demo keys of `.env`: without a
+    mnemonic, `stake-for-demo` stakes the keys of those variables."""
+    lines = render_stake_env(hosts, dotenv).splitlines(keepends=True)
+    env = [line for line in lines if not line.startswith("ESPRESSO_NODE_KEY_MNEMONIC=")]
+    for i in range(len(_node_names(hosts))):
+        for kind in ("STAKING", "STATE", "X25519"):
+            key = f"ESPRESSO_DEMO_NODE_{kind}_PRIVATE_KEY_{i}"
+            env.append(f"{key}={dotenv[key]}\n")
+    return "".join(env)
+
+
 def _pull_and_record_digest(name: str, ref: str) -> str:
     """Pulls by the requested digest, then records what `docker image inspect` says was
     actually pulled, into /opt/bench/digests.json; ready.json's manifest check needs the
@@ -2701,7 +2831,7 @@ def render_user_data(host: HostSpec, images: dict[str, ImageInfo], ttl_s: int) -
         _pull_and_record_digest(name, f"{images[name]['ref']}@{images[name]['digest']}")
         for name in needed
     )
-    query = host["role"] == "query"
+    query = has_postgres(host["role"])
     ttl_min = max(1, -(-ttl_s // 60))
     template = string.Template(USER_DATA_TEMPLATE.read_text())
     return template.substitute(
@@ -2807,26 +2937,7 @@ def render_start_sh(
             script += render_prover_containers(images)
         return script
     if host["role"] == "query" and query_engine == "postgres" and query_db != "rds":
-        pg = images["postgres"]
-        endpoint = pg_endpoint()
-        script += _docker_create(
-            "postgres",
-            [
-                "-v",
-                "/data/pg:/var/lib/postgresql",
-                "-v",
-                f"{PG_TLS_DIR}:/tls:ro",
-                f"--shm-size={PG_SHM_SIZE}",
-                "-e",
-                f"POSTGRES_USER={endpoint['user']}",
-                "-e",
-                f"POSTGRES_PASSWORD={endpoint['password']}",
-                "-e",
-                f"POSTGRES_DB={endpoint['database']}",
-                f"{pg['ref']}@{pg['digest']}",
-                *render_postgres_args(memory_mib),
-            ],
-        )
+        script += _docker_create("postgres", postgres_argv(images, memory_mib))
     if host["role"] == "query":
         # After reset_script wiped /data/pg and pg_store_script mounted the run's placement.
         script += f"mkdir -p {PAYLOAD_HOST_DIR}\n\n"
@@ -2846,6 +2957,133 @@ def render_start_sh(
     )
     script += _docker_create("espresso-node", argv)
     return script
+
+
+def render_a2_start_sh(images: dict[str, ImageInfo], memory_mib: int) -> str:
+    """The containers of an a2 node: Postgres, then the three services, each from its image
+    with the node's `a2.env`."""
+    script = (
+        "#!/usr/bin/env bash\nset -eEu -o pipefail\n\n"
+        f"echo '{{}}' > {BENCH_DIR}/containers.json\n\n"
+        + _docker_create("postgres", postgres_argv(images, memory_mib))
+        + f"mkdir -p {A2_DATA_DIR}\n\n"
+    )
+    for name in A2_CONTAINERS:
+        image = images[name]
+        argv = [
+            "--env-file",
+            f"{BENCH_DIR}/a2.env",
+            "-v",
+            f"{BENCH_DIR}/genesis.toml:{BENCH_DIR}/genesis.toml:ro",
+            "-v",
+            f"{A2_DATA_DIR}:{A2_DATA_DIR}",
+            f"{image['ref']}@{image['digest']}",
+        ]
+        script += _docker_create(name, argv)
+    return script
+
+
+def render_a2_env(
+    host: HostInfo,
+    hosts: dict[str, HostInfo],
+    pg: PgEndpoint,
+    bucket: PayloadBucket,
+    dotenv: dict[str, str],
+) -> str:
+    """The environment of the a2 containers of `host`, each of which reads its own variables:
+    the keys of the demo node of the same index, the L1 on ctl, the node's database and its
+    prefix of the payload bucket. Every API instance but node0's finds the others through
+    node0's."""
+    index = _node_names(hosts).index(host["name"])
+    l1 = f"http://{hosts['ctl']['private_ip']}:{dotenv['ESPRESSO_L1_PORT']}"
+    genesis = f"{BENCH_DIR}/genesis.toml"
+    api_url = _node_url(host)
+    consensus_api = f"127.0.0.1:{A2_CONSENSUS_API_PORT}"
+    database = (
+        f"postgres://{pg['user']}:{pg['password']}@{pg['host']}:{pg['port']}/"
+        f"{pg['database']}"
+    )
+    env = {
+        **{
+            f"ESPRESSO_NODE_PRIVATE_{kind}_KEY": dotenv[
+                f"ESPRESSO_DEMO_NODE_{kind}_PRIVATE_KEY_{index}"
+            ]
+            for kind in ("STAKING", "STATE", "X25519")
+        },
+        "ESPRESSO_CONSENSUS_GENESIS_FILE": genesis,
+        "ESPRESSO_CONSENSUS_L1_PROVIDER": l1,
+        "ESPRESSO_CONSENSUS_STORE_PATH": f"{A2_DATA_DIR}/consensus",
+        "ESPRESSO_CONSENSUS_BIND_ADDRESS": f"{host['private_ip']}:{CLIQUENET_PORT}",
+        "ESPRESSO_CONSENSUS_API_ADDRESS": consensus_api,
+        "ESPRESSO_CONSENSUS_PUBLIC_API_URL": api_url,
+        "ESPRESSO_CONSENSUS_METRICS_ADDRESS": f"0.0.0.0:{A2_METRICS_PORT}",
+        "ESPRESSO_STORE_SERVICE_ADDRESS": f"127.0.0.1:{A2_STORE_PORT}",
+        "ESPRESSO_STORE_SERVICE_DATABASE": database,
+        "ESPRESSO_STORE_SERVICE_CONSENSUS_API": consensus_api,
+        "ESPRESSO_STORE_SERVICE_PAYLOAD_STORE": f"s3://{bucket['name']}/{host['name']}",
+        "ESPRESSO_STORE_SERVICE_PAYLOAD_DIR": f"{A2_DATA_DIR}/staging",
+        "ESPRESSO_STORE_SERVICE_PAYLOAD_URL": bucket_url(bucket),
+        "ESPRESSO_API_SERVICE_PORT": str(NODE_API_PORT),
+        "ESPRESSO_API_SERVICE_STORE": f"http://127.0.0.1:{A2_STORE_PORT}",
+        "ESPRESSO_API_SERVICE_CONSENSUS_API": consensus_api,
+        "ESPRESSO_API_SERVICE_GENESIS_FILE": genesis,
+        "ESPRESSO_API_SERVICE_L1_PROVIDER": l1,
+        "ESPRESSO_API_SERVICE_PUBLIC_URL": api_url,
+        # The object store reads its options by these lowercase names; credentials come from
+        # the instance profile.
+        "aws_region": bucket["region"],
+        "RUST_LOG": "info",
+    }
+    if index > 0:
+        env["ESPRESSO_API_SERVICE_BOOTSTRAP"] = _node_url(hosts["node0"])
+    return "".join(f"{key}={value}\n" for key, value in env.items())
+
+
+def bucket_url(bucket: PayloadBucket) -> str:
+    """Where the objects of `bucket` are read over HTTPS; from the fleet's VPC only."""
+    return f"https://{bucket['name']}.s3.{bucket['region']}.amazonaws.com"
+
+
+def render_a2_genesis(genesis: bytes, hosts: dict[str, HostInfo]) -> bytes:
+    """`genesis` with the genesis nodes of the demo chain, one per node, each reached at its
+    node's private address."""
+    # Without the nodes of an earlier rendering of the same run.
+    genesis = genesis.split(b"[[stake_table.genesis]]")[0]
+    entries = A2_DEMO_GENESIS.read_text().split("[[stake_table.genesis]]")[1:]
+    names = _node_names(hosts)
+    if len(entries) < len(names):
+        raise Refused(
+            f"{A2_DEMO_GENESIS} has {len(entries)} genesis nodes, not {len(names)}"
+        )
+    nodes = []
+    for name, entry in zip(names, entries, strict=False):
+        address = f"{hosts[name]['private_ip']}:{CLIQUENET_PORT}"
+        entry, count = re.subn(r'p2p_addr = "[^"]*"', f'p2p_addr = "{address}"', entry)
+        if count != 1:
+            raise Refused(f"a genesis node of {A2_DEMO_GENESIS} has no single p2p_addr")
+        nodes.append("[[stake_table.genesis]]" + entry.rstrip() + "\n")
+    return genesis.rstrip() + b"\n\n" + "\n".join(nodes).encode()
+
+
+def postgres_argv(images: dict[str, ImageInfo], memory_mib: int) -> list[str]:
+    """`docker create` arguments of the Postgres container of a host with `memory_mib`."""
+    pg = images["postgres"]
+    endpoint = pg_endpoint()
+    return [
+        "-v",
+        "/data/pg:/var/lib/postgresql",
+        "-v",
+        f"{PG_TLS_DIR}:/tls:ro",
+        f"--shm-size={PG_SHM_SIZE}",
+        "-e",
+        f"POSTGRES_USER={endpoint['user']}",
+        "-e",
+        f"POSTGRES_PASSWORD={endpoint['password']}",
+        "-e",
+        f"POSTGRES_DB={endpoint['database']}",
+        f"{pg['ref']}@{pg['digest']}",
+        *render_postgres_args(memory_mib),
+    ]
 
 
 def render_prover_containers(images: dict[str, ImageInfo]) -> str:
@@ -3068,6 +3306,11 @@ def add_run_flags(parser: argparse.ArgumentParser, tag_required: bool = True) ->
         help="espresso-node built with this allocator, espresso-node-alloc:<tag>-<allocator>",
     )
     parser.add_argument("--nodes", type=int, default=defaults.nodes)
+    parser.add_argument(
+        "--a2",
+        action="store_true",
+        help=f"run the a2 architecture from the --tag images, at most {A2_MAX_NODES} nodes",
+    )
     parser.add_argument("--query-nodes", type=int, default=defaults.query_nodes)
     parser.add_argument("--node-type", default=defaults.node_type)
     parser.add_argument("--ctl-type", default=defaults.ctl_type)
@@ -3528,7 +3771,9 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         tag=args.tag,
         allocator=args.allocator,
         nodes=nodes,
-        query_nodes=chaos_default(args, "--query-nodes", nodes),
+        a2=args.a2,
+        # Every a2 node serves the API.
+        query_nodes=nodes if args.a2 else chaos_default(args, "--query-nodes", nodes),
         node_type=chaos_default(args, "--node-type", CHAOS_NODE_TYPE),
         ctl_type=ctl_type,
         chaos=chaos,
@@ -3863,7 +4108,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     agent_host_p.add_argument("out", type=Path)
     agent_host_p.add_argument(
-        "--role", required=True, choices=("ctl", "query", "validator")
+        "--role", required=True, choices=("ctl", "query", "validator", "a2")
     )
     agent_host_p.add_argument(
         "--pg", type=Path, help="pg.json; sample Postgres when given"
@@ -4370,11 +4615,12 @@ def measure_run(run: Run) -> None:
             shaping = latency_shaping(run.cfg, len(_node_names(remote.hosts)))
             shape_nodes(remote, shaping)
             verify_shaping(remote, shaping, run.manifest_path)
+        services = "" if run.cfg.a2 else "orchestrator, relay, "
         enter_phase(
             fleet,
             run.manifest_path,
             "services",
-            f"anvil, deploy, {'stake, ' if staking(run.cfg) else ''}orchestrator, relay, "
+            f"anvil, deploy, {'stake, ' if staking(run.cfg) else ''}{services}"
             f"{run.cfg.query_engine}",
         )
         start_support(
@@ -4383,8 +4629,9 @@ def measure_run(run: Run) -> None:
             fleet.interrupts,
             run.cfg.query_db,
             run.cfg.query_engine,
-            _query_names(remote.hosts),
+            _postgres_names(remote.hosts),
             staking(run.cfg),
+            a2=run.cfg.a2,
         )
         enter_phase(fleet, run.manifest_path, "nodes", "synchronized docker start")
         at = fleet_time(remote) + DOCKER_START_LEAD_S
@@ -4428,12 +4675,14 @@ def connect(fleet: FleetState) -> Remote:
     hosts_info = parse_hosts_output(output, manifest["hosts"])
     nb.write_json(fleet.fleet_dir / "hosts.json", hosts_info)
     rds = {"rds": parse_rds_output(output)} if "rds_spec" in manifest else {}
+    bucket = output.get("payload_bucket", {}).get("value")
     update_manifest(
         fleet.manifest_path,
         "provisioned",
         hosts_info=hosts_info,
         **pg_volume_fields(output, manifest),
         **rds,
+        **({} if bucket is None else {"payload_bucket": bucket}),
     )
     fleet.remote = Remote(
         fleet.system.run,
@@ -5054,6 +5303,7 @@ def fleet_run_config(args: argparse.Namespace, saved: FleetManifest) -> RunConfi
     check_slow_nodes(cfg)
     check_search(cfg)
     check_chaos(cfg)
+    check_a2(cfg)
     check_fleet_disks(saved, cfg)
     check_fleet_images(saved, cfg)
     if cfg.prover:
@@ -5430,8 +5680,10 @@ def reset_script(role: str, pg_store: str = "") -> str:
         f"{latency.TC_IFACE}\n{latency.TC_CLEAR}\n{latency.RESTORE_BASELINE}\n"
         f"find {BENCH_DIR} -mindepth 1 -maxdepth 1 {keep} -exec rm -rf {{}} +\n"
     )
-    if role == "query":
+    if has_postgres(role):
         script += pg_store + "find /data/pg -mindepth 1 -delete\n"
+    if role == "a2":
+        script += f"mkdir -p {A2_DATA_DIR}\nfind {A2_DATA_DIR} -mindepth 1 -delete\n"
     return script
 
 
@@ -5534,7 +5786,7 @@ def log_preflight(cfg: RunConfig, pre: Preflight, hosts: list[HostSpec]) -> None
         "hosts: ctl %s; %d x %s (%d query, %d validator-only, %s)",
         types["ctl"],
         len(hosts) - 1,
-        types["query"],
+        types["a2" if cfg.a2 else "query"],
         cfg.query_nodes,
         cfg.nodes - cfg.query_nodes,
         cfg.query_engine,
@@ -5609,6 +5861,8 @@ def render_fleet_dir(
     if rds is not None:
         expires = utc_now(system.clock) + timedelta(seconds=estimate["ttl_s"])
         tfvars.update(rds_tfvars(rds, secrets.token_urlsafe(24), expires))
+    if cfg.a2:
+        tfvars["a2"] = {"s3_endpoint": pre.get("s3_endpoint")}
     # The tfvars and state carry the rds password.
     tf_dir.chmod(0o700)
     write_private_json(tf_dir / "terraform.tfvars.json", tfvars)
@@ -5955,6 +6209,9 @@ def render_host_files(
     manifest: FleetManifest,
     hosts: dict[str, HostInfo],
 ) -> None:
+    if cfg.a2:
+        render_a2_host_files(run_dir, cfg, manifest, hosts)
+        return
     slow = slow_node_names(cfg)
     for spec in manifest["hosts"]:
         host_dir = run_dir / "hosts" / spec["name"]
@@ -6019,7 +6276,48 @@ def render_host_files(
                 )
             if pg is not None:
                 write_private_json(host_dir / "pg.json", pg)
-    topo = topology(hosts, cfg.query_engine)
+    write_topology(run_dir, cfg, topology(hosts, cfg.query_engine))
+
+
+def render_a2_host_files(
+    run_dir: Path,
+    cfg: RunConfig,
+    manifest: FleetManifest,
+    hosts: dict[str, HostInfo],
+) -> None:
+    """ctl runs anvil and the deployment as without `--a2`, and the stake with
+    `--epoch-height`, which stakes the demo nodes; the nodes run `render_a2_start_sh`. The
+    genesis gains the nodes' addresses, known only now."""
+    env = dotenv()
+    bucket = manifest["payload_bucket"]
+    genesis = run_dir / "genesis.toml"
+    genesis.write_bytes(render_a2_genesis(genesis.read_bytes(), hosts))
+    for spec in manifest["hosts"]:
+        host_dir = run_dir / "hosts" / spec["name"]
+        host_dir.mkdir(parents=True, exist_ok=True)
+        memory_mib = manifest["memory_mib"][spec["instance_type"]]
+        if spec["role"] == "ctl":
+            start = render_start_sh(
+                spec,
+                manifest["images"],
+                memory_mib,
+                stake_nodes=len(_node_names(hosts)) if staking(cfg) else None,
+            )
+            (host_dir / "ctl.env").write_text(render_ctl_env(hosts, cfg, env))
+            if staking(cfg):
+                (host_dir / "stake.env").write_text(render_a2_stake_env(hosts, env))
+        else:
+            start = render_a2_start_sh(manifest["images"], memory_mib)
+            pg = pg_endpoint()
+            (host_dir / "a2.env").write_text(
+                render_a2_env(hosts[spec["name"]], hosts, pg, bucket, env)
+            )
+            write_private_json(host_dir / "pg.json", pg)
+        (host_dir / "start.sh").write_text(start)
+    write_topology(run_dir, cfg, a2_topology(hosts))
+
+
+def write_topology(run_dir: Path, cfg: RunConfig, topo: nb.Topology) -> None:
     nb.write_json(run_dir / "topology.json", topo)
     nb.write_json(
         run_dir / "hosts" / "ctl" / "agent.json",
@@ -6030,6 +6328,21 @@ def render_host_files(
             "ready_timeout_s": READY_TIMEOUT_S,
         },
     )
+
+
+def a2_topology(hosts: dict[str, HostInfo]) -> nb.Topology:
+    """Every a2 node votes and serves the API; its consensus node serves the metrics."""
+    names = _node_names(hosts)
+    return {
+        "nodes": {name: _node_url(hosts[name]) for name in names},
+        "roles": {name: "validator, query, a2" for name in names},
+        "query_node": "node0",
+        "api": "a2",
+        "metrics": {
+            name: f"http://{hosts[name]['private_ip']}:{A2_METRICS_PORT}/metrics"
+            for name in names
+        },
+    }
 
 
 def genesis_contracts(run_dir: Path) -> list[str]:
@@ -6195,7 +6508,7 @@ def ship(remote: Remote, run_dir: Path) -> None:
 def start_hostmon(remote: Remote, cfg: RunConfig) -> None:
     def start(host: str) -> None:
         role = remote.hosts[host]["role"]
-        postgres = role == "query" and cfg.query_engine == "postgres"
+        postgres = has_postgres(role) and cfg.query_engine == "postgres"
         pg = f" --pg {PG_JSON}" if postgres else ""
         trace = " --leader-trace" if cfg.leader_trace else ""
         remote.ssh(
@@ -6353,10 +6666,12 @@ def support_plan(
     query_engine: QueryEngine = "postgres",
     query_hosts: Sequence[str] = ("node0",),
     stake: bool = False,
+    a2: bool = False,
 ) -> list[SupportStart]:
     """The support services in start order, each with the check that gates the next. The rds
     instance is only checked: it is already running. SQLite has no database service. With
-    `stake`, every node is staked and the L1 finalized before the orchestrator starts."""
+    `stake`, every node is staked and the L1 finalized before the orchestrator starts. The a2
+    nodes need neither orchestrator nor relay."""
     plan: list[SupportStart] = [
         GateStart(
             kind="gate",
@@ -6407,24 +6722,28 @@ def support_plan(
                 timeout_s=L1_FINALIZED_TIMEOUT_S,
             ),
         ]
-    plan += [
-        GateStart(
-            kind="gate",
-            host="ctl",
-            container="orchestrator",
-            what="orchestrator healthcheck",
-            gate_cmd=f"curl -sf http://localhost:{env_port('ESPRESSO_ORCHESTRATOR_PORT')}/healthcheck",
-            timeout_s=GATE_TIMEOUT_S,
-        ),
-        GateStart(
-            kind="gate",
-            host="ctl",
-            container="state-relay-server",
-            what="relay healthcheck",
-            gate_cmd=f"curl -sf http://localhost:{env_port('ESPRESSO_STATE_RELAY_SERVER_PORT')}/healthcheck",
-            timeout_s=GATE_TIMEOUT_S,
-        ),
-    ]
+    plan += (
+        []
+        if a2
+        else [
+            GateStart(
+                kind="gate",
+                host="ctl",
+                container="orchestrator",
+                what="orchestrator healthcheck",
+                gate_cmd=f"curl -sf http://localhost:{env_port('ESPRESSO_ORCHESTRATOR_PORT')}/healthcheck",
+                timeout_s=GATE_TIMEOUT_S,
+            ),
+            GateStart(
+                kind="gate",
+                host="ctl",
+                container="state-relay-server",
+                what="relay healthcheck",
+                gate_cmd=f"curl -sf http://localhost:{env_port('ESPRESSO_STATE_RELAY_SERVER_PORT')}/healthcheck",
+                timeout_s=GATE_TIMEOUT_S,
+            ),
+        ]
+    )
     if query_engine == "sqlite":
         return plan
     for host in query_hosts:
@@ -6466,11 +6785,12 @@ def start_support(
     query_engine: QueryEngine = "postgres",
     query_hosts: Sequence[str] = ("node0",),
     stake: bool = False,
+    a2: bool = False,
 ) -> None:
     """On ctl, in order and each gated on a check: anvil, contract deployment, staking (with
-    `stake`), orchestrator, relay; then Postgres on each query host (the rds instance is only gated, it is already
-    running; SQLite has no such step)."""
-    for step in support_plan(query_db, contracts, query_engine, query_hosts, stake):
+    `stake`), orchestrator, relay (not for `a2`); then Postgres on each host of `query_hosts`
+    (the rds instance is only gated, it is already running; SQLite has no such step)."""
+    for step in support_plan(query_db, contracts, query_engine, query_hosts, stake, a2):
         host = step["host"]
         if step["container"] is not None:
             remote.ssh(host, f"sudo docker start {step['container']}")
@@ -6510,22 +6830,47 @@ def fleet_time(remote: Remote) -> float:
     return float(remote.ssh("ctl", "date +%s.%N").stdout)
 
 
+def node_containers(role: str) -> tuple[str, ...]:
+    """The containers that make up a node of `role`, in start order, the consensus node's
+    first among those it is timed by."""
+    return A2_CONTAINERS if role == "a2" else ("espresso-node",)
+
+
+def start_command(role: str) -> str:
+    """Starts the containers of a node of `role`. An a2 API instance exits when it cannot
+    connect to its storage instance, which listens only once its database is set up."""
+    if role != "a2":
+        return "sudo docker start espresso-node"
+    listening = f"(exec 3<>/dev/tcp/127.0.0.1/{A2_STORE_PORT}) 2>/dev/null"
+    return (
+        "sudo docker start store-service consensus-node && "
+        f"timeout {A2_STORE_READY_S} bash -c 'until {listening}; do sleep 0.2; done' && "
+        "sudo docker start api-service"
+    )
+
+
+def consensus_container(role: str) -> str:
+    return "consensus-node" if role == "a2" else "espresso-node"
+
+
 def start_nodes(remote: Remote, hosts: list[HostInfo], at: float) -> float:
     """`docker start` of every node at fleet time `at`. Returns the spread in seconds between
-    the earliest and latest `.State.StartedAt`."""
+    the earliest and latest `.State.StartedAt` of the nodes' consensus."""
     wait = (
         "python3 -c 'import sys, time; time.sleep(max(0.0, float(sys.argv[1]) - time.time()))' "
         f"{at!r}"
     )
-    inspect = "sudo docker inspect -f '{{.State.StartedAt}}' espresso-node"
+    roles = {h["name"]: h["role"] for h in hosts}
 
     def start(node: str) -> float:
-        remote.ssh(node, f"{wait} && sudo docker start espresso-node")
+        remote.ssh(node, f"{wait} && {start_command(roles[node])}")
+        container = consensus_container(roles[node])
+        inspect = f"sudo docker inspect -f '{{{{.State.StartedAt}}}}' {container}"
         return parse_docker_time(remote.ssh(node, inspect).stdout)
 
     # One thread per node: each ssh call sleeps until `at`, so a smaller pool would start the
     # rest only after the first batch returned.
-    started = remote.parallel(start, [h["name"] for h in hosts], workers=len(hosts))
+    started = remote.parallel(start, list(roles), workers=len(hosts))
     return max(started.values()) - min(started.values())
 
 
@@ -6692,19 +7037,30 @@ NODE_STATUS_COMMAND = (
 )
 
 
+def node_status_command(role: str) -> str:
+    if role != "a2":
+        return NODE_STATUS_COMMAND
+    containers = " ".join(node_containers(role))
+    return f"sudo docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {containers}"
+
+
 def node_status(result: subprocess.CompletedProcess[str]) -> tuple[str, int] | None:
-    """`(status, exit code)` of an `espresso-node` container from `NODE_STATUS_COMMAND`; None
-    when ssh failed, which the next check retries."""
+    """`(status, exit code)` of a node's containers from `node_status_command`: of the first
+    that is not running, else of the first; None when ssh failed, which the next check
+    retries."""
     if result.returncode == SSH_FAILED_RC:
         return None
     if result.returncode != 0:
         raise RemoteError(
             f"docker inspect exited {result.returncode}: {result.stderr.strip()}"
         )
-    status, _, code = result.stdout.strip().partition(" ")
-    if not code.isdigit():
-        raise RemoteError(f"unparsable docker inspect output: {result.stdout!r}")
-    return status, int(code)
+    statuses = []
+    for line in result.stdout.strip().splitlines() or [""]:
+        status, _, code = line.partition(" ")
+        if not code.isdigit():
+            raise RemoteError(f"unparsable docker inspect output: {result.stdout!r}")
+        statuses.append((status, int(code)))
+    return next((s for s in statuses if s[0] != "running"), statuses[0])
 
 
 def dead_nodes(statuses: dict[str, tuple[str, int] | None]) -> dict[str, int]:
@@ -6953,29 +7309,33 @@ class ChaosRunner:
 
 
 def check_nodes(remote: Remote, expected_down: frozenset[str] = frozenset()) -> None:
-    """Raises when an `espresso-node` container is not running, with the log tail of the
-    first such node. A node in `expected_down` is down on purpose and is not inspected."""
+    """Raises when a node's container is not running, with the log tail of the first such
+    node. A node in `expected_down` is down on purpose and is not inspected."""
     names = [
         info["name"]
         for info in node_hosts(remote.hosts)
         if info["name"] not in expected_down
     ]
-    statuses = remote.parallel(
-        lambda name: node_status(remote.ssh(name, NODE_STATUS_COMMAND, check=False)),
-        names,
-    )
-    dead = dead_nodes(statuses)
+
+    def status(name: str) -> tuple[str, int] | None:
+        command = node_status_command(remote.hosts[name]["role"])
+        return node_status(remote.ssh(name, command, check=False))
+
+    dead = dead_nodes(remote.parallel(status, names))
     if not dead:
         return
     first, *others = dead
-    logs = remote.ssh(
-        first, "sudo docker logs --tail 20 espresso-node 2>&1", check=False
+    containers = node_containers(remote.hosts[first]["role"])
+    command = "; ".join(
+        f"echo '== {c}'; sudo docker logs --tail 20 {c} 2>&1" for c in containers
     )
+    if len(containers) == 1:
+        command = f"sudo docker logs --tail 20 {containers[0]} 2>&1"
+    logs = remote.ssh(first, command, check=False)
     tail = logs.stdout if logs.returncode == 0 else logs.stderr
     also = "".join(f" (also {name} exit {dead[name]})" for name in others)
-    raise RemoteError(
-        f"{first} espresso-node exited {dead[first]}{also}: {tail.strip()}"
-    )
+    what = "a2" if len(containers) > 1 else containers[0]
+    raise RemoteError(f"{first} {what} exited {dead[first]}{also}: {tail.strip()}")
 
 
 def poll_agent(
@@ -7047,6 +7407,7 @@ FREEZE_CONTAINERS = {
     "ctl": ("anvil", "orchestrator", "state-relay-server", "state-prover"),
     "query": ("espresso-node",),
     "validator": ("espresso-node",),
+    "a2": ("api-service", "consensus-node", "store-service"),
 }
 
 
@@ -7181,7 +7542,7 @@ def collect_hosts(
 
     def collect(name: str) -> None:
         role = remote.hosts[name]["role"]
-        postgres = role == "query" and query_engine == "postgres"
+        postgres = has_postgres(role) and query_engine == "postgres"
         pg_stats = PG_STATS_SCRIPT if postgres else ""
         script = COLLECT_SCRIPT + pg_stats + "true\n"
         # The copy runs even when the script failed or timed out: files already on the
@@ -8384,6 +8745,11 @@ def reproduce_section(manifest: Manifest) -> str:
         *(f"just bench aws {shlex.join(argv)}" for argv in commands),
         f"# espresso-node {node['revision'] or '-'} {node['digest']}",
     ]
+    lines += [
+        f"# {name} {image['revision'] or '-'} {image['digest']}"
+        for name, image in manifest["images"].items()
+        if name in A2_BINARIES
+    ]
     return "\n".join(["", "", "### Reproduce", "", "```", *lines, "```", ""])
 
 
@@ -9033,9 +9399,12 @@ def node_logs(
     """`node_log_lines` of each of `names` whose log was collected."""
     lines: list[str] = []
     for name in names:
-        path = run_dir / "hosts" / name / "espresso-node.log.gz"
-        if path.exists():
-            lines += node_log_lines(name, path, timeouts.get(name))
+        for container in ("espresso-node", *A2_BINARIES):
+            path = run_dir / "hosts" / name / f"{container}.log.gz"
+            if not path.exists():
+                continue
+            label = name if container == "espresso-node" else f"{name} {container}"
+            lines += node_log_lines(label, path, timeouts.get(name))
     return lines
 
 
@@ -9129,7 +9498,7 @@ class AwsStep(TypedDict):
 
 
 class ResourceStep(TypedDict):
-    action: Literal["delete_rds", "delete_security_group"]
+    action: Literal["delete_rds", "delete_security_group", "delete_bucket"]
     resource: str
 
 
@@ -9143,6 +9512,9 @@ def sweep_plan(arns: list[str]) -> list[SweepStep]:
     gone) and key pair."""
     by_kind: defaultdict[str, list[str]] = defaultdict(list)
     for arn in arns:
+        if arn.startswith(S3_ARN_PREFIX):
+            by_kind["bucket"].append(arn.removeprefix(S3_ARN_PREFIX))
+            continue
         kind, resource_id = arn_parts(arn)
         by_kind[kind].append(resource_id)
 
@@ -9197,6 +9569,20 @@ def sweep_plan(arns: list[str]) -> list[SweepStep]:
         for volume in by_kind["volume"]
     ]
     plan += [
+        delete(
+            "ec2",
+            "delete-vpc-endpoints",
+            "--vpc-endpoint-ids",
+            endpoint,
+            "InvalidVpcEndpointId.NotFound",
+        )
+        for endpoint in by_kind["vpc-endpoint"]
+    ]
+    plan += [
+        ResourceStep(action="delete_bucket", resource=bucket)
+        for bucket in by_kind["bucket"]
+    ]
+    plan += [
         ResourceStep(action="delete_security_group", resource=group)
         for group in by_kind["security-group"]
     ]
@@ -9218,11 +9604,42 @@ def sweep(system: System, region: str, name: str | None) -> list[str]:
             )
         elif step["action"] == "delete_rds":
             delete_rds(system.run, region, step["resource"])
+        elif step["action"] == "delete_bucket":
+            delete_bucket(system.run, region, step["resource"])
         else:
             delete_security_group(system, region, step["resource"])
-    if fleets := rds_fleets(arns):
+    fleets = rds_fleets(arns)
+    # The bucket's name does not name its fleet; its instance profile does.
+    if name is not None and any(arn.startswith(S3_ARN_PREFIX) for arn in arns):
+        fleets.add(name)
+    if fleets:
         sweep_iam(system.run, region, fleets)
     return arns
+
+
+def delete_bucket(run: Runner, region: str, bucket: str) -> None:
+    """Empties `bucket` and deletes it; one already gone is fine."""
+    emptied = run(
+        aws_argv(
+            "s3",
+            "rm",
+            f"s3://{bucket}",
+            "--recursive",
+            "--only-show-errors",
+            region=region,
+        )
+    )
+    if emptied.returncode != 0 and "NoSuchBucket" not in emptied.stderr:
+        raise Refused(f"aws s3 rm s3://{bucket} failed: {emptied.stderr.strip()}")
+    aws_json(
+        run,
+        "s3api",
+        "delete-bucket",
+        "--bucket",
+        bucket,
+        region=region,
+        tolerate="NoSuchBucket",
+    )
 
 
 def rds_fleets(arns: Iterable[str]) -> set[str]:
@@ -9332,6 +9749,32 @@ def sweep_iam(run: Runner, region: str, fleets: set[str]) -> None:
                 region=region,
                 tolerate="NoSuchEntity",
             )
+        profiles = aws_json(
+            run,
+            "iam",
+            "list-instance-profiles-for-role",
+            "--role-name",
+            role,
+            "--query",
+            "InstanceProfiles[].InstanceProfileName",
+            region=region,
+            tolerate="NoSuchEntity",
+        )
+        for profile in profiles or []:
+            for verb, extra in (
+                ("remove-role-from-instance-profile", ["--role-name", role]),
+                ("delete-instance-profile", []),
+            ):
+                aws_json(
+                    run,
+                    "iam",
+                    verb,
+                    "--instance-profile-name",
+                    profile,
+                    *extra,
+                    region=region,
+                    tolerate="NoSuchEntity",
+                )
         aws_json(
             run,
             "iam",
@@ -9888,7 +10331,7 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
     sampler = threading.Thread(
         target=nb.sample_metrics,
         args=(
-            topo["nodes"],
+            nb.metrics_urls(topo),
             args.out / "metrics.jsonl",
             stop,
             system.clock,
@@ -9904,6 +10347,7 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
             agent["ready_timeout_s"],
             lambda: True,
             system.clock,
+            api=nb.topology_api(topo),
         )
         reporter.state["ready_s"] = ready_s
         reporter.set_phase("loading", f"ready after {ready_s:.0f} s")

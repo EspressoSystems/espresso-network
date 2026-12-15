@@ -366,7 +366,7 @@ def drive_network(
         threading.Thread(
             target=nb.sample_metrics,
             args=(
-                LOCAL_TOPOLOGY["nodes"],
+                nb.metrics_urls(LOCAL_TOPOLOGY),
                 out / "metrics.jsonl",
                 stop,
             ),
