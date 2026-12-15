@@ -36,7 +36,7 @@ impl StagingLimit {
     /// The bytes staged below which a service that stopped takes payloads again: a quarter below
     /// the limit, so that it does not reconnect for each payload while uploads drain the staging
     /// area as fast as payloads come.
-    fn resume_below(&self) -> u64 {
+    pub fn resume_below(&self) -> u64 {
         self.max - self.max / 4
     }
 }

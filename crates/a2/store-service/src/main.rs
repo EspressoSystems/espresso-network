@@ -4,7 +4,7 @@
 //! Store services are the only processes that reach the store's database and its object store. Any
 //! number of them can share one database and one object store.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use bytesize::ByteSize;
@@ -21,22 +21,11 @@ use store_service::{
     payload::{Objects, PayloadStore},
     server,
     state::StateStore,
-    with_causes,
 };
-use tokio::{net::TcpListener, task::JoinSet, time::sleep};
+use tokio::{net::TcpListener, task::JoinSet};
 use tonic::transport::{Server, server::TcpIncoming};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use url::Url;
-
-/// How often the store prunes.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-
-/// The fewest heights the store keeps, however old.
-///
-/// The API services resume from snapshots of the chain's state some heights back, and consensus
-/// nodes catch up from its recent heights. Both need the heights to still be there, also after the
-/// chain or the store stood still.
-const MIN_KEEP_HEIGHTS: u64 = 1024;
 
 #[derive(Debug, Parser)]
 struct Options {
@@ -158,16 +147,7 @@ async fn main() -> anyhow::Result<()> {
     let store = LocalStore::new(payloads, epochs, membership, states);
     if let Some(retention) = options.retention {
         let store = store.clone();
-        tasks.spawn(async move {
-            loop {
-                match store.prune(retention.into(), MIN_KEEP_HEIGHTS).await {
-                    Ok(0) => {},
-                    Ok(expired) => tracing::info!(expired, "deleted expired payloads"),
-                    Err(err) => tracing::warn!(err = %with_causes(&err), "pruning failed"),
-                }
-                sleep(PRUNE_INTERVAL).await;
-            }
-        });
+        tasks.spawn(async move { store.keep_pruned(retention.into()).await });
     }
     if let Some(address) = options.ops_address {
         let registry = PrometheusMetrics::default();

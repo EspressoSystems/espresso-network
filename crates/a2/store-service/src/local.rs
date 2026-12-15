@@ -31,7 +31,19 @@ use store_api::{
     TransactionPlace,
 };
 
-use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore};
+use crate::{
+    chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore, with_causes,
+};
+
+/// How often [`LocalStore::keep_pruned`] prunes.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The fewest heights [`LocalStore::keep_pruned`] keeps, however old.
+///
+/// The API services resume from snapshots of the chain's state some heights back, and consensus
+/// nodes catch up from its recent heights. Both need the heights to still be there, also after the
+/// chain or the store stood still.
+const MIN_KEEP_HEIGHTS: u64 = 1024;
 
 /// The stores of a deployment in this process.
 ///
@@ -85,6 +97,21 @@ impl LocalStore {
         records: Vec<Bytes>,
     ) -> anyhow::Result<()> {
         self.epochs.save_service_records(epoch, records).await
+    }
+
+    /// Prunes what is older than `retention` every [`PRUNE_INTERVAL`], for as long as it runs.
+    ///
+    /// It never prunes the newest heights; see [`Self::prune`]. A prune that fails is logged, and
+    /// tried again.
+    pub async fn keep_pruned(&self, retention: Duration) -> ! {
+        loop {
+            match self.prune(retention, MIN_KEEP_HEIGHTS).await {
+                Ok(0) => {},
+                Ok(expired) => tracing::info!(expired, "deleted expired payloads"),
+                Err(err) => tracing::warn!(err = %with_causes(&err), "pruning failed"),
+            }
+            tokio::time::sleep(PRUNE_INTERVAL).await;
+        }
     }
 
     /// Forgets the heights whose blocks are older than `retention`, but never the newest `keep`,

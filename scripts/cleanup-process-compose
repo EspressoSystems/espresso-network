@@ -56,6 +56,7 @@ NATIVE_PROCESSES=(
 	consensus-node
 	store-service
 	api-service
+	validator-node
 )
 
 # Helper function to safely kill processes only if they're running from this project

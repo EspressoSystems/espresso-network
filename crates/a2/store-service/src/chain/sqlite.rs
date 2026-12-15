@@ -677,8 +677,15 @@ mod tests {
             raw[..8].copy_from_slice(&(n as u64).to_le_bytes());
             Commitment::from_raw(raw)
         };
+        let totals = Totals {
+            transactions: count as u64,
+            bytes: count as u64,
+        };
         let index = PayloadIndex {
             transactions: (0..count).map(hash).collect(),
+            namespaces: vec![(NamespaceId::from(7u32), totals)],
+            total: totals,
+            ranges: (0..count as u64).map(|n| n..n + 1).collect(),
             ..Default::default()
         };
         let encoded = store_api::encoding::encode(&index).unwrap();
@@ -690,6 +697,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored, count as i64);
         let last = backend.find_transaction(hash(count - 1)).await.unwrap();
+        let last = last.map(|place| (place.height, place.position));
         assert_eq!(last, Some((h(0), count as u64 - 1)));
     }
 }
