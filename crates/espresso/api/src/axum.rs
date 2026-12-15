@@ -5191,7 +5191,6 @@ mod tests {
             "/v2/catchup/chain-config",
             "/v2/catchup/reward-merkle-tree-v2",
             "/v2/catchup/state-cert",
-            "/v2/catchup/payload",
             "/v2/catchup/has-payload",
             "/v2/light-client/leaf",
             "/v2/light-client/header",
@@ -5901,13 +5900,6 @@ mod tests {
             _request: tonic::Request<crate::proto::GetCatchupStateCertRequest>,
         ) -> Result<tonic::Response<crate::proto::CatchupStateCertResponse>, tonic::Status>
         {
-            Err(tonic::Status::internal("mock"))
-        }
-
-        async fn get_catchup_payload(
-            &self,
-            _request: tonic::Request<crate::proto::GetCatchupPayloadRequest>,
-        ) -> Result<tonic::Response<crate::proto::CatchupPayloadResponse>, tonic::Status> {
             Err(tonic::Status::internal("mock"))
         }
 

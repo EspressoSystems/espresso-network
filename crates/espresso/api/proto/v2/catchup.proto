@@ -70,23 +70,13 @@ message CatchupStateCertResponse {
   bytes certificate = 1;
 }
 
-message GetCatchupPayloadRequest {
-  // VID commitment to the payload, the TaggedBase64 tag names the VID scheme. Required
-  optional string commitment = 1;
-}
-
-message CatchupPayloadResponse {
-  // The payload as consensus encodes it (`Payload::encode`), base64 in JSON
-  bytes payload = 1;
-}
-
 message HasCatchupPayloadRequest {
   // VID commitment to the payload, the TaggedBase64 tag names the VID scheme. Required
   optional string commitment = 1;
 }
 
 message HasCatchupPayloadResponse {
-  // Whether `GetCatchupPayload` would answer with the payload now
+  // Whether the payload route, `/v2/availability/payload-data/{hash}`, would serve the payload now
   bool has = 1;
 
   // Whether the store holds the payload durably, uploaded or still staged
@@ -95,8 +85,9 @@ message HasCatchupPayloadResponse {
 
 // The module peers fetch state from when they fall behind. The routes over the fee, block and
 // reward trees name the state they want by the height of a decided block, which is why these are
-// not the snapshot selectors the `merklized-state` module takes. A payload is named by its VID
-// commitment, decided or not.
+// not the snapshot selectors the `merklized-state` module takes. Whether a payload is held is
+// asked by its VID commitment, decided or not; its bytes are served by the payload route,
+// `/v2/availability/payload-data/{hash}`, which may redirect to an object store.
 //
 // v1's `reward-accounts-v2` and `reward-amounts` are not carried over. Both are tombstones that
 // answer every request with a deprecation 404
@@ -142,11 +133,6 @@ service CatchupService {
   // Get the certificate closing an epoch
   rpc GetCatchupStateCert(GetCatchupStateCertRequest) returns (CatchupStateCertResponse) {
     option (google.api.http) = {get: "/v2/catchup/state-cert"};
-  }
-
-  // Get a payload by its VID commitment, decided or not
-  rpc GetCatchupPayload(GetCatchupPayloadRequest) returns (CatchupPayloadResponse) {
-    option (google.api.http) = {get: "/v2/catchup/payload"};
   }
 
   // Tell whether a payload is available, and whether it is held durably

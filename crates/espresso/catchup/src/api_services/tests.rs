@@ -6,21 +6,27 @@ use std::{
     time::Duration,
 };
 
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect},
+    routing::get,
+};
 use bytes::Bytes;
 use committable::Committable;
-use espresso_api::proto::{
-    self,
-    catchup_service_server::{CatchupService, CatchupServiceServer},
-    node_service_server::{NodeService, NodeServiceServer},
+use espresso_api::{
+    payload_data::PAYLOAD_DATA_ROUTE,
+    proto::{
+        self,
+        catchup_service_server::{CatchupService, CatchupServiceServer},
+        node_service_server::{NodeService, NodeServiceServer},
+    },
 };
 use espresso_types::{BackoffParams, traits::StateCatchup, v0_3::ChainConfig};
 use hotshot_new_protocol::fetch::source::PayloadSource;
-use hotshot_types::data::VidCommitment2;
+use hotshot_types::data::{VidCommitment, VidCommitment2};
 use tokio::{net::TcpListener, time::timeout};
-use tonic::{
-    Request, Response, Status,
-    transport::{Server, server::TcpIncoming},
-};
+use tonic::{Request, Response, Status, service::Routes};
 use url::Url;
 
 use super::{ApiServices, PAYLOAD_PEERS};
@@ -31,8 +37,15 @@ struct Mock {
     chain_config: Option<ChainConfig>,
     payload: Option<Bytes>,
 
-    /// Whether it never answers payload requests.
+    /// Whether its payload route never answers.
     hangs: bool,
+
+    /// Where its payload route redirects to, as to an object store.
+    moved_to: Option<Url>,
+
+    /// Whether its payload route answers with a status other than success or not found, which a
+    /// client does not follow.
+    odd_status: bool,
 
     /// How many requests it answered.
     asked: Arc<AtomicUsize>,
@@ -119,20 +132,6 @@ impl CatchupService for Mock {
         _: Request<proto::GetCatchupStateCertRequest>,
     ) -> Result<Response<proto::CatchupStateCertResponse>, Status> {
         self.ask(None)
-    }
-
-    async fn get_catchup_payload(
-        &self,
-        _: Request<proto::GetCatchupPayloadRequest>,
-    ) -> Result<Response<proto::CatchupPayloadResponse>, Status> {
-        if self.hangs {
-            std::future::pending::<()>().await;
-        }
-        self.ask(
-            self.payload
-                .clone()
-                .map(|payload| proto::CatchupPayloadResponse { payload }),
-        )
     }
 
     async fn has_catchup_payload(
@@ -303,6 +302,50 @@ async fn asks_the_services_its_own_starts_from() {
     assert_eq!(payload.as_deref(), Some(&b"payload"[..]));
 }
 
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn an_odd_answer_of_a_payload_route_is_not_a_payload() {
+    let own = Mock {
+        odd_status: true,
+        ..Mock::default()
+    };
+    let peer = Mock::with_payload(b"payload");
+    let services = services(&own, &[&peer]).await;
+
+    let payload = services.payload(VidCommitment2::default()).await.unwrap();
+
+    assert_eq!(payload.as_deref(), Some(&b"payload"[..]));
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn reads_the_payload_route_at_the_root_of_a_service_url() {
+    let own = serve(Mock::with_payload(b"payload"), None).await;
+    let own = own.join("some/prefix/").unwrap();
+    let services = ApiServices::new(own, Vec::new, BackoffParams::disabled()).unwrap();
+
+    let payload = services.payload(VidCommitment2::default()).await.unwrap();
+
+    assert_eq!(payload.as_deref(), Some(&b"payload"[..]));
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn follows_a_payload_route_to_where_the_payload_is() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let object: Url = format!("http://{}/bucket/payload", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let bucket = axum::Router::new().route("/bucket/payload", get(|| async { "payload" }));
+    tokio::spawn(async move { axum::serve(listener, bucket).await });
+    let own = Mock {
+        moved_to: Some(object),
+        ..Mock::default()
+    };
+    let services = services(&own, &[]).await;
+
+    let payload = services.payload(VidCommitment2::default()).await.unwrap();
+
+    assert_eq!(payload.as_deref(), Some(&b"payload"[..]));
+}
+
 /// Catchup from `own`, then `peers`, each served on its own port.
 async fn services(own: &Mock, peers: &[&Mock]) -> ApiServices {
     let own = serve(own.clone(), None).await;
@@ -313,13 +356,44 @@ async fn services(own: &Mock, peers: &[&Mock]) -> ApiServices {
     ApiServices::new(own, move || urls.clone(), BackoffParams::disabled()).unwrap()
 }
 
-/// Serves `service`, and `bootstrap` as its node service if given, on a port of its own.
+/// Serves `service` over gRPC and its payload route, and `bootstrap` as its node service if
+/// given, on a port of its own, as an API service serves both.
 async fn serve(service: Mock, bootstrap: Option<Bootstrap>) -> Url {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let router = Server::builder()
-        .add_service(CatchupServiceServer::new(service))
-        .add_optional_service(bootstrap.map(NodeServiceServer::new));
-    tokio::spawn(router.serve_with_incoming(TcpIncoming::from(listener)));
+    let mut grpc = Routes::new(CatchupServiceServer::new(service.clone()));
+    if let Some(bootstrap) = bootstrap {
+        grpc = grpc.add_service(NodeServiceServer::new(bootstrap));
+    }
+    let app = grpc.into_axum_router().merge(
+        axum::Router::new()
+            .route(PAYLOAD_DATA_ROUTE, get(payload))
+            .with_state(service),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
     url.parse().unwrap()
+}
+
+/// The payload route of `service`, which knows only the payload the tests ask for.
+async fn payload(
+    State(service): State<Mock>,
+    Path(hash): Path<String>,
+) -> axum::response::Response {
+    if service.hangs {
+        std::future::pending::<()>().await;
+    }
+    service.asked.fetch_add(1, Ordering::SeqCst);
+    if service.odd_status {
+        return (StatusCode::MULTIPLE_CHOICES, "not this").into_response();
+    }
+    if hash != VidCommitment::V2(VidCommitment2::default()).to_string() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(url) = service.moved_to {
+        return Redirect::temporary(url.as_str()).into_response();
+    }
+    match service.payload {
+        Some(payload) => payload.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }

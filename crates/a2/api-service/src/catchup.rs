@@ -51,9 +51,6 @@ pub(crate) struct Catchup {
 
     /// How many blocks an epoch has.
     epoch_height: u64,
-
-    /// For payloads the store answers with where they are.
-    http: reqwest::Client,
 }
 
 impl Catchup {
@@ -62,7 +59,6 @@ impl Catchup {
             store,
             certs,
             epoch_height,
-            http: crate::payload::client(),
         }
     }
 
@@ -263,19 +259,6 @@ impl CatchupService for Catchup {
         let epoch = required(request.into_inner().epoch, "epoch")?;
         let cert = self.state_cert(epoch).await.map_err(cert_status)?;
         Ok(Response::new((&cert).try_into()?))
-    }
-
-    async fn get_catchup_payload(
-        &self,
-        request: Request<proto::GetCatchupPayloadRequest>,
-    ) -> Result<Response<proto::CatchupPayloadResponse>, Status> {
-        let commitment = required(request.into_inner().commitment, "commitment")?;
-        let commitment: VidCommitment = parse(&commitment, "commitment")?;
-        let payload = crate::payload::read(&*self.store, &self.http, &commitment, None)
-            .await
-            .map_err(to_status)?
-            .ok_or_else(|| Status::not_found(format!("no payload {commitment}")))?;
-        Ok(Response::new(proto::CatchupPayloadResponse { payload }))
     }
 
     async fn has_catchup_payload(

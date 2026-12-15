@@ -13,13 +13,16 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use ark_serialize::CanonicalDeserialize;
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use committable::{Commitment, Committable};
-use espresso_api::proto::{
-    self, GetBootstrapPeersRequest, GetCatchupBlocksFrontierRequest, GetCatchupChainConfigRequest,
-    GetCatchupFeeAccountsRequest, GetCatchupLeafChainRequest, GetCatchupPayloadRequest,
-    GetCatchupRewardMerkleTreeV2Request, GetCatchupStateCertRequest, advz_merkle_node::Node,
-    catchup_service_client::CatchupServiceClient, node_service_client::NodeServiceClient,
+use espresso_api::{
+    payload_data,
+    proto::{
+        self, GetBootstrapPeersRequest, GetCatchupBlocksFrontierRequest,
+        GetCatchupChainConfigRequest, GetCatchupFeeAccountsRequest, GetCatchupLeafChainRequest,
+        GetCatchupRewardMerkleTreeV2Request, GetCatchupStateCertRequest, advz_merkle_node::Node,
+        catchup_service_client::CatchupServiceClient, node_service_client::NodeServiceClient,
+    },
 };
 use espresso_types::{
     BackoffParams, BlockMerkleTree, Certificate2, ChainId, FeeAccount, FeeAccountProof,
@@ -44,18 +47,16 @@ use jf_merkle_tree_compat::{
     prelude::{MerkleNode, MerkleProof},
 };
 use rand::seq::SliceRandom;
+use reqwest::StatusCode;
 use tagged_base64::TaggedBase64;
 use tokio::time::timeout;
-use tonic::{
-    Code,
-    transport::{Channel, ClientTlsConfig, Endpoint},
-};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use url::Url;
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use crate::{BlocksFrontier, RewardMerkleTreeV2Data, verify_legacy_leaf_chain};
 
-/// How long connecting to a service, or one request to it, may take.
+/// How long connecting to a service, one request to it, or a pause in a payload's body may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often an idle connection is pinged, so that one that died without closing is dropped.
@@ -88,11 +89,24 @@ pub struct ApiServices {
     /// The URLs of the other services, as the validators' service records name them.
     peers: Box<dyn Fn() -> Vec<Url> + Send + Sync>,
 
-    /// The other services last taken from `peers` and the own service's bootstrap peers, and
-    /// when, with connections made when first used.
-    taken: Mutex<Option<(Instant, Vec<Service>)>>,
+    /// The other services last taken, and when.
+    taken: Mutex<Option<Taken>>,
+
+    /// The client of the services' payload routes and of the places they redirect to.
+    http: reqwest::Client,
 
     backoff: BackoffParams,
+}
+
+/// The other services as last taken from `peers` and the own service's bootstrap peers, with
+/// connections made when first used.
+#[derive(Clone)]
+struct Taken {
+    at: Instant,
+    services: Vec<Service>,
+
+    /// The URLs the own service last named as its bootstrap peers, kept while it does not answer.
+    bootstrap: Vec<Url>,
 }
 
 /// An API service and the connection to it.
@@ -115,6 +129,10 @@ impl ApiServices {
             own: Service { url: own, channel },
             peers: Box::new(peers),
             taken: Mutex::default(),
+            http: reqwest::Client::builder()
+                .connect_timeout(REQUEST_TIMEOUT)
+                .read_timeout(REQUEST_TIMEOUT)
+                .build()?,
             backoff,
         })
     }
@@ -123,12 +141,20 @@ impl ApiServices {
     async fn services(&self) -> Vec<Service> {
         let taken = self.taken.lock().expect("never poisoned").clone();
         let mut peers = match taken {
-            Some((at, peers)) if at.elapsed() < PEERS_INTERVAL => peers,
+            Some(taken) if taken.at.elapsed() < PEERS_INTERVAL => taken.services,
             earlier => {
+                let (services, bootstrap) = earlier
+                    .map(|taken| (taken.services, taken.bootstrap))
+                    .unwrap_or_default();
+                let bootstrap = self.bootstrap_peers().await.unwrap_or(bootstrap);
                 let mut urls = (self.peers)();
-                urls.extend(self.bootstrap_peers().await);
-                let peers = self.connect_peers(urls, earlier.map(|(_, peers)| peers));
-                *self.taken.lock().expect("never poisoned") = Some((Instant::now(), peers.clone()));
+                urls.extend(bootstrap.iter().cloned());
+                let peers = self.connect_peers(urls, services);
+                *self.taken.lock().expect("never poisoned") = Some(Taken {
+                    at: Instant::now(),
+                    services: peers.clone(),
+                    bootstrap,
+                });
                 peers
             },
         };
@@ -138,8 +164,8 @@ impl ApiServices {
         services
     }
 
-    /// The API services the node's own service starts from, or none if it does not answer.
-    async fn bootstrap_peers(&self) -> Vec<Url> {
+    /// The API services the node's own service starts from, or `None` if it does not answer.
+    async fn bootstrap_peers(&self) -> Option<Vec<Url>> {
         let mut client = NodeServiceClient::new(self.own.channel.clone());
         let asked = timeout(
             BOOTSTRAP_TIMEOUT,
@@ -150,26 +176,27 @@ impl ApiServices {
             Ok(Ok(response)) => response.into_inner().urls,
             Ok(Err(status)) => {
                 tracing::debug!(%status, "no bootstrap peers from the own API service");
-                return Vec::new();
+                return None;
             },
             Err(_) => {
                 tracing::debug!("the own API service did not name its bootstrap peers in time");
-                return Vec::new();
+                return None;
             },
         };
-        urls.iter()
+        let urls = urls
+            .iter()
             .filter_map(|url| {
                 url.parse()
                     .inspect_err(|err| tracing::debug!(%url, "a bad bootstrap URL: {err}"))
                     .ok()
             })
-            .collect()
+            .collect();
+        Some(urls)
     }
 
     /// The services at `urls`, each once and never the node's own, keeping the connections of
     /// those in `earlier`.
-    fn connect_peers(&self, mut urls: Vec<Url>, earlier: Option<Vec<Service>>) -> Vec<Service> {
-        let earlier = earlier.unwrap_or_default();
+    fn connect_peers(&self, mut urls: Vec<Url>, earlier: Vec<Service>) -> Vec<Service> {
         urls.retain(|url| *url != self.own.url);
         urls.sort();
         urls.dedup();
@@ -407,6 +434,9 @@ impl StateCatchup for ApiServices {
 #[async_trait]
 impl PayloadSource for ApiServices {
     /// The payload from the node's own service or a few others, whichever has it first.
+    ///
+    /// It is read from each service's payload route, which may redirect to an object store, so
+    /// the bytes need not pass through the service.
     async fn payload(&self, commitment: VidCommitment2) -> anyhow::Result<Option<Bytes>> {
         let commitment = VidCommitment::V2(commitment).to_string();
         let mut asked: FuturesUnordered<_> = self
@@ -414,23 +444,16 @@ impl PayloadSource for ApiServices {
             .await
             .into_iter()
             .take(1 + PAYLOAD_PEERS)
-            .map(|service| {
-                let request = GetCatchupPayloadRequest {
-                    commitment: Some(commitment.clone()),
-                };
-                async move {
-                    (
-                        service.client().get_catchup_payload(request).await,
-                        service.url,
-                    )
-                }
+            .map(|service| async {
+                let answer = read_payload(&self.http, &service.url, &commitment).await;
+                (answer, service.url)
             })
             .collect();
         while let Some((answer, url)) = asked.next().await {
             match answer {
-                Ok(response) => return Ok(Some(response.into_inner().payload)),
-                Err(status) if status.code() == Code::NotFound => {},
-                Err(status) => tracing::debug!(%url, %commitment, %status, "no payload"),
+                Ok(Some(payload)) => return Ok(Some(payload)),
+                Ok(None) => {},
+                Err(err) => tracing::debug!(%url, %commitment, "no payload: {err:#}"),
             }
         }
         Ok(None)
@@ -464,6 +487,38 @@ where
         pos: field(pos)?,
         proof: nodes.iter().map(merkle_node).collect::<Result<_, _>>()?,
     })
+}
+
+/// The payload `commitment` names, from the payload route of the API service at `url`, or `None`
+/// if the service does not have it.
+///
+/// The route is taken from the root of `url`, as gRPC takes only its scheme and authority.
+async fn read_payload(
+    http: &reqwest::Client,
+    url: &Url,
+    commitment: &str,
+) -> anyhow::Result<Option<Bytes>> {
+    let route = url.join(&payload_data::path(commitment))?;
+    let mut response = http.get(route).send().await?;
+    match response.status() {
+        StatusCode::OK => {},
+        StatusCode::NOT_FOUND => return Ok(None),
+        status => bail!("answered {status}"),
+    }
+    let length = response.content_length().unwrap_or(0);
+    ensure!(
+        length <= MAX_ANSWER_SIZE as u64,
+        "a payload of {length} bytes, more than {MAX_ANSWER_SIZE}"
+    );
+    let mut payload = BytesMut::with_capacity(length as usize);
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            payload.len() + chunk.len() <= MAX_ANSWER_SIZE,
+            "a payload larger than {MAX_ANSWER_SIZE} bytes"
+        );
+        payload.extend_from_slice(&chunk);
+    }
+    Ok(Some(payload.freeze()))
 }
 
 /// A connection to the service at `url`, made when first used.

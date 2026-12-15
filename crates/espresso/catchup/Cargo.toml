@@ -38,6 +38,7 @@ vbs                   = { workspace = true }
 versions              = { workspace = true }
 
 [dev-dependencies]
+axum           = { workspace = true }
 espresso-types = { workspace = true, features = ["testing"] }
 light-client   = { workspace = true, features = ["testing"] }
 test-log       = { workspace = true }
