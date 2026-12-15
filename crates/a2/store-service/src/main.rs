@@ -9,6 +9,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, anyhow};
 use bytesize::ByteSize;
 use clap::Parser;
+use hotshot_metrics::{Metrics, prometheus::PrometheusMetrics};
 use membership::MembershipStore;
 use sqlx::PgPool;
 use store_service::{
@@ -16,6 +17,7 @@ use store_service::{
     chain::ChainStore,
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
+    ops::{self, StoreMetrics},
     payload::{Objects, PayloadStore},
     server,
     state::StateStore,
@@ -112,6 +114,11 @@ struct Options {
     /// Older ones are deleted, but never the newest heights. Keeps everything if unset.
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_RETENTION")]
     retention: Option<humantime::Duration>,
+
+    /// Where to answer `/healthcheck`, `/version` and `/metrics` over HTTP, the metrics in the
+    /// Prometheus text format. Not served if unset.
+    #[arg(long, env = "ESPRESSO_STORE_SERVICE_OPS_ADDRESS")]
+    ops_address: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -144,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
             staged,
             max: max.as_u64(),
         });
+    let staged = payloads.staged_bytes();
     let epochs = EpochStore::postgres(pool.clone()).await?;
     let membership = MembershipStore::postgres(pool.clone()).await?;
     let states = StateStore::postgres(pool).await?;
@@ -158,6 +166,18 @@ async fn main() -> anyhow::Result<()> {
                     Err(err) => tracing::warn!(err = %with_causes(&err), "pruning failed"),
                 }
                 sleep(PRUNE_INTERVAL).await;
+            }
+        });
+    }
+    if let Some(address) = options.ops_address {
+        let registry = PrometheusMetrics::default();
+        let metrics = StoreMetrics::new(&*registry.subgroup("store".into()), staged);
+        let sampled = store.clone();
+        tasks.spawn(async move { metrics.sample(&sampled).await });
+        tasks.spawn(async move {
+            match ops::serve(address, registry).await {
+                Ok(()) => anyhow!("the operations server stopped"),
+                Err(err) => err,
             }
         });
     }

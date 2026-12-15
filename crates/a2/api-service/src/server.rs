@@ -1,16 +1,21 @@
 //! One port for HTTP and gRPC: a request with a gRPC content type goes to the gRPC services, any
 //! other to the REST routes.
 
+use std::{convert::Infallible, sync::Arc, time::Instant};
+
 use axum::{Router, extract::Request, http::header::CONTENT_TYPE, serve::ListenerExt};
 use tokio::net::TcpListener;
 use tonic::service::RoutesBuilder;
 
+use crate::ops::ApiMetrics;
+
 /// Serves `rest` and `grpc`, with gRPC reflection for the services of `espresso-api`, on
-/// `listener` until it fails.
+/// `listener` until it fails, counting the requests in `metrics` if given.
 pub(crate) async fn serve(
     listener: TcpListener,
     rest: Router,
     mut grpc: RoutesBuilder,
+    metrics: Option<Arc<ApiMetrics>>,
 ) -> anyhow::Result<()> {
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(espresso_api::FILE_DESCRIPTOR_SET)
@@ -25,7 +30,21 @@ pub(crate) async fn serve(
             true => grpc.clone(),
             false => http.clone(),
         };
-        tower::ServiceExt::oneshot(service, request)
+        let metrics = metrics.clone();
+        async move {
+            let started = Instant::now();
+            let response = tower::ServiceExt::oneshot(service, request).await?;
+            if let Some(metrics) = metrics {
+                metrics.requests.add(1);
+                metrics
+                    .request_seconds
+                    .add_point(started.elapsed().as_secs_f64());
+                if response.status().is_server_error() {
+                    metrics.server_errors.add(1);
+                }
+            }
+            Ok::<_, Infallible>(response)
+        }
     });
     tracing::info!(addr = ?listener.local_addr()?, "serving the API");
     // Without TCP_NODELAY a small answer waits for the client's delayed acknowledgement.

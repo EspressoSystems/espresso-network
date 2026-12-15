@@ -11,6 +11,7 @@ pub mod chain;
 pub mod epochs;
 pub mod ingest;
 mod local;
+pub mod ops;
 pub mod payload;
 mod server;
 #[cfg(feature = "sqlite")]

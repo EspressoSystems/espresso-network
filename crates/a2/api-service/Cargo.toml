@@ -23,6 +23,7 @@ futures                     = { workspace = true }
 hotshot-query-service-types = { workspace = true }
 hotshot-types               = { workspace = true }
 http-wire                   = { workspace = true, features = ["server"] }
+hotshot-metrics             = { workspace = true, features = ["prometheus"] }
 jf-advz                     = { workspace = true }
 jf-merkle-tree-compat       = { workspace = true }
 light-client                = { workspace = true }
