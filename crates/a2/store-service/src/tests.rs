@@ -15,6 +15,7 @@ use hotshot_types::{
     data::{BlockNumber, EpochNumber},
     drb::DrbInput,
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
+    traits::signature_key::SchemeId,
 };
 use membership::{EpochMembership, MembershipStore};
 use store_api::{
@@ -176,7 +177,7 @@ async fn membership_reads_back_as_written() {
     let (local, remote, _) = serve().await;
     let epoch = EpochNumber::new(3);
     let mut update = EpochMembership::default();
-    update.stake = Some((Default::default(), None, None));
+    update.stake = Some((Default::default(), None, None, SchemeId::Bls));
     update.drb_result = Some([4; 32]);
     update.root = Some(genesis().await.proposal.block_header().clone());
     remote.save_membership(epoch, update.clone()).await.unwrap();
