@@ -4759,6 +4759,97 @@ mod tests {
         }
     }
 
+    /// Stores an empty `scheme` table of epoch 21, defined by `setup.root`, through
+    /// `store_derived_table`.
+    async fn store_empty_table_of_epoch_21(
+        setup: &StalledInstall,
+        scheme: SchemeId,
+    ) -> Result<(), EpochCommitteesError> {
+        let derived = DerivedStakeTable {
+            validators: AuthenticatedValidatorMap::default(),
+            all_validators: RegisteredValidatorMap::default(),
+            block_reward: None,
+            stake_table_hash: None,
+            scheme,
+        };
+        setup
+            .committees
+            .store_derived_table(EpochNumber::new(21), &setup.root, derived)
+            .await
+    }
+
+    /// A stored SLH-DSA table of epoch 21 sets the first SLH-DSA epoch to 21 when it was unset
+    /// or higher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_slh_dsa_table_lowers_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                setup.committees.first_slh_dsa_epoch(),
+                Some(EpochNumber::new(21)),
+                "start {start:?}"
+            );
+        }
+    }
+
+    /// A stored SLH-DSA table of epoch 21 keeps a first SLH-DSA epoch that is already 21 or
+    /// lower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_slh_dsa_table_keeps_a_lower_first_slh_dsa_epoch() {
+        for start in [EpochNumber::new(10), EpochNumber::new(21)] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = Some(start);
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap();
+
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), Some(start));
+        }
+    }
+
+    /// A stored BLS table leaves the first SLH-DSA epoch as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_bls_table_keeps_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::Bls)
+                .await
+                .unwrap();
+
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), start);
+        }
+    }
+
+    /// A failed store of an SLH-DSA table is an error and leaves the first SLH-DSA epoch as it
+    /// was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_slh_dsa_table_store_keeps_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.fail_store_stake.store(true, Ordering::SeqCst);
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            let err = store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("injected store_stake failure"),
+                "{err:#}"
+            );
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), start);
+        }
+    }
+
     /// Epoch 21 is held without a block reward, and `root` is installed by the walk while its
     /// `store_stake` of epoch 20 waits. Returns the install task once it waits.
     async fn parked_walk_install(
