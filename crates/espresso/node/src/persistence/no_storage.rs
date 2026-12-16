@@ -23,6 +23,7 @@ use hotshot_types::{
         Certificate2, CertificatePair, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
+    traits::signature_key::SchemeId,
 };
 
 use crate::{SeqTypes, ViewNumber};
@@ -255,6 +256,7 @@ impl MembershipPersistence for NoStorage {
         _stake: AuthenticatedValidatorMap,
         _block_reward: Option<RewardAmount>,
         _stake_table_hash: Option<StakeTableHash>,
+        _scheme: SchemeId,
     ) -> anyhow::Result<()> {
         Ok(())
     }

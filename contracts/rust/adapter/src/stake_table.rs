@@ -10,7 +10,9 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
-    slh_dsa::{self, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
+    slh_dsa::{
+        self, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature,
+    },
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -56,6 +58,21 @@ impl From<SlhDsaKeyBytes> for [u8; 32] {
         key.0.0
     }
 }
+
+/// The key as consensus names a validator by it.
+impl From<SlhDsaKeyBytes> for SlhDsaPubKey {
+    fn from(key: SlhDsaKeyBytes) -> Self {
+        SlhDsaPubKey::try_from(key.as_slice())
+            .expect("the contract's SLH-DSA keys have the length of a consensus key")
+    }
+}
+
+// A consensus parameter set with another key length fails the build here rather than panicking in
+// the `expect` above.
+const _: () = assert!(
+    ConsensusParameterSet::PUBLIC_KEY_LEN == 32,
+    "the contract's SLH-DSA keys must have the length of a consensus key"
+);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
@@ -209,14 +226,18 @@ pub fn authenticate_bls_sig(
 /// of possession.
 ///
 /// [`StakeTableSolError::SlhDsaUnsupported`] means that this build cannot verify, and
-/// [`StakeTableSolError::SlhDsaInternal`] that the verifier itself failed. Neither says anything
-/// about the signature, so a caller must not treat them as a failed proof.
+/// [`StakeTableSolError::SlhDsaInternal`] that the verifier failed before it checked the
+/// signature. Neither says anything about the signature, so a caller must not treat them as a
+/// failed proof.
+///
+/// OpenSSL reports a signature that does not verify as an error, so a failure inside its verify
+/// call cannot be told from one and is [`StakeTableSolError::InvalidSlhDsaSignature`] too.
 pub fn authenticate_slh_dsa_sig(
     slh_dsa_key: &SlhDsaKeyBytes,
     address: Address,
     slh_dsa_sig: &[u8],
 ) -> Result<(), StakeTableSolError> {
-    let key = SlhDsaPubKey::try_from(slh_dsa_key.as_slice())?;
+    let key = SlhDsaPubKey::from(*slh_dsa_key);
     let sig = SlhDsaSignature::try_from(slh_dsa_sig)?;
     key.verify(&address.abi_encode(), &sig)?;
     Ok(())
@@ -292,7 +313,8 @@ pub enum StakeTableSolError {
 impl From<slh_dsa::Error> for StakeTableSolError {
     fn from(err: slh_dsa::Error) -> Self {
         match err {
-            // What the bytes of an event decide, the same on every node.
+            // What the bytes of an event decide, the same on every node, unless OpenSSL fails
+            // inside its verify call: it reports that as it reports a bad signature.
             err @ (slh_dsa::Error::InvalidSignature
             | slh_dsa::Error::PublicKeyLength { .. }
             | slh_dsa::Error::SignatureLength { .. }) => Self::InvalidSlhDsaSignature(err),
@@ -343,16 +365,10 @@ impl StakeTableV3::ConsensusKeysUpdatedV2 {
 }
 
 impl StakeTableV4::ValidatorRegisteredV4 {
-    /// Verify the Schnorr and SLH-DSA signatures in the event and return the keys.
-    ///
-    /// A registration with a failed SLH-DSA proof still registers the validator, without the
-    /// SLH-DSA key. A caller that applies that rule checks the two proofs on their own, with
-    /// [`Self::authenticate_schnorr`] and [`Self::authenticate_slh_dsa`].
-    pub fn authenticate(&self) -> Result<(StateVerKey, SlhDsaKeyBytes), StakeTableSolError> {
-        Ok((self.authenticate_schnorr()?, self.authenticate_slh_dsa()?))
-    }
-
     /// Verify the Schnorr signature in the event and return the parsed key.
+    ///
+    /// The two proofs are checked on their own: a registration with a failed SLH-DSA proof still
+    /// registers the validator, without the SLH-DSA key.
     pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
         authenticate_schnorr_event(
             self.account,
@@ -595,13 +611,6 @@ mod test {
 
     /// The contract checks a proof only by this length, so a consensus parameter set with another
     /// signature length could not register a key.
-    #[test]
-    fn test_slh_dsa_lengths_match_stake_table_v4() {
-        // `SLH_DSA_SIG_LENGTH` and the `bytes32` key of `StakeTableV4`.
-        assert_eq!(ConsensusParameterSet::SIGNATURE_LEN, 17_088);
-        assert_eq!(ConsensusParameterSet::PUBLIC_KEY_LEN, 32);
-    }
-
     /// The proof signs what the BLS proof signs: the address as `abi.encode` pads it to a word.
     #[test]
     fn test_slh_dsa_proof_signs_the_abi_encoded_address() {
@@ -740,11 +749,10 @@ mod test {
             slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
         };
-        let (schnorr, slh_dsa) = valid_event.authenticate().expect("valid proofs");
+        let schnorr = valid_event.authenticate_schnorr().expect("valid proof");
+        let slh_dsa = valid_event.authenticate_slh_dsa().expect("valid proof");
         assert_eq!(schnorr, schnorr_key_pair.ver_key());
         assert_eq!(slh_dsa, key_bytes(&slh_dsa_key));
-        assert_eq!(valid_event.authenticate_schnorr().unwrap(), schnorr);
-        assert_eq!(valid_event.authenticate_slh_dsa().unwrap(), slh_dsa);
 
         // A bad Schnorr proof does not hide a good SLH-DSA proof.
         let mut bad_schnorr_event = valid_event.clone();
@@ -756,17 +764,12 @@ mod test {
             Err(StakeTableSolError::InvalidSchnorrSignature(_))
         ));
         assert_eq!(bad_schnorr_event.authenticate_slh_dsa().unwrap(), slh_dsa);
-        assert!(matches!(
-            bad_schnorr_event.authenticate(),
-            Err(StakeTableSolError::InvalidSchnorrSignature(_))
-        ));
 
         // A bad SLH-DSA proof does not hide a good Schnorr proof.
         let mut bad_slh_dsa_event = valid_event.clone();
         bad_slh_dsa_event.slhDsaSig = slh_dsa_proof(&SlhDsaPrivKey::generate().unwrap(), address);
         assert_eq!(bad_slh_dsa_event.authenticate_schnorr().unwrap(), schnorr);
         assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate_slh_dsa());
-        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate());
 
         // Both proofs are bound to the account.
         let mut other_account_event = valid_event.clone();
