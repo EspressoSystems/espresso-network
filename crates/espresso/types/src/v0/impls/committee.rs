@@ -110,7 +110,7 @@ struct Inner {
 
     /// The lowest epoch whose committee was put in memory with SLH-DSA keys
     /// through `put_epoch_committee`, or whose stored stake table is SLH-DSA by
-    /// `reload_stake`. Eviction keeps it. The genesis snapshots that `new` puts
+    /// `reload_stake` or `store_derived_stake_table`. Eviction keeps it. The genesis snapshots that `new` puts
     /// below `first_epoch` do not count, so with an SLH-DSA genesis table it is
     /// `first_epoch`.
     ///
@@ -907,7 +907,8 @@ impl EpochCommittees {
     /// events that storage lacks are an error.
     ///
     /// The live path's later store of the same epoch overwrites the table, validators and hash,
-    /// and keeps this block reward when its own is missing.
+    /// and keeps this block reward when its own is missing. A stored SLH-DSA table lowers the
+    /// first SLH-DSA epoch.
     #[cfg(feature = "node")]
     pub async fn store_derived_stake_table(
         &self,
@@ -949,6 +950,20 @@ impl EpochCommittees {
             });
         }
 
+        self.store_derived_table(epoch, root, derived).await?;
+        Ok(StakeTableStoreOutcome::Stored)
+    }
+
+    /// Writes `derived`, the table of `epoch` that `root` defines, to storage. Once an SLH-DSA
+    /// table is stored, it lowers the first SLH-DSA epoch, as `reload_stake` would find it there.
+    #[cfg(feature = "node")]
+    async fn store_derived_table(
+        &self,
+        epoch: EpochNumber,
+        root: &Header,
+        derived: DerivedStakeTable,
+    ) -> Result<(), EpochCommitteesError> {
+        let scheme = derived.scheme;
         let persistence = self.fetcher.persistence.lock().await;
         persistence
             .store_epoch_root(epoch, root.clone())
@@ -966,11 +981,15 @@ impl EpochCommittees {
                 derived.validators,
                 derived.block_reward,
                 derived.stake_table_hash,
-                derived.scheme,
+                scheme,
             )
             .await
             .map_err(EpochCommitteesError::Storage)?;
-        Ok(StakeTableStoreOutcome::Stored)
+        drop(persistence);
+        if scheme == SchemeId::SlhDsa {
+            self.inner.write().note_slh_dsa_epoch(epoch);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "node")]
