@@ -148,6 +148,11 @@ pub struct Token {
 
 impl Token {
     /// The key the token names its node by: the SLH-DSA key when it was signed with one.
+    ///
+    /// A verifier that admits a token signed with both keys by its [`bls_key`](Self::bls_key)
+    /// has not checked this key against anything. The holder of that BLS key can sign under any
+    /// number of SLH-DSA keys, so such a verifier counts a rate limit, and names the node, by
+    /// the BLS key.
     pub fn pubkey_str(&self) -> &str {
         &self.pubkey_str
     }
