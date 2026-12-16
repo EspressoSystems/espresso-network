@@ -14,24 +14,24 @@ use hotshot_contract_adapter::sol_types::{LightClientStateSol, StakeTableStateSo
 use url::Url;
 
 use crate::{
-    Contract, Contracts, OwnableContract, encode_function_call,
+    Contract, Contracts, OwnableContract, StakeTableUpgrade, encode_function_call,
     output::output_safe_tx_builder,
     proposals::{
         deployment_info::Multisig,
         multisig::{
-            LightClientV2UpgradeParams, MultisigOwnerCheck, StakeTableV2UpgradeParams,
-            StakeTableV3UpgradeParams, TransferOwnershipParams, encode_generic_calldata,
+            LightClientV2UpgradeParams, MultisigOwnerCheck, StakeTableUpgradeParams,
+            StakeTableV2UpgradeParams, TransferOwnershipParams, encode_generic_calldata,
             transfer_ownership_from_multisig_to_timelock, upgrade_esp_token_v2_multisig_owner,
             upgrade_fee_contract_multisig_owner, upgrade_light_client_v2_multisig_owner,
-            upgrade_light_client_v3_multisig_owner, upgrade_stake_table_v2_multisig_owner,
-            upgrade_stake_table_v3_multisig_owner,
+            upgrade_light_client_v3_multisig_owner, upgrade_stake_table_multisig_owner,
+            upgrade_stake_table_v2_multisig_owner,
         },
         timelock::{
-            StakeTableV3TimelockProposalParams, TimelockOperationParams, TimelockOperationPayload,
+            StakeTableTimelockProposalParams, TimelockOperationParams, TimelockOperationPayload,
             TimelockOperationType, derive_timelock_address_from_contract_type,
-            perform_timelock_operation, upgrade_stake_table_v3_timelock_proposal,
+            perform_timelock_operation, upgrade_stake_table_timelock_proposal,
         },
-        write::{WriteProposalParams, resolve_network, write_stake_table_v3_proposal_dir},
+        write::{WriteProposalParams, resolve_network, write_stake_table_proposal_dir},
     },
 };
 
@@ -519,103 +519,12 @@ impl<P: Provider + WalletProvider> DeployerArgs<P> {
                 }
             },
             Contract::StakeTableV3 => {
-                let use_multisig = self.use_multisig;
-                let use_timelock_owner = self.use_timelock_owner.unwrap_or(false);
-                tracing::info!(
-                    ?use_multisig,
-                    ?use_timelock_owner,
-                    "Upgrading to StakeTableV3"
-                );
-                if use_timelock_owner {
-                    // StakeTableV3 upgrade via timelock-owned proxy: deploy the new impl
-                    // and emit `schedule` + `execute` timelock calldata. An operator
-                    // submits `schedule` through a timelock proposer, waits for the
-                    // delay to elapse, then submits `execute` through an executor.
-                    let salt_str = self.timelock_operation_salt.clone().context(
-                        "timelock_operation_salt must be set for StakeTableV3 upgrade with \
-                         --use-timelock-owner",
-                    )?;
-                    let salt_trimmed = salt_str.trim();
-                    let hex_str = salt_trimmed.strip_prefix("0x").unwrap_or(salt_trimmed);
-                    let salt = B256::from_hex(hex_str).context("Invalid salt hex format")?;
-                    ensure!(
-                        salt != B256::ZERO,
-                        "timelock_operation_salt must be non-zero"
-                    );
-                    let delay = self.timelock_operation_delay.context(
-                        "timelock_operation_delay must be set for StakeTableV3 upgrade with \
-                         --use-timelock-owner",
-                    )?;
-
-                    let proposal = upgrade_stake_table_v3_timelock_proposal(
-                        provider,
-                        contracts,
-                        StakeTableV3TimelockProposalParams { salt, delay },
-                    )
-                    .await?;
-
-                    let network = resolve_network(self.chain_id, self.network.clone())?;
-                    let slug = self
-                        .proposal_slug
-                        .clone()
-                        .unwrap_or_else(|| "stake-table-v3".to_owned());
-                    // --proposals-root > --calldata-out-dir > default
-                    let proposals_root = self
-                        .proposals_root
-                        .clone()
-                        .or_else(|| self.output_dir.clone())
-                        .unwrap_or_else(|| PathBuf::from("contracts/deployments/proposals"));
-                    let proposal_dir = write_stake_table_v3_proposal_dir(
-                        WriteProposalParams {
-                            proposals_root,
-                            network,
-                            slug,
-                            chain_id: self.chain_id,
-                            proxy: proposal.proxy_addr,
-                            new_impl: proposal.v3_impl_addr,
-                            timelock: proposal.timelock_addr,
-                            salt,
-                            delay,
-                            schedule_calldata: proposal.schedule.data.clone(),
-                            execute_calldata: proposal.execute.data.clone(),
-                            schedule_safe: self.schedule_safe,
-                            execute_safe: self.execute_safe,
-                        },
-                        provider,
-                    )
-                    .await?;
-                    output_safe_tx_builder(
-                        &proposal.schedule,
-                        Some(&proposal_dir.join("schedule.json")),
-                        self.chain_id,
-                    )?;
-                    output_safe_tx_builder(
-                        &proposal.execute,
-                        Some(&proposal_dir.join("execute.json")),
-                        self.chain_id,
-                    )?;
-                    tracing::info!(
-                        path = %proposal_dir.display(),
-                        "wrote StakeTableV3 timelock proposal"
-                    );
-                } else if use_multisig {
-                    let calldata = upgrade_stake_table_v3_multisig_owner(
-                        provider,
-                        contracts,
-                        StakeTableV3UpgradeParams {
-                            multisig_address: self.multisig.context(
-                                "Multisig address required for StakeTableV3 upgrade with \
-                                 --use-multisig",
-                            )?,
-                        },
-                        MultisigOwnerCheck::RequireContract,
-                    )
+                self.upgrade_stake_table(contracts, StakeTableUpgrade::V3)
                     .await?
-                    .with_description("Upgrade StakeTable to V3".to_string());
-                    output_safe_tx_builder(&calldata, self.output_path.as_deref(), self.chain_id)?;
-                } else {
-                    crate::upgrade_stake_table_v3(provider, contracts).await?;
-                }
+            },
+            Contract::StakeTableV4 => {
+                self.upgrade_stake_table(contracts, StakeTableUpgrade::V4)
+                    .await?
             },
             Contract::OpsTimelock => {
                 let ops_timelock_delay = self
@@ -741,6 +650,13 @@ impl<P: Provider + WalletProvider> DeployerArgs<P> {
     pub async fn deploy_to_stake_table_v3(&self, contracts: &mut Contracts) -> Result<()> {
         self.deploy_to_stake_table_v2(contracts).await?;
         self.deploy(contracts, Contract::StakeTableV3).await?;
+        Ok(())
+    }
+
+    /// Deploy all contracts up to and including stake table V4.
+    pub async fn deploy_to_stake_table_v4(&self, contracts: &mut Contracts) -> Result<()> {
+        self.deploy_to_stake_table_v3(contracts).await?;
+        self.deploy(contracts, Contract::StakeTableV4).await?;
         Ok(())
     }
 
@@ -994,5 +910,143 @@ impl<P: Provider + WalletProvider> DeployerArgs<P> {
         output_safe_tx_builder(&calldata, self.output_path.as_deref(), self.chain_id)?;
 
         Ok(())
+    }
+
+    /// Upgrade the stake table proxy to `upgrade`, the way its owner needs: a timelock
+    /// proposal, a multisig transaction, or a direct upgrade by the deployer.
+    async fn upgrade_stake_table(
+        &self,
+        contracts: &mut Contracts,
+        upgrade: StakeTableUpgrade,
+    ) -> Result<()> {
+        let provider = &self.deployer;
+        let use_multisig = self.use_multisig;
+        let use_timelock_owner = self.use_timelock_owner.unwrap_or(false);
+        tracing::info!(
+            ?use_multisig,
+            ?use_timelock_owner,
+            "Upgrading to {}",
+            upgrade.name()
+        );
+        if use_timelock_owner {
+            self.write_stake_table_timelock_proposal(contracts, upgrade)
+                .await
+        } else if use_multisig {
+            let multisig_address = self.multisig.with_context(|| {
+                format!(
+                    "Multisig address required for {} upgrade with --use-multisig",
+                    upgrade.name()
+                )
+            })?;
+            let calldata = upgrade_stake_table_multisig_owner(
+                provider,
+                contracts,
+                upgrade,
+                StakeTableUpgradeParams { multisig_address },
+                MultisigOwnerCheck::RequireContract,
+            )
+            .await?
+            .with_description(format!("Upgrade StakeTable to V{}", upgrade.target_major()));
+            output_safe_tx_builder(&calldata, self.output_path.as_deref(), self.chain_id)
+        } else {
+            crate::upgrade_stake_table(provider, contracts, upgrade).await?;
+            Ok(())
+        }
+    }
+
+    /// Deploy the implementation and write the `schedule` + `execute` timelock proposal.
+    ///
+    /// An operator submits `schedule` through a timelock proposer, waits for the delay to
+    /// elapse, then submits `execute` through an executor.
+    async fn write_stake_table_timelock_proposal(
+        &self,
+        contracts: &mut Contracts,
+        upgrade: StakeTableUpgrade,
+    ) -> Result<()> {
+        let provider = &self.deployer;
+        let (salt, delay) = self.timelock_salt_and_delay(upgrade)?;
+        // Resolve the network before the implementation is deployed, so an unknown chain
+        // fails without spending a transaction.
+        let network = resolve_network(self.chain_id, self.network.clone())?;
+        let proposal = upgrade_stake_table_timelock_proposal(
+            provider,
+            contracts,
+            upgrade,
+            StakeTableTimelockProposalParams { salt, delay },
+        )
+        .await?;
+
+        let proposal_dir = write_stake_table_proposal_dir(
+            upgrade,
+            WriteProposalParams {
+                proposals_root: self.proposals_root(),
+                network,
+                slug: self
+                    .proposal_slug
+                    .clone()
+                    .unwrap_or_else(|| upgrade.proposal_kind().to_owned()),
+                chain_id: self.chain_id,
+                proxy: proposal.proxy_addr,
+                new_impl: proposal.impl_addr,
+                timelock: proposal.timelock_addr,
+                salt,
+                delay,
+                schedule_calldata: proposal.schedule.data.clone(),
+                execute_calldata: proposal.execute.data.clone(),
+                schedule_safe: self.schedule_safe,
+                execute_safe: self.execute_safe,
+            },
+            provider,
+        )
+        .await?;
+        output_safe_tx_builder(
+            &proposal.schedule,
+            Some(&proposal_dir.join("schedule.json")),
+            self.chain_id,
+        )?;
+        output_safe_tx_builder(
+            &proposal.execute,
+            Some(&proposal_dir.join("execute.json")),
+            self.chain_id,
+        )?;
+        tracing::info!(
+            path = %proposal_dir.display(),
+            "wrote {} timelock proposal",
+            upgrade.name()
+        );
+        Ok(())
+    }
+
+    /// The salt (non-zero) and delay of a timelock upgrade proposal.
+    fn timelock_salt_and_delay(&self, upgrade: StakeTableUpgrade) -> Result<(B256, U256)> {
+        let salt_str = self.timelock_operation_salt.clone().with_context(|| {
+            format!(
+                "timelock_operation_salt must be set for {} upgrade with --use-timelock-owner",
+                upgrade.name()
+            )
+        })?;
+        let salt_trimmed = salt_str.trim();
+        let hex_str = salt_trimmed.strip_prefix("0x").unwrap_or(salt_trimmed);
+        let salt = B256::from_hex(hex_str).context("Invalid salt hex format")?;
+        ensure!(
+            salt != B256::ZERO,
+            "timelock_operation_salt must be non-zero"
+        );
+        let delay = self.timelock_operation_delay.with_context(|| {
+            format!(
+                "timelock_operation_delay must be set for {} upgrade with --use-timelock-owner",
+                upgrade.name()
+            )
+        })?;
+        Ok((salt, delay))
+    }
+
+    /// Root of written proposals: `--proposals-root`, else `--calldata-out-dir`, else the
+    /// default `contracts/deployments/proposals`.
+    fn proposals_root(&self) -> PathBuf {
+        self.proposals_root
+            .clone()
+            .or_else(|| self.output_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("contracts/deployments/proposals"))
     }
 }
