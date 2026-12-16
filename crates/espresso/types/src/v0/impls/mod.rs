@@ -10,6 +10,7 @@ mod l1;
 mod lc_contract;
 pub mod reward;
 mod stake_table;
+mod startup_peers;
 mod state;
 mod transaction;
 
@@ -27,6 +28,7 @@ pub use instance_state::{NodeState, UpgradeMap};
 pub use lc_contract::*;
 pub use reward::*;
 pub use stake_table::*;
+pub use startup_peers::{startup_selection_versions, startup_validators};
 pub use state::{
     BuilderValidationError, ProposalValidationError, StateValidationError, ValidatedState,
     get_l1_deposits,
