@@ -14,6 +14,7 @@ use std::{
 use anyhow::Context;
 use clap::{Args, FromArgMatches, Parser, error::ErrorKind};
 use derivative::Derivative;
+use espresso_genesis::{Genesis, GenesisSource};
 use espresso_telemetry::TelemetryOptions;
 use espresso_types::{BackoffParams, L1ClientOptions, parse_duration};
 use espresso_utils::logging;
@@ -28,7 +29,6 @@ use url::Url;
 use crate::{
     CatchupParams, api,
     follower::{FollowerOptions, FollowerParams},
-    genesis::{Genesis, GenesisSource},
     keyset::KeySetOptions,
     persistence,
     proposal_fetcher::ProposalFetcherConfig,
@@ -982,6 +982,7 @@ impl PublicNodeConfig {
 #[cfg(test)]
 pub(crate) mod tests {
     use alloy::primitives::{Address, B256, U256};
+    use espresso_genesis::{L1Finalized, StakeTableConfig};
     use espresso_types::{
         FeeAccount, GenesisHeader, L1BlockInfo, PubKey, SeqTypes, Timestamp, Upgrade, UpgradeMode,
         UpgradeType, ViewBasedUpgrade, v0_3::ChainConfig,
@@ -995,7 +996,6 @@ pub(crate) mod tests {
     use vbs::version::Version;
 
     use super::*;
-    use crate::genesis::{L1Finalized, StakeTableConfig};
 
     #[test]
     fn test_build_version() {
@@ -1086,7 +1086,10 @@ pub(crate) mod tests {
             epoch_start_block: Some(10960201),
             stake_table_capacity: Some(200),
             chain_config,
-            stake_table: StakeTableConfig { capacity: 200 },
+            stake_table: StakeTableConfig {
+                capacity: 200,
+                genesis: Vec::new(),
+            },
             accounts: Default::default(),
             l1_finalized: L1Finalized::Block(L1BlockInfo {
                 number: 21116303,

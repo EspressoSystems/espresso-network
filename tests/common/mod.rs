@@ -14,7 +14,7 @@ use alloy::{
 use anyhow::{Context, Result, anyhow};
 use client::SequencerClient;
 use espresso_contract_deployer::build_signer;
-use espresso_node::Genesis;
+use espresso_genesis::Genesis;
 use espresso_types::FeeAmount;
 use futures::{
     FutureExt,
