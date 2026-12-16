@@ -9,7 +9,7 @@ use bytes::Bytes;
 use hotshot_types::data::BlockNumber;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Part, Parts, proto};
+use crate::{Part, Parts, TransactionLocation, TransactionPlace, proto};
 
 /// The largest message the client and the server send or accept.
 ///
@@ -100,6 +100,36 @@ pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
         state_cert: decode_maybe(parts.state_cert).context("state certificate")?,
         certs_known: parts.certs_known,
         state: decode_maybe(parts.state).context("state")?,
+    })
+}
+
+/// The place as sent.
+pub fn place_to(place: &TransactionPlace) -> proto::TransactionPlace {
+    proto::TransactionPlace {
+        height: *place.height,
+        position: place.position,
+        location: Some(proto::TransactionLocation {
+            namespace: place.location.namespace.0,
+            index_in_namespace: place.location.index_in_namespace,
+            start: place.location.range.start,
+            end: place.location.range.end,
+        }),
+    }
+}
+
+/// The place as received.
+pub fn place_from(place: proto::TransactionPlace) -> anyhow::Result<TransactionPlace> {
+    let location = place
+        .location
+        .context("a transaction place without location")?;
+    Ok(TransactionPlace {
+        height: BlockNumber::new(place.height),
+        position: place.position,
+        location: TransactionLocation {
+            namespace: espresso_types::NamespaceId(location.namespace),
+            index_in_namespace: location.index_in_namespace,
+            range: location.start..location.end,
+        },
     })
 }
 

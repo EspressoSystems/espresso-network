@@ -25,7 +25,10 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals,
+    TransactionPlace,
+};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -34,7 +37,10 @@ use tokio::{
 
 use super::{
     backend::{Backend, Row, seconds_up},
-    sql::{ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, block, clamped, id, int, uint},
+    sql::{
+        ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, block, clamped,
+        height_totals_of, id, int, location_columns, place_of, uint,
+    },
 };
 use crate::with_causes;
 
@@ -52,10 +58,16 @@ const MIGRATIONS_TABLE: &str = "chain_migrations";
 /// The migrations of the tables, in order.
 ///
 /// They must stay quick and touch only the schema: they run before the store can be used.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "V1__init",
-    include_str!("../../migrations/postgres/chain/V1__init.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "V1__init",
+        include_str!("../../migrations/postgres/chain/V1__init.sql"),
+    ),
+    (
+        "V2__leases",
+        include_str!("../../migrations/postgres/chain/V2__leases.sql"),
+    ),
+];
 
 /// How long to wait before listening again after listening failed.
 const RELISTEN_DELAY: Duration = Duration::from_secs(1);
@@ -236,15 +248,27 @@ impl Backend for Postgres {
                     .map(|position| int(position as u64))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let hashes: Vec<&[u8]> = index.transactions.iter().map(AsRef::as_ref).collect();
+                let columns = index
+                    .locations()?
+                    .iter()
+                    .map(location_columns)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 sqlx::query(
-                    "INSERT INTO chain_transactions (hash, height, position)
-                     SELECT hash, $2, position
-                       FROM UNNEST($1::BYTEA[], $3::BIGINT[]) AS t (hash, position)
+                    "INSERT INTO chain_transactions
+                       (hash, height, position, namespace, in_namespace, start_byte, end_byte)
+                     SELECT hash, $2, position, namespace, in_namespace, start_byte, end_byte
+                       FROM UNNEST($1::BYTEA[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[],
+                                   $6::BIGINT[], $7::BIGINT[])
+                         AS t (hash, position, namespace, in_namespace, start_byte, end_byte)
                      ON CONFLICT DO NOTHING",
                 )
                 .bind(hashes)
                 .bind(height)
                 .bind(&positions)
+                .bind(columns.iter().map(|c| c.0).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.1).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.2).collect::<Vec<_>>())
+                .bind(columns.iter().map(|c| c.3).collect::<Vec<_>>())
                 .execute(&mut *tx)
                 .await?;
                 let mut namespaces = vec![ALL_NAMESPACES];
@@ -327,6 +351,29 @@ impl Backend for Postgres {
         self.changes.subscribe()
     }
 
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        // Times are the database's, so the holders' clocks do not matter. Leases whose time ran
+        // out long ago go, so that leases on passing work do not pile up.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM chain_leases WHERE expires < now() - interval '1 hour'")
+            .execute(&mut *tx)
+            .await?;
+        let held: Option<String> = sqlx::query_scalar(
+            "INSERT INTO chain_leases (name, holder, expires)
+             VALUES ($1, $2, now() + $3 * interval '1 millisecond')
+             ON CONFLICT (name) DO UPDATE SET holder = EXCLUDED.holder, expires = EXCLUDED.expires
+              WHERE chain_leases.holder = EXCLUDED.holder OR chain_leases.expires < now()
+             RETURNING holder",
+        )
+        .bind(name)
+        .bind(holder)
+        .bind(clamped(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held.is_some())
+    }
+
     async fn read(
         &self,
         height: BlockNumber,
@@ -368,6 +415,19 @@ impl Backend for Postgres {
         Ok(Some((item.into(), found)))
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
+        let items: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT item FROM chain_items
+              WHERE height >= greatest($1, (SELECT height FROM chain_floor)) AND height < $2
+              ORDER BY height",
+        )
+        .bind(clamped(*heights.start))
+        .bind(clamped(*heights.end))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(items.into_iter().map(Bytes::from).collect())
+    }
+
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         let (sql, value): (_, [u8; 32]) = match *lookup {
             Lookup::BlockHash(commit) => (
@@ -395,6 +455,20 @@ impl Backend for Postgres {
                 )
                 .bind(clamped(seconds_up(time)))
                 .fetch_one(&self.pool)
+                .await?;
+                return height.map(block).transpose();
+            },
+            Lookup::Cert2From(from) => {
+                let height: Option<i64> = sqlx::query_scalar(
+                    "SELECT p.height FROM chain_parts p
+                       JOIN chain_items i ON i.height = p.height
+                      WHERE p.part = $1 AND p.height >= greatest($2, (SELECT height FROM \
+                     chain_floor))
+                      ORDER BY p.height LIMIT 1",
+                )
+                .bind(id(Part::Cert2))
+                .bind(clamped(*from))
+                .fetch_optional(&self.pool)
                 .await?;
                 return height.map(block).transpose();
             },
@@ -482,19 +556,85 @@ impl Backend for Postgres {
     async fn find_transaction(
         &self,
         hash: Commitment<EspressoTransaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
-        let position: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT t.height, t.position FROM chain_transactions t
-             JOIN chain_items i ON i.height = t.height
-             WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
-             ORDER BY t.height, t.position LIMIT 1",
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.height, t.position LIMIT 1",
         )
         .bind(AsRef::<[u8]>::as_ref(&hash))
         .fetch_optional(&self.pool)
         .await?;
-        position
-            .map(|(height, position)| Ok((block(height)?, uint(position)?)))
-            .transpose()
+        row.map(place_of).transpose()
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position = $2
+                AND t.height >= (SELECT height FROM chain_floor)
+              LIMIT 1",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(position))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(place_of).transpose()
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        // Every stored namespace fits a 64-bit integer, so none is stored under one that does not.
+        let namespace = match namespace {
+            None => None,
+            Some(namespace) => match i64::try_from(namespace.0) {
+                Ok(namespace) => Some(namespace),
+                Err(_) => return Ok(Vec::new()),
+            },
+        };
+        let rows: Vec<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position >= $2
+                AND ($3::BIGINT IS NULL OR t.namespace = $3)
+                AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.position LIMIT $4",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(from))
+        .bind(namespace)
+        .bind(clamped(limit as u64))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(place_of).collect()
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        let rows: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT t.namespace, t.transactions, t.bytes, t.refused
+               FROM chain_totals t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.namespace",
+        )
+        .bind(clamped(*height))
+        .fetch_all(&self.pool)
+        .await?;
+        height_totals_of(rows)
     }
 
     async fn totals(

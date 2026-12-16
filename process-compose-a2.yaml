@@ -1,0 +1,413 @@
+version: "3"
+
+# When adding processes of new binaries, add them to NATIVE_PROCESSES in
+# scripts/cleanup-process-compose.
+
+# A local a2 network: five validators, each a deployment of a consensus node, a store service and
+# an API service over its own database. The deployment of node 4 starts once the chain is a few
+# epochs old, with an empty store, and catches up from the others.
+#
+# Run with `just demo-a2`. `just test-demo-a2` runs it until `scripts/check-a2-demo` finds that
+# node 4's API service serves what node 0's does.
+
+x-availability:
+  run-forever: &run-forever
+    exit_on_skipped: true
+    exit_on_end: true
+  exit-ok: &exit-ok
+    exit_on_skipped: true
+    restart: exit_on_failure
+
+environment:
+  - ESPRESSO_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+  - RUST_LOG=${RUST_LOG:-info}
+
+processes:
+  demo-l1-network:
+    command: >-
+      anvil --host 127.0.0.1 --port ${ESPRESSO_L1_PORT} --chain-id 31337
+      --accounts 20 --balance 1000000000 --block-time 1
+      --slots-in-an-epoch 32
+    readiness_probe:
+      exec:
+        command: >-
+          curl -H "Content-Type: application/json"
+          --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}'
+          http://localhost:${ESPRESSO_L1_PORT}
+      failure_threshold: 6
+      initial_delay_seconds: 5
+    availability: *run-forever
+
+  deploy-espresso-contracts:
+    # The contract addresses are inherited from .env; unset them so the deployer deploys them.
+    command:
+      unset
+      ESPRESSO_FEE_CONTRACT_PROXY_ADDRESS
+      ESP_TOKEN_PROXY_ADDRESS
+      ESPRESSO_STAKE_TABLE_PROXY_ADDRESS
+      && deploy --deploy-ops-timelock --deploy-safe-exit-timelock --deploy-fee-v1 --deploy-esp-token-v1 --deploy-stake-table-v1 --upgrade-stake-table-v2 --upgrade-stake-table-v3
+    namespace: setup
+    depends_on:
+      demo-l1-network:
+        condition: process_healthy
+    availability: *exit-ok
+
+  stake-for-demo:
+    command: staking-cli --no-config stake-for-demo
+    namespace: setup
+    environment:
+      - L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - MNEMONIC=${ESPRESSO_ETH_MNEMONIC}
+      - ACCOUNT_INDEX=${ESP_TOKEN_INITIAL_GRANT_RECIPIENT_ACCOUNT_INDEX}
+      - ESP_TOKEN_CONTRACT_ADDRESS=${ESP_TOKEN_PROXY_ADDRESS}
+      - STAKE_TABLE_ADDRESS=${ESPRESSO_STAKE_TABLE_PROXY_ADDRESS}
+      # Equal stake, so that the four validators running before node 4 hold a quorum.
+      - DELEGATION_CONFIG=equal-amounts
+    depends_on:
+      deploy-espresso-contracts:
+        condition: process_completed
+    availability: *exit-ok
+
+  wait-for-l1-finalized:
+    command: scripts/wait-for-l1-finalized
+    namespace: setup
+    environment:
+      - L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+    depends_on:
+      stake-for-demo:
+        condition: process_completed
+    availability: *exit-ok
+
+  a2-db:
+    command: scripts/run-postgres 25300 ${ESPRESSO_BASE_STORAGE_PATH}/a2-pg
+    readiness_probe:
+      exec:
+        command: >-
+          psql -h localhost -p 25300 -U root -d espresso -c 'SELECT 1'
+      period_seconds: 1
+      failure_threshold: 30
+    availability: *run-forever
+
+  a2-databases:
+    command: >-
+      for i in 0 1 2 3 4; do
+      psql -h localhost -p 25300 -U root -d espresso -c "CREATE DATABASE store$i" || exit 1;
+      done
+    namespace: setup
+    depends_on:
+      a2-db:
+        condition: process_healthy
+    availability: *exit-ok
+
+  wait-for-epochs:
+    # Node 4's deployment starts in epoch 6, so that its store lacks several epochs.
+    command: scripts/check-a2-demo wait-for-height http://localhost:25200 160
+    namespace: setup
+    depends_on:
+      api-service-0:
+        condition: process_healthy
+    availability: *exit-ok
+
+  consensus-node-0:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-0 && consensus-node
+    log_location: logs/a2-consensus-0.log
+    environment:
+      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-0/consensus.redb
+      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_0}
+      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25000
+      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25200/
+      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_0}
+      - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_0}
+      - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_0}
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  store-service-0:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-0/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-0/staged && store-service
+    log_location: logs/a2-store-0.log
+    environment:
+      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25100
+      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store0
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-0/payloads
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-0/staged
+      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25000
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  api-service-0:
+    command: api-service
+    log_location: logs/a2-api-0.log
+    environment:
+      - ESPRESSO_API_SERVICE_PORT=25200
+      - ESPRESSO_API_SERVICE_STORE=http://localhost:25100
+      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25000
+      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25201,http://localhost:25202,http://localhost:25203,http://localhost:25204
+      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25200
+    readiness_probe:
+      http_get:
+        scheme: http
+        host: localhost
+        port: 25200
+        path: /v2/status/block-height
+      period_seconds: 1
+      failure_threshold: 100
+    depends_on:
+      store-service-0:
+        condition: process_started
+    availability: *run-forever
+
+  consensus-node-1:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-1 && consensus-node
+    log_location: logs/a2-consensus-1.log
+    environment:
+      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-1/consensus.redb
+      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_1}
+      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25001
+      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25201/
+      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_1}
+      - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_1}
+      - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_1}
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  store-service-1:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-1/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-1/staged && store-service
+    log_location: logs/a2-store-1.log
+    environment:
+      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25101
+      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store1
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-1/payloads
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-1/staged
+      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25001
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  api-service-1:
+    command: api-service
+    log_location: logs/a2-api-1.log
+    environment:
+      - ESPRESSO_API_SERVICE_PORT=25201
+      - ESPRESSO_API_SERVICE_STORE=http://localhost:25101
+      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25001
+      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25200,http://localhost:25202,http://localhost:25203,http://localhost:25204
+      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25201
+    readiness_probe:
+      http_get:
+        scheme: http
+        host: localhost
+        port: 25201
+        path: /v2/status/block-height
+      period_seconds: 1
+      failure_threshold: 100
+    depends_on:
+      store-service-1:
+        condition: process_started
+    availability: *run-forever
+
+  consensus-node-2:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-2 && consensus-node
+    log_location: logs/a2-consensus-2.log
+    environment:
+      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-2/consensus.redb
+      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_2}
+      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25002
+      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25202/
+      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_2}
+      - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_2}
+      - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_2}
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  store-service-2:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-2/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-2/staged && store-service
+    log_location: logs/a2-store-2.log
+    environment:
+      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25102
+      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store2
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-2/payloads
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-2/staged
+      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25002
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  api-service-2:
+    command: api-service
+    log_location: logs/a2-api-2.log
+    environment:
+      - ESPRESSO_API_SERVICE_PORT=25202
+      - ESPRESSO_API_SERVICE_STORE=http://localhost:25102
+      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25002
+      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25200,http://localhost:25201,http://localhost:25203,http://localhost:25204
+      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25202
+    readiness_probe:
+      http_get:
+        scheme: http
+        host: localhost
+        port: 25202
+        path: /v2/status/block-height
+      period_seconds: 1
+      failure_threshold: 100
+    depends_on:
+      store-service-2:
+        condition: process_started
+    availability: *run-forever
+
+  consensus-node-3:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-3 && consensus-node
+    log_location: logs/a2-consensus-3.log
+    environment:
+      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-3/consensus.redb
+      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_3}
+      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25003
+      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25203/
+      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_3}
+      - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_3}
+      - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_3}
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  store-service-3:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-3/staged && store-service
+    log_location: logs/a2-store-3.log
+    environment:
+      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25103
+      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store3
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-3/payloads
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-3/staged
+      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25003
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+    availability: *run-forever
+
+  api-service-3:
+    command: api-service
+    log_location: logs/a2-api-3.log
+    environment:
+      - ESPRESSO_API_SERVICE_PORT=25203
+      - ESPRESSO_API_SERVICE_STORE=http://localhost:25103
+      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25003
+      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25200,http://localhost:25201,http://localhost:25202,http://localhost:25204
+      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25203
+    readiness_probe:
+      http_get:
+        scheme: http
+        host: localhost
+        port: 25203
+        path: /v2/status/block-height
+      period_seconds: 1
+      failure_threshold: 100
+    depends_on:
+      store-service-3:
+        condition: process_started
+    availability: *run-forever
+
+  consensus-node-4:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-4 && consensus-node
+    log_location: logs/a2-consensus-4.log
+    environment:
+      - ESPRESSO_CONSENSUS_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_CONSENSUS_L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - ESPRESSO_CONSENSUS_STORE_PATH=${ESPRESSO_BASE_STORAGE_PATH}/a2-4/consensus.redb
+      - ESPRESSO_CONSENSUS_BIND_ADDRESS=127.0.0.1:${ESPRESSO_DEMO_NODE_CLIQUENET_PORT_4}
+      - ESPRESSO_CONSENSUS_API_ADDRESS=127.0.0.1:25004
+      - ESPRESSO_CONSENSUS_PUBLIC_API_URL=http://localhost:25204/
+      - ESPRESSO_CONSENSUS_EMPTY_BLOCK_DELAY=200ms
+      - ESPRESSO_NODE_PRIVATE_STAKING_KEY=${ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_4}
+      - ESPRESSO_NODE_PRIVATE_STATE_KEY=${ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_4}
+      - ESPRESSO_NODE_PRIVATE_X25519_KEY=${ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_4}
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+      wait-for-epochs:
+        condition: process_completed
+    availability: *run-forever
+
+  store-service-4:
+    command: mkdir -p ${ESPRESSO_BASE_STORAGE_PATH}/a2-4/payloads ${ESPRESSO_BASE_STORAGE_PATH}/a2-4/staged && store-service
+    log_location: logs/a2-store-4.log
+    environment:
+      - ESPRESSO_STORE_SERVICE_ADDRESS=127.0.0.1:25104
+      - ESPRESSO_STORE_SERVICE_DATABASE=postgres://root@localhost:25300/store4
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_STORE=file://${ESPRESSO_BASE_STORAGE_PATH}/a2-4/payloads
+      - ESPRESSO_STORE_SERVICE_PAYLOAD_DIR=${ESPRESSO_BASE_STORAGE_PATH}/a2-4/staged
+      - ESPRESSO_STORE_SERVICE_CONSENSUS_API=127.0.0.1:25004
+    depends_on:
+      a2-databases:
+        condition: process_completed
+      wait-for-l1-finalized:
+        condition: process_completed
+      wait-for-epochs:
+        condition: process_completed
+    availability: *run-forever
+
+  api-service-4:
+    command: api-service
+    log_location: logs/a2-api-4.log
+    environment:
+      - ESPRESSO_API_SERVICE_PORT=25204
+      - ESPRESSO_API_SERVICE_STORE=http://localhost:25104
+      - ESPRESSO_API_SERVICE_CONSENSUS_API=http://127.0.0.1:25004
+      - ESPRESSO_API_SERVICE_GENESIS_FILE=data/genesis/demo-a2.toml
+      - ESPRESSO_API_SERVICE_BOOTSTRAP=http://localhost:25200,http://localhost:25201,http://localhost:25202,http://localhost:25203
+      - ESPRESSO_API_SERVICE_PUBLIC_URL=http://localhost:25204
+    readiness_probe:
+      http_get:
+        scheme: http
+        host: localhost
+        port: 25204
+        path: /v2/status/block-height
+      period_seconds: 1
+      failure_threshold: 100
+    depends_on:
+      store-service-4:
+        condition: process_started
+    availability: *run-forever

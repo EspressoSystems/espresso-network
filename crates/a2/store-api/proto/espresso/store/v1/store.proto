@@ -21,6 +21,10 @@ service Store {
   // The item of a height, whose proposal has no payload.
   rpc GetItem(GetItemRequest) returns (GetItemResponse);
 
+  // The items of a range of heights, in height order, leaving out heights without one. At most
+  // the first 32 heights of the range are read.
+  rpc GetItems(GetItemsRequest) returns (GetItemsResponse);
+
   // The VID common data of a height.
   rpc GetVidCommon(GetVidCommonRequest) returns (GetVidCommonResponse);
 
@@ -43,9 +47,20 @@ service Store {
   // Up to `limit` ranges of heights that miss an item or a part, as the store finds them.
   rpc GetMissing(GetMissingRequest) returns (GetMissingResponse);
 
-  // The height and position in its block of a transaction, by hash; the earliest if several
-  // blocks hold it. Only heights with an item and a payload index are searched.
+  // Where a transaction is, by hash; the earliest if several blocks hold it. Only heights with an
+  // item and a payload index are searched.
   rpc FindTransaction(FindTransactionRequest) returns (FindTransactionResponse);
+
+  // Where the transaction at a position of a height is. Absent if the height has no item or
+  // payload index, or fewer transactions.
+  rpc GetTransactionAt(GetTransactionAtRequest) returns (FindTransactionResponse);
+
+  // The places of the transactions of one height from a position on, in block order, optionally
+  // of one namespace only. Empty if the height has no item or payload index.
+  rpc GetTransactionPlaces(GetTransactionPlacesRequest) returns (GetTransactionPlacesResponse);
+
+  // The transactions and payload bytes of each namespace of one height.
+  rpc GetHeightTotals(GetHeightTotalsRequest) returns (GetHeightTotalsResponse);
 
   // The transactions and payload bytes of a range of heights, of one namespace if given. Only
   // heights with an item and a payload index count.
@@ -63,6 +78,9 @@ service Store {
   // The L1 stake-table events the store holds of a range of L1 blocks, a page at a time.
   rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
 
+  // The checkpoint the store holds in place of the L1 stake-table events up to its L1 block.
+  rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse);
+
   // The progress of the DRB computation of an epoch.
   rpc GetDrbInput(GetDrbInputRequest) returns (GetDrbInputResponse);
 
@@ -78,6 +96,31 @@ service Store {
 
   // The service records of an epoch, or of the latest epoch with records.
   rpc GetServiceRecords(GetServiceRecordsRequest) returns (GetServiceRecordsResponse);
+
+  // The row of the state after a height, if the store keeps it.
+  rpc GetStateRow(GetStateRowRequest) returns (GetStateRowResponse);
+
+  // The row of the newest height the store keeps the state after.
+  rpc GetNewestStateRow(GetNewestStateRowRequest) returns (GetNewestStateRowResponse);
+
+  // The reward balances after a height.
+  rpc GetRewardBalances(GetRewardBalancesRequest) returns (GetRewardBalancesResponse);
+
+  // The chain config with a commitment.
+  rpc GetChainConfig(GetChainConfigRequest) returns (GetChainConfigResponse);
+
+  // The fee balances of the state.
+  rpc GetFeeBalances(GetFeeBalancesRequest) returns (GetFeeBalancesResponse);
+
+  // Stores the row of the state after a height, its chain config, and the reward balances if the
+  // height changed them, in one commit. What is already stored for the height is kept.
+  rpc SaveStateRow(SaveStateRowRequest) returns (SaveStateRowResponse);
+
+  // Stores a chain config apart from the rows.
+  rpc SaveChainConfig(SaveChainConfigRequest) returns (SaveChainConfigResponse);
+
+  // Stores the fee balances of the state, replacing those stored.
+  rpc SaveFeeBalances(SaveFeeBalancesRequest) returns (SaveFeeBalancesResponse);
 
   // Stores an item with parts. What is stored already is kept, and nothing is written before the
   // floor.
@@ -101,12 +144,22 @@ service Store {
   // Stores the progress of a DRB computation; an error if older than the progress stored.
   rpc SaveDrbInput(SaveDrbInputRequest) returns (SaveDrbInputResponse);
 
+  // Stores the stake table of an epoch.
+  rpc SaveStakeTable(SaveStakeTableRequest) returns (SaveStakeTableResponse);
+
+  // Replaces the checkpoint the caller expects with another, and deletes the events up to its L1
+  // block, in one commit. ABORTED, changing nothing, if the store holds another checkpoint.
+  rpc SaveCheckpoint(SaveCheckpointRequest) returns (SaveCheckpointResponse);
+
+  // Forgets the stake tables and the membership of the epochs before an epoch.
+  rpc ForgetEpochsBefore(ForgetEpochsBeforeRequest) returns (ForgetEpochsBeforeResponse);
+
   // Forgets the events and every epoch's stake table, validators, DRB result and root. Not served
   // yet.
   rpc ClearStakeTables(ClearStakeTablesRequest) returns (ClearStakeTablesResponse);
 
   // Takes or renews a lease, and says whether the holder holds it now. Leases tell the processes
-  // sharing the store which of them does a piece of work. Not served yet.
+  // sharing the store which of them does a piece of work.
   rpc Lease(LeaseRequest) returns (LeaseResponse);
 }
 
@@ -156,6 +209,18 @@ message GetItemRequest {
 
 message GetItemResponse {
   optional bytes item = 1;
+}
+
+message GetItemsRequest {
+  // The first height of the range.
+  uint64 start = 1;
+
+  // The height after the range.
+  uint64 end = 2;
+}
+
+message GetItemsResponse {
+  repeated bytes items = 1;
 }
 
 message GetVidCommonRequest {
@@ -222,6 +287,10 @@ message GetHeightRequest {
 
     // The newest stored block from before this time, in nanoseconds since the Unix epoch.
     uint64 before_unix_nanos = 4;
+
+    // The earliest stored block from this height on that the store holds a Certificate2 of,
+    // which decided it directly.
+    uint64 cert2_from = 5;
   }
 }
 
@@ -250,12 +319,76 @@ message FindTransactionRequest {
   bytes hash = 1;
 }
 
-message FindTransactionResponse {
-  // Absent if no stored block holds the transaction.
-  optional uint64 height = 1;
+message GetTransactionAtRequest {
+  uint64 height = 1;
 
   // The transaction's index in block order, starting at 0.
   uint64 position = 2;
+}
+
+message FindTransactionResponse {
+  // Absent if no stored block holds the transaction.
+  TransactionPlace place = 1;
+}
+
+message GetTransactionPlacesRequest {
+  uint64 height = 1;
+
+  optional uint64 namespace = 2;
+
+  // The first position to answer.
+  uint64 from = 3;
+
+  // The most places to answer; the store answers at most its own limit.
+  uint32 limit = 4;
+}
+
+message GetTransactionPlacesResponse {
+  repeated TransactionPlace places = 1;
+}
+
+// Where a stored transaction is.
+message TransactionPlace {
+  uint64 height = 1;
+
+  // The transaction's index in block order, starting at 0.
+  uint64 position = 2;
+
+  TransactionLocation location = 3;
+}
+
+// Where a transaction's bytes are in its payload.
+message TransactionLocation {
+  uint64 namespace = 1;
+
+  // The transaction's index in its namespace, starting at 0.
+  uint64 index_in_namespace = 2;
+
+  // The first byte of the transaction in the payload.
+  uint64 start = 3;
+
+  // The byte after the transaction's last.
+  uint64 end = 4;
+}
+
+message GetHeightTotalsRequest {
+  uint64 height = 1;
+}
+
+message GetHeightTotalsResponse {
+  // False if the height has no item or payload index, and the rest is empty.
+  bool indexed = 1;
+
+  // Whether the store refused to index the payload, so that nothing of it is counted.
+  bool refused = 2;
+
+  repeated NamespaceTotals namespaces = 3;
+}
+
+message NamespaceTotals {
+  uint64 namespace = 1;
+  uint64 transactions = 2;
+  uint64 bytes = 3;
 }
 
 message GetTotalsRequest {
@@ -323,6 +456,13 @@ message GetEventsRequest {
 message GetEventsResponse {
   // A JSON-encoded `StakeEvents`. The next page starts after the last event.
   bytes events = 1;
+}
+
+message GetCheckpointRequest {}
+
+message GetCheckpointResponse {
+  // A JSON-encoded `Checkpoint` of the `membership` crate.
+  optional bytes checkpoint = 1;
 }
 
 message GetDrbInputRequest {
@@ -468,6 +608,31 @@ message SaveEventsRequest {
 
 message SaveEventsResponse {}
 
+message SaveStakeTableRequest {
+  uint64 epoch = 1;
+
+  // The stake table's entries, encoded as `GetStakeTableResponse.table`.
+  bytes table = 2;
+}
+
+message SaveStakeTableResponse {}
+
+message SaveCheckpointRequest {
+  // The epoch of the checkpoint the caller expects the store to hold; none if none.
+  optional uint64 expected = 1;
+
+  // A JSON-encoded `Checkpoint` of the `membership` crate.
+  bytes checkpoint = 2;
+}
+
+message SaveCheckpointResponse {}
+
+message ForgetEpochsBeforeRequest {
+  uint64 epoch = 1;
+}
+
+message ForgetEpochsBeforeResponse {}
+
 message SaveDrbInputRequest {
   bytes input = 1;
 }
@@ -487,3 +652,69 @@ message LeaseRequest {
 message LeaseResponse {
   bool held = 1;
 }
+
+message GetStateRowRequest {
+  uint64 height = 1;
+}
+
+message GetStateRowResponse {
+  // The `StateRow`.
+  optional bytes row = 1;
+}
+
+message GetNewestStateRowRequest {}
+
+message GetNewestStateRowResponse {
+  // Absent if the store keeps no row.
+  optional uint64 height = 1;
+  // The `StateRow`.
+  optional bytes row = 2;
+}
+
+message GetRewardBalancesRequest {
+  uint64 height = 1;
+}
+
+message GetRewardBalancesResponse {
+  // The `StoredRewards`, unless the store keeps no copy of every balance at or before the height.
+  optional bytes rewards = 1;
+}
+
+message GetChainConfigRequest {
+  // The commitment.
+  bytes commitment = 1;
+}
+
+message GetChainConfigResponse {
+  optional bytes chain_config = 1;
+}
+
+message GetFeeBalancesRequest {}
+
+message GetFeeBalancesResponse {
+  // The balances, by account.
+  optional bytes balances = 1;
+}
+
+message SaveStateRowRequest {
+  uint64 height = 1;
+  // The `StateRow`.
+  bytes row = 2;
+  // The `RewardWrite`, if the height changed the reward balances.
+  optional bytes rewards = 3;
+}
+
+message SaveStateRowResponse {}
+
+message SaveChainConfigRequest {
+  bytes chain_config = 1;
+}
+
+message SaveChainConfigResponse {}
+
+message SaveFeeBalancesRequest {
+  // The balances, by account.
+  bytes balances = 1;
+}
+
+message SaveFeeBalancesResponse {}

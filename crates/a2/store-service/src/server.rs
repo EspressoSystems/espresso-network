@@ -10,13 +10,13 @@ use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    Item, Lookup, Missing, Order, PayloadSource, Store,
+    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardWrite, Store,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
     wire::{
         MAX_MESSAGE_SIZE, decode, decode_json, encode, encode_json, limit_from, part_from, part_to,
-        parts_from, range_from, range_to,
+        parts_from, place_to, range_from, range_to,
     },
 };
 use tonic::{Request, Response, Status, Streaming};
@@ -66,6 +66,22 @@ impl proto::store_server::Store for Service {
         let item = self.store.item(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetItemResponse {
             item: item.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_items(
+        &self,
+        request: Request<proto::GetItemsRequest>,
+    ) -> Answer<proto::GetItemsResponse> {
+        let request = request.into_inner();
+        let heights = BlockNumber::new(request.start)..BlockNumber::new(request.end);
+        let items = self.store.items(heights).await.map_err(internal)?;
+        Ok(Response::new(proto::GetItemsResponse {
+            items: items
+                .iter()
+                .map(encode)
+                .collect::<Result<_, _>>()
+                .map_err(internal)?,
         }))
     }
 
@@ -156,6 +172,7 @@ impl proto::store_server::Store for Service {
             Some(Sent::BeforeUnixNanos(nanos)) => {
                 Lookup::Before(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
             },
+            Some(Sent::Cert2From(height)) => Lookup::Cert2From(BlockNumber::new(height)),
             None => return Err(Status::invalid_argument("no lookup")),
         };
         let height = self.store.height_of(&lookup).await.map_err(internal)?;
@@ -196,8 +213,63 @@ impl proto::store_server::Store for Service {
         let hash = decode(&request.into_inner().hash).map_err(invalid)?;
         let found = self.store.find_transaction(&hash).await.map_err(internal)?;
         Ok(Response::new(proto::FindTransactionResponse {
-            height: found.map(|(height, _)| *height),
-            position: found.map_or(0, |(_, position)| position),
+            place: found.as_ref().map(place_to),
+        }))
+    }
+
+    async fn get_transaction_at(
+        &self,
+        request: Request<proto::GetTransactionAtRequest>,
+    ) -> Answer<proto::FindTransactionResponse> {
+        let request = request.into_inner();
+        let height = BlockNumber::new(request.height);
+        let found = self.store.transaction_at(height, request.position);
+        let found = found.await.map_err(internal)?;
+        Ok(Response::new(proto::FindTransactionResponse {
+            place: found.as_ref().map(place_to),
+        }))
+    }
+
+    async fn get_transaction_places(
+        &self,
+        request: Request<proto::GetTransactionPlacesRequest>,
+    ) -> Answer<proto::GetTransactionPlacesResponse> {
+        let r = request.into_inner();
+        let namespace = r.namespace.map(espresso_types::NamespaceId);
+        let places = self.store.transaction_places(
+            BlockNumber::new(r.height),
+            namespace,
+            r.from,
+            limit_from(r.limit),
+        );
+        let places = places.await.map_err(internal)?;
+        Ok(Response::new(proto::GetTransactionPlacesResponse {
+            places: places.iter().map(place_to).collect(),
+        }))
+    }
+
+    async fn get_height_totals(
+        &self,
+        request: Request<proto::GetHeightTotalsRequest>,
+    ) -> Answer<proto::GetHeightTotalsResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let totals = self.store.height_totals(height).await.map_err(internal)?;
+        let Some(totals) = totals else {
+            return Ok(Response::new(proto::GetHeightTotalsResponse::default()));
+        };
+        let namespaces = totals
+            .namespaces
+            .iter()
+            .map(|(namespace, totals)| proto::NamespaceTotals {
+                namespace: namespace.0,
+                transactions: totals.transactions,
+                bytes: totals.bytes,
+            })
+            .collect();
+        Ok(Response::new(proto::GetHeightTotalsResponse {
+            indexed: true,
+            refused: totals.refused,
+            namespaces,
         }))
     }
 
@@ -269,6 +341,17 @@ impl proto::store_server::Store for Service {
         let events = events.map_err(internal)?;
         Ok(Response::new(proto::GetEventsResponse {
             events: encode_json(&events).map_err(internal)?,
+        }))
+    }
+
+    async fn get_checkpoint(
+        &self,
+        _: Request<proto::GetCheckpointRequest>,
+    ) -> Answer<proto::GetCheckpointResponse> {
+        let checkpoint = self.store.checkpoint().await.map_err(internal)?;
+        let checkpoint = checkpoint.as_ref().map(encode_json).transpose();
+        Ok(Response::new(proto::GetCheckpointResponse {
+            checkpoint: checkpoint.map_err(internal)?,
         }))
     }
 
@@ -446,6 +529,153 @@ impl proto::store_server::Store for Service {
         Ok(Response::new(proto::SaveDrbInputResponse {}))
     }
 
+    async fn save_stake_table(
+        &self,
+        request: Request<proto::SaveStakeTableRequest>,
+    ) -> Answer<proto::SaveStakeTableResponse> {
+        let request = request.into_inner();
+        let table: Vec<_> = decode(&request.table).map_err(invalid)?;
+        let epoch = EpochNumber::new(request.epoch);
+        self.store
+            .save_stake_table(epoch, &table)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveStakeTableResponse {}))
+    }
+
+    async fn save_checkpoint(
+        &self,
+        request: Request<proto::SaveCheckpointRequest>,
+    ) -> Answer<proto::SaveCheckpointResponse> {
+        let request = request.into_inner();
+        let checkpoint = decode_json(&request.checkpoint).map_err(invalid)?;
+        let expected = request.expected.map(EpochNumber::new);
+        match self.store.save_checkpoint(expected, &checkpoint).await {
+            Ok(()) => Ok(Response::new(proto::SaveCheckpointResponse {})),
+            Err(err) if err.is::<CheckpointMoved>() => Err(Status::aborted(format!("{err:#}"))),
+            Err(err) => Err(internal(err)),
+        }
+    }
+
+    async fn forget_epochs_before(
+        &self,
+        request: Request<proto::ForgetEpochsBeforeRequest>,
+    ) -> Answer<proto::ForgetEpochsBeforeResponse> {
+        let epoch = EpochNumber::new(request.into_inner().epoch);
+        let forgotten = self.store.forget_epochs_before(epoch).await;
+        forgotten.map_err(internal)?;
+        Ok(Response::new(proto::ForgetEpochsBeforeResponse {}))
+    }
+
+    async fn get_state_row(
+        &self,
+        request: Request<proto::GetStateRowRequest>,
+    ) -> Answer<proto::GetStateRowResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let row = self.store.state_row(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStateRowResponse {
+            row: row.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_newest_state_row(
+        &self,
+        _: Request<proto::GetNewestStateRowRequest>,
+    ) -> Answer<proto::GetNewestStateRowResponse> {
+        let newest = self.store.newest_state_row().await.map_err(internal)?;
+        let (height, row) = match newest {
+            Some((height, row)) => (Some(*height), Some(encode(&row).map_err(internal)?)),
+            None => (None, None),
+        };
+        Ok(Response::new(proto::GetNewestStateRowResponse {
+            height,
+            row,
+        }))
+    }
+
+    async fn get_reward_balances(
+        &self,
+        request: Request<proto::GetRewardBalancesRequest>,
+    ) -> Answer<proto::GetRewardBalancesResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let rewards = self.store.reward_balances(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetRewardBalancesResponse {
+            rewards: rewards.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_chain_config(
+        &self,
+        request: Request<proto::GetChainConfigRequest>,
+    ) -> Answer<proto::GetChainConfigResponse> {
+        let commitment = decode(&request.into_inner().commitment).map_err(invalid)?;
+        let config = self
+            .store
+            .chain_config(commitment)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::GetChainConfigResponse {
+            chain_config: config.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_fee_balances(
+        &self,
+        _: Request<proto::GetFeeBalancesRequest>,
+    ) -> Answer<proto::GetFeeBalancesResponse> {
+        let balances = self.store.fee_balances().await.map_err(internal)?;
+        Ok(Response::new(proto::GetFeeBalancesResponse {
+            balances: balances
+                .as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(internal)?,
+        }))
+    }
+
+    async fn save_state_row(
+        &self,
+        request: Request<proto::SaveStateRowRequest>,
+    ) -> Answer<proto::SaveStateRowResponse> {
+        let request = request.into_inner();
+        let row = decode(&request.row).map_err(invalid)?;
+        let rewards: Option<RewardWrite> = request
+            .rewards
+            .as_deref()
+            .map(decode)
+            .transpose()
+            .map_err(invalid)?;
+        self.store
+            .save_state_row(BlockNumber::new(request.height), &row, rewards.as_ref())
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveStateRowResponse {}))
+    }
+
+    async fn save_chain_config(
+        &self,
+        request: Request<proto::SaveChainConfigRequest>,
+    ) -> Answer<proto::SaveChainConfigResponse> {
+        let config = decode(&request.into_inner().chain_config).map_err(invalid)?;
+        self.store
+            .save_chain_config(&config)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveChainConfigResponse {}))
+    }
+
+    async fn save_fee_balances(
+        &self,
+        request: Request<proto::SaveFeeBalancesRequest>,
+    ) -> Answer<proto::SaveFeeBalancesResponse> {
+        let balances: FeeBalances = decode(&request.into_inner().balances).map_err(invalid)?;
+        self.store
+            .save_fee_balances(&balances)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveFeeBalancesResponse {}))
+    }
+
     async fn clear_stake_tables(
         &self,
         _: Request<proto::ClearStakeTablesRequest>,
@@ -453,8 +683,15 @@ impl proto::store_server::Store for Service {
         Err(not_served("ClearStakeTables"))
     }
 
-    async fn lease(&self, _: Request<proto::LeaseRequest>) -> Answer<proto::LeaseResponse> {
-        Err(not_served("Lease"))
+    async fn lease(&self, request: Request<proto::LeaseRequest>) -> Answer<proto::LeaseResponse> {
+        let request = request.into_inner();
+        let ttl = Duration::from_millis(request.ttl_ms);
+        let held = self
+            .store
+            .lease(&request.name, &request.holder, ttl)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::LeaseResponse { held }))
     }
 }
 

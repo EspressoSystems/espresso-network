@@ -2,6 +2,8 @@
 
 use std::{
     ops::{Range, RangeInclusive},
+    pin::Pin,
+    task::{self, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -10,12 +12,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use hotshot_types::{
@@ -25,17 +27,19 @@ use hotshot_types::{
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
     traits::EncodeBytes,
 };
-use membership::{EpochMembership, StakeEvents};
+use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
+use tokio::{sync::watch, task::JoinHandle};
 use tonic::transport::{Channel, Endpoint};
 use url::Url;
 
 use crate::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
-    RangeTotals, Record, Store, Totals,
+    BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
+    PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
+    Totals, TransactionPlace,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
-        MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
-        part_from, part_to, parts_to, range_from, range_to,
+        MAX_MESSAGE_SIZE, chunks, decode, decode_json, decode_maybe, encode, encode_json, limit_to,
+        part_from, part_to, parts_to, place_from, range_from, range_to,
     },
 };
 
@@ -85,16 +89,12 @@ impl RemoteStore {
 
 #[async_trait]
 impl Store for RemoteStore {
+    /// The stream reads the service's notifications as they come, and changes between two reads
+    /// of it come as one element; see [`Changes`].
     async fn changes(&self) -> anyhow::Result<BoxStream<'static, ()>> {
         let request = proto::ChangesRequest {};
         let responses = self.client().changes(request).await?.into_inner();
-        let changes = responses.scan((), |(), response| async move {
-            response
-                .inspect_err(|status| tracing::warn!("following the store's changes: {status}"))
-                .ok()
-                .map(drop)
-        });
-        Ok(changes.boxed())
+        Ok(Changes::new(responses).boxed())
     }
 
     async fn bounds(&self) -> anyhow::Result<Bounds> {
@@ -110,6 +110,19 @@ impl Store for RemoteStore {
         let request = proto::GetItemRequest { height: *height };
         let response = self.client().get_item(request).await?.into_inner();
         decode_maybe(response.item).context("decoding an item")
+    }
+
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        let request = proto::GetItemsRequest {
+            start: *heights.start,
+            end: *heights.end,
+        };
+        let response = self.client().get_items(request).await?.into_inner();
+        response
+            .items
+            .iter()
+            .map(|item| decode(item).context("decoding an item"))
+            .collect()
     }
 
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
@@ -173,6 +186,7 @@ impl Store for RemoteStore {
                 let nanos = since.unwrap_or_default().as_nanos();
                 Sent::BeforeUnixNanos(u64::try_from(nanos).unwrap_or(u64::MAX))
             },
+            Lookup::Cert2From(height) => Sent::Cert2From(**height),
         };
         let request = proto::GetHeightRequest { lookup: Some(sent) };
         let response = self.client().get_height(request).await?.into_inner();
@@ -202,14 +216,70 @@ impl Store for RemoteStore {
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         let request = proto::FindTransactionRequest {
             hash: encode(hash)?,
         };
         let response = self.client().find_transaction(request).await?.into_inner();
-        Ok(response
-            .height
-            .map(|height| (BlockNumber::new(height), response.position)))
+        response.place.map(place_from).transpose()
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let request = proto::GetTransactionAtRequest {
+            height: *height,
+            position,
+        };
+        let response = self
+            .client()
+            .get_transaction_at(request)
+            .await?
+            .into_inner();
+        response.place.map(place_from).transpose()
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let request = proto::GetTransactionPlacesRequest {
+            height: *height,
+            namespace: namespace.map(|namespace| namespace.0),
+            from,
+            limit: limit_to(limit),
+        };
+        let response = self.client().get_transaction_places(request).await?;
+        let places = response.into_inner().places.into_iter().map(place_from);
+        places.collect()
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        let request = proto::GetHeightTotalsRequest { height: *height };
+        let response = self.client().get_height_totals(request).await?.into_inner();
+        if !response.indexed {
+            return Ok(None);
+        }
+        let namespaces = response
+            .namespaces
+            .into_iter()
+            .map(|totals| {
+                let counts = Totals {
+                    transactions: totals.transactions,
+                    bytes: totals.bytes,
+                };
+                (NamespaceId(totals.namespace), counts)
+            })
+            .collect();
+        Ok(Some(HeightTotals {
+            namespaces,
+            refused: response.refused,
+        }))
     }
 
     async fn totals(
@@ -273,6 +343,16 @@ impl Store for RemoteStore {
         };
         let response = self.client().get_events(request).await?.into_inner();
         decode_json(&response.events).context("decoding stake-table events")
+    }
+
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        let request = proto::GetCheckpointRequest {};
+        let response = self.client().get_checkpoint(request).await?.into_inner();
+        let checkpoint = response
+            .checkpoint
+            .map(|json| decode_json(&json))
+            .transpose();
+        checkpoint.context("decoding the checkpoint")
     }
 
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
@@ -353,6 +433,77 @@ impl Store for RemoteStore {
             .map(|epoch| (EpochNumber::new(epoch), response.records)))
     }
 
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>> {
+        let request = proto::GetStateRowRequest { height: *height };
+        let response = self.client().get_state_row(request).await?.into_inner();
+        decode_maybe(response.row).context("decoding a state row")
+    }
+
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>> {
+        let request = proto::GetNewestStateRowRequest {};
+        let response = self.client().get_newest_state_row(request).await?;
+        let response = response.into_inner();
+        let row = decode_maybe(response.row).context("decoding a state row")?;
+        Ok(response
+            .height
+            .zip(row)
+            .map(|(height, row)| (BlockNumber::new(height), row)))
+    }
+
+    async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>> {
+        let request = proto::GetRewardBalancesRequest { height: *height };
+        let response = self.client().get_reward_balances(request).await?;
+        decode_maybe(response.into_inner().rewards).context("decoding reward balances")
+    }
+
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>> {
+        let request = proto::GetChainConfigRequest {
+            commitment: encode(&commitment)?,
+        };
+        let response = self.client().get_chain_config(request).await?;
+        decode_maybe(response.into_inner().chain_config).context("decoding a chain config")
+    }
+
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>> {
+        let request = proto::GetFeeBalancesRequest {};
+        let response = self.client().get_fee_balances(request).await?;
+        decode_maybe(response.into_inner().balances).context("decoding fee balances")
+    }
+
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardWrite>,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveStateRowRequest {
+            height: *height,
+            row: encode(row)?,
+            rewards: rewards.map(encode).transpose()?,
+        };
+        self.client().save_state_row(request).await?;
+        Ok(())
+    }
+
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()> {
+        let request = proto::SaveChainConfigRequest {
+            chain_config: encode(config)?,
+        };
+        self.client().save_chain_config(request).await?;
+        Ok(())
+    }
+
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()> {
+        let request = proto::SaveFeeBalancesRequest {
+            balances: encode(balances)?,
+        };
+        self.client().save_fee_balances(request).await?;
+        Ok(())
+    }
+
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {
         let mut proposal = item.proposal.clone();
         proposal.unfill_block_payload();
@@ -427,5 +578,103 @@ impl Store for RemoteStore {
         };
         self.client().save_drb_input(request).await?;
         Ok(())
+    }
+
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveStakeTableRequest {
+            epoch: *epoch,
+            table: encode(&table)?,
+        };
+        self.client().save_stake_table(request).await?;
+        Ok(())
+    }
+
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveCheckpointRequest {
+            expected: expected.map(|epoch| *epoch),
+            checkpoint: encode_json(checkpoint)?,
+        };
+        match self.client().save_checkpoint(request).await {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                Err(CheckpointMoved { expected }.into())
+            },
+            Err(status) => Err(status.into()),
+        }
+    }
+
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        let request = proto::ForgetEpochsBeforeRequest { epoch: *epoch };
+        self.client().forget_epochs_before(request).await?;
+        Ok(())
+    }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        let request = proto::LeaseRequest {
+            name: name.to_string(),
+            holder: holder.to_string(),
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+        };
+        Ok(self.client().lease(request).await?.into_inner().held)
+    }
+}
+
+/// The store's changes, read from the service's notifications as they come.
+///
+/// A reader takes the next element only once it has read what it follows, and all readers of a
+/// [`RemoteStore`] share its connection. Notifications left unread would pile up in it, and HTTP/2
+/// answers many small unread frames by closing the connection. So a task owned by the stream
+/// reads them at once, and the stream yields one element for all those since its last.
+///
+/// The stream ends when the task does: when the service ends its notifications, or they fail.
+/// Dropping the stream stops the task.
+struct Changes {
+    changes: BoxStream<'static, ()>,
+    task: JoinHandle<()>,
+}
+
+impl Changes {
+    fn new(mut responses: tonic::Streaming<proto::ChangesResponse>) -> Self {
+        let (changed, change) = watch::channel(());
+        let task = tokio::spawn(async move {
+            while let Some(response) = responses.next().await {
+                if let Err(status) = response {
+                    tracing::warn!("following the store's changes: {status}");
+                    return;
+                }
+                changed.send_replace(());
+            }
+        });
+        // A finished task drops the sender, which ends the stream, also when the task panicked.
+        let changes = stream::unfold(change, |mut change| async move {
+            change.changed().await.ok()?;
+            Some(((), change))
+        });
+        Self {
+            changes: changes.boxed(),
+            task,
+        }
+    }
+}
+
+impl Stream for Changes {
+    type Item = ();
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<()>> {
+        self.changes.poll_next_unpin(cx)
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }

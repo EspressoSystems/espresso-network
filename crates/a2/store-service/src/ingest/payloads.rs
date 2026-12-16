@@ -21,14 +21,56 @@ use tokio::time::sleep;
 use tonic::Streaming;
 
 use super::RECONNECT_DELAY;
-use crate::{LocalStore, with_causes};
+use crate::{LocalStore, payload::StagedBytes, with_causes};
+
+/// A bound on the bytes the store has staged, past which this service takes no payloads.
+pub struct StagingLimit {
+    pub staged: StagedBytes,
+
+    /// The bytes staged at which the service stops taking payloads. One payload taken below it
+    /// may stage more.
+    pub max: u64,
+}
+
+impl StagingLimit {
+    /// The bytes staged below which a service that stopped takes payloads again: a quarter below
+    /// the limit, so that it does not reconnect for each payload while uploads drain the staging
+    /// area as fast as payloads come.
+    fn resume_below(&self) -> u64 {
+        self.max - self.max / 4
+    }
+}
+
+/// How a stream of payloads stopped without failing.
+enum Stopped {
+    /// Consensus ended it.
+    Ended,
+
+    /// The service gave it up, as the staging area is full.
+    Full,
+}
 
 /// Takes payloads from the decide log at `addr` into `store`, reconnecting whenever the connection
 /// fails, until taking them fails for good, which it never does.
-pub async fn run(addr: SocketAddr, store: &LocalStore) -> anyhow::Error {
+///
+/// While `limit` is reached, it holds no stream, so that consensus hands the payloads to the
+/// deployment's other store services, and waits for uploads to make room.
+pub async fn run(
+    addr: SocketAddr,
+    store: &LocalStore,
+    mut limit: Option<StagingLimit>,
+) -> anyhow::Error {
     loop {
-        match take(addr, store).await {
-            Ok(()) => tracing::warn!(%addr, "payload stream ended; reconnecting"),
+        if let Some(limit) = &mut limit {
+            let resume_below = limit.resume_below();
+            limit.staged.below(resume_below).await;
+        }
+        match take(addr, store, limit.as_ref()).await {
+            Ok(Stopped::Ended) => tracing::warn!(%addr, "payload stream ended; reconnecting"),
+            Ok(Stopped::Full) => {
+                tracing::warn!(%addr, "the staging area is full; taking no payloads until uploads make room");
+                continue;
+            },
             Err(err) => {
                 tracing::warn!(
                     %addr,
@@ -41,11 +83,16 @@ pub async fn run(addr: SocketAddr, store: &LocalStore) -> anyhow::Error {
     }
 }
 
-/// Takes payloads until the stream ends or fails.
+/// Takes payloads until the stream ends or fails, or `limit` is reached.
 ///
 /// Each payload comes as a head and then its chunks. A payload taken and not acknowledged goes to
-/// another subscription, or to this one after it reconnects.
-async fn take(addr: SocketAddr, store: &LocalStore) -> anyhow::Result<()> {
+/// another subscription, or to this one after it reconnects; so does the one consensus sends after
+/// an acknowledgement that reaches `limit`, as the stream is then dropped.
+async fn take(
+    addr: SocketAddr,
+    store: &LocalStore,
+    limit: Option<&StagingLimit>,
+) -> anyhow::Result<Stopped> {
     let mut client = DecideLogClient::connect(format!("http://{addr}"))
         .await
         .context("connecting to the decide log")?;
@@ -73,8 +120,11 @@ async fn take(addr: SocketAddr, store: &LocalStore) -> anyhow::Result<()> {
             payload_commitment: head.payload_commitment,
         };
         client.ack_payload(ack).await?;
+        if limit.is_some_and(|limit| limit.staged.now() >= limit.max) {
+            return Ok(Stopped::Full);
+        }
     }
-    Ok(())
+    Ok(Stopped::Ended)
 }
 
 /// The chunks of a payload of `size` bytes, which `offers` gives next, up to its last byte.

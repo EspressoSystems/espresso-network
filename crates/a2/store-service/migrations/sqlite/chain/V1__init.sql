@@ -16,13 +16,18 @@ CREATE TABLE chain_parts (
     data   BLOB NOT NULL,
     PRIMARY KEY (height, part)
 );
+CREATE INDEX chain_parts_part ON chain_parts (part, height);
 CREATE TABLE chain_transactions (
-    hash     BLOB NOT NULL,
-    height   INTEGER NOT NULL,
-    position INTEGER NOT NULL,
+    hash         BLOB NOT NULL,
+    height       INTEGER NOT NULL,
+    position     INTEGER NOT NULL,
+    namespace    INTEGER NOT NULL,
+    in_namespace INTEGER NOT NULL,
+    start_byte   INTEGER NOT NULL,
+    end_byte     INTEGER NOT NULL,
     PRIMARY KEY (hash, height, position)
 );
-CREATE INDEX chain_transactions_height ON chain_transactions (height);
+CREATE INDEX chain_transactions_position ON chain_transactions (height, position);
 CREATE TABLE chain_totals (
     height       INTEGER NOT NULL,
     namespace    INTEGER NOT NULL,

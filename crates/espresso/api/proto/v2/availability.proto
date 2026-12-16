@@ -309,10 +309,13 @@ message Cert2Response {
   Certificate2 certificate = 1;
 }
 
+// A block without its payload, whose raw bytes the API serves at
+// `/v2/availability/payload-data/{payload commitment}`, under the header's payload commitment
 message BlockResponse {
-  HeaderResponse header = 1;
+  reserved 2;
+  reserved "payload";
 
-  Payload payload = 2;
+  HeaderResponse header = 1;
 
   // Hash of the header, which is how a block is identified. TaggedBase64 `BLOCK~`
   string hash = 3;
@@ -321,6 +324,10 @@ message BlockResponse {
   uint64 size = 4;
 
   uint64 num_transactions = 5;
+
+  // BLAKE3 hash of the payload's raw bytes, lowercase hex, to check the bytes fetched. For a full
+  // check, recompute the VID commitment from them.
+  string payload_blake3 = 6;
 }
 
 message GetBlockRequest {
@@ -346,7 +353,11 @@ message BlockRangeResponse {
   repeated BlockResponse blocks = 1;
 }
 
+// A payload without its raw bytes, which the API serves at `/v2/availability/payload-data/{hash}`
 message PayloadResponse {
+  reserved 5;
+  reserved "data";
+
   uint64 height = 1;
 
   // TaggedBase64 `BLOCK~`
@@ -358,7 +369,9 @@ message PayloadResponse {
   // Payload size in bytes
   uint64 size = 4;
 
-  Payload data = 5;
+  // BLAKE3 hash of the payload's raw bytes, lowercase hex, to check the bytes fetched. For a full
+  // check, recompute the VID commitment from them.
+  string blake3 = 6;
 }
 
 message GetPayloadRequest {
@@ -483,11 +496,28 @@ message NsProofPayload {
   // Position of the namespace in the namespace table
   uint64 ns_index = 1;
 
-  // The namespace's bytes, base64 in JSON
+  // The namespace's bytes, base64 in JSON; empty when ns_payload_ref says where they are instead
   bytes ns_payload = 2;
 
   // Merkle proof of those bytes, TaggedBase64 `MERKLE_PROOF~`
   string ns_proof = 3;
+
+  // Where the namespace's bytes are, for a proof of a namespace too large to carry inline, as a
+  // namespace proof or within a transaction proof: the payload route serves them to a request
+  // with a `Range` header
+  NsPayloadRef ns_payload_ref = 4;
+}
+
+// A namespace's bytes as a byte range of its payload
+message NsPayloadRef {
+  // The payload's VID commitment, as `/v2/availability/payload-data/{commitment}` takes it
+  string payload_commitment = 1;
+
+  // The namespace's first byte in the payload
+  uint64 start = 2;
+
+  // The byte after the namespace's last
+  uint64 end = 3;
 }
 
 message AvidmTxProof {
@@ -709,12 +739,12 @@ message NsProof {
   }
 }
 
+// The namespace's transactions are in the proof's namespace bytes, in block order
 message NamespaceProofResponse {
+  reserved 2;
+
   // Absent when the block has no such namespace
   NsProof proof = 1;
-
-  // The namespace's transactions, in block order
-  repeated Transaction transactions = 2;
 }
 
 message GetNamespaceProofRequest {
@@ -916,8 +946,8 @@ service AvailabilityService {
     option (google.api.http) = {get: "/v2/availability/cert2"};
   }
 
-  // Get one block, header and payload together. Exactly one of height, hash or payload_hash selects
-  // it. None or several is a 400
+  // Get one block, its header and what describes its payload, whose bytes the payload route
+  // serves. Exactly one of height, hash or payload_hash selects it. None or several is a 400
   rpc GetBlock(GetBlockRequest) returns (BlockResponse) {
     option (google.api.http) = {get: "/v2/availability/block"};
   }
@@ -936,7 +966,8 @@ service AvailabilityService {
     };
   }
 
-  // Get one payload. Exactly one of height, hash or block_hash selects it. None or several is a 400
+  // Get what describes one payload, whose bytes the payload route serves. Exactly one of height,
+  // hash or block_hash selects it. None or several is a 400
   rpc GetPayload(GetPayloadRequest) returns (PayloadResponse) {
     option (google.api.http) = {get: "/v2/availability/payload"};
   }
@@ -973,7 +1004,8 @@ service AvailabilityService {
   }
 
   // Get one transaction with its inclusion proof. Either height and index together, or hash,
-  // selects it. Anything else is a 400
+  // selects it. Anything else is a 400. A proof of a transaction in a namespace too large to carry
+  // inline may reference the namespace's bytes instead of carrying them
   rpc GetTransactionProof(GetTransactionProofRequest) returns (TransactionWithProofResponse) {
     option (google.api.http) = {get: "/v2/availability/transaction-proof"};
   }
@@ -1025,12 +1057,14 @@ service AvailabilityService {
     option (google.api.http) = {get: "/v2/availability/stream/headers"};
   }
 
-  // Subscribe to blocks from a height onward, as server-sent events
+  // Subscribe to blocks from a height onward, as server-sent events. Each block comes without its
+  // payload, so the stream stays small whatever the blocks hold.
   rpc StreamBlocks(StreamBlocksRequest) returns (stream BlockResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/blocks"};
   }
 
-  // Subscribe to payloads from a height onward, as server-sent events
+  // Subscribe to payloads from a height onward, as server-sent events. Each payload comes without
+  // its bytes, so the stream stays small whatever the blocks hold.
   rpc StreamPayloads(StreamPayloadsRequest) returns (stream PayloadResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/payloads"};
   }
@@ -1041,7 +1075,8 @@ service AvailabilityService {
   }
 
   // Subscribe to transactions from a height onward, optionally of one namespace, as server-sent
-  // events
+  // events. A client that follows a large namespace may rather use StreamNamespaceProofs, whose
+  // proofs reference the namespace's bytes for the payload route to serve
   rpc StreamTransactions(StreamTransactionsRequest) returns (stream TransactionResponse) {
     option (google.api.http) = {get: "/v2/availability/stream/transactions"};
   }

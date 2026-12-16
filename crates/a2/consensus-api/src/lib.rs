@@ -22,6 +22,9 @@ pub use proto::{
 
 /// The version of [`proto::Body`] described by this crate, which a consensus node announces in
 /// [`proto::Start::body_format`].
+///
+/// It also versions the encoded table and membership of [`proto::StakeTable`], so a change to
+/// any of them bumps it.
 pub const BODY_FORMAT: u32 = 1;
 
 /// How many views behind the newest decide an entry is final: consensus decides a missing view

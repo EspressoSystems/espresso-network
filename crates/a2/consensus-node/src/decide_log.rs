@@ -9,24 +9,27 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
+use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use consensus_api::{
     BODY_FORMAT, DecideLogServer, FINALITY_VIEWS,
     proto::{
         AckPayloadRequest, AckRequest, AckResponse, Decided, PayloadChunk, PayloadHead,
-        PayloadOffer, Progress, ServiceRecords, StakeTable, Start, SubscribeRequest,
+        PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, SubscribeRequest,
         SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
         payload_offer::Event as OfferEvent, subscribe_response::Event,
     },
 };
 use consensus_store::Store;
+use espresso_types::v0_3::EventKey;
 use futures::{Stream, StreamExt, stream};
 use hotshot_types::{
     data::{VidCommitment, ViewNumber},
@@ -60,6 +63,29 @@ const BATCH: usize = 64;
 const RECORDS_INTERVAL: Duration = match cfg!(test) {
     true => Duration::from_millis(100),
     false => Duration::from_secs(5),
+};
+
+/// How often a subscription looks again at the stored membership of recent epochs, which
+/// membership stores an epoch after its stake table.
+const MEMBERSHIP_INTERVAL: Duration = match cfg!(test) {
+    true => Duration::from_millis(100),
+    false => Duration::from_secs(5),
+};
+
+/// How often a subscription looks for L1 stake-table events the node holds and did not send yet.
+const EVENTS_INTERVAL: Duration = match cfg!(test) {
+    true => Duration::from_millis(100),
+    false => Duration::from_secs(5),
+};
+
+/// How many L1 stake-table events one message carries at most.
+const EVENTS_PAGE: usize = 1000;
+
+/// How many bytes of encoded L1 stake-table events one message carries at most, besides the
+/// first event, well below the 4 MiB a gRPC client takes by default.
+const EVENTS_BYTES: usize = match cfg!(test) {
+    true => 1 << 14,
+    false => 1 << 20,
 };
 
 /// How long the dispatcher waits before reading the store again after a read failed.
@@ -101,11 +127,20 @@ trait Source: Send + Sync + 'static {
     /// Frees the entries of the heights in `ranges`.
     async fn ack(&self, ranges: Vec<Range<u64>>) -> anyhow::Result<()>;
 
-    /// The encoded stake table of `epoch`, if this node has built it.
-    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<Bytes>>;
+    /// The encoded stake table of `epoch` and what this node stores of the epoch's membership, if
+    /// this node has built the table.
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>>;
 
     /// The encoded service records this node holds for `epoch`.
     async fn service_records(&self, epoch: u64) -> anyhow::Result<Vec<Bytes>>;
+
+    /// The first `limit` L1 stake-table events from `from` on that this node holds, and the L1
+    /// block up to which it holds every event.
+    async fn stake_events(
+        &self,
+        from: EventKey,
+        limit: usize,
+    ) -> anyhow::Result<membership::StakeEvents>;
 }
 
 /// The service over `source` and `payloads`, and its dispatcher.
@@ -148,8 +183,9 @@ impl<S: Source> DecideLog for Service<S> {
 
     async fn subscribe(
         &self,
-        _: Request<SubscribeRequest>,
+        request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let events_until = request.into_inner().events_until;
         let (tx, rx) = mpsc::channel(BATCH);
         // The feed runs as part of the stream, and stops with it when the subscriber goes away.
         let feed = Feed {
@@ -162,8 +198,14 @@ impl<S: Source> DecideLog for Service<S> {
                 queue: self.work.clone(),
             },
             epochs: None,
-            stake_tables: BTreeSet::new(),
+            stake_tables: BTreeMap::new(),
+            membership_checked: Instant::now(),
             records: None,
+            events: Events {
+                next: events_until.map_or((0, 0), |until| (until.saturating_add(1), 0)),
+                until: events_until,
+                checked: None,
+            },
         };
         let feed = stream::once(feed.run()).filter_map(|()| async { None });
         Ok(Response::new(Box::pin(stream::select(
@@ -363,11 +405,29 @@ struct Feed<S> {
     /// The epochs of the first and of the newest entry sent.
     epochs: Option<(u64, u64)>,
 
-    /// The epochs whose stake tables are sent.
-    stake_tables: BTreeSet<u64>,
+    /// The epochs whose stake tables are sent, each with a digest of the membership sent with it.
+    stake_tables: BTreeMap<u64, u64>,
+
+    /// When the membership of recent epochs was last looked at again.
+    membership_checked: Instant,
 
     /// The epoch whose records were last sent, how many, and when they were last looked for.
     records: Option<(u64, usize, Instant)>,
+
+    /// The L1 stake-table events sent.
+    events: Events,
+}
+
+/// The L1 stake-table events a subscription was sent.
+struct Events {
+    /// The first event not sent yet.
+    next: EventKey,
+
+    /// The L1 block up to which the subscriber holds every event, if any.
+    until: Option<u64>,
+
+    /// When the node's events were last looked at.
+    checked: Option<Instant>,
 }
 
 /// The subscription ended, or the source failed and the subscriber was told.
@@ -421,6 +481,7 @@ impl<S: Source> Feed<S> {
             }
             self.send_stake_tables().await?;
             self.send_records().await?;
+            self.send_events().await?;
         }
     }
 
@@ -449,20 +510,34 @@ impl<S: Source> Feed<S> {
 
     /// Sends the stake tables of the epochs from the first entry's to two after the newest
     /// entry's, the furthest one the node can know, as the node builds them.
+    ///
+    /// Membership stores an epoch's stake and validators only once it installs the next epoch, so
+    /// the table of an epoch from the one before the newest on is sent again, looked at at most
+    /// every [`MEMBERSHIP_INTERVAL`], when the membership stored with it has changed.
     async fn send_stake_tables(&mut self) -> Result<(), Stop> {
         let Some((first, newest)) = self.epochs else {
             return Ok(());
         };
+        let recheck = self.membership_checked.elapsed() >= MEMBERSHIP_INTERVAL;
+        if recheck {
+            self.membership_checked = Instant::now();
+        }
         for epoch in first..=newest + 2 {
-            if self.stake_tables.contains(&epoch) {
+            let sent = self.stake_tables.get(&epoch).copied();
+            if sent.is_some() && !(recheck && epoch + 1 >= newest) {
                 continue;
             }
             let Some(table) = self.ok(self.source.stake_table(epoch).await).await? else {
                 continue;
             };
-            self.send(Event::StakeTable(StakeTable { epoch, table }))
-                .await?;
-            self.stake_tables.insert(epoch);
+            let mut hasher = DefaultHasher::new();
+            table.membership.hash(&mut hasher);
+            let digest = hasher.finish();
+            if sent == Some(digest) {
+                continue;
+            }
+            self.send(Event::StakeTable(table)).await?;
+            self.stake_tables.insert(epoch, digest);
         }
         Ok(())
     }
@@ -489,6 +564,76 @@ impl<S: Source> Feed<S> {
                 .await?;
         }
         self.records = Some((epoch, count.max(sent), Instant::now()));
+        Ok(())
+    }
+
+    /// Sends the events the node holds after those sent, in pages of at most [`EVENTS_PAGE`]
+    /// events and [`EVENTS_BYTES`] bytes, looking at most every [`EVENTS_INTERVAL`].
+    ///
+    /// A full page may end within an L1 block whose other events follow, so it claims every
+    /// event only up to the block before its last. L1 block 0 holds no stake-table events, as
+    /// the contract is deployed later, so a full page never ends in it.
+    async fn send_events(&mut self) -> Result<(), Stop> {
+        if self
+            .events
+            .checked
+            .is_some_and(|at| at.elapsed() < EVENTS_INTERVAL)
+        {
+            return Ok(());
+        }
+        loop {
+            let page = self
+                .source
+                .stake_events(self.events.next, EVENTS_PAGE)
+                .await;
+            let mut page = self.ok(page).await?;
+            let Some(held) = page.until else {
+                break;
+            };
+            let mut events = b"[".to_vec();
+            let mut taken = 0;
+            for event in &page.events {
+                let encoded = self
+                    .ok(serde_json::to_vec(event).map_err(Into::into))
+                    .await?;
+                if taken > 0 && events.len() + encoded.len() > EVENTS_BYTES {
+                    break;
+                }
+                if taken > 0 {
+                    events.push(b',');
+                }
+                events.extend(encoded);
+                taken += 1;
+            }
+            events.push(b']');
+            let full = taken == EVENTS_PAGE || taken < page.events.len();
+            page.events.truncate(taken);
+            let until = match (full, page.events.last()) {
+                (true, Some(((block, _), _))) => {
+                    let before = block
+                        .checked_sub(1)
+                        .context("stake-table events at L1 block 0");
+                    held.min(self.ok(before).await?)
+                },
+                _ => held,
+            };
+            if page.events.is_empty() && self.events.until.is_some_and(|sent| sent >= until) {
+                break;
+            }
+            if let Some(((block, index), _)) = page.events.last() {
+                self.events.next = (*block, index + 1);
+            }
+            self.send(Event::StakeEvents(StakeEvents {
+                until,
+                events: events.into(),
+            }))
+            .await?;
+            self.events.until = Some(self.events.until.map_or(until, |sent| sent.max(until)));
+            if !full {
+                break;
+            }
+        }
+        self.events.checked = Some(Instant::now());
         Ok(())
     }
 

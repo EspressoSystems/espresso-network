@@ -10,7 +10,11 @@ use alloy::primitives::Address;
 use bytes::Bytes;
 use committable::{Commitment, Committable};
 use consensus_store::mem::MemStore;
-use espresso_types::{Leaf2, NamespaceId, NodeState, ValidatedState, v0_3::StakeTableEvent};
+use espresso_types::{
+    ChainConfig, FeeAccount, FeeAmount, Leaf2, NamespaceId, NodeState, ValidatedState,
+    v0_3::{RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
+};
 use futures::{StreamExt, TryStreamExt, stream};
 use hotshot_contract_adapter::sol_types::StakeTableV3;
 use hotshot_types::{
@@ -20,14 +24,18 @@ use hotshot_types::{
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
     traits::{block_contents::BlockHeader, signature_key::SchemeId},
 };
-use membership::{EpochMembership, MembershipStore};
+use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    PayloadSource, PayloadStatus, RemoteStore, Store, Totals, proto,
+    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
+    PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow,
+    Store, StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 use tonic::{
     Code,
     transport::{Server, server::TcpIncoming},
@@ -40,6 +48,7 @@ use crate::{
     epochs::EpochStore,
     payload::{Objects, PayloadStore},
     server,
+    state::StateStore,
 };
 
 /// A block saved through the client reads back the same through both.
@@ -56,6 +65,7 @@ async fn a_block_reads_back_as_written() {
         namespaces: vec![(NamespaceId(5), total)],
         total,
         refused: None,
+        ranges: vec![Range { start: 0, end: 9 }],
     };
     let parts = Parts {
         payload_info: Some(PayloadInfo {
@@ -126,8 +136,32 @@ async fn a_block_reads_back_as_written() {
         assert_eq!(store.height_of(&unknown).await.unwrap(), None);
         let before_genesis = Lookup::Before(SystemTime::UNIX_EPOCH);
         assert_eq!(store.height_of(&before_genesis).await.unwrap(), None);
+        let place = TransactionPlace {
+            height,
+            position: 0,
+            location: TransactionLocation {
+                namespace: NamespaceId(5),
+                index_in_namespace: 0,
+                range: 0..9,
+            },
+        };
         let found = store.find_transaction(&index.transactions[0]).await;
-        assert_eq!(found.unwrap(), Some((height, 0)));
+        assert_eq!(found.unwrap(), Some(place.clone()));
+        assert_eq!(
+            store.transaction_at(height, 0).await.unwrap(),
+            Some(place.clone())
+        );
+        assert_eq!(store.transaction_at(height, 1).await.unwrap(), None);
+        let places = store.transaction_places(height, Some(NamespaceId(5)), 0, 10);
+        assert_eq!(places.await.unwrap(), std::slice::from_ref(&place));
+        let places = store.transaction_places(height, Some(NamespaceId(6)), 0, 10);
+        assert_eq!(places.await.unwrap(), []);
+        let counted = HeightTotals {
+            namespaces: vec![(NamespaceId(5), total)],
+            refused: false,
+        };
+        assert_eq!(store.height_totals(height).await.unwrap(), Some(counted));
+        assert_eq!(store.height_totals(height + 1).await.unwrap(), None);
         let unknown = Commitment::from_raw([8; 32]);
         assert_eq!(store.find_transaction(&unknown).await.unwrap(), None);
         let totals = store.totals(height..=height, Some(NamespaceId(5))).await;
@@ -136,6 +170,40 @@ async fn a_block_reads_back_as_written() {
             store.totals(height..=height, None).await.unwrap().totals,
             total
         );
+    }
+}
+
+/// The client reads the items of a range as the store does: those it has, in height order, of at
+/// most `ITEMS_LIMIT` heights from the start of the range.
+#[tokio::test]
+async fn items_of_a_range_read_back_through_the_client() {
+    let (local, remote, _) = serve(memory_store(None)).await;
+    for height in (0..ITEMS_LIMIT + 5).filter(|height| *height != 3) {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        remote.save_block(&item, &Parts::default()).await.unwrap();
+    }
+    for store in [&local as &dyn Store, &remote] {
+        let heights = |start: u64, end: u64| async move {
+            let items = store
+                .items(BlockNumber::new(start)..BlockNumber::new(end))
+                .await
+                .unwrap();
+            items
+                .iter()
+                .map(|item| item.proposal.height())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(heights(1, 6).await, [1, 2, 4, 5]);
+        assert_eq!(
+            heights(0, 1000).await,
+            (0..ITEMS_LIMIT)
+                .filter(|height| *height != 3)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(heights(ITEMS_LIMIT + 5, 1000).await, Vec::<u64>::new());
+        assert_eq!(heights(4, 2).await, Vec::<u64>::new(), "an empty range");
+        assert_eq!(heights(u64::MAX - 1, u64::MAX).await, Vec::<u64>::new());
     }
 }
 
@@ -192,6 +260,66 @@ async fn changes_come_at_once_and_after_writes() {
         .await
         .unwrap();
     timeout(wait, changes.next()).await.unwrap().unwrap();
+}
+
+/// Many writes while nobody reads the change stream come as one element, and leave the stream and
+/// the connection working: HTTP/2 closes a connection with many small unread frames.
+#[tokio::test]
+async fn unread_changes_come_as_one() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let mut changes = remote.changes().await.unwrap();
+    let wait = Duration::from_secs(10);
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+    for height in 0..500 {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        remote.save_block(&item, &Parts::default()).await.unwrap();
+    }
+    sleep(Duration::from_millis(200)).await;
+
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+    let more = timeout(Duration::from_millis(200), changes.next()).await;
+    assert!(
+        more.is_err(),
+        "the unread changes came as more than one element"
+    );
+    let newest = remote.bounds().await.unwrap().newest;
+    assert_eq!(newest, Some(BlockNumber::new(499)));
+    let mut item = genesis().await;
+    *item.proposal.block_header_mut().height_mut() = 500;
+    remote.save_block(&item, &Parts::default()).await.unwrap();
+    timeout(wait, changes.next()).await.unwrap().unwrap();
+}
+
+/// Pruning forgets the state after the heights it forgets, but keeps what the reward balances of
+/// the heights after are rebuilt from.
+#[tokio::test]
+async fn pruning_forgets_the_state_of_pruned_heights() {
+    let store = memory_store(None);
+    let row = StateRow {
+        frontier: None,
+        chain_config: ChainConfig::default(),
+    };
+    let rewards = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    for height in 0..5 {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        store.save_block(&item, &Parts::default()).await.unwrap();
+        let write = (height == 0).then(|| RewardWrite::All(rewards.clone()));
+        store
+            .save_state_row(BlockNumber::new(height), &row, write.as_ref())
+            .await
+            .unwrap();
+    }
+    store.prune(Duration::from_secs(60), 2).await.unwrap();
+    assert_eq!(store.bounds().await.unwrap().floor, BlockNumber::new(3));
+    assert_eq!(store.state_row(BlockNumber::new(2)).await.unwrap(), None);
+    assert_eq!(
+        store.state_row(BlockNumber::new(3)).await.unwrap(),
+        Some(row)
+    );
+    let kept = store.reward_balances(BlockNumber::new(4)).await.unwrap();
+    assert_eq!(kept.map(|kept| kept.balances), Some(rewards));
 }
 
 /// Membership saved through the client reads back the same through both.
@@ -299,8 +427,9 @@ async fn a_store_in_one_sqlite_database_reads_back_as_saved() {
             .await
             .unwrap();
         let epochs = EpochStore::sqlite(pool.clone()).await.unwrap();
-        let membership = MembershipStore::sqlite(pool).await.unwrap();
-        LocalStore::new(payloads, epochs, membership)
+        let membership = MembershipStore::sqlite(pool.clone()).await.unwrap();
+        let states = StateStore::sqlite(pool).await.unwrap();
+        LocalStore::new(payloads, epochs, membership, states)
     };
     let item = genesis().await;
     let commitment = item.proposal.payload_commitment();
@@ -386,6 +515,117 @@ async fn stake_tables_and_records_read_back_as_saved() {
     }
 }
 
+/// A checkpoint saved through a store service replaces the events up to its block, one saved
+/// over another than the expected comes back as moved, and old epochs are forgotten.
+#[tokio::test]
+async fn checkpoints_and_old_epochs_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let exit = |block: u64| {
+        let validator = Address::with_last_byte(block as u8);
+        let exit = StakeTableEvent::Deregister(StakeTableV3::ValidatorExit { validator });
+        ((block, 0), exit)
+    };
+    let events: Vec<_> = (1..=4).map(exit).collect();
+    remote.save_events(4, events.clone()).await.unwrap();
+    let table: Vec<PeerConfig<espresso_types::SeqTypes>> = Vec::new();
+    let mut membership = EpochMembership::default();
+    membership.stake = Some((Default::default(), None, None, SchemeId::Bls));
+    for epoch in [5, 8] {
+        let epoch = EpochNumber::new(epoch);
+        remote.save_stake_table(epoch, &table).await.unwrap();
+        remote
+            .save_membership(epoch, membership.clone())
+            .await
+            .unwrap();
+    }
+
+    let checkpoint = Checkpoint::new(EpochNumber::new(8), 2, Default::default());
+    remote.save_checkpoint(None, &checkpoint).await.unwrap();
+    assert_eq!(remote.checkpoint().await.unwrap(), Some(checkpoint.clone()));
+    let read = remote.events((0, 0), u64::MAX, 10).await.unwrap();
+    assert_eq!(read.events, events[2..].to_vec());
+    let err = remote.save_checkpoint(None, &checkpoint).await.unwrap_err();
+    assert!(err.is::<CheckpointMoved>(), "{err:#}");
+
+    remote
+        .forget_epochs_before(EpochNumber::new(6))
+        .await
+        .unwrap();
+    let (old, kept) = (EpochNumber::new(5), EpochNumber::new(8));
+    assert_eq!(remote.stake_table(old).await.unwrap(), None);
+    assert_eq!(remote.stake_table(kept).await.unwrap(), Some(table));
+    assert_eq!(
+        remote.membership(old).await.unwrap(),
+        EpochMembership::default()
+    );
+    assert_eq!(remote.membership(kept).await.unwrap(), membership);
+}
+
+/// A lease taken through a store service is held by its holder alone until its time runs out.
+#[tokio::test]
+async fn a_lease_is_held_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    let ttl = Duration::from_millis(200);
+    assert!(remote.lease("work", "a", ttl).await.unwrap());
+    assert!(!remote.lease("work", "b", ttl).await.unwrap());
+    assert!(remote.lease("work", "a", ttl).await.unwrap());
+    sleep(ttl * 2).await;
+    assert!(remote.lease("work", "b", ttl).await.unwrap());
+}
+
+/// The state after a height, its reward balances, chain config and the fee balances are kept
+/// and read through a store service.
+#[tokio::test]
+async fn the_state_is_kept_through_the_service() {
+    let (_, remote, _) = serve(memory_store(None)).await;
+    assert_eq!(remote.newest_state_row().await.unwrap(), None);
+    let height = BlockNumber::new(5);
+    let row = StateRow {
+        frontier: None,
+        chain_config: ChainConfig::default(),
+    };
+    let all = vec![(RewardAccountV2::default(), RewardAmount::from(3u64))];
+    let changes = vec![(RewardAccountV2::default(), RewardAmount::from(4u64))];
+    remote
+        .save_state_row(height, &row, Some(&RewardWrite::All(all.clone())))
+        .await
+        .unwrap();
+    let next = BlockNumber::new(6);
+    remote
+        .save_state_row(next, &row, Some(&RewardWrite::Changes(changes.clone())))
+        .await
+        .unwrap();
+    assert_eq!(remote.state_row(height).await.unwrap(), Some(row.clone()));
+    assert_eq!(remote.newest_state_row().await.unwrap(), Some((next, row)));
+    let stored = |balances, changes| Some(StoredRewards { balances, changes });
+    assert_eq!(
+        remote.reward_balances(height).await.unwrap(),
+        stored(all, 0)
+    );
+    assert_eq!(
+        remote.reward_balances(next).await.unwrap(),
+        stored(changes, 1)
+    );
+    let config = ChainConfig::default();
+    assert_eq!(
+        remote.chain_config(config.commit()).await.unwrap(),
+        Some(config)
+    );
+
+    let other = ChainConfig {
+        base_fee: 9u64.into(),
+        ..Default::default()
+    };
+    remote.save_chain_config(&other).await.unwrap();
+    assert_eq!(
+        remote.chain_config(other.commit()).await.unwrap(),
+        Some(other)
+    );
+    let fees = vec![(FeeAccount::default(), FeeAmount::from(4u64))];
+    remote.save_fee_balances(&fees).await.unwrap();
+    assert_eq!(remote.fee_balances().await.unwrap(), Some(fees));
+}
+
 /// What the store does not serve yet is answered as unimplemented.
 #[tokio::test]
 async fn what_is_not_served_is_unimplemented() {
@@ -393,8 +633,8 @@ async fn what_is_not_served_is_unimplemented() {
     let mut client = proto::store_client::StoreClient::connect(url)
         .await
         .unwrap();
-    let request = proto::LeaseRequest::default();
-    let status = client.lease(request).await.unwrap_err();
+    let request = proto::ClearStakeTablesRequest::default();
+    let status = client.clear_stake_tables(request).await.unwrap_err();
     assert_eq!(status.code(), Code::Unimplemented);
 }
 
@@ -428,7 +668,12 @@ pub(crate) fn memory_store(public_url: Option<&str>) -> LocalStore {
     let objects = Objects::new(Arc::new(InMemory::new()), "payloads", public_url).unwrap();
     let payloads = PayloadStore::memory(ChainStore::memory(), objects);
     let membership = MembershipStore::kv(Arc::new(MemStore::new()));
-    LocalStore::new(payloads, EpochStore::memory(), membership)
+    LocalStore::new(
+        payloads,
+        EpochStore::memory(),
+        membership,
+        StateStore::memory(),
+    )
 }
 
 /// A store service over `local`, a client of it, and its URL.

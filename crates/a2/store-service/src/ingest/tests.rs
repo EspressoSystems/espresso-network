@@ -2,7 +2,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -12,13 +15,15 @@ use consensus_api::{
     BODY_FORMAT, DecideLogServer,
     proto::{
         AckPayloadRequest, AckRequest, AckResponse, Body, Decided, PayloadChunk, PayloadHead,
-        PayloadOffer, Progress, ServiceRecords, StakeTable, Start, State, SubscribeRequest,
-        SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog, payload_offer,
-        subscribe_response::Event,
+        PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, State,
+        SubscribeRequest, SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
+        payload_offer, subscribe_response::Event,
     },
 };
 use espresso_types::{
-    ChainConfig, Leaf2, Payload, SeqTypes, v0_3::RewardAmount, v0_4::RewardAccountV2,
+    ChainConfig, Leaf2, Payload, SeqTypes,
+    v0_3::{EventKey, RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
 };
 use futures::{
     StreamExt, TryStreamExt,
@@ -28,11 +33,14 @@ use futures::{
 use hotshot_types::{
     PeerConfig,
     data::{BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, ViewNumber},
-    traits::{BlockPayload, EncodeBytes},
+    traits::{BlockPayload, EncodeBytes, signature_key::SchemeId},
 };
-use store_api::{BlockState, Item, Missing, Order, Part, PayloadSource, Store, wire};
+use store_api::{
+    BlockState, EpochMembership, Item, Missing, Order, Part, PayloadSource, Store, wire,
+};
 use tokio::{
     net::TcpListener,
+    sync::watch,
     time::{sleep, timeout},
 };
 use tonic::{
@@ -45,6 +53,7 @@ use crate::{
     LocalStore,
     chain::conformance::payload_commitment,
     epochs::tests::signed_record,
+    payload::StagedBytes,
     tests::{genesis, memory_store},
 };
 
@@ -142,8 +151,52 @@ async fn takes_and_acknowledges_offered_payloads() {
     eventually(async || log.acked_payloads().len() == 3).await;
 }
 
-/// The state after a block, the stake tables and the service records are stored, leaving out
-/// what does not decode.
+/// A service whose staging area is full gives its payload stream back after the acknowledgement
+/// that filled it, so that consensus hands the next payloads to other services, and takes
+/// payloads again once uploads bring it a quarter below the limit.
+#[tokio::test]
+async fn takes_no_payloads_while_the_staging_area_is_full() {
+    let (log, _entries, offers) = FakeLog::new();
+    let addr = serve(&log).await;
+    let (staged, staged_rx) = watch::channel(0);
+    let limit = payloads::StagingLimit {
+        staged: StagedBytes::from_receiver(staged_rx),
+        max: 10,
+    };
+    let store = memory_store(None);
+    tokio::spawn(async move { payloads::run(addr, &store, Some(limit)).await });
+    eventually(async || log.payload_streams.load(Ordering::SeqCst) == 1).await;
+
+    // The payload the service takes next fills its staging area.
+    staged.send_replace(10);
+    let empty = Payload::empty().1;
+    let encoded = wire::encode(&payload_commitment(8)).unwrap();
+    let head = PayloadHead {
+        view: 2,
+        payload_commitment: encoded.clone(),
+        ns_table: Bytes::copy_from_slice(&empty.encode()),
+        size: 0,
+    };
+    offers
+        .unbounded_send(payload_offer::Event::Head(head))
+        .unwrap();
+    eventually(async || log.acked_payloads() == vec![(2, encoded.clone())]).await;
+    eventually(async || offers.is_closed()).await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(log.payload_streams.load(Ordering::SeqCst), 1);
+
+    // Just below the limit is not room enough.
+    staged.send_replace(9);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(log.payload_streams.load(Ordering::SeqCst), 1);
+
+    // Uploads make room.
+    staged.send_replace(7);
+    eventually(async || log.payload_streams.load(Ordering::SeqCst) == 2).await;
+}
+
+/// The state after a block, the stake tables with the membership they carry, and the service
+/// records are stored, leaving out what does not decode.
 #[tokio::test]
 async fn stores_the_state_stake_tables_and_records() {
     let (log, entries, _offers) = FakeLog::new();
@@ -158,16 +211,21 @@ async fn stores_the_state_stake_tables_and_records() {
     let table: Vec<PeerConfig<SeqTypes>> = Vec::new();
     let epoch = EpochNumber::new(3);
     let record = signed_record(*epoch, 0, 1, "api");
+    let mut membership = EpochMembership::default();
+    membership.stake = Some((Default::default(), None, None, SchemeId::Bls));
+    membership.validators = Some(Default::default());
     let events = [
         start(20, 0),
         entry(&items[0], Some(state)),
         Event::StakeTable(StakeTable {
             epoch: *epoch,
             table: wire::encode(&table).unwrap(),
+            membership: wire::encode(&membership).unwrap(),
         }),
         Event::StakeTable(StakeTable {
             epoch: *epoch + 1,
             table: Bytes::from_static(b"garbage"),
+            membership: Bytes::from_static(b"garbage"),
         }),
         Event::ServiceRecords(ServiceRecords {
             epoch: *epoch,
@@ -181,6 +239,9 @@ async fn stores_the_state_stake_tables_and_records() {
     eventually(async || store.service_records(Some(epoch)).await.unwrap() == records).await;
     assert_eq!(store.stake_table(epoch).await.unwrap(), Some(table));
     assert_eq!(store.stake_table(epoch + 1).await.unwrap(), None);
+    assert_eq!(store.membership(epoch).await.unwrap(), membership);
+    let none = EpochMembership::default();
+    assert_eq!(store.membership(epoch + 1).await.unwrap(), none);
     let state = BlockState {
         frontier: None,
         chain_config: ChainConfig::default(),
@@ -188,6 +249,63 @@ async fn stores_the_state_stake_tables_and_records() {
     };
     let stored = store.state(BlockNumber::new(0)).await.unwrap();
     assert_eq!(stored, Some(state));
+}
+
+/// A subscription names the L1 block up to which the store holds every stake-table event, and
+/// the events sent are stored with their mark.
+#[tokio::test]
+async fn stores_the_stake_events_after_its_mark() {
+    let (log, entries, _offers) = FakeLog::new();
+    let held = vec![stake_event((1, 0))];
+    let store = memory_store(None);
+    store.save_events(2, held.clone()).await.unwrap();
+    let addr = serve(&log).await;
+    let ingesting = store.clone();
+    tokio::spawn(async move { super::run(addr, &ingesting).await });
+    let sent = vec![stake_event((3, 0)), stake_event((3, 1))];
+    let events = [
+        start(20, 0),
+        Event::StakeEvents(StakeEvents {
+            until: 4,
+            events: serde_json::to_vec(&sent).unwrap().into(),
+        }),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    eventually(async || store.events((0, 0), u64::MAX, 10).await.unwrap().until == Some(4)).await;
+    assert_eq!(log.events_until.lock().unwrap()[0], Some(2));
+    let stored = store.events((0, 0), u64::MAX, 10).await.unwrap().events;
+    assert_eq!(stored, [held, sent].concat());
+}
+
+/// Events that do not decode stop ingesting and leave the store's mark, as skipping them would
+/// claim events the store lacks.
+#[tokio::test]
+async fn unreadable_stake_events_stop_ingesting() {
+    let (log, entries, _offers) = FakeLog::new();
+    let events = [
+        start(20, 0),
+        Event::StakeEvents(StakeEvents {
+            until: 4,
+            events: Bytes::from_static(b"garbage"),
+        }),
+    ];
+    for event in events {
+        entries.unbounded_send(event).unwrap();
+    }
+    let store = memory_store(None);
+    let err = stopped(&log, &store).await;
+    assert!(err.is::<BadEntry>(), "{err:#}");
+    let held = store.events((0, 0), u64::MAX, 10).await.unwrap();
+    assert_eq!(held.until, None);
+}
+
+/// An L1 event at `key`.
+fn stake_event(key: EventKey) -> (EventKey, StakeTableEvent) {
+    let validator = alloy::primitives::Address::with_last_byte(key.1 as u8);
+    let exit = hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator };
+    (key, StakeTableEvent::Deregister(exit))
 }
 
 /// A block that differs from the one the store holds at its height stops ingesting, and the
@@ -251,6 +369,10 @@ struct FakeLog {
     offers: Mutex<Option<UnboundedReceiver<payload_offer::Event>>>,
     acked: Mutex<Vec<(u64, u64)>>,
     acked_payloads: Mutex<Vec<(u64, Bytes)>>,
+
+    /// How many payload streams were opened.
+    payload_streams: AtomicUsize,
+    events_until: Mutex<Vec<Option<u64>>>,
 }
 
 impl FakeLog {
@@ -286,8 +408,10 @@ impl DecideLog for FakeLog {
 
     async fn subscribe(
         &self,
-        _: Request<SubscribeRequest>,
+        request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let events_until = request.into_inner().events_until;
+        self.events_until.lock().unwrap().push(events_until);
         let taken = self.entries.lock().unwrap().take();
         let events = match taken {
             Some(events) => events.boxed(),
@@ -308,6 +432,7 @@ impl DecideLog for FakeLog {
         &self,
         _: Request<TakePayloadsRequest>,
     ) -> Result<Response<Self::TakePayloadsStream>, Status> {
+        self.payload_streams.fetch_add(1, Ordering::SeqCst);
         let taken = self.offers.lock().unwrap().take();
         let events = match taken {
             Some(events) => events.boxed(),
@@ -335,7 +460,7 @@ async fn ingesting(log: &Arc<FakeLog>) -> LocalStore {
     let ingesting = store.clone();
     tokio::spawn(async move { super::run(addr, &ingesting).await });
     let taking = store.clone();
-    tokio::spawn(async move { payloads::run(addr, &taking).await });
+    tokio::spawn(async move { payloads::run(addr, &taking, None).await });
     store
 }
 

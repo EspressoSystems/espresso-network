@@ -1,8 +1,9 @@
 //! What the SQL backends of the chain share: how they lay out keys and values in their tables.
 
 use anyhow::Context;
+use espresso_types::NamespaceId;
 use hotshot_types::data::BlockNumber;
-use store_api::Part;
+use store_api::{HeightTotals, Part, Totals, TransactionLocation, TransactionPlace};
 
 /// How many heights one transaction of an advance walks at most.
 pub(crate) const ADVANCE_STEPS: i64 = 10_000;
@@ -52,4 +53,59 @@ pub(crate) fn uint(n: i64) -> anyhow::Result<u64> {
 /// A 64-bit integer this crate wrote from a height.
 pub(crate) fn block(n: i64) -> anyhow::Result<BlockNumber> {
     uint(n).map(BlockNumber::new)
+}
+
+/// The location columns of a `chain_transactions` row: namespace, index in the namespace, first
+/// byte and the byte after the last.
+pub(crate) type LocationColumns = (i64, i64, i64, i64);
+
+/// A `chain_transactions` row as the lookups select it: height, position, and the location
+/// columns.
+pub(crate) type PlaceRow = (i64, i64, i64, i64, i64, i64);
+
+/// The location columns of a transaction at `location`.
+pub(crate) fn location_columns(location: &TransactionLocation) -> anyhow::Result<LocationColumns> {
+    Ok((
+        int(location.namespace.0)?,
+        int(location.index_in_namespace)?,
+        int(location.range.start)?,
+        int(location.range.end)?,
+    ))
+}
+
+/// The place of the transaction of `row`.
+pub(crate) fn place_of(row: PlaceRow) -> anyhow::Result<TransactionPlace> {
+    let (height, position, namespace, index_in_namespace, start, end) = row;
+    Ok(TransactionPlace {
+        height: block(height)?,
+        position: uint(position)?,
+        location: TransactionLocation {
+            namespace: NamespaceId(uint(namespace)?),
+            index_in_namespace: uint(index_in_namespace)?,
+            range: uint(start)?..uint(end)?,
+        },
+    })
+}
+
+/// The totals of one height from its `chain_totals` rows of namespace, transactions, bytes and
+/// whether the payload was refused; `None` without rows.
+pub(crate) fn height_totals_of(
+    rows: impl IntoIterator<Item = (i64, i64, i64, bool)>,
+) -> anyhow::Result<Option<HeightTotals>> {
+    let mut found = None;
+    for (namespace, transactions, bytes, refused) in rows {
+        let height = found.get_or_insert_with(HeightTotals::default);
+        if namespace == ALL_NAMESPACES {
+            height.refused = refused;
+            continue;
+        }
+        let totals = Totals {
+            transactions: uint(transactions)?,
+            bytes: uint(bytes)?,
+        };
+        height
+            .namespaces
+            .push((NamespaceId(uint(namespace)?), totals));
+    }
+    Ok(found)
 }

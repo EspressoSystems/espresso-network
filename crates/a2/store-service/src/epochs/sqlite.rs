@@ -70,6 +70,14 @@ impl Backend for Sqlite {
         Ok(())
     }
 
+    async fn delete_stake_tables_before(&self, epoch: u64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM epoch_stake_tables WHERE epoch < $1")
+            .bind(i64::try_from(epoch).unwrap_or(i64::MAX))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn add_service_records(
         &self,
         epoch: u64,

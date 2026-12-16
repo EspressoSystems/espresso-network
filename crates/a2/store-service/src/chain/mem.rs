@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     ops::{Range, RangeInclusive},
     sync::Mutex,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -11,8 +12,10 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals};
-use tokio::sync::watch;
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TransactionPlace,
+};
+use tokio::{sync::watch, time::Instant};
 
 use super::backend::{Backend, Row, seconds_up};
 
@@ -33,6 +36,9 @@ struct State {
     indexes: BTreeMap<BlockNumber, PayloadIndex>,
 
     floor: BlockNumber,
+
+    /// The holder of each lease, and until when.
+    leases: BTreeMap<String, (String, Instant)>,
 }
 
 impl Default for Mem {
@@ -60,7 +66,9 @@ impl Backend for Mem {
             let mut index = None;
             for (part, data) in &parts {
                 if *part == Part::Index && !state.parts.contains_key(&(height, Part::Index)) {
-                    index = Some(store_api::encoding::decode::<PayloadIndex>(data)?);
+                    let decoded: PayloadIndex = store_api::encoding::decode(data)?;
+                    decoded.locations()?;
+                    index = Some(decoded);
                 }
             }
             let mut changed = false;
@@ -105,6 +113,21 @@ impl Backend for Mem {
         self.changes.subscribe()
     }
 
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.leases.retain(|_, (_, until)| *until > now);
+        let held = state
+            .leases
+            .get(name)
+            .is_none_or(|(current, _)| current == holder);
+        if held {
+            let lease = (holder.to_string(), now + ttl);
+            state.leases.insert(name.to_string(), lease);
+        }
+        Ok(held)
+    }
+
     async fn read(
         &self,
         height: BlockNumber,
@@ -121,6 +144,16 @@ impl Backend for Mem {
         }))
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
+        Ok(self.read_state(|state| {
+            state
+                .rows
+                .range(heights)
+                .map(|(_, row)| row.item.clone())
+                .collect()
+        }))
+    }
+
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         Ok(self.read_state(|state| {
             let mut rows = state.rows.iter();
@@ -131,6 +164,16 @@ impl Backend for Mem {
                 Lookup::Before(time) => {
                     let time = seconds_up(time);
                     rows.rev().find(|(_, row)| row.time < time)
+                },
+                Lookup::Cert2From(from) => {
+                    return state
+                        .parts
+                        .range((from, Part::Cert2)..)
+                        .map(|(&key, _)| key)
+                        .find(|&(height, part)| {
+                            part == Part::Cert2 && state.rows.contains_key(&height)
+                        })
+                        .map(|(height, _)| height);
                 },
             };
             found.map(|(&height, _)| height)
@@ -196,12 +239,70 @@ impl Backend for Mem {
     async fn find_transaction(
         &self,
         hash: Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         Ok(self.read_state(|state| {
             state.indexes.iter().find_map(|(&height, index)| {
                 state.rows.get(&height)?;
-                let position = index.transactions.iter().position(|tx| *tx == hash)?;
-                Some((height, position as u64))
+                let position = index.transactions.iter().position(|tx| *tx == hash)? as u64;
+                Some(TransactionPlace {
+                    height,
+                    position,
+                    location: index.location(position)?,
+                })
+            })
+        }))
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            state.rows.get(&height)?;
+            let index = state.indexes.get(&height)?;
+            Some(TransactionPlace {
+                height,
+                position,
+                location: index.location(position)?,
+            })
+        }))
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            let (Some(_), Some(index)) = (state.rows.get(&height), state.indexes.get(&height))
+            else {
+                return Vec::new();
+            };
+            (from..index.transactions.len() as u64)
+                .filter_map(|position| {
+                    let location = index.location(position)?;
+                    let wanted = namespace.is_none_or(|ns| location.namespace == ns);
+                    wanted.then_some(TransactionPlace {
+                        height,
+                        position,
+                        location,
+                    })
+                })
+                .take(limit)
+                .collect()
+        }))
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        Ok(self.read_state(|state| {
+            state.rows.get(&height)?;
+            let index = state.indexes.get(&height)?;
+            Some(HeightTotals {
+                namespaces: index.namespaces.clone(),
+                refused: index.refused.is_some(),
             })
         }))
     }

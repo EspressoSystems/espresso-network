@@ -8,7 +8,10 @@
 //! For items and for each part, the store keeps a height below which nothing is missing, so that a
 //! search for what is missing starts there. The search advances it first.
 
-use std::ops::{Range, RangeInclusive};
+use std::{
+    ops::{Range, RangeInclusive},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,22 +19,37 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{QueryBuilder, Row as _, Sqlite as Lite, SqlitePool, Transaction};
-use store_api::{Bounds, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals,
+    TransactionPlace,
+};
 use tokio::sync::watch;
 
 use super::{
     backend::{Backend, Row, seconds_up},
-    sql::{ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, block, clamped, id, int, uint},
+    sql::{
+        ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, block, clamped,
+        height_totals_of, id, int, location_columns, place_of, uint,
+    },
 };
 
 /// The table in which refinery records the migrations applied.
 const MIGRATIONS_TABLE: &str = "chain_migrations";
 
 /// The migrations of the tables, in order.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "V1__init",
-    include_str!("../../migrations/sqlite/chain/V1__init.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "V1__init",
+        include_str!("../../migrations/sqlite/chain/V1__init.sql"),
+    ),
+    (
+        "V2__leases",
+        include_str!("../../migrations/sqlite/chain/V2__leases.sql"),
+    ),
+];
+
+/// The current time in milliseconds since the Unix epoch, in SQL.
+const NOW_MS: &str = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
 
 /// How many rows one statement inserts.
 ///
@@ -233,6 +251,29 @@ impl Backend for Sqlite {
         self.changes.subscribe()
     }
 
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        // Leases whose time ran out long ago go, so that leases on passing work do not pile up.
+        let mut tx = locked(&self.pool).await?;
+        sqlx::query(&format!(
+            "DELETE FROM chain_leases WHERE expires < {NOW_MS} - 3600000"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        let held: Option<String> = sqlx::query_scalar(&format!(
+            "INSERT INTO chain_leases (name, holder, expires) VALUES ($1, $2, {NOW_MS} + $3)
+             ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires = excluded.expires
+              WHERE chain_leases.holder = excluded.holder OR chain_leases.expires < {NOW_MS}
+             RETURNING holder"
+        ))
+        .bind(name)
+        .bind(holder)
+        .bind(clamped(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held.is_some())
+    }
+
     async fn read(
         &self,
         height: BlockNumber,
@@ -276,6 +317,19 @@ impl Backend for Sqlite {
         Ok(Some((item.into(), found)))
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
+        let items: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT item FROM chain_items
+              WHERE height >= max($1, (SELECT height FROM chain_floor)) AND height < $2
+              ORDER BY height",
+        )
+        .bind(clamped(*heights.start))
+        .bind(clamped(*heights.end))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(items.into_iter().map(Bytes::from).collect())
+    }
+
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         let (sql, value): (_, [u8; 32]) = match *lookup {
             Lookup::BlockHash(commit) => (
@@ -303,6 +357,19 @@ impl Backend for Sqlite {
                 )
                 .bind(clamped(seconds_up(time)))
                 .fetch_one(&self.pool)
+                .await?;
+                return height.map(block).transpose();
+            },
+            Lookup::Cert2From(from) => {
+                let height: Option<i64> = sqlx::query_scalar(
+                    "SELECT p.height FROM chain_parts p
+                       JOIN chain_items i ON i.height = p.height
+                      WHERE p.part = $1 AND p.height >= max($2, (SELECT height FROM chain_floor))
+                      ORDER BY p.height LIMIT 1",
+                )
+                .bind(id(Part::Cert2))
+                .bind(clamped(*from))
+                .fetch_optional(&self.pool)
                 .await?;
                 return height.map(block).transpose();
             },
@@ -376,19 +443,85 @@ impl Backend for Sqlite {
     async fn find_transaction(
         &self,
         hash: Commitment<EspressoTransaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
-        let position: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT t.height, t.position FROM chain_transactions t
-             JOIN chain_items i ON i.height = t.height
-             WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
-             ORDER BY t.height, t.position LIMIT 1",
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.height, t.position LIMIT 1",
         )
         .bind(AsRef::<[u8]>::as_ref(&hash))
         .fetch_optional(&self.pool)
         .await?;
-        position
-            .map(|(height, position)| Ok((block(height)?, uint(position)?)))
-            .transpose()
+        row.map(place_of).transpose()
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        let row: Option<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position = $2
+                AND t.height >= (SELECT height FROM chain_floor)
+              LIMIT 1",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(position))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(place_of).transpose()
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        // Every stored namespace fits a 64-bit integer, so none is stored under one that does not.
+        let namespace = match namespace {
+            None => None,
+            Some(namespace) => match i64::try_from(namespace.0) {
+                Ok(namespace) => Some(namespace),
+                Err(_) => return Ok(Vec::new()),
+            },
+        };
+        let rows: Vec<PlaceRow> = sqlx::query_as(
+            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.position >= $2
+                AND ($3 IS NULL OR t.namespace = $3)
+                AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.position LIMIT $4",
+        )
+        .bind(clamped(*height))
+        .bind(clamped(from))
+        .bind(namespace)
+        .bind(clamped(limit as u64))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(place_of).collect()
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        let rows: Vec<(i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT t.namespace, t.transactions, t.bytes, t.refused
+               FROM chain_totals t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.height = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.namespace",
+        )
+        .bind(clamped(*height))
+        .fetch_all(&self.pool)
+        .await?;
+        height_totals_of(rows)
     }
 
     async fn totals(
@@ -440,17 +573,33 @@ async fn put_index(
     height: i64,
     index: &PayloadIndex,
 ) -> anyhow::Result<()> {
+    let locations = index.locations()?;
     let transactions = index
         .transactions
         .iter()
+        .zip(&locations)
         .enumerate()
-        .map(|(position, hash)| Ok((AsRef::<[u8]>::as_ref(hash), int(position as u64)?)))
+        .map(|(position, (hash, location))| {
+            Ok((
+                AsRef::<[u8]>::as_ref(hash),
+                int(position as u64)?,
+                location_columns(location)?,
+            ))
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     for chunk in transactions.chunks(ROWS_PER_INSERT) {
-        let mut insert =
-            QueryBuilder::<Lite>::new("INSERT INTO chain_transactions (hash, height, position) ");
-        insert.push_values(chunk, |mut row, (hash, position)| {
-            row.push_bind(*hash).push_bind(height).push_bind(*position);
+        let mut insert = QueryBuilder::<Lite>::new(
+            "INSERT INTO chain_transactions
+               (hash, height, position, namespace, in_namespace, start_byte, end_byte) ",
+        );
+        insert.push_values(chunk, |mut row, (hash, position, columns)| {
+            row.push_bind(*hash)
+                .push_bind(height)
+                .push_bind(*position)
+                .push_bind(columns.0)
+                .push_bind(columns.1)
+                .push_bind(columns.2)
+                .push_bind(columns.3);
         });
         insert.push(" ON CONFLICT DO NOTHING");
         insert.build().execute(&mut **tx).await?;
@@ -554,8 +703,17 @@ mod tests {
             raw[..8].copy_from_slice(&(n as u64).to_le_bytes());
             Commitment::from_raw(raw)
         };
+        let bytes = count as u64;
         let index = PayloadIndex {
             transactions: (0..count).map(hash).collect(),
+            namespaces: vec![(
+                NamespaceId(1),
+                Totals {
+                    transactions: bytes,
+                    bytes,
+                },
+            )],
+            ranges: (0..bytes).map(|start| start..start + 1).collect(),
             ..Default::default()
         };
         let encoded = store_api::encoding::encode(&index).unwrap();
@@ -567,6 +725,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored, count as i64);
         let last = backend.find_transaction(hash(count - 1)).await.unwrap();
-        assert_eq!(last, Some((h(0), count as u64 - 1)));
+        let last = last.map(|place| (place.height, place.position));
+        assert_eq!(last, Some((h(0), bytes - 1)));
     }
 }

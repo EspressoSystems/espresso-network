@@ -35,6 +35,7 @@ membership            = { workspace = true }
 moka                  = { workspace = true }
 process-metrics       = { workspace = true }
 serde                 = { workspace = true }
+serde_json            = { workspace = true }
 thiserror             = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tonic                 = { workspace = true }
@@ -50,8 +51,6 @@ consensus-store       = { workspace = true, features = ["testing"] }
 espresso-types        = { workspace = true, features = ["testing"] }
 hotshot-example-types = { workspace = true }
 reqwest               = { workspace = true }
-serde_json            = { workspace = true }
-tempfile              = { workspace = true }
 test-utils            = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 vid                   = { workspace = true, features = ["testing"] }

@@ -9,6 +9,12 @@ use crate::store::Part;
 /// The key of how far the events go in `membership_meta`.
 pub(crate) const EVENTS_UNTIL: &str = "events_until";
 
+/// The key of the checkpoint's epoch in `membership_meta`.
+pub(crate) const CHECKPOINT_EPOCH: &str = "checkpoint_epoch";
+
+/// The key of the checkpoint in `membership_meta`.
+pub(crate) const CHECKPOINT: &str = "checkpoint";
+
 /// The number that stands for `part` in `membership_epochs`. Stored: never change one.
 pub(crate) fn code(part: Part) -> i16 {
     match part {

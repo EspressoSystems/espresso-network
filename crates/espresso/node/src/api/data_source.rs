@@ -277,6 +277,15 @@ pub(crate) trait CatchupDataSource: Sync {
         commitment: Commitment<ChainConfig>,
     ) -> impl Send + Future<Output = anyhow::Result<ChainConfig>>;
 
+    /// Get the view of the leaf decided at `height`.
+    ///
+    /// The v2 catchup routes name state by height alone, and this resolves the view the
+    /// height-and-view lookups above take with it.
+    fn get_decided_view(
+        &self,
+        height: u64,
+    ) -> impl Send + Future<Output = anyhow::Result<ViewNumber>>;
+
     fn get_leaf_chain(
         &self,
         _height: u64,

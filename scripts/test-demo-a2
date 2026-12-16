@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Runs the a2 demo of process-compose-a2.yaml without its UI until node 4's deployment, which
+# starts late with an empty store, serves what node 0's does; then stops it.
+set -euo pipefail
+
+cd "$(dirname "$(readlink -fm "$0")")/.."
+
+scripts/demo-native -f process-compose-a2.yaml --tui=false > logs/a2-demo.log 2>&1 &
+demo=$!
+trap 'kill -TERM "$demo" 2>/dev/null; wait "$demo" 2>/dev/null || true' EXIT
+
+epoch_height=$(sed -n 's/^epoch_height = //p' data/genesis/demo-a2.toml)
+scripts/check-a2-demo wait-for-height http://localhost:25204 1
+scripts/check-a2-demo check http://localhost:25200 http://localhost:25204 "$epoch_height"

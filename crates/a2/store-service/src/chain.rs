@@ -34,8 +34,8 @@ use hotshot_types::{
 };
 use serde::de::DeserializeOwned;
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex, PayloadInfo,
-    RangeTotals, Record,
+    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
+    PayloadIndex, PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -139,6 +139,21 @@ impl ChainStore {
         }
     }
 
+    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    ///
+    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
+    /// `heights` are read.
+    pub async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = heights
+            .end
+            .min(BlockNumber::new(heights.start.saturating_add(ITEMS_LIMIT)));
+        let items = self.backend.items(heights.start..end).await?;
+        items.iter().map(|item| decode(item)).collect()
+    }
+
     /// The VID common data of `height`.
     pub async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
         self.decoded_part(height, Part::VidCommon).await
@@ -214,15 +229,48 @@ impl ChainStore {
 
     /// Looks up a transaction by its hash.
     ///
-    /// Returns the height of the block that holds the transaction, and the transaction's position
-    /// in that block: its index in block order, starting at 0. If several blocks hold the same
-    /// transaction, it returns the earliest. Only heights with both an item and a payload index are
-    /// searched.
+    /// If several blocks hold the same transaction, it returns the earliest. Only heights with both
+    /// an item and a payload index are searched.
     pub async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         self.backend.find_transaction(*hash).await
+    }
+
+    /// Where the transaction at `position` of `height` is, in block order from 0.
+    ///
+    /// `None` if the height has no item or payload index, or fewer transactions.
+    pub async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        self.backend.transaction_at(height, position).await
+    }
+
+    /// The places of the transactions of `height` from position `from` on, in block order, those
+    /// of `namespace` only if given; at most `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Empty if the height has no item or payload index.
+    pub async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let limit = limit.min(TRANSACTION_PLACES_LIMIT);
+        self.backend
+            .transaction_places(height, namespace, from, limit)
+            .await
+    }
+
+    /// The transactions and payload bytes of each namespace of `height`.
+    ///
+    /// `None` if the height has no item or payload index.
+    pub async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        self.backend.height_totals(height).await
     }
 
     /// The transactions and payload bytes of the heights in `heights`.
@@ -295,6 +343,12 @@ impl ChainStore {
         self.backend.changes()
     }
 
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now; see [`Store::lease`](store_api::Store::lease).
+    pub async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        self.backend.lease(name, holder, ttl).await
+    }
+
     async fn decoded_part<T: DeserializeOwned>(
         &self,
         height: BlockNumber,
@@ -346,6 +400,8 @@ fn encoded(parts: &Parts) -> anyhow::Result<Vec<(Part, Bytes)>> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use espresso_types::{Leaf2, NodeState, ValidatedState};
     use hotshot_types::simple_certificate::QuorumCertificate2;
     use store_api::{PayloadIndex, PayloadInfo, Totals};
@@ -420,6 +476,7 @@ mod tests {
             namespaces: vec![(NamespaceId(5), total)],
             total,
             refused: None,
+            ranges: vec![Range { start: 0, end: 9 }],
         };
         let parts = Parts {
             payload_info: Some(info),
@@ -440,13 +497,9 @@ mod tests {
             }
         );
         assert_eq!(store.record(height + 1).await.unwrap(), None);
-        assert_eq!(
-            store
-                .find_transaction(&index.transactions[0])
-                .await
-                .unwrap(),
-            Some((height, 0))
-        );
+        let found = store.find_transaction(&index.transactions[0]).await;
+        let found = found.unwrap().unwrap();
+        assert_eq!((found.height, found.position), (height, 0));
         let totals = store.totals(height..=height, Some(NamespaceId(5)));
         assert_eq!(totals.await.unwrap().totals, total);
     }

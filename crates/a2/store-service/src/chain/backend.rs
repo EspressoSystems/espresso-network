@@ -4,7 +4,7 @@
 
 use std::{
     ops::{Range, RangeInclusive},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -12,7 +12,9 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
-use store_api::{Bounds, Lookup, Missing, Order, Part, RangeTotals};
+use store_api::{
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, RangeTotals, TransactionPlace,
+};
 use tokio::sync::watch;
 
 /// Where a [`ChainStore`](super::ChainStore) keeps its data.
@@ -38,6 +40,13 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// Writes by any writer count.
     fn changes(&self) -> watch::Receiver<u64>;
 
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now.
+    ///
+    /// It does unless another holder holds the lease and its time has not run out. Leases are
+    /// not part of the chain, so taking one announces no change.
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
+
     /// The item of `height` and those of `parts` it has, read together.
     ///
     /// The item is the encoded [`Item`](crate::Item), whose proposal has no payload. The parts come
@@ -49,6 +58,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
         height: BlockNumber,
         parts: &[Part],
     ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>>;
+
+    /// The encoded items of the heights in `heights` that have one, in height order.
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>>;
 
     /// The height that `lookup` finds.
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>>;
@@ -67,14 +79,31 @@ pub(crate) trait Backend: Send + Sync + 'static {
 
     /// Looks up a transaction by its hash.
     ///
-    /// Returns the height of the block that holds the transaction, and the transaction's position
-    /// in that block: its index in block order, starting at 0. If several blocks hold the same
-    /// transaction, it returns the earliest. Only heights with an item and a [`Part::Index`] are
-    /// searched.
+    /// If several blocks hold the same transaction, it returns the earliest. Only heights with an
+    /// item and a [`Part::Index`] are searched.
     async fn find_transaction(
         &self,
         hash: Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>>;
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// See [`ChainStore::transaction_at`](super::ChainStore::transaction_at).
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// See [`ChainStore::transaction_places`](super::ChainStore::transaction_places).
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// See [`ChainStore::height_totals`](super::ChainStore::height_totals).
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>>;
 
     /// The transactions and payload bytes of the heights in `heights`.
     ///

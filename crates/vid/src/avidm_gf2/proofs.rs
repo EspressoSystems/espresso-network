@@ -80,16 +80,29 @@ impl NsAvidmGf2Scheme {
                 "Namespace payload length is inconsistent with the namespace length"
             )));
         }
-        let mt = MerkleTree::from_elems(None, common.ns_commits.iter().map(|c| c.commit))?;
         Ok(NsProof {
             ns_index,
             ns_payload,
-            ns_proof: mt
-                .lookup(ns_index as u64)
-                .expect_ok()
-                .expect("MT lookup shouldn't fail")
-                .1,
+            ns_proof: Self::namespace_merkle_proof(common, ns_index)?,
         })
+    }
+
+    /// The Merkle proof of the namespace at `ns_index` against the namespaced VID commitment.
+    ///
+    /// It needs no payload bytes, for a prover that sends the namespace's bytes apart from it.
+    pub fn namespace_merkle_proof(
+        common: &NsAvidmGf2Common,
+        ns_index: usize,
+    ) -> VidResult<MerkleProof> {
+        if ns_index >= common.ns_commits.len() {
+            return Err(VidError::IndexOutOfBound);
+        }
+        let mt = MerkleTree::from_elems(None, common.ns_commits.iter().map(|c| c.commit))?;
+        Ok(mt
+            .lookup(ns_index as u64)
+            .expect_ok()
+            .expect("MT lookup shouldn't fail")
+            .1)
     }
 
     /// Verify a namespace proof against a namespaced VID commitment.

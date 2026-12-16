@@ -188,4 +188,4 @@ impl StateSigner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

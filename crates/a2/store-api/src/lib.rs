@@ -12,22 +12,24 @@
 //! a payload arrives before its block is decided.
 //!
 //! The store services also keep what consensus sends besides the chain: the stake table of each
-//! epoch and the service records the validators signed.
+//! epoch and the service records the validators signed. And they keep the [`state`] after each
+//! height, which an API service makes from what consensus sent with each block.
 //!
 //! The proto in `proto/espresso/store/v1/` also declares what the store does not serve yet:
-//! leases and clearing the stake tables. Those come with their callers, and a store service
-//! answers them as unimplemented until then.
+//! clearing the stake tables. That comes with its callers, and a store service answers it as
+//! unimplemented until then.
 
 use std::{
     fmt,
     ops::{Range, RangeInclusive},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -38,20 +40,28 @@ use hotshot_types::{
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
-pub use membership::{EpochMembership, StakeEvents};
+pub use membership::{Checkpoint, CheckpointMoved, EpochMembership, StakeEvents};
 
 pub use crate::{
     chain::{
-        BlockState, BlocksFrontier, Bounds, IndexRefusal, Item, Lookup, Missing, Order, Part,
-        Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals, Record,
-        Totals,
+        BlockState, BlocksFrontier, Bounds, HeightTotals, IndexRefusal, Item, Lookup, Missing,
+        Order, Part, Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals,
+        Record, Totals, TransactionLocation, TransactionPlace,
     },
     remote::RemoteStore,
+    state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
 };
+
+/// The most transaction places one [`Store::transaction_places`] answer holds.
+pub const TRANSACTION_PLACES_LIMIT: usize = 10_000;
+
+/// The most heights one [`Store::items`] call reads.
+pub const ITEMS_LIMIT: u64 = 32;
 
 mod chain;
 pub mod encoding;
 mod remote;
+pub mod state;
 pub mod wire;
 
 /// Code generated from the proto definition.
@@ -78,6 +88,12 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
 
     /// The item of `height`, whose proposal has no payload.
     async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>>;
+
+    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    ///
+    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
+    /// `heights` are read; the rest of a longer range is not.
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>>;
 
     /// The VID common data of `height`.
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>>;
@@ -121,15 +137,38 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         order: Order,
     ) -> anyhow::Result<Vec<Range<BlockNumber>>>;
 
-    /// The height of the block with the transaction `hash`, and its position there.
+    /// Where the transaction `hash` is.
     ///
-    /// The position is the transaction's index in block order, starting at 0. If several blocks
-    /// hold the same transaction, this is the earliest. Only heights with both an item and a
-    /// payload index are searched.
+    /// If several blocks hold the same transaction, this is the earliest. Only heights with both
+    /// an item and a payload index are searched.
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>>;
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// Where the transaction at `position` of `height` is, in block order from 0; `None` if the
+    /// height has no item or payload index, or fewer transactions.
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>>;
+
+    /// The places of the transactions of `height` from position `from` on, in block order, those
+    /// of `namespace` only if given; at most `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Empty if the height has no item or payload index.
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// The transactions and payload bytes of each namespace of `height`; `None` if the height has
+    /// no item or payload index.
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>>;
 
     /// The transactions and payload bytes of the heights in `heights`.
     ///
@@ -172,6 +211,9 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// store holds every event. The next page starts after the last event returned.
     async fn events(&self, from: EventKey, to: u64, limit: usize) -> anyhow::Result<StakeEvents>;
 
+    /// The checkpoint the store holds in place of the events up to its L1 block, if any.
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>>;
+
     /// The progress of the DRB computation of `epoch`.
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>>;
 
@@ -202,6 +244,42 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         &self,
         epoch: Option<EpochNumber>,
     ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>>;
+
+    /// The [`StateRow`] of the state after `height`, if the store keeps it.
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>>;
+
+    /// The [`StateRow`] of the newest height the store keeps one of, with the height.
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>>;
+
+    /// The reward balances after `height`, unless the store keeps no copy of every balance at or
+    /// before it.
+    async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>>;
+
+    /// The chain config whose commitment is `commitment`, from the kept rows or saved apart.
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>>;
+
+    /// The fee balances of the state.
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>>;
+
+    /// Stores `row`, the state after `height`, its chain config and `rewards`, if the height
+    /// changed the reward balances. In one commit.
+    ///
+    /// What is already stored for the height is kept.
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardWrite>,
+    ) -> anyhow::Result<()>;
+
+    /// Stores `config` apart from the rows, so that it is found by its commitment for good.
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()>;
+
+    /// Stores the fee balances of the state, replacing those stored.
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()>;
 
     /// Stores `item` with `parts`.
     ///
@@ -257,4 +335,34 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     ///
     /// It is an error if it is older than the progress stored.
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()>;
+
+    /// Stores the stake table of `epoch`, replacing one stored.
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()>;
+
+    /// Replaces the checkpoint of epoch `expected`, or none, with `checkpoint`, and deletes the
+    /// events up to its L1 block, in one commit.
+    ///
+    /// Fails with [`CheckpointMoved`] and changes nothing if the store holds another checkpoint,
+    /// as when another writer moved it first.
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()>;
+
+    /// Forgets the stake tables, and what the store keeps of the membership, of the epochs before
+    /// `epoch`.
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()>;
+
+    /// Takes or renews the lease `name` for `holder` for `ttl`, and says whether `holder` holds
+    /// it now.
+    ///
+    /// Leases tell the processes sharing the store which of them does a piece of work. A holder
+    /// holds the lease unless another holder holds it and its time has not run out; the store
+    /// measures the time by its own clock. Taking a lease changes nothing readers see.
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
 }

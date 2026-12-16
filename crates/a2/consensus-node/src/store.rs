@@ -29,6 +29,7 @@ use hotshot_types::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot, watch};
+use url::Url;
 
 /// The first byte of every stored value: the version of its encoding.
 pub const FORMAT: u8 = 1;
@@ -328,6 +329,24 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
             .collect()
     }
 
+    /// The URLs the stored records of the API services name, each once.
+    ///
+    /// The records of every epoch the store keeps count, so that a validator that sends its
+    /// record for a later epoch early cannot be the only service named. The records were checked
+    /// against the stake table of their epoch when received.
+    pub fn api_service_urls(&self) -> anyhow::Result<Vec<Url>> {
+        let snap = self.store.snapshot()?;
+        let mut urls = Vec::new();
+        for value in values(&snap, &SERVICE_RECORDS, &KeyRange::all())? {
+            let signed = SignedServiceRecord::<T>::decode(unformatted(value.as_ref())?)?;
+            let url = ServiceRecord::decode(&signed.record)?.api_url;
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        Ok(urls)
+    }
+
     /// Changes after each batch that adds decide log entries.
     pub fn decide_log_changes(&self) -> watch::Receiver<u64> {
         self.shared.decide_log.subscribe()
@@ -527,6 +546,15 @@ pub(crate) fn decide_state_cert<T: NodeType>(
     batch.put(&STATE_CERTS, key::u64(*cert.epoch).to_vec(), encode(cert)?);
     batch.delete(&PENDING_STATE_CERTS, key::u64(*view).to_vec());
     Ok(())
+}
+
+/// Deletes the certificates of the epochs before `epoch`, since a restart resumes with the latest
+/// only.
+pub(crate) fn forget_state_certs_before(batch: &mut Batch, epoch: EpochNumber) {
+    batch.delete_range(
+        &STATE_CERTS,
+        KeyRange::before(Bytes::copy_from_slice(&key::u64(*epoch))),
+    );
 }
 
 /// The state certificate of the epoch root proposed in `view`, as `snap` holds it pending.

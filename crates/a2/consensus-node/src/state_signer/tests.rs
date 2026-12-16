@@ -26,6 +26,12 @@ fn state_key(i: u64) -> StateKeyPair {
 
 /// A membership on a fixed committee for the first two epochs, which reads nothing from L1.
 fn membership() -> EpochMembershipCoordinator<SeqTypes> {
+    membership_in(MembershipStore::kv(Arc::new(MemStore::new())))
+}
+
+/// A membership on a fixed committee for the first two epochs, kept in `store`, which reads
+/// nothing from L1.
+pub(crate) fn membership_in(store: MembershipStore) -> EpochMembershipCoordinator<SeqTypes> {
     let committee: Vec<_> = (0..SIGNERS)
         .map(|i| PeerConfig {
             stake_table_entry: PubKey::generated_from_seed_indexed([0; 32], i)
@@ -35,7 +41,6 @@ fn membership() -> EpochMembershipCoordinator<SeqTypes> {
             connect_info: None,
         })
         .collect();
-    let store = MembershipStore::kv(Arc::new(MemStore::new()));
     let l1 = L1ClientOptions::default()
         .connect(vec!["http://127.0.0.1:1".parse().unwrap()])
         .unwrap();

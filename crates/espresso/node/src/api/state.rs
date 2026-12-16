@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use chrono::SecondsFormat;
 use disco_types::{error::Error as _, status::StatusCode};
 use espresso_api::{
+    NsPlace,
     error::{AvailabilityError, SubmitError, to_status},
     proto,
     v1::{
@@ -64,6 +65,7 @@ use jf_merkle_tree_compat::{MerkleTreeScheme, prelude::MerkleProof as JfMerklePr
 use prometheus::Encoder as _;
 use serde_json;
 use tagged_base64::TaggedBase64;
+use versions::NEW_PROTOCOL_VERSION;
 
 use super::{
     RewardMerkleTreeDataSource, RewardMerkleTreeV2Data as InternalRewardTreeData,
@@ -435,26 +437,18 @@ where
     }
 }
 
-#[async_trait]
-impl<D> v1::AvailabilityApi for NodeApiStateImpl<D>
+impl<D> NodeApiStateImpl<D>
 where
     D: Deref + Clone + Send + Sync + 'static,
-    // No `RewardMerkleTreeDataSource` bound here: unlike `v1::RewardApi`, none of these methods
-    // touch the reward merkle tree, so filesystem storage (which doesn't implement it) can serve
-    // this module too.
-    D::Target: hotshot_query_service::availability::AvailabilityDataSource<SeqTypes>
-        + hotshot_query_service::node::NodeDataSource<SeqTypes>
-        + RequestResponseDataSource<SeqTypes>
-        + StateCertDataSource
-        + StateCertFetchingDataSource<SeqTypes>
-        + Send
-        + Sync,
+    D::Target: hotshot_query_service::availability::AvailabilityDataSource<SeqTypes> + Send + Sync,
 {
-    async fn get_namespace_proof(
+    /// The proof of `namespace` in the block `block_id` names, with where the namespace's bytes
+    /// are in the payload.
+    async fn namespace_proof_at(
         &self,
         block_id: v1::availability::BlockId,
         namespace: u32,
-    ) -> anyhow::Result<espresso_types::NamespaceProofQueryData> {
+    ) -> anyhow::Result<(NamespaceProofQueryData, Option<NsPlace>)> {
         let ns_id = NamespaceId::from(namespace);
 
         // Convert v1 BlockId to hotshot BlockId
@@ -493,38 +487,17 @@ where
             ))
         })?;
 
-        // Namespace absent from the block: an empty result, not an error.
-        let ns_table = block.payload().ns_table();
-        let Some(ns_index) = ns_table.find_ns_id(&ns_id) else {
-            return Ok(espresso_types::NamespaceProofQueryData {
-                transactions: vec![],
-                proof: None,
-            });
-        };
-
-        // Generate namespace proof
-        let Some(proof) = NsProof::new(block.payload(), &ns_index, vid_common.common()) else {
-            // Failed to generate proof - namespace exists but proof generation failed
-            return Ok(espresso_types::NamespaceProofQueryData {
-                transactions: vec![],
-                proof: None,
-            });
-        };
-
-        let transactions = proof.export_all_txs(&ns_id);
-
-        Ok(espresso_types::NamespaceProofQueryData {
-            transactions,
-            proof: Some(proof),
-        })
+        Ok(namespace_proof_in(&block, vid_common.common(), ns_id))
     }
 
-    async fn get_namespace_proof_range(
+    /// The proofs of `namespace` in the blocks from `from` until `until`, each with where the
+    /// namespace's bytes are in the payload.
+    async fn namespace_proofs_in(
         &self,
         from: u64,
         until: u64,
         namespace: u32,
-    ) -> anyhow::Result<Vec<espresso_types::NamespaceProofQueryData>> {
+    ) -> anyhow::Result<Vec<(NamespaceProofQueryData, Option<NsPlace>)>> {
         let ns_id = NamespaceId::from(namespace);
 
         // Validate range
@@ -577,37 +550,98 @@ where
             ));
         }
 
-        // Generate proofs for each block
-        let mut proofs = Vec::new();
+        Ok(blocks
+            .iter()
+            .zip(&vids)
+            .map(|(block, vid)| namespace_proof_in(block, vid.common(), ns_id))
+            .collect())
+    }
 
-        for (block, vid) in blocks.into_iter().zip(vids) {
-            let ns_table = block.payload().ns_table();
+    /// The proofs of `namespace` in the blocks from `from` on, as they are decided, each with
+    /// where the namespace's bytes are in the payload.
+    async fn namespace_proofs_from(
+        &self,
+        from: usize,
+        namespace: u32,
+    ) -> anyhow::Result<BoxStream<'static, (NamespaceProofQueryData, Option<NsPlace>)>> {
+        let ns_id = NamespaceId::from(namespace);
+        let ds = self.data_source.clone();
+        let blocks = (*ds).subscribe_blocks(from).await;
+        let vids = (*ds).subscribe_vid_common(from).await;
 
-            // Check if namespace exists in this block
-            if let Some(ns_index) = ns_table.find_ns_id(&ns_id) {
-                if let Some(proof) = NsProof::new(block.payload(), &ns_index, vid.common()) {
-                    let transactions = proof.export_all_txs(&ns_id);
-                    proofs.push(espresso_types::NamespaceProofQueryData {
-                        transactions,
-                        proof: Some(proof),
-                    });
-                } else {
-                    // Failed to generate proof - return empty result for this block
-                    proofs.push(espresso_types::NamespaceProofQueryData {
-                        transactions: vec![],
-                        proof: None,
-                    });
-                }
-            } else {
-                // Namespace not present in this block
-                proofs.push(espresso_types::NamespaceProofQueryData {
-                    transactions: vec![],
-                    proof: None,
-                });
-            }
-        }
+        Ok(blocks
+            .zip(vids)
+            .map(move |(block, vid)| namespace_proof_in(&block, vid.common(), ns_id))
+            .boxed())
+    }
+}
 
-        Ok(proofs)
+/// The proof of namespace `ns_id` in `block`, whose VID common data is `common`, with where the
+/// namespace's bytes are in the payload, by which a v2 response references a large namespace.
+/// Empty if the block has no such namespace or the proof cannot be built.
+fn namespace_proof_in(
+    block: &BlockQueryData<SeqTypes>,
+    common: &hotshot_types::data::VidCommon,
+    ns_id: NamespaceId,
+) -> (NamespaceProofQueryData, Option<NsPlace>) {
+    let empty = NamespaceProofQueryData {
+        transactions: vec![],
+        proof: None,
+    };
+    let payload = block.payload();
+    let Some(ns_index) = payload.ns_table().find_ns_id(&ns_id) else {
+        return (empty, None);
+    };
+    let Some(proof) = NsProof::new(payload, &ns_index, common) else {
+        return (empty, None);
+    };
+    let range = payload
+        .ns_table()
+        .ns_range(&ns_index, &payload.byte_len())
+        .as_block_range();
+    let place = NsPlace {
+        payload_commitment: block.header().payload_commitment().to_string(),
+        range: range.start as u64..range.end as u64,
+    };
+    let transactions = proof.export_all_txs(&ns_id);
+    let data = NamespaceProofQueryData {
+        transactions,
+        proof: Some(proof),
+    };
+    (data, Some(place))
+}
+
+#[async_trait]
+impl<D> v1::AvailabilityApi for NodeApiStateImpl<D>
+where
+    D: Deref + Clone + Send + Sync + 'static,
+    // No `RewardMerkleTreeDataSource` bound here: unlike `v1::RewardApi`, none of these methods
+    // touch the reward merkle tree, so filesystem storage (which doesn't implement it) can serve
+    // this module too.
+    D::Target: hotshot_query_service::availability::AvailabilityDataSource<SeqTypes>
+        + hotshot_query_service::node::NodeDataSource<SeqTypes>
+        + RequestResponseDataSource<SeqTypes>
+        + StateCertDataSource
+        + StateCertFetchingDataSource<SeqTypes>
+        + Send
+        + Sync,
+{
+    async fn get_namespace_proof(
+        &self,
+        block_id: v1::availability::BlockId,
+        namespace: u32,
+    ) -> anyhow::Result<espresso_types::NamespaceProofQueryData> {
+        Ok(self.namespace_proof_at(block_id, namespace).await?.0)
+    }
+
+    async fn get_namespace_proof_range(
+        &self,
+        from: u64,
+        until: u64,
+        namespace: u32,
+    ) -> anyhow::Result<Vec<espresso_types::NamespaceProofQueryData>> {
+        let proofs = self.namespace_proofs_in(from, until, namespace).await?;
+        Ok(proofs.into_iter().map(|(proof, _)| proof).collect())
     }
 
     async fn stream_namespace_proofs(
@@ -615,38 +649,8 @@ where
         from: usize,
         namespace: u32,
     ) -> anyhow::Result<BoxStream<'static, espresso_types::NamespaceProofQueryData>> {
-        let ns_id = NamespaceId::from(namespace);
-        let ds = self.data_source.clone();
-        let blocks = (*ds).subscribe_blocks(from).await;
-        let vids = (*ds).subscribe_vid_common(from).await;
-
-        let stream = blocks
-            .zip(vids)
-            .map(move |(block, vid)| {
-                let ns_table = block.payload().ns_table();
-                if let Some(ns_index) = ns_table.find_ns_id(&ns_id) {
-                    if let Some(proof) = NsProof::new(block.payload(), &ns_index, vid.common()) {
-                        let transactions = proof.export_all_txs(&ns_id);
-                        NamespaceProofQueryData {
-                            transactions,
-                            proof: Some(proof),
-                        }
-                    } else {
-                        NamespaceProofQueryData {
-                            transactions: vec![],
-                            proof: None,
-                        }
-                    }
-                } else {
-                    NamespaceProofQueryData {
-                        transactions: vec![],
-                        proof: None,
-                    }
-                }
-            })
-            .boxed();
-
-        Ok(stream)
+        let proofs = self.namespace_proofs_from(from, namespace).await?;
+        Ok(proofs.map(|(proof, _)| proof).boxed())
     }
 
     async fn get_incorrect_encoding_proof(
@@ -1350,6 +1354,29 @@ where
             })
             .boxed();
         Ok(stream)
+    }
+}
+
+/// The payload route's bytes, from the v1 payload read.
+#[async_trait]
+impl<D> espresso_api::payload_data::PayloadBytes for NodeApiStateImpl<D>
+where
+    D: Deref + Clone + Send + Sync + 'static,
+    D::Target: AvailabilityDataSource<SeqTypes>
+        + hotshot_query_service::data_source::VersionedDataSource
+        + Send
+        + Sync,
+    for<'a> <D::Target as hotshot_query_service::data_source::VersionedDataSource>::ReadOnly<'a>:
+        hotshot_query_service::data_source::storage::AvailabilityStorage<SeqTypes>,
+{
+    async fn payload_bytes(&self, hash: String) -> Result<bytes::Bytes, tonic::Status> {
+        let payload = <Self as HotShotAvailabilityApi>::get_payload(
+            self,
+            v1::availability::PayloadId::Hash(hash),
+        )
+        .await
+        .map_err(to_status)?;
+        Ok(bytes::Bytes::copy_from_slice(payload.data().raw_payload()))
     }
 }
 
@@ -2151,6 +2178,26 @@ where
         .map_err(to_status)?;
         Ok(tonic::Response::new(fractions.into()))
     }
+
+    /// A node keeps no service records: an API service serves them.
+    async fn get_service_records(
+        &self,
+        _request: tonic::Request<proto::GetServiceRecordsRequest>,
+    ) -> Result<tonic::Response<proto::ServiceRecordsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "this node keeps no service records",
+        ))
+    }
+
+    /// A node starts from no API services.
+    async fn get_bootstrap_peers(
+        &self,
+        _request: tonic::Request<proto::GetBootstrapPeersRequest>,
+    ) -> Result<tonic::Response<proto::BootstrapPeersResponse>, tonic::Status> {
+        Ok(tonic::Response::new(
+            proto::BootstrapPeersResponse::default(),
+        ))
+    }
 }
 
 // These stay here rather than in the api crate's `render` for the same reason as the stake table
@@ -2518,17 +2565,31 @@ where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: CatchupDataSource + NodeStateDataSource + Send + Sync,
 {
-    async fn get_catchup_fee_account(
+    async fn get_catchup_leaf_chain(
         &self,
-        request: tonic::Request<proto::GetCatchupFeeAccountRequest>,
-    ) -> Result<tonic::Response<proto::FeeAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_account(self, height, view, address)
+        request: tonic::Request<proto::GetCatchupLeafChainRequest>,
+    ) -> Result<tonic::Response<proto::CatchupLeafChainResponse>, tonic::Status> {
+        let height = required(request.into_inner().height, "height")?;
+        let leaves = <Self as v1::CatchupApi>::get_leaf_chain(self, height)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
+        // Before the new protocol, a chain proves its decide by its QCs and has no cert2.
+        let certificate = match leaves.last() {
+            Some(last) if last.block_header().version() >= NEW_PROTOCOL_VERSION => {
+                match <Self as v1::CatchupApi>::get_cert2(self, last.height()).await {
+                    Ok(cert2) => Some(cert2),
+                    // A chain across the upgrade proves its decide by QCs and may have no cert2.
+                    Err(err) => match to_status(err) {
+                        status if status.code() == tonic::Code::NotFound => None,
+                        status => return Err(status),
+                    },
+                }
+            },
+            _ => None,
+        };
+        Ok(tonic::Response::new(
+            (leaves.as_slice(), certificate.as_ref()).try_into()?,
+        ))
     }
 
     async fn get_catchup_fee_accounts(
@@ -2536,7 +2597,6 @@ where
         request: tonic::Request<proto::GetCatchupFeeAccountsRequest>,
     ) -> Result<tonic::Response<proto::FeeMerkleTreeResponse>, tonic::Status> {
         let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
         let accounts = request
             .addresses
             .iter()
@@ -2548,20 +2608,30 @@ where
                 })
             })
             .collect::<Result<Vec<espresso_types::FeeAccount>, _>>()?;
+        let (height, view) = catchup_at(&*self.data_source, request.height).await?;
         let tree = <Self as v1::CatchupApi>::get_accounts(self, height, view, accounts)
             .await
             .map_err(to_status)?;
         Ok(tonic::Response::new(proto::FeeMerkleTreeResponse {
-            tree: serialize_tree(&tree)?,
+            tree: serialize_tree(&tree)?.into(),
         }))
+    }
+
+    /// API services bootstrapping their store ask each other for this, never a node.
+    async fn get_catchup_fee_balances(
+        &self,
+        _request: tonic::Request<proto::GetCatchupFeeBalancesRequest>,
+    ) -> Result<tonic::Response<proto::FeeMerkleTreeResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "a node does not serve the whole fee tree",
+        ))
     }
 
     async fn get_catchup_blocks_frontier(
         &self,
         request: tonic::Request<proto::GetCatchupBlocksFrontierRequest>,
     ) -> Result<tonic::Response<proto::MerklePathResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
+        let (height, view) = catchup_at(&*self.data_source, request.into_inner().height).await?;
         let frontier = <Self as v1::CatchupApi>::get_blocks_frontier(self, height, view)
             .await
             .map_err(to_status)?;
@@ -2581,87 +2651,11 @@ where
         }))
     }
 
-    async fn get_catchup_leaf_chain(
-        &self,
-        request: tonic::Request<proto::GetCatchupLeafChainRequest>,
-    ) -> Result<tonic::Response<proto::CatchupLeafChainResponse>, tonic::Status> {
-        let height = required(request.into_inner().height, "height")?;
-        let leaves = <Self as v1::CatchupApi>::get_leaf_chain(self, height)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(leaves.as_slice().into()))
-    }
-
-    async fn get_catchup_cert2(
-        &self,
-        request: tonic::Request<proto::GetCatchupCert2Request>,
-    ) -> Result<tonic::Response<proto::Cert2Response>, tonic::Status> {
-        let height = required(request.into_inner().height, "height")?;
-        let cert = <Self as v1::CatchupApi>::get_cert2(self, height)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::Cert2Response {
-            certificate: Some((&cert).into()),
-        }))
-    }
-
-    async fn get_catchup_reward_account(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountRequest>,
-    ) -> Result<tonic::Response<proto::RewardAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_reward_account_v1(self, height, view, address)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
-    }
-
-    async fn get_catchup_reward_accounts(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountsRequest>,
-    ) -> Result<tonic::Response<proto::RewardMerkleTreeV1Response>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let accounts = request
-            .addresses
-            .iter()
-            .map(|account| {
-                account.parse().map_err(|err| {
-                    tonic::Status::invalid_argument(format!(
-                        "malformed reward account {account}: {err}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<RewardAccountV1>, _>>()?;
-        let tree = <Self as v1::CatchupApi>::get_reward_accounts_v1(self, height, view, accounts)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::RewardMerkleTreeV1Response {
-            tree: serialize_tree(&tree)?,
-        }))
-    }
-
-    async fn get_catchup_reward_account_v2(
-        &self,
-        request: tonic::Request<proto::GetCatchupRewardAccountV2Request>,
-    ) -> Result<tonic::Response<proto::RewardAccountProofResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
-        let address = required(request.address, "address")?;
-        let query = <Self as v1::CatchupApi>::get_reward_account_v2(self, height, view, address)
-            .await
-            .map_err(to_status)?;
-        Ok(tonic::Response::new(query.into()))
-    }
-
     async fn get_catchup_reward_merkle_tree_v2(
         &self,
         request: tonic::Request<proto::GetCatchupRewardMerkleTreeV2Request>,
     ) -> Result<tonic::Response<proto::RewardMerkleTreeV2Response>, tonic::Status> {
-        let request = request.into_inner();
-        let (height, view) = catchup_at(request.height, request.view)?;
+        let (height, view) = catchup_at(&*self.data_source, request.into_inner().height).await?;
         // v1 wraps these bytes in a `serde_json::Value`, so take them from the source instead.
         let tree = self
             .data_source
@@ -2669,20 +2663,28 @@ where
             .await
             .map_err(|err| to_status(not_found(format!("{err:#}"))))?;
         Ok(tonic::Response::new(proto::RewardMerkleTreeV2Response {
-            tree,
+            tree: tree.into(),
         }))
     }
 
     async fn get_catchup_state_cert(
         &self,
         request: tonic::Request<proto::GetCatchupStateCertRequest>,
-    ) -> Result<tonic::Response<proto::StateCertV2Response>, tonic::Status> {
+    ) -> Result<tonic::Response<proto::CatchupStateCertResponse>, tonic::Status> {
         let epoch = required(request.into_inner().epoch, "epoch")?;
         let cert = <Self as v1::CatchupApi>::get_state_cert(self, epoch)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            (&espresso_types::v0_4::StateCertQueryDataV2(cert)).into(),
+        Ok(tonic::Response::new((&cert).try_into()?))
+    }
+
+    /// Served by API services from their store, never by a node.
+    async fn has_catchup_payload(
+        &self,
+        _request: tonic::Request<proto::HasCatchupPayloadRequest>,
+    ) -> Result<tonic::Response<proto::HasCatchupPayloadResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "a node does not serve payloads for catchup",
         ))
     }
 }
@@ -2694,9 +2696,18 @@ fn serialize_tree<T: serde::Serialize>(tree: &T) -> Result<Vec<u8>, tonic::Statu
         .map_err(|err| tonic::Status::internal(format!("serializing tree: {err}")))
 }
 
-/// The `(height, view)` the catchup routes over a merkle tree are asked for.
-fn catchup_at(height: Option<u64>, view: Option<u64>) -> Result<(u64, u64), tonic::Status> {
-    Ok((required(height, "height")?, required(view, "view")?))
+/// The `(height, view)` the v1 catchup routes over a merkle tree take, for a v2 request naming
+/// the decided height alone.
+async fn catchup_at<T>(source: &T, height: Option<u64>) -> Result<(u64, u64), tonic::Status>
+where
+    T: CatchupDataSource + ?Sized,
+{
+    let height = required(height, "height")?;
+    let view = source
+        .get_decided_view(height)
+        .await
+        .map_err(|err| to_status(not_found(format!("{err:#}"))))?;
+    Ok((height, view.u64()))
 }
 
 #[async_trait]
@@ -2734,7 +2745,7 @@ where
         let request = request.into_inner();
         let namespace = required(namespace_from_query(request.namespace)?, "namespace")?;
         let payload = required(request.payload, "payload")?;
-        let transaction = espresso_types::Transaction::new(namespace.into(), payload);
+        let transaction = espresso_types::Transaction::new(namespace.into(), payload.into());
         let hash = v1::SubmitApi::submit(self, transaction)
             .await
             .map_err(to_status)?;
@@ -4373,12 +4384,14 @@ where
         let request = request.into_inner();
         let id = block_id_from_query(request.height, request.hash, request.payload_hash)?;
         let namespace = required(namespace_from_query(request.namespace)?, "namespace")?;
-        let proof = <Self as v1::AvailabilityApi>::get_namespace_proof(self, id, namespace)
+        let (proof, place) = self
+            .namespace_proof_at(id, namespace)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            proto::NamespaceProofResponse::try_from(&proof)?,
-        ))
+        Ok(tonic::Response::new(proto::NamespaceProofResponse::of(
+            &proof,
+            place.as_ref(),
+        )?))
     }
 
     async fn get_namespace_proof_range(
@@ -4388,17 +4401,17 @@ where
         let request = request.into_inner();
         let range = range_from_query(request.from, request.until)?;
         let namespace = required(namespace_from_query(request.namespace)?, "namespace")?;
-        let proofs = <Self as v1::AvailabilityApi>::get_namespace_proof_range(
-            self,
-            range.start,
-            range.end,
-            namespace,
-        )
-        .await
-        .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            proto::NamespaceProofRangeResponse::try_from(&*proofs)?,
-        ))
+        let proofs = self
+            .namespace_proofs_in(range.start, range.end, namespace)
+            .await
+            .map_err(to_status)?;
+        let proofs = proofs
+            .iter()
+            .map(|(proof, place)| proto::NamespaceProofResponse::of(proof, place.as_ref()))
+            .collect::<Result<_, _>>()?;
+        Ok(tonic::Response::new(proto::NamespaceProofRangeResponse {
+            proofs,
+        }))
     }
 
     async fn get_incorrect_encoding_proof(
@@ -4567,15 +4580,12 @@ where
     ) -> Result<tonic::Response<Self::StreamNamespaceProofsStream>, tonic::Status> {
         let request = request.into_inner();
         let namespace = required(namespace_from_query(request.namespace)?, "namespace")?;
-        let proofs = <Self as v1::AvailabilityApi>::stream_namespace_proofs(
-            self,
-            required(request.from, "from")? as usize,
-            namespace,
-        )
-        .await
-        .map_err(to_status)?;
+        let proofs = self
+            .namespace_proofs_from(required(request.from, "from")? as usize, namespace)
+            .await
+            .map_err(to_status)?;
         Ok(tonic::Response::new(end_at_first_error(proofs.map(
-            |proof| proto::NamespaceProofResponse::try_from(&proof),
+            |(proof, place)| proto::NamespaceProofResponse::of(&proof, place.as_ref()),
         ))))
     }
 }
@@ -4753,7 +4763,7 @@ where
             .await
             .map_err(to_status)?;
         Ok(tonic::Response::new(proto::RewardMerkleTreeV2Response {
-            tree,
+            tree: tree.into(),
         }))
     }
 }
@@ -4827,6 +4837,20 @@ mod tests {
         (header, fields)
     }
 
+    /// Fields in which v2 departs from v1 on purpose, by message: a namespace proof references the
+    /// bytes of a large namespace rather than carrying them, and leaves out the transactions, which
+    /// its namespace bytes hold.
+    const ONLY_V2: &[(&str, &str)] = &[
+        ("NsProofPayload", "ns_payload_ref"),
+        ("BlockResponse", "payload_blake3"),
+        ("PayloadResponse", "blake3"),
+    ];
+    const ONLY_V1: &[(&str, &str)] = &[
+        ("NamespaceProofResponse", "transactions"),
+        ("BlockResponse", "payload"),
+        ("PayloadResponse", "data"),
+    ];
+
     /// Fails when the proto message and the reference vector disagree about which fields exist,
     /// which value-by-value assertions cannot catch: they only check the fields already declared.
     /// The declared side is read from the descriptor, so a field the proto lacks fails too.
@@ -4852,6 +4876,7 @@ mod tests {
                 },
                 _ => field.name(),
             })
+            .filter(|name| !ONLY_V2.contains(&(message, *name)))
             .collect();
         let referenced: std::collections::BTreeSet<&str> = reference
             .as_object()
@@ -4861,6 +4886,7 @@ mod tests {
             // `_pd` is how v1 serializes a certificate's `PhantomData`, and carries nothing a
             // client can read, so no proto message mirrors it.
             .filter(|name| *name != "_pd")
+            .filter(|name| !ONLY_V1.contains(&(message, *name)))
             .collect();
         assert_eq!(
             declared, referenced,
@@ -5517,25 +5543,12 @@ mod tests {
         use proto::ns_proof::Proof;
         let b64 = base64::engine::general_purpose::STANDARD;
 
-        fn check_transactions(converted: &proto::NamespaceProofResponse, json: &serde_json::Value) {
-            let expected = json["transactions"].as_array().unwrap();
-            assert_eq!(converted.transactions.len(), expected.len());
-            for (tx, expected) in converted.transactions.iter().zip(expected) {
-                assert_eq!(tx.namespace, expected["namespace"].as_u64().unwrap());
-                assert_eq!(
-                    base64::engine::general_purpose::STANDARD.encode(&tx.payload),
-                    expected["payload"].as_str().unwrap()
-                );
-            }
-        }
-
         let (reference, json): (NamespaceProofQueryData, _) =
             load_vector("../../../data/v3/ns_proof_V0.json");
         assert_same_fields("NamespaceProofResponse", &json);
         let expected = &json["proof"]["V0"];
         assert_same_fields("AdvzNsProof", expected);
         let converted = proto::NamespaceProofResponse::try_from(&reference).unwrap();
-        check_transactions(&converted, &json);
         let Some(Proof::V0(advz)) = converted.proof.unwrap().proof else {
             panic!("the ADVZ vector must select the v0 arm");
         };
@@ -5566,7 +5579,6 @@ mod tests {
             let expected = &json["proof"][arm];
             assert_same_fields("NsProofPayload", expected);
             let converted = proto::NamespaceProofResponse::try_from(&reference).unwrap();
-            check_transactions(&converted, &json);
             let payload = match (arm, converted.proof.unwrap().proof) {
                 ("V1", Some(Proof::V1(payload))) | ("V2", Some(Proof::V2(payload))) => payload,
                 (arm, other) => panic!("the {arm} vector selected the wrong arm: {other:?}"),
@@ -5807,12 +5819,15 @@ mod tests {
         assert_eq!(gf2.ns_lens, expected_lens);
     }
 
-    /// The payload bytes and namespace table are compared through base64, which is how v1 renders
-    /// them and how protoJSON renders `bytes`.
+    /// v1 carries the payload bytes, base64-encoded, where v2 carries their BLAKE3 hash.
     #[test]
     fn block_and_payload_mirror_the_reference_vectors() {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
+        let blake3_of = |raw: &serde_json::Value| {
+            let bytes = b64.decode(raw.as_str().unwrap()).unwrap();
+            blake3::hash(&bytes).to_hex().to_string()
+        };
 
         let json: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string("../../../data/v1/block_query_data.json").unwrap(),
@@ -5831,14 +5846,9 @@ mod tests {
             panic!("an unwrapped 0.1-shaped header must convert to the V1 arm");
         };
         assert_eq!(header.height, json["header"]["height"].as_u64().unwrap());
-        let payload = block.payload.unwrap();
         assert_eq!(
-            b64.encode(&payload.raw_payload),
-            json["payload"]["raw_payload"].as_str().unwrap()
-        );
-        assert_eq!(
-            b64.encode(&payload.ns_table.unwrap().bytes),
-            json["payload"]["ns_table"]["bytes"].as_str().unwrap()
+            block.payload_blake3,
+            blake3_of(&json["payload"]["raw_payload"])
         );
 
         let json: serde_json::Value = serde_json::from_str(
@@ -5852,15 +5862,7 @@ mod tests {
         assert_eq!(payload.block_hash, json["block_hash"]);
         assert_eq!(payload.hash, json["hash"]);
         assert_eq!(payload.size, json["size"].as_u64().unwrap());
-        let data = payload.data.unwrap();
-        assert_eq!(
-            b64.encode(&data.raw_payload),
-            json["data"]["raw_payload"].as_str().unwrap()
-        );
-        assert_eq!(
-            b64.encode(&data.ns_table.unwrap().bytes),
-            json["data"]["ns_table"]["bytes"].as_str().unwrap()
-        );
+        assert_eq!(payload.blake3, blake3_of(&json["data"]["raw_payload"]));
     }
 
     /// The per-namespace map is the one summary field that comes from the payload, so no header

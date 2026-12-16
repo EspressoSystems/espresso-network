@@ -16,4 +16,6 @@ mod sql;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
-pub use store::{EpochMembership, MembershipStore, RETAINED_EPOCHS, StakeEvents};
+pub use store::{
+    Checkpoint, CheckpointMoved, EpochMembership, MembershipStore, RETAINED_EPOCHS, StakeEvents,
+};

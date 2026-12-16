@@ -43,6 +43,7 @@ use espresso_types::{
     v0_4::{
         PermittedRewardMerkleTreeV2, RewardAccountQueryDataV2, RewardAccountV2, RewardMerkleTreeV2,
     },
+    validate_state_cert,
 };
 use futures::future::{BoxFuture, Future, FutureExt};
 use hotshot_contract_adapter::sol_types::EspToken;
@@ -90,7 +91,7 @@ use crate::{
         request::{Request, Response},
     },
     state::reward_proof_boundary,
-    state_cert::{StateCertFetchError, ensure_cert_can_exist, validate_state_cert},
+    state_cert::{StateCertFetchError, ensure_cert_can_exist},
 };
 #[cfg(any(test, feature = "testing"))]
 use crate::{SequencerApiVersion, SequencerContext};
@@ -855,6 +856,16 @@ impl<D: CatchupStorage + Send + Sync> CatchupDataSource for StorageState<D> {
         // Try storage.
         self.inner().get_chain_config(commitment).await
     }
+    async fn get_decided_view(&self, height: u64) -> anyhow::Result<ViewNumber> {
+        match self.as_ref().get_decided_view(height).await {
+            Ok(view) => return Ok(view),
+            Err(err) => {
+                tracing::info!("decided leaf is not in memory, trying storage: {err:#}");
+            },
+        }
+        Ok(self.inner().get_leaf(height).await?.view_number())
+    }
+
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
         self.inner().get_leaf_chain(height).await
     }
@@ -1029,6 +1040,16 @@ impl CatchupDataSource for ApiState {
         } else {
             bail!("chain config not found")
         }
+    }
+
+    async fn get_decided_view(&self, height: u64) -> anyhow::Result<ViewNumber> {
+        let leaf = self.consensus().await.decided_leaf().await;
+        ensure!(
+            leaf.height() == height,
+            "leaf {height} not in memory, which holds only the last decided leaf, {}",
+            leaf.height()
+        );
+        Ok(leaf.view_number())
     }
 
     #[tracing::instrument(skip(self, _instance))]
@@ -10071,7 +10092,7 @@ mod test {
             .post("v2/submit/transaction")
             .body_json(&espresso_api::proto::SubmitTransactionRequest {
                 namespace: Some(103),
-                payload: Some(vec![103, 0]),
+                payload: Some(vec![103, 0].into()),
             })
             .unwrap()
             .send()
@@ -10088,7 +10109,7 @@ mod test {
                 serde_json::json!({ "payload": "" }),
                 espresso_api::proto::SubmitTransactionRequest {
                     namespace: None,
-                    payload: Some(vec![]),
+                    payload: Some(Default::default()),
                 },
             ),
             (
@@ -10104,7 +10125,7 @@ mod test {
                 serde_json::json!({ "namespace": 1u64 << 32, "payload": "" }),
                 espresso_api::proto::SubmitTransactionRequest {
                     namespace: Some(1 << 32),
-                    payload: Some(vec![]),
+                    payload: Some(Default::default()),
                 },
             ),
             (
@@ -10116,7 +10137,7 @@ mod test {
                 .unwrap(),
                 espresso_api::proto::SubmitTransactionRequest {
                     namespace: Some(104),
-                    payload: Some(oversized),
+                    payload: Some(oversized.into()),
                 },
             ),
         ];
@@ -10678,7 +10699,7 @@ mod test {
                 .iter()
                 .map(|transaction| espresso_api::proto::Transaction {
                     namespace: u64::from(transaction.namespace()),
-                    payload: transaction.payload().to_vec(),
+                    payload: transaction.payload().to_vec().into(),
                 })
                 .collect::<Vec<_>>()
         );
@@ -10816,49 +10837,17 @@ mod test {
             .unwrap();
         assert!(v2_search.blocks.is_empty());
 
-        // A catching-up peer names state by its parent leaf's (height, view). The decided leaf's
-        // state is always in memory, while the view after it may not have a proposal yet.
+        // v1 names state by a leaf's (height, view), v2 by the height of a decided leaf alone,
+        // whose view the node resolves itself. The decided leaf's state is always in memory.
         let leaf = network.server.decided_leaf().await;
         let catchup_height = leaf.height();
         let catchup_view = leaf.view_number().u64();
-        // The prefunded builder account, so the fee routes prove a presence. Its address has hex
-        // letters, so lowercase and EIP-55 renderings differ.
+        // The prefunded builder account, so the fee tree holds it. Its address has hex letters,
+        // so lowercase and EIP-55 renderings differ.
         let account = format!(
             "{:x}",
             TestConfig::<5>::builder_key().fee_account().address()
         );
-        let v1_account: crate::api::AccountQueryData = client
-            .get(&format!(
-                "catchup/{catchup_height}/{catchup_view}/account/{account}"
-            ))
-            .send()
-            .await
-            .unwrap();
-        let v2_account: espresso_api::proto::FeeAccountProofResponse = client
-            .get(&format!(
-                "v2/catchup/fee-account?height={catchup_height}&view={catchup_view}&\
-                 address=0x{account}"
-            ))
-            .send()
-            .await
-            .unwrap();
-        // Compared as a value rather than a string, since v1 serves this `U256` as `0x` hex and
-        // v2 as a decimal string.
-        assert_eq!(
-            v2_account.balance.parse::<U256>().unwrap(),
-            v1_account.balance
-        );
-        assert_eq!(v2_account, v1_account.clone().into());
-        let v2_proof = v2_account.proof.unwrap();
-        assert_eq!(
-            v2_proof.account,
-            format!("0x{account}"),
-            "the proof names the account in lowercase hex"
-        );
-        assert!(matches!(
-            v2_proof.proof.unwrap().proof,
-            Some(espresso_api::proto::fee_merkle_proof::Proof::Presence(_))
-        ));
 
         // Some catchup routes may have nothing to serve this early in the chain, so a route both
         // versions refuse must at least refuse with the same status.
@@ -10884,7 +10873,7 @@ mod test {
             .unwrap();
         let v2_frontier: espresso_api::proto::MerklePathResponse = client
             .get(&format!(
-                "v2/catchup/blocks-frontier?height={catchup_height}&view={catchup_view}"
+                "v2/catchup/blocks-frontier?height={catchup_height}"
             ))
             .send()
             .await
@@ -10907,7 +10896,6 @@ mod test {
             .post("v2/catchup/fee-accounts")
             .body_json(&espresso_api::proto::GetCatchupFeeAccountsRequest {
                 height: Some(catchup_height),
-                view: Some(catchup_view),
                 addresses: accounts.clone(),
             })
             .unwrap()
@@ -10919,66 +10907,19 @@ mod test {
             serde_json::to_value(&v2).unwrap(),
             serde_json::to_value(&v1).unwrap()
         );
-        let v1 = client
-            .post::<espresso_types::v0_3::RewardMerkleTreeV1>(&format!(
-                "catchup/{catchup_height}/{catchup_view}/reward-accounts"
-            ))
-            .body_json(&accounts)
-            .unwrap()
-            .send()
-            .await;
-        let v2 = client
-            .post::<espresso_api::proto::RewardMerkleTreeV1Response>("v2/catchup/reward-accounts")
-            .body_json(&espresso_api::proto::GetCatchupRewardAccountsRequest {
-                height: Some(catchup_height),
-                view: Some(catchup_view),
+
+        // A height whose leaf the node does not hold names no state.
+        let err = client
+            .post::<espresso_api::proto::FeeMerkleTreeResponse>("v2/catchup/fee-accounts")
+            .body_json(&espresso_api::proto::GetCatchupFeeAccountsRequest {
+                height: Some(u64::from(u32::MAX)),
                 addresses: accounts,
             })
             .unwrap()
             .send()
-            .await;
-        if let Some((v1, v2)) = both_or_same_status("reward-accounts", v1, v2) {
-            let v2: espresso_types::v0_3::RewardMerkleTreeV1 =
-                bincode::deserialize(&v2.tree).unwrap();
-            assert_eq!(
-                serde_json::to_value(&v2).unwrap(),
-                serde_json::to_value(&v1).unwrap()
-            );
-        }
-
-        let v1 = client
-            .get::<espresso_types::v0_3::RewardAccountQueryDataV1>(&format!(
-                "catchup/{catchup_height}/{catchup_view}/reward-account/{account}"
-            ))
-            .send()
-            .await;
-        let v2 = client
-            .get::<espresso_api::proto::RewardAccountProofResponse>(&format!(
-                "v2/catchup/reward-account?height={catchup_height}&view={catchup_view}&\
-                 address=0x{account}"
-            ))
-            .send()
-            .await;
-        if let Some((v1, v2)) = both_or_same_status("reward-account", v1, v2) {
-            assert_eq!(v2, v1.into());
-        }
-
-        let v1 = client
-            .get::<espresso_types::v0_4::RewardAccountQueryDataV2>(&format!(
-                "catchup/{catchup_height}/{catchup_view}/reward-account-v2/{account}"
-            ))
-            .send()
-            .await;
-        let v2 = client
-            .get::<espresso_api::proto::RewardAccountProofResponse>(&format!(
-                "v2/catchup/reward-account-v2?height={catchup_height}&view={catchup_view}&\
-                 address=0x{account}"
-            ))
-            .send()
-            .await;
-        if let Some((v1, v2)) = both_or_same_status("reward-account-v2", v1, v2) {
-            assert_eq!(v2, v1.into());
-        }
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
 
         let v1 = client
             .get::<Vec<u8>>(&format!(
@@ -10988,7 +10929,7 @@ mod test {
             .await;
         let v2 = client
             .get::<espresso_api::proto::RewardMerkleTreeV2Response>(&format!(
-                "v2/catchup/reward-merkle-tree-v2?height={catchup_height}&view={catchup_view}"
+                "v2/catchup/reward-merkle-tree-v2?height={catchup_height}"
             ))
             .send()
             .await;
@@ -11007,25 +10948,21 @@ mod test {
             .await
             .unwrap();
         assert!(!v1_chain.is_empty());
-        assert_eq!(
-            v2_chain.leaves,
-            v1_chain.iter().map(Into::into).collect::<Vec<_>>()
-        );
-
-        let v1 = client
-            .get::<espresso_types::Certificate2<SeqTypes>>(&format!(
-                "catchup/{catchup_height}/cert2"
-            ))
-            .send()
-            .await;
-        let v2 = client
-            .get::<espresso_api::proto::Cert2Response>(&format!(
-                "v2/catchup/cert2?height={catchup_height}"
-            ))
-            .send()
-            .await;
-        if let Some((v1, v2)) = both_or_same_status("cert2", v1, v2) {
-            assert_eq!(v2.certificate, Some((&v1).into()));
+        let v2_leaves: Vec<espresso_types::Leaf2> = bincode::deserialize(&v2_chain.leaves).unwrap();
+        assert_eq!(v2_leaves, v1_chain);
+        let last = v1_chain.last().unwrap();
+        if last.block_header().version() >= versions::NEW_PROTOCOL_VERSION {
+            let v1_cert: espresso_types::Certificate2<SeqTypes> = client
+                .get(&format!("catchup/{}/cert2", last.height()))
+                .send()
+                .await
+                .unwrap();
+            let v2_cert: Option<espresso_types::Certificate2<SeqTypes>> = v2_chain
+                .certificate
+                .map(|cert| bincode::deserialize(&cert).unwrap());
+            assert_eq!(v2_cert, Some(v1_cert));
+        } else {
+            assert_eq!(v2_chain.certificate, None);
         }
 
         let v1 = client
@@ -11035,11 +10972,25 @@ mod test {
             .send()
             .await;
         let v2 = client
-            .get::<espresso_api::proto::StateCertV2Response>("v2/catchup/state-cert?epoch=1")
+            .get::<espresso_api::proto::CatchupStateCertResponse>("v2/catchup/state-cert?epoch=1")
             .send()
             .await;
         if let Some((v1, v2)) = both_or_same_status("state-cert", v1, v2) {
-            assert_eq!(v2, (&espresso_types::v0_4::StateCertQueryDataV2(v1)).into());
+            assert_eq!(bincode::deserialize::<_>(&v2.certificate).ok(), Some(v1));
+        }
+
+        // API services serve these to each other from their store; a node does not.
+        let unknown_payload = tagged_base64::TaggedBase64::new("AvidMCommit", &[0; 32]).unwrap();
+        for path in [
+            format!("v2/catchup/fee-balances?height={catchup_height}"),
+            format!("v2/catchup/has-payload?commitment={unknown_payload}"),
+        ] {
+            let err = client
+                .get::<serde_json::Value>(&path)
+                .send()
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED, "{path}");
         }
 
         let known = leaf.block_header().chain_config().commit();
@@ -11076,15 +11027,14 @@ mod test {
         assert_ne!(v1_status, StatusCode::BAD_REQUEST);
         assert_eq!(v2_status, v1_status);
 
+        // A missing required field, or the `view` v2 no longer takes, is a bad request.
         for query in [
-            format!("v2/catchup/fee-account?view=1&address=0x{account}").as_str(),
-            "v2/catchup/blocks-frontier?height=1",
+            "v2/catchup/blocks-frontier",
+            "v2/catchup/blocks-frontier?height=1&view=1",
             "v2/catchup/leaf-chain",
-            "v2/catchup/cert2",
             "v2/catchup/chain-config",
-            "v2/catchup/reward-account?height=1&view=1",
-            format!("v2/catchup/reward-account-v2?view=1&address=0x{account}").as_str(),
-            "v2/catchup/reward-merkle-tree-v2?height=1",
+            "v2/catchup/reward-merkle-tree-v2",
+            "v2/catchup/reward-merkle-tree-v2?height=1&view=1",
             "v2/catchup/state-cert",
         ] {
             let err = client
@@ -11097,19 +11047,15 @@ mod test {
         for (route, body) in [
             (
                 "v2/catchup/fee-accounts",
-                serde_json::json!({ "height": 1, "addresses": [] }),
+                serde_json::json!({ "addresses": [] }),
             ),
             (
                 "v2/catchup/fee-accounts",
-                serde_json::json!({ "height": 1, "view": 1, "addresses": ["0xnot-hex"] }),
+                serde_json::json!({ "height": 1, "view": 1, "addresses": [] }),
             ),
             (
-                "v2/catchup/reward-accounts",
-                serde_json::json!({ "view": 1, "addresses": [] }),
-            ),
-            (
-                "v2/catchup/reward-accounts",
-                serde_json::json!({ "height": 1, "view": 1, "addresses": ["0xnot-hex"] }),
+                "v2/catchup/fee-accounts",
+                serde_json::json!({ "height": 1, "addresses": ["0xnot-hex"] }),
             ),
         ] {
             let err = client

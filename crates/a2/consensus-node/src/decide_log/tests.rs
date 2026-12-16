@@ -10,6 +10,7 @@ use consensus_api::{
     DecideLogClient,
     proto::{HeightRange, State, payload_offer::Event as OfferEvent},
 };
+use espresso_types::v0_3::StakeTableEvent;
 use futures::StreamExt;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_new_protocol::storage::ConsensusStorage;
@@ -32,7 +33,9 @@ struct MemSource {
     changes: watch::Sender<u64>,
     acked: Mutex<Vec<Range<u64>>>,
     stake_tables: Mutex<BTreeMap<u64, Bytes>>,
+    memberships: Mutex<BTreeMap<u64, Bytes>>,
     records: Mutex<BTreeMap<u64, Vec<Bytes>>>,
+    events: Mutex<membership::StakeEvents>,
 }
 
 impl MemSource {
@@ -42,8 +45,16 @@ impl MemSource {
             changes: watch::channel(0).0,
             acked: Mutex::default(),
             stake_tables: Mutex::default(),
+            memberships: Mutex::default(),
             records: Mutex::default(),
+            events: Mutex::default(),
         })
+    }
+
+    fn hold_events(&self, until: u64, events: Vec<(EventKey, StakeTableEvent)>) {
+        let mut held = self.events.lock().unwrap();
+        held.until = Some(until);
+        held.events = events;
     }
 
     fn decide(&self, height: u64) {
@@ -80,8 +91,14 @@ impl Source for MemSource {
         Ok(())
     }
 
-    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<Bytes>> {
-        Ok(self.stake_tables.lock().unwrap().get(&epoch).cloned())
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Option<StakeTable>> {
+        let table = self.stake_tables.lock().unwrap().get(&epoch).cloned();
+        let membership = self.memberships.lock().unwrap().get(&epoch).cloned();
+        Ok(table.map(|table| StakeTable {
+            epoch,
+            table,
+            membership: membership.unwrap_or_default(),
+        }))
     }
 
     async fn service_records(&self, epoch: u64) -> anyhow::Result<Vec<Bytes>> {
@@ -92,6 +109,43 @@ impl Source for MemSource {
             .get(&epoch)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn stake_events(
+        &self,
+        from: EventKey,
+        limit: usize,
+    ) -> anyhow::Result<membership::StakeEvents> {
+        let held = self.events.lock().unwrap();
+        let until = held.until;
+        let mut page = membership::StakeEvents::default();
+        page.until = until;
+        page.events = held
+            .events
+            .iter()
+            .filter(|(key, _)| *key >= from && until.is_some_and(|until| key.0 <= until))
+            .take(limit)
+            .cloned()
+            .collect();
+        Ok(page)
+    }
+}
+
+/// An L1 event at `key`.
+fn stake_event(key: EventKey) -> (EventKey, StakeTableEvent) {
+    let validator = alloy::primitives::Address::with_last_byte((key.0 + key.1) as u8);
+    let exit = hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator };
+    (key, StakeTableEvent::Deregister(exit))
+}
+
+/// The events and mark of the next `StakeEvents` of `stream`.
+async fn next_events(
+    stream: &mut tonic::Streaming<SubscribeResponse>,
+) -> (u64, Vec<(EventKey, StakeTableEvent)>) {
+    loop {
+        if let Some(Event::StakeEvents(sent)) = next_event(stream).await {
+            return (sent.until, serde_json::from_slice(&sent.events).unwrap());
+        }
     }
 }
 
@@ -131,8 +185,18 @@ async fn subscribe(
     client: &mut DecideLogClient<Channel>,
     earliest: Option<u64>,
 ) -> tonic::Streaming<SubscribeResponse> {
+    subscribe_with(client, earliest, None).await
+}
+
+/// A subscription of a subscriber holding every L1 event up to `events_until`, past its `Start`,
+/// which names `earliest`.
+async fn subscribe_with(
+    client: &mut DecideLogClient<Channel>,
+    earliest: Option<u64>,
+    events_until: Option<u64>,
+) -> tonic::Streaming<SubscribeResponse> {
     let mut stream = client
-        .subscribe(SubscribeRequest {})
+        .subscribe(SubscribeRequest { events_until })
         .await
         .unwrap()
         .into_inner();
@@ -295,6 +359,63 @@ async fn final_heights_get_nothing_late() {
     assert!(quiet(&mut stream).await, "a final height gets nothing");
 }
 
+/// A stake table is sent again once the membership stored with it changes, which membership
+/// stores an epoch after its table, and not again while it stays the same.
+#[tokio::test]
+async fn a_stake_table_follows_its_membership() {
+    let source = MemSource::new();
+    source
+        .stake_tables
+        .lock()
+        .unwrap()
+        .insert(3, Bytes::from_static(b"t3"));
+    let mut decided = entry(0);
+    decided.epoch = 3;
+    source.entries.lock().unwrap().insert(0, decided.clone());
+    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut stream = subscribe(&mut client, Some(0)).await;
+    assert_eq!(next_event(&mut stream).await, Some(Event::Decided(decided)));
+    let stake_table = |membership: &'static [u8]| {
+        Some(Event::StakeTable(StakeTable {
+            epoch: 3,
+            table: Bytes::from_static(b"t3"),
+            membership: Bytes::from_static(membership),
+        }))
+    };
+    assert_eq!(next_event(&mut stream).await, stake_table(b""));
+
+    source
+        .memberships
+        .lock()
+        .unwrap()
+        .insert(3, Bytes::from_static(b"m3"));
+    // The table may come before or after the entry that follows the change.
+    tokio::time::sleep(MEMBERSHIP_INTERVAL).await;
+    let mut next = entry(1);
+    next.epoch = 3;
+    source.entries.lock().unwrap().insert(1, next);
+    source.changes.send_modify(|n| *n += 1);
+    let events = [next_event(&mut stream).await, next_event(&mut stream).await];
+    assert!(events.contains(&stake_table(b"m3")), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Some(Event::Decided(d)) if d.height == 1))
+    );
+
+    tokio::time::sleep(MEMBERSHIP_INTERVAL).await;
+    let mut next = entry(2);
+    next.epoch = 3;
+    source.entries.lock().unwrap().insert(2, next);
+    source.changes.send_modify(|n| *n += 1);
+    let decided = next_event(&mut stream).await;
+    assert!(matches!(decided, Some(Event::Decided(d)) if d.height == 2));
+    assert!(
+        quiet(&mut stream).await,
+        "the same membership is not sent again"
+    );
+}
+
 /// After the entries, the stream sends the stake tables of their epochs up to two after the
 /// newest, as the node has them, and the records of the newest epoch, again once there are more.
 #[tokio::test]
@@ -322,6 +443,7 @@ async fn stake_tables_and_records_follow_the_entries() {
         Some(Event::StakeTable(StakeTable {
             epoch,
             table: Bytes::from_static(table),
+            membership: Bytes::new(),
         }))
     };
     assert_eq!(next_event(&mut stream).await, stake_table(3, b"t3"));
@@ -366,6 +488,62 @@ async fn stake_tables_and_records_follow_the_entries() {
         epoch: 3,
         records: vec![Bytes::from_static(b"a3"), Bytes::from_static(b"b3")],
     }))));
+}
+
+/// A subscription gets the L1 events after those its subscriber holds, and later those the node
+/// learns of.
+#[tokio::test]
+async fn events_follow_the_subscribers_mark() {
+    let source = MemSource::new();
+    source.hold_events(5, (1..=5).map(|b| stake_event((b, 0))).collect());
+    source.decide(0);
+    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut stream = subscribe_with(&mut client, Some(0), Some(2)).await;
+    let expected: Vec<_> = (3..=5).map(|b| stake_event((b, 0))).collect();
+    assert_eq!(next_events(&mut stream).await, (5, expected));
+
+    {
+        let mut events = source.events.lock().unwrap();
+        events.until = Some(7);
+        events.events.push(stake_event((6, 0)));
+    }
+    // The feed looks for events after an entry, at most every `EVENTS_INTERVAL`.
+    tokio::time::sleep(EVENTS_INTERVAL).await;
+    source.decide(1);
+    assert_eq!(
+        next_events(&mut stream).await,
+        (7, vec![stake_event((6, 0))])
+    );
+}
+
+/// Events come in pages of at most [`EVENTS_PAGE`] events and about [`EVENTS_BYTES`] bytes, and
+/// a page after which more follow claims only the blocks before its last, whose other events may
+/// follow.
+#[tokio::test]
+async fn events_come_in_pages() {
+    let source = MemSource::new();
+    let mut all: Vec<_> = (0..=EVENTS_PAGE as u64)
+        .map(|i| stake_event((1, i)))
+        .collect();
+    all.extend((0..300).map(|i| stake_event((2, i))));
+    all.push(stake_event((3, 0)));
+    source.hold_events(3, all.clone());
+    source.decide(0);
+    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut stream = subscribe(&mut client, Some(0)).await;
+    let mut sent = Vec::new();
+    loop {
+        let (until, page) = next_events(&mut stream).await;
+        let size = serde_json::to_vec(&page).unwrap().len();
+        assert!(page.len() <= EVENTS_PAGE && size <= 2 * EVENTS_BYTES);
+        sent.extend(page);
+        if until == 3 {
+            break;
+        }
+        let last = sent.last().unwrap().0.0;
+        assert_eq!(until, last - 1);
+    }
+    assert_eq!(sent, all);
 }
 
 /// Each entry goes to one of the subscriptions, and what a subscription was sent goes to another
@@ -539,8 +717,12 @@ async fn serves_the_store_as_stores_read_it() {
 
     #[async_trait]
     impl StakeTables for NoStakeTables {
-        async fn stake_table(&self, _: EpochNumber) -> anyhow::Result<Option<Bytes>> {
+        async fn stake_table(&self, _: EpochNumber) -> anyhow::Result<Option<StakeTable>> {
             Ok(None)
+        }
+
+        async fn events(&self, _: EventKey, _: usize) -> anyhow::Result<membership::StakeEvents> {
+            Ok(Default::default())
         }
     }
 

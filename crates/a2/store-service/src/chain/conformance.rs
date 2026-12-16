@@ -11,10 +11,10 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment, vid_commitment};
 use store_api::{
-    Bounds, IndexRefusal, Lookup, Missing,
+    Bounds, HeightTotals, IndexRefusal, Lookup, Missing,
     Order::{NewestFirst, OldestFirst},
     Part::{self, Cert2, CertsKnown, Index, StateCert, VidCommon},
-    PayloadIndex, RangeTotals, Totals,
+    PayloadIndex, RangeTotals, Totals, TransactionLocation, TransactionPlace,
 };
 use versions::NEW_PROTOCOL_VERSION;
 
@@ -34,6 +34,8 @@ where
     parts_wait_for_their_item(&fresh().await).await;
     an_empty_part_is_present(&fresh().await).await;
     a_key_finds_its_height(&fresh().await).await;
+    items_of_a_range_come_in_height_order(&fresh().await).await;
+    a_certificate_finds_the_earliest_decided_height(&fresh().await).await;
     missing_heights_come_as_ranges(&fresh().await).await;
     writing_again_fills_only_what_is_missing(&fresh().await).await;
     pruning_deletes_and_refuses_what_is_before_the_floor(&fresh().await).await;
@@ -44,6 +46,8 @@ where
     an_index_counts_once_its_item_comes(&fresh().await).await;
     a_refused_index_counts_apart(&fresh().await).await;
     a_write_with_a_bad_index_writes_nothing(&fresh().await).await;
+    a_lease_has_one_holder_until_it_runs_out(&fresh().await).await;
+    the_index_locates_transactions(&fresh().await).await;
 }
 
 /// The row of `height`, with payload `payload`, from time `height`.
@@ -184,6 +188,53 @@ async fn a_key_finds_its_height(backend: &dyn Backend) {
         "a block from a whole second before"
     );
     assert_eq!(find(Lookup::Before(at(100.0))).await.unwrap(), Some(h(5)));
+}
+
+/// The items of a range come in height order, without the heights that have none or are before
+/// the floor.
+async fn items_of_a_range_come_in_height_order(backend: &dyn Backend) {
+    for height in [5, 2, 8, 3] {
+        put(backend, height, 0, &[]).await;
+    }
+    let items = |start, end| async move { backend.items(h(start)..h(end)).await.unwrap() };
+    let rows = |heights: &[u64]| {
+        heights
+            .iter()
+            .map(|&height| row(height, 0).item)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(items(0, 10).await, rows(&[2, 3, 5, 8]));
+    assert_eq!(
+        items(3, 8).await,
+        rows(&[3, 5]),
+        "the end is not in the range"
+    );
+    assert_eq!(items(9, 20).await, rows(&[]));
+    backend.prune_below(h(3)).await.unwrap();
+    assert_eq!(items(0, 10).await, rows(&[3, 5, 8]));
+}
+
+/// A `Certificate2` lookup finds the earliest height from its start on with the certificate and
+/// an item.
+///
+/// Pruned heights hold neither.
+async fn a_certificate_finds_the_earliest_decided_height(backend: &dyn Backend) {
+    put(backend, 2, 0, &[(Cert2, "c2")]).await;
+    put(backend, 3, 0, &[(StateCert, "s3")]).await;
+    backend
+        .put(h(5), None, vec![(Cert2, bytes("c5"))])
+        .await
+        .unwrap();
+    put(backend, 7, 0, &[(Cert2, "c7")]).await;
+    put(backend, 9, 0, &[]).await;
+    let find = |from| async move { backend.find(&Lookup::Cert2From(h(from))).await.unwrap() };
+    assert_eq!(find(0).await, Some(h(2)));
+    assert_eq!(find(2).await, Some(h(2)));
+    assert_eq!(find(3).await, Some(h(7)), "height 5 has no item");
+    assert_eq!(find(8).await, None);
+
+    backend.prune_below(h(3)).await.unwrap();
+    assert_eq!(find(0).await, Some(h(7)));
 }
 
 /// Missing heights come as ranges, cut to the window asked for.
@@ -335,7 +386,7 @@ async fn gaps_fill_in_any_order(backend: &dyn Backend) {
 async fn the_index_is_an_empty_part(backend: &dyn Backend) {
     put(backend, 1, 0, &[]).await;
     backend
-        .put(h(2), Some(row(2, 0)), vec![index(b"a", &[])])
+        .put(h(2), Some(row(2, 0)), vec![index(b"a", &[(7, 1, 1)])])
         .await
         .unwrap();
     let missing = || backend.missing(Missing::Part(Index), h(0)..h(10), 10, OldestFirst);
@@ -344,11 +395,11 @@ async fn the_index_is_an_empty_part(backend: &dyn Backend) {
     assert_eq!(part(backend, 1, Index).await, None);
 
     for hash in *b"bx" {
-        let parts = vec![index(&[hash], &[])];
+        let parts = vec![index(&[hash], &[(7, 1, 1)])];
         backend.put(h(1), None, parts).await.unwrap();
     }
     assert!(missing().await.unwrap().is_empty());
-    let position = |hash| backend.find_transaction(hash);
+    let position = |hash| found(backend, hash);
     assert_eq!(position(tx(b'b')).await.unwrap(), Some((h(1), 0)));
     assert_eq!(position(tx(b'x')).await.unwrap(), None, "the first is kept");
 }
@@ -363,7 +414,7 @@ async fn the_index_finds_transactions_and_counts_them(backend: &dyn Backend) {
     let parts = vec![index(b"b", &[(9, 1, 4)])];
     backend.put(h(12), Some(row(12, 0)), parts).await.unwrap();
 
-    let position = |hash| backend.find_transaction(hash);
+    let position = |hash| found(backend, hash);
     assert_eq!(
         position(tx(b'b')).await.unwrap(),
         Some((h(10), 1)),
@@ -400,7 +451,7 @@ async fn the_index_finds_transactions_and_counts_them(backend: &dyn Backend) {
 async fn an_index_counts_once_its_item_comes(backend: &dyn Backend) {
     let parts = vec![index(b"a", &[(7, 1, 3)])];
     backend.put(h(1), None, parts).await.unwrap();
-    let position = || backend.find_transaction(tx(b'a'));
+    let position = || found(backend, tx(b'a'));
     let totals = |namespace: Option<u64>| backend.totals(h(0)..=h(9), namespace.map(NamespaceId));
     assert_eq!(position().await.unwrap(), None);
     assert_eq!(totals(None).await.unwrap(), RangeTotals::default());
@@ -450,11 +501,22 @@ async fn a_refused_index_counts_apart(backend: &dyn Backend) {
     assert_eq!(only_second.refused, 0);
 }
 
-/// A write with an index that does not decode writes nothing.
+/// A write with an index that does not decode, or whose ranges do not match its transactions,
+/// writes nothing.
 ///
 /// Neither its row nor its other parts are kept.
 async fn a_write_with_a_bad_index_writes_nothing(backend: &dyn Backend) {
     let parts = vec![(VidCommon, bytes("v1")), (Index, bytes("not an index"))];
+    let write = backend.put(h(1), Some(row(1, 0)), parts);
+    assert!(write.await.is_err());
+    assert_eq!(backend.read(h(1), &Part::ALL).await.unwrap(), None);
+
+    // An index whose ranges do not match its transactions.
+    let (_, data) = index(b"ab", &[(7, 2, 20)]);
+    let mut short: PayloadIndex = store_api::encoding::decode(&data).unwrap();
+    short.ranges.pop();
+    let data = store_api::encoding::encode(&short).unwrap();
+    let parts = vec![(VidCommon, bytes("v1")), (Index, data)];
     let write = backend.put(h(1), Some(row(1, 0)), parts);
     assert!(write.await.is_err());
     assert_eq!(backend.read(h(1), &Part::ALL).await.unwrap(), None);
@@ -507,10 +569,115 @@ pub(crate) fn index(transactions: &[u8], namespaces: &[(u64, u64, u64)]) -> (Par
             bytes: namespaces.iter().map(|&(_, _, bytes)| bytes).sum(),
         },
         refused: None,
+        ranges: (0..transactions.len() as u64).map(range_of).collect(),
     };
     (Index, store_api::encoding::encode(&index).unwrap())
 }
 
+/// The bytes [`index`] gives the transaction at `position`.
+fn range_of(position: u64) -> Range<u64> {
+    10 * position..10 * position + 1 + position
+}
+
+/// The height and position of the transaction `hash`, as [`Backend::find_transaction`] finds it.
+async fn found(
+    backend: &dyn Backend,
+    hash: Commitment<Transaction>,
+) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    let place = backend.find_transaction(hash).await?;
+    Ok(place.map(|place| (place.height, place.position)))
+}
+
+/// Each indexed transaction is found with its namespace, its index there, and its bytes, by hash,
+/// by position, and among the transactions of its height or its namespace; and each namespace of a
+/// height is counted.
+async fn the_index_locates_transactions(backend: &dyn Backend) {
+    let parts = vec![index(b"abc", &[(7, 2, 20), (9, 1, 5)])];
+    backend.put(h(10), Some(row(10, 0)), parts).await.unwrap();
+    let location = |namespace, index_in_namespace, position| TransactionLocation {
+        namespace: NamespaceId(namespace),
+        index_in_namespace,
+        range: range_of(position),
+    };
+    let c = TransactionPlace {
+        height: h(10),
+        position: 2,
+        location: location(9, 0, 2),
+    };
+    assert_eq!(
+        backend.find_transaction(tx(b'c')).await.unwrap(),
+        Some(c.clone())
+    );
+    assert_eq!(backend.transaction_at(h(10), 2).await.unwrap(), Some(c));
+    let b = backend.transaction_at(h(10), 1).await.unwrap().unwrap();
+    assert_eq!(b.location, location(7, 1, 1));
+    assert_eq!(backend.transaction_at(h(10), 3).await.unwrap(), None);
+    assert_eq!(backend.transaction_at(h(11), 0).await.unwrap(), None);
+
+    let places = |height, namespace: Option<u64>, from, limit| async move {
+        let places = backend.transaction_places(h(height), namespace.map(NamespaceId), from, limit);
+        let places = places.await.unwrap();
+        places
+            .into_iter()
+            .inspect(|place| assert_eq!(place.height, h(height)))
+            .map(|place| (place.position, place.location))
+            .collect::<Vec<_>>()
+    };
+    let all = vec![
+        (0, location(7, 0, 0)),
+        (1, location(7, 1, 1)),
+        (2, location(9, 0, 2)),
+    ];
+    assert_eq!(places(10, None, 0, 10).await, all);
+    assert_eq!(places(10, None, 1, 1).await, all[1..2]);
+    assert_eq!(places(10, None, 3, 10).await, []);
+    assert_eq!(places(10, Some(7), 1, 10).await, all[1..2]);
+    assert_eq!(places(10, Some(9), 0, 10).await, all[2..]);
+    assert_eq!(places(10, Some(8), 0, 10).await, []);
+    assert_eq!(places(10, Some(u64::MAX), 0, 10).await, []);
+    assert_eq!(places(11, None, 0, 10).await, []);
+
+    let mut totals = backend.height_totals(h(10)).await.unwrap().unwrap();
+    totals.namespaces.sort_by_key(|(namespace, _)| namespace.0);
+    let of = |transactions, bytes| Totals {
+        transactions,
+        bytes,
+    };
+    assert_eq!(
+        totals,
+        HeightTotals {
+            namespaces: vec![(NamespaceId(7), of(2, 20)), (NamespaceId(9), of(1, 5))],
+            refused: false,
+        }
+    );
+    assert_eq!(backend.height_totals(h(11)).await.unwrap(), None);
+
+    // Neither counts before the item comes.
+    let parts = vec![index(b"d", &[(7, 1, 3)])];
+    backend.put(h(12), None, parts).await.unwrap();
+    assert_eq!(backend.transaction_at(h(12), 0).await.unwrap(), None);
+    assert_eq!(places(12, None, 0, 10).await, []);
+    assert_eq!(backend.height_totals(h(12)).await.unwrap(), None);
+}
+
 fn bytes(s: &str) -> Bytes {
     Bytes::from(s.to_string())
+}
+
+/// A lease is held by one holder, who may renew it, until its time runs out; leases of other
+/// names are apart, and taking one announces no change.
+async fn a_lease_has_one_holder_until_it_runs_out(backend: &impl Backend) {
+    let changes = backend.changes();
+    let short = Duration::from_millis(300);
+    assert!(backend.lease("a", "one", short).await.unwrap());
+    assert!(!backend.lease("a", "two", short).await.unwrap());
+    assert!(backend.lease("b", "two", short).await.unwrap());
+    assert!(backend.lease("a", "one", short).await.unwrap());
+    tokio::time::sleep(short * 2).await;
+    assert!(
+        backend.lease("a", "two", short).await.unwrap(),
+        "the time ran out"
+    );
+    assert!(!backend.lease("a", "one", short).await.unwrap());
+    assert!(!changes.has_changed().unwrap());
 }

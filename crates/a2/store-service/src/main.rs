@@ -7,16 +7,21 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
+use bytesize::ByteSize;
 use clap::Parser;
+use hotshot_metrics::{Metrics, prometheus::PrometheusMetrics};
 use membership::MembershipStore;
 use sqlx::PgPool;
 use store_service::{
     LocalStore,
     chain::ChainStore,
     epochs::EpochStore,
-    ingest,
+    ingest::{self, payloads::StagingLimit},
+    ops::{self, StoreMetrics},
     payload::{Objects, PayloadStore},
-    server, with_causes,
+    server,
+    state::StateStore,
+    with_causes,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
 use tonic::transport::{Server, server::TcpIncoming};
@@ -82,6 +87,21 @@ struct Options {
     )]
     upload_before_ack: bool,
 
+    /// How many bytes of staged payloads the payload directory may hold, such as `50GiB`, past
+    /// which the service takes no payloads until uploads make room.
+    ///
+    /// The deployment's other store services take them meanwhile. Once all of them are full,
+    /// consensus stops voting, as it does without a store. One payload taken below the limit may
+    /// pass it. It takes payloads again once uploads bring the directory a quarter below the
+    /// limit. Unbounded if unset.
+    #[arg(
+        long,
+        env = "ESPRESSO_STORE_SERVICE_MAX_STAGED_BYTES",
+        requires = "payload_dir",
+        value_parser = nonzero_size
+    )]
+    max_staged_bytes: Option<ByteSize>,
+
     /// The address of the consensus node's API, to take a share of its decide log and its payloads
     /// from.
     ///
@@ -94,6 +114,11 @@ struct Options {
     /// Older ones are deleted, but never the newest heights. Keeps everything if unset.
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_RETENTION")]
     retention: Option<humantime::Duration>,
+
+    /// Where to answer `/healthcheck`, `/version` and `/metrics` over HTTP, the metrics in the
+    /// Prometheus text format. Not served if unset.
+    #[arg(long, env = "ESPRESSO_STORE_SERVICE_OPS_ADDRESS")]
+    ops_address: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -119,9 +144,18 @@ async fn main() -> anyhow::Result<()> {
             anyhow!("the payload uploader stopped")
         });
     }
+    let limit = options
+        .max_staged_bytes
+        .zip(payloads.staged_bytes())
+        .map(|(max, staged)| StagingLimit {
+            staged,
+            max: max.as_u64(),
+        });
+    let staged = payloads.staged_bytes();
     let epochs = EpochStore::postgres(pool.clone()).await?;
-    let membership = MembershipStore::postgres(pool).await?;
-    let store = LocalStore::new(payloads, epochs, membership);
+    let membership = MembershipStore::postgres(pool.clone()).await?;
+    let states = StateStore::postgres(pool).await?;
+    let store = LocalStore::new(payloads, epochs, membership, states);
     if let Some(retention) = options.retention {
         let store = store.clone();
         tasks.spawn(async move {
@@ -135,10 +169,22 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    if let Some(address) = options.ops_address {
+        let registry = PrometheusMetrics::default();
+        let metrics = StoreMetrics::new(&*registry.subgroup("store".into()), staged);
+        let sampled = store.clone();
+        tasks.spawn(async move { metrics.sample(&sampled).await });
+        tasks.spawn(async move {
+            match ops::serve(address, registry).await {
+                Ok(()) => anyhow!("the operations server stopped"),
+                Err(err) => err,
+            }
+        });
+    }
     if let Some(addr) = options.consensus_api {
         tracing::info!(%addr, "taking a share of the decide log");
         let payloads = store.clone();
-        tasks.spawn(async move { ingest::payloads::run(addr, &payloads).await });
+        tasks.spawn(async move { ingest::payloads::run(addr, &payloads, limit).await });
         let ingester = store.clone();
         tasks.spawn(async move {
             ingest::run(addr, &ingester)
@@ -164,6 +210,15 @@ async fn main() -> anyhow::Result<()> {
     });
     let stopped = tasks.join_next().await.context("no task to run")?;
     Err(stopped.unwrap_or_else(|err| anyhow!("a task failed: {err}")))
+}
+
+/// A size of at least one byte, such as `50GiB`.
+fn nonzero_size(value: &str) -> Result<ByteSize, String> {
+    let size: ByteSize = value.parse()?;
+    if size.as_u64() == 0 {
+        return Err("must be more than zero".into());
+    }
+    Ok(size)
 }
 
 /// Logs to stdout, at the level `RUST_LOG` sets or INFO, as JSON when `RUST_LOG_FORMAT=json`.

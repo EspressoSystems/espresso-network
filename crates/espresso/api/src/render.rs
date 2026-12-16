@@ -1,12 +1,13 @@
 //! Consensus and query service types rendered as v2 proto messages.
 
-use std::{borrow::Borrow, collections::HashMap};
+use std::{borrow::Borrow, collections::HashMap, ops::Range};
 
 use ark_serialize::CanonicalSerialize;
+use bytes::Bytes;
+use committable::Committable;
 use espresso_types::{
-    AccountQueryData, BuilderSignature, FeeAccount, FeeAccountProof, FeeInfo, FeeMerkleProof,
-    Header, L1BlockInfo, NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction,
-    TxProof,
+    BuilderSignature, FeeAccount, FeeInfo, Header, L1BlockInfo, NUM_TXS_BYTE_LEN, NamespaceId,
+    NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction, TxProof,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -40,8 +41,9 @@ use hotshot_types::{
     network::BuilderType,
     signature_key::BLSPubKey,
     simple_certificate::{
-        Certificate2, CertificatePair, SimpleCertificate, SuccessThreshold, Threshold,
-        TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate, ViewSyncFinalizeCertificate2,
+        Certificate2, CertificatePair, LightClientStateUpdateCertificateV2, SimpleCertificate,
+        SuccessThreshold, Threshold, TimeoutCertificate2, TimeoutCertificate3, UpgradeCertificate,
+        ViewSyncFinalizeCertificate2,
     },
     simple_vote::{LockView, QuorumData2, Voteable},
     slh_dsa::SlhDsaPubKey,
@@ -165,7 +167,7 @@ impl From<&Header> for proto::HeaderV1 {
             payload_commitment: header.payload_commitment().to_string(),
             builder_commitment: builder_commitment(header),
             ns_table: Some(proto::NsTable {
-                bytes: header.ns_table().encode().to_vec(),
+                bytes: Bytes::copy_from_slice(&header.ns_table().encode()),
             }),
             block_merkle_tree_root: header.block_merkle_tree_root().to_string(),
             fee_merkle_tree_root: header.fee_merkle_tree_root().to_string(),
@@ -187,7 +189,7 @@ impl From<&Header> for proto::HeaderV3 {
             payload_commitment: header.payload_commitment().to_string(),
             builder_commitment: builder_commitment(header),
             ns_table: Some(proto::NsTable {
-                bytes: header.ns_table().encode().to_vec(),
+                bytes: Bytes::copy_from_slice(&header.ns_table().encode()),
             }),
             block_merkle_tree_root: header.block_merkle_tree_root().to_string(),
             fee_merkle_tree_root: header.fee_merkle_tree_root().to_string(),
@@ -212,7 +214,7 @@ fn header_v4(header: &Header) -> proto::HeaderV4 {
         payload_commitment: header.payload_commitment().to_string(),
         builder_commitment: builder_commitment(header),
         ns_table: Some(proto::NsTable {
-            bytes: header.ns_table().encode().to_vec(),
+            bytes: Bytes::copy_from_slice(&header.ns_table().encode()),
         }),
         block_merkle_tree_root: header.block_merkle_tree_root().to_string(),
         fee_merkle_tree_root: header.fee_merkle_tree_root().to_string(),
@@ -239,7 +241,7 @@ fn header_v5(header: &Header) -> proto::HeaderV5 {
         payload_commitment: header.payload_commitment().to_string(),
         builder_commitment: builder_commitment(header),
         ns_table: Some(proto::NsTable {
-            bytes: header.ns_table().encode().to_vec(),
+            bytes: Bytes::copy_from_slice(&header.ns_table().encode()),
         }),
         block_merkle_tree_root: header.block_merkle_tree_root().to_string(),
         fee_merkle_tree_root: header.fee_merkle_tree_root().to_string(),
@@ -474,7 +476,11 @@ impl TryFrom<&VidShare> for proto::VidShareResponse {
                             start: namespace.range().start as u64,
                             end: namespace.range().end as u64,
                         }),
-                        payload: namespace.payload().to_vec(),
+                        payload: namespace
+                            .payload()
+                            .iter()
+                            .map(|p| Bytes::copy_from_slice(p))
+                            .collect(),
                         mt_proofs: namespace
                             .mt_proofs()
                             .iter()
@@ -576,12 +582,38 @@ impl From<&[BlockSummaryQueryData<SeqTypes>]> for proto::BlockSummaryRangeRespon
     }
 }
 
-impl From<&[Leaf2<SeqTypes>]> for proto::CatchupLeafChainResponse {
-    fn from(leaves: &[Leaf2<SeqTypes>]) -> Self {
-        proto::CatchupLeafChainResponse {
-            leaves: leaves.iter().map(Into::into).collect(),
-        }
+/// The leaves, oldest first, with the certificate deciding the last one, which a chain before the
+/// new protocol does not have.
+impl TryFrom<(&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)>
+    for proto::CatchupLeafChainResponse
+{
+    type Error = tonic::Status;
+
+    fn try_from(
+        (leaves, certificate): (&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>),
+    ) -> Result<Self, Self::Error> {
+        Ok(proto::CatchupLeafChainResponse {
+            leaves: bincode_bytes(&leaves)?,
+            certificate: certificate.map(bincode_bytes).transpose()?,
+        })
     }
+}
+
+impl TryFrom<&LightClientStateUpdateCertificateV2<SeqTypes>> for proto::CatchupStateCertResponse {
+    type Error = tonic::Status;
+
+    fn try_from(cert: &LightClientStateUpdateCertificateV2<SeqTypes>) -> Result<Self, Self::Error> {
+        Ok(proto::CatchupStateCertResponse {
+            certificate: bincode_bytes(cert)?,
+        })
+    }
+}
+
+/// `value` in bincode, as catchup answers values that only clients decode.
+fn bincode_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<Bytes, tonic::Status> {
+    bincode::serialize(value)
+        .map(Bytes::from)
+        .map_err(|err| tonic::Status::internal(format!("encoding: {err}")))
 }
 
 impl TryFrom<&[NamespaceProofQueryData]> for proto::NamespaceProofRangeResponse {
@@ -687,30 +719,6 @@ impl From<v0_3::RewardAccountQueryDataV1> for proto::RewardAccountProofResponse 
             proof: Some(proto::RewardAccountProof {
                 account: format!("{account:#x}"),
                 proof: Some(proto::RewardMerkleProof { proof: Some(proof) }),
-            }),
-        }
-    }
-}
-
-impl From<AccountQueryData> for proto::FeeAccountProofResponse {
-    fn from(query: AccountQueryData) -> Self {
-        let AccountQueryData {
-            balance,
-            proof: FeeAccountProof { account, proof },
-        } = query;
-        let proof = match proof {
-            FeeMerkleProof::Presence(proof) => {
-                proto::fee_merkle_proof::Proof::Presence(proto::MerklePathResponse::from(&proof))
-            },
-            FeeMerkleProof::Absence(proof) => {
-                proto::fee_merkle_proof::Proof::Absence(proto::MerklePathResponse::from(&proof))
-            },
-        };
-        proto::FeeAccountProofResponse {
-            balance: balance.to_string(),
-            proof: Some(proto::FeeAccountProof {
-                account: format!("{account:#x}"),
-                proof: Some(proto::FeeMerkleProof { proof: Some(proof) }),
             }),
         }
     }
@@ -943,7 +951,7 @@ impl From<&UpgradeCertificate<SeqTypes>> for proto::UpgradeCertificate {
                 old_version: Some(cert.data.old_version.into()),
                 new_version: Some(cert.data.new_version.into()),
                 decide_by: cert.data.decide_by.u64(),
-                new_version_hash: cert.data.new_version_hash.clone(),
+                new_version_hash: cert.data.new_version_hash.clone().into(),
                 old_version_last_view: cert.data.old_version_last_view.u64(),
                 new_version_first_view: cert.data.new_version_first_view.u64(),
             }),
@@ -1024,9 +1032,9 @@ impl From<&ViewSyncFinalizeCertificate2<SeqTypes>> for proto::ViewSyncFinalizeCe
 impl From<&Payload> for proto::Payload {
     fn from(payload: &Payload) -> Self {
         proto::Payload {
-            raw_payload: payload.raw_payload().to_vec(),
+            raw_payload: Bytes::copy_from_slice(payload.raw_payload()),
             ns_table: Some(proto::NsTable {
-                bytes: payload.ns_table().encode().to_vec(),
+                bytes: Bytes::copy_from_slice(&payload.ns_table().encode()),
             }),
         }
     }
@@ -1045,7 +1053,7 @@ impl From<&Leaf2<SeqTypes>> for proto::Leaf2 {
             view_change_evidence: leaf.view_change_evidence.as_ref().map(Into::into),
             next_drb_result: leaf
                 .next_drb_result
-                .map(|result| result.to_vec())
+                .map(|result| Bytes::copy_from_slice(&result))
                 .unwrap_or_default(),
             with_epoch: leaf.with_epoch,
         }
@@ -1061,18 +1069,22 @@ impl From<&LeafQueryData<SeqTypes>> for proto::LeafResponse {
     }
 }
 
+/// `block` without its payload, whose bytes it hashes.
 impl From<&BlockQueryData<SeqTypes>> for proto::BlockResponse {
     fn from(block: &BlockQueryData<SeqTypes>) -> Self {
         proto::BlockResponse {
             header: Some(block.header().into()),
-            payload: Some(block.payload().into()),
             hash: block.hash().to_string(),
             size: block.size(),
             num_transactions: block.num_transactions(),
+            payload_blake3: blake3::hash(block.payload().raw_payload())
+                .to_hex()
+                .to_string(),
         }
     }
 }
 
+/// `payload` without its bytes, which it hashes.
 impl From<&PayloadQueryData<SeqTypes>> for proto::PayloadResponse {
     fn from(payload: &PayloadQueryData<SeqTypes>) -> Self {
         proto::PayloadResponse {
@@ -1080,8 +1092,95 @@ impl From<&PayloadQueryData<SeqTypes>> for proto::PayloadResponse {
             block_hash: payload.block_hash().to_string(),
             hash: payload.hash().to_string(),
             size: payload.size(),
-            data: Some(payload.data().into()),
+            blake3: blake3::hash(payload.data().raw_payload())
+                .to_hex()
+                .to_string(),
         }
+    }
+}
+
+/// The block whose header is `header`, from what describes its payload: the BLAKE3 hash `blake3`
+/// and `size` of its raw bytes, and how many transactions it holds.
+pub fn block_by_info(
+    header: &Header,
+    blake3: &[u8; 32],
+    size: u64,
+    num_transactions: u64,
+) -> proto::BlockResponse {
+    proto::BlockResponse {
+        header: Some(header.into()),
+        hash: header.commit().to_string(),
+        size,
+        num_transactions,
+        payload_blake3: blake3::Hash::from_bytes(*blake3).to_hex().to_string(),
+    }
+}
+
+/// The payload of the block whose header is `header`, from the BLAKE3 hash `blake3` and `size` of
+/// its raw bytes.
+pub fn payload_by_info(header: &Header, blake3: &[u8; 32], size: u64) -> proto::PayloadResponse {
+    proto::PayloadResponse {
+        height: header.height(),
+        block_hash: header.commit().to_string(),
+        hash: header.payload_commitment().to_string(),
+        size,
+        blake3: blake3::Hash::from_bytes(*blake3).to_hex().to_string(),
+    }
+}
+
+/// The summary of the block whose header is `header`, from what describes its payload: its `size`
+/// in bytes, how many transactions it holds, and how many transactions and bytes each of its
+/// `namespaces` with a transaction holds.
+pub fn block_summary_by_info(
+    header: &Header,
+    size: u64,
+    num_transactions: u64,
+    namespaces: impl IntoIterator<Item = (NamespaceId, proto::NamespaceInfo)>,
+) -> proto::BlockSummaryResponse {
+    proto::BlockSummaryResponse {
+        header: Some(header.into()),
+        hash: header.commit().to_string(),
+        size,
+        num_transactions,
+        namespaces: namespaces
+            .into_iter()
+            .map(|(namespace, info)| (namespace.0, info))
+            .collect(),
+    }
+}
+
+/// The transaction `transaction` of the block whose header is `header`, at `index` of the block
+/// and at `pos_in_namespace` of its namespace.
+pub fn transaction_by_place(
+    header: &Header,
+    transaction: &Transaction,
+    index: u64,
+    pos_in_namespace: u32,
+) -> proto::TransactionResponse {
+    proto::TransactionResponse {
+        transaction: Some(transaction.into()),
+        hash: transaction.commit().to_string(),
+        index,
+        block_hash: header.commit().to_string(),
+        block_height: header.height(),
+        namespace: transaction.namespace().0,
+        pos_in_namespace,
+    }
+}
+
+/// The AvidmGf2 proof of the transaction at `pos_in_namespace` of the namespace that `ns_proof`
+/// proves.
+pub fn avidm_gf2_tx_proof(
+    pos_in_namespace: u32,
+    ns_proof: proto::NsProofPayload,
+) -> proto::TxProof {
+    // As `TxIndex::to_bytes` encodes it.
+    let tx_index = u64::from(pos_in_namespace).to_le_bytes()[..NUM_TXS_BYTE_LEN].to_vec();
+    proto::TxProof {
+        proof: Some(proto::tx_proof::Proof::V2(proto::AvidmGf2TxProof {
+            tx_index: tx_index.into(),
+            ns_proof: Some(ns_proof),
+        })),
     }
 }
 
@@ -1243,7 +1342,7 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 schnorr_vk: Some((&event.schnorrVK).into()),
                 commission: u32::from(event.commission),
                 bls_sig: Some((&event.blsSig).into()),
-                schnorr_sig: event.schnorrSig.to_vec(),
+                schnorr_sig: Bytes::copy_from_slice(&event.schnorrSig),
                 metadata_uri: event.metadataUri.clone(),
             }),
             StakeTableEvent::RegisterV3(event) => Event::RegisterV3(proto::ValidatorRegisteredV3 {
@@ -1252,9 +1351,9 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 schnorr_vk: Some((&event.schnorrVK).into()),
                 commission: u32::from(event.commission),
                 bls_sig: Some((&event.blsSig).into()),
-                schnorr_sig: event.schnorrSig.to_vec(),
+                schnorr_sig: Bytes::copy_from_slice(&event.schnorrSig),
                 metadata_uri: event.metadataUri.clone(),
-                x25519_key: event.x25519Key.to_vec(),
+                x25519_key: Bytes::copy_from_slice(event.x25519Key.as_slice()),
                 p2p_addr: event.p2pAddr.clone(),
             }),
             StakeTableEvent::Deregister(event) => Event::Deregister(proto::ValidatorExit {
@@ -1292,7 +1391,7 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                     bls_vk: Some((&event.blsVK).into()),
                     schnorr_vk: Some((&event.schnorrVK).into()),
                     bls_sig: Some((&event.blsSig).into()),
-                    schnorr_sig: event.schnorrSig.to_vec(),
+                    schnorr_sig: Bytes::copy_from_slice(&event.schnorrSig),
                 })
             },
             StakeTableEvent::CommissionUpdate(event) => {
@@ -1306,7 +1405,7 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
             StakeTableEvent::X25519KeyUpdate(event) => {
                 Event::X25519KeyUpdate(proto::X25519KeyUpdated {
                     validator: format!("{:#x}", event.validator),
-                    x25519_key: event.x25519Key.to_vec(),
+                    x25519_key: Bytes::copy_from_slice(event.x25519Key.as_slice()),
                 })
             },
             StakeTableEvent::P2pAddrUpdate(event) => Event::P2pAddrUpdate(proto::P2pAddrUpdated {
@@ -1351,8 +1450,9 @@ impl From<&AvidMNsProof> for proto::NsProofPayload {
     fn from(proof: &AvidMNsProof) -> Self {
         proto::NsProofPayload {
             ns_index: proof.0.ns_index as u64,
-            ns_payload: proof.0.ns_payload.to_vec(),
+            ns_payload: Bytes::copy_from_slice(&proof.0.ns_payload),
             ns_proof: proof.0.ns_proof.to_string(),
+            ns_payload_ref: None,
         }
     }
 }
@@ -1361,8 +1461,9 @@ impl From<&AvidmGf2NsProof> for proto::NsProofPayload {
     fn from(proof: &AvidmGf2NsProof) -> Self {
         proto::NsProofPayload {
             ns_index: proof.0.ns_index as u64,
-            ns_payload: proof.0.ns_payload.to_vec(),
+            ns_payload: Bytes::copy_from_slice(&proof.0.ns_payload),
             ns_proof: proof.0.ns_proof.to_string(),
+            ns_payload_ref: None,
         }
     }
 }
@@ -1375,21 +1476,21 @@ impl TryFrom<&TxProof> for proto::TxProof {
 
         let arm = match proof {
             TxProof::V0(advz) => Proof::V0(proto::AdvzTxProof {
-                tx_index: advz.tx_index().to_bytes().to_vec(),
-                payload_num_txs: advz.payload_num_txs().to_payload_bytes().to_vec(),
+                tx_index: Bytes::copy_from_slice(&advz.tx_index().to_bytes()),
+                payload_num_txs: Bytes::copy_from_slice(&advz.payload_num_txs().to_payload_bytes()),
                 payload_proof_num_txs: Some(advz.payload_proof_num_txs().try_into()?),
-                payload_tx_table_entries: advz.payload_tx_table_entries().to_payload_bytes(),
+                payload_tx_table_entries: advz.payload_tx_table_entries().to_payload_bytes().into(),
                 payload_proof_tx_table_entries: Some(
                     advz.payload_proof_tx_table_entries().try_into()?,
                 ),
                 payload_proof_tx: advz.payload_proof_tx().map(TryInto::try_into).transpose()?,
             }),
             TxProof::V1(avidm) => Proof::V1(proto::AvidmTxProof {
-                tx_index: avidm.tx_index().to_bytes().to_vec(),
+                tx_index: Bytes::copy_from_slice(&avidm.tx_index().to_bytes()),
                 ns_proof: Some(avidm.ns_proof().into()),
             }),
             TxProof::V2(gf2) => Proof::V2(proto::AvidmGf2TxProof {
-                tx_index: gf2.tx_index().to_bytes().to_vec(),
+                tx_index: Bytes::copy_from_slice(&gf2.tx_index().to_bytes()),
                 ns_proof: Some(gf2.ns_proof().into()),
             }),
         };
@@ -1428,7 +1529,7 @@ impl From<&Transaction> for proto::Transaction {
     fn from(tx: &Transaction) -> Self {
         proto::Transaction {
             namespace: tx.namespace().0,
-            payload: tx.payload().to_vec(),
+            payload: Bytes::copy_from_slice(tx.payload()),
         }
     }
 }
@@ -1466,25 +1567,19 @@ impl TryFrom<&TransactionWithProofQueryData<SeqTypes>> for proto::TransactionWit
 
 impl From<&BlockSummaryQueryData<SeqTypes>> for proto::BlockSummaryResponse {
     fn from(summary: &BlockSummaryQueryData<SeqTypes>) -> Self {
-        proto::BlockSummaryResponse {
-            header: Some((&summary.header).into()),
-            hash: summary.hash.to_string(),
-            size: summary.size,
-            num_transactions: summary.num_transactions,
-            namespaces: summary
-                .namespaces
-                .iter()
-                .map(|(namespace, info)| {
-                    (
-                        namespace.0,
-                        proto::NamespaceInfo {
-                            num_transactions: info.num_transactions,
-                            size: info.size,
-                        },
-                    )
-                })
-                .collect(),
-        }
+        let namespaces = summary.namespaces.iter().map(|(namespace, info)| {
+            let info = proto::NamespaceInfo {
+                num_transactions: info.num_transactions,
+                size: info.size,
+            };
+            (*namespace, info)
+        });
+        block_summary_by_info(
+            &summary.header,
+            summary.size,
+            summary.num_transactions,
+            namespaces,
+        )
     }
 }
 
@@ -1514,8 +1609,8 @@ impl TryFrom<&NsProof> for proto::NsProof {
 
         let arm = match proof {
             NsProof::V0(advz) => Proof::V0(proto::AdvzNsProof {
-                ns_index: advz.ns_index.to_bytes().to_vec(),
-                ns_payload: advz.ns_payload.as_bytes_slice().to_vec(),
+                ns_index: Bytes::copy_from_slice(&advz.ns_index.to_bytes()),
+                ns_payload: Bytes::copy_from_slice(advz.ns_payload.as_bytes_slice()),
                 ns_proof: advz.ns_proof.as_ref().map(TryInto::try_into).transpose()?,
             }),
             NsProof::V1(avidm) => Proof::V1(avidm.into()),
@@ -1529,11 +1624,74 @@ impl TryFrom<&NsProof> for proto::NsProof {
 impl TryFrom<&NamespaceProofQueryData> for proto::NamespaceProofResponse {
     type Error = tonic::Status;
 
+    /// The response carrying the namespace's bytes inline, whatever their size; see
+    /// [`proto::NamespaceProofResponse::of`] for one that references large namespaces.
     fn try_from(data: &NamespaceProofQueryData) -> Result<Self, Self::Error> {
         Ok(proto::NamespaceProofResponse {
             proof: data.proof.as_ref().map(TryInto::try_into).transpose()?,
-            transactions: data.transactions.iter().map(Into::into).collect(),
         })
+    }
+}
+
+/// The most bytes of a namespace that a namespace proof carries. The bytes of a larger namespace
+/// are referenced instead, and clients fetch them from the payload route with a range request, so
+/// that an API server does not carry them in every proof.
+pub const NS_PAYLOAD_INLINE_LIMIT: u64 = 64 << 10;
+
+/// Where a namespace's bytes are: the payload's VID commitment, as the payload route takes it, and
+/// the namespace's byte range in the payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NsPlace {
+    pub payload_commitment: String,
+    pub range: Range<u64>,
+}
+
+impl NsPlace {
+    /// Whether the namespace is too large to carry inline.
+    pub fn is_large(&self) -> bool {
+        self.range.end.saturating_sub(self.range.start) > NS_PAYLOAD_INLINE_LIMIT
+    }
+
+    fn reference(&self) -> proto::NsPayloadRef {
+        proto::NsPayloadRef {
+            payload_commitment: self.payload_commitment.clone(),
+            start: self.range.start,
+            end: self.range.end,
+        }
+    }
+}
+
+impl proto::NsProofPayload {
+    /// Replaces the namespace's bytes by a reference to `place`, where they are, if the namespace
+    /// is too large to carry inline.
+    pub fn reference_if_large(&mut self, place: &NsPlace) {
+        if place.is_large() {
+            self.ns_payload = Bytes::new();
+            self.ns_payload_ref = Some(place.reference());
+        }
+    }
+}
+
+impl proto::NamespaceProofResponse {
+    /// The response for `data`, whose namespace is at `place`, referencing the namespace's bytes
+    /// if it is too large to carry inline. A legacy ADVZ proof carries them whatever their size.
+    pub fn of(
+        data: &NamespaceProofQueryData,
+        place: Option<&NsPlace>,
+    ) -> Result<Self, tonic::Status> {
+        let mut response = Self::try_from(data)?;
+        if let (Some(place), Some(proto::NsProof { proof: Some(proof) })) =
+            (place, response.proof.as_mut())
+        {
+            match proof {
+                proto::ns_proof::Proof::V1(payload) | proto::ns_proof::Proof::V2(payload) => {
+                    payload.reference_if_large(place)
+                },
+                proto::ns_proof::Proof::V0(_) | proto::ns_proof::Proof::V1IncorrectEncoding(_) => {
+                },
+            }
+        }
+        Ok(response)
     }
 }
 

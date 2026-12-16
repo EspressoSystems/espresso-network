@@ -25,8 +25,10 @@ service DecideLog {
   // subscription gets `Progress`, the newest decide's view, whenever it advances.
   //
   // Each subscription also gets, between its entries: the stake table of each epoch from that of
-  // the first entry it was sent on, once the node has built it, and the service records of the
-  // epoch of the newest entry it was sent, again whenever the node holds more of them.
+  // the first entry it was sent on, once the node has built it, the service records of the
+  // epoch of the newest entry it was sent, again whenever the node holds more of them, and the
+  // L1 stake-table events the node holds after those the subscriber holds, again whenever the
+  // node holds more of them.
   rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
 
   // Frees the entries of the heights in the given ranges. The caller has made them durable.
@@ -78,7 +80,11 @@ message AckPayloadRequest {
   bytes payload_commitment = 2;
 }
 
-message SubscribeRequest {}
+message SubscribeRequest {
+  // The L1 block up to which the subscriber holds every stake-table event; absent if it holds
+  // none. The node sends the events after it.
+  optional uint64 events_until = 1;
+}
 
 message SubscribeResponse {
   oneof event {
@@ -87,6 +93,7 @@ message SubscribeResponse {
     StakeTable stake_table = 3;
     ServiceRecords service_records = 4;
     Progress progress = 5;
+    StakeEvents stake_events = 6;
   }
 }
 
@@ -95,12 +102,30 @@ message Progress {
   uint64 newest_view = 1;
 }
 
-// The stake table of an epoch.
+// The stake table of an epoch, and what the node stores of the epoch's membership.
 message StakeTable {
   uint64 epoch = 1;
 
   // The table's entries, bincode-encoded as consensus nodes exchange them.
   bytes table = 2;
+
+  // The validators of the table with the block reward and the table's hash, and every validator
+  // registered on L1 then: a bincode-encoded `EpochMembership` of the `membership` crate with only
+  // its `stake` and `validators`, in the format `Start.body_format` announces. Empty if the node
+  // stores neither, as for an epoch that runs on the genesis stake table.
+  bytes membership = 3;
+}
+
+// L1 stake-table events the node holds, the next in L1 order after those sent before.
+message StakeEvents {
+  // The node holds every event up to this L1 block: with those sent before, these are all of
+  // them up to it.
+  uint64 until = 1;
+
+  // The events, each with its L1 block and log index: a JSON-encoded list of `[[block, index],
+  // event]` with `StakeTableEvent` of `espresso-types`, in the format `Start.body_format`
+  // announces.
+  bytes events = 2;
 }
 
 // The records the validators signed about their API services for an epoch, newest per
@@ -116,7 +141,8 @@ message Start {
   // The earliest entry the node keeps; absent if it keeps none.
   optional uint64 earliest_height = 1;
 
-  // The format of every `Body` on this stream. A subscriber that cannot read it should stop.
+  // The format of every `Body` and of the encoded table and membership of every `StakeTable` on
+  // this stream. A subscriber that cannot read it should stop.
   uint32 body_format = 2;
 
   // How many views behind the newest decide an entry is final: the node decides no height

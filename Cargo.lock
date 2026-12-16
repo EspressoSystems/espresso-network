@@ -968,6 +968,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "api-service"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "axum",
+ "bincode",
+ "blake3",
+ "bytes",
+ "chain-api",
+ "clap",
+ "committable",
+ "consensus-api",
+ "consensus-store",
+ "either",
+ "espresso-api",
+ "espresso-catchup",
+ "espresso-contract-deployer",
+ "espresso-genesis",
+ "espresso-types",
+ "futures",
+ "hotshot-contract-adapter",
+ "hotshot-metrics",
+ "hotshot-query-service-types",
+ "hotshot-types",
+ "http-client",
+ "http-wire",
+ "jf-advz",
+ "jf-merkle-tree-compat",
+ "light-client",
+ "membership",
+ "object_store",
+ "rand 0.8.6",
+ "reqwest 0.12.28",
+ "serde_json",
+ "store-api",
+ "store-service",
+ "tokio",
+ "tonic",
+ "tonic-reflection",
+ "tonic-rest",
+ "tower 0.4.13",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+ "url",
+ "vbs",
+ "versions",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2690,7 +2740,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
  "test-utils",
  "thiserror 2.0.18",
  "tokio",
@@ -3829,6 +3878,9 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bincode",
+ "blake3",
+ "bytes",
  "chrono",
  "committable",
  "either",
@@ -3872,9 +3924,12 @@ name = "espresso-catchup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ark-serialize 0.5.0",
  "async-lock",
  "async-trait",
+ "axum",
  "bincode",
+ "bytes",
  "committable",
  "espresso-api",
  "espresso-types",
@@ -3888,12 +3943,15 @@ dependencies = [
  "light-client",
  "parking_lot",
  "priority-queue",
+ "rand 0.8.6",
  "reqwest 0.12.28",
  "serde",
+ "tagged-base64",
  "test-log",
  "test-utils",
  "tokio",
  "tokio-util",
+ "tonic",
  "tracing",
  "url",
  "vbs",
@@ -4101,6 +4159,7 @@ dependencies = [
  "blake3",
  "bs58",
  "byteorder",
+ "bytes",
  "chrono",
  "clap",
  "client",
@@ -6736,6 +6795,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "bytes",
+ "committable",
  "consensus-store",
  "espresso-types",
  "futures",
@@ -6748,6 +6808,7 @@ dependencies = [
  "sqlx-refinery",
  "tempfile",
  "test-utils",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "versions",
@@ -8629,6 +8690,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -8653,12 +8715,14 @@ dependencies = [
  "tokio",
  "tokio-native-tls",
  "tokio-rustls",
+ "tokio-util",
  "tower 0.5.3",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams 0.4.2",
  "web-sys",
  "webpki-roots 1.0.10",
 ]
@@ -8701,7 +8765,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
+ "wasm-streams 0.5.0",
  "web-sys",
 ]
 
@@ -10103,8 +10167,10 @@ dependencies = [
  "alloy",
  "anyhow",
  "async-trait",
+ "axum",
  "blake3",
  "bytes",
+ "bytesize",
  "clap",
  "committable",
  "consensus-api",
@@ -10112,13 +10178,17 @@ dependencies = [
  "espresso-types",
  "futures",
  "hotshot-contract-adapter",
+ "hotshot-metrics",
  "hotshot-query-service-types",
  "hotshot-types",
+ "http-wire",
  "humantime",
  "jf-advz",
  "membership",
  "object_store",
+ "reqwest 0.12.28",
  "serde",
+ "serde_json",
  "sqlx",
  "sqlx-refinery",
  "store-api",
@@ -10797,11 +10867,13 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
  "tracing",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -11538,6 +11610,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23939e44bb9a5d7576fa2b563dc2e136628f1224e88a8deed09e04858b77871f"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

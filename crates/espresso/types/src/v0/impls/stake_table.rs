@@ -61,6 +61,7 @@ use humantime::format_duration;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use num_traits::{FromPrimitive, Zero};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(feature = "node")]
 use tokio::spawn;
@@ -94,13 +95,11 @@ use super::{traits::MembershipPersistence, v0_3::StakeTableUpdateTask};
 use crate::traits::EventsPersistenceRead;
 #[cfg(feature = "node")]
 use crate::v0_1::L1Provider;
-#[cfg(feature = "node")]
-use crate::v0_3::{BLOCKS_PER_YEAR, INFLATION_RATE};
 use crate::{
     v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
     v0_3::{
-        COMMISSION_BASIS_POINTS, EventSortingError, ExpectedStakeTableError, FetchRewardError,
-        MILLISECONDS_PER_YEAR, RewardAmount, StakeTableError,
+        BLOCKS_PER_YEAR, COMMISSION_BASIS_POINTS, EventSortingError, ExpectedStakeTableError,
+        FetchRewardError, INFLATION_RATE, MILLISECONDS_PER_YEAR, RewardAmount, StakeTableError,
     },
 };
 
@@ -239,7 +238,9 @@ fn sort_stake_table_events(
     Ok(events)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The stake table contract's state as its events build it, which an epoch root's
+/// `next_stake_table_hash` commits to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StakeTableState {
     validators: RegisteredValidatorMap,
     validator_exits: HashSet<Address>,
@@ -1233,7 +1234,7 @@ const DECAF_STAKE_TABLE_CONTRACT: Address = address!("0x40304fbe94d5e7d1492dd90c
 /// wrong ones, diverging from the rest of the network and losing consensus.
 /// `assert_known_initial_supply_matches_l1` (below, in tests) guards against this by fetching
 /// the value from L1 and comparing it to the constant.
-fn known_initial_supply(chain_id: ChainId, stake_table_contract: Address) -> Option<U256> {
+pub fn known_initial_supply(chain_id: ChainId, stake_table_contract: Address) -> Option<U256> {
     if chain_id == MAINNET_CHAIN_ID && stake_table_contract == MAINNET_STAKE_TABLE_CONTRACT {
         Some(U256::from(MAINNET_INITIAL_SUPPLY_WEI))
     } else if chain_id == DECAF_CHAIN_ID && stake_table_contract == DECAF_STAKE_TABLE_CONTRACT {
@@ -1720,15 +1721,7 @@ impl Fetcher {
     /// obtained via `initial_supply_or_fetch`.
     #[cfg(feature = "node")]
     pub async fn fetch_fixed_block_reward(&self) -> Result<RewardAmount, FetchRewardError> {
-        let initial_supply = self.initial_supply_or_fetch().await?;
-
-        let reward = ((initial_supply * U256::from(INFLATION_RATE)) / U256::from(BLOCKS_PER_YEAR))
-            .checked_div(U256::from(COMMISSION_BASIS_POINTS))
-            .ok_or(FetchRewardError::DivisionByZero(
-                "COMMISSION_BASIS_POINTS is zero",
-            ))?;
-
-        Ok(RewardAmount(reward))
+        fixed_block_reward(self.initial_supply_or_fetch().await?)
     }
 
     /// Fetches and updates the initial token supply.
@@ -2185,6 +2178,17 @@ pub fn calculate_proportion_staked_and_reward_rate(
     tracing::debug!("rp={reward_rate}");
 
     Ok((proportion_staked, reward_rate))
+}
+
+/// The fixed block reward of a token with `initial_supply`, which versions before the dynamic
+/// block reward pay.
+pub fn fixed_block_reward(initial_supply: U256) -> Result<RewardAmount, FetchRewardError> {
+    let reward = ((initial_supply * U256::from(INFLATION_RATE)) / U256::from(BLOCKS_PER_YEAR))
+        .checked_div(U256::from(COMMISSION_BASIS_POINTS))
+        .ok_or(FetchRewardError::DivisionByZero(
+            "COMMISSION_BASIS_POINTS is zero",
+        ))?;
+    Ok(RewardAmount(reward))
 }
 
 pub(crate) fn compute_block_reward(

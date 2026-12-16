@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, NsTable, SeqTypes, Transaction,
+    ChainConfig, NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
@@ -24,13 +24,14 @@ use hotshot_types::{
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
-use membership::{EpochMembership, MembershipStore, StakeEvents};
+use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
-    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
-    RangeTotals, Record, Store,
+    BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
+    PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
+    TransactionPlace,
 };
 
-use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore};
+use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore, state::StateStore};
 
 /// The stores of a deployment in this process.
 ///
@@ -41,16 +42,24 @@ pub struct LocalStore {
     payloads: PayloadStore,
     epochs: EpochStore,
     membership: MembershipStore,
+    states: StateStore,
 }
 
 impl LocalStore {
-    /// The store over `payloads`, the chain they are the payloads of, `epochs` and `membership`.
-    pub fn new(payloads: PayloadStore, epochs: EpochStore, membership: MembershipStore) -> Self {
+    /// The store over `payloads`, the chain they are the payloads of, `epochs`, `membership` and
+    /// `states`.
+    pub fn new(
+        payloads: PayloadStore,
+        epochs: EpochStore,
+        membership: MembershipStore,
+        states: StateStore,
+    ) -> Self {
         Self {
             chain: payloads.chain().clone(),
             payloads,
             epochs,
             membership,
+            states,
         }
     }
 
@@ -66,15 +75,6 @@ impl LocalStore {
         self.payloads.hold(commitment, ns_table, size, chunks).await
     }
 
-    /// Stores the stake table of `epoch` as consensus sent it.
-    pub async fn save_stake_table(
-        &self,
-        epoch: EpochNumber,
-        table: &[PeerConfig<SeqTypes>],
-    ) -> anyhow::Result<()> {
-        self.epochs.save_stake_table(epoch, table).await
-    }
-
     /// Joins the service records of `epoch` that consensus sent with those stored.
     ///
     /// Each is an encoded `SignedServiceRecord`; of each validator, the records with its highest
@@ -88,11 +88,14 @@ impl LocalStore {
     }
 
     /// Forgets the heights whose blocks are older than `retention`, but never the newest `keep`,
-    /// and the payloads no kept block has that were last in use before `retention`.
+    /// with the state after them, and the payloads no kept block has that were last in use before
+    /// `retention`.
     ///
     /// Returns how many payloads it deleted.
     pub async fn prune(&self, retention: Duration, keep: u64) -> anyhow::Result<usize> {
         self.chain.prune(retention, keep).await?;
+        let floor = self.chain.bounds().await?.floor;
+        self.states.prune_below(floor).await?;
         let unused_since = SystemTime::now()
             .checked_sub(retention)
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -124,6 +127,10 @@ impl Store for LocalStore {
 
     async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>> {
         self.chain.item(height).await
+    }
+
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        self.chain.items(heights).await
     }
 
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
@@ -166,8 +173,32 @@ impl Store for LocalStore {
     async fn find_transaction(
         &self,
         hash: &Commitment<Transaction>,
-    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+    ) -> anyhow::Result<Option<TransactionPlace>> {
         self.chain.find_transaction(hash).await
+    }
+
+    async fn transaction_at(
+        &self,
+        height: BlockNumber,
+        position: u64,
+    ) -> anyhow::Result<Option<TransactionPlace>> {
+        self.chain.transaction_at(height, position).await
+    }
+
+    async fn transaction_places(
+        &self,
+        height: BlockNumber,
+        namespace: Option<NamespaceId>,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        self.chain
+            .transaction_places(height, namespace, from, limit)
+            .await
+    }
+
+    async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {
+        self.chain.height_totals(height).await
     }
 
     async fn totals(
@@ -202,6 +233,10 @@ impl Store for LocalStore {
         self.membership.events(from, to, limit).await
     }
 
+    async fn checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        self.membership.checkpoint().await
+    }
+
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
         self.membership.drb_input(epoch).await
     }
@@ -230,6 +265,46 @@ impl Store for LocalStore {
         epoch: Option<EpochNumber>,
     ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>> {
         self.epochs.service_records(epoch).await
+    }
+
+    async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>> {
+        self.states.row(height).await
+    }
+
+    async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>> {
+        self.states.newest_row().await
+    }
+
+    async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>> {
+        self.states.reward_balances(height).await
+    }
+
+    async fn chain_config(
+        &self,
+        commitment: Commitment<ChainConfig>,
+    ) -> anyhow::Result<Option<ChainConfig>> {
+        self.states.chain_config(commitment).await
+    }
+
+    async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>> {
+        self.states.fee_balances().await
+    }
+
+    async fn save_state_row(
+        &self,
+        height: BlockNumber,
+        row: &StateRow,
+        rewards: Option<&RewardWrite>,
+    ) -> anyhow::Result<()> {
+        self.states.save_row(height, row, rewards).await
+    }
+
+    async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()> {
+        self.states.save_chain_config(config).await
+    }
+
+    async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()> {
+        self.states.save_fee_balances(balances).await
     }
 
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {
@@ -270,5 +345,30 @@ impl Store for LocalStore {
 
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()> {
         self.membership.save_drb_input(input).await
+    }
+
+    async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()> {
+        self.epochs.save_stake_table(epoch, table).await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        expected: Option<EpochNumber>,
+        checkpoint: &Checkpoint,
+    ) -> anyhow::Result<()> {
+        self.membership.save_checkpoint(expected, checkpoint).await
+    }
+
+    async fn forget_epochs_before(&self, epoch: EpochNumber) -> anyhow::Result<()> {
+        self.epochs.forget_stake_tables_before(epoch).await?;
+        self.membership.forget_before(epoch).await
+    }
+
+    async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
+        self.chain.lease(name, holder, ttl).await
     }
 }

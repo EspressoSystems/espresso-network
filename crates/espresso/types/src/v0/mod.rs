@@ -31,8 +31,9 @@ pub use impls::testing;
 pub use impls::{
     BuilderValidationError, EpochCommittees, EpochCommitteesError, EpochSnapshot, FeeError,
     LcContractFinalizedState, ProposalValidationError, RECENT_STAKE_TABLES_LIMIT,
-    StateValidationError, ValidatorSet, get_l1_deposits, preceding_root_height, retain_accounts,
-    startup_selection_versions, startup_validators, validators_from_l1_events,
+    StateValidationError, ValidatorSet, dynamic_block_reward, fixed_block_reward, get_l1_deposits,
+    known_initial_supply, peer_config, preceding_root_height, retain_accounts,
+    startup_selection_versions, startup_validators, validate_state_cert, validators_from_l1_events,
 };
 pub use nsproof::*;
 pub use txproof::*;

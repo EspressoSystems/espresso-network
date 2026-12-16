@@ -33,6 +33,7 @@ use hotshot_types::{
     utils::BuilderCommitment,
 };
 use tokio::time::timeout;
+use url::Url;
 use vbs::version::Version;
 
 use super::{DecidedState, Writer};
@@ -153,7 +154,12 @@ fn state_cert(epoch: u64) -> LightClientStateUpdateCertificateV2<TestTypes> {
 
 /// The views of the state certificates the store holds pending.
 fn pending_state_cert_views(store: &ConsensusStore<TestTypes, FlakyStore>) -> Vec<Vec<u8>> {
-    let table = Table::new("pending-state-certs").unwrap();
+    table_keys(store, "pending-state-certs")
+}
+
+/// The keys of `table` in `store`, in order.
+fn table_keys(store: &ConsensusStore<TestTypes, FlakyStore>, table: &str) -> Vec<Vec<u8>> {
+    let table = Table::new(table).unwrap();
     let snap = store.store().snapshot().unwrap();
     snap.range(&table, &KeyRange::all())
         .unwrap()
@@ -562,6 +568,10 @@ async fn decides_state_certificates() {
     assert_eq!(log[1].state_cert, Some(state_cert(3)));
     assert_eq!(store.load().unwrap().state_cert, Some(state_cert(3)));
     assert!(pending_state_cert_views(&store).is_empty());
+    assert_eq!(
+        table_keys(&store, "state-certs"),
+        [3u64.to_be_bytes().to_vec()]
+    );
 }
 
 /// A decide that skips an epoch root leaves its state certificate to the decide that fills the
@@ -647,6 +657,28 @@ async fn keeps_service_records_per_epoch() {
     records.sort_by_key(|record| record.signer.to_bytes());
     expected.sort_by_key(|record| record.signer.to_bytes());
     assert_eq!(records, expected);
+}
+
+/// The API services catchup asks are those of the records of every stored epoch, each once.
+#[tokio::test]
+async fn names_the_api_services_of_every_stored_epoch() {
+    let (mut writer, store) = writer();
+    assert!(store.api_service_urls().unwrap().is_empty());
+    for record in [
+        service_record(0, 1, 1),
+        service_record(1, 1, 1),
+        service_record(0, 2, 1),
+        service_record(2, 3, 1),
+    ] {
+        writer.append_service_record(&record);
+    }
+    settle(&mut writer).await;
+    let mut urls = store.api_service_urls().unwrap();
+    urls.sort();
+    let expected: Vec<Url> = (0..3)
+        .map(|index| format!("https://node-{index}.example/").parse().unwrap())
+        .collect();
+    assert_eq!(urls, expected);
 }
 
 /// More writes queued behind a stalled batch than the writer holds stop it, and nothing is

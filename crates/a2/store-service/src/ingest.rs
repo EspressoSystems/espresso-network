@@ -22,7 +22,10 @@ use consensus_api::{
         subscribe_response::Event,
     },
 };
-use espresso_types::{Leaf2, Payload, SeqTypes};
+use espresso_types::{
+    Leaf2, Payload, SeqTypes,
+    v0_3::{EventKey, StakeTableEvent},
+};
 use futures::StreamExt;
 use hotshot_types::{
     PeerConfig,
@@ -42,7 +45,7 @@ use hotshot_types::{
 };
 use jf_advz::VidScheme;
 use serde::de::DeserializeOwned;
-use store_api::{BlockState, Item, Parts, Store, wire};
+use store_api::{BlockState, EpochMembership, Item, Parts, Store, wire};
 use tokio::time::{interval, sleep};
 use tonic::transport::Channel;
 
@@ -100,7 +103,12 @@ pub struct BadEntry(anyhow::Error);
 /// What this service was sent and did not acknowledge goes to another subscription, or to this one
 /// after it reconnects, so nothing is missed.
 async fn ingest(client: &mut DecideLogClient<Channel>, store: &LocalStore) -> anyhow::Result<()> {
-    let mut stream = client.subscribe(SubscribeRequest {}).await?.into_inner();
+    // Reads only the mark: no event lies after the last block.
+    let events_until = store.events((u64::MAX, 0), 0, 0).await?.until;
+    let mut stream = client
+        .subscribe(SubscribeRequest { events_until })
+        .await?
+        .into_inner();
     let mut chain = Chain::default();
     let mut acks = interval(ACK_INTERVAL);
     loop {
@@ -147,6 +155,12 @@ async fn receive(store: &LocalStore, chain: &mut Chain, event: Event) -> anyhow:
             let epoch = EpochNumber::new(records.epoch);
             store.save_service_records(epoch, records.records).await?
         },
+        Event::StakeEvents(sent) => {
+            let events: Vec<(EventKey, StakeTableEvent)> = serde_json::from_slice(&sent.events)
+                .context("stake-table events")
+                .map_err(BadEntry)?;
+            store.save_events(sent.until, events).await?
+        },
     }
     Ok(())
 }
@@ -179,20 +193,36 @@ async fn begin(store: &LocalStore, chain: &mut Chain, start: Start) -> anyhow::R
     Ok(())
 }
 
-/// Stores the stake table of `table`, unless it does not decode.
+/// Stores the stake table of `table`, and the epoch's membership it carries, unless they do not
+/// decode.
 async fn save_stake_table(store: &LocalStore, table: StakeTable) -> anyhow::Result<()> {
     let epoch = table.epoch;
     match wire::decode::<Vec<PeerConfig<SeqTypes>>>(&table.table) {
         Ok(decoded) => {
             store
                 .save_stake_table(EpochNumber::new(epoch), &decoded)
+                .await?
+        },
+        Err(err) => tracing::warn!(
+            epoch,
+            err = %with_causes(&err),
+            "ignoring a stake table that does not decode",
+        ),
+    }
+    if table.membership.is_empty() {
+        return Ok(());
+    }
+    match wire::decode::<EpochMembership>(&table.membership) {
+        Ok(membership) => {
+            store
+                .save_membership(EpochNumber::new(epoch), membership)
                 .await
         },
         Err(err) => {
             tracing::warn!(
                 epoch,
                 err = %with_causes(&err),
-                "ignoring a stake table that does not decode",
+                "ignoring a membership that does not decode",
             );
             Ok(())
         },

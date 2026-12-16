@@ -26,20 +26,25 @@ sqlite   = [
 [dependencies]
 anyhow                      = { workspace = true }
 async-trait                 = { workspace = true }
+axum                        = { workspace = true }
 blake3                      = { workspace = true }
 bytes                       = { workspace = true }
+bytesize                    = { workspace = true }
 clap                        = { workspace = true }
 committable                 = { workspace = true }
 consensus-api               = { workspace = true }
 espresso-types              = { workspace = true }
 futures                     = { workspace = true }
+hotshot-metrics             = { workspace = true, features = ["prometheus"] }
 hotshot-query-service-types = { workspace = true }
 hotshot-types               = { workspace = true }
+http-wire                   = { workspace = true, features = ["server"] }
 humantime                   = { workspace = true }
 jf-advz                     = { workspace = true }
 membership                  = { workspace = true }
 object_store                = { workspace = true }
 serde                       = { workspace = true }
+serde_json                  = { workspace = true }
 sqlx                        = { workspace = true, optional = true }
 sqlx-refinery               = { workspace = true, optional = true }
 store-api                   = { workspace = true }
@@ -55,6 +60,7 @@ alloy                    = { workspace = true }
 consensus-store          = { workspace = true, features = ["testing"] }
 espresso-types           = { workspace = true, features = ["testing"] }
 hotshot-contract-adapter = { workspace = true }
+reqwest                  = { workspace = true }
 tempfile                 = { workspace = true }
 test-utils               = { workspace = true }
 versions                 = { workspace = true }
