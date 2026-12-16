@@ -41,7 +41,7 @@ use hotshot_contract_adapter::{
             ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, StakeTableV4Events, ValidatorRegisteredV4,
         },
     },
-    stake_table::SlhDsaKeyBytes,
+    stake_table::StakeTableSolError,
 };
 use hotshot_types::{
     addr::NetAddr, light_client::StateVerKey, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
@@ -225,11 +225,7 @@ pub async fn fetch_stake_table_entry(
     let from_block = initialized_at_block(provider, stake_table_address).await?;
 
     let fetch = |events: Vec<&'static str>, topic1: Option<Vec<B256>>, topic2: Option<B256>| {
-        let mut filter = Filter::new()
-            .address(stake_table_address)
-            .events(events)
-            .from_block(from_block)
-            .to_block(l1_block_number);
+        let mut filter = event_filter(stake_table_address, events, from_block, l1_block_number);
         if let Some(topic) = topic1 {
             filter = filter.topic1(topic);
         }
@@ -295,16 +291,30 @@ pub(crate) async fn fetch_registration(
     l1_block_number: u64,
 ) -> Result<Option<Registration>> {
     let from_block = initialized_at_block(provider, stake_table_address).await?;
-    let filter = Filter::new()
-        .address(stake_table_address)
-        .events(registration_events())
-        .from_block(from_block)
-        .to_block(l1_block_number)
-        .topic1(vec![address.into_word()]);
+    let filter = event_filter(
+        stake_table_address,
+        registration_events(),
+        from_block,
+        l1_block_number,
+    )
+    .topic1(vec![address.into_word()]);
     let block_range = configured_block_range()?;
     let logs =
         get_logs_adaptively(provider, filter, from_block, l1_block_number, block_range).await?;
     fold_registration(&logs)
+}
+
+fn event_filter(
+    stake_table_address: Address,
+    events: Vec<&'static str>,
+    from_block: u64,
+    to_block: u64,
+) -> Filter {
+    Filter::new()
+        .address(stake_table_address)
+        .events(events)
+        .from_block(from_block)
+        .to_block(to_block)
 }
 
 async fn initialized_at_block(
@@ -671,14 +681,18 @@ fn apply_registration_event(current: &mut Registration, event: StakeTableV3Event
     }
 }
 
-/// Apply a V4 event as the network does: the Schnorr proof decides `authenticated`, a
-/// registration whose SLH-DSA proof fails keeps the validator without the key, and a key update
-/// that does not verify is skipped.
+/// Apply a V4 event as the network does (`register_v4` and `update_keys_v4` of the stake table
+/// state): the Schnorr proof decides `authenticated`, a registration whose SLH-DSA proof fails
+/// keeps the validator without the key, and a key update that does not verify is skipped.
 fn apply_v4_registration_event(current: &mut Registration, event: StakeTableV4Events) {
     match event {
         StakeTableV4Events::ValidatorRegisteredV4(e) => {
             let schnorr = e.authenticate_schnorr().ok();
-            current.slh_dsa_public_key = e.authenticate_slh_dsa().ok().and_then(slh_dsa_key);
+            current.slh_dsa_public_key = e
+                .authenticate_slh_dsa()
+                .inspect_err(warn_if_unchecked)
+                .ok()
+                .map(SlhDsaPubKey::from);
             current.authenticated = schnorr.is_some();
             current.state_public_key = schnorr
                 .or_else(|| StateVerKey::try_from(EdOnBN254PointSol::from(e.schnorrVK)).ok());
@@ -687,24 +701,31 @@ fn apply_v4_registration_event(current: &mut Registration, event: StakeTableV4Ev
             current.x25519_public_key = parse_x25519_key(e.x25519Key.0);
             current.p2p_addr = e.p2pAddr.parse().ok();
         },
-        StakeTableV4Events::ConsensusKeysUpdatedV4(e) => {
-            if let Ok((schnorr, slh_dsa)) = e.authenticate() {
+        StakeTableV4Events::ConsensusKeysUpdatedV4(e) => match e.authenticate() {
+            Ok((schnorr, slh_dsa)) => {
                 current.state_public_key = Some(schnorr);
-                current.slh_dsa_public_key = slh_dsa_key(slh_dsa);
+                current.slh_dsa_public_key = Some(slh_dsa.into());
                 current.authenticated = true;
-            }
+            },
+            Err(err) => warn_if_unchecked(&err),
         },
-        StakeTableV4Events::SlhDsaKeyUpdated(e) => {
-            if let Ok(slh_dsa) = e.authenticate() {
-                current.slh_dsa_public_key = slh_dsa_key(slh_dsa);
-            }
+        StakeTableV4Events::SlhDsaKeyUpdated(e) => match e.authenticate() {
+            Ok(slh_dsa) => current.slh_dsa_public_key = Some(slh_dsa.into()),
+            Err(err) => warn_if_unchecked(&err),
         },
         _ => tracing::warn!("ignoring unexpected stake table event"),
     }
 }
 
-fn slh_dsa_key(key: SlhDsaKeyBytes) -> Option<SlhDsaPubKey> {
-    SlhDsaPubKey::try_from(key.as_slice()).ok()
+/// A proof that fails is skipped, as the network skips it. A verifier that failed before it
+/// checked the proof says nothing about it, so the key shown may be wrong: say so.
+fn warn_if_unchecked(err: &StakeTableSolError) {
+    if let StakeTableSolError::SlhDsaInternal(err) = err {
+        tracing::warn!(
+            %err,
+            "could not check an SLH-DSA proof of possession; its key is shown as not set or unchanged"
+        );
+    }
 }
 
 fn set_parsed_keys(current: &mut Registration, bls_vk: G2PointSol, schnorr_vk: EdOnBN254PointSol) {

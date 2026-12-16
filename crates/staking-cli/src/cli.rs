@@ -13,12 +13,15 @@ use alloy::{
 use anyhow::{Context, Result};
 use clap::Parser;
 use clap_serde_derive::ClapSerde;
-use hotshot_contract_adapter::sol_types::{
-    EspToken::{self, EspTokenEvents},
-    G2PointSol,
-    RewardClaim::RewardClaimEvents,
-    StakeTableV3::StakeTableV3Events,
-    StakeTableV4::StakeTableV4Events,
+use hotshot_contract_adapter::{
+    sol_types::{
+        EspToken::{self, EspTokenEvents},
+        G2PointSol,
+        RewardClaim::RewardClaimEvents,
+        StakeTableV3::StakeTableV3Events,
+        StakeTableV4::StakeTableV4Events,
+    },
+    stake_table::SlhDsaKeyBytes,
 };
 use hotshot_types::{light_client::StateVerKey, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey};
 
@@ -178,9 +181,7 @@ fn display_v4_event(event: &StakeTableV4Events) {
 }
 
 fn display_slh_dsa_vk(vk: FixedBytes<32>) -> String {
-    SlhDsaPubKey::try_from(vk.as_slice())
-        .map(|k| k.to_string())
-        .unwrap_or_else(|_| "<invalid>".to_string())
+    SlhDsaPubKey::from(SlhDsaKeyBytes::from(vk.0)).to_string()
 }
 
 // Events containing custom structs do not get the Debug derive, due to a bug in
