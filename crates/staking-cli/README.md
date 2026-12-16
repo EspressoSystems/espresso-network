@@ -101,6 +101,7 @@ Commands:
   account                 Print the signer account address
   register-validator      Register to become a validator
   update-consensus-keys   Update a validators Espresso consensus signing keys
+  update-slh-dsa-key      Set or replace a validator's SLH-DSA key. Needs a V4 stake table
   deregister-validator    Deregister a validator
   update-commission       Update validator commission rate
   update-metadata-uri     Update validator metadata URL
@@ -696,7 +697,12 @@ staking-cli register-validator \
     --p2p-addr validator.example.com:9000
 ```
 
-The `--x25519-key` and `--p2p-addr` arguments configure cliquenet peer discovery and are **required** on V3 stake
+On a V4 stake table, registration also needs the node's SLH-DSA key, `--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`,
+the tagged base64 key the node reads from `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`). The CLI signs your Ethereum address with
+it, the proof of possession nodes check. V4 registers no BLS key: such a validator takes part in consensus only from the
+switch to SLH-DSA. Older stake tables refuse `--slh-dsa-private-key`.
+
+The `--x25519-key` and `--p2p-addr` arguments configure cliquenet peer discovery and are **required** on V3 and V4 stake
 tables, unless `--espresso-mnemonic` supplies the x25519 key, in which case `--x25519-key` must be omitted. See
 [Configuring networking](#configuring-networking-x25519-key-and-p2p-address) for how to generate the x25519 key and the
 accepted address format.
@@ -813,6 +819,24 @@ staking-cli deregister-validator
     staking-cli update-consensus-keys --node-signatures signatures.json
     staking-cli update-consensus-keys --node-signatures signatures.toml --format toml
     ```
+
+    On a V4 stake table, add `--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`): V4 rotates the state key and the
+    SLH-DSA key together, and keeps the registered BLS key. The command refuses a BLS key other than the registered one,
+    because the node must keep signing with it until the network switches to SLH-DSA.
+
+### Setting your SLH-DSA key (StakeTable V4)
+
+Once the stake table contract is on V4, every validator registers the SLH-DSA key its node signs with. The key must be
+on chain two to three epochs before the network switches to SLH-DSA, or the validator cannot vote after the switch.
+
+```bash
+staking-cli update-slh-dsa-key --slh-dsa-private-key SLH_DSA_SHA2_128F_SIGNING_KEY~...
+```
+
+The key is the tagged base64 SLH-DSA private key the node reads from `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`; it can also
+come from the `SLH_DSA_PRIVATE_KEY` environment variable. Each SLH-DSA key can be registered once: to replace a key,
+register a new one. The CLI signs your Ethereum address with the key; with `--export-calldata` it signs
+`--sender-address`.
 
 ### Configuring networking (x25519 key and p2p address)
 

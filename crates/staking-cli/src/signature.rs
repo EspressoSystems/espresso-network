@@ -37,8 +37,8 @@ pub struct NodeSignatures {
     pub schnorr_signature: StateSignature,
 }
 
-// The tests turn `openssl` on through the dev-dependencies, so only this catches a release build
-// that cannot sign.
+// Signing needs `openssl`, which verification no longer does: without this, a build that dropped
+// the feature from `[dependencies]` would fail only when a command signs.
 const _: () = assert!(
     hotshot_types::slh_dsa::SUPPORTED,
     "staking-cli signs with SLH-DSA: enable the `openssl` feature of hotshot-types"
