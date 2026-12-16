@@ -1,0 +1,42 @@
+[package]
+name        = "store-service"
+description = "A deployment's store of the chain and the membership, served to API services"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+# Only the `postgres` tests use it.
+[package.metadata.cargo-udeps.ignore]
+development = ["test-utils"]
+
+[features]
+postgres = ["dep:sqlx", "dep:sqlx-refinery", "dep:tracing"]
+
+[dependencies]
+anyhow         = { workspace = true }
+async-trait    = { workspace = true }
+bytes          = { workspace = true }
+committable    = { workspace = true }
+espresso-types = { workspace = true }
+futures        = { workspace = true }
+hotshot-types  = { workspace = true }
+membership     = { workspace = true }
+serde          = { workspace = true }
+sqlx           = { workspace = true, optional = true }
+sqlx-refinery  = { workspace = true, optional = true }
+store-api      = { workspace = true }
+tokio          = { workspace = true, features = ["sync", "time", "rt"] }
+tonic          = { workspace = true }
+tracing        = { workspace = true, optional = true }
+
+[dev-dependencies]
+alloy                    = { workspace = true }
+consensus-store          = { workspace = true, features = ["testing"] }
+espresso-types           = { workspace = true, features = ["testing"] }
+hotshot-contract-adapter = { workspace = true }
+test-utils               = { workspace = true }
+tokio                    = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+versions                 = { workspace = true }
+
+[lints]
+workspace = true

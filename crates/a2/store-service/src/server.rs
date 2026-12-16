@@ -1,0 +1,374 @@
+//! The store service: a [`Store`] served over gRPC.
+
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use futures::{StreamExt, stream::BoxStream};
+use hotshot_types::data::{BlockNumber, EpochNumber};
+use store_api::{
+    Item, Lookup, Missing, Order, Store,
+    proto::{self, store_server::StoreServer},
+    wire::{
+        MAX_MESSAGE_SIZE, decode, decode_json, encode, encode_json, limit_from, part_from, part_to,
+        parts_from, range_from, range_to,
+    },
+};
+use tonic::{Request, Response, Status};
+
+/// The store service over `store`.
+///
+/// It answers what the store does not serve yet as unimplemented.
+pub fn server(store: Arc<dyn Store>) -> StoreServer<impl proto::store_server::Store> {
+    StoreServer::new(Service { store })
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE)
+}
+
+struct Service {
+    store: Arc<dyn Store>,
+}
+
+type Answer<T> = Result<Response<T>, Status>;
+
+#[tonic::async_trait]
+impl proto::store_server::Store for Service {
+    type ChangesStream = BoxStream<'static, Result<proto::ChangesResponse, Status>>;
+
+    async fn changes(&self, _: Request<proto::ChangesRequest>) -> Answer<Self::ChangesStream> {
+        let changes = self.store.changes().await.map_err(internal)?;
+        let responses = changes.map(|()| Ok(proto::ChangesResponse {}));
+        Ok(Response::new(responses.boxed()))
+    }
+
+    async fn get_bounds(
+        &self,
+        _: Request<proto::GetBoundsRequest>,
+    ) -> Answer<proto::GetBoundsResponse> {
+        let bounds = self.store.bounds().await.map_err(internal)?;
+        Ok(Response::new(proto::GetBoundsResponse {
+            floor: *bounds.floor,
+            newest: bounds.newest.map(|newest| *newest),
+        }))
+    }
+
+    async fn get_item(
+        &self,
+        request: Request<proto::GetItemRequest>,
+    ) -> Answer<proto::GetItemResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let item = self.store.item(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetItemResponse {
+            item: item.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_vid_common(
+        &self,
+        request: Request<proto::GetVidCommonRequest>,
+    ) -> Answer<proto::GetVidCommonResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let vid_common = self.store.vid_common(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetVidCommonResponse {
+            vid_common: vid_common
+                .as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(internal)?,
+        }))
+    }
+
+    async fn get_cert2(
+        &self,
+        request: Request<proto::GetCert2Request>,
+    ) -> Answer<proto::GetCert2Response> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let cert2 = self.store.cert2(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetCert2Response {
+            cert2: cert2.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_state_cert(
+        &self,
+        request: Request<proto::GetStateCertRequest>,
+    ) -> Answer<proto::GetStateCertResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let state_cert = self.store.state_cert(height).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStateCertResponse {
+            state_cert: state_cert
+                .as_ref()
+                .map(encode)
+                .transpose()
+                .map_err(internal)?,
+        }))
+    }
+
+    async fn get_record(
+        &self,
+        request: Request<proto::GetRecordRequest>,
+    ) -> Answer<proto::GetRecordResponse> {
+        let height = BlockNumber::new(request.into_inner().height);
+        let Some(record) = self.store.record(height).await.map_err(internal)? else {
+            return Ok(Response::new(proto::GetRecordResponse::default()));
+        };
+        let parts = record
+            .parts
+            .into_iter()
+            .map(|(part, value)| proto::PartValue {
+                part: part_to(part).into(),
+                value,
+            });
+        Ok(Response::new(proto::GetRecordResponse {
+            item: Some(record.item),
+            parts: parts.collect(),
+        }))
+    }
+
+    async fn get_height(
+        &self,
+        request: Request<proto::GetHeightRequest>,
+    ) -> Answer<proto::GetHeightResponse> {
+        use proto::get_height_request::Lookup as Sent;
+        let lookup = match request.into_inner().lookup {
+            Some(Sent::BlockHash(hash)) => Lookup::BlockHash(decode(&hash).map_err(invalid)?),
+            Some(Sent::Header(commitment)) => Lookup::Header(decode(&commitment).map_err(invalid)?),
+            Some(Sent::Payload(commitment)) => {
+                Lookup::Payload(decode(&commitment).map_err(invalid)?)
+            },
+            Some(Sent::BeforeUnixNanos(nanos)) => {
+                Lookup::Before(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
+            },
+            None => return Err(Status::invalid_argument("no lookup")),
+        };
+        let height = self.store.height_of(&lookup).await.map_err(internal)?;
+        Ok(Response::new(proto::GetHeightResponse {
+            height: height.map(|height| *height),
+        }))
+    }
+
+    async fn get_missing(
+        &self,
+        request: Request<proto::GetMissingRequest>,
+    ) -> Answer<proto::GetMissingResponse> {
+        let request = request.into_inner();
+        let what = match request.part {
+            None => Missing::Item,
+            Some(part) => Missing::Part(part_from(part).map_err(invalid)?),
+        };
+        let within = request
+            .within
+            .ok_or_else(|| Status::invalid_argument("no range"))?;
+        let within = range_from(within);
+        let limit = limit_from(request.limit);
+        let order = match request.newest_first {
+            true => Order::NewestFirst,
+            false => Order::OldestFirst,
+        };
+        let ranges = self.store.missing(what, within, limit, order);
+        let ranges = ranges.await.map_err(internal)?;
+        Ok(Response::new(proto::GetMissingResponse {
+            ranges: ranges.iter().map(range_to).collect(),
+        }))
+    }
+
+    async fn find_transaction(
+        &self,
+        request: Request<proto::FindTransactionRequest>,
+    ) -> Answer<proto::FindTransactionResponse> {
+        let hash = decode(&request.into_inner().hash).map_err(invalid)?;
+        let found = self.store.find_transaction(&hash).await.map_err(internal)?;
+        Ok(Response::new(proto::FindTransactionResponse {
+            height: found.map(|(height, _)| *height),
+            position: found.map_or(0, |(_, position)| position),
+        }))
+    }
+
+    async fn get_totals(
+        &self,
+        request: Request<proto::GetTotalsRequest>,
+    ) -> Answer<proto::GetTotalsResponse> {
+        let request = request.into_inner();
+        let heights = BlockNumber::new(request.first)..=BlockNumber::new(request.last);
+        let namespace = request.namespace.map(espresso_types::NamespaceId);
+        let totals = self
+            .store
+            .totals(heights, namespace)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::GetTotalsResponse {
+            transactions: totals.transactions,
+            bytes: totals.bytes,
+        }))
+    }
+
+    async fn get_membership(
+        &self,
+        request: Request<proto::GetMembershipRequest>,
+    ) -> Answer<proto::GetMembershipResponse> {
+        let epoch = EpochNumber::new(request.into_inner().epoch);
+        let membership = self.store.membership(epoch).await.map_err(internal)?;
+        Ok(Response::new(proto::GetMembershipResponse {
+            membership: encode_json(&membership).map_err(internal)?,
+        }))
+    }
+
+    async fn get_memberships(
+        &self,
+        request: Request<proto::GetMembershipsRequest>,
+    ) -> Answer<proto::GetMembershipsResponse> {
+        let request = request.into_inner();
+        let before = request.before.map(EpochNumber::new);
+        let limit = limit_from(request.limit);
+        let memberships = self.store.memberships(before, limit).await;
+        let memberships = memberships.map_err(internal)?;
+        Ok(Response::new(proto::GetMembershipsResponse {
+            memberships: encode_json(&memberships).map_err(internal)?,
+        }))
+    }
+
+    async fn get_stakes(
+        &self,
+        request: Request<proto::GetStakesRequest>,
+    ) -> Answer<proto::GetStakesResponse> {
+        let request = request.into_inner();
+        let before = request.before.map(EpochNumber::new);
+        let limit = limit_from(request.limit);
+        let stakes = self.store.stakes(before, limit).await.map_err(internal)?;
+        Ok(Response::new(proto::GetStakesResponse {
+            stakes: encode_json(&stakes).map_err(internal)?,
+        }))
+    }
+
+    async fn get_events(
+        &self,
+        request: Request<proto::GetEventsRequest>,
+    ) -> Answer<proto::GetEventsResponse> {
+        let request = request.into_inner();
+        let from = (request.from_block, request.from_log_index);
+        let limit = limit_from(request.limit);
+        let events = self.store.events(from, request.to, limit).await;
+        let events = events.map_err(internal)?;
+        Ok(Response::new(proto::GetEventsResponse {
+            events: encode_json(&events).map_err(internal)?,
+        }))
+    }
+
+    async fn get_drb_input(
+        &self,
+        request: Request<proto::GetDrbInputRequest>,
+    ) -> Answer<proto::GetDrbInputResponse> {
+        let input = self.store.drb_input(request.into_inner().epoch).await;
+        let input = input.map_err(internal)?;
+        Ok(Response::new(proto::GetDrbInputResponse {
+            input: input.as_ref().map(encode).transpose().map_err(internal)?,
+        }))
+    }
+
+    async fn get_payload(
+        &self,
+        _: Request<proto::GetPayloadRequest>,
+    ) -> Answer<proto::GetPayloadResponse> {
+        Err(not_served("GetPayload"))
+    }
+
+    async fn get_payload_status(
+        &self,
+        _: Request<proto::GetPayloadStatusRequest>,
+    ) -> Answer<proto::GetPayloadStatusResponse> {
+        Err(not_served("GetPayloadStatus"))
+    }
+
+    async fn get_service_records(
+        &self,
+        _: Request<proto::GetServiceRecordsRequest>,
+    ) -> Answer<proto::GetServiceRecordsResponse> {
+        Err(not_served("GetServiceRecords"))
+    }
+
+    async fn save_block(
+        &self,
+        request: Request<proto::SaveBlockRequest>,
+    ) -> Answer<proto::SaveBlockResponse> {
+        let request = request.into_inner();
+        let item: Item = decode(&request.item).map_err(invalid)?;
+        let parts = parts_from(request.parts).map_err(invalid)?;
+        self.store
+            .save_block(&item, &parts)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveBlockResponse {}))
+    }
+
+    async fn save_parts(
+        &self,
+        request: Request<proto::SavePartsRequest>,
+    ) -> Answer<proto::SavePartsResponse> {
+        let request = request.into_inner();
+        let parts = parts_from(request.parts).map_err(invalid)?;
+        let height = BlockNumber::new(request.height);
+        self.store
+            .save_parts(height, &parts)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SavePartsResponse {}))
+    }
+
+    async fn save_membership(
+        &self,
+        request: Request<proto::SaveMembershipRequest>,
+    ) -> Answer<proto::SaveMembershipResponse> {
+        let request = request.into_inner();
+        let update = decode_json(&request.update).map_err(invalid)?;
+        let epoch = EpochNumber::new(request.epoch);
+        self.store
+            .save_membership(epoch, update)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::SaveMembershipResponse {}))
+    }
+
+    async fn save_events(
+        &self,
+        request: Request<proto::SaveEventsRequest>,
+    ) -> Answer<proto::SaveEventsResponse> {
+        let request = request.into_inner();
+        let events = decode_json(&request.events).map_err(invalid)?;
+        let saved = self.store.save_events(request.l1_finalized, events).await;
+        saved.map_err(internal)?;
+        Ok(Response::new(proto::SaveEventsResponse {}))
+    }
+
+    async fn save_drb_input(
+        &self,
+        request: Request<proto::SaveDrbInputRequest>,
+    ) -> Answer<proto::SaveDrbInputResponse> {
+        let input = decode(&request.into_inner().input).map_err(invalid)?;
+        self.store.save_drb_input(input).await.map_err(internal)?;
+        Ok(Response::new(proto::SaveDrbInputResponse {}))
+    }
+
+    async fn clear_stake_tables(
+        &self,
+        _: Request<proto::ClearStakeTablesRequest>,
+    ) -> Answer<proto::ClearStakeTablesResponse> {
+        Err(not_served("ClearStakeTables"))
+    }
+
+    async fn lease(&self, _: Request<proto::LeaseRequest>) -> Answer<proto::LeaseResponse> {
+        Err(not_served("Lease"))
+    }
+}
+
+fn not_served(rpc: &str) -> Status {
+    Status::unimplemented(format!("this store service does not serve {rpc} yet"))
+}
+
+fn internal(err: anyhow::Error) -> Status {
+    Status::internal(format!("{err:#}"))
+}
+
+fn invalid(err: anyhow::Error) -> Status {
+    Status::invalid_argument(format!("{err:#}"))
+}
