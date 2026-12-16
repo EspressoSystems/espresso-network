@@ -164,7 +164,8 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
             .as_ref()
             .map(|m| Measurement::start(m.append_vid.clone()));
         let handle = self.tasks.spawn(async move {
-            let Ok(signature) = signer.sign(vid_share.epoch, vid_share.payload_commitment.as_ref())
+            let Ok(signature) =
+                signer.sign_or_placeholder(vid_share.epoch, vid_share.payload_commitment.as_ref())
             else {
                 error!("failed to sign VID share for storage");
                 return None;
@@ -208,7 +209,7 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
                 epoch: Some(epoch),
                 epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
             };
-            let Ok(signature) = signer.sign(Some(epoch), &[]) else {
+            let Ok(signature) = signer.sign_or_placeholder(Some(epoch), &[]) else {
                 error!("failed to sign DA proposal for storage");
                 return None;
             };

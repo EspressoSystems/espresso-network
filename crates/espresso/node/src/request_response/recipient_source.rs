@@ -10,7 +10,7 @@ use hotshot_new_protocol::network::Sender;
 use hotshot_types::{
     data::EpochNumber,
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
-    traits::election::Membership,
+    traits::{election::Membership, signature_key::SchemeId},
 };
 use request_response::recipient_source::RecipientSource as RecipientSourceTrait;
 use tracing::debug;
@@ -25,6 +25,8 @@ pub struct RecipientSource<P: SequencerPersistence> {
     pub memberships: EpochMembershipCoordinator<SeqTypes>,
     /// The public key of the node
     pub public_key: PubKey,
+    /// The node's SLH-DSA public key, when its private key holds an SLH-DSA secret.
+    pub slh_dsa_key: Option<PubKey>,
     /// Keys of the validators active at the L1 finalized block at startup, held or not; responders
     /// are these and the keys of the consensus-epoch table that the network holds at request time,
     /// deduplicated, without self.
@@ -33,17 +35,33 @@ pub struct RecipientSource<P: SequencerPersistence> {
     pub network: Sender<SeqTypes>,
 }
 
+impl<P: SequencerPersistence> RecipientSource<P> {
+    /// The scheme of the key this node names its requests by now (see [`request_scheme`]).
+    pub async fn request_scheme(&self) -> SchemeId {
+        request_scheme(&self.memberships, self.current_epoch().await)
+    }
+
+    async fn current_epoch(&self) -> EpochNumber {
+        self.consensus_handle
+            .current_epoch()
+            .await
+            .unwrap_or(EpochNumber::genesis())
+    }
+
+    /// This node's keys: its BLS key, and its SLH-DSA key when it holds an SLH-DSA secret.
+    fn own_keys(&self) -> Vec<PubKey> {
+        std::iter::once(self.public_key)
+            .chain(self.slh_dsa_key)
+            .collect()
+    }
+}
+
 /// Implement the RecipientSourceTrait, which allows the request-response protocol to derive the
 /// intended recipients for a given request
 #[async_trait]
 impl<P: SequencerPersistence> RecipientSourceTrait<Request, PubKey> for RecipientSource<P> {
     async fn get_expected_responders(&self, _request: &Request) -> Result<Vec<PubKey>> {
-        let current_epoch = self
-            .consensus_handle
-            .current_epoch()
-            .await
-            .unwrap_or(EpochNumber::genesis());
-        let membership = responder_membership(&self.memberships, current_epoch)?;
+        let membership = responder_membership(&self.memberships, self.current_epoch().await)?;
 
         let table_keys = membership
             .stake_table()
@@ -52,21 +70,32 @@ impl<P: SequencerPersistence> RecipientSourceTrait<Request, PubKey> for Recipien
             table_keys,
             &self.l1_finalized_peers,
             &self.network.peer_keys(),
-            &self.public_key,
+            &self.own_keys(),
         ))
     }
 }
 
-/// The `table_keys` and `l1_finalized_peers` that are in `held`, deduplicated, without `own_key`.
+/// The signature scheme of the stake table this node draws responders from at `current_epoch`
+/// (see [`responder_membership`]); its requests are named by its key of that scheme. BLS when no
+/// stake table is held.
+pub(crate) fn request_scheme(
+    memberships: &EpochMembershipCoordinator<SeqTypes>,
+    current_epoch: EpochNumber,
+) -> SchemeId {
+    responder_membership(memberships, current_epoch)
+        .map_or(SchemeId::Bls, |membership| membership.signature_scheme())
+}
+
+/// The `table_keys` and `l1_finalized_peers` that are in `held`, deduplicated, without `own_keys`.
 fn responders(
     table_keys: impl Iterator<Item = PubKey>,
     l1_finalized_peers: &[PubKey],
     held: &HashSet<PubKey>,
-    own_key: &PubKey,
+    own_keys: &[PubKey],
 ) -> Vec<PubKey> {
     let keys: BTreeSet<PubKey> = table_keys
         .chain(l1_finalized_peers.iter().copied())
-        .filter(|key| held.contains(key) && key != own_key)
+        .filter(|key| held.contains(key) && !own_keys.contains(key))
         .collect();
     keys.into_iter().collect()
 }
@@ -106,7 +135,9 @@ mod tests {
     use alloy::primitives::U256;
     use espresso_types::{EpochCommittees, v0_3::Fetcher};
     use hotshot_example_types::storage_types::TestStorage;
-    use hotshot_types::{PeerConfig, ValidatorConfig, traits::signature_key::SignatureKey};
+    use hotshot_types::{
+        PeerConfig, ValidatorConfig, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+    };
 
     use super::*;
 
@@ -128,11 +159,118 @@ mod tests {
         let l1_finalized = [key(2), key(3), key(4), own];
         let held = HashSet::from([key(1), key(3), own]);
 
-        let out = responders(table.into_iter(), &l1_finalized, &held, &own);
+        let out = responders(table.into_iter(), &l1_finalized, &held, &[own]);
 
         let mut expected = vec![key(1), key(3)];
         expected.sort();
         assert_eq!(out, expected);
+    }
+
+    /// The SLH-DSA key of the participant with index `i`.
+    fn slh_dsa_key(i: u8) -> PubKey {
+        PubKey::SlhDsa(
+            SlhDsaPrivKey::from_seed(&[i + 1; 48])
+                .expect("a seed of the right length")
+                .public_key(),
+        )
+    }
+
+    /// A node names its requests by its BLS key or by its SLH-DSA key, so neither is a responder.
+    #[test]
+    fn responders_leave_out_every_own_key() {
+        let own = [key(0), slh_dsa_key(0)];
+        let table = [own[1], slh_dsa_key(1), slh_dsa_key(2)];
+        let l1_finalized = [own[0], key(1), key(3), own[1]];
+        let held = HashSet::from([own[0], own[1], slh_dsa_key(1), key(1), key(3)]);
+
+        let out = responders(table.into_iter(), &l1_finalized, &held, &own);
+
+        let mut expected = vec![slh_dsa_key(1), key(1), key(3)];
+        expected.sort();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn responders_without_own_keys_are_every_held_key_once() {
+        let table = [key(1), key(2), key(3)];
+        let l1_finalized = [key(3), key(4), key(1)];
+        let held = HashSet::from([key(1), key(3), key(4), key(5)]);
+
+        let out = responders(table.into_iter(), &l1_finalized, &held, &[]);
+
+        let mut expected = vec![key(1), key(3), key(4)];
+        expected.sort();
+        assert_eq!(out, expected);
+    }
+
+    /// A membership whose genesis stake table names its validators by their SLH-DSA keys, holding
+    /// the stake tables for `FIRST_EPOCH` and the epoch after it.
+    fn slh_dsa_memberships() -> EpochMembershipCoordinator<SeqTypes> {
+        let peers: Vec<PeerConfig<SeqTypes>> = (0..STAKERS)
+            .map(|i| {
+                let config = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
+                    [7u8; 32],
+                    i,
+                    U256::from(100),
+                    true,
+                )
+                .public_config();
+                PeerConfig {
+                    stake_table_entry: slh_dsa_key(i as u8).stake_table_entry(U256::from(100)),
+                    ..config
+                }
+            })
+            .collect();
+        let committees = EpochCommittees::new(
+            peers.clone(),
+            peers,
+            None,
+            Fetcher::mock(),
+            EPOCH_HEIGHT,
+            EpochNumber::new(FIRST_EPOCH),
+        )
+        .expect("genesis without duplicate keys");
+        EpochMembershipCoordinator::new(
+            committees,
+            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
+            &TestStorage::default(),
+        )
+    }
+
+    /// Requests drawn from a BLS stake table are BLS requests: of the current epoch's table, and
+    /// of the newest table for a node below the first epoch.
+    #[tokio::test]
+    async fn request_scheme_of_a_bls_stake_table_is_bls() {
+        let memberships = memberships();
+
+        for epoch in [EpochNumber::new(FIRST_EPOCH), EpochNumber::genesis()] {
+            assert_eq!(
+                request_scheme(&memberships, epoch),
+                SchemeId::Bls,
+                "epoch {epoch}"
+            );
+        }
+    }
+
+    /// Requests drawn from an SLH-DSA stake table are SLH-DSA requests: of the current epoch's
+    /// table, and of the newest table for a node below the first epoch.
+    #[tokio::test]
+    async fn request_scheme_of_an_slh_dsa_stake_table_is_slh_dsa() {
+        let memberships = slh_dsa_memberships();
+        let membership = responder_membership(&memberships, EpochNumber::new(FIRST_EPOCH)).unwrap();
+        assert_eq!(
+            membership.signature_scheme(),
+            SchemeId::SlhDsa,
+            "setup: the stake table is an SLH-DSA table"
+        );
+
+        for epoch in [EpochNumber::new(FIRST_EPOCH), EpochNumber::genesis()] {
+            assert_eq!(
+                request_scheme(&memberships, epoch),
+                SchemeId::SlhDsa,
+                "epoch {epoch}"
+            );
+        }
     }
 
     /// A membership holding the stake tables for `FIRST_EPOCH` and the epoch after it.
