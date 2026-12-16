@@ -609,39 +609,7 @@ impl StakeTableState {
                     ..
                 } = reg;
 
-                // Reject if validator already exited
-                if self.validator_exits.contains(account) {
-                    return Err(StakeTableError::ValidatorAlreadyExited(*account));
-                }
-
-                let entry = self.validators.entry(*account);
-                if let indexmap::map::Entry::Occupied(_) = entry {
-                    return Err(StakeTableError::AlreadyRegistered(*account));
-                }
-
-                // Unparsable keys aren't deduped, parsable ones are whether or not the signature verified.
-                if let Some(k) = stake_table_key.as_ref()
-                    && self.used_bls_keys.contains(k)
-                {
-                    return Err(StakeTableError::BlsKeyAlreadyUsed(k.to_string()));
-                }
-
-                let (state_ver_key, authenticated) = unused_schnorr_key(
-                    &self.used_schnorr_keys,
-                    account,
-                    state_ver_key,
-                    authenticated,
-                );
-
-                // All checks ok, applying changes
-                if let Some(k) = stake_table_key.as_ref() {
-                    self.used_bls_keys.insert(*k);
-                }
-                if let Some(k) = state_ver_key.as_ref() {
-                    self.used_schnorr_keys.insert(k.clone());
-                }
-
-                entry.or_insert(RegisteredValidator {
+                self.register(RegisteredValidator {
                     account: *account,
                     stake_table_key,
                     state_ver_key,
@@ -652,7 +620,7 @@ impl StakeTableState {
                     x25519_key: None,
                     p2p_addr: None,
                     slh_dsa_key: None,
-                });
+                })?;
             },
 
             StakeTableEvent::Deregister(ValidatorExit { validator })
@@ -892,47 +860,7 @@ impl StakeTableState {
 
                 let p2p_addr = parse_p2p_addr(p2pAddr, account);
 
-                if self.validator_exits.contains(account) {
-                    return Err(StakeTableError::ValidatorAlreadyExited(*account));
-                }
-
-                let entry = self.validators.entry(*account);
-                if let indexmap::map::Entry::Occupied(_) = entry {
-                    return Err(StakeTableError::AlreadyRegistered(*account));
-                }
-
-                // Unparsable keys aren't deduped; the L1 contract dedups by raw G2 bytes.
-                if let Some(k) = stake_table_key.as_ref()
-                    && self.used_bls_keys.contains(k)
-                {
-                    return Err(StakeTableError::BlsKeyAlreadyUsed(k.to_string()));
-                }
-
-                if let Some(k) = x25519_key.as_ref()
-                    && self.used_x25519_keys.contains(k)
-                {
-                    return Err(StakeTableError::X25519KeyAlreadyUsed(k.to_string()));
-                }
-
-                let (state_ver_key, authenticated) = unused_schnorr_key(
-                    &self.used_schnorr_keys,
-                    account,
-                    state_ver_key,
-                    authenticated,
-                );
-
-                // All checks ok, applying changes
-                if let Some(k) = stake_table_key.as_ref() {
-                    self.used_bls_keys.insert(*k);
-                }
-                if let Some(k) = state_ver_key.as_ref() {
-                    self.used_schnorr_keys.insert(k.clone());
-                }
-                if let Some(k) = x25519_key.as_ref() {
-                    self.used_x25519_keys.insert(*k);
-                }
-
-                entry.or_insert(RegisteredValidator {
+                self.register(RegisteredValidator {
                     account: *account,
                     stake_table_key,
                     state_ver_key,
@@ -943,7 +871,7 @@ impl StakeTableState {
                     x25519_key,
                     p2p_addr,
                     slh_dsa_key: None,
-                });
+                })?;
             },
 
             StakeTableEvent::X25519KeyUpdate(X25519KeyUpdated {
@@ -1028,53 +956,68 @@ impl StakeTableState {
             .ok();
         let p2p_addr = parse_p2p_addr(p2pAddr, account);
 
-        if self.validator_exits.contains(account) {
-            return Err(StakeTableError::ValidatorAlreadyExited(*account));
+        self.register(RegisteredValidator {
+            account: *account,
+            stake_table_key: None,
+            state_ver_key,
+            stake: U256::ZERO,
+            commission: *commission,
+            delegators: HashMap::new(),
+            authenticated,
+            x25519_key,
+            p2p_addr,
+            slh_dsa_key,
+        })
+    }
+
+    /// Put a newly registered validator on record and mark its keys used.
+    ///
+    /// `validator` holds the keys its registration event carries, authenticated or not. An exited
+    /// or registered account, a used BLS key and a used x25519 key are fatal: the contract
+    /// rejects them. A used Schnorr key registers the validator unauthenticated, see
+    /// [`unused_schnorr_key`].
+    fn register(
+        &mut self,
+        mut validator: RegisteredValidator<BLSPubKey>,
+    ) -> Result<(), StakeTableError> {
+        let account = validator.account;
+
+        if self.validator_exits.contains(&account) {
+            return Err(StakeTableError::ValidatorAlreadyExited(account));
         }
 
-        if self.validators.contains_key(account) {
-            return Err(StakeTableError::AlreadyRegistered(*account));
+        if self.validators.contains_key(&account) {
+            return Err(StakeTableError::AlreadyRegistered(account));
         }
 
-        if let Some(k) = x25519_key.as_ref()
+        // Unparsable keys aren't deduped, parsable ones are whether or not the signature
+        // verified. The L1 contract dedups by raw G2 bytes.
+        if let Some(k) = validator.stake_table_key.as_ref()
+            && self.used_bls_keys.contains(k)
+        {
+            return Err(StakeTableError::BlsKeyAlreadyUsed(k.to_string()));
+        }
+
+        if let Some(k) = validator.x25519_key.as_ref()
             && self.used_x25519_keys.contains(k)
         {
             return Err(StakeTableError::X25519KeyAlreadyUsed(k.to_string()));
         }
 
-        let (state_ver_key, authenticated) = unused_schnorr_key(
+        (validator.state_ver_key, validator.authenticated) = unused_schnorr_key(
             &self.used_schnorr_keys,
-            account,
-            state_ver_key,
-            authenticated,
+            &account,
+            validator.state_ver_key.take(),
+            validator.authenticated,
         );
 
         // All checks ok, applying changes
-        if let Some(k) = state_ver_key.as_ref() {
-            self.used_schnorr_keys.insert(k.clone());
-        }
-        if let Some(k) = x25519_key.as_ref() {
-            self.used_x25519_keys.insert(*k);
-        }
-        if let Some(k) = slh_dsa_key.as_ref() {
-            self.used_slh_dsa_keys.insert(*k);
-        }
-
-        self.validators.insert(
-            *account,
-            RegisteredValidator {
-                account: *account,
-                stake_table_key: None,
-                state_ver_key,
-                stake: U256::ZERO,
-                commission: *commission,
-                delegators: HashMap::new(),
-                authenticated,
-                x25519_key,
-                p2p_addr,
-                slh_dsa_key,
-            },
-        );
+        self.used_bls_keys.extend(validator.stake_table_key);
+        self.used_schnorr_keys
+            .extend(validator.state_ver_key.clone());
+        self.used_x25519_keys.extend(validator.x25519_key);
+        self.used_slh_dsa_keys.extend(validator.slh_dsa_key);
+        self.validators.insert(account, validator);
         Ok(())
     }
 
