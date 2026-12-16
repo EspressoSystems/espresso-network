@@ -32,7 +32,9 @@ use crate::{
 ///
 /// A stake table holds keys of one scheme, and an epoch signs with the scheme of
 /// its stake table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Stored stake tables record it by variant index, so new variants go at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchemeId {
     /// BLS over BN254.
     Bls,
