@@ -440,6 +440,51 @@ fn check_dual_rejects_registered_keys_of_another_length() {
     }
 }
 
+/// The certificate is assembled over the table and the outsider after it, and the outsider signs:
+/// it has a bit past the end of the table.
+#[test]
+fn check_dual_rejects_more_signer_bits_than_entries() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let registered = registered_keys(&validators);
+    let outsider = validator(OUTSIDER);
+    let longer = bls_table_and_outsider(&validators);
+    let longer_params = params(&longer, THRESHOLD);
+    let mut longer_registered = registered.clone();
+    longer_registered.push(Some(slh_dsa_form(&outsider)));
+    let mut signatures = dual_signatures(&validators, &SIGNERS);
+    signatures.insert(entries.len(), dual_signature(&outsider));
+    let qc = ConsensusPubKey::assemble(&longer_params, &signatures).unwrap();
+    ConsensusPubKey::check_dual(&longer_params, &longer_registered, MESSAGE, &qc).unwrap();
+    assert!(qc.signer_bits()[entries.len()]);
+
+    let result =
+        ConsensusPubKey::check_dual(&params(&entries, THRESHOLD), &registered, MESSAGE, &qc);
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// The certificate is assembled over the table without its last entry, which does not sign.
+#[test]
+fn check_dual_rejects_fewer_signer_bits_than_entries() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let shorter = &validators[..validators.len() - 1];
+    let shorter_entries = bls_table(shorter);
+    let shorter_params = params(&shorter_entries, THRESHOLD);
+    let qc =
+        ConsensusPubKey::assemble(&shorter_params, &dual_signatures(shorter, &SIGNERS)).unwrap();
+    ConsensusPubKey::check_dual(&shorter_params, &registered_keys(shorter), MESSAGE, &qc).unwrap();
+    assert_eq!(qc.signer_bits().len(), entries.len() - 1);
+
+    let result = ConsensusPubKey::check_dual(
+        &params(&entries, THRESHOLD),
+        &registered_keys(&validators),
+        MESSAGE,
+        &qc,
+    );
+    assert!(result.is_err(), "{result:?}");
+}
+
 /// A plain certificate of either scheme by the same signers.
 #[test]
 fn check_dual_rejects_a_plain_certificate() {
@@ -648,6 +693,16 @@ fn bits_of(signers: &[usize]) -> BitVec {
 
 fn bls_table(validators: &[ConsensusPrivKey]) -> Vec<Entry> {
     table(validators, bls_form)
+}
+
+/// The BLS table of `validators` with one entry more after it: the outsider's, with a stake of one.
+fn bls_table_and_outsider(validators: &[ConsensusPrivKey]) -> Vec<Entry> {
+    let mut entries = bls_table(validators);
+    entries.push(StakeTableEntry {
+        stake_key: bls_form(&validator(OUTSIDER)),
+        stake_amount: U256::from(1),
+    });
+    entries
 }
 
 fn slh_dsa_table(validators: &[ConsensusPrivKey]) -> Vec<Entry> {
