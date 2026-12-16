@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tagged_base64::TaggedBase64;
 use thiserror::Error;
 
-// Without the `openssl` feature of hotshot-types no SLH-DSA token is signed or accepted
-// (doc/cargo-features.md).
+// Without the `openssl` feature of hotshot-types no SLH-DSA token is signed, and one is verified
+// by another implementation than the node's (doc/cargo-features.md).
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 #[derive(Debug, Error)]
