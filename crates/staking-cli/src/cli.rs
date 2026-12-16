@@ -322,6 +322,28 @@ async fn ensure_registered_bls_key(
     }
 }
 
+/// With `--export-calldata`, `--sender-address` sends the V4 transaction, and the SLH-DSA proof
+/// signs the payload's address. A pre-signed payload made for another address would register
+/// keys that nodes reject, while the contract marks them as used.
+fn check_export_payload(
+    payload: &NodeSignatures,
+    export_calldata: bool,
+    sender_address: Option<Address>,
+) -> Result<()> {
+    if !export_calldata {
+        return Ok(());
+    }
+    if let Some(sender) = sender_address
+        && payload.address != sender
+    {
+        anyhow::bail!(
+            "the node signatures sign {}, but --sender-address is {sender}",
+            payload.address
+        );
+    }
+    payload.verify_signatures(payload.address)
+}
+
 fn resolve_node_signatures(
     signature_args: &crate::signature::NodeSignatureArgs,
     export_calldata: bool,
@@ -844,6 +866,9 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
+            if slh_dsa_private_key.is_some() {
+                check_export_payload(&payload, config.export_calldata, config.sender_address)?;
+            }
             let metadata_uri: MetadataUri = metadata_uri_args.clone().try_into()?;
 
             // Validate metadata URI if present and validation not skipped
@@ -910,6 +935,7 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
             match slh_dsa_private_key {
                 Some(key) => {
+                    check_export_payload(&payload, config.export_calldata, config.sender_address)?;
                     ensure_registered_bls_key(&readonly_provider, stake_table_addr, &payload)
                         .await?;
                     Transaction::UpdateConsensusKeysV4 {
