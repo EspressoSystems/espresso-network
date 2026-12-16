@@ -11,7 +11,7 @@
     view: <a class="struct" href="../data/struct.ViewNumber.html" title="struct hotshot_types::data::ViewNumber">ViewNumber</a>,
     signer: &amp;<a class="struct" href="../signer/struct.Signer.html" title="struct hotshot_types::signer::Signer">Signer</a>&lt;TYPES&gt;,
     upgrade_lock: &amp;<a class="struct" href="../message/struct.UpgradeLock.html" title="struct hotshot_types::message::UpgradeLock">UpgradeLock</a>&lt;TYPES&gt;,
-) -&gt; Result&lt;Self&gt;<div class="where">where
+) -&gt; <a class="type" href="../../hotshot_utils/anytrace/type.Result.html" title="type hotshot_utils::anytrace::Result">Result</a>&lt;Self&gt;<div class="where">where
     DATA: <a class="trait" href="trait.HasEpoch.html" title="trait hotshot_types::simple_vote::HasEpoch">HasEpoch</a>,</div></h4></section></summary><div class="docblock"><p>Creates a simple vote, signed by <code>signer</code> for the epoch of <code>data</code> and
 naming the signer’s key for that epoch</p>
 <h5 id="errors"><a class="doc-anchor" href="#errors">§</a>Errors</h5>
@@ -21,7 +21,7 @@ naming the signer’s key for that epoch</p>
     view: <a class="struct" href="../data/struct.ViewNumber.html" title="struct hotshot_types::data::ViewNumber">ViewNumber</a>,
     signer: &amp;<a class="struct" href="../signer/struct.Signer.html" title="struct hotshot_types::signer::Signer">Signer</a>&lt;TYPES&gt;,
     upgrade_lock: &amp;<a class="struct" href="../message/struct.UpgradeLock.html" title="struct hotshot_types::message::UpgradeLock">UpgradeLock</a>&lt;TYPES&gt;,
-) -&gt; Result&lt;Self&gt;</h4></section></summary><div class="docblock"><p>Creates <code>signer</code>’s vote for an upgrade. A vote for an upgrade that crosses the signing
+) -&gt; <a class="type" href="../../hotshot_utils/anytrace/type.Result.html" title="type hotshot_utils::anytrace::Result">Result</a>&lt;Self&gt;</h4></section></summary><div class="docblock"><p>Creates <code>signer</code>’s vote for an upgrade. A vote for an upgrade that crosses the signing
 version is signed with both the BLS and the SLH-DSA key and names the BLS key; any other
 vote is a <a href="struct.SimpleVote.html#method.create_signed_vote" title="associated function hotshot_types::simple_vote::SimpleVote::create_signed_vote"><code>SimpleVote::create_signed_vote</code></a>.</p>
 <h5 id="errors-1"><a class="doc-anchor" href="#errors-1">§</a>Errors</h5>

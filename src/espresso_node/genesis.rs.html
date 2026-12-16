@@ -1738,89 +1738,90 @@
 <a href=#1738 id=1738 data-nosnippet>1738</a>                private_staking_key: <span class="prelude-val">None</span>,
 <a href=#1739 id=1739 data-nosnippet>1739</a>                private_state_key: <span class="prelude-val">None</span>,
 <a href=#1740 id=1740 data-nosnippet>1740</a>                private_x25519_key: <span class="prelude-val">None</span>,
-<a href=#1741 id=1741 data-nosnippet>1741</a>            })
-<a href=#1742 id=1742 data-nosnippet>1742</a>            .unwrap();
-<a href=#1743 id=1743 data-nosnippet>1743</a>            expected_bls.insert(BLSKeyPair::from(keyset.staking).ver_key().into());
-<a href=#1744 id=1744 data-nosnippet>1744</a>            expected_schnorr.insert(StateKeyPair::from_sign_key(keyset.state).ver_key());
-<a href=#1745 id=1745 data-nosnippet>1745</a>        }
-<a href=#1746 id=1746 data-nosnippet>1746</a>
-<a href=#1747 id=1747 data-nosnippet>1747</a>        <span class="kw">let </span>path = Path::new(<span class="macro">env!</span>(<span class="string">"CARGO_MANIFEST_DIR"</span>))
-<a href=#1748 id=1748 data-nosnippet>1748</a>            .join(<span class="string">"../../../data/genesis/demo-da-committees.toml"</span>);
-<a href=#1749 id=1749 data-nosnippet>1749</a>        <span class="kw">let </span>genesis = Genesis::from_file(<span class="kw-2">&amp;</span>path).unwrap();
-<a href=#1750 id=1750 data-nosnippet>1750</a>        <span class="kw">let </span>da_committees = genesis.da_committees.expect(<span class="string">"da_committees in genesis"</span>);
-<a href=#1751 id=1751 data-nosnippet>1751</a>        <span class="macro">assert!</span>(!da_committees.is_empty());
-<a href=#1752 id=1752 data-nosnippet>1752</a>        <span class="kw">for </span>committee <span class="kw">in </span><span class="kw-2">&amp;</span>da_committees {
-<a href=#1753 id=1753 data-nosnippet>1753</a>            <span class="kw">for </span>entry <span class="kw">in </span><span class="kw-2">&amp;</span>committee.committee {
-<a href=#1754 id=1754 data-nosnippet>1754</a>                <span class="macro">assert!</span>(
-<a href=#1755 id=1755 data-nosnippet>1755</a>                    expected_bls.contains(<span class="kw-2">&amp;</span>entry.stake_table_entry.stake_key),
-<a href=#1756 id=1756 data-nosnippet>1756</a>                    <span class="string">"{path:?} epoch {} references a BLS key not derived from DEV_MNEMONIC at \
-<a href=#1757 id=1757 data-nosnippet>1757</a>                     indices {DEMO_VALIDATOR_START_INDEX}..{}"</span>,
-<a href=#1758 id=1758 data-nosnippet>1758</a>                    committee.start_epoch,
-<a href=#1759 id=1759 data-nosnippet>1759</a>                    u64::from(DEMO_VALIDATOR_START_INDEX) + <span class="number">5</span>,
-<a href=#1760 id=1760 data-nosnippet>1760</a>                );
-<a href=#1761 id=1761 data-nosnippet>1761</a>                <span class="macro">assert!</span>(
-<a href=#1762 id=1762 data-nosnippet>1762</a>                    expected_schnorr.contains(<span class="kw-2">&amp;</span>entry.state_ver_key),
-<a href=#1763 id=1763 data-nosnippet>1763</a>                    <span class="string">"{path:?} epoch {} references a Schnorr key not derived from DEV_MNEMONIC at \
-<a href=#1764 id=1764 data-nosnippet>1764</a>                     indices {DEMO_VALIDATOR_START_INDEX}..{}"</span>,
-<a href=#1765 id=1765 data-nosnippet>1765</a>                    committee.start_epoch,
-<a href=#1766 id=1766 data-nosnippet>1766</a>                    u64::from(DEMO_VALIDATOR_START_INDEX) + <span class="number">5</span>,
-<a href=#1767 id=1767 data-nosnippet>1767</a>                );
-<a href=#1768 id=1768 data-nosnippet>1768</a>            }
-<a href=#1769 id=1769 data-nosnippet>1769</a>        }
-<a href=#1770 id=1770 data-nosnippet>1770</a>    }
-<a href=#1771 id=1771 data-nosnippet>1771</a>
-<a href=#1772 id=1772 data-nosnippet>1772</a>    <span class="doccomment">/// A genesis with the given epoch fields. The other fields do not matter.
-<a href=#1773 id=1773 data-nosnippet>1773</a>    </span><span class="kw">fn </span>genesis_with_epochs(epoch_height: <span class="prelude-ty">Option</span>&lt;u64&gt;, epoch_start_block: <span class="prelude-ty">Option</span>&lt;u64&gt;) -&gt; Genesis {
-<a href=#1774 id=1774 data-nosnippet>1774</a>        <span class="kw">let </span><span class="kw-2">mut </span>genesis: Genesis = toml::from_str(<span class="kw-2">&amp;</span>minimal_genesis_toml(<span class="string">"0.4"</span>, <span class="string">""</span>)).unwrap();
-<a href=#1775 id=1775 data-nosnippet>1775</a>        genesis.epoch_height = epoch_height;
-<a href=#1776 id=1776 data-nosnippet>1776</a>        genesis.epoch_start_block = epoch_start_block;
-<a href=#1777 id=1777 data-nosnippet>1777</a>        genesis
-<a href=#1778 id=1778 data-nosnippet>1778</a>    }
-<a href=#1779 id=1779 data-nosnippet>1779</a>
-<a href=#1780 id=1780 data-nosnippet>1780</a>    <span class="comment">// The first epoch is the epoch that holds `epoch_start_block`. Epochs are
-<a href=#1781 id=1781 data-nosnippet>1781</a>    // numbered from 1: block 0 is in epoch 1, and block b &gt; 0 is in epoch
-<a href=#1782 id=1782 data-nosnippet>1782</a>    // ceil(b / epoch_height).
-<a href=#1783 id=1783 data-nosnippet>1783</a>    </span><span class="attr">#[rstest::rstest]
-<a href=#1784 id=1784 data-nosnippet>1784</a>    #[case::mainnet(<span class="number">40000</span>, <span class="prelude-val">Some</span>(<span class="number">10960201</span>), <span class="number">275</span>)]
-<a href=#1785 id=1785 data-nosnippet>1785</a>    #[case::decaf(<span class="number">3000</span>, <span class="prelude-val">Some</span>(<span class="number">3160636</span>), <span class="number">1054</span>)]
-<a href=#1786 id=1786 data-nosnippet>1786</a>    #[case::last_block_of_epoch(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">600</span>), <span class="number">2</span>)]
-<a href=#1787 id=1787 data-nosnippet>1787</a>    #[case::first_block_of_epoch(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">601</span>), <span class="number">3</span>)]
-<a href=#1788 id=1788 data-nosnippet>1788</a>    #[case::block_one(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="number">1</span>)]
-<a href=#1789 id=1789 data-nosnippet>1789</a>    #[case::block_zero(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="number">1</span>)]
-<a href=#1790 id=1790 data-nosnippet>1790</a>    #[case::start_block_missing(<span class="number">300</span>, <span class="prelude-val">None</span>, <span class="number">1</span>)]
-<a href=#1791 id=1791 data-nosnippet>1791</a>    </span><span class="kw">fn </span>first_epoch_holds_epoch_start_block(
-<a href=#1792 id=1792 data-nosnippet>1792</a>        <span class="attr">#[case] </span>epoch_height: u64,
-<a href=#1793 id=1793 data-nosnippet>1793</a>        <span class="attr">#[case] </span>epoch_start_block: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#1794 id=1794 data-nosnippet>1794</a>        <span class="attr">#[case] </span>expected: u64,
-<a href=#1795 id=1795 data-nosnippet>1795</a>    ) {
-<a href=#1796 id=1796 data-nosnippet>1796</a>        <span class="kw">let </span>genesis = genesis_with_epochs(<span class="prelude-val">Some</span>(epoch_height), epoch_start_block);
-<a href=#1797 id=1797 data-nosnippet>1797</a>        <span class="macro">assert_eq!</span>(
-<a href=#1798 id=1798 data-nosnippet>1798</a>            genesis.first_epoch().unwrap(),
-<a href=#1799 id=1799 data-nosnippet>1799</a>            EpochNumber::new(expected),
-<a href=#1800 id=1800 data-nosnippet>1800</a>            <span class="string">"epoch_height={epoch_height}, epoch_start_block={epoch_start_block:?}"
-<a href=#1801 id=1801 data-nosnippet>1801</a>        </span>);
-<a href=#1802 id=1802 data-nosnippet>1802</a>    }
-<a href=#1803 id=1803 data-nosnippet>1803</a>
-<a href=#1804 id=1804 data-nosnippet>1804</a>    <span class="attr">#[rstest::rstest]
-<a href=#1805 id=1805 data-nosnippet>1805</a>    #[case::missing(<span class="prelude-val">None</span>)]
-<a href=#1806 id=1806 data-nosnippet>1806</a>    #[case::zero(<span class="prelude-val">Some</span>(<span class="number">0</span>))]
-<a href=#1807 id=1807 data-nosnippet>1807</a>    </span><span class="kw">fn </span>first_epoch_needs_nonzero_epoch_height(<span class="attr">#[case] </span>epoch_height: <span class="prelude-ty">Option</span>&lt;u64&gt;) {
-<a href=#1808 id=1808 data-nosnippet>1808</a>        <span class="kw">let </span>genesis = genesis_with_epochs(epoch_height, <span class="prelude-val">Some</span>(<span class="number">600</span>));
-<a href=#1809 id=1809 data-nosnippet>1809</a>        <span class="macro">assert!</span>(
-<a href=#1810 id=1810 data-nosnippet>1810</a>            genesis.first_epoch().is_err(),
-<a href=#1811 id=1811 data-nosnippet>1811</a>            <span class="string">"epoch_height={epoch_height:?} must be rejected"
-<a href=#1812 id=1812 data-nosnippet>1812</a>        </span>);
-<a href=#1813 id=1813 data-nosnippet>1813</a>    }
-<a href=#1814 id=1814 data-nosnippet>1814</a>
-<a href=#1815 id=1815 data-nosnippet>1815</a>    <span class="attr">#[rstest::rstest]
-<a href=#1816 id=1816 data-nosnippet>1816</a>    #[case::mainnet(<span class="string">"mainnet.toml"</span>, <span class="number">275</span>)]
-<a href=#1817 id=1817 data-nosnippet>1817</a>    #[case::decaf(<span class="string">"decaf.toml"</span>, <span class="number">1054</span>)]
-<a href=#1818 id=1818 data-nosnippet>1818</a>    </span><span class="kw">fn </span>first_epoch_of_committed_genesis_files(<span class="attr">#[case] </span>file: <span class="kw-2">&amp;</span>str, <span class="attr">#[case] </span>expected: u64) {
-<a href=#1819 id=1819 data-nosnippet>1819</a>        <span class="kw">let </span>path = Path::new(<span class="macro">env!</span>(<span class="string">"CARGO_MANIFEST_DIR"</span>))
-<a href=#1820 id=1820 data-nosnippet>1820</a>            .join(<span class="string">"../../../data/genesis"</span>)
-<a href=#1821 id=1821 data-nosnippet>1821</a>            .join(file);
-<a href=#1822 id=1822 data-nosnippet>1822</a>        <span class="kw">let </span>genesis = Genesis::from_file(<span class="kw-2">&amp;</span>path).unwrap();
-<a href=#1823 id=1823 data-nosnippet>1823</a>        <span class="macro">assert_eq!</span>(genesis.first_epoch().unwrap(), EpochNumber::new(expected));
-<a href=#1824 id=1824 data-nosnippet>1824</a>    }
-<a href=#1825 id=1825 data-nosnippet>1825</a>}
+<a href=#1741 id=1741 data-nosnippet>1741</a>                private_slh_dsa_key: <span class="prelude-val">None</span>,
+<a href=#1742 id=1742 data-nosnippet>1742</a>            })
+<a href=#1743 id=1743 data-nosnippet>1743</a>            .unwrap();
+<a href=#1744 id=1744 data-nosnippet>1744</a>            expected_bls.insert(BLSKeyPair::from(keyset.staking).ver_key().into());
+<a href=#1745 id=1745 data-nosnippet>1745</a>            expected_schnorr.insert(StateKeyPair::from_sign_key(keyset.state).ver_key());
+<a href=#1746 id=1746 data-nosnippet>1746</a>        }
+<a href=#1747 id=1747 data-nosnippet>1747</a>
+<a href=#1748 id=1748 data-nosnippet>1748</a>        <span class="kw">let </span>path = Path::new(<span class="macro">env!</span>(<span class="string">"CARGO_MANIFEST_DIR"</span>))
+<a href=#1749 id=1749 data-nosnippet>1749</a>            .join(<span class="string">"../../../data/genesis/demo-da-committees.toml"</span>);
+<a href=#1750 id=1750 data-nosnippet>1750</a>        <span class="kw">let </span>genesis = Genesis::from_file(<span class="kw-2">&amp;</span>path).unwrap();
+<a href=#1751 id=1751 data-nosnippet>1751</a>        <span class="kw">let </span>da_committees = genesis.da_committees.expect(<span class="string">"da_committees in genesis"</span>);
+<a href=#1752 id=1752 data-nosnippet>1752</a>        <span class="macro">assert!</span>(!da_committees.is_empty());
+<a href=#1753 id=1753 data-nosnippet>1753</a>        <span class="kw">for </span>committee <span class="kw">in </span><span class="kw-2">&amp;</span>da_committees {
+<a href=#1754 id=1754 data-nosnippet>1754</a>            <span class="kw">for </span>entry <span class="kw">in </span><span class="kw-2">&amp;</span>committee.committee {
+<a href=#1755 id=1755 data-nosnippet>1755</a>                <span class="macro">assert!</span>(
+<a href=#1756 id=1756 data-nosnippet>1756</a>                    expected_bls.contains(<span class="kw-2">&amp;</span>entry.stake_table_entry.stake_key),
+<a href=#1757 id=1757 data-nosnippet>1757</a>                    <span class="string">"{path:?} epoch {} references a BLS key not derived from DEV_MNEMONIC at \
+<a href=#1758 id=1758 data-nosnippet>1758</a>                     indices {DEMO_VALIDATOR_START_INDEX}..{}"</span>,
+<a href=#1759 id=1759 data-nosnippet>1759</a>                    committee.start_epoch,
+<a href=#1760 id=1760 data-nosnippet>1760</a>                    u64::from(DEMO_VALIDATOR_START_INDEX) + <span class="number">5</span>,
+<a href=#1761 id=1761 data-nosnippet>1761</a>                );
+<a href=#1762 id=1762 data-nosnippet>1762</a>                <span class="macro">assert!</span>(
+<a href=#1763 id=1763 data-nosnippet>1763</a>                    expected_schnorr.contains(<span class="kw-2">&amp;</span>entry.state_ver_key),
+<a href=#1764 id=1764 data-nosnippet>1764</a>                    <span class="string">"{path:?} epoch {} references a Schnorr key not derived from DEV_MNEMONIC at \
+<a href=#1765 id=1765 data-nosnippet>1765</a>                     indices {DEMO_VALIDATOR_START_INDEX}..{}"</span>,
+<a href=#1766 id=1766 data-nosnippet>1766</a>                    committee.start_epoch,
+<a href=#1767 id=1767 data-nosnippet>1767</a>                    u64::from(DEMO_VALIDATOR_START_INDEX) + <span class="number">5</span>,
+<a href=#1768 id=1768 data-nosnippet>1768</a>                );
+<a href=#1769 id=1769 data-nosnippet>1769</a>            }
+<a href=#1770 id=1770 data-nosnippet>1770</a>        }
+<a href=#1771 id=1771 data-nosnippet>1771</a>    }
+<a href=#1772 id=1772 data-nosnippet>1772</a>
+<a href=#1773 id=1773 data-nosnippet>1773</a>    <span class="doccomment">/// A genesis with the given epoch fields. The other fields do not matter.
+<a href=#1774 id=1774 data-nosnippet>1774</a>    </span><span class="kw">fn </span>genesis_with_epochs(epoch_height: <span class="prelude-ty">Option</span>&lt;u64&gt;, epoch_start_block: <span class="prelude-ty">Option</span>&lt;u64&gt;) -&gt; Genesis {
+<a href=#1775 id=1775 data-nosnippet>1775</a>        <span class="kw">let </span><span class="kw-2">mut </span>genesis: Genesis = toml::from_str(<span class="kw-2">&amp;</span>minimal_genesis_toml(<span class="string">"0.4"</span>, <span class="string">""</span>)).unwrap();
+<a href=#1776 id=1776 data-nosnippet>1776</a>        genesis.epoch_height = epoch_height;
+<a href=#1777 id=1777 data-nosnippet>1777</a>        genesis.epoch_start_block = epoch_start_block;
+<a href=#1778 id=1778 data-nosnippet>1778</a>        genesis
+<a href=#1779 id=1779 data-nosnippet>1779</a>    }
+<a href=#1780 id=1780 data-nosnippet>1780</a>
+<a href=#1781 id=1781 data-nosnippet>1781</a>    <span class="comment">// The first epoch is the epoch that holds `epoch_start_block`. Epochs are
+<a href=#1782 id=1782 data-nosnippet>1782</a>    // numbered from 1: block 0 is in epoch 1, and block b &gt; 0 is in epoch
+<a href=#1783 id=1783 data-nosnippet>1783</a>    // ceil(b / epoch_height).
+<a href=#1784 id=1784 data-nosnippet>1784</a>    </span><span class="attr">#[rstest::rstest]
+<a href=#1785 id=1785 data-nosnippet>1785</a>    #[case::mainnet(<span class="number">40000</span>, <span class="prelude-val">Some</span>(<span class="number">10960201</span>), <span class="number">275</span>)]
+<a href=#1786 id=1786 data-nosnippet>1786</a>    #[case::decaf(<span class="number">3000</span>, <span class="prelude-val">Some</span>(<span class="number">3160636</span>), <span class="number">1054</span>)]
+<a href=#1787 id=1787 data-nosnippet>1787</a>    #[case::last_block_of_epoch(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">600</span>), <span class="number">2</span>)]
+<a href=#1788 id=1788 data-nosnippet>1788</a>    #[case::first_block_of_epoch(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">601</span>), <span class="number">3</span>)]
+<a href=#1789 id=1789 data-nosnippet>1789</a>    #[case::block_one(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="number">1</span>)]
+<a href=#1790 id=1790 data-nosnippet>1790</a>    #[case::block_zero(<span class="number">300</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="number">1</span>)]
+<a href=#1791 id=1791 data-nosnippet>1791</a>    #[case::start_block_missing(<span class="number">300</span>, <span class="prelude-val">None</span>, <span class="number">1</span>)]
+<a href=#1792 id=1792 data-nosnippet>1792</a>    </span><span class="kw">fn </span>first_epoch_holds_epoch_start_block(
+<a href=#1793 id=1793 data-nosnippet>1793</a>        <span class="attr">#[case] </span>epoch_height: u64,
+<a href=#1794 id=1794 data-nosnippet>1794</a>        <span class="attr">#[case] </span>epoch_start_block: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#1795 id=1795 data-nosnippet>1795</a>        <span class="attr">#[case] </span>expected: u64,
+<a href=#1796 id=1796 data-nosnippet>1796</a>    ) {
+<a href=#1797 id=1797 data-nosnippet>1797</a>        <span class="kw">let </span>genesis = genesis_with_epochs(<span class="prelude-val">Some</span>(epoch_height), epoch_start_block);
+<a href=#1798 id=1798 data-nosnippet>1798</a>        <span class="macro">assert_eq!</span>(
+<a href=#1799 id=1799 data-nosnippet>1799</a>            genesis.first_epoch().unwrap(),
+<a href=#1800 id=1800 data-nosnippet>1800</a>            EpochNumber::new(expected),
+<a href=#1801 id=1801 data-nosnippet>1801</a>            <span class="string">"epoch_height={epoch_height}, epoch_start_block={epoch_start_block:?}"
+<a href=#1802 id=1802 data-nosnippet>1802</a>        </span>);
+<a href=#1803 id=1803 data-nosnippet>1803</a>    }
+<a href=#1804 id=1804 data-nosnippet>1804</a>
+<a href=#1805 id=1805 data-nosnippet>1805</a>    <span class="attr">#[rstest::rstest]
+<a href=#1806 id=1806 data-nosnippet>1806</a>    #[case::missing(<span class="prelude-val">None</span>)]
+<a href=#1807 id=1807 data-nosnippet>1807</a>    #[case::zero(<span class="prelude-val">Some</span>(<span class="number">0</span>))]
+<a href=#1808 id=1808 data-nosnippet>1808</a>    </span><span class="kw">fn </span>first_epoch_needs_nonzero_epoch_height(<span class="attr">#[case] </span>epoch_height: <span class="prelude-ty">Option</span>&lt;u64&gt;) {
+<a href=#1809 id=1809 data-nosnippet>1809</a>        <span class="kw">let </span>genesis = genesis_with_epochs(epoch_height, <span class="prelude-val">Some</span>(<span class="number">600</span>));
+<a href=#1810 id=1810 data-nosnippet>1810</a>        <span class="macro">assert!</span>(
+<a href=#1811 id=1811 data-nosnippet>1811</a>            genesis.first_epoch().is_err(),
+<a href=#1812 id=1812 data-nosnippet>1812</a>            <span class="string">"epoch_height={epoch_height:?} must be rejected"
+<a href=#1813 id=1813 data-nosnippet>1813</a>        </span>);
+<a href=#1814 id=1814 data-nosnippet>1814</a>    }
+<a href=#1815 id=1815 data-nosnippet>1815</a>
+<a href=#1816 id=1816 data-nosnippet>1816</a>    <span class="attr">#[rstest::rstest]
+<a href=#1817 id=1817 data-nosnippet>1817</a>    #[case::mainnet(<span class="string">"mainnet.toml"</span>, <span class="number">275</span>)]
+<a href=#1818 id=1818 data-nosnippet>1818</a>    #[case::decaf(<span class="string">"decaf.toml"</span>, <span class="number">1054</span>)]
+<a href=#1819 id=1819 data-nosnippet>1819</a>    </span><span class="kw">fn </span>first_epoch_of_committed_genesis_files(<span class="attr">#[case] </span>file: <span class="kw-2">&amp;</span>str, <span class="attr">#[case] </span>expected: u64) {
+<a href=#1820 id=1820 data-nosnippet>1820</a>        <span class="kw">let </span>path = Path::new(<span class="macro">env!</span>(<span class="string">"CARGO_MANIFEST_DIR"</span>))
+<a href=#1821 id=1821 data-nosnippet>1821</a>            .join(<span class="string">"../../../data/genesis"</span>)
+<a href=#1822 id=1822 data-nosnippet>1822</a>            .join(file);
+<a href=#1823 id=1823 data-nosnippet>1823</a>        <span class="kw">let </span>genesis = Genesis::from_file(<span class="kw-2">&amp;</span>path).unwrap();
+<a href=#1824 id=1824 data-nosnippet>1824</a>        <span class="macro">assert_eq!</span>(genesis.first_epoch().unwrap(), EpochNumber::new(expected));
+<a href=#1825 id=1825 data-nosnippet>1825</a>    }
+<a href=#1826 id=1826 data-nosnippet>1826</a>}
 </code></pre></div></section></main></body></html>

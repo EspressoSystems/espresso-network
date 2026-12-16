@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["generate","secret_key","sign","verify"],"mod":["ffi"]};

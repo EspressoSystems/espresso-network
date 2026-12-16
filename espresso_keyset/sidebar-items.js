@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["lookup_key_file_var","read_from_key_file"],"struct":["KeySet","KeySetOptions"]};
+window.SIDEBAR_ITEMS = {"fn":["lookup_key_file_var","parse_slh_dsa_key","read_from_key_file","slh_dsa_key_from_mnemonic","slh_dsa_secret_required"],"struct":["KeySet","KeySetOptions"]};
