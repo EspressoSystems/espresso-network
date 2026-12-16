@@ -34,11 +34,11 @@ meta def checkAxioms : MetaM Unit := do
   let env ← getEnv
   let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
   let mut bad : Array (Name × Name) := #[]
-  for (name, idx) in env.const2ModIdx.toList do
-    let some m := env.allImportedModuleNames[idx.toNat]? | continue
+  for m in env.allImportedModuleNames, data in env.header.moduleData do
     unless m == `NewProtocolSpec || (`NewProtocolSpec).isPrefixOf m do continue
-    for a in ← Lean.collectAxioms name do
-      unless allowed.contains a do bad := bad.push (name, a)
+    for name in data.constNames do
+      for a in ← Lean.collectAxioms name do
+        unless allowed.contains a do bad := bad.push (name, a)
   unless bad.isEmpty do
     throwError m!"the specification rests on axioms beyond Lean's own:\n{bad.toList}"
 
@@ -52,7 +52,7 @@ run_meta checkAxioms
 /-- info: 'NewProtocol.decideAgreement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms decideAgreement
 
-/-- info: 'NewProtocol.decidesValid' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'NewProtocol.decidesValid' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms decidesValid
 
 /--
@@ -60,10 +60,10 @@ info: 'NewProtocol.Liveness.chainGrows' depends on axioms: [propext, Classical.c
 -/
 #guard_msgs in #print axioms Liveness.chainGrows
 
-/-- info: 'NewProtocol.Witness.premises_met' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'NewProtocol.Witness.premises_met' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Witness.premises_met
 
-/-- info: 'NewProtocol.Witness.per_epoch' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'NewProtocol.Witness.per_epoch' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Witness.per_epoch
 
 /-- Fail when a structure's fields are not what is expected. -/

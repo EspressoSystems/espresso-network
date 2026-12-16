@@ -19,7 +19,7 @@ use std::{
     panic::resume_unwind,
 };
 
-pub(crate) use accumulate::{Cert, CheckedAccumulator};
+pub(crate) use accumulate::{Cert, CheckedAccumulator, vote_commitment};
 use alloy::primitives::U256;
 use committable::Committable;
 use hotshot_contract_adapter::light_client::derive_signed_state_digest;
@@ -50,7 +50,7 @@ use tokio_util::task::JoinMap;
 use tracing::{error, info, warn};
 
 use crate::{
-    cert_verifier::{ValidCert, verify_signatures, verify_timeout3},
+    cert_verifier::{ValidCert, verify_signatures, verify_timeout3, verify_upgrade_certificate},
     message::{Certificate1, TimeoutBallot, Vote1},
 };
 
@@ -224,6 +224,9 @@ impl<T: NodeType> Tally<T> for UpgradeTally<T> {
         }
         match self.dual.accumulate(&vote, self.membership.clone())? {
             Ok(cert) => {
+                debug_assert!(
+                    verify_upgrade_certificate(&cert, &self.membership, &self.upgrade_lock).is_ok()
+                );
                 info!(view = %cert.view_number(), "dual upgrade certificate formed");
                 let epoch = cert.data.epoch;
                 Some(ValidCert::new(cert, epoch))
@@ -240,17 +243,7 @@ impl<T: NodeType> UpgradeTally<T> {
     /// The SLH-DSA key registered for the signer of `vote`, when both
     /// signatures of `vote` verify, the SLH-DSA one under that key.
     fn registered_key_of_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> Option<T::SignatureKey> {
-        let commit = match VersionedVoteData::new(
-            vote.date().clone(),
-            vote.view_number(),
-            &self.upgrade_lock,
-        ) {
-            Ok(data) => data.commit(),
-            Err(err) => {
-                warn!(%err, "failed to generate versioned vote data");
-                return None;
-            },
-        };
+        let commit = vote_commitment(vote, &self.upgrade_lock)?;
         let signer = vote.signing_key();
         let Some(registered) = self.membership.registered_slh_dsa_key(&signer) else {
             warn!(view = %vote.view_number(), %signer, "upgrade vote from a voter without a registered SLH-DSA key");
