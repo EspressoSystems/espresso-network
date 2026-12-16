@@ -99,7 +99,7 @@ proto-check $base="origin/main":
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
     for root in crates/espresso/api/proto crates/a2/consensus-api/proto \
-        crates/a2/store-api/proto; do
+        crates/a2/chain-api/proto crates/a2/store-api/proto; do
         buf format --diff --exit-code "$root"
         # `buf.yaml` too, so a PR that only loosens the rules is still checked under them.
         if git diff --quiet "$merge_base" -- "$root/*.proto" "$root/buf.yaml"; then
