@@ -11356,6 +11356,7 @@ dependencies = [
  "humantime",
  "membership",
  "object_store",
+ "process-metrics",
  "sqlx",
  "store-api",
  "store-service",
