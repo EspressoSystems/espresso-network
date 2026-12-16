@@ -16,9 +16,8 @@ use consensus_store_redb::RedbStore;
 use espresso_catchup::{NullStateCatchup, StatePeers};
 use espresso_genesis::Genesis;
 use espresso_types::{
-    BackoffParams, PubKey, SeqTypes,
-    traits::StateCatchup,
-    v0_3::{StakeTableError, consensus_scheme},
+    BackoffParams, PubKey, SeqTypes, startup_selection_versions, startup_validators,
+    traits::StateCatchup, v0_3::StakeTableError,
 };
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::{
@@ -209,10 +208,12 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         .max()
         .context("genesis sets no block size")?;
     let max_message = message_limit(largest);
+    let x25519_keypair = x25519::Keypair::from(&x25519_key);
+    let own_x25519 = x25519_keypair.public_key();
     let mut network = Cliquenet::create(
         format!("espresso-{}", genesis.chain_config.chain_id),
         public_key,
-        x25519::Keypair::from(&x25519_key),
+        x25519_keypair,
         bind,
         [],
         Some(max_message),
@@ -220,7 +221,18 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
         dyn_clone::clone_box(&*metrics),
     )
     .await?;
-    connect_startup_peers(&mut network, &membership, &initializer, version, public_key).await?;
+    let upgraded_from = upgrade_lock
+        .decided_upgrade_cert()
+        .map(|cert| cert.data.old_version);
+    connect_startup_peers(
+        &mut network,
+        &membership,
+        &initializer,
+        startup_selection_versions(version, upgraded_from),
+        public_key,
+        own_x25519,
+    )
+    .await?;
 
     let record = ServiceRecord {
         epoch: EpochNumber::genesis(),
@@ -415,12 +427,17 @@ async fn seed_membership(
 
 /// Dials the stake tables around the anchor's epoch, and the validators active on L1 now that
 /// those do not hold.
+///
+/// The validators on L1 are selected at each of `versions` and named by the keys of that
+/// selection's scheme. The node itself, `own_key` and whatever validator has `own_x25519`, is
+/// not dialed under any name.
 async fn connect_startup_peers(
     network: &mut Cliquenet<SeqTypes>,
     membership: &EpochMembershipCoordinator<SeqTypes>,
     initializer: &HotShotInitializer<SeqTypes>,
-    version: Version,
+    versions: Vec<Version>,
     own_key: PubKey,
+    own_x25519: x25519::PublicKey,
 ) -> anyhow::Result<()> {
     let anchor_epoch = initializer
         .anchor_leaf()
@@ -438,33 +455,35 @@ async fn connect_startup_peers(
         .finalized_number_within_wait()
         .await
         .context("reading the finalized L1 block")?;
-    let validators = match membership
-        .membership()
-        .fetcher()
-        .validator_set_at(l1_block, version)
-        .await
-    {
-        Ok(set) => set,
-        // A stake table without a valid validator leaves nothing to dial.
-        Err(err)
-            if matches!(
-                err.downcast_ref::<StakeTableError>(),
-                Some(StakeTableError::NoValidValidators)
-            ) =>
+    let mut selections = Vec::new();
+    for version in versions {
+        match membership
+            .membership()
+            .fetcher()
+            .validator_set_at(l1_block, version)
+            .await
         {
-            return Ok(());
-        },
-        Err(err) => return Err(err.context("reading the validators active on L1")),
-    };
+            Ok(set) => selections.push((version, set)),
+            // A stake table without a valid validator leaves nothing to dial.
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<StakeTableError>(),
+                    Some(StakeTableError::NoValidValidators)
+                ) => {},
+            Err(err) => return Err(err.context("reading the validators active on L1")),
+        }
+    }
+    let validators = startup_validators(
+        selections
+            .iter()
+            .map(|(version, set)| (*version, set.active_validators())),
+        Some(&own_x25519),
+    );
     let held: HashSet<PubKey> = network.sender().peer_keys();
-    let scheme = consensus_scheme(version);
     let targets = validators
-        .active_validators()
-        .values()
-        .filter_map(|v| {
-            let key = v.consensus_key(scheme)?;
-            let x25519 = v.x25519_key?;
-            let addr = v.p2p_addr.clone()?;
+        .into_iter()
+        .filter_map(|(key, x25519, addr)| {
+            let (x25519, addr) = (x25519?, addr?);
             (key != own_key && !held.contains(&key)).then(|| (key, (x25519.into(), addr)))
         })
         .collect();
