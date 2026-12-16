@@ -1,7 +1,9 @@
+pub mod source;
+
 use std::collections::{HashMap, HashSet};
 
 use hotshot_types::{
-    data::{VidCommitment2, ViewNumber},
+    data::{EpochNumber, VidCommitment2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     signer::Signer,
     traits::{
@@ -10,6 +12,7 @@ use hotshot_types::{
         node_implementation::NodeType,
         signature_key::SignatureKey,
     },
+    vid::avidm_gf2::AvidmGf2Param,
     vote::HasViewNumber,
 };
 use tokio::task::JoinSet;
@@ -165,35 +168,18 @@ impl<T: NodeType> Fetcher<T> {
                     fetch.pending.remove(sender);
                 }
 
-                let Some(param) = expected_vid_param(membership, proposal.epoch) else {
+                let Some(check) = Check::new(
+                    view,
+                    proposal.epoch,
+                    payload_commitment,
+                    proposal.block_header.metadata().clone(),
+                    membership,
+                ) else {
                     warn!(%view, "no VID param for fetched payload; dropping");
                     return Vec::new();
                 };
 
-                let epoch = proposal.epoch;
-                let metadata = proposal.block_header.metadata().clone();
-
-                self.tasks.spawn_blocking(move || {
-                    if !matches_commitment(
-                        view,
-                        &param,
-                        &metadata.encode(),
-                        &data,
-                        &payload_commitment,
-                    ) {
-                        return None;
-                    }
-                    let payload = T::BlockPayload::from_bytes(&data, &metadata);
-                    let tx_commitments = payload.transaction_commitments(&metadata);
-                    Some(ObtainedPayload {
-                        view,
-                        epoch,
-                        payload_commitment,
-                        payload,
-                        metadata,
-                        tx_commitments,
-                    })
-                });
+                self.tasks.spawn_blocking(move || check.verify(&data));
 
                 Vec::new()
             },
@@ -267,6 +253,61 @@ impl<T: NodeType> Fetcher<T> {
     }
 }
 
+/// What a fetched payload of the block proposed in `view` must match, from the block's proposal.
+#[derive(Clone)]
+struct Check<T: NodeType> {
+    view: ViewNumber,
+    epoch: EpochNumber,
+    commitment: VidCommitment2,
+    param: AvidmGf2Param,
+    metadata: <T::BlockPayload as BlockPayload<T>>::Metadata,
+}
+
+impl<T: NodeType> Check<T> {
+    /// The check of a payload with commitment `commitment`, if this node has the stake table of
+    /// `epoch`.
+    fn new(
+        view: ViewNumber,
+        epoch: EpochNumber,
+        commitment: VidCommitment2,
+        metadata: <T::BlockPayload as BlockPayload<T>>::Metadata,
+        membership: &EpochMembershipCoordinator<T>,
+    ) -> Option<Self> {
+        Some(Self {
+            view,
+            epoch,
+            commitment,
+            param: expected_vid_param(membership, epoch)?,
+            metadata,
+        })
+    }
+
+    /// The payload `data` encodes, if it matches the commitment.
+    ///
+    /// Re-commits the payload, so it blocks for a while.
+    fn verify(self, data: &[u8]) -> Option<ObtainedPayload<T>> {
+        if !matches_commitment(
+            self.view,
+            &self.param,
+            &self.metadata.encode(),
+            data,
+            &self.commitment,
+        ) {
+            return None;
+        }
+        let payload = T::BlockPayload::from_bytes(data, &self.metadata);
+        let tx_commitments = payload.transaction_commitments(&self.metadata);
+        Some(ObtainedPayload {
+            view: self.view,
+            epoch: self.epoch,
+            payload_commitment: self.commitment,
+            payload,
+            metadata: self.metadata,
+            tx_commitments,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -299,7 +340,7 @@ mod tests {
         BLSPubKey::generated_from_seed_indexed([0; 32], index).0
     }
 
-    fn view() -> ViewNumber {
+    pub(super) fn view() -> ViewNumber {
         ViewNumber::new(1)
     }
 
@@ -308,7 +349,7 @@ mod tests {
     /// The commitment is computed the way a disperser computes it, from the
     /// committee's erasure parameters, so `response` derives the same one from
     /// the proposal and the stake table.
-    async fn payload_and_consensus() -> (Vec<u8>, VidCommitment2, ConsensusHarness) {
+    pub(super) async fn payload_and_consensus() -> (Vec<u8>, VidCommitment2, ConsensusHarness) {
         let mut harness = ConsensusHarness::new(0).await;
         let test_data = TestData::new(1).await;
 

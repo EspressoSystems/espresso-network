@@ -16,6 +16,8 @@ use hotshot_types::{
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
     signature_key::BLSPubKey,
+    signer::Signer,
+    simple_vote::LockView,
     traits::{
         signature_key::{SchemeId, SignatureKey},
         storage::Storage as _,
@@ -30,11 +32,12 @@ use tokio::{
 use versions::{TIMEOUT_EPOCH_VERSION, Upgrade};
 
 use crate::{
-    consensus::{ConsensusInput, ConsensusOutput},
-    coordinator::Coordinator,
+    consensus::{ConsensusInput, ConsensusOutput, PayloadMode},
+    coordinator::{Coordinator, restored::Restored},
     helpers::{proposal_commitment, test_upgrade_lock},
     message::{Message, MessageType, Proposal, ProposalFetchMessage, Validated},
     network::Cliquenet,
+    storage::Storage,
     tests::common::{
         assertions::{any, is_proposal_paired},
         harness::TestHarness,
@@ -503,7 +506,7 @@ async fn restarted_node_serves_the_first_block_of_an_epoch_a_peer_accepts() {
     let node_key = node.connect_info().0;
     store_as_persisted(&node, &first.proposal).await;
 
-    let restarted = restart_at(node, node_index, Some(boundary)).await;
+    let restarted = restart_at(node, node_index, Some(boundary), PayloadMode::Share, |_| {}).await;
     let served = restarted
         .consensus()
         .signed_proposals_for_fetch(&first.view_number);
@@ -545,7 +548,14 @@ async fn restarted_node_does_not_serve_the_first_block_of_an_epoch_without_its_c
     let node = TestHarness::new(node_index).await;
     store_as_persisted(&node, &first.proposal).await;
 
-    let restarted = restart_at(node, node_index, Some(before_boundary)).await;
+    let restarted = restart_at(
+        node,
+        node_index,
+        Some(before_boundary),
+        PayloadMode::Share,
+        |_| {},
+    )
+    .await;
     let consensus = restarted.consensus();
     assert!(
         consensus
@@ -561,6 +571,87 @@ async fn restarted_node_does_not_serve_the_first_block_of_an_epoch_without_its_c
 
 /// The epoch height of a [`TestHarness`] and of the node [`restart_at`] builds.
 const EPOCH_HEIGHT: u64 = 10;
+
+/// A restarted node counts the payloads of the blocks it stored as reconstructed, unless its
+/// votes wait for payloads held by a store: then it counts only those a store acknowledged, and
+/// asks for the others when it starts.
+#[tokio::test]
+async fn restarted_node_fetches_the_payloads_no_store_acknowledged() {
+    let test_data = TestData::new(2).await;
+    let (acked, unacked) = (&test_data.views[0], &test_data.views[1]);
+    let node_index = 0;
+    let cases = [
+        (PayloadMode::Share, [true, true]),
+        (PayloadMode::Stored, [true, false]),
+    ];
+    for (mode, held) in cases {
+        let node = TestHarness::new(node_index).await;
+        for view in [acked, unacked] {
+            store_as_persisted(&node, &view.proposal).await;
+        }
+
+        let stored = (acked.view_number, acked.vid_commitment());
+        let mut restarted = restart_at(node, node_index, None, mode, |restored| {
+            restored.stored_payloads.push(stored)
+        })
+        .await;
+        for (view, held) in [acked, unacked].into_iter().zip(held) {
+            let consensus = restarted.consensus();
+            assert_eq!(
+                consensus.is_reconstructed(view.view_number, view.vid_commitment()),
+                held,
+                "{mode:?} at {}",
+                view.view_number
+            );
+        }
+        restarted.start();
+        for (view, held) in [acked, unacked].into_iter().zip(held) {
+            let requested = restarted.outbox_mut().iter().any(|output| {
+                matches!(
+                    output,
+                    ConsensusOutput::RequestMissingPayload { view: requested, .. }
+                        if *requested == view.view_number
+                )
+            });
+            assert_eq!(requested, !held, "{mode:?} at {}", view.view_number);
+        }
+    }
+}
+
+/// Under `PayloadMode::StoredRecovering` a restarted node falls back from its latest lock to an
+/// earlier one if no store acknowledged the latest lock's payload; in the other modes it keeps it.
+#[tokio::test]
+async fn restarted_node_gives_up_a_lock_without_acknowledged_payload_if_recovering() {
+    let test_data = TestData::new(2).await;
+    let (earlier, latest) = (&test_data.views[0], &test_data.views[1]);
+    let node_index = 0;
+    let cases = [
+        (PayloadMode::Share, latest),
+        (PayloadMode::Stored, latest),
+        (PayloadMode::StoredRecovering, earlier),
+    ];
+    for (mode, locked) in cases {
+        let node = TestHarness::new(node_index).await;
+        for view in [earlier, latest] {
+            store_as_persisted(&node, &view.proposal).await;
+        }
+
+        let restarted = restart_at(node, node_index, None, mode, |restored| {
+            restored.earlier_locks.push(earlier.cert1.clone());
+            restored.locked_qc = Some(latest.cert1.clone());
+            restored
+                .stored_payloads
+                .push((earlier.view_number, earlier.vid_commitment()));
+        })
+        .await;
+
+        assert_eq!(
+            restarted.consensus().lock_view(),
+            Some(LockView::of(&locked.cert1)),
+            "{mode:?}"
+        );
+    }
+}
 
 /// Write `proposal` to `node`'s storage the way `Storage::append_proposal`
 /// does, without running the node up to its view.
@@ -580,7 +671,7 @@ async fn store_as_persisted(
 
 /// [`restart_at`] genesis: `node` decided nothing.
 async fn restart(node: TestHarness, node_index: u64) -> MockCoordinator {
-    restart_at(node, node_index, None).await
+    restart_at(node, node_index, None, PayloadMode::Share, |_| {}).await
 }
 
 /// The coordinator `node` restarts as: built by `Coordinator::maker`, as a
@@ -592,6 +683,8 @@ async fn restart_at(
     node: TestHarness,
     node_index: u64,
     anchor: Option<&TestView>,
+    payload_mode: PayloadMode,
+    restore: impl FnOnce(&mut Restored<TestTypes>),
 ) -> MockCoordinator {
     let epoch_height = EPOCH_HEIGHT;
     let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
@@ -651,21 +744,26 @@ async fn restart_at(
     .await
     .unwrap();
 
+    let signer = Signer::new(private_key.clone(), membership.clone());
+    let mut restored =
+        Restored::from_initializer(&initializer, &membership, None, None, anchor_cert2);
+    restore(&mut restored);
     Coordinator::maker()
         .membership_coordinator(membership)
         .network(network)
         .initializer(&initializer)
         .upgrade_lock(upgrade_lock)
-        .private_key(private_key)
+        .signer(signer.clone())
         .state_private_key(state_key_pair.sign_key_ref().clone())
         .stake_table_capacity(10)
         .timeout_duration(Duration::from_secs(30))
         .empty_block_delay(Duration::from_secs(1))
         .block_sizes(BTreeMap::new())
-        .storage(storage)
+        .storage(Storage::new(storage, signer))
+        .restored(restored)
+        .payload_mode(payload_mode)
         .metrics(&NoMetrics)
         .consensus_metrics(ConsensusMetricsValue::new(&NoMetrics))
-        .maybe_anchor_cert2(anchor_cert2)
         .upgrade_config(UpgradeConfig::default())
         .external_tx(mpsc::unbounded_channel().0)
         .make()

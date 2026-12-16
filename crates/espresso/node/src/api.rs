@@ -30,8 +30,8 @@ use espresso_api::{
     },
 };
 use espresso_types::{
-    AccountQueryData, AuthenticatedValidatorMap, BlockMerkleTree, ChainId, FeeAccount,
-    FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction,
+    AccountQueryData, AuthenticatedValidatorMap, ChainId, FeeAccount, FeeMerkleTree, Leaf2,
+    NodeState, PubKey, Transaction,
     config::PublicNetworkConfig,
     retain_accounts,
     traits::{EventsPersistenceRead, MembershipPersistence},
@@ -67,7 +67,6 @@ use hotshot_types::{
 use jf_merkle_tree_compat::MerkleTreeScheme;
 use moka::future::Cache;
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 use tokio::{sync::OnceCell, time::timeout};
 use url::Url;
 use vbs::version::Version;
@@ -110,10 +109,9 @@ pub mod state;
 pub mod unlock_schedule;
 mod update;
 
+pub use espresso_catchup::{BlocksFrontier, RewardMerkleTreeV2Data};
 pub use options::Options;
 pub use update::{ApiSink, DecideSink};
-
-pub type BlocksFrontier = <BlockMerkleTree as MerkleTreeScheme>::MembershipProof;
 
 type BoxLazy<T> = Pin<Arc<Lazy<T, BoxFuture<'static, T>>>>;
 
@@ -1150,35 +1148,6 @@ impl StateSignatureDataSource for ApiState {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-/// Representation of the RewardMerkleTreeV2 as a set of key-value pairs
-pub struct RewardMerkleTreeV2Data {
-    pub balances: Vec<(RewardAccountV2, RewardAmount)>,
-}
-
-impl TryInto<RewardMerkleTreeV2Data> for &RewardMerkleTreeV2 {
-    type Error = anyhow::Error;
-    // Required method
-    fn try_into(self) -> anyhow::Result<RewardMerkleTreeV2Data> {
-        let num_leaves = self.num_leaves();
-
-        let balances: Vec<_> = self
-            .iter()
-            .map(|(account, balance)| (*account, *balance))
-            .collect();
-
-        if balances.len() as u64 == num_leaves {
-            Ok(RewardMerkleTreeV2Data { balances })
-        } else {
-            bail!(
-                "RewardMerkleTreeV2 is incomplete, some accounts are missing. Balances length: \
-                 {}, num_leaves: {num_leaves}.",
-                balances.len(),
-            );
-        }
-    }
-}
-
 pub(crate) trait RewardMerkleTreeDataSource: Send + Sync + Clone + 'static {
     fn load_v1_reward_account_proof(
         &self,
@@ -1824,7 +1793,7 @@ pub mod test_helpers {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        NamespaceId, TEST_UPGRADE, ValidatedState,
+        BlockMerkleTree, NamespaceId, TEST_UPGRADE, ValidatedState,
         v0::traits::{NullEventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup},
     };
     use futures::{

@@ -16,7 +16,7 @@ use hotshot_new_protocol::{
     },
     message::OpaqueMessage,
     state::UpdateLeaf,
-    storage::NewProtocolStorage,
+    storage::{NewProtocolStorage, Storage},
 };
 use hotshot_types::{
     data::{BlockNumber, EpochNumber, Leaf2, QuorumProposalWrapper, VidDisperseShare, ViewNumber},
@@ -58,7 +58,7 @@ struct Resting<T: NodeType> {
 enum CoordinatorState<T: NodeType, S> {
     Empty,
     Init {
-        coordinator: Coordinator<T, S>,
+        coordinator: Coordinator<T, Storage<T, S>>,
         external_rx: UnboundedReceiver<OpaqueMessage<T::SignatureKey>>,
         event_tx: Sender<CoordinatorEvent<T>>,
         queue_len: Option<Arc<dyn Gauge>>,
@@ -84,7 +84,7 @@ where
     S: NewProtocolStorage<T>,
 {
     pub fn new(
-        coordinator: Coordinator<T, S>,
+        coordinator: Coordinator<T, Storage<T, S>>,
         external_rx: UnboundedReceiver<OpaqueMessage<T::SignatureKey>>,
         upgrade_lock: UpgradeLock<T>,
         membership_coordinator: EpochMembershipCoordinator<T>,
@@ -441,7 +441,7 @@ where
 }
 
 async fn run_coordinator<T, S>(
-    mut coord: Coordinator<T, S>,
+    mut coord: Coordinator<T, Storage<T, S>>,
     mut external_rx: UnboundedReceiver<OpaqueMessage<T::SignatureKey>>,
     tx: Sender<CoordinatorEvent<T>>,
     queue_len: Option<Arc<dyn Gauge>>,
@@ -502,7 +502,7 @@ async fn run_coordinator<T, S>(
 }
 
 async fn apply_input<T, S>(
-    coord: &mut Coordinator<T, S>,
+    coord: &mut Coordinator<T, Storage<T, S>>,
     tx: &Sender<CoordinatorEvent<T>>,
     it: Result<ConsensusInput<T>, CoordinatorError>,
 ) -> Result<(), CoordinatorError>
@@ -525,7 +525,7 @@ where
 
 /// Processes what the coordinator's outbox holds, sending the events subscribers see.
 async fn process_outputs<T, S>(
-    coord: &mut Coordinator<T, S>,
+    coord: &mut Coordinator<T, Storage<T, S>>,
     tx: &Sender<CoordinatorEvent<T>>,
 ) -> Result<(), CoordinatorError>
 where
@@ -551,7 +551,7 @@ where
 // vid_shares) rather than a `Vec<LeafInfo>`. This is because `Consensus` doesn't own `StateManager`
 // state and delta only become available one level up, in `Coordinator`.
 fn consensus_event<T, S>(
-    coordinator: &Coordinator<T, S>,
+    coordinator: &Coordinator<T, Storage<T, S>>,
     output: &ConsensusOutput<T>,
 ) -> Option<CoordinatorEvent<T>>
 where

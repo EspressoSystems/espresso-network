@@ -63,6 +63,8 @@ inductive Write where
   | proposal (v : ViewNumber) (c : BlockHash)
   /-- The node's VID share for view `v`. -/
   | share (v : ViewNumber)
+  /-- A store's acknowledgement that it holds the payload `c` of the block of view `v`. -/
+  | payload (v : ViewNumber) (c : PayloadCommit)
   /-- A lock on the block certified at view `v` in epoch `e`, or a later one. -/
   | lock (v : ViewNumber) (e : EpochNumber)
 deriving DecidableEq, Repr, ToJson, FromJson
