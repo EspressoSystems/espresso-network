@@ -310,7 +310,10 @@ impl Transaction {
                 ),
                 // `registerValidatorV3` reverts on V4.
                 StakeTableContractVersion::V4 => {
-                    bail!("StakeTable V4 registration is `Transaction::RegisterValidatorV4`")
+                    bail!(
+                        "StakeTable V4 registration needs an SLH-DSA key: use register-validator \
+                         --slh-dsa-private-key"
+                    )
                 },
             },
             Self::UpdateConsensusKeys {
@@ -343,7 +346,10 @@ impl Transaction {
                 ),
                 // `updateConsensusKeysV2` reverts on V4.
                 StakeTableContractVersion::V4 => {
-                    bail!("StakeTable V4 key updates are `Transaction::UpdateConsensusKeysV4`")
+                    bail!(
+                        "StakeTable V4 key updates need an SLH-DSA key: use update-consensus-keys \
+                         --slh-dsa-private-key, or update-slh-dsa-key"
+                    )
                 },
             },
             Self::RegisterValidatorV4 {
