@@ -46,7 +46,11 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateVerKey},
     signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, QuorumCertificate2},
-    traits::{EncodeBytes, block_contents::BlockPayload, signature_key::SignatureKey},
+    traits::{
+        EncodeBytes,
+        block_contents::BlockPayload,
+        signature_key::{SchemeId, SignatureKey},
+    },
     utils::root_block_in_epoch,
     vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
 };
@@ -783,6 +787,7 @@ async fn serves_the_node_service_from_the_store() {
             .collect(),
         Some(RewardAmount(U256::from(5))),
         None,
+        SchemeId::Bls,
     ));
     update.validators = Some([(account, validator)].into_iter().collect());
     store.save_membership(epoch, update).await.unwrap();

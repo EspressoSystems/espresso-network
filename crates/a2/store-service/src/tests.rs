@@ -495,7 +495,7 @@ async fn checkpoints_and_old_epochs_through_the_service() {
     remote.save_events(4, events.clone()).await.unwrap();
     let table: Vec<PeerConfig<espresso_types::SeqTypes>> = Vec::new();
     let mut membership = EpochMembership::default();
-    membership.stake = Some((Default::default(), None, None));
+    membership.stake = Some((Default::default(), None, None, SchemeId::Bls));
     for epoch in [5, 8] {
         let epoch = EpochNumber::new(epoch);
         remote.save_stake_table(epoch, &table).await.unwrap();

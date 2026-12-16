@@ -11,7 +11,7 @@ use espresso_types::{
     v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
 };
 use hotshot_new_protocol::client::CoordinatorClient;
-use hotshot_types::{data::EpochNumber, signature_key::BLSPubKey};
+use hotshot_types::{data::EpochNumber, signature_key::BLSPubKey, traits::signature_key::SchemeId};
 use membership::{EpochMembership, MembershipStore};
 use tonic::{
     Code, Request,
@@ -40,6 +40,7 @@ async fn stake_tables_carry_the_stored_membership() {
             .collect(),
         Some(RewardAmount(U256::from(5))),
         Some(StakeTableHash::from_raw([3; 32])),
+        SchemeId::Bls,
     ));
     stored.validators = Some([(account, registered)].into_iter().collect());
     stored.drb_result = Some([7; 32]);

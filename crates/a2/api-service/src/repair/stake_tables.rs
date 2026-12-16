@@ -24,7 +24,8 @@ use anyhow::{Context, ensure};
 use committable::Committable;
 use espresso_types::{
     AuthenticatedValidatorMap, Header, StakeTableState, ValidatorSet, dynamic_block_reward,
-    fixed_block_reward, known_initial_supply, peer_config, v0_3::RewardAmount,
+    fixed_block_reward, known_initial_supply, peer_config,
+    v0_3::{RewardAmount, consensus_scheme},
 };
 use hotshot_types::{
     data::{BlockNumber, EpochNumber},
@@ -300,10 +301,15 @@ impl StakeTableBuilder {
         let set = ValidatorSet::from_state(state, root.version())?;
         let validators = set.active_validators();
         let reward = self.block_reward(epoch, root, validators).await?;
-        let table: Vec<_> = validators.values().map(peer_config).collect();
+        let scheme = consensus_scheme(set.protocol_version());
+        let table: Vec<_> = validators
+            .values()
+            .map(|v| peer_config(v, scheme))
+            .collect::<Option<_>>()
+            .with_context(|| format!("a validator of epoch {epoch} has no {scheme:?} key"))?;
         self.store.save_stake_table(epoch_number, &table).await?;
         let mut membership = EpochMembership::default();
-        membership.stake = Some((validators.clone(), reward, Some(hash)));
+        membership.stake = Some((validators.clone(), reward, Some(hash), scheme));
         membership.validators = Some(set.all_validators().clone());
         self.store.save_membership(epoch_number, membership).await?;
         tracing::info!(epoch, "built a stake table from the stake-table events");

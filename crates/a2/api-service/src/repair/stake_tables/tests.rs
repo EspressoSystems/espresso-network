@@ -7,10 +7,12 @@ use espresso_types::{
     known_initial_supply, peer_config,
     testing::TestValidator,
     v0_1::L1BlockInfo,
-    v0_3::{ResolvableChainConfig, StakeTableEvent},
+    v0_3::{ResolvableChainConfig, StakeTableEvent, consensus_scheme},
 };
 use hotshot_contract_adapter::sol_types::StakeTableV3::Delegated;
-use hotshot_types::{PeerConfig, data::EpochNumber, utils::root_block_in_epoch};
+use hotshot_types::{
+    PeerConfig, data::EpochNumber, traits::signature_key::SchemeId, utils::root_block_in_epoch,
+};
 use rand::{SeedableRng, rngs::StdRng};
 use store_api::{EpochMembership, Item, Parts, Store};
 use store_service::LocalStore;
@@ -49,7 +51,7 @@ async fn builds_the_stake_tables_consensus_did_not_send() {
     }
     for epoch in 3..=7 {
         chain.assert_built(&store, epoch).await;
-        let (_, reward, _) = membership_stake(&store, epoch).await;
+        let (_, reward, ..) = membership_stake(&store, epoch).await;
         assert_eq!(reward, None, "epoch {epoch}");
     }
 }
@@ -63,7 +65,7 @@ async fn keeps_the_stake_tables_consensus_sent() {
     chain.save_events(&store, EVENTS_UNTIL).await;
     let sent: Vec<PeerConfig<espresso_types::SeqTypes>> = Vec::new();
     let mut membership = EpochMembership::default();
-    membership.stake = Some((Default::default(), None, None));
+    membership.stake = Some((Default::default(), None, None, SchemeId::Bls));
     let epoch = EpochNumber::new(4);
     store.save_stake_table(epoch, &sent).await.unwrap();
     store
@@ -263,7 +265,7 @@ async fn rewards_known_networks() {
             },
             false => None,
         };
-        let (validators, reward, _) = membership_stake(&store, epoch).await;
+        let (validators, reward, ..) = membership_stake(&store, epoch).await;
         let expected = dynamic_block_reward(
             EpochNumber::new(epoch),
             &root,
@@ -283,9 +285,9 @@ async fn rewards_known_networks() {
     // Heights before 43 go: epoch 7's root two epochs before, at 45, is kept, the one before not.
     store.prune(Duration::ZERO, 38).await.unwrap();
     builder(&store, "me").pass().await.unwrap();
-    let (_, reward, _) = membership_stake(&store, 7).await;
+    let (_, reward, ..) = membership_stake(&store, 7).await;
     assert_eq!(reward, None);
-    let (_, reward, _) = membership_stake(&store, 8).await;
+    let (_, reward, ..) = membership_stake(&store, 8).await;
     assert!(reward.is_some());
 }
 
@@ -352,7 +354,11 @@ impl Chain {
 
     fn table(&self, epoch: u64) -> Vec<PeerConfig<espresso_types::SeqTypes>> {
         let set = ValidatorSet::from_state(&self.state(epoch), NEW_PROTOCOL_VERSION).unwrap();
-        set.active_validators().values().map(peer_config).collect()
+        let scheme = consensus_scheme(set.protocol_version());
+        set.active_validators()
+            .values()
+            .map(|v| peer_config(v, scheme).unwrap())
+            .collect()
     }
 
     async fn header(&self, height: u64) -> Header {
@@ -409,7 +415,8 @@ impl Chain {
         let set = ValidatorSet::from_state(&state, NEW_PROTOCOL_VERSION).unwrap();
         let mut membership = EpochMembership::default();
         let validators = set.active_validators().clone();
-        membership.stake = Some((validators, None, Some(state.commit())));
+        let scheme = consensus_scheme(set.protocol_version());
+        membership.stake = Some((validators, None, Some(state.commit()), scheme));
         membership.validators = Some(set.all_validators().clone());
         let epoch = EpochNumber::new(epoch);
         store
@@ -426,10 +433,15 @@ impl Chain {
             "epoch {epoch}"
         );
         let state = self.state(epoch);
-        let (validators, _, hash) = membership_stake(store, epoch).await;
+        let (validators, _, hash, scheme) = membership_stake(store, epoch).await;
         assert_eq!(hash, Some(state.commit()), "epoch {epoch}");
         let set = ValidatorSet::from_state(&state, NEW_PROTOCOL_VERSION).unwrap();
         assert_eq!(&validators, set.active_validators(), "epoch {epoch}");
+        assert_eq!(
+            scheme,
+            consensus_scheme(set.protocol_version()),
+            "epoch {epoch}"
+        );
         let membership = store.membership(EpochNumber::new(epoch)).await.unwrap();
         assert_eq!(membership.validators.as_ref(), Some(set.all_validators()));
     }

@@ -33,7 +33,7 @@ use futures::{
 use hotshot_types::{
     PeerConfig,
     data::{BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, ViewNumber},
-    traits::{BlockPayload, EncodeBytes},
+    traits::{BlockPayload, EncodeBytes, signature_key::SchemeId},
 };
 use store_api::{
     BlockState, EpochMembership, Item, Missing, Order, Part, PayloadSource, Store, wire,
@@ -212,7 +212,7 @@ async fn stores_the_state_stake_tables_and_records() {
     let epoch = EpochNumber::new(3);
     let record = signed_record(*epoch, 0, 1, "api");
     let mut membership = EpochMembership::default();
-    membership.stake = Some((Default::default(), None, None));
+    membership.stake = Some((Default::default(), None, None, SchemeId::Bls));
     membership.validators = Some(Default::default());
     let events = [
         start(20, 0),

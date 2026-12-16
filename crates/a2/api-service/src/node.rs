@@ -109,7 +109,7 @@ impl NodeService for ApiService {
                 .membership(EpochNumber::new(epoch))
                 .await?
                 .stake
-                .and_then(|(_, reward, _)| reward),
+                .and_then(|(_, reward, ..)| reward),
             None => None,
         };
         Ok(Response::new(proto::BlockRewardResponse {
