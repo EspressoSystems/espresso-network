@@ -805,6 +805,35 @@ pub fn delay_row(delay: U256, min_delay: U256) -> CheckRow {
     }
 }
 
+/// The proxy must be at a major version the upgrade applies to: from the kind's previous major up
+/// to its target, which a re-verify after the upgrade finds. A newer proxy would be downgraded.
+/// Kinds without a target major (patch upgrades) have no upper bound.
+pub fn version_prereq_row(kind: &ContractKind, proxy_major: Result<u8>) -> CheckRow {
+    let major = match proxy_major {
+        Err(e) => return fail("version-prereq", e.to_string()),
+        Ok(major) => major,
+    };
+    let Some(required) = kind.expected_prev_major else {
+        return pass("version-prereq", "no prereq (RewardClaim)");
+    };
+    if major < required {
+        return fail(
+            "version-prereq",
+            format!("proxy_major={major} < required={required}; upgrade path invalid"),
+        );
+    }
+    match kind.expected_init.as_ref().map(|init| init.target_major) {
+        Some(target) if major > target => fail(
+            "version-prereq",
+            format!("proxy_major={major} > target={target}; the upgrade would downgrade the proxy"),
+        ),
+        _ => pass(
+            "version-prereq",
+            format!("proxy_major={major} >= required={required}"),
+        ),
+    }
+}
+
 /// Row asserting a decoded field equals the proposal.toml value.
 fn toml_field_row<T: PartialEq + fmt::Display>(name: &str, decoded: T, recorded: T) -> CheckRow {
     if decoded == recorded {
@@ -1514,21 +1543,7 @@ async fn governance_checks(
         Ok(min_delay) => rows.push(delay_row(upgrade.delay, min_delay)),
     }
 
-    match (proxy_major, kind.expected_prev_major) {
-        (Err(e), _) => rows.push(fail("version-prereq", e.to_string())),
-        (Ok(_), None) => rows.push(pass("version-prereq", "no prereq (RewardClaim)")),
-        (Ok(major), Some(expected_prev)) => rows.push(if major >= expected_prev {
-            pass(
-                "version-prereq",
-                format!("proxy_major={major} >= required={expected_prev}"),
-            )
-        } else {
-            fail(
-                "version-prereq",
-                format!("proxy_major={major} < required={expected_prev}; upgrade path invalid"),
-            )
-        }),
-    }
+    rows.push(version_prereq_row(kind, proxy_major));
 
     rows
 }
