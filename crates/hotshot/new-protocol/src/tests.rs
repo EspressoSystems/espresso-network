@@ -5,6 +5,8 @@ mod certificate_relay;
 mod cliquenet;
 mod consensus;
 mod decided_vid_shares;
+mod dual_upgrade;
+mod dual_upgrade_network;
 mod epoch_boundary_stall;
 mod epoch_change;
 mod equivocation;

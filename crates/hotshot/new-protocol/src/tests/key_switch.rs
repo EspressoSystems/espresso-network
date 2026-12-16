@@ -307,6 +307,7 @@ fn signature_scheme(signature: &ConsensusSignature) -> SchemeId {
     match signature {
         ConsensusSignature::Bls(_) => SchemeId::Bls,
         ConsensusSignature::SlhDsa(_) => SchemeId::SlhDsa,
+        ConsensusSignature::Dual(..) => panic!("a dual signature in a run without an upgrade"),
     }
 }
 
@@ -314,6 +315,7 @@ fn certificate_scheme(certificate: &ConsensusQc) -> SchemeId {
     match certificate {
         ConsensusQc::Bls(..) => SchemeId::Bls,
         ConsensusQc::SlhDsa(_) => SchemeId::SlhDsa,
+        ConsensusQc::Dual(..) => panic!("a dual certificate in a run without an upgrade"),
     }
 }
 
