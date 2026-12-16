@@ -407,12 +407,12 @@ pub(crate) enum Write {
 
 impl Write {
     /// The stake table to store over `stored`: `stake`, with the stored block reward and hash
-    /// where `stake` has none. A stored table that does not decode, as after a change of its
-    /// encoding, is replaced as if there were none.
+    /// where `stake` has none, and always the scheme of `stake`. A stored table that does not
+    /// decode, as after a change of its encoding, is replaced as if there were none.
     pub(crate) fn stake_value(
         epoch: EpochNumber,
         stored: Option<&[u8]>,
-        (validators, reward, hash): StakeTuple,
+        (validators, reward, hash, scheme): StakeTuple,
     ) -> anyhow::Result<Bytes> {
         let stored: Option<StakeTuple> = stored.and_then(|bytes| {
             Part::Stake
@@ -422,8 +422,13 @@ impl Write {
                 )
                 .ok()
         });
-        let (stored_reward, stored_hash) = stored.map_or((None, None), |(_, r, h)| (r, h));
-        Part::Stake.encode(&(validators, reward.or(stored_reward), hash.or(stored_hash)))
+        let (stored_reward, stored_hash) = stored.map_or((None, None), |(_, r, h, _)| (r, h));
+        Part::Stake.encode(&(
+            validators,
+            reward.or(stored_reward),
+            hash.or(stored_hash),
+            scheme,
+        ))
     }
 
     /// The DRB progress to store over `stored`: an error if older progress of the same
@@ -460,7 +465,7 @@ pub(crate) mod tests {
         StakeTableHash,
         traits::{EventsPersistenceRead, MembershipPersistence},
     };
-    use hotshot_types::traits::storage::Storage;
+    use hotshot_types::traits::{signature_key::SchemeId, storage::Storage};
 
     use super::*;
 
@@ -478,6 +483,7 @@ pub(crate) mod tests {
         events_come_in_l1_order_within_the_range(fresh().await).await;
         clearing_forgets_all_but_drb_progress(fresh().await).await;
         a_stake_table_without_reward_keeps_the_stored_one(fresh().await).await;
+        a_stake_table_keeps_its_scheme(fresh().await).await;
         start_epoch_info_holds_the_latest_drb_results(fresh().await).await;
         start_epoch_info_pairs_drb_results_with_roots(fresh().await).await;
         drb_progress_only_advances(fresh().await).await;
@@ -497,7 +503,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             store
-                .store_stake(epoch, Default::default(), None, None)
+                .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
                 .await
                 .unwrap();
         }
@@ -534,7 +540,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         store
-            .store_stake(EpochNumber::new(5), Default::default(), None, None)
+            .store_stake(
+                EpochNumber::new(5),
+                Default::default(),
+                None,
+                None,
+                SchemeId::Bls,
+            )
             .await
             .unwrap();
         store
@@ -645,7 +657,13 @@ pub(crate) mod tests {
     async fn stake_tables_come_in_pages(store: MembershipStore) {
         for epoch in 1..=5 {
             store
-                .store_stake(EpochNumber::new(epoch), Default::default(), None, None)
+                .store_stake(
+                    EpochNumber::new(epoch),
+                    Default::default(),
+                    None,
+                    None,
+                    SchemeId::Bls,
+                )
                 .await
                 .unwrap();
         }
@@ -665,7 +683,7 @@ pub(crate) mod tests {
     async fn clearing_forgets_all_but_drb_progress(store: MembershipStore) {
         let epoch = EpochNumber::new(4);
         store
-            .store_stake(epoch, Default::default(), None, None)
+            .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
             .await
             .unwrap();
         Storage::store_drb_result(&store, epoch, [4; 32])
@@ -698,25 +716,50 @@ pub(crate) mod tests {
         let reward = espresso_types::v0_3::RewardAmount::from(7u64);
         let hash = StakeTableHash::from_raw([9; 32]);
         store
-            .store_stake(epoch, Default::default(), Some(reward), Some(hash))
+            .store_stake(
+                epoch,
+                Default::default(),
+                Some(reward),
+                Some(hash),
+                SchemeId::Bls,
+            )
             .await
             .unwrap();
         store
-            .store_stake(epoch, Default::default(), None, None)
+            .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
             .await
             .unwrap();
-        let (_, kept_reward, kept_hash) = store.load_stake(epoch).await.unwrap().unwrap();
+        let (_, kept_reward, kept_hash, _) = store.load_stake(epoch).await.unwrap().unwrap();
         assert_eq!(kept_reward, Some(reward));
         assert_eq!(kept_hash, Some(hash));
 
         let newer = espresso_types::v0_3::RewardAmount::from(8u64);
         store
-            .store_stake(epoch, Default::default(), Some(newer), None)
+            .store_stake(epoch, Default::default(), Some(newer), None, SchemeId::Bls)
             .await
             .unwrap();
-        let (_, kept_reward, kept_hash) = store.load_stake(epoch).await.unwrap().unwrap();
+        let (_, kept_reward, kept_hash, _) = store.load_stake(epoch).await.unwrap().unwrap();
         assert_eq!(kept_reward, Some(newer));
         assert_eq!(kept_hash, Some(hash));
+    }
+
+    /// A stake table is stored with its scheme, and one stored over it brings its own.
+    async fn a_stake_table_keeps_its_scheme(store: MembershipStore) {
+        let epoch = EpochNumber::new(4);
+        store
+            .store_stake(epoch, Default::default(), None, None, SchemeId::SlhDsa)
+            .await
+            .unwrap();
+        let (.., scheme) = store.load_stake(epoch).await.unwrap().unwrap();
+        assert_eq!(scheme, SchemeId::SlhDsa);
+        store
+            .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
+            .await
+            .unwrap();
+        let (.., scheme) = store.load_stake(epoch).await.unwrap().unwrap();
+        assert_eq!(scheme, SchemeId::Bls);
+        let latest = store.load_latest_stake(1).await.unwrap().unwrap();
+        assert_eq!(latest[0].3, SchemeId::Bls);
     }
 
     /// A restarted node begins with no more than the latest retained DRB results.
@@ -772,10 +815,10 @@ pub(crate) mod tests {
         store.load_stake(epoch).await.unwrap_err();
         let reward = espresso_types::v0_3::RewardAmount::from(7u64);
         store
-            .store_stake(epoch, Default::default(), Some(reward), None)
+            .store_stake(epoch, Default::default(), Some(reward), None, SchemeId::Bls)
             .await
             .unwrap();
-        let (_, stored, _) = store.load_stake(epoch).await.unwrap().unwrap();
+        let (_, stored, ..) = store.load_stake(epoch).await.unwrap().unwrap();
         assert_eq!(stored, Some(reward));
     }
 
@@ -784,7 +827,7 @@ pub(crate) mod tests {
     async fn numbers_past_the_stored_range_find_nothing(store: MembershipStore) {
         let epoch = EpochNumber::new(4);
         store
-            .store_stake(epoch, Default::default(), None, None)
+            .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
             .await
             .unwrap();
         store.store_events(10, Vec::new()).await.unwrap();
@@ -874,6 +917,7 @@ pub(crate) mod tests {
             [(account, validator.try_into().unwrap())].into(),
             Some(RewardAmount::from(7u64)),
             Some(StakeTableHash::from_raw([3; 32])),
+            SchemeId::Bls,
         );
         let drb_input = DrbInput {
             epoch: 4,

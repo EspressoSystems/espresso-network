@@ -20,7 +20,7 @@ use hotshot_types::{
     message::Proposal,
     signature_key::BLSPubKey,
     simple_certificate::{LightClientStateUpdateCertificateV2, UpgradeCertificate},
-    traits::storage::Storage,
+    traits::{signature_key::SchemeId, storage::Storage},
 };
 
 use crate::{EpochMembership, MembershipStore, store::Part};
@@ -40,7 +40,9 @@ impl MembershipPersistence for MembershipStore {
         Ok(Some(
             stakes
                 .into_iter()
-                .map(|(epoch, (validators, reward, hash))| (epoch, (validators, reward), hash))
+                .map(|(epoch, (validators, reward, hash, scheme))| {
+                    (epoch, (validators, reward), hash, scheme)
+                })
                 .collect(),
         ))
     }
@@ -89,9 +91,10 @@ impl MembershipPersistence for MembershipStore {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         let update = EpochMembership {
-            stake: Some((stake, block_reward, stake_table_hash)),
+            stake: Some((stake, block_reward, stake_table_hash, scheme)),
             ..Default::default()
         };
         self.save(epoch, update).await

@@ -290,6 +290,8 @@ mod tests {
         time::Duration,
     };
 
+    use hotshot_types::traits::signature_key::SchemeId;
+
     use super::*;
     use crate::MembershipStore;
 
@@ -389,7 +391,13 @@ mod tests {
             .await
             .unwrap();
         first
-            .store_stake(EpochNumber::new(3), Default::default(), None, None)
+            .store_stake(
+                EpochNumber::new(3),
+                Default::default(),
+                None,
+                None,
+                SchemeId::Bls,
+            )
             .await
             .unwrap();
         first.store_events(10, Vec::new()).await.unwrap();

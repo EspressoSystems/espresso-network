@@ -260,6 +260,7 @@ mod tests {
     use std::{path::Path, time::Duration};
 
     use espresso_types::traits::MembershipPersistence;
+    use hotshot_types::traits::signature_key::SchemeId;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 
     use super::*;
@@ -295,7 +296,13 @@ mod tests {
         let first = MembershipStore::sqlite(pool(&path).await).await.unwrap();
         assert_eq!(first.retained, None);
         first
-            .store_stake(EpochNumber::new(3), Default::default(), None, None)
+            .store_stake(
+                EpochNumber::new(3),
+                Default::default(),
+                None,
+                None,
+                SchemeId::Bls,
+            )
             .await
             .unwrap();
         first.store_events(10, Vec::new()).await.unwrap();
@@ -320,7 +327,7 @@ mod tests {
             async move {
                 let epoch = EpochNumber::new(epoch);
                 store
-                    .store_stake(epoch, Default::default(), None, None)
+                    .store_stake(epoch, Default::default(), None, None, SchemeId::Bls)
                     .await
             }
         });
