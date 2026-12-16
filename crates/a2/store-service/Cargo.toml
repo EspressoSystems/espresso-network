@@ -25,8 +25,8 @@ sqlite   = [
 
 [dependencies]
 anyhow                      = { workspace = true }
-axum                        = { workspace = true }
 async-trait                 = { workspace = true }
+axum                        = { workspace = true }
 blake3                      = { workspace = true }
 bytes                       = { workspace = true }
 bytesize                    = { workspace = true }
@@ -35,10 +35,10 @@ committable                 = { workspace = true }
 consensus-api               = { workspace = true }
 espresso-types              = { workspace = true }
 futures                     = { workspace = true }
-http-wire                   = { workspace = true, features = ["server"] }
 hotshot-metrics             = { workspace = true, features = ["prometheus"] }
 hotshot-query-service-types = { workspace = true }
 hotshot-types               = { workspace = true }
+http-wire                   = { workspace = true, features = ["server"] }
 humantime                   = { workspace = true }
 jf-advz                     = { workspace = true }
 membership                  = { workspace = true }

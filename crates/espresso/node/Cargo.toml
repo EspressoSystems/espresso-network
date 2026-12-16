@@ -38,8 +38,8 @@ base64 = { workspace = true }
 base64-bytes = { workspace = true }
 bincode = { workspace = true }
 blake3 = { workspace = true }
-bytes = { workspace = true }
 byteorder = { workspace = true }
+bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 client = { workspace = true }
