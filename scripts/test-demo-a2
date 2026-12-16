@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Runs the a2 demo of process-compose-a2.yaml without its UI until node 4's deployment, which
-# starts late with an empty store, serves what node 0's does; then stops it.
+# Runs the a2 demo of process-compose-a2.yaml, or of the process-compose file given, without its
+# UI until node 4's deployment, which starts late with an empty store, serves what node 0 does;
+# then stops it.
 set -euo pipefail
 
 cd "$(dirname "$(readlink -fm "$0")")/.."
 
-scripts/demo-native -f process-compose-a2.yaml --tui=false > logs/a2-demo.log 2>&1 &
+compose=${1:-process-compose-a2.yaml}
+
+scripts/demo-native -f "$compose" --tui=false > logs/a2-demo.log 2>&1 &
 demo=$!
 trap 'kill -TERM "$demo" 2>/dev/null; wait "$demo" 2>/dev/null || true' EXIT
 

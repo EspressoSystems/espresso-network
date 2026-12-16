@@ -165,6 +165,18 @@ demo-a2 *args: build-a2
 test-demo-a2: build-a2
     scripts/test-demo-a2
 
+# The binaries of the mixed demo: the a2 demo's and main's node
+build-a2-mixed: build-a2
+    cargo build --profile test -p espresso-node --bin espresso-node
+
+# A local network of main's nodes and a2 deployments, see process-compose-a2-mixed.yaml
+demo-a2-mixed *args: build-a2-mixed
+    scripts/demo-native -f process-compose-a2-mixed.yaml {{args}}
+
+# Runs the mixed demo until node 4's late deployment serves what main's node 0 does
+test-demo-a2-mixed: build-a2-mixed
+    scripts/test-demo-a2 process-compose-a2-mixed.yaml
+
 demo-native-benchmark:
     cargo build --release --features benchmarking
     scripts/demo-native
