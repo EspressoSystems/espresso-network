@@ -118,8 +118,29 @@ pub struct Config {
     pub relay: Option<Url>,
 }
 
+/// What a consensus node hands the parts of its deployment that run in its own process.
+pub struct Local {
+    /// The payloads consensus offers, for a store in the process to take without copying them.
+    pub payloads: PayloadQueue,
+
+    /// Where the node's API is served, which differs from the configured address for port 0.
+    pub api: SocketAddr,
+}
+
 /// Runs a consensus node until consensus stops, which it does only on a critical error.
 pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()> {
+    run_with(config, metrics, |_, _| {}).await
+}
+
+/// Runs a consensus node as [`run`] does, and hands `local` what the parts of the deployment in
+/// this process need, once the node's API is up.
+///
+/// The tasks `local` adds to the set run beside consensus, which stops when one of them does.
+pub async fn run_with(
+    config: Config,
+    metrics: Box<dyn Metrics>,
+    local: impl FnOnce(Local, &mut JoinSet<anyhow::Error>),
+) -> anyhow::Result<()> {
     let Config {
         genesis,
         staking_key,
@@ -319,7 +340,7 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
             membership,
             store: membership_store,
         },
-        payloads,
+        payloads.clone(),
         coordinator.client_api().clone(),
         max_message,
         api,
@@ -332,6 +353,13 @@ pub async fn run(config: Config, metrics: Box<dyn Metrics>) -> anyhow::Result<()
             Err(err) => anyhow!(err).context("serving the API"),
         }
     });
+    local(
+        Local {
+            payloads,
+            api: addr,
+        },
+        &mut tasks,
+    );
     run_coordinator(coordinator, decided, tasks).await
 }
 

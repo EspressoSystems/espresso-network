@@ -155,7 +155,7 @@ bench-block-build *args:
 
 # The binaries of the a2 demo
 build-a2:
-    cargo build --profile test -p consensus-node -p store-service -p api-service -p espresso-deploy -p staking-cli --bins --features store-service/postgres
+    cargo build --profile test -p consensus-node -p store-service -p api-service -p validator-node -p espresso-deploy -p staking-cli --bins --features store-service/postgres
 
 # A local a2 network of five deployments, see process-compose-a2.yaml
 demo-a2 *args: build-a2

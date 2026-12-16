@@ -11339,6 +11339,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "validator-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "api-service",
+ "bytes",
+ "bytesize",
+ "clap",
+ "consensus-node",
+ "consensus-store",
+ "espresso-genesis",
+ "espresso-keyset",
+ "espresso-types",
+ "futures",
+ "hotshot-metrics",
+ "hotshot-types",
+ "humantime",
+ "membership",
+ "object_store",
+ "process-metrics",
+ "sqlx",
+ "store-api",
+ "store-service",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+ "url",
+ "vid",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

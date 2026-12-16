@@ -7,7 +7,8 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use hotshot_types::data::VidCommitment;
 use object_store::{
-    GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path,
+    GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
+    local::LocalFileSystem, path::Path,
 };
 use tokio::task::JoinSet;
 use url::Url;
@@ -55,9 +56,22 @@ impl Objects {
     ///
     /// Credentials come from the environment, as `object_store` reads them.
     /// `public_url` must be `http` or `https`.
+    ///
+    /// A payload written to a `file` store is on disk, file and directory entry, once the write
+    /// returns, as one written to a remote object store is stored, since the write may report
+    /// the payload durable to consensus.
     pub fn from_url(url: &Url, public_url: Option<Url>) -> anyhow::Result<Self> {
-        let (store, prefix) = object_store::parse_url_opts(url, std::env::vars())
-            .with_context(|| format!("opening the object store {url}"))?;
+        let (store, prefix) = match url.scheme() {
+            // `parse_url_opts` would not sync the files it writes.
+            "file" => {
+                let prefix = Path::from_url_path(url.path())
+                    .with_context(|| format!("opening the object store {url}"))?;
+                let store: Box<dyn ObjectStore> = Box::new(LocalFileSystem::new().with_fsync(true));
+                (store, prefix)
+            },
+            _ => object_store::parse_url_opts(url, std::env::vars())
+                .with_context(|| format!("opening the object store {url}"))?,
+        };
         Ok(Self {
             store: Arc::from(store),
             prefix,
@@ -320,6 +334,26 @@ mod tests {
             .unwrap();
         writer.abort().await;
         assert!(objects.get(&commitment, 0..1).await.unwrap().is_none());
+    }
+
+    /// A `file` store keeps each payload, small or uploaded in parts, as a file under the URL's
+    /// directory, named by its key.
+    #[tokio::test]
+    async fn a_file_store_writes_under_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("payloads");
+        let url = Url::from_directory_path(&root).unwrap();
+        let objects = Objects::from_url(&url, None).unwrap();
+        for (n, len) in [10, 2 * PART_SIZE + 1].into_iter().enumerate() {
+            let commitment = crate::chain::conformance::payload_commitment(n as u64);
+            let payload = Bytes::from(vec![n as u8; len]);
+            objects.put(&commitment, payload.clone()).await.unwrap();
+            let name = commitment.to_string().replace('~', ".");
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), payload);
+            let chunks = objects.get(&commitment, 0..len as u64).await.unwrap();
+            let read: Vec<Bytes> = chunks.unwrap().try_collect().await.unwrap();
+            assert_eq!(Bytes::from(read.concat()), payload);
+        }
     }
 
     /// Readers fetch payloads over HTTP, so a public URL of any other scheme is refused.
