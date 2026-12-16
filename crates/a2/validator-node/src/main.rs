@@ -32,6 +32,7 @@ use futures::{future, stream};
 use hotshot_metrics::{Metrics, NoMetrics, prometheus::PrometheusMetrics};
 use hotshot_types::{addr::NetAddr, data::VidCommitment, network::NetworkConfig};
 use membership::MembershipStore;
+use process_metrics::ProcessMetrics;
 use sqlx::PgPool;
 use store_service::{
     LocalStore,
@@ -275,6 +276,10 @@ async fn main() -> anyhow::Result<()> {
         })
         .transpose()?;
     let registry = metrics_address.map(|_| PrometheusMetrics::default());
+    if let Some(registry) = &registry {
+        // On the runtime consensus runs on, whose workers the tokio metrics then describe.
+        tokio::spawn(ProcessMetrics::new(registry).run());
+    }
 
     // The store and the API run apart from consensus, which they would otherwise hold up whenever
     // they keep every worker busy. Their connections and sockets are opened on their own runtime,

@@ -19,6 +19,7 @@ hotshot-metrics    = { workspace = true, features = ["prometheus"] }
 hotshot-types      = { workspace = true }
 humantime          = { workspace = true }
 membership         = { workspace = true, features = ["postgres", "sqlite"] }
+process-metrics    = { workspace = true }
 sqlx               = { workspace = true }
 store-service      = { workspace = true, features = ["postgres", "sqlite"] }
 tokio              = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
