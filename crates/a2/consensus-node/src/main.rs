@@ -14,6 +14,7 @@ use espresso_genesis::{Genesis, GenesisSource};
 use espresso_keyset::{KeySet, KeySetOptions};
 use hotshot_metrics::{Metrics, NoMetrics, prometheus::PrometheusMetrics};
 use hotshot_types::addr::NetAddr;
+use process_metrics::ProcessMetrics;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use url::Url;
 
@@ -128,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
         return run(config, Box::new(NoMetrics)).await;
     };
     let registry = PrometheusMetrics::default();
+    tokio::spawn(ProcessMetrics::new(&registry).run());
     // Under `consensus`, as espresso-node exports the same metrics.
     let node_metrics = registry.subgroup("consensus".into());
     tokio::select! {

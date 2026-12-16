@@ -33,6 +33,7 @@ humantime             = { workspace = true }
 jf-merkle-tree-compat = { workspace = true }
 membership            = { workspace = true }
 moka                  = { workspace = true }
+process-metrics       = { workspace = true }
 serde                 = { workspace = true }
 thiserror             = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
