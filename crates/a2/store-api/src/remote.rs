@@ -1,0 +1,324 @@
+//! A client of a store service.
+
+use std::{
+    ops::{Range, RangeInclusive},
+    time::{Duration, SystemTime},
+};
+
+use anyhow::Context;
+use async_trait::async_trait;
+use committable::Commitment;
+use espresso_types::{
+    NamespaceId, SeqTypes, Transaction,
+    traits::StakeTuple,
+    v0_3::{EventKey, StakeTableEvent},
+};
+use futures::{StreamExt, stream::BoxStream};
+use hotshot_types::{
+    data::{BlockNumber, EpochNumber, VidCommon},
+    drb::DrbInput,
+    simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
+};
+use membership::{EpochMembership, StakeEvents};
+use tonic::transport::{Channel, Endpoint};
+
+use crate::{
+    Bounds, Item, Lookup, Missing, Order, Parts, Record, Store, Totals,
+    proto::{self, store_client::StoreClient},
+    wire::{
+        MAX_MESSAGE_SIZE, decode_json, decode_maybe, encode, encode_json, limit_to, part_from,
+        part_to, parts_to, range_from, range_to,
+    },
+};
+
+/// How often the client pings the store service.
+///
+/// A connection that died without closing then fails the requests and the change stream on it,
+/// instead of leaving them waiting.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long the client waits for the answer to a ping.
+///
+/// It drops the connection then.
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A client of a store service.
+///
+/// Clones share the connection.
+#[derive(Clone, Debug)]
+pub struct RemoteStore {
+    client: StoreClient<Channel>,
+}
+
+impl RemoteStore {
+    /// A client of the store service at `url`.
+    ///
+    /// It connects on the first request, and again after the connection is lost, so the store
+    /// service need not be up yet.
+    pub fn connect(url: &str) -> anyhow::Result<Self> {
+        let channel = Endpoint::from_shared(url.to_string())?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+            .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .connect_lazy();
+        let client = StoreClient::new(channel)
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+        Ok(Self { client })
+    }
+
+    fn client(&self) -> StoreClient<Channel> {
+        self.client.clone()
+    }
+}
+
+#[async_trait]
+impl Store for RemoteStore {
+    async fn changes(&self) -> anyhow::Result<BoxStream<'static, ()>> {
+        let request = proto::ChangesRequest {};
+        let responses = self.client().changes(request).await?.into_inner();
+        let changes = responses.scan((), |(), response| async move {
+            response
+                .inspect_err(|status| tracing::warn!("following the store's changes: {status}"))
+                .ok()
+                .map(drop)
+        });
+        Ok(changes.boxed())
+    }
+
+    async fn bounds(&self) -> anyhow::Result<Bounds> {
+        let request = proto::GetBoundsRequest {};
+        let response = self.client().get_bounds(request).await?.into_inner();
+        Ok(Bounds {
+            floor: BlockNumber::new(response.floor),
+            newest: response.newest.map(BlockNumber::new),
+        })
+    }
+
+    async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>> {
+        let request = proto::GetItemRequest { height: *height };
+        let response = self.client().get_item(request).await?.into_inner();
+        decode_maybe(response.item).context("decoding an item")
+    }
+
+    async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
+        let request = proto::GetVidCommonRequest { height: *height };
+        let response = self.client().get_vid_common(request).await?.into_inner();
+        decode_maybe(response.vid_common).context("decoding VID common data")
+    }
+
+    async fn cert2(&self, height: BlockNumber) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
+        let request = proto::GetCert2Request { height: *height };
+        let response = self.client().get_cert2(request).await?.into_inner();
+        decode_maybe(response.cert2).context("decoding a Certificate2")
+    }
+
+    async fn state_cert(
+        &self,
+        height: BlockNumber,
+    ) -> anyhow::Result<Option<LightClientStateUpdateCertificateV2<SeqTypes>>> {
+        let request = proto::GetStateCertRequest { height: *height };
+        let response = self.client().get_state_cert(request).await?.into_inner();
+        decode_maybe(response.state_cert).context("decoding a state certificate")
+    }
+
+    async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>> {
+        let request = proto::GetRecordRequest { height: *height };
+        let response = self.client().get_record(request).await?.into_inner();
+        let Some(item) = response.item else {
+            return Ok(None);
+        };
+        let parts = response
+            .parts
+            .into_iter()
+            .map(|part| {
+                Ok((
+                    part_from(part.part).context("decoding a record")?,
+                    part.value,
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Some(Record {
+            height,
+            item,
+            parts,
+        }))
+    }
+
+    async fn height_of(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
+        use proto::get_height_request::Lookup as Sent;
+        let sent = match lookup {
+            Lookup::BlockHash(hash) => Sent::BlockHash(encode(hash)?),
+            Lookup::Header(commitment) => Sent::Header(encode(commitment)?),
+            Lookup::Payload(commitment) => Sent::Payload(encode(commitment)?),
+            Lookup::Before(time) => {
+                let since = time.duration_since(SystemTime::UNIX_EPOCH);
+                let nanos = since.unwrap_or_default().as_nanos();
+                Sent::BeforeUnixNanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+            },
+        };
+        let request = proto::GetHeightRequest { lookup: Some(sent) };
+        let response = self.client().get_height(request).await?.into_inner();
+        Ok(response.height.map(BlockNumber::new))
+    }
+
+    async fn missing(
+        &self,
+        what: Missing,
+        within: Range<BlockNumber>,
+        limit: usize,
+        order: Order,
+    ) -> anyhow::Result<Vec<Range<BlockNumber>>> {
+        let request = proto::GetMissingRequest {
+            part: match what {
+                Missing::Item => None,
+                Missing::Part(part) => Some(part_to(part).into()),
+            },
+            within: Some(range_to(&within)),
+            limit: limit_to(limit),
+            newest_first: order == Order::NewestFirst,
+        };
+        let response = self.client().get_missing(request).await?.into_inner();
+        Ok(response.ranges.into_iter().map(range_from).collect())
+    }
+
+    async fn find_transaction(
+        &self,
+        hash: &Commitment<Transaction>,
+    ) -> anyhow::Result<Option<(BlockNumber, u64)>> {
+        let request = proto::FindTransactionRequest {
+            hash: encode(hash)?,
+        };
+        let response = self.client().find_transaction(request).await?.into_inner();
+        Ok(response
+            .height
+            .map(|height| (BlockNumber::new(height), response.position)))
+    }
+
+    async fn totals(
+        &self,
+        heights: RangeInclusive<BlockNumber>,
+        namespace: Option<NamespaceId>,
+    ) -> anyhow::Result<Totals> {
+        let request = proto::GetTotalsRequest {
+            first: **heights.start(),
+            last: **heights.end(),
+            namespace: namespace.map(|namespace| namespace.0),
+        };
+        let response = self.client().get_totals(request).await?.into_inner();
+        Ok(Totals {
+            transactions: response.transactions,
+            bytes: response.bytes,
+        })
+    }
+
+    async fn membership(&self, epoch: EpochNumber) -> anyhow::Result<EpochMembership> {
+        let request = proto::GetMembershipRequest { epoch: *epoch };
+        let response = self.client().get_membership(request).await?.into_inner();
+        decode_json(&response.membership).context("decoding a membership")
+    }
+
+    async fn memberships(
+        &self,
+        before: Option<EpochNumber>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(EpochNumber, EpochMembership)>> {
+        let request = proto::GetMembershipsRequest {
+            before: before.map(|epoch| *epoch),
+            limit: limit_to(limit),
+        };
+        let response = self.client().get_memberships(request).await?.into_inner();
+        decode_json(&response.memberships).context("decoding memberships")
+    }
+
+    async fn stakes(
+        &self,
+        before: Option<EpochNumber>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(EpochNumber, StakeTuple)>> {
+        let request = proto::GetStakesRequest {
+            before: before.map(|epoch| *epoch),
+            limit: limit_to(limit),
+        };
+        let response = self.client().get_stakes(request).await?.into_inner();
+        decode_json(&response.stakes).context("decoding stake tables")
+    }
+
+    async fn events(&self, from: EventKey, to: u64, limit: usize) -> anyhow::Result<StakeEvents> {
+        let request = proto::GetEventsRequest {
+            from_block: from.0,
+            from_log_index: from.1,
+            to,
+            limit: limit_to(limit),
+        };
+        let response = self.client().get_events(request).await?.into_inner();
+        decode_json(&response.events).context("decoding stake-table events")
+    }
+
+    async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
+        let request = proto::GetDrbInputRequest { epoch };
+        let response = self.client().get_drb_input(request).await?.into_inner();
+        decode_maybe(response.input).context("decoding DRB progress")
+    }
+
+    async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {
+        let mut proposal = item.proposal.clone();
+        proposal.unfill_block_payload();
+        let item = Item {
+            proposal,
+            cert1: item.cert1.clone(),
+        };
+        let request = proto::SaveBlockRequest {
+            item: encode(&item)?,
+            parts: Some(parts_to(parts)?),
+        };
+        self.client().save_block(request).await?;
+        Ok(())
+    }
+
+    async fn save_parts(&self, height: BlockNumber, parts: &Parts) -> anyhow::Result<()> {
+        let request = proto::SavePartsRequest {
+            height: *height,
+            parts: Some(parts_to(parts)?),
+        };
+        self.client().save_parts(request).await?;
+        Ok(())
+    }
+
+    async fn save_membership(
+        &self,
+        epoch: EpochNumber,
+        update: EpochMembership,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveMembershipRequest {
+            epoch: *epoch,
+            update: encode_json(&update)?,
+        };
+        self.client().save_membership(request).await?;
+        Ok(())
+    }
+
+    async fn save_events(
+        &self,
+        l1_finalized: u64,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let request = proto::SaveEventsRequest {
+            l1_finalized,
+            events: encode_json(&events)?,
+        };
+        self.client().save_events(request).await?;
+        Ok(())
+    }
+
+    async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()> {
+        let request = proto::SaveDrbInputRequest {
+            input: encode(&input)?,
+        };
+        self.client().save_drb_input(request).await?;
+        Ok(())
+    }
+}

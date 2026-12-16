@@ -1,0 +1,34 @@
+[package]
+name        = "store-api"
+description = "The interface API services read and write their deployment's store through"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+anyhow         = { workspace = true }
+async-trait    = { workspace = true }
+bincode        = { workspace = true }
+bytes          = { workspace = true }
+committable    = { workspace = true }
+espresso-types = { workspace = true }
+futures        = { workspace = true }
+hotshot-types  = { workspace = true }
+membership     = { workspace = true }
+prost          = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+tonic          = { workspace = true }
+tonic-prost    = { workspace = true }
+tracing        = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+espresso-types = { workspace = true, features = ["testing"] }
+tokio          = { workspace = true, features = ["macros", "rt-multi-thread"] }
+versions       = { workspace = true }
+
+[lints]
+workspace = true
