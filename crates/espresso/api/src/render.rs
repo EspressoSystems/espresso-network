@@ -6,8 +6,8 @@ use ark_serialize::CanonicalSerialize;
 use bytes::Bytes;
 use committable::Committable;
 use espresso_types::{
-    BuilderSignature, FeeAccount, FeeInfo, Header, L1BlockInfo, NUM_TXS_BYTE_LEN, NamespaceId,
-    NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction, TxProof,
+    BuilderSignature, FeeAccount, FeeInfo, FeeMerkleTree, Header, L1BlockInfo, NUM_TXS_BYTE_LEN,
+    NamespaceId, NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction, TxProof,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -592,10 +592,54 @@ impl TryFrom<(&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>)>
     fn try_from(
         (leaves, certificate): (&[Leaf2<SeqTypes>], Option<&Certificate2<SeqTypes>>),
     ) -> Result<Self, Self::Error> {
+        let leaves = leaves
+            .iter()
+            .map(|leaf| {
+                Ok(proto::CatchupLeaf {
+                    leaf: Some(proto::catchup_leaf::Leaf::Leaf2(bincode_bytes(leaf)?)),
+                })
+            })
+            .collect::<Result<_, tonic::Status>>()?;
+        let certificate = certificate
+            .map(|certificate| {
+                Ok::<_, tonic::Status>(proto::CatchupCertificate2 {
+                    certificate: Some(proto::catchup_certificate2::Certificate::Certificate2(
+                        bincode_bytes(certificate)?,
+                    )),
+                })
+            })
+            .transpose()?;
         Ok(proto::CatchupLeafChainResponse {
-            leaves: bincode_bytes(&leaves)?,
-            certificate: certificate.map(bincode_bytes).transpose()?,
+            leaves,
+            certificate,
         })
+    }
+}
+
+impl proto::CatchupLeafChainResponse {
+    /// The leaves, oldest first; an error for a leaf of a type this reader does not know.
+    pub fn decode_leaves(&self) -> anyhow::Result<Vec<Leaf2<SeqTypes>>> {
+        self.leaves
+            .iter()
+            .map(|leaf| match &leaf.leaf {
+                Some(proto::catchup_leaf::Leaf::Leaf2(bytes)) => Ok(bincode::deserialize(bytes)?),
+                None => anyhow::bail!("a leaf of no type this reader knows"),
+            })
+            .collect()
+    }
+
+    /// The certificate deciding the last leaf, if there is one; an error for a certificate of a
+    /// type this reader does not know.
+    pub fn decode_certificate(&self) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
+        self.certificate
+            .as_ref()
+            .map(|certificate| match &certificate.certificate {
+                Some(proto::catchup_certificate2::Certificate::Certificate2(bytes)) => {
+                    Ok(bincode::deserialize(bytes)?)
+                },
+                None => anyhow::bail!("a Certificate2 of no type this reader knows"),
+            })
+            .transpose()
     }
 }
 
@@ -604,8 +648,74 @@ impl TryFrom<&LightClientStateUpdateCertificateV2<SeqTypes>> for proto::CatchupS
 
     fn try_from(cert: &LightClientStateUpdateCertificateV2<SeqTypes>) -> Result<Self, Self::Error> {
         Ok(proto::CatchupStateCertResponse {
-            certificate: bincode_bytes(cert)?,
+            certificate: Some(
+                proto::catchup_state_cert_response::Certificate::LightClientStateUpdateCertificateV2(
+                    bincode_bytes(cert)?,
+                ),
+            ),
         })
+    }
+}
+
+impl proto::CatchupStateCertResponse {
+    /// The certificate; an error for a certificate of a type this reader does not know.
+    pub fn decode_certificate(
+        &self,
+    ) -> anyhow::Result<LightClientStateUpdateCertificateV2<SeqTypes>> {
+        match &self.certificate {
+            Some(
+                proto::catchup_state_cert_response::Certificate::LightClientStateUpdateCertificateV2(
+                    bytes,
+                ),
+            ) => Ok(bincode::deserialize(bytes)?),
+            None => anyhow::bail!("a state certificate of no type this reader knows"),
+        }
+    }
+}
+
+impl TryFrom<&FeeMerkleTree> for proto::FeeMerkleTreeResponse {
+    type Error = tonic::Status;
+
+    fn try_from(tree: &FeeMerkleTree) -> Result<Self, Self::Error> {
+        Ok(proto::FeeMerkleTreeResponse {
+            tree: Some(proto::fee_merkle_tree_response::Tree::FeeMerkleTree(
+                bincode_bytes(tree)?,
+            )),
+        })
+    }
+}
+
+impl proto::FeeMerkleTreeResponse {
+    /// The fee tree; an error for a tree of a type this reader does not know.
+    pub fn decode_tree(&self) -> anyhow::Result<FeeMerkleTree> {
+        match &self.tree {
+            Some(proto::fee_merkle_tree_response::Tree::FeeMerkleTree(bytes)) => {
+                Ok(bincode::deserialize(bytes)?)
+            },
+            None => anyhow::bail!("a fee tree of no type this reader knows"),
+        }
+    }
+}
+
+impl proto::RewardMerkleTreeV2Response {
+    /// The response carrying `data`, a bincode-encoded `RewardMerkleTreeV2Data`.
+    pub fn reward_merkle_tree_v2_data(data: impl Into<Bytes>) -> Self {
+        Self {
+            tree: Some(
+                proto::reward_merkle_tree_v2_response::Tree::RewardMerkleTreeV2Data(data.into()),
+            ),
+        }
+    }
+
+    /// The bincode-encoded `RewardMerkleTreeV2Data`; an error for a tree of a type this reader
+    /// does not know.
+    pub fn data(&self) -> anyhow::Result<&Bytes> {
+        match &self.tree {
+            Some(proto::reward_merkle_tree_v2_response::Tree::RewardMerkleTreeV2Data(bytes)) => {
+                Ok(bytes)
+            },
+            None => anyhow::bail!("a reward tree of no type this reader knows"),
+        }
     }
 }
 

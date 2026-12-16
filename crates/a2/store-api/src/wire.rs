@@ -9,7 +9,7 @@ use bytes::Bytes;
 use hotshot_types::data::BlockNumber;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Part, Parts, TransactionLocation, TransactionPlace, proto};
+use crate::{Part, Parts, TransactionLocation, TransactionPlace, encoding, proto};
 
 /// The largest message the client and the server send or accept.
 ///
@@ -20,9 +20,10 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// The most payload bytes one message carries.
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
-/// `value` bincode-encoded as consensus nodes exchange it.
+/// `value` bincode-encoded as consensus nodes exchange it, as the store sends commitments and
+/// hashes.
 ///
-/// It has no format byte, unlike the store's own [`encoding`](crate::encoding).
+/// Values are sent in the store's own [`encoding`].
 pub fn encode<T: Serialize>(value: &T) -> anyhow::Result<Bytes> {
     Ok(bincode::serialize(value)?.into())
 }
@@ -40,11 +41,6 @@ pub fn encode_json<T: Serialize>(value: &T) -> anyhow::Result<Bytes> {
 /// The value `bytes` JSON-encodes.
 pub fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     Ok(serde_json::from_slice(bytes)?)
-}
-
-/// The value `bytes` bincode-encodes, if there are bytes.
-pub fn decode_maybe<T: DeserializeOwned>(bytes: Option<Bytes>) -> anyhow::Result<Option<T>> {
-    bytes.map(|bytes| decode(&bytes)).transpose()
 }
 
 /// `part` as the proto names it.
@@ -76,16 +72,32 @@ pub fn part_from(part: i32) -> anyhow::Result<Part> {
     }
 }
 
-/// `parts` as sent, each bincode-encoded.
+/// `parts` as sent, each in the store's [`encoding`].
 pub fn parts_to(parts: &Parts) -> anyhow::Result<proto::Parts> {
     Ok(proto::Parts {
-        payload_info: parts.payload_info.as_ref().map(encode).transpose()?,
-        payload_index: parts.payload_index.as_ref().map(encode).transpose()?,
-        vid_common: parts.vid_common.as_ref().map(encode).transpose()?,
-        cert2: parts.cert2.as_ref().map(encode).transpose()?,
-        state_cert: parts.state_cert.as_ref().map(encode).transpose()?,
+        payload_info: parts
+            .payload_info
+            .as_ref()
+            .map(encoding::encode)
+            .transpose()?,
+        payload_index: parts
+            .payload_index
+            .as_ref()
+            .map(encoding::encode)
+            .transpose()?,
+        vid_common: parts
+            .vid_common
+            .as_ref()
+            .map(encoding::encode)
+            .transpose()?,
+        cert2: parts.cert2.as_ref().map(encoding::encode).transpose()?,
+        state_cert: parts
+            .state_cert
+            .as_ref()
+            .map(encoding::encode)
+            .transpose()?,
         certs_known: parts.certs_known,
-        state: parts.state.as_ref().map(encode).transpose()?,
+        state: parts.state.as_ref().map(encoding::encode).transpose()?,
     })
 }
 
@@ -93,13 +105,13 @@ pub fn parts_to(parts: &Parts) -> anyhow::Result<proto::Parts> {
 pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
     let parts = parts.unwrap_or_default();
     Ok(Parts {
-        payload_info: decode_maybe(parts.payload_info).context("payload info")?,
-        payload_index: decode_maybe(parts.payload_index).context("payload index")?,
-        vid_common: decode_maybe(parts.vid_common).context("VID common data")?,
-        cert2: decode_maybe(parts.cert2).context("Certificate2")?,
-        state_cert: decode_maybe(parts.state_cert).context("state certificate")?,
+        payload_info: encoding::decode_maybe(parts.payload_info).context("payload info")?,
+        payload_index: encoding::decode_maybe(parts.payload_index).context("payload index")?,
+        vid_common: encoding::decode_maybe(parts.vid_common).context("VID common data")?,
+        cert2: encoding::decode_maybe(parts.cert2).context("Certificate2")?,
+        state_cert: encoding::decode_maybe(parts.state_cert).context("state certificate")?,
         certs_known: parts.certs_known,
-        state: decode_maybe(parts.state).context("state")?,
+        state: encoding::decode_maybe(parts.state).context("state")?,
     })
 }
 

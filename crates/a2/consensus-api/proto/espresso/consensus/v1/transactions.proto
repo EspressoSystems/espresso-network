@@ -7,8 +7,11 @@ service Transactions {
 }
 
 message SubmitTransactionRequest {
-  // The transaction, bincode-encoded as consensus nodes exchange it.
-  bytes transaction = 1;
+  // The transaction, bincode-encoded as consensus nodes exchange it, in a field named after its
+  // type. A consensus node refuses a type it does not know.
+  oneof transaction {
+    bytes espresso_transaction = 1;
+  }
 }
 
 message SubmitTransactionResponse {}

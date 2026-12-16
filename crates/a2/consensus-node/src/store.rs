@@ -4,8 +4,9 @@
 //! encodings, and the [`Writer`](crate::writer::Writer) decides when batches are applied.
 //!
 //! Keys that start with a view, epoch or height hold it as a big-endian `u64`, so that earlier
-//! rows sort first and garbage collection is a range delete. Every value is [`FORMAT`] followed
-//! by the value's encoding, bincode unless noted.
+//! rows sort first and garbage collection is a range delete. Every value is the format byte of its
+//! type, [`Stored::FORMAT`], followed by its bincode encoding; a service record is the byte
+//! [`SERVICE_RECORD_FORMAT`] followed by its protobuf encoding.
 
 use std::{
     marker::PhantomData,
@@ -31,8 +32,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
-/// The first byte of every stored value: the version of its encoding.
-pub const FORMAT: u8 = 1;
+/// The first byte of a stored service record: the version of its encoding.
+pub const SERVICE_RECORD_FORMAT: u8 = 1;
 
 /// Rows of which there is at most one, under fixed keys.
 static SAFETY: LazyLock<Table> = LazyLock::new(|| table("safety"));
@@ -139,8 +140,10 @@ pub struct Decided<T: NodeType> {
     pub state: Option<StateChange>,
 }
 
-/// The parts of the state after a block that its header only commits to, each bincode-encoded,
-/// as the decide log sends them.
+/// The parts of the state after a block that its header only commits to, each bincode-encoded.
+///
+/// The decide log sends the frontier and the chain config as they are here, each tagged with its
+/// type, and the reward changes as balances.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateChange {
     /// The frontier of the block Merkle tree; empty if the tree is empty.
@@ -290,12 +293,26 @@ impl<T: NodeType, S: Store> ConsensusStore<T, S> {
     }
 
     /// At most `limit` decide log entries from `height` on, in height order.
+    ///
+    /// An entry that does not decode is left out with a warning and does not count towards
+    /// `limit`. Subscribers find its height missing and take the block from elsewhere, and the
+    /// entries after it are still sent.
     pub fn decided_from(&self, height: u64, limit: usize) -> anyhow::Result<Vec<Decided<T>>> {
         let snap = self.store.snapshot()?;
         let from = KeyRange::starting_at(Bytes::copy_from_slice(&key::u64(height)));
         let mut entries = Vec::new();
-        for entry in snap.range(&DECIDE_LOG, &from)?.take(limit) {
-            entries.push(decode(entry?.1.as_ref()).context("decide log entry")?);
+        for entry in snap.range(&DECIDE_LOG, &from)? {
+            if entries.len() == limit {
+                break;
+            }
+            let (k, v) = entry?;
+            match decode(v.as_ref()) {
+                Ok(decided) => entries.push(decided),
+                Err(err) => tracing::warn!(
+                    height = key::decode_u64(k.as_ref()),
+                    "leaving out a decide log entry that does not decode: {err:#}"
+                ),
+            }
         }
         Ok(entries)
     }
@@ -576,7 +593,7 @@ pub(crate) fn put_payload_ack(
 ) -> anyhow::Result<()> {
     let mut k = key::u64(*view).to_vec();
     k.extend(bincode::serialize(commitment)?);
-    batch.put(&PAYLOAD_ACKS, k, encode(&(view, commitment))?);
+    batch.put(&PAYLOAD_ACKS, k, encode(&(view, *commitment))?);
     Ok(())
 }
 
@@ -623,33 +640,84 @@ fn values<S: Snapshot>(snap: &S, table: &Table, keys: &KeyRange) -> anyhow::Resu
 }
 
 /// The value of the fixed row `name`.
-fn get<V: DeserializeOwned>(snap: &impl Snapshot, name: &[u8]) -> anyhow::Result<Option<V>> {
+fn get<V: Stored>(snap: &impl Snapshot, name: &[u8]) -> anyhow::Result<Option<V>> {
     snap.get(&SAFETY, name)?
         .map(|v| decode(v.as_ref()))
         .transpose()
         .with_context(|| String::from_utf8_lossy(name).into_owned())
 }
 
-fn encode<V: Serialize>(value: &V) -> anyhow::Result<Bytes> {
-    Ok(formatted(&bincode::serialize(value)?))
+/// `value` as stored: [`Stored::FORMAT`], then its bincode encoding.
+fn encode<V: Stored>(value: &V) -> anyhow::Result<Bytes> {
+    let mut bytes = vec![V::FORMAT];
+    bincode::serialize_into(&mut bytes, value)?;
+    Ok(bytes.into())
 }
 
-fn decode<V: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<V> {
-    Ok(bincode::deserialize(unformatted(bytes)?)?)
+/// The value `bytes` encodes, of the format its first byte names.
+fn decode<V: Stored>(bytes: &[u8]) -> anyhow::Result<V> {
+    match bytes.split_first() {
+        Some((&format, encoded)) if format == V::FORMAT => Ok(bincode::deserialize(encoded)?),
+        Some((&format, encoded)) => V::decode_format(format, encoded),
+        None => bail!("an empty value"),
+    }
 }
 
-/// `encoded` behind the format byte.
+/// `encoded` behind [`SERVICE_RECORD_FORMAT`].
 fn formatted(encoded: &[u8]) -> Bytes {
-    [&[FORMAT], encoded].concat().into()
+    [&[SERVICE_RECORD_FORMAT], encoded].concat().into()
 }
 
-/// The encoding behind the format byte of `bytes`.
+/// The encoding behind the format byte of a stored service record.
 fn unformatted(bytes: &[u8]) -> anyhow::Result<&[u8]> {
     let (&format, encoded) = bytes.split_first().context("empty value")?;
-    ensure!(format == FORMAT, "unknown format {format}");
+    ensure!(
+        format == SERVICE_RECORD_FORMAT,
+        "a service record of format {format}, this node reads {SERVICE_RECORD_FORMAT}"
+    );
     Ok(encoded)
 }
+
+/// A value the store keeps, bincode-encoded behind the format byte of its type.
+trait Stored: Serialize + DeserializeOwned {
+    /// The format this version writes, the first byte of the type's values.
+    ///
+    /// It changes only for a change that readers of the current format cannot read. A release
+    /// that adds a format reads it in [`Stored::decode_format`] and keeps writing the current one;
+    /// a later release writes the new one. So a node rolled back by one release reads every row,
+    /// and a type's change leaves the values of the other types as they are.
+    const FORMAT: u8 = 1;
+
+    /// The value of `format`, a format other than [`Stored::FORMAT`], that `encoded` holds.
+    fn decode_format(format: u8, _encoded: &[u8]) -> anyhow::Result<Self> {
+        bail!(
+            "a value of format {format}, this node reads {}",
+            Self::FORMAT
+        )
+    }
+}
+
+impl Stored for () {}
+
+impl Stored for ViewNumber {}
+
+impl Stored for (ViewNumber, VidCommitment2) {}
+
+impl<T: NodeType> Stored for SignedProposal<T, Proposal<T>> {}
+
+impl<T: NodeType> Stored for Certificate1<T> {}
+
+impl<T: NodeType> Stored for UpgradeCertificate<T> {}
+
+impl<T: NodeType> Stored for LightClientStateUpdateCertificateV2<T> {}
+
+impl<T: NodeType> Stored for Anchor<T> {}
+
+impl<T: NodeType> Stored for Decided<T> {}
 
 fn table(name: &str) -> Table {
     Table::new(name).expect("valid table name")
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -412,10 +412,8 @@ pub enum IndexRefusal {
     OverlappingTransactions,
 }
 
-/// Serializes commitments as their 32 bytes each.
-///
-/// The serde impl of [`Commitment`] goes through tagged base64, which would store a tag with every
-/// commitment.
+/// Serializes commitments as their 32 bytes each, rather than as the tagged base64 of the serde
+/// impl of [`Commitment`].
 mod raw_commitments {
     use committable::{Commitment, Committable};
     use serde::{Deserialize, Deserializer, Serializer};

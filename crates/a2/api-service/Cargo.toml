@@ -27,6 +27,7 @@ http-wire                   = { workspace = true, features = ["server"] }
 jf-advz                     = { workspace = true }
 jf-merkle-tree-compat       = { workspace = true }
 light-client                = { workspace = true }
+prost                       = { workspace = true }
 rand                        = { workspace = true }
 reqwest                     = { workspace = true, features = ["stream"] }
 serde_json                  = { workspace = true }

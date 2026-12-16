@@ -5,12 +5,19 @@ use std::{
     time::Duration,
 };
 
+use alloy::primitives::{Address, U256};
 use committable::{Commitment, Committable};
 use consensus_api::{
     DecideLogClient,
-    proto::{HeightRange, State, payload_offer::Event as OfferEvent},
+    proto::{
+        BlocksFrontier, HeightRange, RewardBalance, State, blocks_frontier, body,
+        payload_offer::Event as OfferEvent, stake_table::Table, state,
+    },
 };
-use espresso_types::v0_3::StakeTableEvent;
+use espresso_types::{
+    v0_3::{RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
+};
 use futures::StreamExt;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_new_protocol::storage::ConsensusStorage;
@@ -96,7 +103,7 @@ impl Source for MemSource {
         let membership = self.memberships.lock().unwrap().get(&epoch).cloned();
         Ok(table.map(|table| StakeTable {
             epoch,
-            table,
+            table: Some(Table::PeerConfigs(table)),
             membership: membership.unwrap_or_default(),
         }))
     }
@@ -378,7 +385,7 @@ async fn a_stake_table_follows_its_membership() {
     let stake_table = |membership: &'static [u8]| {
         Some(Event::StakeTable(StakeTable {
             epoch: 3,
-            table: Bytes::from_static(b"t3"),
+            table: Some(Table::PeerConfigs(Bytes::from_static(b"t3"))),
             membership: Bytes::from_static(membership),
         }))
     };
@@ -442,7 +449,7 @@ async fn stake_tables_and_records_follow_the_entries() {
     let stake_table = |epoch, table: &'static [u8]| {
         Some(Event::StakeTable(StakeTable {
             epoch,
-            table: Bytes::from_static(table),
+            table: Some(Table::PeerConfigs(Bytes::from_static(table))),
             membership: Bytes::new(),
         }))
     };
@@ -677,14 +684,43 @@ async fn payloads_are_taken_and_acknowledged() {
     assert_eq!((head.view, data), (2, vec![2; 10]));
 }
 
-/// An entry carries the state of its leaf as it was stored, and no state if none was.
+/// The bytes of the entry the node sends of a decide log entry with every part present.
+///
+/// Store services of other versions read them, so they must not change: a change adds fields or
+/// types, which leaves these bytes readable, and needs a new file rather than an edited one.
+/// `data/decide-log/v<format>/decided_entry.bin` holds them in the body format the node writes;
+/// the files of the other formats store services read stay, and store services check that they
+/// read them. A release that adds reading a format adds its file, as the later release that
+/// writes the format will send it. On a mismatch the test writes the bytes it got to
+/// `data/decide-log/v<format>/decided_entry-actual.bin`.
+#[tokio::test]
+async fn a_sent_entry_does_not_change() {
+    use prost::Message;
+
+    let entry = source::entry(crate::store::tests::decided().await, 100).unwrap();
+    let actual = entry.encode_to_vec();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("data/decide-log")
+        .join(format!("v{BODY_FORMAT}"));
+    let expected = std::fs::read(data.join("decided_entry.bin")).unwrap_or_default();
+    if actual != expected {
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("decided_entry-actual.bin"), &actual).unwrap();
+        panic!("changed; see data/decide-log/v{BODY_FORMAT}/decided_entry-actual.bin");
+    }
+}
+
+/// An entry carries the state of its leaf as it was stored, each part tagged with its type and
+/// the reward changes as balances, and no state if none was or it does not decode.
 #[test]
 fn an_entry_carries_the_state_of_its_leaf() {
     let block = &chain(1)[0];
+    let account = RewardAccountV2(Address::repeat_byte(7));
+    let changes = vec![(account, RewardAmount(U256::from(9)))];
     let state = crate::store::StateChange {
         frontier: vec![1],
         chain_config: vec![2],
-        reward_changes: vec![3],
+        reward_changes: bincode::serialize(&changes).unwrap(),
     };
     let decided = |state| crate::store::Decided {
         leaf: block.leaf.clone(),
@@ -699,12 +735,25 @@ fn an_entry_carries_the_state_of_its_leaf() {
     assert_eq!(
         entry.body.unwrap().state,
         Some(State {
-            frontier: Bytes::from_static(&[1]),
-            chain_config: Bytes::from_static(&[2]),
-            reward_changes: Bytes::from_static(&[3]),
+            frontier: Some(BlocksFrontier {
+                frontier: Some(blocks_frontier::Frontier::BlocksFrontier(
+                    Bytes::from_static(&[1])
+                )),
+            }),
+            config: Some(state::Config::ChainConfig(Bytes::from_static(&[2]))),
+            reward_changes: vec![RewardBalance {
+                account: Bytes::copy_from_slice(&[7; 20]),
+                amount: Bytes::copy_from_slice(&U256::from(9).to_be_bytes::<32>()),
+            }],
         })
     );
     let entry = source::entry(decided(None), 100).unwrap();
+    assert_eq!(entry.body.unwrap().state, None);
+    let garbled = crate::store::StateChange {
+        reward_changes: vec![0xff],
+        ..Default::default()
+    };
+    let entry = source::entry(decided(Some(garbled)), 100).unwrap();
     assert_eq!(entry.body.unwrap().state, None);
 }
 
@@ -784,11 +833,17 @@ async fn serves_the_store_as_stores_read_it() {
         let payload: VidCommitment = bincode::deserialize(&entry.payload_commitment).unwrap();
         assert_eq!(payload, block.leaf.payload_commitment());
         let body = entry.body.unwrap();
-        let leaf: Leaf2<TestTypes> = bincode::deserialize(&body.proposal).unwrap();
+        let Some(body::Proposal::Leaf2(leaf)) = body.proposal else {
+            panic!("a proposal of another type");
+        };
+        let leaf: Leaf2<TestTypes> = bincode::deserialize(&leaf).unwrap();
         assert_eq!(leaf, block.leaf);
-        let cert1: Certificate1<TestTypes> = bincode::deserialize(&body.cert1).unwrap();
+        let Some(body::Cert1::Certificate1(cert1)) = body.cert1 else {
+            panic!("a certificate of another type");
+        };
+        let cert1: Certificate1<TestTypes> = bincode::deserialize(&cert1).unwrap();
         assert_eq!(cert1, block.cert1);
-        assert!(body.cert2.is_empty() && body.vid_common.is_empty());
+        assert!(body.cert2.is_none() && body.vid_common.is_none());
     }
 
     client

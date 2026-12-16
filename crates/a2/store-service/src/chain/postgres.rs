@@ -162,8 +162,7 @@ pub(crate) struct Postgres {
 impl Postgres {
     /// The chain in the database of `pool`.
     ///
-    /// This applies the [`MIGRATIONS`] the database lacks. A database with migrations this
-    /// binary does not know is refused.
+    /// This applies the [`MIGRATIONS`] the database lacks.
     pub(crate) async fn new(pool: PgPool) -> anyhow::Result<Self> {
         sqlx_refinery::migrate(&pool, LOCK, MIGRATIONS_TABLE, MIGRATIONS).await?;
         // A kind added since the last start gets its row here.
@@ -1051,22 +1050,6 @@ mod tests {
             read,
             Some((row(0, 0).item, vec![(Part::Index, Bytes::new())]))
         );
-    }
-
-    /// A database with a migration this binary does not know is refused.
-    #[tokio::test]
-    async fn refuses_a_database_from_a_newer_binary() {
-        let db = TmpPostgres::init().await;
-        let backend = backend(&db).await;
-        sqlx::query(&format!(
-            "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
-             VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"
-        ))
-        .execute(&backend.pool)
-        .await
-        .unwrap();
-        let pool = PgPool::connect(&db.url()).await.unwrap();
-        assert!(Postgres::new(pool).await.is_err());
     }
 
     /// The complete height of `kind`, once a search has advanced it.

@@ -26,7 +26,7 @@ use espresso_api::{
 };
 use espresso_types::{
     BackoffParams, BlockMerkleTree, Certificate2, ChainId, FeeAccount, FeeAccountProof,
-    FeeMerkleCommitment, FeeMerkleTree, Leaf2, NodeState, SeqTypes,
+    FeeMerkleCommitment, Leaf2, NodeState, SeqTypes,
     v0::traits::StateCatchup,
     v0_3::{ChainConfig, RewardAccountProofV1, RewardAccountV1, RewardMerkleCommitmentV1},
     v0_4::{
@@ -299,7 +299,7 @@ impl StateCatchup for ApiServices {
             };
             async move {
                 let response = client.get_catchup_fee_accounts(request).await?.into_inner();
-                let tree: FeeMerkleTree = bincode::deserialize(&response.tree)?;
+                let tree = response.decode_tree()?;
                 FeeAccountProof::verify_snapshot(&tree, accounts, &fee_merkle_tree_root)
             }
         })
@@ -381,7 +381,7 @@ impl StateCatchup for ApiServices {
                         .get_catchup_reward_merkle_tree_v2(request)
                         .await?
                         .into_inner();
-                    let data: RewardMerkleTreeV2Data = bincode::deserialize(&response.tree)?;
+                    let data: RewardMerkleTreeV2Data = bincode::deserialize(response.data()?)?;
                     let tree = PermittedRewardMerkleTreeV2::try_from_kv_set(data.balances).await?;
                     ensure!(
                         tree.tree.commitment() == reward_merkle_tree_root,
@@ -421,7 +421,7 @@ impl StateCatchup for ApiServices {
             |mut client| async move {
                 let request = GetCatchupStateCertRequest { epoch: Some(epoch) };
                 let response = client.get_catchup_state_cert(request).await?.into_inner();
-                Ok(bincode::deserialize(&response.certificate)?)
+                response.decode_certificate()
             },
         )
         .await
@@ -508,12 +508,7 @@ async fn leaf_chain(
         height: Some(height),
     };
     let response = client.get_catchup_leaf_chain(request).await?.into_inner();
-    let leaves = bincode::deserialize(&response.leaves)?;
-    let certificate = response
-        .certificate
-        .map(|certificate| bincode::deserialize(&certificate))
-        .transpose()?;
-    Ok((leaves, certificate))
+    Ok((response.decode_leaves()?, response.decode_certificate()?))
 }
 
 /// The payload `commitment` names, from the payload route of the API service at `url`, or `None`

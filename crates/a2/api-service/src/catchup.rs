@@ -38,10 +38,11 @@ use crate::{
     request::{parse, required},
 };
 
-/// The most bytes of leaves, bincode-encoded, in one leaf chain response.
+/// The most bytes of leaves, as a leaf chain response encodes them, in one response.
 ///
-/// Main's nodes cut their leaf chains to the same size: one request-response message, less room
-/// for the message envelope.
+/// One request-response message, less room for the message envelope. Main's nodes cut their leaf
+/// chains at the same size counted in bincode, which leaves out the few bytes a response adds per
+/// leaf.
 const LEAF_CHAIN_BYTES: usize = 10 * 1024 * 1024 - 64 * 1024;
 
 /// Catchup answered from one store.
@@ -119,7 +120,7 @@ impl Catchup {
     }
 
     /// The leaves from `height` to the first one a Certificate2 the store holds decides
-    /// directly, with that certificate, in at most `max_bytes` of bincode.
+    /// directly, with that certificate, in at most `max_bytes` as a response encodes them.
     ///
     /// The leaf at `height` and the decided one always come. A chain whose leaves do not all fit
     /// is cut: the leaves from `height` on that fit, then the decided leaf after a gap. The asker
@@ -249,11 +250,7 @@ impl CatchupService for Catchup {
         }
         let height = required(request.height, "height")?;
         let tree = self.fee_tree(height).await.map_err(to_status)?;
-        Ok(Response::new(proto::FeeMerkleTreeResponse {
-            tree: bincode::serialize(&tree)
-                .map_err(|err| Status::internal(err.to_string()))?
-                .into(),
-        }))
+        Ok(Response::new((&tree).try_into()?))
     }
 
     async fn get_catchup_fee_balances(
@@ -262,11 +259,7 @@ impl CatchupService for Catchup {
     ) -> Result<Response<proto::FeeMerkleTreeResponse>, Status> {
         let height = required(request.into_inner().height, "height")?;
         let tree = self.fee_tree(height).await.map_err(to_status)?;
-        Ok(Response::new(proto::FeeMerkleTreeResponse {
-            tree: bincode::serialize(&tree)
-                .map_err(|err| Status::internal(err.to_string()))?
-                .into(),
-        }))
+        Ok(Response::new((&tree).try_into()?))
     }
 
     async fn get_catchup_blocks_frontier(
@@ -295,11 +288,10 @@ impl CatchupService for Catchup {
     ) -> Result<Response<proto::RewardMerkleTreeV2Response>, Status> {
         let height = required(request.into_inner().height, "height")?;
         let balances = self.reward_balances(height).await.map_err(to_status)?;
-        Ok(Response::new(proto::RewardMerkleTreeV2Response {
-            tree: reward_tree_bytes(balances)
-                .map_err(|err| Status::internal(err.to_string()))?
-                .into(),
-        }))
+        let data = reward_tree_bytes(balances).map_err(|err| Status::internal(err.to_string()))?;
+        Ok(Response::new(
+            proto::RewardMerkleTreeV2Response::reward_merkle_tree_v2_data(data),
+        ))
     }
 
     async fn get_catchup_state_cert(
@@ -428,9 +420,15 @@ fn reward_tree_bytes(balances: RewardBalances) -> anyhow::Result<Vec<u8>> {
     Ok(bincode::serialize(&balances)?)
 }
 
-/// The size of `leaf` bincode-encoded, as main's nodes measure the leaves of a chain.
+/// The size of `leaf` in a leaf chain response.
+///
+/// That is its bincode encoding, as main's nodes measure the leaves of a chain, in the field
+/// tagging its type, in an element of the response's leaves. Each field adds a one-byte tag and
+/// the length.
 fn encoded_size(leaf: &Leaf2) -> anyhow::Result<usize> {
-    Ok(usize::try_from(bincode::serialized_size(leaf)?)?)
+    let bincode = usize::try_from(bincode::serialized_size(leaf)?)?;
+    let tagged = 1 + prost::length_delimiter_len(bincode) + bincode;
+    Ok(1 + prost::length_delimiter_len(tagged) + tagged)
 }
 
 fn not_found(message: impl Into<String>) -> anyhow::Error {

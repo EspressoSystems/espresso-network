@@ -2612,9 +2612,7 @@ where
         let tree = <Self as v1::CatchupApi>::get_accounts(self, height, view, accounts)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::FeeMerkleTreeResponse {
-            tree: serialize_tree(&tree)?.into(),
-        }))
+        Ok(tonic::Response::new((&tree).try_into()?))
     }
 
     /// API services bootstrapping their store ask each other for this, never a node.
@@ -2662,9 +2660,9 @@ where
             .get_reward_merkle_tree_v2(height, hotshot_types::data::ViewNumber::new(view))
             .await
             .map_err(|err| to_status(not_found(format!("{err:#}"))))?;
-        Ok(tonic::Response::new(proto::RewardMerkleTreeV2Response {
-            tree: tree.into(),
-        }))
+        Ok(tonic::Response::new(
+            proto::RewardMerkleTreeV2Response::reward_merkle_tree_v2_data(tree),
+        ))
     }
 
     async fn get_catchup_state_cert(
@@ -2687,13 +2685,6 @@ where
             "a node does not serve payloads for catchup",
         ))
     }
-}
-
-/// A tree travels as bincode, the encoding peers already decode from v1 and from the v2
-/// reward tree route.
-fn serialize_tree<T: serde::Serialize>(tree: &T) -> Result<Vec<u8>, tonic::Status> {
-    bincode::serialize(tree)
-        .map_err(|err| tonic::Status::internal(format!("serializing tree: {err}")))
 }
 
 /// The `(height, view)` the v1 catchup routes over a merkle tree take, for a v2 request naming
@@ -4762,9 +4753,9 @@ where
         let tree = v1::RewardApi::get_reward_merkle_tree_v2(self, height)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::RewardMerkleTreeV2Response {
-            tree: tree.into(),
-        }))
+        Ok(tonic::Response::new(
+            proto::RewardMerkleTreeV2Response::reward_merkle_tree_v2_data(tree),
+        ))
     }
 }
 

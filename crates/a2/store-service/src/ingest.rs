@@ -13,18 +13,21 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
+use alloy::primitives::{Address, U256};
 use anyhow::{Context, anyhow, ensure};
 use committable::{Commitment, Committable};
 use consensus_api::{
     BODY_FORMAT, DecideLogClient, FINALITY_VIEWS,
     proto::{
         AckRequest, Decided, HeightRange, StakeTable, Start, State, SubscribeRequest,
-        subscribe_response::Event,
+        blocks_frontier, body, certificate2, stake_table, state, state_cert,
+        subscribe_response::Event, vid_common,
     },
 };
 use espresso_types::{
     Leaf2, Payload, SeqTypes,
-    v0_3::{EventKey, StakeTableEvent},
+    v0_3::{EventKey, RewardAmount, StakeTableEvent},
+    v0_4::RewardAccountV2,
 };
 use futures::StreamExt;
 use hotshot_types::{
@@ -44,7 +47,6 @@ use hotshot_types::{
     },
 };
 use jf_advz::VidScheme;
-use serde::de::DeserializeOwned;
 use store_api::{BlockState, EpochMembership, Item, Parts, Store, wire};
 use tokio::time::{interval, sleep};
 use tonic::transport::Channel;
@@ -54,6 +56,13 @@ use crate::{LocalStore, with_causes};
 pub mod payloads;
 #[cfg(test)]
 mod tests;
+
+/// The body formats this service reads: the one consensus nodes of this version write, and any a
+/// later release will write.
+///
+/// A format is added here, with its decoding in [`decode`], a release before consensus nodes
+/// write it.
+const BODY_FORMATS: [u32; 1] = [BODY_FORMAT];
 
 /// How long to wait before reconnecting after the connection fails.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -171,9 +180,9 @@ async fn receive(store: &LocalStore, chain: &mut Chain, event: Event) -> anyhow:
 /// The heights before the earliest entry that the store lacks must come from elsewhere; they are
 /// logged.
 async fn begin(store: &LocalStore, chain: &mut Chain, start: Start) -> anyhow::Result<()> {
-    if start.body_format != BODY_FORMAT {
+    if !BODY_FORMATS.contains(&start.body_format) {
         let err = anyhow!(
-            "the decide log sends bodies of format {}, this service reads {BODY_FORMAT}",
+            "the decide log sends bodies of format {}, this service reads {BODY_FORMATS:?}",
             start.body_format
         );
         return Err(BadEntry(err).into());
@@ -197,7 +206,13 @@ async fn begin(store: &LocalStore, chain: &mut Chain, start: Start) -> anyhow::R
 /// decode.
 async fn save_stake_table(store: &LocalStore, table: StakeTable) -> anyhow::Result<()> {
     let epoch = table.epoch;
-    match wire::decode::<Vec<PeerConfig<SeqTypes>>>(&table.table) {
+    let decoded = match table.table {
+        Some(stake_table::Table::PeerConfigs(bytes)) => {
+            wire::decode::<Vec<PeerConfig<SeqTypes>>>(&bytes)
+        },
+        None => Err(anyhow!("a stake table of no type this service knows")),
+    };
+    match decoded {
         Ok(decoded) => {
             store
                 .save_stake_table(EpochNumber::new(epoch), &decoded)
@@ -212,7 +227,7 @@ async fn save_stake_table(store: &LocalStore, table: StakeTable) -> anyhow::Resu
     if table.membership.is_empty() {
         return Ok(());
     }
-    match wire::decode::<EpochMembership>(&table.membership) {
+    match serde_json::from_slice::<EpochMembership>(&table.membership) {
         Ok(membership) => {
             store
                 .save_membership(EpochNumber::new(epoch), membership)
@@ -351,11 +366,15 @@ impl Chain {
 fn decode(entry: Decided) -> anyhow::Result<Entry> {
     let body = entry.body.context("an entry without a body")?;
     ensure!(
-        body.format == BODY_FORMAT,
-        "an entry body of format {}, this service reads {BODY_FORMAT}",
+        BODY_FORMATS.contains(&body.format),
+        "an entry body of format {}, this service reads {BODY_FORMATS:?}",
         body.format
     );
-    let proposal: Leaf2 = wire::decode(&body.proposal).context("decoding the proposal")?;
+    let proposal: Leaf2 = match body.proposal {
+        Some(body::Proposal::Leaf2(bytes)) => wire::decode(&bytes),
+        None => Err(anyhow!("a proposal of no type this service knows")),
+    }
+    .context("decoding the proposal")?;
     ensure!(
         proposal.height() == entry.height,
         "the entry at height {} holds a proposal of height {}",
@@ -371,20 +390,39 @@ fn decode(entry: Decided) -> anyhow::Result<Entry> {
     Ok(Entry {
         proposal,
         view: entry.view,
-        cert1: wire::decode(&body.cert1).context("decoding the Certificate1")?,
-        cert2: optional(&body.cert2).context("decoding the Certificate2")?,
-        vid_common: optional(&body.vid_common).context("decoding the VID common data")?,
-        state_cert: optional(&body.state_cert).context("decoding the state certificate")?,
+        cert1: match body.cert1 {
+            Some(body::Cert1::Certificate1(bytes)) => wire::decode(&bytes),
+            None => Err(anyhow!("a certificate of no type this service knows")),
+        }
+        .context("decoding the Certificate1")?,
+        cert2: body
+            .cert2
+            .map(|cert2| match cert2.certificate {
+                Some(certificate2::Certificate::Certificate2(bytes)) => wire::decode(&bytes),
+                None => Err(anyhow!("a certificate of no type this service knows")),
+            })
+            .transpose()
+            .context("decoding the Certificate2")?,
+        vid_common: body
+            .vid_common
+            .map(|common| match common.common {
+                Some(vid_common::Common::AvidmGf2Common(bytes)) => wire::decode(&bytes),
+                None => Err(anyhow!("VID common data of no type this service knows")),
+            })
+            .transpose()
+            .context("decoding the VID common data")?,
+        state_cert: body
+            .state_cert
+            .map(|cert| match cert.certificate {
+                Some(state_cert::Certificate::LightClientStateUpdateCertificateV2(bytes)) => {
+                    wire::decode(&bytes)
+                },
+                None => Err(anyhow!("a certificate of no type this service knows")),
+            })
+            .transpose()
+            .context("decoding the state certificate")?,
         state: body.state,
     })
-}
-
-/// The value `bytes` encodes; `None` if they are empty.
-fn optional<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<Option<T>> {
-    match bytes.is_empty() {
-        true => Ok(None),
-        false => Ok(Some(wire::decode(bytes)?)),
-    }
 }
 
 /// `entry` as the store keeps it, checked that its certificate certifies its proposal.
@@ -410,7 +448,7 @@ fn finish(entry: Entry) -> anyhow::Result<(Item, Parts)> {
         }
     }
     let state = entry.state.and_then(|state| {
-        block_state(&state)
+        block_state(state)
             .inspect_err(|err| {
                 tracing::warn!(
                     height,
@@ -437,11 +475,38 @@ fn finish(entry: Entry) -> anyhow::Result<(Item, Parts)> {
     Ok((item, parts))
 }
 
-fn block_state(state: &State) -> anyhow::Result<BlockState> {
+fn block_state(state: State) -> anyhow::Result<BlockState> {
+    let frontier = state
+        .frontier
+        .map(|frontier| match frontier.frontier {
+            Some(blocks_frontier::Frontier::BlocksFrontier(bytes)) => wire::decode(&bytes),
+            None => Err(anyhow!("a frontier of no type this service knows")),
+        })
+        .transpose()
+        .context("decoding the frontier")?;
+    let chain_config = match state.config {
+        Some(state::Config::ChainConfig(bytes)) => wire::decode(&bytes),
+        None => Err(anyhow!("a chain config of no type this service knows")),
+    }
+    .context("decoding the chain config")?;
+    let reward_changes = state
+        .reward_changes
+        .into_iter()
+        .map(|balance| {
+            let account = Address::try_from(balance.account.as_ref())
+                .context("an address not of 20 bytes")?;
+            ensure!(balance.amount.len() == 32, "an amount not of 32 bytes");
+            Ok((
+                RewardAccountV2(account),
+                RewardAmount(U256::from_be_slice(&balance.amount)),
+            ))
+        })
+        .collect::<anyhow::Result<_>>()
+        .context("decoding reward changes")?;
     Ok(BlockState {
-        frontier: optional(&state.frontier).context("decoding the frontier")?,
-        chain_config: wire::decode(&state.chain_config).context("decoding the chain config")?,
-        reward_changes: wire::decode(&state.reward_changes).context("decoding reward changes")?,
+        frontier,
+        chain_config,
+        reward_changes,
     })
 }
 

@@ -3,7 +3,13 @@
 use std::time::Duration;
 
 use committable::Committable;
-use consensus_api::{TransactionsClient, proto::SubmitTransactionRequest as ConsensusRequest};
+use consensus_api::{
+    TransactionsClient,
+    proto::{
+        SubmitTransactionRequest as ConsensusRequest,
+        submit_transaction_request::Transaction as Sent,
+    },
+};
 use espresso_api::proto::{self, submit_service_server::SubmitService};
 use espresso_types::Transaction;
 use tonic::{
@@ -55,7 +61,7 @@ impl SubmitService for ApiService {
             .map_err(|err| Status::internal(format!("encoding the transaction: {err}")))?;
         client
             .submit_transaction(ConsensusRequest {
-                transaction: encoded.into(),
+                transaction: Some(Sent::EspressoTransaction(encoded.into())),
             })
             .await
             .map_err(|status| match status.code() {

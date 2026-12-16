@@ -106,13 +106,15 @@ message Progress {
 message StakeTable {
   uint64 epoch = 1;
 
-  // The table's entries, bincode-encoded as consensus nodes exchange them.
-  bytes table = 2;
+  // The table's entries, a bincode-encoded list of `PeerConfig`s.
+  oneof table {
+    bytes peer_configs = 2;
+  }
 
   // The validators of the table with the block reward and the table's hash, and every validator
-  // registered on L1 then: a bincode-encoded `EpochMembership` of the `membership` crate with only
-  // its `stake` and `validators`, in the format `Start.body_format` announces. Empty if the node
-  // stores neither, as for an epoch that runs on the genesis stake table.
+  // registered on L1 then: a JSON-encoded `EpochMembership` of the `membership` crate with only
+  // its `stake` and `validators`. Empty if the node stores neither, as for an epoch that runs on
+  // the genesis stake table.
   bytes membership = 3;
 }
 
@@ -142,7 +144,9 @@ message Start {
   optional uint64 earliest_height = 1;
 
   // The format of every `Body` and of the encoded table and membership of every `StakeTable` on
-  // this stream. A subscriber that cannot read it should stop.
+  // this stream. A subscriber that cannot read it should stop. A release that adds a format only
+  // reads it, and a later release writes it, so that a node and a subscriber a release apart read
+  // each other.
   uint32 body_format = 2;
 
   // How many views behind the newest decide an entry is final: the node decides no height
@@ -174,44 +178,92 @@ message Decided {
   Body body = 7;
 }
 
-// Consensus objects, each bincode-encoded as consensus nodes exchange them.
+// Consensus objects.
+//
+// Each is bincode-encoded as consensus nodes exchange it, in a field named after its type inside a
+// `oneof`. A later type of the same object is a new field of that `oneof`, which a reader that does
+// not know it refuses rather than misreads. Fields are only added within a format; a reader skips
+// fields it does not know. A new type or field is written only by a release after the one that
+// reads it.
 message Body {
   // The version of the encoding, as `Start.body_format` announces it.
   uint32 format = 1;
 
   // The proposal of the block: its header, view, epoch, parent certificate and timeout evidence,
-  // without the payload.
-  bytes proposal = 2;
+  // without the payload. Always present.
+  oneof proposal {
+    bytes leaf2 = 2;
+  }
 
-  // The `Certificate1` that certifies the block, always present.
-  bytes cert1 = 3;
+  // The certificate that certifies the block, always present.
+  oneof cert1 {
+    bytes certificate1 = 3;
+  }
 
-  // The `Certificate2` that decided the block, for the newest block of a decide; empty otherwise.
-  bytes cert2 = 4;
+  // The certificate that decided the block, for the newest block of a decide; absent otherwise.
+  Certificate2 cert2 = 4;
 
-  // The VID common data of the block; empty if this node did not have its share.
-  bytes vid_common = 5;
+  // The VID common data of the block; absent if this node did not have its share.
+  VidCommon vid_common = 5;
 
-  // The light client state update certificate of the epoch this block is the root of; empty if
+  // The light client state update certificate of the epoch this block is the root of; absent if
   // it is no epoch root or this node did not have the certificate.
-  bytes state_cert = 6;
+  StateCert state_cert = 6;
 
   // The state after the block, as far as its header does not commit to it; absent if this node
   // did not validate the block.
   State state = 7;
 }
 
-// The parts of the state after a block that state catchup serves and its header only commits
-// to, each bincode-encoded as consensus nodes exchange them.
-message State {
-  // The frontier of the block Merkle tree; empty if the tree is empty.
-  bytes frontier = 1;
+// The certificate that decides a block.
+message Certificate2 {
+  oneof certificate {
+    bytes certificate2 = 1;
+  }
+}
 
-  // The chain config.
-  bytes chain_config = 2;
+// The VID common data of a block, which its shares are checked against.
+message VidCommon {
+  oneof common {
+    bytes avidm_gf2_common = 1;
+  }
+}
+
+// The light client state update certificate of an epoch.
+message StateCert {
+  oneof certificate {
+    bytes light_client_state_update_certificate_v2 = 1;
+  }
+}
+
+// The parts of the state after a block that state catchup serves and its header only commits to.
+message State {
+  // The frontier of the block Merkle tree; absent if the tree is empty.
+  BlocksFrontier frontier = 1;
+
+  // The chain config, always present.
+  oneof config {
+    bytes chain_config = 2;
+  }
 
   // The reward balances that differ from those of the parent block's state.
-  bytes reward_changes = 3;
+  repeated RewardBalance reward_changes = 3;
+}
+
+// The frontier of the block Merkle tree: the path to its newest leaf.
+message BlocksFrontier {
+  oneof frontier {
+    bytes blocks_frontier = 1;
+  }
+}
+
+// The reward balance of an account.
+message RewardBalance {
+  // The account's address, 20 bytes.
+  bytes account = 1;
+
+  // The amount, 32 bytes, big-endian.
+  bytes amount = 2;
 }
 
 message AckRequest {

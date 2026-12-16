@@ -510,7 +510,7 @@ impl StateFollower {
                     })
                     .await?
                     .into_inner();
-                let balances: RewardBalances = bincode::deserialize(&response.tree)?;
+                let balances: RewardBalances = bincode::deserialize(response.data()?)?;
                 Rewarded::New(rewards(balances, root)?)
             },
         };
@@ -668,7 +668,7 @@ async fn fee_balances_from(
         .into_inner();
     // A tree's commitment is the root it holds, not one computed from its leaves, so the
     // balances are checked by building their own tree.
-    let tree: FeeMerkleTree = bincode::deserialize(&response.tree)?;
+    let tree = response.decode_tree()?;
     let balances: FeeBalances = tree.iter().map(|(a, b)| (*a, *b)).collect();
     let root = header.fee_merkle_tree_root();
     ensure!(

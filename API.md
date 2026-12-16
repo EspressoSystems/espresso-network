@@ -100,7 +100,8 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   a POST with the set in the body. A fee tree is served as opaque `FeeMerkleTree` bincode bytes, since a peer feeds it
   straight back into the tree type and `merklized-state` already gives a caller a typed way to read one node. The whole
   v2 reward tree is the same bincode bytes the `merklized-state` reward tree route serves, so every tree in the module
-  decodes the same way. The whole fee tree and payloads by VID commitment are served by API services from their store,
+  decodes the same way. Each such value, and each leaf and certificate, sits in a `oneof` field named after its type, so
+  a reader refuses a later type rather than misread it. The whole fee tree and payloads by VID commitment are served by API services from their store,
   for one another; a node answers them with `Unimplemented`. v1's single-account proofs, its v1 reward tree,
   `reward-accounts-v2` and `reward-amounts` are not carried over.
 - `LightClientService` serves the proofs a light client checks against state it already trusts. Where v1 has a route per

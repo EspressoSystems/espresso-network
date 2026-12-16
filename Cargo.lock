@@ -1000,6 +1000,7 @@ dependencies = [
  "light-client",
  "membership",
  "object_store",
+ "prost",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "serde_json",
@@ -2737,6 +2738,7 @@ dependencies = [
  "membership",
  "moka",
  "process-metrics",
+ "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -6800,6 +6802,7 @@ dependencies = [
  "hotshot-contract-adapter",
  "hotshot-types",
  "indexmap 2.14.0",
+ "prost",
  "serde",
  "serde_json",
  "sqlx",
@@ -6808,6 +6811,7 @@ dependencies = [
  "test-utils",
  "thiserror 2.0.18",
  "tokio",
+ "tonic-prost-build",
  "tracing",
  "versions",
 ]
@@ -10042,6 +10046,7 @@ dependencies = [
  "refinery-core",
  "sqlx",
  "time",
+ "tokio",
 ]
 
 [[package]]
@@ -10136,6 +10141,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "store-api"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "anyhow",
  "async-trait",
  "bincode",
@@ -10182,8 +10188,10 @@ dependencies = [
  "http-wire",
  "humantime",
  "jf-advz",
+ "jf-merkle-tree-compat",
  "membership",
  "object_store",
+ "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

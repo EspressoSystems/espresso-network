@@ -10902,7 +10902,7 @@ mod test {
             .send()
             .await
             .unwrap();
-        let v2: espresso_types::FeeMerkleTree = bincode::deserialize(&v2.tree).unwrap();
+        let v2 = v2.decode_tree().unwrap();
         assert_eq!(
             serde_json::to_value(&v2).unwrap(),
             serde_json::to_value(&v1).unwrap()
@@ -10934,7 +10934,7 @@ mod test {
             .send()
             .await;
         if let Some((v1, v2)) = both_or_same_status("reward-merkle-tree-v2", v1, v2) {
-            assert_eq!(v2.tree, v1);
+            assert_eq!(v2.data().unwrap()[..], v1[..]);
         }
 
         let v1_chain: Vec<espresso_types::Leaf2> = client
@@ -10948,7 +10948,7 @@ mod test {
             .await
             .unwrap();
         assert!(!v1_chain.is_empty());
-        let v2_leaves: Vec<espresso_types::Leaf2> = bincode::deserialize(&v2_chain.leaves).unwrap();
+        let v2_leaves = v2_chain.decode_leaves().unwrap();
         assert_eq!(v2_leaves, v1_chain);
         let last = v1_chain.last().unwrap();
         if last.block_header().version() >= versions::NEW_PROTOCOL_VERSION {
@@ -10957,10 +10957,7 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            let v2_cert: Option<espresso_types::Certificate2<SeqTypes>> = v2_chain
-                .certificate
-                .map(|cert| bincode::deserialize(&cert).unwrap());
-            assert_eq!(v2_cert, Some(v1_cert));
+            assert_eq!(v2_chain.decode_certificate().unwrap(), Some(v1_cert));
         } else {
             assert_eq!(v2_chain.certificate, None);
         }
@@ -10976,7 +10973,7 @@ mod test {
             .send()
             .await;
         if let Some((v1, v2)) = both_or_same_status("state-cert", v1, v2) {
-            assert_eq!(bincode::deserialize::<_>(&v2.certificate).ok(), Some(v1));
+            assert_eq!(v2.decode_certificate().ok(), Some(v1));
         }
 
         // API services serve these to each other from their store; a node does not.
@@ -11987,7 +11984,7 @@ mod test {
             &format!("v2/merklized-state/reward/tree?height={height}"),
         )
         .await;
-        assert_eq!(v2.tree, v1_tree);
+        assert_eq!(v2.data().unwrap()[..], v1_tree[..]);
 
         let absent = alloy::primitives::Address::with_last_byte(0xaa);
         let beyond = height + 1_000_000;

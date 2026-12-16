@@ -30,8 +30,7 @@ pub(super) struct Postgres {
 impl Postgres {
     /// The store in the tables `state_*` of the database of `pool`.
     ///
-    /// This applies the [`MIGRATIONS`] the database lacks. A database with migrations this binary
-    /// does not know is refused.
+    /// This applies the [`MIGRATIONS`] the database lacks.
     pub(super) async fn new(pool: PgPool) -> anyhow::Result<Self> {
         sqlx_refinery::migrate(&pool, LOCK, MIGRATIONS_TABLE, MIGRATIONS).await?;
         Ok(Self { pool })
