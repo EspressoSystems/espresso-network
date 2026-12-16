@@ -4,12 +4,13 @@ use std::ops::Range;
 
 use jf_merkle_tree::MerkleTreeScheme;
 use p3_maybe_rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use super::{AvidmGf2Commit, AvidmGf2Share};
 use crate::{
     VidError, VidResult, VidScheme,
     avidm_gf2::{AvidmGf2Scheme, MerkleTree},
+    utils::checked_sum,
 };
 
 /// Dummy struct for namespaced AvidmGf2 scheme
@@ -21,20 +22,62 @@ pub type NsAvidmGf2Commit = super::AvidmGf2Commit;
 pub type NsAvidmGf2Param = super::AvidmGf2Param;
 
 /// VID Common data that needs to be broadcasted to all storage nodes
-#[derive(Clone, Debug, Hash, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Hash, Serialize, Eq, PartialEq)]
 pub struct NsAvidmGf2Common {
     /// The AvidmGf2 parameters
     pub param: NsAvidmGf2Param,
     /// The list of all namespace commitments
     pub ns_commits: Vec<AvidmGf2Commit>,
     /// The size of each namespace
-    pub ns_lens: Vec<usize>,
+    ns_lens: Vec<usize>,
+    /// The sum of `ns_lens`, derived from them rather than sent.
+    #[serde(skip_serializing)]
+    payload_byte_len: usize,
 }
 
 impl NsAvidmGf2Common {
+    /// Create a new NsAvidmGf2Common.
+    pub fn new(
+        param: NsAvidmGf2Param,
+        ns_commits: Vec<AvidmGf2Commit>,
+        ns_lens: Vec<usize>,
+    ) -> VidResult<Self> {
+        let payload_byte_len = checked_sum(&ns_lens)?;
+        Ok(Self {
+            param,
+            ns_commits,
+            ns_lens,
+            payload_byte_len,
+        })
+    }
+
+    /// The size of each namespace.
+    pub fn ns_lens(&self) -> &[usize] {
+        &self.ns_lens
+    }
+
     /// Return the total payload byte length
     pub fn payload_byte_len(&self) -> usize {
-        self.ns_lens.iter().sum()
+        self.payload_byte_len
+    }
+}
+
+impl<'de> Deserialize<'de> for NsAvidmGf2Common {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The fields of NsAvidmGf2Common, except its total length.
+        #[derive(Deserialize)]
+        #[serde(rename = "NsAvidmGf2Common")]
+        struct Fields {
+            param: NsAvidmGf2Param,
+            ns_commits: Vec<AvidmGf2Commit>,
+            ns_lens: Vec<usize>,
+        }
+        let Fields {
+            param,
+            ns_commits,
+            ns_lens,
+        } = Fields::deserialize(deserializer)?;
+        Self::new(param, ns_commits, ns_lens).map_err(D::Error::custom)
     }
 }
 
@@ -113,11 +156,7 @@ impl NsAvidmGf2Scheme {
             .into_par_iter()
             .map(|ns_range| AvidmGf2Scheme::commit(param, &payload[ns_range]))
             .collect::<Result<Vec<_>, _>>()?;
-        let common = NsAvidmGf2Common {
-            param: param.clone(),
-            ns_commits,
-            ns_lens,
-        };
+        let common = NsAvidmGf2Common::new(param.clone(), ns_commits, ns_lens)?;
         let commit = Self::aggregate_commit(&common.ns_commits)?;
         Ok((commit, common))
     }
@@ -166,11 +205,7 @@ impl NsAvidmGf2Scheme {
 
         let (ns_commits, disperses): (Vec<_>, Vec<_>) = per_ns.into_iter().unzip();
 
-        let common = NsAvidmGf2Common {
-            param: param.clone(),
-            ns_commits,
-            ns_lens,
-        };
+        let common = NsAvidmGf2Common::new(param.clone(), ns_commits, ns_lens)?;
         let commit = Self::aggregate_commit(&common.ns_commits)?;
         let mut shares = vec![NsAvidmGf2Share::default(); num_storage_nodes];
         disperses.into_iter().for_each(|ns_disperse| {
@@ -228,11 +263,7 @@ impl NsAvidmGf2Scheme {
             })
             .collect::<VidResult<Vec<_>>>()?;
         let (ns_commits, disperses): (Vec<_>, Vec<_>) = per_ns.into_iter().unzip();
-        let common = NsAvidmGf2Common {
-            param: param.clone(),
-            ns_commits,
-            ns_lens,
-        };
+        let common = NsAvidmGf2Common::new(param.clone(), ns_commits, ns_lens)?;
         let commit = Self::aggregate_commit(&common.ns_commits)?;
         let mut shares = vec![NsAvidmGf2Share::default(); num_storage_nodes];
         disperses.into_iter().for_each(|ns_disperse| {
@@ -394,8 +425,45 @@ pub mod tests {
 
     use crate::{
         VidError,
-        avidm_gf2::{AvidmGf2Param, namespaced::NsAvidmGf2Scheme},
+        avidm_gf2::{
+            AvidmGf2Param,
+            namespaced::{NsAvidmGf2Common, NsAvidmGf2Scheme},
+        },
     };
+
+    /// `common` with the namespace lengths `ns_lens` instead of its own, as a forger would send.
+    fn with_ns_lens(common: &NsAvidmGf2Common, ns_lens: Vec<usize>) -> NsAvidmGf2Common {
+        NsAvidmGf2Common::new(common.param.clone(), common.ns_commits.clone(), ns_lens).unwrap()
+    }
+
+    /// Namespace lengths whose sum overflows make no common, whether built or decoded, and the
+    /// serialized form leaves out the derived total.
+    #[test]
+    fn common_rejects_overflowing_ns_lens() {
+        let (_commit, common, _shares) = setup_test_data();
+        assert!(matches!(
+            NsAvidmGf2Common::new(
+                common.param.clone(),
+                common.ns_commits.clone(),
+                vec![usize::MAX, 1]
+            ),
+            Err(VidError::Argument(_))
+        ));
+
+        let bytes = bincode::serialize(&common).unwrap();
+        let decoded: NsAvidmGf2Common = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, common);
+        let json = serde_json::to_value(&common).unwrap();
+        assert!(json.get("payload_byte_len").is_none());
+        assert_eq!(
+            serde_json::from_value::<NsAvidmGf2Common>(json.clone()).unwrap(),
+            common
+        );
+
+        let mut overflowing = json;
+        overflowing["ns_lens"] = serde_json::json!([usize::MAX, 1]);
+        assert!(serde_json::from_value::<NsAvidmGf2Common>(overflowing).is_err());
+    }
 
     fn disperse_with_payload(
         payload: &[u8],
@@ -491,8 +559,7 @@ pub mod tests {
         let window = (8 - 2) * k..8 * k;
 
         for ns_len in [window.start, window.end - 1] {
-            let mut tampered = common.clone();
-            tampered.ns_lens[0] = ns_len;
+            let tampered = with_ns_lens(&common, vec![ns_len, 70]);
             for share in &shares {
                 assert_eq!(
                     NsAvidmGf2Scheme::verify_share_with_verified_common(&tampered, share).unwrap(),
@@ -501,9 +568,8 @@ pub mod tests {
                 );
             }
         }
-        for ns_len in [0, window.start - 1, window.end, 100, usize::MAX] {
-            let mut tampered = common.clone();
-            tampered.ns_lens[0] = ns_len;
+        for ns_len in [0, window.start - 1, window.end, 100, usize::MAX - 70] {
+            let tampered = with_ns_lens(&common, vec![ns_len, 70]);
             for share in &shares {
                 assert_eq!(
                     NsAvidmGf2Scheme::verify_share_with_verified_common(&tampered, share).unwrap(),
@@ -517,8 +583,7 @@ pub mod tests {
         // window, so the share reports a smaller block than was committed to.
         // The same shrink spread over several namespaces is not caught, see
         // `verify_share_accepts_ns_lens_shrunk_inside_every_window`.
-        let mut shrunk = common.clone();
-        shrunk.ns_lens[1] -= 2 * k;
+        let shrunk = with_ns_lens(&common, vec![30, 70 - 2 * k]);
         assert!(shrunk.payload_byte_len() < common.payload_byte_len());
         for share in &shares {
             assert_eq!(
@@ -546,8 +611,7 @@ pub mod tests {
             assert_eq!(share.0[0].shard_bytes(), Some(2));
         }
 
-        let mut shrunk = common.clone();
-        shrunk.ns_lens = vec![1; num_ns];
+        let shrunk = with_ns_lens(&common, vec![1; num_ns]);
         assert!(NsAvidmGf2Scheme::is_consistent(&commit, &shrunk));
         assert_eq!(shrunk.payload_byte_len(), num_ns);
         for share in &shares {
@@ -716,8 +780,7 @@ pub mod tests {
     fn ns_recover_rejects_ns_len_the_shards_were_not_dispersed_from() {
         let k = 4;
         let (_commit, common, shares) = disperse_with_threshold(k, &[7u8; 100], &[0..30, 30..100]);
-        let mut shrunk = common.clone();
-        shrunk.ns_lens[1] -= 2 * k;
+        let shrunk = with_ns_lens(&common, vec![30, 70 - 2 * k]);
         assert!(matches!(
             NsAvidmGf2Scheme::ns_recover(&shrunk, 1, &shares),
             Err(VidError::InvalidShare)

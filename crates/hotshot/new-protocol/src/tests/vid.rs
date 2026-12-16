@@ -5,7 +5,7 @@ use hotshot_types::{
     data::{VidCommitment2, VidDisperseShare2, ViewNumber, ns_table::parse_ns_table},
     signature_key::BLSPubKey,
     traits::signature_key::SignatureKey,
-    vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
+    vid::avidm_gf2::{AvidmGf2Common, AvidmGf2Scheme, init_avidm_gf2_param},
 };
 use vid::VidError;
 
@@ -766,7 +766,12 @@ async fn test_mismatched_ns_lens_common_does_not_block_reconstruction() {
 
     let mut poison = honest_share(view, 9);
     let len = poison.common.payload_byte_len();
-    poison.common.ns_lens = vec![0, len];
+    poison.common = AvidmGf2Common::new(
+        poison.common.param.clone(),
+        poison.common.ns_commits.clone(),
+        vec![0, len],
+    )
+    .unwrap();
 
     handle_proposal(&mut reconstructor, view);
     feed(&mut reconstructor, poison);
@@ -841,6 +846,34 @@ async fn fragment_accumulator_reassembles_share() {
         }
     }
     assert_eq!(reassembled, Some(original));
+}
+
+/// Fragments carry their namespace lengths, which nothing binds, so lengths
+/// whose sum overflows complete no share.
+#[tokio::test]
+async fn fragment_accumulator_rejects_overflowing_ns_lens() {
+    let test_data = TestData::new(1).await;
+    let view = &test_data.views[0];
+    let mut first = vid_fragments(&honest_share(view, 0))
+        .next()
+        .expect("a fragment");
+    first.num_namespaces = 2;
+    first.namespaces[0].ns_payload_byte_len = usize::MAX;
+    let mut second = first.clone();
+    second.namespaces[0].ns_index = 1;
+    second.namespaces[0].ns_payload_byte_len = 1;
+
+    let mut accumulator = VidFragmentAccumulator::<TestTypes>::new();
+    assert!(
+        accumulator
+            .accept(&disperser_key(), first)
+            .expect("fragment accepted")
+            .is_none()
+    );
+    assert!(matches!(
+        accumulator.accept(&disperser_key(), second),
+        Err(VidFragmentError::InvalidCommon(VidError::Argument(_)))
+    ));
 }
 
 /// A fragment whose namespace index is outside `0..num_namespaces` is rejected,
@@ -1163,8 +1196,8 @@ fn test_recommit_refuses_ns_table_sized_for_another_payload() {
 
     let short = 20_000 - 10 * 1024;
     let short_table = ns_table(&[short as u32]);
-    let mut forged = common.clone();
-    forged.ns_lens = vec![short];
+    let forged =
+        AvidmGf2Common::new(common.param.clone(), common.ns_commits.clone(), vec![short]).unwrap();
     assert!(AvidmGf2Scheme::is_consistent(&commitment, &forged));
     assert!(ns_lens_match_metadata(&forged, &short_table));
     assert!(matches!(
@@ -1214,24 +1247,28 @@ fn test_ns_lens_must_match_a_table_sized_for_their_total() {
     let table = ns_table(&[30, 100]);
     let (_, common) =
         AvidmGf2Scheme::commit(&param, &payload, parse_ns_table(payload.len(), &table)).unwrap();
-    assert_eq!(common.ns_lens, vec![30, 70]);
+    assert_eq!(common.ns_lens(), vec![30, 70]);
     assert!(ns_lens_match_metadata(&common, &table));
 
-    let mut shuffled = common.clone();
-    shuffled.ns_lens = vec![40, 60];
+    let shuffled = AvidmGf2Common::new(
+        common.param.clone(),
+        common.ns_commits.clone(),
+        vec![40, 60],
+    )
+    .unwrap();
     assert!(!ns_lens_match_metadata(&shuffled, &table));
 
-    let mut shrunk = common.clone();
-    shrunk.ns_lens = vec![90];
+    let shrunk =
+        AvidmGf2Common::new(common.param.clone(), common.ns_commits.clone(), vec![90]).unwrap();
     assert!(!ns_lens_match_metadata(&shrunk, &table));
 
-    let mut fewer = common.clone();
-    fewer.ns_lens = vec![100];
+    let fewer =
+        AvidmGf2Common::new(common.param.clone(), common.ns_commits.clone(), vec![100]).unwrap();
     assert!(!ns_lens_match_metadata(&fewer, &table));
 
     // Metadata that is no table reads as one namespace spanning the total.
     let (_, single) =
         AvidmGf2Scheme::commit(&param, &payload, parse_ns_table(payload.len(), &[])).unwrap();
-    assert_eq!(single.ns_lens, vec![100]);
+    assert_eq!(single.ns_lens(), vec![100]);
     assert!(ns_lens_match_metadata(&single, &[]));
 }

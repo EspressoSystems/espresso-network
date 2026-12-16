@@ -17,6 +17,7 @@ use hotshot_types::{
         block_contents::BlockHeader,
         signature_key::{SchemeId, SignatureKey},
     },
+    vid::avidm_gf2::AvidmGf2Common,
     vote::HasViewNumber,
 };
 
@@ -2146,7 +2147,12 @@ async fn test_vid_share_with_mismatched_ns_lens_is_refused() {
     // Same total as the table's single namespace, split in two.
     let mut share = view.vid_share_for(&node_key);
     let len = share.common.payload_byte_len();
-    share.common.ns_lens = vec![0, len];
+    share.common = AvidmGf2Common::new(
+        share.common.param.clone(),
+        share.common.ns_commits.clone(),
+        vec![0, len],
+    )
+    .unwrap();
 
     let mut harness = ConsensusHarness::new(0).await;
     harness
