@@ -15,7 +15,7 @@ use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 
 use crate::{
     signature_key::{BLSPrivKey, BLSSignature},
-    slh_dsa::{SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
     traits::signature_key::PrivateSignatureKey,
     utils::bincode_opts,
 };
@@ -25,6 +25,9 @@ use crate::{
 pub enum ConsensusSignature {
     Bls(BLSSignature),
     SlhDsa(SlhDsaSignature),
+    /// A BLS and an SLH-DSA signature over the same data, as a vote for an upgrade to the signing
+    /// version carries them.
+    Dual(BLSSignature, SlhDsaSignature),
 }
 
 /// A certificate: the signatures of a quorum over one message, with one bit per stake table
@@ -35,6 +38,9 @@ pub enum ConsensusQc {
     Bls(BLSSignature, BitVec),
     /// The SLH-DSA signatures and their signer bits.
     SlhDsa(SlhDsaQc),
+    /// The BLS aggregate of a BLS stake table's signers, and one SLH-DSA signature for each of
+    /// them, under the one bit vector the SLH-DSA certificate holds.
+    Dual(BLSSignature, SlhDsaQc),
 }
 
 /// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret once the node has
@@ -64,7 +70,7 @@ impl ConsensusQc {
     pub fn signer_bits(&self) -> &BitSlice {
         match self {
             Self::Bls(_, signers) => signers,
-            Self::SlhDsa(certificate) => certificate.signers(),
+            Self::SlhDsa(certificate) | Self::Dual(_, certificate) => certificate.signers(),
         }
     }
 
@@ -75,6 +81,12 @@ impl ConsensusQc {
         match self {
             Self::Bls(signature, signers) => bls_commitment_bytes(signature, signers),
             Self::SlhDsa(certificate) => certificate.commitment_bytes(),
+            Self::Dual(aggregate, certificate) => [
+                bls_commitment_bytes(aggregate, certificate.signers()).as_slice(),
+                b"slh-dsa signatures digest",
+                certificate.signatures_digest(),
+            ]
+            .concat(),
         }
     }
 
@@ -88,6 +100,8 @@ impl ConsensusQc {
             SlhDsaQc::try_from((tagged, signers))
                 .map(Self::SlhDsa)
                 .map_err(|err| malformed(tag, err))
+        } else if tag == ConsensusParameterSet::DUAL_CERTIFICATE_TAG {
+            dual_certificate(tagged.as_ref(), signers).map_err(|err| malformed(tag, err))
         } else {
             Err(ConsensusDecodeError::UnknownTag(tag))
         }
@@ -160,6 +174,10 @@ impl From<&ConsensusSignature> for TaggedBase64 {
         match signature {
             ConsensusSignature::Bls(signature) => signature.into(),
             ConsensusSignature::SlhDsa(signature) => signature.into(),
+            ConsensusSignature::Dual(bls, slh_dsa) => tagged(
+                ConsensusParameterSet::DUAL_SIGNATURE_TAG,
+                &[bls_bytes(bls).as_slice(), slh_dsa.as_bytes()].concat(),
+            ),
         }
     }
 }
@@ -183,6 +201,8 @@ impl TryFrom<&TaggedBase64> for ConsensusSignature {
             SlhDsaSignature::try_from(tagged)
                 .map(Self::SlhDsa)
                 .map_err(|err| malformed(tag, err))
+        } else if tag == ConsensusParameterSet::DUAL_SIGNATURE_TAG {
+            dual_signature(tagged.as_ref()).map_err(|err| malformed(tag, err))
         } else {
             Err(ConsensusDecodeError::UnknownTag(tag))
         }
@@ -215,6 +235,14 @@ impl Serialize for ConsensusQc {
             Self::SlhDsa(certificate) => {
                 <(TaggedBase64, BitVec)>::from(certificate).serialize(serializer)
             },
+            Self::Dual(aggregate, certificate) => {
+                let value = [bls_bytes(aggregate), certificate.joined_signatures()].concat();
+                (
+                    tagged(ConsensusParameterSet::DUAL_CERTIFICATE_TAG, &value),
+                    certificate.signers(),
+                )
+                    .serialize(serializer)
+            },
         }
     }
 }
@@ -243,6 +271,58 @@ fn bls_commitment_bytes(signature: &BLSSignature, signers: &BitSlice) -> Vec<u8>
     bytes.extend("aggregated signature".as_bytes());
     bytes.extend(signature_bytes.as_slice());
     bytes
+}
+
+/// The dual signature a tagged value holds: the BLS signature's bytes, then the SLH-DSA
+/// signature's, whose length is fixed.
+fn dual_signature(value: &[u8]) -> Result<ConsensusSignature, String> {
+    let bls_len = value
+        .len()
+        .checked_sub(ConsensusParameterSet::SIGNATURE_LEN)
+        .ok_or("shorter than an SLH-DSA signature")?;
+    let (bls, slh_dsa) = value.split_at(bls_len);
+    let slh_dsa = SlhDsaSignature::try_from(slh_dsa).map_err(|err| err.to_string())?;
+    Ok(ConsensusSignature::Dual(bls_signature(bls)?, slh_dsa))
+}
+
+/// The dual certificate of `signers` a tagged value holds: the BLS aggregate's bytes, then one
+/// SLH-DSA signature for each signer.
+fn dual_certificate(value: &[u8], signers: BitVec) -> Result<ConsensusQc, String> {
+    let slh_dsa_len = signers
+        .count_ones()
+        .checked_mul(ConsensusParameterSet::SIGNATURE_LEN)
+        .ok_or("too many signers")?;
+    let bls_len = value
+        .len()
+        .checked_sub(slh_dsa_len)
+        .ok_or("shorter than the signers' SLH-DSA signatures")?;
+    let (aggregate, signatures) = value.split_at(bls_len);
+    let certificate =
+        SlhDsaQc::from_joined_signatures(signers, signatures).map_err(|err| err.to_string())?;
+    Ok(ConsensusQc::Dual(bls_signature(aggregate)?, certificate))
+}
+
+/// The bytes a BLS signature's [`TaggedBase64`] holds.
+fn bls_bytes(signature: &BLSSignature) -> Vec<u8> {
+    TaggedBase64::from(signature).as_ref().to_vec()
+}
+
+/// The BLS signature whose [`TaggedBase64`] holds exactly `bytes`.
+///
+/// A BLS signature decodes from the front of its bytes and ignores the rest, so the bytes are
+/// compared with the signature's own: else a dual value could carry bytes between its halves, or
+/// one SLH-DSA signature more than it has signers.
+fn bls_signature(bytes: &[u8]) -> Result<BLSSignature, String> {
+    let signature = BLSSignature::try_from(&tagged(&BLSSignature::tag(), bytes))
+        .map_err(|err| err.to_string())?;
+    if bls_bytes(&signature) != bytes {
+        return Err("not exactly the bytes of a BLS signature".to_string());
+    }
+    Ok(signature)
+}
+
+fn tagged(tag: &str, bytes: &[u8]) -> TaggedBase64 {
+    TaggedBase64::new(tag, bytes).expect("the tags of this module are valid base64 tags")
 }
 
 pub(crate) fn malformed(tag: String, error: impl Display) -> ConsensusDecodeError {

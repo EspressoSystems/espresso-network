@@ -542,7 +542,8 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
 
             let l1_client = l1_opt.clone().connect(vec![l1_url.clone()])?;
             deployer::upgrade_stake_table_v2(&provider, l1_client, contracts, admin, admin).await?;
-            deployer::upgrade_stake_table_v3(&provider, contracts).await?;
+            deployer::upgrade_stake_table(&provider, contracts, deployer::StakeTableUpgrade::V3)
+                .await?;
 
             if let Some(multisig) = multisig_address {
                 deployer::transfer_ownership(

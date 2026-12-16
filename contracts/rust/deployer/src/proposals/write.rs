@@ -91,13 +91,13 @@ pub fn proposal_dir(proposals_root: PathBuf, network: &str, slug: &str) -> PathB
     proposals_root.join(network).join(format!("{date}-{slug}"))
 }
 
-/// Parameters for writing the full StakeTableV3 proposal directory.
+/// Parameters for writing the full proposal directory of a stake table upgrade.
 pub struct WriteProposalParams {
     /// Root of the `contracts/deployments/proposals/` tree (defaults to CWD-relative).
     pub proposals_root: PathBuf,
     /// Resolved network name (e.g. "decaf", "mainnet").
     pub network: String,
-    /// Slug used in the directory name (e.g. "stake-table-v3").
+    /// Slug used in the directory name (e.g. "stake-table-v4").
     pub slug: String,
     pub chain_id: u64,
     pub proxy: Address,
@@ -236,7 +236,8 @@ async fn resolve_toml_phases(
 /// Create the proposal directory, write `schedule.json`, `execute.json`, and `proposal.toml`.
 ///
 /// Fails if the Safe set is ambiguous or any nonce query fails; no partial output.
-pub async fn write_stake_table_v3_proposal_dir(
+pub async fn write_stake_table_proposal_dir(
+    upgrade: crate::StakeTableUpgrade,
     params: WriteProposalParams,
     provider: &impl Provider,
 ) -> Result<PathBuf> {
@@ -260,7 +261,7 @@ pub async fn write_stake_table_v3_proposal_dir(
     let delay_u64: u64 = params.delay.try_into().context("delay overflows u64")?;
 
     let toml = ProposalToml {
-        contract: "stake-table-v3".to_owned(),
+        contract: upgrade.proposal_kind().to_owned(),
         network: params.network.clone(),
         chain_id: params.chain_id,
         proxy: params.proxy,
@@ -285,9 +286,10 @@ mod tests {
         node_bindings::Anvil,
         providers::{ProviderBuilder, ext::AnvilApi},
     };
+    use rstest::rstest;
 
     use super::*;
-    use crate::proposals::proposal_toml::ProposalToml;
+    use crate::{StakeTableUpgrade, proposals::proposal_toml::ProposalToml};
 
     /// Runtime code for a `nonce()` stub returning `n`:
     /// PUSH1 n, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
@@ -335,7 +337,7 @@ mod tests {
         params.schedule_safe = Some(Multisig::EspressoLabs);
         params.execute_safe = Some(Multisig::ServiceCo);
 
-        let dir = write_stake_table_v3_proposal_dir(params, &provider)
+        let dir = write_stake_table_proposal_dir(StakeTableUpgrade::V3, params, &provider)
             .await
             .unwrap();
         let toml = ProposalToml::load(&dir).unwrap();
@@ -357,7 +359,8 @@ mod tests {
         provider.anvil_set_code(labs, nonce_stub(24)).await.unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
-        let dir = write_stake_table_v3_proposal_dir(
+        let dir = write_stake_table_proposal_dir(
+            StakeTableUpgrade::V3,
             write_params(tmp.path().to_path_buf(), "decaf", ops.address),
             &provider,
         )
@@ -382,7 +385,8 @@ mod tests {
             .unwrap()
             .safe_exit_timelock
             .address;
-        let err = write_stake_table_v3_proposal_dir(
+        let err = write_stake_table_proposal_dir(
+            StakeTableUpgrade::V3,
             write_params(tmp.path().to_path_buf(), "mainnet", safe_exit),
             &provider,
         )
@@ -617,12 +621,147 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("schedule.json"), "{}").unwrap();
 
-        let err = write_stake_table_v3_proposal_dir(make_params(root), &provider)
-            .await
-            .unwrap_err();
+        let err =
+            write_stake_table_proposal_dir(StakeTableUpgrade::V3, make_params(root), &provider)
+                .await
+                .unwrap_err();
         assert!(
             err.to_string().contains("already exists"),
             "unexpected error: {err}"
         );
+    }
+
+    /// `write_params` on decaf, with the slug of the proposal kind.
+    fn write_params_with_slug(
+        root: PathBuf,
+        network: &str,
+        timelock: Address,
+        slug: &str,
+    ) -> WriteProposalParams {
+        WriteProposalParams {
+            slug: slug.to_owned(),
+            chain_id: 11155111,
+            ..write_params(root, network, timelock)
+        }
+    }
+
+    /// The writer records `contract = <kind>` and the fields and phase Safes in
+    /// `<root>/<network>/<YYYYMMDD>-<slug>/proposal.toml`.
+    #[rstest]
+    #[case::v3(StakeTableUpgrade::V3, "stake-table-v3")]
+    #[case::v4(StakeTableUpgrade::V4, "stake-table-v4")]
+    #[tokio::test]
+    async fn test_write_stake_table_proposal_dir_toml(
+        #[case] upgrade: StakeTableUpgrade,
+        #[case] kind: &str,
+    ) {
+        let anvil = Anvil::new().spawn();
+        let provider = ProviderBuilder::new().connect_http(anvil.endpoint_url());
+
+        let ops = deployment_info("decaf").unwrap().ops_timelock;
+        let labs = member_address(&ops.proposers, Multisig::EspressoLabs).unwrap();
+        provider.anvil_set_code(labs, nonce_stub(24)).await.unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let params = write_params_with_slug(root.clone(), "decaf", ops.address, kind);
+        let (proxy, new_impl, salt) = (params.proxy, params.new_impl, params.salt);
+
+        let dir = write_stake_table_proposal_dir(upgrade, params, &provider)
+            .await
+            .unwrap();
+
+        assert_eq!(dir.parent().unwrap(), root.join("decaf"));
+        let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let (date, slug) = dir_name.split_once('-').unwrap();
+        assert_eq!(date.len(), 8, "{dir_name}");
+        assert!(date.chars().all(|c| c.is_ascii_digit()), "{dir_name}");
+        assert_eq!(slug, kind);
+
+        let toml = ProposalToml::load(&dir).unwrap();
+        assert_eq!(toml.contract, kind);
+        assert_eq!(toml.network, "decaf");
+        assert_eq!(toml.chain_id, 11155111);
+        assert_eq!(toml.proxy, proxy);
+        assert_eq!(toml.new_impl, new_impl);
+        assert_eq!(toml.timelock, ops.address);
+        assert_eq!(toml.salt, salt);
+        assert_eq!(toml.delay, 172800);
+        assert_eq!(toml.predecessor, B256::ZERO);
+        assert_eq!(toml.schedule.safe, labs);
+        assert_eq!(toml.execute.safe, labs);
+        assert_eq!(toml.schedule.nonce, 24);
+        assert_eq!(toml.execute.nonce, 25);
+    }
+
+    /// The writer refuses to overwrite an existing proposal dir and writes nothing.
+    #[rstest]
+    #[case::v3(StakeTableUpgrade::V3, "stake-table-v3")]
+    #[case::v4(StakeTableUpgrade::V4, "stake-table-v4")]
+    #[tokio::test]
+    async fn test_write_stake_table_proposal_dir_rejects_existing(
+        #[case] upgrade: StakeTableUpgrade,
+        #[case] kind: &str,
+    ) {
+        let anvil = Anvil::new().spawn();
+        let provider = ProviderBuilder::new().connect_http(anvil.endpoint_url());
+
+        let ops = deployment_info("decaf").unwrap().ops_timelock;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+
+        let dir = proposal_dir(root.clone(), "decaf", kind);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("schedule.json"), "{}").unwrap();
+
+        let err = write_stake_table_proposal_dir(
+            upgrade,
+            write_params_with_slug(root, "decaf", ops.address, kind),
+            &provider,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("schedule.json")).unwrap(),
+            "{}"
+        );
+        assert!(!dir.join("proposal.toml").exists());
+    }
+
+    /// A network or slug that could escape the proposals root is rejected before
+    /// anything is written.
+    #[rstest]
+    #[case::v3(StakeTableUpgrade::V3, "stake-table-v3")]
+    #[case::v4(StakeTableUpgrade::V4, "stake-table-v4")]
+    #[tokio::test]
+    async fn test_write_stake_table_proposal_dir_rejects_bad_path_components(
+        #[case] upgrade: StakeTableUpgrade,
+        #[case] kind: &str,
+    ) {
+        let anvil = Anvil::new().spawn();
+        let provider = ProviderBuilder::new().connect_http(anvil.endpoint_url());
+
+        let ops = deployment_info("decaf").unwrap().ops_timelock;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proposals");
+
+        let mut params = write_params_with_slug(root.clone(), "decaf", ops.address, kind);
+        params.slug = "../evil".to_owned();
+        let err = write_stake_table_proposal_dir(upgrade, params, &provider)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--proposal-slug"), "{err}");
+
+        let params = write_params_with_slug(root.clone(), "foo/bar", ops.address, kind);
+        let err = write_stake_table_proposal_dir(upgrade, params, &provider)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--network"), "{err}");
+
+        assert!(!root.exists(), "nothing may be written under {root:?}");
     }
 }
