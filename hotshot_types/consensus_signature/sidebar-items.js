@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ConsensusDecodeError","ConsensusQc","ConsensusSignature"],"fn":["bls_bytes","bls_commitment_bytes","bls_signature","dual_certificate","dual_signature","malformed","tagged"],"struct":["ConsensusPrivKey"]};
+window.SIDEBAR_ITEMS = {"constant":["PLACEHOLDER_SIGNATURE_TAG"],"enum":["ConsensusDecodeError","ConsensusQc","ConsensusSignature"],"fn":["bls_bytes","bls_commitment_bytes","bls_signature","dual_certificate","dual_signature","malformed","placeholder","tagged"],"struct":["ConsensusPrivKey"]};

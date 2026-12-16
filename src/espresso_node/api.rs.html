@@ -3035,7 +3035,7 @@
 <a href=#3035 id=3035 data-nosnippet>3035</a>    <span class="kw">use super</span>::{update::ApiEventConsumer, <span class="kw-2">*</span>};
 <a href=#3036 id=3036 data-nosnippet>3036</a>    <span class="kw">use crate</span>::{
 <a href=#3037 id=3037 data-nosnippet>3037</a>        persistence::sql::DECIDE_GAP_FILL_HORIZON,
-<a href=#3038 id=3038 data-nosnippet>3038</a>        testing::{TestConfigBuilder, wait_for_decide_on_handle},
+<a href=#3038 id=3038 data-nosnippet>3038</a>        testing::{TestConfigBuilder, bls_signed_vid_share, wait_for_decide_on_handle},
 <a href=#3039 id=3039 data-nosnippet>3039</a>    };
 <a href=#3040 id=3040 data-nosnippet>3040</a>
 <a href=#3041 id=3041 data-nosnippet>3041</a>    <span class="attr">#[rstest_reuse::template]
@@ -3338,7 +3338,7 @@
 <a href=#3338 id=3338 data-nosnippet>3338</a>            .into();
 <a href=#3339 id=3339 data-nosnippet>3339</a>
 <a href=#3340 id=3340 data-nosnippet>3340</a>            persistence
-<a href=#3341 id=3341 data-nosnippet>3341</a>                .append_vid(<span class="kw-2">&amp;</span>share.to_proposal(<span class="kw-2">&amp;</span>privkey).unwrap())
+<a href=#3341 id=3341 data-nosnippet>3341</a>                .append_vid(<span class="kw-2">&amp;</span>bls_signed_vid_share(share, <span class="kw-2">&amp;</span>privkey))
 <a href=#3342 id=3342 data-nosnippet>3342</a>                .<span class="kw">await
 <a href=#3343 id=3343 data-nosnippet>3343</a>                </span>.unwrap();
 <a href=#3344 id=3344 data-nosnippet>3344</a>

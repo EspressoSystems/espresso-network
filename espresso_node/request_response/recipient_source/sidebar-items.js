@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["responder_membership","responders"],"struct":["RecipientSource"]};
+window.SIDEBAR_ITEMS = {"fn":["request_scheme","responder_membership","responders"],"struct":["RecipientSource"]};

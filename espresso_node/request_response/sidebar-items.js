@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["catchup","data_source","network","recipient_source","request"],"struct":["RequestResponseProtocol"]};
+window.SIDEBAR_ITEMS = {"fn":["request_key"],"mod":["catchup","data_source","network","recipient_source","request"],"struct":["RequestResponseProtocol"]};
