@@ -1026,73 +1026,79 @@
 <a href=#1026 id=1026 data-nosnippet>1026</a>        <span class="self">self</span>.snapshot.has_stake(key)
 <a href=#1027 id=1027 data-nosnippet>1027</a>    }
 <a href=#1028 id=1028 data-nosnippet>1028</a>
-<a href=#1029 id=1029 data-nosnippet>1029</a>    <span class="kw">pub fn </span>has_da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
-<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="self">self</span>.snapshot.has_da_stake(key)
-<a href=#1031 id=1031 data-nosnippet>1031</a>    }
-<a href=#1032 id=1032 data-nosnippet>1032</a>
-<a href=#1033 id=1033 data-nosnippet>1033</a>    <span class="doccomment">/// The leader for `view`, returning a HotShot-internal error type.
-<a href=#1034 id=1034 data-nosnippet>1034</a>    ///
-<a href=#1035 id=1035 data-nosnippet>1035</a>    /// # Errors
-<a href=#1036 id=1036 data-nosnippet>1036</a>    ///
-<a href=#1037 id=1037 data-nosnippet>1037</a>    /// Returns an error if the leader cannot be calculated.
-<a href=#1038 id=1038 data-nosnippet>1038</a>    </span><span class="kw">pub fn </span>leader(<span class="kw-2">&amp;</span><span class="self">self</span>, view: ViewNumber) -&gt; <span class="prelude-ty">Result</span>&lt;TYPES::SignatureKey&gt; {
-<a href=#1039 id=1039 data-nosnippet>1039</a>        <span class="self">self</span>.snapshot.leader(view)
-<a href=#1040 id=1040 data-nosnippet>1040</a>    }
-<a href=#1041 id=1041 data-nosnippet>1041</a>
-<a href=#1042 id=1042 data-nosnippet>1042</a>    <span class="kw">pub fn </span>total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
-<a href=#1043 id=1043 data-nosnippet>1043</a>        <span class="self">self</span>.snapshot.total_nodes()
-<a href=#1044 id=1044 data-nosnippet>1044</a>    }
-<a href=#1045 id=1045 data-nosnippet>1045</a>
-<a href=#1046 id=1046 data-nosnippet>1046</a>    <span class="kw">pub fn </span>da_total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
-<a href=#1047 id=1047 data-nosnippet>1047</a>        <span class="self">self</span>.snapshot.da_total_nodes()
-<a href=#1048 id=1048 data-nosnippet>1048</a>    }
-<a href=#1049 id=1049 data-nosnippet>1049</a>
-<a href=#1050 id=1050 data-nosnippet>1050</a>    <span class="kw">pub fn </span>success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1051 id=1051 data-nosnippet>1051</a>        <span class="self">self</span>.snapshot.success_threshold()
-<a href=#1052 id=1052 data-nosnippet>1052</a>    }
-<a href=#1053 id=1053 data-nosnippet>1053</a>
-<a href=#1054 id=1054 data-nosnippet>1054</a>    <span class="kw">pub fn </span>da_success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1055 id=1055 data-nosnippet>1055</a>        <span class="self">self</span>.snapshot.da_success_threshold()
-<a href=#1056 id=1056 data-nosnippet>1056</a>    }
-<a href=#1057 id=1057 data-nosnippet>1057</a>
-<a href=#1058 id=1058 data-nosnippet>1058</a>    <span class="kw">pub fn </span>failure_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1059 id=1059 data-nosnippet>1059</a>        <span class="self">self</span>.snapshot.failure_threshold()
-<a href=#1060 id=1060 data-nosnippet>1060</a>    }
-<a href=#1061 id=1061 data-nosnippet>1061</a>
-<a href=#1062 id=1062 data-nosnippet>1062</a>    <span class="kw">pub fn </span>upgrade_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1063 id=1063 data-nosnippet>1063</a>        <span class="self">self</span>.snapshot.upgrade_threshold()
-<a href=#1064 id=1064 data-nosnippet>1064</a>    }
-<a href=#1065 id=1065 data-nosnippet>1065</a>
-<a href=#1066 id=1066 data-nosnippet>1066</a>    <span class="kw">pub fn </span>stake_table_hash(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Commitment&lt;SnapshotStakeTableHash&lt;TYPES&gt;&gt;&gt; {
-<a href=#1067 id=1067 data-nosnippet>1067</a>        <span class="self">self</span>.snapshot.stake_table_hash()
-<a href=#1068 id=1068 data-nosnippet>1068</a>    }
-<a href=#1069 id=1069 data-nosnippet>1069</a>
-<a href=#1070 id=1070 data-nosnippet>1070</a>    <span class="doccomment">/// The signature scheme of the keys in this epoch's quorum stake table.
-<a href=#1071 id=1071 data-nosnippet>1071</a>    /// Every consensus message of the epoch is signed with it.
-<a href=#1072 id=1072 data-nosnippet>1072</a>    ///
-<a href=#1073 id=1073 data-nosnippet>1073</a>    /// The DA committee is not read. It can come from another source than the
-<a href=#1074 id=1074 data-nosnippet>1074</a>    /// stake table (in the node, from its config or from genesis), and its keys
-<a href=#1075 id=1075 data-nosnippet>1075</a>    /// may be of another scheme: nothing verifies a DA vote, so a BLS DA
-<a href=#1076 id=1076 data-nosnippet>1076</a>    /// committee can stay beside an SLH-DSA stake table.
-<a href=#1077 id=1077 data-nosnippet>1077</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
-<a href=#1078 id=1078 data-nosnippet>1078</a>        stake_table_scheme(<span class="self">self</span>.stake_table())
-<a href=#1079 id=1079 data-nosnippet>1079</a>    }
-<a href=#1080 id=1080 data-nosnippet>1080</a>}
-<a href=#1081 id=1081 data-nosnippet>1081</a>
-<a href=#1082 id=1082 data-nosnippet>1082</a><span class="doccomment">/// The signature scheme of the keys in `stake_table`: that of its first key, as
-<a href=#1083 id=1083 data-nosnippet>1083</a>/// a stake table holds keys of one scheme. A stake table without keys reports
-<a href=#1084 id=1084 data-nosnippet>1084</a>/// BLS rather than fail a signer.
-<a href=#1085 id=1085 data-nosnippet>1085</a></span><span class="kw">pub fn </span>stake_table_scheme&lt;<span class="lifetime">'a</span>, TYPES: NodeType&gt;(
-<a href=#1086 id=1086 data-nosnippet>1086</a>    stake_table: <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>PeerConfig&lt;TYPES&gt;&gt;,
-<a href=#1087 id=1087 data-nosnippet>1087</a>) -&gt; SchemeId {
-<a href=#1088 id=1088 data-nosnippet>1088</a>    <span class="kw">let </span><span class="kw-2">mut </span>schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
-<a href=#1089 id=1089 data-nosnippet>1089</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = schemes.next() <span class="kw">else </span>{
-<a href=#1090 id=1090 data-nosnippet>1090</a>        <span class="kw">return </span>SchemeId::Bls;
-<a href=#1091 id=1091 data-nosnippet>1091</a>    };
-<a href=#1092 id=1092 data-nosnippet>1092</a>    <span class="macro">debug_assert!</span>(
-<a href=#1093 id=1093 data-nosnippet>1093</a>        schemes.all(|scheme| scheme == first),
-<a href=#1094 id=1094 data-nosnippet>1094</a>        <span class="string">"a stake table mixes signature schemes"
-<a href=#1095 id=1095 data-nosnippet>1095</a>    </span>);
-<a href=#1096 id=1096 data-nosnippet>1096</a>    first
-<a href=#1097 id=1097 data-nosnippet>1097</a>}
+<a href=#1029 id=1029 data-nosnippet>1029</a>    <span class="doccomment">/// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
+<a href=#1030 id=1030 data-nosnippet>1030</a>    /// table. See [`MembershipSnapshot::registered_slh_dsa_key`].
+<a href=#1031 id=1031 data-nosnippet>1031</a>    </span><span class="kw">pub fn </span>registered_slh_dsa_key(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;TYPES::SignatureKey&gt; {
+<a href=#1032 id=1032 data-nosnippet>1032</a>        <span class="self">self</span>.snapshot.registered_slh_dsa_key(key)
+<a href=#1033 id=1033 data-nosnippet>1033</a>    }
+<a href=#1034 id=1034 data-nosnippet>1034</a>
+<a href=#1035 id=1035 data-nosnippet>1035</a>    <span class="kw">pub fn </span>has_da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
+<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="self">self</span>.snapshot.has_da_stake(key)
+<a href=#1037 id=1037 data-nosnippet>1037</a>    }
+<a href=#1038 id=1038 data-nosnippet>1038</a>
+<a href=#1039 id=1039 data-nosnippet>1039</a>    <span class="doccomment">/// The leader for `view`, returning a HotShot-internal error type.
+<a href=#1040 id=1040 data-nosnippet>1040</a>    ///
+<a href=#1041 id=1041 data-nosnippet>1041</a>    /// # Errors
+<a href=#1042 id=1042 data-nosnippet>1042</a>    ///
+<a href=#1043 id=1043 data-nosnippet>1043</a>    /// Returns an error if the leader cannot be calculated.
+<a href=#1044 id=1044 data-nosnippet>1044</a>    </span><span class="kw">pub fn </span>leader(<span class="kw-2">&amp;</span><span class="self">self</span>, view: ViewNumber) -&gt; <span class="prelude-ty">Result</span>&lt;TYPES::SignatureKey&gt; {
+<a href=#1045 id=1045 data-nosnippet>1045</a>        <span class="self">self</span>.snapshot.leader(view)
+<a href=#1046 id=1046 data-nosnippet>1046</a>    }
+<a href=#1047 id=1047 data-nosnippet>1047</a>
+<a href=#1048 id=1048 data-nosnippet>1048</a>    <span class="kw">pub fn </span>total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#1049 id=1049 data-nosnippet>1049</a>        <span class="self">self</span>.snapshot.total_nodes()
+<a href=#1050 id=1050 data-nosnippet>1050</a>    }
+<a href=#1051 id=1051 data-nosnippet>1051</a>
+<a href=#1052 id=1052 data-nosnippet>1052</a>    <span class="kw">pub fn </span>da_total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#1053 id=1053 data-nosnippet>1053</a>        <span class="self">self</span>.snapshot.da_total_nodes()
+<a href=#1054 id=1054 data-nosnippet>1054</a>    }
+<a href=#1055 id=1055 data-nosnippet>1055</a>
+<a href=#1056 id=1056 data-nosnippet>1056</a>    <span class="kw">pub fn </span>success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1057 id=1057 data-nosnippet>1057</a>        <span class="self">self</span>.snapshot.success_threshold()
+<a href=#1058 id=1058 data-nosnippet>1058</a>    }
+<a href=#1059 id=1059 data-nosnippet>1059</a>
+<a href=#1060 id=1060 data-nosnippet>1060</a>    <span class="kw">pub fn </span>da_success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1061 id=1061 data-nosnippet>1061</a>        <span class="self">self</span>.snapshot.da_success_threshold()
+<a href=#1062 id=1062 data-nosnippet>1062</a>    }
+<a href=#1063 id=1063 data-nosnippet>1063</a>
+<a href=#1064 id=1064 data-nosnippet>1064</a>    <span class="kw">pub fn </span>failure_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1065 id=1065 data-nosnippet>1065</a>        <span class="self">self</span>.snapshot.failure_threshold()
+<a href=#1066 id=1066 data-nosnippet>1066</a>    }
+<a href=#1067 id=1067 data-nosnippet>1067</a>
+<a href=#1068 id=1068 data-nosnippet>1068</a>    <span class="kw">pub fn </span>upgrade_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1069 id=1069 data-nosnippet>1069</a>        <span class="self">self</span>.snapshot.upgrade_threshold()
+<a href=#1070 id=1070 data-nosnippet>1070</a>    }
+<a href=#1071 id=1071 data-nosnippet>1071</a>
+<a href=#1072 id=1072 data-nosnippet>1072</a>    <span class="kw">pub fn </span>stake_table_hash(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Commitment&lt;SnapshotStakeTableHash&lt;TYPES&gt;&gt;&gt; {
+<a href=#1073 id=1073 data-nosnippet>1073</a>        <span class="self">self</span>.snapshot.stake_table_hash()
+<a href=#1074 id=1074 data-nosnippet>1074</a>    }
+<a href=#1075 id=1075 data-nosnippet>1075</a>
+<a href=#1076 id=1076 data-nosnippet>1076</a>    <span class="doccomment">/// The signature scheme of the keys in this epoch's quorum stake table.
+<a href=#1077 id=1077 data-nosnippet>1077</a>    /// Every consensus message of the epoch is signed with it.
+<a href=#1078 id=1078 data-nosnippet>1078</a>    ///
+<a href=#1079 id=1079 data-nosnippet>1079</a>    /// The DA committee is not read. It can come from another source than the
+<a href=#1080 id=1080 data-nosnippet>1080</a>    /// stake table (in the node, from its config or from genesis), and its keys
+<a href=#1081 id=1081 data-nosnippet>1081</a>    /// may be of another scheme: nothing verifies a DA vote, so a BLS DA
+<a href=#1082 id=1082 data-nosnippet>1082</a>    /// committee can stay beside an SLH-DSA stake table.
+<a href=#1083 id=1083 data-nosnippet>1083</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
+<a href=#1084 id=1084 data-nosnippet>1084</a>        stake_table_scheme(<span class="self">self</span>.stake_table())
+<a href=#1085 id=1085 data-nosnippet>1085</a>    }
+<a href=#1086 id=1086 data-nosnippet>1086</a>}
+<a href=#1087 id=1087 data-nosnippet>1087</a>
+<a href=#1088 id=1088 data-nosnippet>1088</a><span class="doccomment">/// The signature scheme of the keys in `stake_table`: that of its first key, as
+<a href=#1089 id=1089 data-nosnippet>1089</a>/// a stake table holds keys of one scheme. A stake table without keys reports
+<a href=#1090 id=1090 data-nosnippet>1090</a>/// BLS rather than fail a signer.
+<a href=#1091 id=1091 data-nosnippet>1091</a></span><span class="kw">pub fn </span>stake_table_scheme&lt;<span class="lifetime">'a</span>, TYPES: NodeType&gt;(
+<a href=#1092 id=1092 data-nosnippet>1092</a>    stake_table: <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>PeerConfig&lt;TYPES&gt;&gt;,
+<a href=#1093 id=1093 data-nosnippet>1093</a>) -&gt; SchemeId {
+<a href=#1094 id=1094 data-nosnippet>1094</a>    <span class="kw">let </span><span class="kw-2">mut </span>schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
+<a href=#1095 id=1095 data-nosnippet>1095</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = schemes.next() <span class="kw">else </span>{
+<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="kw">return </span>SchemeId::Bls;
+<a href=#1097 id=1097 data-nosnippet>1097</a>    };
+<a href=#1098 id=1098 data-nosnippet>1098</a>    <span class="macro">debug_assert!</span>(
+<a href=#1099 id=1099 data-nosnippet>1099</a>        schemes.all(|scheme| scheme == first),
+<a href=#1100 id=1100 data-nosnippet>1100</a>        <span class="string">"a stake table mixes signature schemes"
+<a href=#1101 id=1101 data-nosnippet>1101</a>    </span>);
+<a href=#1102 id=1102 data-nosnippet>1102</a>    first
+<a href=#1103 id=1103 data-nosnippet>1103</a>}
 </code></pre></div></section></main></body></html>

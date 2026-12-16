@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["run_tally"],"mod":["accumulate"],"struct":["EpochRootTally","SimpleTally","TimeoutTally","VoteCollector","VoteStats"],"trait":["Ballot","Tally"],"type":["EpochRootCerts","Key","UpgradeTally"]};
+window.SIDEBAR_ITEMS = {"fn":["run_tally"],"mod":["accumulate"],"struct":["EpochRootTally","SimpleTally","TimeoutTally","UpgradeTally","VoteCollector","VoteStats"],"trait":["Ballot","Tally"],"type":["EpochRootCerts","Key"]};

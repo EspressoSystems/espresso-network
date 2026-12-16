@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["bls_pair","not_bls"],"type":["BLSKeyPair","BLSPrivKey","BLSPubKey","BLSPublicParam","BLSSignature","BuilderKey","SchnorrPrivKey","SchnorrPubKey","SchnorrSignatureScheme"]};
+window.SIDEBAR_ITEMS = {"fn":["assemble_bls","bls_pair","check_bls","not_bls","sign_bls","verify_bls"],"type":["BLSKeyPair","BLSPrivKey","BLSPubKey","BLSPublicParam","BLSSignature","BuilderKey","SchnorrPrivKey","SchnorrPubKey","SchnorrSignatureScheme"]};

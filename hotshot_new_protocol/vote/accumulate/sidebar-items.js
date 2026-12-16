@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["CheckedAccumulator"],"type":["Cert"]};
+window.SIDEBAR_ITEMS = {"fn":["vote_commitment"],"struct":["CheckedAccumulator"],"type":["Cert"]};
