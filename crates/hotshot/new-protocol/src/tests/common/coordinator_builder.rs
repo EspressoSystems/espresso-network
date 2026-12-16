@@ -7,17 +7,18 @@ use hotshot_example_types::{
     storage_types::TestStorage,
 };
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{
         EpochNumber, Leaf2, QuorumProposal2, QuorumProposalWrapper, ViewChangeEvidence2, ViewNumber,
     },
     epoch_membership::EpochMembershipCoordinator,
     light_client::StateKeyPair,
     message::Proposal as SignedProposal,
-    signature_key::BLSPubKey,
     signer::Signer,
     simple_certificate::UpgradeCertificate2,
     simple_vote::QuorumData2,
     traits::{
+        node_implementation::NodeType,
         signature_key::{SchemeId, SignatureKey},
         storage::Storage as _,
     },
@@ -25,7 +26,10 @@ use hotshot_types::{
 };
 use tokio::sync::mpsc;
 
-use super::utils::{epoch_length, reconstructed_blocks};
+use super::{
+    runner_types::RunnerTypes,
+    utils::{epoch_length, reconstructed_blocks},
+};
 use crate::{
     block::{BlockBuilder, BlockBuilderConfig},
     cert_verifier::CertVerifiers,
@@ -46,8 +50,8 @@ use crate::{
 
 /// A node's upgrade lock and window configuration. Every node needs its own
 /// lock, shared between its network (wire versioning) and its coordinator.
-pub struct UpgradeSetup {
-    pub lock: hotshot_types::message::UpgradeLock<TestTypes>,
+pub struct UpgradeSetup<T: NodeType = TestTypes> {
+    pub lock: hotshot_types::message::UpgradeLock<T>,
     pub config: UpgradeConfig,
 }
 
@@ -60,20 +64,22 @@ impl Default for UpgradeSetup {
     }
 }
 
+/// `node_index` picks the node's state key pair; `private_key` is its
+/// consensus key.
 #[allow(clippy::too_many_arguments)]
-pub async fn build_test_coordinator(
+pub async fn build_test_coordinator<T: RunnerTypes>(
     node_index: u64,
-    network: Cliquenet<TestTypes>,
-    membership: EpochMembershipCoordinator<TestTypes>,
-    storage: TestStorage<TestTypes>,
-    client: CoordinatorClient<TestTypes>,
+    private_key: ConsensusPrivKey,
+    network: Cliquenet<T>,
+    membership: EpochMembershipCoordinator<T>,
+    storage: TestStorage<T>,
+    client: CoordinatorClient<T>,
     epoch_height: u64,
     view_timeout: Duration,
-    upgrade: UpgradeSetup,
+    upgrade: UpgradeSetup<T>,
     withhold_certificates_from: Option<EpochNumber>,
-    external_tx: mpsc::UnboundedSender<OpaqueMessage<BLSPubKey>>,
-) -> Coordinator<TestTypes, TestStorage<TestTypes>> {
-    let (_, private_key) = BLSPubKey::generated_from_seed_indexed([0; 32], node_index);
+    external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
+) -> Coordinator<T, TestStorage<T>> {
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
     let state_private_key = state_key_pair.sign_key_ref().clone();
     let instance = Arc::new(TestInstanceState::default());
@@ -92,7 +98,7 @@ pub async fn build_test_coordinator(
 
     let genesis_state = TestValidatedState::default();
     let genesis_leaf =
-        Leaf2::<TestTypes>::genesis(&genesis_state, &instance, TEST_VERSIONS.test.base).await;
+        Leaf2::<T>::genesis(&genesis_state, &instance, TEST_VERSIONS.test.base).await;
 
     // A node restarting with persistent storage resumes from its persisted
     // decided anchor (mirroring production's `Coordinator::maker`, which
@@ -175,7 +181,7 @@ pub async fn build_test_coordinator(
             state_cert: None,
         };
         let anchor_state = <TestValidatedState as hotshot_types::traits::states::ValidatedState<
-            TestTypes,
+            T,
         >>::from_header(anchor_leaf.block_header());
         state_manager.seed_state(anchor_view, Arc::new(anchor_state), anchor_leaf.clone());
         let reconstructed = reconstructed_blocks(
@@ -231,7 +237,7 @@ pub async fn build_test_coordinator(
         consensus.seed_state_cert(state_cert);
     }
 
-    let genesis_wrapper = QuorumProposalWrapper::<TestTypes> {
+    let genesis_wrapper = QuorumProposalWrapper::<T> {
         proposal: QuorumProposal2 {
             block_header: genesis_leaf.block_header().clone(),
             view_number: ViewNumber::genesis(),
@@ -244,9 +250,9 @@ pub async fn build_test_coordinator(
             state_cert: None,
         },
     };
-    let genesis_signed = SignedProposal::<TestTypes, QuorumProposalWrapper<TestTypes>> {
+    let genesis_signed = SignedProposal::<T, QuorumProposalWrapper<T>> {
         data: genesis_wrapper,
-        signature: BLSPubKey::sign(&private_key, &[], SchemeId::Bls).expect("sign genesis"),
+        signature: T::SignatureKey::sign(&private_key, &[], SchemeId::Bls).expect("sign genesis"),
         _pd: PhantomData,
     };
     storage
@@ -317,7 +323,7 @@ pub async fn build_test_coordinator(
 ///
 /// Uses `QuorumCertificate2::new` with `None` signatures, matching the
 /// pattern used by `Leaf2::genesis` for its justify_qc.
-pub(crate) fn build_genesis_cert1(genesis_leaf: &Leaf2<TestTypes>) -> Certificate1<TestTypes> {
+pub(crate) fn build_genesis_cert1<T: NodeType>(genesis_leaf: &Leaf2<T>) -> Certificate1<T> {
     let data = QuorumData2 {
         leaf_commit: genesis_leaf.commit(),
         epoch: Some(EpochNumber::genesis()),
@@ -336,7 +342,7 @@ pub(crate) fn build_genesis_cert1(genesis_leaf: &Leaf2<TestTypes>) -> Certificat
 /// builds the anchor proposal: with the leaf's own `justify_qc`. For a leaf of
 /// an epoch version, as a new-protocol anchor is, the proposal then commits as
 /// the leaf does.
-pub(crate) fn build_genesis_proposal(genesis_leaf: &Leaf2<TestTypes>) -> Proposal<TestTypes> {
+pub(crate) fn build_genesis_proposal<T: NodeType>(genesis_leaf: &Leaf2<T>) -> Proposal<T> {
     Proposal {
         block_header: genesis_leaf.block_header().clone(),
         view_number: ViewNumber::genesis(),

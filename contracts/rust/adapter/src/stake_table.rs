@@ -225,10 +225,9 @@ pub fn authenticate_bls_sig(
 /// `StakeTableV4` checks only the length of the signature, so this is the only check of the proof
 /// of possession.
 ///
-/// [`StakeTableSolError::SlhDsaUnsupported`] means that this build cannot verify, and
-/// [`StakeTableSolError::SlhDsaInternal`] that the verifier failed before it checked the
-/// signature. Neither says anything about the signature, so a caller must not treat them as a
-/// failed proof.
+/// [`StakeTableSolError::SlhDsaInternal`] means that the verifier failed before it checked the
+/// signature. It says nothing about the signature, so a caller must not treat it as a failed
+/// proof.
 ///
 /// OpenSSL reports a signature that does not verify as an error, so a failure inside its verify
 /// call cannot be told from one and is [`StakeTableSolError::InvalidSlhDsaSignature`] too.
@@ -302,9 +301,6 @@ pub enum StakeTableSolError {
     InvalidSchnorrKey,
     #[error("SLH-DSA signature invalid: {0}")]
     InvalidSlhDsaSignature(#[source] slh_dsa::Error),
-    /// This build cannot verify SLH-DSA. Not a statement about any signature.
-    #[error("SLH-DSA is unsupported in this build")]
-    SlhDsaUnsupported,
     /// The verifier failed before it reached a verdict. Not a statement about any signature.
     #[error("SLH-DSA verification failed to run: {0}")]
     SlhDsaInternal(#[source] slh_dsa::Error),
@@ -318,7 +314,6 @@ impl From<slh_dsa::Error> for StakeTableSolError {
             err @ (slh_dsa::Error::InvalidSignature
             | slh_dsa::Error::PublicKeyLength { .. }
             | slh_dsa::Error::SignatureLength { .. }) => Self::InvalidSlhDsaSignature(err),
-            slh_dsa::Error::Unsupported => Self::SlhDsaUnsupported,
             // An OpenSSL failure, or a variant added later: this node alone would drop a key.
             err => Self::SlhDsaInternal(err),
         }
@@ -703,17 +698,6 @@ mod test {
         assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(&zero_key, address, &zero_proof));
     }
 
-    /// A build that cannot verify must not report a failed proof: a validator would lose its key
-    /// on that node only.
-    #[test]
-    fn test_slh_dsa_unsupported_is_not_an_invalid_signature() {
-        assert!(matches!(
-            StakeTableSolError::from(slh_dsa::Error::Unsupported),
-            StakeTableSolError::SlhDsaUnsupported
-        ));
-        assert_invalid_slh_dsa_sig(Err::<(), _>(slh_dsa::Error::InvalidSignature.into()));
-    }
-
     /// Only an error that the bytes of an event decide is a failed proof. Any other, such as an
     /// OpenSSL failure, would drop a key on this node only.
     #[test]
@@ -729,6 +713,7 @@ mod test {
             actual: 0,
         };
         assert_invalid_slh_dsa_sig(Err::<(), _>(length.into()));
+        assert_invalid_slh_dsa_sig(Err::<(), _>(slh_dsa::Error::InvalidSignature.into()));
     }
 
     #[test]
