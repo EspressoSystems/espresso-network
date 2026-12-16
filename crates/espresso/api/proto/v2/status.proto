@@ -34,6 +34,8 @@ message NodeKeysResponse {
   // Ethereum account associated with this node, 0x-prefixed hex
   optional string eth_account = 1;
 
+  // Always the node's BLS key. In an epoch that signs with SLH-DSA, the stake table names the node
+  // by slh_dsa_key instead
   BLSPublicKey consensus_key = 2;
 
   SchnorrPublicKey state_ver_key = 3;
@@ -43,6 +45,10 @@ message NodeKeysResponse {
 
   // Cliquenet address peers dial, host:port: the configured advertise address, unset when none is configured
   optional string p2p_addr = 5;
+
+  // The node's SLH-DSA key, which names it in epochs that sign with SLH-DSA. Absent when the node
+  // has loaded no SLH-DSA secret
+  optional SlhDsaPublicKey slh_dsa_key = 6;
 }
 
 service StatusService {
