@@ -19,7 +19,7 @@ def report(tmp_path: Path, monkeypatch, current: netbench.BenchResult) -> int:
     baseline = tmp_path / "baseline.json"
     netbench.write_json(baseline, {"runs": [make_result()] * 3})
     monkeypatch.setattr(netbench, "analyze", lambda *_: current)
-    return bench.write_report(tmp_path, netbench.load_baseline(baseline))
+    return bench.write_report(tmp_path, netbench.load_baseline(baseline), bench.MAIN)
 
 
 def test_a_regression_exits_zero_and_is_marked_worse(tmp_path, monkeypatch):
@@ -90,7 +90,7 @@ def stubbed_run(tmp_path, monkeypatch) -> list:
     torn_down: list = []
     calib = {"sha256_1t_mb_s": 1.0, "sha256_mt_mb_s": 1.0, "fsync_per_s": 1.0}
 
-    def wait_ready(*_):
+    def wait_ready(*_, **__):
         raise ValueError("bad height")
 
     monkeypatch.setattr(bench, "preflight_problems", lambda *_: [])
@@ -116,6 +116,57 @@ def test_unexpected_error_tears_down_and_writes_failure_summary(tmp_path, stubbe
     assert len(stubbed_run) == 1
     assert netbench.read_json(out / "run.json")["error"] == "ValueError: bad height"
     assert "**invalid**: ValueError: bad height" in (out / "summary.md").read_text()
+
+
+def test_an_a2_run_writes_the_genesis_of_its_nodes(tmp_path, stubbed_run):
+    out = tmp_path / "out"
+    args = bench.parse_args(
+        ["run", "--a2", "--bin-dir", "/nonexistent", "--out", str(out)]
+    )
+    assert bench.cmd_run(args) == 1
+    genesis = (out / "genesis.toml").read_text()
+    assert genesis.startswith(bench.GENESIS_FILE.read_text().rstrip())
+    assert genesis.count("[[stake_table.genesis]]") == 3
+    assert [f"127.0.0.1:1100{i}" in genesis for i in range(4)] == [True] * 3 + [False]
+    assert netbench.read_json(out / "run.json")["network"] == "a2"
+    assert (out / "summary.md").read_text().startswith("## Network benchmark, a2\n")
+
+
+def test_a_main_run_writes_no_genesis(tmp_path, stubbed_run):
+    out = tmp_path / "out"
+    args = bench.parse_args(["run", "--bin-dir", "/nonexistent", "--out", str(out)])
+    assert bench.cmd_run(args) == 1
+    assert not (out / "genesis.toml").exists()
+    assert netbench.read_json(out / "run.json")["network"] == "main"
+    assert (out / "summary.md").read_text().startswith("## Network benchmark\n")
+
+
+@pytest.mark.parametrize(
+    ("run", "api", "title"),
+    [
+        ({}, "v1", "## Network benchmark\n"),
+        ({"network": "main"}, "v1", "## Network benchmark\n"),
+        ({"network": "a2"}, "a2", "## Network benchmark, a2\n"),
+    ],
+)
+def test_render_analyzes_the_network_the_run_recorded(
+    tmp_path, monkeypatch, run, api, title
+):
+    netbench.write_json(tmp_path / "run.json", run)
+    netbench.write_json(
+        tmp_path / "config.json", dataclasses.asdict(netbench.BenchConfig())
+    )
+    topologies: list = []
+    monkeypatch.setattr(
+        netbench,
+        "analyze",
+        lambda _out, _cfg, topo: topologies.append(topo) or make_result(),
+    )
+    assert bench.cmd_render(bench.parse_args(["render", str(tmp_path)])) == 0
+    assert [netbench.topology_api(topo).submit for topo in topologies] == [
+        netbench.APIS[api].submit
+    ]
+    assert (tmp_path / "summary.md").read_text().startswith(title)
 
 
 class StuckProc:

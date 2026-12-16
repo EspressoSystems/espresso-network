@@ -3,12 +3,14 @@
 # requires-python = ">=3.14"
 # dependencies = []
 # ///
-r"""End-to-end throughput benchmark of a 3-node espresso-node network, for regression tracking.
+r"""End-to-end throughput benchmark of a 3-node network, for regression tracking.
 
 `run` starts scripts/network-bench/process-compose.yaml (3 equal-stake validators, so every
 certificate needs all 3; node0 on Postgres with the query service, node1 and node2 on SQLite),
 drives it with a paced load generator, samples node metrics and host CPU, tears the network
-down, and writes `result.json` plus a markdown `summary.md` into the output directory.
+down, and writes `result.json` plus a markdown `summary.md` into the output directory. With
+`--a2` it starts process-compose-a2.yaml instead, the same 3 nodes as a2 validator-nodes, and
+loads them through the a2 API.
 
 Load is a staircase: after a warmup, `tx_size` transactions go out evenly spaced at each rate
 of `steps` for `step_s`, round-robin over the first `submit_nodes` nodes, independent of
@@ -36,6 +38,7 @@ Exit codes:
 
 Examples:
     scripts/network-bench/bench run --bin-dir target/release --out bench-out
+    scripts/network-bench/bench run --a2 --bin-dir target/release --out bench-out
     scripts/network-bench/bench render bench-out --baseline main-network-bench.json
     scripts/network-bench/bench compare bench-out/result.json --baseline other/result.json
     scripts/network-bench/bench sysinfo --out bench-out
@@ -70,8 +73,9 @@ import nullserver
 log = logging.getLogger("network-bench")
 BENCH_DIR = Path(__file__).resolve().parent
 REPO = BENCH_DIR.parents[1]
-COMPOSE_FILE = BENCH_DIR / "process-compose.yaml"
 GENESIS_FILE = BENCH_DIR / "genesis.toml"
+# The demo chain's genesis nodes, whose keys .env holds, at their .env cliquenet ports.
+A2_GENESIS_NODES = REPO / "data" / "genesis" / "demo-a2.toml"
 ENV_FILE = REPO / ".env"
 
 LOCAL_TOPOLOGY: nb.Topology = {
@@ -87,33 +91,30 @@ LOCAL_TOPOLOGY: nb.Topology = {
     },
     "query_node": "node0",
 }
-# From .env: API, tonic, cliquenet, anvil, postgres, orchestrator and relay.
-PORTS = (
-    24000,
-    24001,
-    24002,
-    24200,
-    24201,
-    24202,
-    11000,
-    11001,
-    11002,
-    8545,
-    5432,
-    30001,
-    30011,
-)
-# Exact /proc/<pid>/comm names (truncated to 15 chars) of the processes the network runs.
+A2_TOPOLOGY: nb.Topology = {
+    **LOCAL_TOPOLOGY,
+    "roles": {
+        "node0": "validator, query, postgres, a2",
+        "node1": "validator, query, sqlite, a2",
+        "node2": "validator, query, sqlite, a2",
+    },
+    "api": "a2",
+    "metrics": {f"node{i}": f"http://localhost:2440{i}/metrics" for i in range(3)},
+}
+# Exact /proc/<pid>/comm names (truncated to 15 chars) of the processes either network runs.
 PROCESS_NAMES = (
     "process-compose",
     "espresso-node",
     "espresso-node-s",
+    "validator-node",
     "orchestrator",
     "state-relay-ser",
     "deploy",
     "anvil",
     "postgres",
 )
+# The variable a node process finds its API port in, which names it in the topology.
+NODE_PORT_VARS = (b"ESPRESSO_NODE_API_PORT=", b"ESPRESSO_VALIDATOR_NODE_API_PORT=")
 # comm prefix -> label for the per-process CPU sampler; nodes are labelled by API port.
 PROCESS_LABELS = {
     "postgres": "postgres",
@@ -133,6 +134,72 @@ TOOL_VERSIONS = (
     ["postgres", "--version"],
     ["openssl", "version"],
 )
+
+
+@dataclass(frozen=True)
+class Kind:
+    """What a network runs: main's espresso-node, or a2's validator-node."""
+
+    name: str
+    # The heading of its summary.
+    title: str
+    compose_file: Path
+    topology: nb.Topology
+    # Every port the network listens on.
+    ports: tuple[int, ...]
+    # The binaries of the bin dir it runs.
+    binaries: tuple[str, ...]
+
+
+# Ports from .env and, for a2, the consensus API and metrics ports of process-compose-a2.yaml.
+MAIN = Kind(
+    name="main",
+    title="Network benchmark",
+    compose_file=BENCH_DIR / "process-compose.yaml",
+    topology=LOCAL_TOPOLOGY,
+    # API, tonic, cliquenet, anvil, postgres, orchestrator and relay.
+    ports=(
+        24000,
+        24001,
+        24002,
+        24200,
+        24201,
+        24202,
+        11000,
+        11001,
+        11002,
+        8545,
+        5432,
+        30001,
+        30011,
+    ),
+    binaries=("espresso-node", "orchestrator", "state-relay-server", "deploy"),
+)
+A2 = Kind(
+    name="a2",
+    title="Network benchmark, a2",
+    compose_file=BENCH_DIR / "process-compose-a2.yaml",
+    topology=A2_TOPOLOGY,
+    # API, consensus API, metrics, cliquenet, anvil and postgres.
+    ports=(
+        24000,
+        24001,
+        24002,
+        24300,
+        24301,
+        24302,
+        24400,
+        24401,
+        24402,
+        11000,
+        11001,
+        11002,
+        8545,
+        5432,
+    ),
+    binaries=("validator-node", "deploy"),
+)
+KINDS = {kind.name: kind for kind in (MAIN, A2)}
 
 
 @dataclass
@@ -161,6 +228,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     run = sub.add_parser("run", help="start the network, load it, measure, tear down")
     run.add_argument("--bin-dir", type=Path, required=True, help="release binaries")
+    run.add_argument(
+        "--a2", action="store_true", help="run the nodes as a2 validator-nodes"
+    )
     run.add_argument("--out", type=Path, default=Path("bench-out"))
     run.add_argument(
         "--storage-root",
@@ -232,8 +302,9 @@ def config_from_args(args: argparse.Namespace) -> nb.BenchConfig:
 
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = config_from_args(args)
+    kind = A2 if args.a2 else MAIN
     baseline = nb.load_baseline(args.baseline) if args.baseline else None
-    problems = preflight_problems(PORTS, PROCESS_NAMES)
+    problems = preflight_problems(kind.ports, PROCESS_NAMES)
     if problems:
         for problem in problems:
             log.error("preflight: %s", problem)
@@ -245,21 +316,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     (out / "logs").mkdir(parents=True, exist_ok=True)
     started = time.time()
+    genesis = GENESIS_FILE.read_bytes()
+    if kind is A2:
+        # a2 nodes find each other in the genesis file, main's through the orchestrator.
+        nodes = A2_GENESIS_NODES.read_text().split("[[stake_table.genesis]]")[1:]
+        genesis = genesis.rstrip() + b"\n"
+        for node in nodes[: len(kind.topology["nodes"])]:
+            genesis += f"\n[[stake_table.genesis]]{node.rstrip()}\n".encode()
+        (out / "genesis.toml").write_bytes(genesis)
     # Read before the run: the checkout or its files may change while it runs.
     run_info = {
         "meta": environment_meta(args.pr),
+        "network": kind.name,
         # A later re-render may see other genesis or compose files.
         "config_hash": nb.config_hash(
             cfg,
-            [
-                GENESIS_FILE.read_bytes(),
-                COMPOSE_FILE.read_bytes(),
-                ENV_FILE.read_bytes(),
-            ],
+            [genesis, kind.compose_file.read_bytes(), ENV_FILE.read_bytes()],
         ),
     }
     nb.write_json(out / "config.json", dataclasses.asdict(cfg))
-    runner, raw = collect_sysinfo(args.bin_dir)
+    runner, raw = collect_sysinfo(args.bin_dir, kind.binaries)
     nb.write_json(out / "sysinfo.json", {"runner": runner, "raw": raw})
     # SIGTERM (a cancelled CI job) unwinds like Ctrl-C, so storage and the network are cleaned up.
     previous = signal.signal(signal.SIGTERM, raise_interrupt)
@@ -268,7 +344,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             calib_before = calibrate(storage)
             log.info("calibration before: %s", calib_before)
-            run = drive_network(cfg, args, out, storage)
+            run = drive_network(cfg, kind, args, out, storage)
             calib_after = calibrate(storage)
             log.info("calibration after: %s", calib_after)
         finally:
@@ -281,16 +357,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         out / "calibration.json", {"before": calib_before, "after": calib_after}
     )
     if run["error"]:
-        summary = render_failure(run["error"], runner)
+        summary = render_failure(kind.title, run["error"], runner)
         (out / "summary.md").write_text(summary)
         print(summary)
         return 1
-    return write_report(out, baseline)
+    return write_report(out, baseline, kind)
 
 
-def render_failure(error: str, runner: nb.RunnerInfo) -> str:
+def render_failure(title: str, error: str, runner: nb.RunnerInfo) -> str:
     return (
-        f"## Network benchmark\n\n**invalid**: {error}\n\nRunner: {runner['cpu_model']}, "
+        f"## {title}\n\n**invalid**: {error}\n\nRunner: {runner['cpu_model']}, "
         f"{runner['nproc']} CPUs. Logs are in the artifact.\n"
     )
 
@@ -307,7 +383,10 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 
 def cmd_render(args: argparse.Namespace) -> int:
     baseline = nb.load_baseline(args.baseline) if args.baseline else None
-    return write_report(args.dir.resolve(), baseline)
+    out = args.dir.resolve()
+    # Runs from before `--a2` record no network.
+    kind = KINDS[nb.read_json(out / "run.json").get("network", MAIN.name)]
+    return write_report(out, baseline, kind)
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
@@ -328,7 +407,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def cmd_sysinfo(args: argparse.Namespace) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
-    runner, raw = collect_sysinfo(None)
+    runner, raw = collect_sysinfo(None, ())
     with tempfile.TemporaryDirectory(dir=args.out) as scratch:
         calib = calibrate(Path(scratch))
     nb.write_json(
@@ -338,12 +417,12 @@ def cmd_sysinfo(args: argparse.Namespace) -> int:
     return 0
 
 
-def write_report(out: Path, baseline: nb.Baseline | None) -> int:
+def write_report(out: Path, baseline: nb.Baseline | None, kind: Kind) -> int:
     cfg = nb.load_config(nb.read_json(out / "config.json"))
-    result = nb.analyze(out, cfg, LOCAL_TOPOLOGY)
+    result = nb.analyze(out, cfg, kind.topology)
     nb.write_json(out / "result.json", result)
     comparison = nb.compare(result, baseline) if baseline else None
-    summary = nb.render(result, comparison)
+    summary = nb.render(result, comparison, title=kind.title)
     (out / "summary.md").write_text(summary)
     print(summary)
     log.info(
@@ -356,7 +435,7 @@ def write_report(out: Path, baseline: nb.Baseline | None) -> int:
 
 
 def drive_network(
-    cfg: nb.BenchConfig, args: argparse.Namespace, out: Path, storage: Path
+    cfg: nb.BenchConfig, kind: Kind, args: argparse.Namespace, out: Path, storage: Path
 ) -> dict[str, Any]:
     """Everything between the two calibrations. Returns run.json; never leaves processes."""
     run: dict[str, Any] = {"error": None, "ready_s": None, "teardown": []}
@@ -366,7 +445,7 @@ def drive_network(
         threading.Thread(
             target=nb.sample_metrics,
             args=(
-                nb.metrics_urls(LOCAL_TOPOLOGY),
+                nb.metrics_urls(kind.topology),
                 out / "metrics.jsonl",
                 stop,
             ),
@@ -375,7 +454,7 @@ def drive_network(
     ]
     pool = nb.HttpPool()
     try:
-        net = start_network(cfg, out, storage, args.bin_dir)
+        net = start_network(kind, out, storage, args.bin_dir)
         for sampler in samplers:
             sampler.start()
 
@@ -384,14 +463,15 @@ def drive_network(
 
         run["ready_s"] = nb.wait_ready(
             pool,
-            LOCAL_TOPOLOGY["nodes"],
+            kind.topology["nodes"],
             nb.MIN_READY_HEIGHT,
             args.ready_timeout,
             alive,
+            api=nb.topology_api(kind.topology),
         )
         log.info("network ready after %.0f s", run["ready_s"])
         run["t0"], run["t1"] = nb.drive_load(
-            cfg, LOCAL_TOPOLOGY, out, alive, scan_processes=nb.SCAN_PROCESSES
+            cfg, kind.topology, out, alive, scan_processes=nb.SCAN_PROCESSES
         )
     except nb.NetworkError as err:
         run["error"] = str(err)
@@ -482,9 +562,7 @@ def remove_storage(storage: Path) -> None:
         shutil.rmtree(storage)
 
 
-def start_network(
-    cfg: nb.BenchConfig, out: Path, storage: Path, bin_dir: Path
-) -> Network:
+def start_network(kind: Kind, out: Path, storage: Path, bin_dir: Path) -> Network:
     env = os.environ | {
         "PATH": f"{bin_dir.resolve()}:{os.environ['PATH']}",
         "BENCH_OUT": str(out),
@@ -494,7 +572,7 @@ def start_network(
         "process-compose",
         "--no-server",
         "-f",
-        str(COMPOSE_FILE),
+        str(kind.compose_file),
         "-L",
         str(out / "logs" / "process-compose.log"),
         "up",
@@ -628,13 +706,13 @@ def process_label(pid: int, comm: str, uid: int, me: int, storage: Path) -> str 
         return "bench"
     if proc_uid(pid) != uid or not in_run(pid, storage):
         return None
-    if comm.startswith("espresso-node"):
+    if comm.startswith("espresso-node") or comm == "validator-node":
         try:
             environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             return None
         for var in environ:
-            if var.startswith(b"ESPRESSO_NODE_API_PORT="):
+            if var.startswith(NODE_PORT_VARS):
                 port = var.split(b"=", 1)[1].decode()
                 return next(
                     (
@@ -648,7 +726,9 @@ def process_label(pid: int, comm: str, uid: int, me: int, storage: Path) -> str 
     return PROCESS_LABELS.get(comm)
 
 
-def collect_sysinfo(bin_dir: Path | None) -> tuple[nb.RunnerInfo, dict[str, Any]]:
+def collect_sysinfo(
+    bin_dir: Path | None, binaries: tuple[str, ...]
+) -> tuple[nb.RunnerInfo, dict[str, Any]]:
     cpuinfo = Path("/proc/cpuinfo").read_text()
     models = re.findall(r"^model name\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
     flags = re.search(r"^flags\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
@@ -678,7 +758,7 @@ def collect_sysinfo(bin_dir: Path | None) -> tuple[nb.RunnerInfo, dict[str, Any]
             if k.startswith(("RUNNER_", "GITHUB_", "Image"))
             and k not in ("GITHUB_TOKEN", "RUNNER_TOKEN")
         },
-        "binaries": binary_info(bin_dir) if bin_dir else {},
+        "binaries": binary_info(bin_dir, binaries) if bin_dir else {},
         "tools": {
             cmd[0]: command_output(cmd).strip()
             for cmd in TOOL_VERSIONS
@@ -699,13 +779,7 @@ def command_output(cmd: list[str]) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
 
 
-def binary_info(bin_dir: Path) -> dict[str, dict[str, Any]]:
-    names = (
-        "espresso-node",
-        "orchestrator",
-        "state-relay-server",
-        "deploy",
-    )
+def binary_info(bin_dir: Path, names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
     out = {}
     for name in names:
         path = bin_dir / name

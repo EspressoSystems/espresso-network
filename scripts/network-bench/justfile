@@ -15,6 +15,10 @@ default:
 build:
     cd {{quote(repo_root)}} && cargo build --locked --release -p espresso-node --bin espresso-node --bin orchestrator --bin state-relay-server -p espresso-deploy --bin deploy
 
+# Release binaries the a2 benchmark network (`run --a2`) runs.
+build-a2:
+    cd {{quote(repo_root)}} && cargo build --locked --release -p validator-node -p espresso-deploy --bin deploy
+
 # AWS harness: plan|up|run|down|status|list|collect|render|destroy|prune|publish; `just bench aws --help`, README.md.
 [script("../with-tools", "aws", "uv", "tofu", "aws")]
 aws *args:
@@ -49,7 +53,7 @@ sysinfo:
 clean:
     #!/usr/bin/env bash
     set -euo pipefail
-    if pgrep -u "$(id -u)" -f 'network-bench/process-compose.yaml|network-bench/bench run' > /dev/null; then
+    if pgrep -u "$(id -u)" -f 'network-bench/process-compose(-a2)?\.yaml|network-bench/bench run' > /dev/null; then
         echo "a benchmark network is running; stop it first" >&2
         exit 1
     fi

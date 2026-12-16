@@ -1,10 +1,11 @@
 name: Network benchmark
-run-name: Network benchmark ${{ inputs.pr && format('PR {0} ', inputs.pr) || '' }}${{ inputs.sha }}
+run-name: Network benchmark ${{ inputs.a2 && 'a2 ' || '' }}${{ inputs.pr && format('PR {0} ', inputs.pr) || '' }}${{ inputs.sha }}
 
-# Throughput and latency of a 3-node network (scripts/network-bench). Report only: the job fails
-# on an invalid run, never on a performance delta. Called by build.yml on every push to main and
-# on pull requests that change the benchmark; dispatched by network-bench-command.yml for
-# `/benchmark` on other pull requests.
+# Throughput and latency of a 3-node network (scripts/network-bench), of main's nodes or, with
+# `a2`, of a2 validator-nodes. Report only: the job fails on an invalid run, never on a
+# performance delta. Called by build.yml on every push to main and on pull requests that change
+# the benchmark, or for `a2` the a2 crates; dispatched by network-bench-command.yml for
+# `/benchmark` on other pull requests. The two networks keep separate baselines and comments.
 on:
   workflow_call:
     inputs:
@@ -21,6 +22,11 @@ on:
         type: string
         required: false
         default: ""
+      a2:
+        description: Run the nodes as a2 validator-nodes
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
     inputs:
       build_run_id:
@@ -36,6 +42,11 @@ on:
         type: string
         required: false
         default: ""
+      a2:
+        description: Run the nodes as a2 validator-nodes
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   actions: read
@@ -43,15 +54,17 @@ permissions:
 
 jobs:
   bench:
-    name: Network benchmark
+    name: Network benchmark${{ inputs.a2 && ', a2' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # A new `/benchmark` replaces the running one of the same pull request; main runs never share
-    # a group.
+    # a group, and the two networks never do.
     concurrency:
-      group: network-bench-pr-${{ inputs.pr || github.run_id }}
+      group: network-bench-${{ inputs.a2 && 'a2-' || '' }}pr-${{ inputs.pr || github.run_id }}
       cancel-in-progress: true
     env:
+      A2: ${{ inputs.a2 }}
+      ARTIFACT: network-bench${{ inputs.a2 && '-a2' || '' }}
       BENCH_BIN_DIR: ${{ github.workspace }}/bench-bin
       BUILD_RUN_ID: ${{ inputs.build_run_id }}
       PR: ${{ inputs.pr }}
@@ -86,6 +99,7 @@ jobs:
       # A token only for another run: without one the action reads the current run, which is
       # the build run itself when called from build.yml.
       - name: Download espresso-node
+        if: ${{ !inputs.a2 }}
         uses: actions/download-artifact@v8
         with:
           name: amd-espresso-node
@@ -111,7 +125,7 @@ jobs:
         run: |
           python3 scripts/nextest-ci stats-fetch \
             --workflow build.yml \
-            --artifact-name network-bench-baseline \
+            --artifact-name "$ARTIFACT-baseline" \
             --max-runs 30 \
             --out main-network-bench.json
 
@@ -124,6 +138,9 @@ jobs:
           fi
           if [[ -n "$PR" ]]; then
             args+=(--pr "$PR")
+          fi
+          if [[ "$A2" == true ]]; then
+            args+=(--a2)
           fi
           just bench::run "${args[@]}"
 
@@ -141,7 +158,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: network-bench-${{ github.run_id }}
+          name: ${{ env.ARTIFACT }}-${{ github.run_id }}
           path: bench-out
           retention-days: 90
           overwrite: true
@@ -154,7 +171,7 @@ jobs:
           hashFiles('bench-out/result.json') != ''
         uses: actions/upload-artifact@v7
         with:
-          name: network-bench-baseline
+          name: ${{ env.ARTIFACT }}-baseline
           path: bench-out/result.json
           retention-days: 90
           overwrite: true
@@ -170,10 +187,12 @@ jobs:
     permissions:
       actions: read
       pull-requests: write
+    env:
+      ARTIFACT: network-bench${{ inputs.a2 && '-a2' || '' }}
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: network-bench-${{ github.run_id }}
+          name: ${{ env.ARTIFACT }}-${{ github.run_id }}
           path: bench-out
 
       - name: Add the run link
@@ -193,5 +212,5 @@ jobs:
       - uses: marocchino/sticky-pull-request-comment@v3
         with:
           number: ${{ inputs.pr }}
-          header: network-bench
+          header: ${{ env.ARTIFACT }}
           path: comment.md
