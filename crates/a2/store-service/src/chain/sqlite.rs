@@ -317,6 +317,19 @@ impl Backend for Sqlite {
         Ok(Some((item.into(), found)))
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
+        let items: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT item FROM chain_items
+              WHERE height >= max($1, (SELECT height FROM chain_floor)) AND height < $2
+              ORDER BY height",
+        )
+        .bind(clamped(*heights.start))
+        .bind(clamped(*heights.end))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(items.into_iter().map(Bytes::from).collect())
+    }
+
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         let (sql, value): (_, [u8; 32]) = match *lookup {
             Lookup::BlockHash(commit) => (

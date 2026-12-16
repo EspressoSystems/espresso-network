@@ -34,8 +34,8 @@ use hotshot_types::{
 };
 use serde::de::DeserializeOwned;
 use store_api::{
-    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
-    PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
+    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
+    PayloadIndex, PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
@@ -137,6 +137,21 @@ impl ChainStore {
             Some((item, _)) => Ok(Some(decode(&item)?)),
             None => Ok(None),
         }
+    }
+
+    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    ///
+    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
+    /// `heights` are read.
+    pub async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = heights
+            .end
+            .min(BlockNumber::new(heights.start.saturating_add(ITEMS_LIMIT)));
+        let items = self.backend.items(heights.start..end).await?;
+        items.iter().map(|item| decode(item)).collect()
     }
 
     /// The VID common data of `height`.

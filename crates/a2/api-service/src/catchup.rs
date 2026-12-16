@@ -29,7 +29,7 @@ use hotshot_types::{
     utils::root_block_in_epoch,
 };
 use jf_merkle_tree_compat::MerkleTreeScheme;
-use store_api::{Lookup, RewardBalances, StateRow, Store};
+use store_api::{ITEMS_LIMIT, Lookup, RewardBalances, StateRow, Store};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -145,19 +145,38 @@ impl Catchup {
             return Ok((vec![first], cert2));
         }
         let last = self.leaf(*decided).await?;
+        let mut leaf_size = encoded_size(&first)?;
         let mut room = max_bytes
-            .saturating_sub(encoded_size(&first)?)
+            .saturating_sub(leaf_size)
             .saturating_sub(encoded_size(&last)?);
         let mut leaves = vec![first];
-        for h in height + 1..*decided {
-            let Some(item) = self.store.item(BlockNumber::new(h)).await? else {
+        let mut next = height + 1;
+        'read: while next < *decided {
+            // At most what `room` holds at the size of the last leaf, and one more, so a read of
+            // large leaves stays close to what can still be sent.
+            let fits = u64::try_from(room / leaf_size.max(1)).unwrap_or(u64::MAX);
+            let end = next
+                .saturating_add(ITEMS_LIMIT.min(fits.saturating_add(1)))
+                .min(*decided);
+            let items = self
+                .store
+                .items(BlockNumber::new(next)..BlockNumber::new(end))
+                .await?;
+            for item in items {
+                if *item.height() != next {
+                    break 'read;
+                }
+                leaf_size = encoded_size(&item.proposal)?;
+                let Some(left) = room.checked_sub(leaf_size) else {
+                    break 'read;
+                };
+                room = left;
+                leaves.push(item.proposal);
+                next += 1;
+            }
+            if next < end {
                 break;
-            };
-            let Some(left) = room.checked_sub(encoded_size(&item.proposal)?) else {
-                break;
-            };
-            room = left;
-            leaves.push(item.proposal);
+            }
         }
         leaves.push(last);
         Ok((leaves, cert2))

@@ -144,6 +144,16 @@ impl Backend for Mem {
         }))
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
+        Ok(self.read_state(|state| {
+            state
+                .rows
+                .range(heights)
+                .map(|(_, row)| row.item.clone())
+                .collect()
+        }))
+    }
+
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         Ok(self.read_state(|state| {
             let mut rows = state.rows.iter();

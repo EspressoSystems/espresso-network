@@ -59,6 +59,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
         parts: &[Part],
     ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>>;
 
+    /// The encoded items of the heights in `heights` that have one, in height order.
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>>;
+
     /// The height that `lookup` finds.
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>>;
 

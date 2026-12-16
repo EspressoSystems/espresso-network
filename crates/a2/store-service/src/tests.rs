@@ -27,9 +27,9 @@ use hotshot_types::{
 use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
-    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
-    PayloadInfo, PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow, Store,
-    StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
+    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
+    PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow,
+    Store, StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
@@ -170,6 +170,40 @@ async fn a_block_reads_back_as_written() {
             store.totals(height..=height, None).await.unwrap().totals,
             total
         );
+    }
+}
+
+/// The client reads the items of a range as the store does: those it has, in height order, of at
+/// most `ITEMS_LIMIT` heights from the start of the range.
+#[tokio::test]
+async fn items_of_a_range_read_back_through_the_client() {
+    let (local, remote, _) = serve(memory_store(None)).await;
+    for height in (0..ITEMS_LIMIT + 5).filter(|height| *height != 3) {
+        let mut item = genesis().await;
+        *item.proposal.block_header_mut().height_mut() = height;
+        remote.save_block(&item, &Parts::default()).await.unwrap();
+    }
+    for store in [&local as &dyn Store, &remote] {
+        let heights = |start: u64, end: u64| async move {
+            let items = store
+                .items(BlockNumber::new(start)..BlockNumber::new(end))
+                .await
+                .unwrap();
+            items
+                .iter()
+                .map(|item| item.proposal.height())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(heights(1, 6).await, [1, 2, 4, 5]);
+        assert_eq!(
+            heights(0, 1000).await,
+            (0..ITEMS_LIMIT)
+                .filter(|height| *height != 3)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(heights(ITEMS_LIMIT + 5, 1000).await, Vec::<u64>::new());
+        assert_eq!(heights(4, 2).await, Vec::<u64>::new(), "an empty range");
+        assert_eq!(heights(u64::MAX - 1, u64::MAX).await, Vec::<u64>::new());
     }
 }
 

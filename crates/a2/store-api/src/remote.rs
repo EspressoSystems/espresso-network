@@ -38,7 +38,7 @@ use crate::{
     Totals, TransactionPlace,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
-        MAX_MESSAGE_SIZE, chunks, decode_json, decode_maybe, encode, encode_json, limit_to,
+        MAX_MESSAGE_SIZE, chunks, decode, decode_json, decode_maybe, encode, encode_json, limit_to,
         part_from, part_to, parts_to, place_from, range_from, range_to,
     },
 };
@@ -110,6 +110,19 @@ impl Store for RemoteStore {
         let request = proto::GetItemRequest { height: *height };
         let response = self.client().get_item(request).await?.into_inner();
         decode_maybe(response.item).context("decoding an item")
+    }
+
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        let request = proto::GetItemsRequest {
+            start: *heights.start,
+            end: *heights.end,
+        };
+        let response = self.client().get_items(request).await?.into_inner();
+        response
+            .items
+            .iter()
+            .map(|item| decode(item).context("decoding an item"))
+            .collect()
     }
 
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {

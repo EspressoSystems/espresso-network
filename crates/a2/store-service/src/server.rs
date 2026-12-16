@@ -69,6 +69,22 @@ impl proto::store_server::Store for Service {
         }))
     }
 
+    async fn get_items(
+        &self,
+        request: Request<proto::GetItemsRequest>,
+    ) -> Answer<proto::GetItemsResponse> {
+        let request = request.into_inner();
+        let heights = BlockNumber::new(request.start)..BlockNumber::new(request.end);
+        let items = self.store.items(heights).await.map_err(internal)?;
+        Ok(Response::new(proto::GetItemsResponse {
+            items: items
+                .iter()
+                .map(encode)
+                .collect::<Result<_, _>>()
+                .map_err(internal)?,
+        }))
+    }
+
     async fn get_vid_common(
         &self,
         request: Request<proto::GetVidCommonRequest>,

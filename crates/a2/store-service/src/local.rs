@@ -129,6 +129,10 @@ impl Store for LocalStore {
         self.chain.item(height).await
     }
 
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
+        self.chain.items(heights).await
+    }
+
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
         self.chain.vid_common(height).await
     }

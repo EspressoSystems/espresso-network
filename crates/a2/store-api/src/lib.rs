@@ -55,6 +55,9 @@ pub use crate::{
 /// The most transaction places one [`Store::transaction_places`] answer holds.
 pub const TRANSACTION_PLACES_LIMIT: usize = 10_000;
 
+/// The most heights one [`Store::items`] call reads.
+pub const ITEMS_LIMIT: u64 = 32;
+
 mod chain;
 pub mod encoding;
 mod remote;
@@ -85,6 +88,12 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
 
     /// The item of `height`, whose proposal has no payload.
     async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>>;
+
+    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    ///
+    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
+    /// `heights` are read; the rest of a longer range is not.
+    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>>;
 
     /// The VID common data of `height`.
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>>;

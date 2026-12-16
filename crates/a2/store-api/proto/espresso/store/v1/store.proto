@@ -21,6 +21,10 @@ service Store {
   // The item of a height, whose proposal has no payload.
   rpc GetItem(GetItemRequest) returns (GetItemResponse);
 
+  // The items of a range of heights, in height order, leaving out heights without one. At most
+  // the first 32 heights of the range are read.
+  rpc GetItems(GetItemsRequest) returns (GetItemsResponse);
+
   // The VID common data of a height.
   rpc GetVidCommon(GetVidCommonRequest) returns (GetVidCommonResponse);
 
@@ -205,6 +209,18 @@ message GetItemRequest {
 
 message GetItemResponse {
   optional bytes item = 1;
+}
+
+message GetItemsRequest {
+  // The first height of the range.
+  uint64 start = 1;
+
+  // The height after the range.
+  uint64 end = 2;
+}
+
+message GetItemsResponse {
+  repeated bytes items = 1;
 }
 
 message GetVidCommonRequest {

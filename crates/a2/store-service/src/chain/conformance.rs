@@ -34,6 +34,7 @@ where
     parts_wait_for_their_item(&fresh().await).await;
     an_empty_part_is_present(&fresh().await).await;
     a_key_finds_its_height(&fresh().await).await;
+    items_of_a_range_come_in_height_order(&fresh().await).await;
     a_certificate_finds_the_earliest_decided_height(&fresh().await).await;
     missing_heights_come_as_ranges(&fresh().await).await;
     writing_again_fills_only_what_is_missing(&fresh().await).await;
@@ -187,6 +188,30 @@ async fn a_key_finds_its_height(backend: &dyn Backend) {
         "a block from a whole second before"
     );
     assert_eq!(find(Lookup::Before(at(100.0))).await.unwrap(), Some(h(5)));
+}
+
+/// The items of a range come in height order, without the heights that have none or are before
+/// the floor.
+async fn items_of_a_range_come_in_height_order(backend: &dyn Backend) {
+    for height in [5, 2, 8, 3] {
+        put(backend, height, 0, &[]).await;
+    }
+    let items = |start, end| async move { backend.items(h(start)..h(end)).await.unwrap() };
+    let rows = |heights: &[u64]| {
+        heights
+            .iter()
+            .map(|&height| row(height, 0).item)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(items(0, 10).await, rows(&[2, 3, 5, 8]));
+    assert_eq!(
+        items(3, 8).await,
+        rows(&[3, 5]),
+        "the end is not in the range"
+    );
+    assert_eq!(items(9, 20).await, rows(&[]));
+    backend.prune_below(h(3)).await.unwrap();
+    assert_eq!(items(0, 10).await, rows(&[3, 5, 8]));
 }
 
 /// A `Certificate2` lookup finds the earliest height from its start on with the certificate and
