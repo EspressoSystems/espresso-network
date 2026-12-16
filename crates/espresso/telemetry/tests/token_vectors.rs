@@ -15,6 +15,11 @@ const BLS_KEY: &str = "BLS_VER_KEY~HsLZGkhdFLubq3JSFqeBks8eh_dHaMbtW9n6VF3AeB236
 const SLH_DSA_TOKEN: &str = include_str!("vectors/slh-dsa.jwt");
 const SLH_DSA_KEY: &str = "SLH_DSA_SHA2_128F_VER_KEY~cRFot2vXCgsNkyG9Fz5oZly0WKWP_066CIUuCuZHeNJQ";
 
+const BOTH_KEYS_TOKEN: &str = include_str!("vectors/slh-dsa-and-bls.jwt");
+const BOTH_KEYS_SLH_DSA_KEY: &str =
+    "SLH_DSA_SHA2_128F_VER_KEY~34Ipe9exwrTemZVu43KrSgotOGVh7ctsbzoM7mkQyH01";
+const BOTH_KEYS_BLS_KEY: &str = "BLS_VER_KEY~XyktwjRm007G6ygyqBxygpC3D-NK3rG2cAxqePSskBt8u6sPnx2ITmUCFu6ECUUayvldw2qpDau0qKAuWZYqDqy58b9nvBOLlrym5-E8A18un8tORrHJNj9yhs-EcpwRLrfMaunuvKjOkksM1BOzlNdFZs7aVfSUcGf1ecd0CRMQ";
+
 #[test]
 fn stored_bls_token_verifies() {
     let token = authenticate(BLS_TOKEN);
@@ -26,6 +31,15 @@ fn stored_bls_token_verifies() {
 fn stored_slh_dsa_token_verifies() {
     let token = authenticate(SLH_DSA_TOKEN);
     assert_eq!(token.pubkey_str(), SLH_DSA_KEY);
+    assert_names_the_vector_node(&token);
+}
+
+#[test]
+fn stored_token_of_both_keys_verifies() {
+    let token = authenticate(BOTH_KEYS_TOKEN);
+    assert_eq!(token.pubkey_str(), BOTH_KEYS_SLH_DSA_KEY);
+    assert_eq!(token.slh_dsa_key(), Some(BOTH_KEYS_SLH_DSA_KEY));
+    assert_eq!(token.bls_key(), Some(BOTH_KEYS_BLS_KEY));
     assert_names_the_vector_node(&token);
 }
 
