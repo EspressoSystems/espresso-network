@@ -21,16 +21,15 @@ use hotshot_types::{
     drb::{DrbInput, DrbResult},
     initializer::InitializerEpochInfo,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
+
+use self::encoding::Stored;
+
+mod encoding;
 
 /// How many of the latest epochs a consensus store keeps stake tables, DRB data and epoch roots
 /// for, and how many DRB results a restarted node begins with.
 pub const RETAINED_EPOCHS: u64 = espresso_types::RECENT_STAKE_TABLES_LIMIT;
-
-/// The version of the encoding of every stored part and event, its first byte.
-///
-/// A store refuses values of other versions.
-const FORMAT: u8 = 1;
 
 /// What a store keeps of the membership of an epoch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -115,8 +114,7 @@ impl MembershipStore {
 
     /// Membership in the tables `membership_*` of the Postgres database of `pool`.
     ///
-    /// It keeps every epoch. This applies the migrations of the tables that the database lacks,
-    /// and refuses a database with migrations this binary does not know.
+    /// It keeps every epoch. This applies the migrations of the tables that the database lacks.
     #[cfg(feature = "postgres")]
     pub async fn postgres(pool: sqlx::PgPool) -> anyhow::Result<Self> {
         Ok(Self {
@@ -129,8 +127,7 @@ impl MembershipStore {
     ///
     /// It keeps every epoch, as [`Self::postgres`] does. Only one process may use the database;
     /// its pool should use WAL and wait for the write lock, as the deployment in one process opens
-    /// it. This applies the migrations of the tables that the database lacks, and refuses a
-    /// database with migrations this binary does not know.
+    /// it. This applies the migrations of the tables that the database lacks.
     #[cfg(feature = "sqlite")]
     pub async fn sqlite(pool: sqlx::SqlitePool) -> anyhow::Result<Self> {
         Ok(Self {
@@ -211,15 +208,15 @@ impl MembershipStore {
             }
         }
         if let Some(validators) = &update.validators {
-            let value = Part::Validators.encode(validators)?;
+            let value = encoding::encode(validators)?;
             writes.push(Write::Put(Part::Validators, epoch, value));
         }
         if let Some(drb_result) = &update.drb_result {
-            let value = Part::DrbResult.encode(drb_result)?;
+            let value = encoding::encode(drb_result)?;
             writes.push(Write::Put(Part::DrbResult, epoch, value));
         }
         if let Some(root) = &update.root {
-            writes.push(Write::Put(Part::Root, epoch, Part::Root.encode(root)?));
+            writes.push(Write::Put(Part::Root, epoch, encoding::encode(root)?));
         }
         self.backend.write(writes).await
     }
@@ -240,8 +237,7 @@ impl MembershipStore {
         };
         let mut events = Vec::new();
         for (key, value) in stored {
-            let event = unformatted(&value)
-                .and_then(|json| Ok(serde_json::from_slice(json)?))
+            let event = encoding::decode(&value)
                 .with_context(|| format!("stake-table event at {}/{}", key.0, key.1))?;
             events.push((key, event));
         }
@@ -260,11 +256,7 @@ impl MembershipStore {
     ) -> anyhow::Result<()> {
         let events = events
             .into_iter()
-            .map(|(key, event)| {
-                let mut bytes = vec![FORMAT];
-                serde_json::to_writer(&mut bytes, &event)?;
-                Ok((key, bytes.into()))
-            })
+            .map(|(key, event)| Ok((key, encoding::encode(&event)?)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.backend
             .write(vec![Write::Events {
@@ -279,9 +271,7 @@ impl MembershipStore {
         let Some((epoch, value)) = self.backend.checkpoint().await? else {
             return Ok(None);
         };
-        let checkpoint: Checkpoint = unformatted(&value)
-            .and_then(|json| Ok(serde_json::from_slice(json)?))
-            .context("decoding the checkpoint")?;
+        let checkpoint: Checkpoint = encoding::decode(&value).context("decoding the checkpoint")?;
         ensure!(
             checkpoint.epoch == epoch,
             "the checkpoint of epoch {} is stored as of epoch {epoch}",
@@ -300,14 +290,13 @@ impl MembershipStore {
         expected: Option<EpochNumber>,
         checkpoint: &Checkpoint,
     ) -> anyhow::Result<()> {
-        let mut value = vec![FORMAT];
-        serde_json::to_writer(&mut value, checkpoint)?;
+        let value = encoding::encode(checkpoint)?;
         self.backend
             .write(vec![Write::Checkpoint {
                 expected,
                 epoch: checkpoint.epoch,
                 l1_block: checkpoint.l1_block,
-                value: value.into(),
+                value,
             }])
             .await
     }
@@ -353,7 +342,7 @@ impl MembershipStore {
         epoch: EpochNumber,
     ) -> anyhow::Result<Option<V>>
     where
-        V: DeserializeOwned,
+        V: Stored,
     {
         self.backend
             .get(part, epoch)
@@ -434,28 +423,9 @@ impl Part {
         }
     }
 
-    /// `value` as stored: [`FORMAT`], then its encoding.
-    ///
-    /// The validators are JSON, as espresso-node keeps them, like the events; the rest bincode.
-    pub(crate) fn encode<V: Serialize>(self, value: &V) -> anyhow::Result<Bytes> {
-        let mut bytes = vec![FORMAT];
-        match self {
-            Self::Validators => serde_json::to_writer(&mut bytes, value)?,
-            _ => bincode::serialize_into(&mut bytes, value)?,
-        }
-        Ok(bytes.into())
-    }
-
-    pub(crate) fn decode<V: serde::de::DeserializeOwned>(
-        self,
-        epoch: EpochNumber,
-        bytes: &[u8],
-    ) -> anyhow::Result<V> {
-        let value = unformatted(bytes).and_then(|bytes| match self {
-            Self::Validators => serde_json::from_slice(bytes).map_err(anyhow::Error::from),
-            _ => bincode::deserialize(bytes).map_err(anyhow::Error::from),
-        });
-        value.with_context(|| format!("decoding {} of epoch {epoch}", self.name()))
+    pub(crate) fn decode<V: Stored>(self, epoch: EpochNumber, bytes: &[u8]) -> anyhow::Result<V> {
+        encoding::decode(bytes)
+            .with_context(|| format!("decoding {} of epoch {epoch}", self.name()))
     }
 }
 
@@ -499,8 +469,7 @@ pub(crate) enum Write {
 
 impl Write {
     /// The stake table to store over `stored`: `stake`, with the stored block reward and hash
-    /// where `stake` has none, and always the scheme of `stake`. A stored table that does not
-    /// decode, as after a change of its encoding, is replaced as if there were none.
+    /// where `stake` has none, and always the scheme of `stake`.
     pub(crate) fn stake_value(
         epoch: EpochNumber,
         stored: Option<&[u8]>,
@@ -515,7 +484,7 @@ impl Write {
                 .ok()
         });
         let (stored_reward, stored_hash) = stored.map_or((None, None), |(_, r, h, _)| (r, h));
-        Part::Stake.encode(&(
+        encoding::encode(&(
             validators,
             reward.or(stored_reward),
             hash.or(stored_hash),
@@ -549,16 +518,7 @@ impl Write {
                 bail!("DrbInput in storage {stored:?} is more recent than {input:?}");
             }
         }
-        Part::DrbInput.encode(input)
-    }
-}
-
-/// The encoding in `bytes`, a stored value, after its [`FORMAT`].
-fn unformatted(bytes: &[u8]) -> anyhow::Result<&[u8]> {
-    match bytes.split_first() {
-        Some((&FORMAT, rest)) => Ok(rest),
-        Some((format, _)) => bail!("a value of format {format}, this store reads {FORMAT}"),
-        None => bail!("an empty value"),
+        encoding::encode(input)
     }
 }
 
@@ -912,20 +872,21 @@ pub(crate) mod tests {
         store.load_drb_input(4).await.unwrap_err();
     }
 
-    /// A stored stake table that does not decode, as after a change of its encoding, does not
-    /// block storing the epoch's table again.
+    /// A stored stake table that does not decode is replaced by the one stored next.
     async fn an_unreadable_stake_table_is_replaced(store: MembershipStore) {
         let epoch = EpochNumber::new(4);
-        let junk = Write::Put(Part::Stake, epoch, Bytes::from_static(b"junk"));
-        store.backend.write(vec![junk]).await.unwrap();
+        let unreadable = Bytes::from_static(b"\x01unreadable");
+        let write = Write::Put(Part::Stake, epoch, unreadable);
+        store.backend.write(vec![write]).await.unwrap();
         store.load_stake(epoch).await.unwrap_err();
         let reward = espresso_types::v0_3::RewardAmount::from(7u64);
         store
             .store_stake(epoch, Default::default(), Some(reward), None, SchemeId::Bls)
             .await
             .unwrap();
-        let (_, stored, ..) = store.load_stake(epoch).await.unwrap().unwrap();
-        assert_eq!(stored, Some(reward));
+        let (_, stored_reward, stored_hash, _) = store.load_stake(epoch).await.unwrap().unwrap();
+        assert_eq!(stored_reward, Some(reward));
+        assert_eq!(stored_hash, None);
     }
 
     /// Epochs, L1 blocks and log indices past what a backend can store find nothing, rather than
@@ -1067,24 +1028,39 @@ pub(crate) mod tests {
         Checkpoint::new(EpochNumber::new(epoch), l1_block, state)
     }
 
-    /// The bytes the store keeps of each part and of an event.
+    /// The bytes the store keeps of each part, of a checkpoint and of each kind of event.
     ///
     /// Existing stores hold them, so they must not change, also when the types they come from
-    /// change. `data/{name}.bin` holds each. On a mismatch the test writes the bytes it got to
-    /// `data/{name}-actual.bin`.
+    /// change: a change adds fields or types, which leaves these bytes readable, and needs a new
+    /// file rather than an edited one. `data/v<format>/<name>.bin` holds each in the current format
+    /// of its type; the files of a format no longer written stay, and must still decode. A release
+    /// that adds reading a format adds its files, as the later release that writes the format will
+    /// encode them. On a mismatch the test writes the bytes it got to
+    /// `data/v<format>/<name>-actual.bin`.
     #[tokio::test]
     async fn stored_encodings_do_not_change() {
         use std::collections::HashMap;
 
-        use alloy::primitives::{Address, U256};
-        use consensus_store::mem::MemStore;
+        use alloy::primitives::{Address, FixedBytes, U256};
         use espresso_types::{
             Leaf2, NodeState, ValidatedState,
             v0_3::{RegisteredValidator, RewardAmount},
         };
+        use hotshot_contract_adapter::sol_types::{
+            EdOnBN254PointSol, G2PointSol,
+            StakeTableV3::{
+                CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
+                P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
+                ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
+                X25519KeyUpdated,
+            },
+            stake_table_v3::BN254::G1Point,
+        };
         use hotshot_types::{
+            addr::NetAddr,
             signature_key::{BLSPubKey, SchnorrPubKey},
             traits::signature_key::{SignatureKey, StateSignatureKey},
+            x25519,
         };
         use versions::NEW_PROTOCOL_VERSION;
 
@@ -1101,13 +1077,22 @@ pub(crate) mod tests {
             p2p_addr: None,
             slh_dsa_key: None,
         };
+        let with_keys = RegisteredValidator {
+            x25519_key: Some(x25519::PublicKey::try_from([4u8; 32].as_slice()).unwrap()),
+            p2p_addr: Some(NetAddr::named("localhost", 8080)),
+            slh_dsa_key: Some([5; 32].into()),
+            ..validator.clone()
+        };
         let validators: RegisteredValidatorMap = [(account, validator.clone())].into();
-        let stake: StakeTuple = (
-            [(account, validator.try_into().unwrap())].into(),
-            Some(RewardAmount::from(7u64)),
-            Some(StakeTableHash::from_raw([3; 32])),
-            SchemeId::Bls,
-        );
+        let validators_with_keys: RegisteredValidatorMap = [(account, with_keys.clone())].into();
+        let stake_of = |validator: RegisteredValidator<BLSPubKey>| -> StakeTuple {
+            (
+                [(account, validator.try_into().unwrap())].into(),
+                Some(RewardAmount::from(7u64)),
+                Some(StakeTableHash::from_raw([3; 32])),
+                SchemeId::Bls,
+            )
+        };
         let drb_input = DrbInput {
             epoch: 4,
             iteration: 5,
@@ -1119,63 +1104,200 @@ pub(crate) mod tests {
             chain_config: instance.chain_config.into(),
             ..Default::default()
         };
-        let leaf = Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION).await;
-        let root = leaf.block_header().clone();
-        let store = MembershipStore::kv(Arc::new(MemStore::new()));
-        let event = StakeTableEvent::Deregister(
-            hotshot_contract_adapter::sol_types::StakeTableV3::ValidatorExit { validator: account },
-        );
-        store
-            .save_events(1, vec![((1, 0), event.clone())])
+        let root = Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION)
             .await
-            .unwrap();
-        let (_, mut events) = store.backend.events((0, 0), 1, 1).await.unwrap();
-        let encoded = [
-            ("stake", Part::Stake.encode(&stake).unwrap()),
-            ("validators", Part::Validators.encode(&validators).unwrap()),
-            ("drb_result", Part::DrbResult.encode(&[8u8; 32]).unwrap()),
-            ("drb_input", Part::DrbInput.encode(&drb_input).unwrap()),
-            ("epoch_root", Part::Root.encode(&root).unwrap()),
-            ("event", events.pop().unwrap().1),
+            .block_header()
+            .clone();
+        // One element per set, so that the JSON does not depend on the order of a hash set.
+        let checkpoint = Checkpoint::new(
+            EpochNumber::new(3),
+            9,
+            StakeTableState::new(
+                validators_with_keys.clone(),
+                [Address::with_last_byte(9)].into(),
+                [with_keys.stake_table_key.unwrap()].into(),
+                [with_keys.state_ver_key.clone().unwrap()].into(),
+                [with_keys.x25519_key.unwrap()].into(),
+            ),
+        );
+
+        let g1 = G1Point {
+            x: U256::from(1),
+            y: U256::from(2),
+        };
+        let g2 = G2PointSol {
+            x0: U256::from(3),
+            x1: U256::from(4),
+            y0: U256::from(5),
+            y1: U256::from(6),
+        };
+        let ed = EdOnBN254PointSol {
+            x: U256::from(7),
+            y: U256::from(8),
+        };
+        let delegator = Address::with_last_byte(2);
+        let amount = U256::from(10);
+        let events = [
+            (
+                "event_register",
+                StakeTableEvent::Register(ValidatorRegistered {
+                    account,
+                    blsVk: g2,
+                    schnorrVk: ed,
+                    commission: 5,
+                }),
+            ),
+            (
+                "event_register_v2",
+                StakeTableEvent::RegisterV2(ValidatorRegisteredV2 {
+                    account,
+                    blsVK: g2,
+                    schnorrVK: ed,
+                    commission: 5,
+                    blsSig: g1,
+                    schnorrSig: vec![9; 4].into(),
+                    metadataUri: "https://example.com".into(),
+                }),
+            ),
+            (
+                "event_register_v3",
+                StakeTableEvent::RegisterV3(ValidatorRegisteredV3 {
+                    account,
+                    blsVK: g2,
+                    schnorrVK: ed,
+                    commission: 5,
+                    blsSig: g1,
+                    schnorrSig: vec![9; 4].into(),
+                    metadataUri: "https://example.com".into(),
+                    x25519Key: FixedBytes([4; 32]),
+                    p2pAddr: "localhost:8080".into(),
+                }),
+            ),
+            (
+                "event_deregister",
+                StakeTableEvent::Deregister(ValidatorExit { validator: account }),
+            ),
+            (
+                "event_deregister_v2",
+                StakeTableEvent::DeregisterV2(ValidatorExitV2 {
+                    validator: account,
+                    unlocksAt: U256::from(11),
+                }),
+            ),
+            (
+                "event_delegate",
+                StakeTableEvent::Delegate(Delegated {
+                    delegator,
+                    validator: account,
+                    amount,
+                }),
+            ),
+            (
+                "event_undelegate",
+                StakeTableEvent::Undelegate(Undelegated {
+                    delegator,
+                    validator: account,
+                    amount,
+                }),
+            ),
+            (
+                "event_undelegate_v2",
+                StakeTableEvent::UndelegateV2(UndelegatedV2 {
+                    delegator,
+                    validator: account,
+                    undelegationId: 12,
+                    amount,
+                    unlocksAt: U256::from(13),
+                }),
+            ),
+            (
+                "event_key_update",
+                StakeTableEvent::KeyUpdate(ConsensusKeysUpdated {
+                    account,
+                    blsVK: g2,
+                    schnorrVK: ed,
+                }),
+            ),
+            (
+                "event_key_update_v2",
+                StakeTableEvent::KeyUpdateV2(ConsensusKeysUpdatedV2 {
+                    account,
+                    blsVK: g2,
+                    schnorrVK: ed,
+                    blsSig: g1,
+                    schnorrSig: vec![9; 4].into(),
+                }),
+            ),
+            (
+                "event_commission_update",
+                StakeTableEvent::CommissionUpdate(CommissionUpdated {
+                    validator: account,
+                    timestamp: U256::from(14),
+                    oldCommission: 5,
+                    newCommission: 6,
+                }),
+            ),
+            (
+                "event_x25519_key_update",
+                StakeTableEvent::X25519KeyUpdate(X25519KeyUpdated {
+                    validator: account,
+                    x25519Key: FixedBytes([4; 32]),
+                }),
+            ),
+            (
+                "event_p2p_addr_update",
+                StakeTableEvent::P2pAddrUpdate(P2pAddrUpdated {
+                    validator: account,
+                    p2pAddr: "localhost:8080".into(),
+                }),
+            ),
         ];
 
-        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let mut changed = Vec::new();
-        for (name, actual) in &encoded {
-            let expected = std::fs::read(data.join(format!("{name}.bin"))).unwrap_or_default();
-            if actual[..] != expected[..] {
-                std::fs::write(data.join(format!("{name}-actual.bin")), actual).unwrap();
-                changed.push(*name);
-            }
-        }
+        let changed: Vec<_> = [
+            check("stake", &stake_of(validator)),
+            check("stake_with_keys", &stake_of(with_keys)),
+            check("validators", &validators),
+            check("validators_with_keys", &validators_with_keys),
+            check("drb_result", &[8u8; 32]),
+            check("drb_input", &drb_input),
+            check("epoch_root", &root),
+            check("checkpoint", &checkpoint),
+        ]
+        .into_iter()
+        .chain(events.iter().map(|(name, event)| check(name, event)))
+        .flatten()
+        .collect();
         assert!(
             changed.is_empty(),
-            "changed: {changed:?}; see data/*-actual.bin"
+            "changed: {changed:?}; see data/v*/*-actual.bin"
         );
+    }
 
-        let epoch = EpochNumber::new(4);
-        let [stake_bytes, validators_bytes, _, input_bytes, root_bytes, _] =
-            encoded.map(|(_, bytes)| bytes);
-        assert_eq!(
-            Part::Stake
-                .decode::<StakeTuple>(epoch, &stake_bytes)
-                .unwrap(),
-            stake
-        );
-        let decoded: RegisteredValidatorMap =
-            Part::Validators.decode(epoch, &validators_bytes).unwrap();
-        assert_eq!(decoded, validators);
-        assert_eq!(
-            Part::DrbInput
-                .decode::<DrbInput>(epoch, &input_bytes)
-                .unwrap(),
-            drb_input
-        );
-        assert_eq!(
-            Part::Root.decode::<Header>(epoch, &root_bytes).unwrap(),
-            root
-        );
-        let loaded = store.events((0, 0), 1, 1).await.unwrap();
-        assert_eq!(loaded.events, [((1, 0), event)]);
+    /// Checks the bytes of `value` against `data/v<format>/<name>.bin` of its type's current
+    /// format and that they decode to `value`, and that the files of `name` of every format
+    /// decode; `name` if the bytes differ.
+    fn check<V: Stored + PartialEq + std::fmt::Debug>(
+        name: &'static str,
+        value: &V,
+    ) -> Option<&'static str> {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let current = data.join(format!("v{}", V::FORMAT));
+        let expected = std::fs::read(current.join(format!("{name}.bin"))).unwrap_or_default();
+        let actual = encoding::encode(value).unwrap();
+        if actual[..] != expected[..] {
+            std::fs::create_dir_all(&current).unwrap();
+            std::fs::write(current.join(format!("{name}-actual.bin")), &actual).unwrap();
+            return Some(name);
+        }
+        assert_eq!(&encoding::decode::<V>(&expected).unwrap(), value, "{name}");
+        for format in std::fs::read_dir(&data).unwrap() {
+            let file = format.unwrap().path().join(format!("{name}.bin"));
+            if let Ok(bytes) = std::fs::read(&file)
+                && let Err(err) = encoding::decode::<V>(&bytes)
+            {
+                panic!("{}: {err:#}", file.display());
+            }
+        }
+        None
     }
 }

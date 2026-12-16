@@ -113,8 +113,7 @@ pub(crate) struct Sqlite {
 impl Sqlite {
     /// The chain in the database of `pool`.
     ///
-    /// This applies the [`MIGRATIONS`] the database lacks. A database with migrations this
-    /// binary does not know is refused.
+    /// This applies the [`MIGRATIONS`] the database lacks.
     pub(crate) async fn new(pool: SqlitePool) -> anyhow::Result<Self> {
         sqlx_refinery::migrate_sqlite(&pool, MIGRATIONS_TABLE, MIGRATIONS).await?;
         // A kind added since the last start gets its row here.

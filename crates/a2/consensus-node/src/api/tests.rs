@@ -3,7 +3,10 @@ use std::{num::NonZeroUsize, sync::Arc};
 use alloy::primitives::U256;
 use consensus_api::{
     TransactionsClient,
-    proto::{SubmitTransactionRequest, transactions_server::Transactions},
+    proto::{
+        SubmitTransactionRequest, submit_transaction_request::Transaction::EspressoTransaction,
+        transactions_server::Transactions,
+    },
 };
 use consensus_store::mem::MemStore;
 use espresso_types::{
@@ -54,8 +57,8 @@ async fn stake_tables_carry_the_stored_membership() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!table.table.is_empty());
-    let sent: EpochMembership = bincode::deserialize(&table.membership).unwrap();
+    assert!(table.table.is_some());
+    let sent: EpochMembership = serde_json::from_slice(&table.membership).unwrap();
     stored.drb_result = None;
     assert_eq!(sent, stored);
     let table = tables
@@ -68,6 +71,20 @@ async fn stake_tables_carry_the_stored_membership() {
     assert!(unknown.is_none());
 }
 
+/// A transaction of a type the node does not know is refused as invalid, without reaching
+/// consensus.
+#[tokio::test]
+async fn refuses_a_transaction_of_an_unknown_type() {
+    let client = CoordinatorClient::default();
+    let service = TransactionService {
+        client: client.handle().clone(),
+    };
+    let request = Request::new(SubmitTransactionRequest { transaction: None });
+
+    let status = service.submit_transaction(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+}
+
 /// A transaction that does not decode is refused as invalid, without reaching consensus.
 #[tokio::test]
 async fn refuses_an_undecodable_transaction() {
@@ -76,7 +93,7 @@ async fn refuses_an_undecodable_transaction() {
         client: client.handle().clone(),
     };
     let request = Request::new(SubmitTransactionRequest {
-        transaction: vec![0xff].into(),
+        transaction: Some(EspressoTransaction(vec![0xff].into())),
     });
 
     let status = service.submit_transaction(request).await.unwrap_err();
@@ -94,7 +111,9 @@ async fn refuses_transactions_while_consensus_is_down() {
     drop(client);
     let transaction = espresso_types::Transaction::of_size(10);
     let request = Request::new(SubmitTransactionRequest {
-        transaction: bincode::serialize(&transaction).unwrap().into(),
+        transaction: Some(EspressoTransaction(
+            bincode::serialize(&transaction).unwrap().into(),
+        )),
     });
 
     let status = service.submit_transaction(request).await.unwrap_err();
@@ -120,7 +139,9 @@ async fn takes_transactions_larger_than_the_default_message_limit() {
         .unwrap();
     let transaction = espresso_types::Transaction::of_size(5 << 20);
     let request = SubmitTransactionRequest {
-        transaction: bincode::serialize(&transaction).unwrap().into(),
+        transaction: Some(EspressoTransaction(
+            bincode::serialize(&transaction).unwrap().into(),
+        )),
     };
 
     let status = transactions.submit_transaction(request).await.unwrap_err();

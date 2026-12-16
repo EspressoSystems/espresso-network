@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use espresso_api::proto;
 use espresso_types::Leaf2;
 use hotshot_types::data::BlockNumber;
+use prost::Message;
 use store_api::{Parts, RANGE_LIMIT, Store};
 use store_service::LocalStore;
 
@@ -33,6 +35,22 @@ async fn a_chain_that_does_not_fit_is_cut() {
         [3, 7],
         "the first and the decided leaf always come"
     );
+}
+
+/// A leaf is measured at its size in a response, and a response gives back its leaves and
+/// certificate.
+#[tokio::test]
+async fn a_leaf_is_measured_at_its_size_in_a_response() {
+    let store = chain(3..=4, &[4]).await;
+    let leaves = leaf_chain(&store, 3, LEAF_CHAIN_BYTES).await.unwrap();
+    let certificate = cert2(&leaves[1], &[0]);
+    let response = proto::CatchupLeafChainResponse::try_from((&leaves[..1], None)).unwrap();
+    assert_eq!(response.encoded_len(), encoded_size(&leaves[0]).unwrap());
+
+    let response =
+        proto::CatchupLeafChainResponse::try_from((leaves.as_slice(), Some(&certificate))).unwrap();
+    assert_eq!(response.decode_leaves().unwrap(), leaves);
+    assert_eq!(response.decode_certificate().unwrap(), Some(certificate));
 }
 
 /// A chain longer than one read of the store comes whole if it fits, and is cut where it stops

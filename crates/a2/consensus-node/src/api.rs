@@ -8,8 +8,8 @@ use bytes::Bytes;
 use consensus_api::{
     TransactionsServer,
     proto::{
-        StakeTable, SubmitTransactionRequest, SubmitTransactionResponse,
-        transactions_server::Transactions,
+        StakeTable, SubmitTransactionRequest, SubmitTransactionResponse, stake_table,
+        submit_transaction_request, transactions_server::Transactions,
     },
 };
 use consensus_store::Store;
@@ -100,11 +100,13 @@ impl StakeTables for MembershipStakeTables {
         stored.root = None;
         let membership = match stored == EpochMembership::default() {
             true => Bytes::new(),
-            false => bincode::serialize(&stored)?.into(),
+            false => serde_json::to_vec(&stored)?.into(),
         };
         Ok(Some(StakeTable {
             epoch: *epoch,
-            table: bincode::serialize(&table)?.into(),
+            table: Some(stake_table::Table::PeerConfigs(
+                bincode::serialize(&table)?.into(),
+            )),
             membership,
         }))
     }
@@ -125,8 +127,18 @@ impl Transactions for TransactionService {
         &self,
         request: Request<SubmitTransactionRequest>,
     ) -> Result<Response<SubmitTransactionResponse>, Status> {
-        let transaction = bincode::deserialize(&request.into_inner().transaction)
-            .map_err(|err| Status::invalid_argument(format!("undecodable transaction: {err}")))?;
+        let transaction = match request.into_inner().transaction {
+            Some(submit_transaction_request::Transaction::EspressoTransaction(bytes)) => {
+                bincode::deserialize(&bytes).map_err(|err| {
+                    Status::invalid_argument(format!("undecodable transaction: {err}"))
+                })?
+            },
+            None => {
+                return Err(Status::invalid_argument(
+                    "a transaction of no type this node knows",
+                ));
+            },
+        };
         match self.client.submit_transaction(transaction).await {
             Ok(()) => Ok(Response::new(SubmitTransactionResponse {})),
             Err(QueryError::Rejected(rejection @ SubmitError::TooLarge { .. })) => {

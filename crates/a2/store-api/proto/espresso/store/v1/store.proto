@@ -5,9 +5,9 @@ package espresso.store.v1;
 // A deployment's store, served by the store services to the API services.
 //
 // Only the store services reach the store's databases. They own how the store keeps its data and
-// which writes commit together. Values of types the deployment's processes share are sent
-// encoded, bincode-encoded as consensus nodes exchange them unless a field says otherwise.
-// Commitments and hashes are bincode-encoded too.
+// which writes commit together. Values of types the deployment's processes share are sent in the
+// store's encoding, a format byte then a message of `stored.proto`, unless a field says otherwise.
+// Commitments and hashes are bincode-encoded.
 service Store {
   // A message at once, and again after committed changes to the chain; several changes may come
   // as one. A client reads again what it follows whenever one comes. The stream ends if the
@@ -38,8 +38,7 @@ service Store {
   // The state after the block of a height, as consensus sent it with the block.
   rpc GetState(GetStateRequest) returns (GetStateResponse);
 
-  // The item and parts of a height in the store's own encoding, for passing on unchanged:
-  // a format byte, then bincode.
+  // The item and parts of a height in the store's own encoding, for passing on unchanged.
   rpc GetRecord(GetRecordRequest) returns (GetRecordResponse);
 
   // The records of a range of heights, in height order, leaving out heights without an item. The
@@ -542,7 +541,7 @@ message GetStakeTableRequest {
 }
 
 message GetStakeTableResponse {
-  // The stake table's entries, as consensus sent them.
+  // The stake table, as consensus sent it.
   optional bytes table = 1;
 }
 

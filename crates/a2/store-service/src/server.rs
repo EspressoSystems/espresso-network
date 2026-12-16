@@ -11,12 +11,12 @@ use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
     CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, Part, PayloadSource, RewardWrite,
-    Store,
+    Store, encoding,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
     wire::{
-        MAX_MESSAGE_SIZE, decode, decode_json, encode, encode_json, limit_from, part_from, part_to,
+        MAX_MESSAGE_SIZE, decode, decode_json, encode_json, limit_from, part_from, part_to,
         parts_from, place_to, range_from, range_to,
     },
 };
@@ -66,7 +66,11 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.into_inner().height);
         let item = self.store.item(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetItemResponse {
-            item: item.as_ref().map(encode).transpose().map_err(internal)?,
+            item: item
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -80,7 +84,7 @@ impl proto::store_server::Store for Service {
         Ok(Response::new(proto::GetItemsResponse {
             items: items
                 .iter()
-                .map(encode)
+                .map(encoding::encode)
                 .collect::<Result<_, _>>()
                 .map_err(internal)?,
         }))
@@ -95,7 +99,7 @@ impl proto::store_server::Store for Service {
         Ok(Response::new(proto::GetVidCommonResponse {
             vid_common: vid_common
                 .as_ref()
-                .map(encode)
+                .map(encoding::encode)
                 .transpose()
                 .map_err(internal)?,
         }))
@@ -108,7 +112,11 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.into_inner().height);
         let cert2 = self.store.cert2(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetCert2Response {
-            cert2: cert2.as_ref().map(encode).transpose().map_err(internal)?,
+            cert2: cert2
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -121,7 +129,7 @@ impl proto::store_server::Store for Service {
         Ok(Response::new(proto::GetStateCertResponse {
             state_cert: state_cert
                 .as_ref()
-                .map(encode)
+                .map(encoding::encode)
                 .transpose()
                 .map_err(internal)?,
         }))
@@ -134,7 +142,11 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.into_inner().height);
         let state = self.store.state(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetStateResponse {
-            state: state.as_ref().map(encode).transpose().map_err(internal)?,
+            state: state
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -373,7 +385,11 @@ impl proto::store_server::Store for Service {
         let input = self.store.drb_input(request.into_inner().epoch).await;
         let input = input.map_err(internal)?;
         Ok(Response::new(proto::GetDrbInputResponse {
-            input: input.as_ref().map(encode).transpose().map_err(internal)?,
+            input: input
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -424,7 +440,11 @@ impl proto::store_server::Store for Service {
         let epoch = EpochNumber::new(request.into_inner().epoch);
         let table = self.store.stake_table(epoch).await.map_err(internal)?;
         Ok(Response::new(proto::GetStakeTableResponse {
-            table: table.as_ref().map(encode).transpose().map_err(internal)?,
+            table: table
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -446,7 +466,7 @@ impl proto::store_server::Store for Service {
         request: Request<proto::SaveBlockRequest>,
     ) -> Answer<proto::SaveBlockResponse> {
         let request = request.into_inner();
-        let item: Item = decode(&request.item).map_err(invalid)?;
+        let item: Item = encoding::decode(&request.item).map_err(invalid)?;
         let parts = parts_from(request.parts).map_err(invalid)?;
         self.store
             .save_block(&item, &parts)
@@ -535,7 +555,7 @@ impl proto::store_server::Store for Service {
         &self,
         request: Request<proto::SaveDrbInputRequest>,
     ) -> Answer<proto::SaveDrbInputResponse> {
-        let input = decode(&request.into_inner().input).map_err(invalid)?;
+        let input = encoding::decode(&request.into_inner().input).map_err(invalid)?;
         self.store.save_drb_input(input).await.map_err(internal)?;
         Ok(Response::new(proto::SaveDrbInputResponse {}))
     }
@@ -545,7 +565,7 @@ impl proto::store_server::Store for Service {
         request: Request<proto::SaveStakeTableRequest>,
     ) -> Answer<proto::SaveStakeTableResponse> {
         let request = request.into_inner();
-        let table: Vec<_> = decode(&request.table).map_err(invalid)?;
+        let table: Vec<_> = encoding::decode(&request.table).map_err(invalid)?;
         let epoch = EpochNumber::new(request.epoch);
         self.store
             .save_stake_table(epoch, &table)
@@ -585,7 +605,11 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.into_inner().height);
         let row = self.store.state_row(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetStateRowResponse {
-            row: row.as_ref().map(encode).transpose().map_err(internal)?,
+            row: row
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -595,7 +619,10 @@ impl proto::store_server::Store for Service {
     ) -> Answer<proto::GetNewestStateRowResponse> {
         let newest = self.store.newest_state_row().await.map_err(internal)?;
         let (height, row) = match newest {
-            Some((height, row)) => (Some(*height), Some(encode(&row).map_err(internal)?)),
+            Some((height, row)) => (
+                Some(*height),
+                Some(encoding::encode(&row).map_err(internal)?),
+            ),
             None => (None, None),
         };
         Ok(Response::new(proto::GetNewestStateRowResponse {
@@ -611,7 +638,11 @@ impl proto::store_server::Store for Service {
         let height = BlockNumber::new(request.into_inner().height);
         let rewards = self.store.reward_balances(height).await.map_err(internal)?;
         Ok(Response::new(proto::GetRewardBalancesResponse {
-            rewards: rewards.as_ref().map(encode).transpose().map_err(internal)?,
+            rewards: rewards
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -626,7 +657,11 @@ impl proto::store_server::Store for Service {
             .await
             .map_err(internal)?;
         Ok(Response::new(proto::GetChainConfigResponse {
-            chain_config: config.as_ref().map(encode).transpose().map_err(internal)?,
+            chain_config: config
+                .as_ref()
+                .map(encoding::encode)
+                .transpose()
+                .map_err(internal)?,
         }))
     }
 
@@ -638,7 +673,7 @@ impl proto::store_server::Store for Service {
         Ok(Response::new(proto::GetFeeBalancesResponse {
             balances: balances
                 .as_ref()
-                .map(encode)
+                .map(encoding::encode)
                 .transpose()
                 .map_err(internal)?,
         }))
@@ -649,11 +684,11 @@ impl proto::store_server::Store for Service {
         request: Request<proto::SaveStateRowRequest>,
     ) -> Answer<proto::SaveStateRowResponse> {
         let request = request.into_inner();
-        let row = decode(&request.row).map_err(invalid)?;
+        let row = encoding::decode(&request.row).map_err(invalid)?;
         let rewards: Option<RewardWrite> = request
             .rewards
             .as_deref()
-            .map(decode)
+            .map(encoding::decode)
             .transpose()
             .map_err(invalid)?;
         self.store
@@ -667,7 +702,7 @@ impl proto::store_server::Store for Service {
         &self,
         request: Request<proto::SaveChainConfigRequest>,
     ) -> Answer<proto::SaveChainConfigResponse> {
-        let config = decode(&request.into_inner().chain_config).map_err(invalid)?;
+        let config = encoding::decode(&request.into_inner().chain_config).map_err(invalid)?;
         self.store
             .save_chain_config(&config)
             .await
@@ -679,7 +714,8 @@ impl proto::store_server::Store for Service {
         &self,
         request: Request<proto::SaveFeeBalancesRequest>,
     ) -> Answer<proto::SaveFeeBalancesResponse> {
-        let balances: FeeBalances = decode(&request.into_inner().balances).map_err(invalid)?;
+        let balances: FeeBalances =
+            encoding::decode(&request.into_inner().balances).map_err(invalid)?;
         self.store
             .save_fee_balances(&balances)
             .await

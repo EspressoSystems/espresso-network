@@ -101,7 +101,9 @@ impl EpochStore {
         epoch: EpochNumber,
         table: &[PeerConfig<SeqTypes>],
     ) -> anyhow::Result<()> {
-        self.backend.put_stake_table(*epoch, encode(&table)?).await
+        self.backend
+            .put_stake_table(*epoch, encode(&table.to_vec())?)
+            .await
     }
 
     /// Forgets the stake tables of the epochs before `epoch`.

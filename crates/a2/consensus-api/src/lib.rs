@@ -20,11 +20,13 @@ pub use proto::{
     transactions_client::TransactionsClient, transactions_server::TransactionsServer,
 };
 
-/// The version of [`proto::Body`] described by this crate, which a consensus node announces in
+/// The version of [`proto::Body`] a consensus node of this version writes and announces in
 /// [`proto::Start::body_format`].
 ///
-/// It also versions the encoded table and membership of [`proto::StakeTable`], so a change to
-/// any of them bumps it.
+/// It also versions the encoded table and membership of [`proto::StakeTable`]. It changes only for
+/// a change that readers of the earlier format cannot read; added fields and added types are not
+/// such changes. A release that adds a format, or a field or type within one, only reads it, and a
+/// later release writes it, so that a node and a store service a release apart read each other.
 pub const BODY_FORMAT: u32 = 1;
 
 /// How many views behind the newest decide an entry is final: consensus decides a missing view

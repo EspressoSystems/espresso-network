@@ -1,0 +1,187 @@
+syntax = "proto3";
+
+package espresso.store.v1;
+
+// The values the store keeps and sends, in the store's encoding: a format byte, then one of these
+// messages.
+//
+// A reader must know how to decode every value it finds, including values written by an earlier or
+// a later version of the store. Fields are only ever added, so a reader skips fields it does not
+// know and takes the default for fields a writer left out. A value of a protocol type, such as a
+// leaf or a certificate, is its bincode encoding in a field named after the type, inside a `oneof`.
+// A later type of the same value is a new field of that `oneof`, so a reader that does not know it
+// fails on it rather than misread its bytes.
+//
+// A release that adds a field or a type only reads it, and a later release writes it, so that
+// binaries a release apart that share the store read each other's values.
+
+// A block's proposal, without its payload, and the certificate that certifies it.
+message Item {
+  oneof proposal {
+    bytes leaf2 = 1;
+  }
+
+  oneof cert1 {
+    bytes certificate1 = 2;
+  }
+}
+
+message VidCommon {
+  oneof common {
+    bytes vid_common = 1;
+  }
+}
+
+message Cert2 {
+  oneof certificate {
+    bytes certificate2 = 1;
+  }
+}
+
+message StateCert {
+  oneof certificate {
+    bytes light_client_state_update_certificate_v2 = 1;
+  }
+}
+
+// What readers need to know of a payload without reading it.
+message PayloadInfo {
+  // The BLAKE3 hash of the payload's bytes, 32 bytes.
+  bytes blake3 = 1;
+
+  uint64 size = 2;
+  uint64 num_transactions = 3;
+}
+
+// What the transaction lookup and the totals take from a payload.
+message PayloadIndex {
+  // Each transaction's hash, in block order.
+  oneof transactions {
+    // 32 bytes each.
+    bytes commitments = 1;
+  }
+
+  // Each namespace with transactions, by id.
+  repeated IndexedNamespace namespaces = 2;
+
+  uint64 total_transactions = 3;
+  uint64 total_bytes = 4;
+
+  // Why the store did not index the payload; `INDEX_REFUSAL_NONE` if it did.
+  IndexRefusal refused = 5;
+
+  // Where each transaction's bytes start and end in the payload, in the order of `transactions`.
+  repeated uint64 starts = 6;
+  repeated uint64 ends = 7;
+}
+
+// How many transactions and bytes a namespace of a payload holds.
+message IndexedNamespace {
+  uint64 namespace = 1;
+  uint64 transactions = 2;
+  uint64 bytes = 3;
+}
+
+enum IndexRefusal {
+  INDEX_REFUSAL_NONE = 0;
+  INDEX_REFUSAL_NAMESPACE_TABLE = 1;
+  INDEX_REFUSAL_OVERLAPPING_TRANSACTIONS = 2;
+}
+
+// The state after a block as far as its header does not commit to it, as consensus sent it.
+message BlockState {
+  // Absent while the block Merkle tree is empty.
+  BlocksFrontier frontier = 1;
+
+  oneof config {
+    bytes chain_config = 2;
+  }
+
+  // The reward balances the block changed.
+  repeated RewardBalance reward_changes = 3;
+}
+
+// What the state after a height holds besides the roots its header commits to and its balances.
+message StateRow {
+  // Absent while the block Merkle tree is empty.
+  BlocksFrontier frontier = 1;
+
+  oneof config {
+    bytes chain_config = 2;
+  }
+}
+
+// The frontier of the block Merkle tree: the path to its newest leaf.
+message BlocksFrontier {
+  oneof frontier {
+    bytes blocks_frontier = 1;
+  }
+}
+
+message ChainConfig {
+  oneof config {
+    bytes chain_config = 1;
+  }
+}
+
+message RewardBalance {
+  // The account's address, 20 bytes.
+  bytes account = 1;
+
+  // The amount, 32 bytes, big-endian.
+  bytes amount = 2;
+}
+
+message RewardBalances {
+  repeated RewardBalance balances = 1;
+}
+
+// The reward balances a state row is stored with.
+message RewardWrite {
+  oneof write {
+    // The balances that differ from those after the height before.
+    RewardBalances changes = 1;
+
+    // Every balance.
+    RewardBalances all = 2;
+  }
+}
+
+// The reward balances after a height, as the store rebuilds them.
+message StoredRewards {
+  RewardBalances balances = 1;
+
+  // How many changed balances the store applied to the latest copy of every balance.
+  uint64 changes = 2;
+}
+
+message FeeBalance {
+  // The account's address, 20 bytes.
+  bytes account = 1;
+
+  // The amount, 32 bytes, big-endian.
+  bytes amount = 2;
+}
+
+message FeeBalances {
+  repeated FeeBalance balances = 1;
+}
+
+// The stake table of an epoch, as consensus uses it.
+message StakeTable {
+  oneof table {
+    bytes peer_configs = 1;
+  }
+}
+
+// The signed service records of an epoch, each in its own encoding.
+message ServiceRecords {
+  repeated bytes records = 1;
+}
+
+// The progress of a DRB computation.
+message DrbInput {
+  oneof input {
+    bytes drb_input = 1;
+  }
+}

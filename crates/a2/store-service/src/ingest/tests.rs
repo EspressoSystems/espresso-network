@@ -2,6 +2,7 @@
 
 use std::{
     net::SocketAddr,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -9,19 +10,21 @@ use std::{
     time::Duration,
 };
 
+use alloy::primitives::{Address, U256};
 use bytes::Bytes;
 use committable::Committable;
 use consensus_api::{
     BODY_FORMAT, DecideLogServer,
     proto::{
-        AckPayloadRequest, AckRequest, AckResponse, Body, Decided, PayloadChunk, PayloadHead,
-        PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, State,
-        SubscribeRequest, SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
-        payload_offer, subscribe_response::Event,
+        self as proto, AckPayloadRequest, AckRequest, AckResponse, BlocksFrontier, Body, Decided,
+        PayloadChunk, PayloadHead, PayloadOffer, Progress, RewardBalance, ServiceRecords,
+        StakeEvents, StakeTable, Start, State, SubscribeRequest, SubscribeResponse,
+        TakePayloadsRequest, blocks_frontier, body, decide_log_server::DecideLog, payload_offer,
+        stake_table, state, subscribe_response::Event, vid_common,
     },
 };
 use espresso_types::{
-    ChainConfig, Leaf2, Payload, SeqTypes,
+    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, ChainConfig, Leaf2, Payload, SeqTypes,
     v0_3::{EventKey, RewardAmount, StakeTableEvent},
     v0_4::RewardAccountV2,
 };
@@ -32,9 +35,13 @@ use futures::{
 };
 use hotshot_types::{
     PeerConfig,
-    data::{BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, ViewNumber},
+    data::{
+        BlockNumber, EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommon, ViewNumber,
+    },
     traits::{BlockPayload, EncodeBytes, signature_key::SchemeId},
 };
+use jf_merkle_tree_compat::{AppendableMerkleTreeScheme, MerkleTreeScheme};
+use prost::Message;
 use store_api::{
     BlockState, EpochMembership, Item, Missing, Order, Part, PayloadSource, Store, wire,
 };
@@ -202,11 +209,19 @@ async fn stores_the_state_stake_tables_and_records() {
     let (log, entries, _offers) = FakeLog::new();
     let store = ingesting(&log).await;
     let items = chain(1).await;
-    let rewards: Vec<(RewardAccountV2, RewardAmount)> = Vec::new();
+    let rewards = vec![(
+        RewardAccountV2(Address::repeat_byte(7)),
+        RewardAmount(U256::from(9)),
+    )];
     let state = State {
-        frontier: Bytes::new(),
-        chain_config: wire::encode(&ChainConfig::default()).unwrap(),
-        reward_changes: wire::encode(&rewards).unwrap(),
+        frontier: None,
+        config: Some(state::Config::ChainConfig(
+            wire::encode(&ChainConfig::default()).unwrap(),
+        )),
+        reward_changes: vec![RewardBalance {
+            account: Bytes::copy_from_slice(&[7; 20]),
+            amount: Bytes::copy_from_slice(&U256::from(9).to_be_bytes::<32>()),
+        }],
     };
     let table: Vec<PeerConfig<SeqTypes>> = Vec::new();
     let epoch = EpochNumber::new(3);
@@ -219,12 +234,16 @@ async fn stores_the_state_stake_tables_and_records() {
         entry(&items[0], Some(state)),
         Event::StakeTable(StakeTable {
             epoch: *epoch,
-            table: wire::encode(&table).unwrap(),
-            membership: wire::encode(&membership).unwrap(),
+            table: Some(stake_table::Table::PeerConfigs(
+                wire::encode(&table).unwrap(),
+            )),
+            membership: serde_json::to_vec(&membership).unwrap().into(),
         }),
         Event::StakeTable(StakeTable {
             epoch: *epoch + 1,
-            table: Bytes::from_static(b"garbage"),
+            table: Some(stake_table::Table::PeerConfigs(Bytes::from_static(
+                b"garbage",
+            ))),
             membership: Bytes::from_static(b"garbage"),
         }),
         Event::ServiceRecords(ServiceRecords {
@@ -333,14 +352,18 @@ async fn a_broken_chain_stops_ingesting() {
     assert_eq!(stored.as_ref(), Some(&items[1]));
 }
 
-/// An entry that does not decode, or a stream of bodies of another format, stops ingesting.
+/// An entry that does not decode, one of a type the service does not know, or a stream of bodies
+/// of another format, stops ingesting.
 #[tokio::test]
 async fn an_unreadable_entry_stops_ingesting() {
     let items = chain(1).await;
     let Event::Decided(mut garbled) = entry(&items[0], None) else {
         unreachable!()
     };
-    garbled.body.as_mut().unwrap().proposal = Bytes::from_static(b"garbage");
+    let mut unknown = garbled.clone();
+    garbled.body.as_mut().unwrap().proposal =
+        Some(body::Proposal::Leaf2(Bytes::from_static(b"garbage")));
+    unknown.body.as_mut().unwrap().proposal = None;
     let mut other_format = start(20, 0);
     let Event::Start(start) = &mut other_format else {
         unreachable!()
@@ -348,6 +371,7 @@ async fn an_unreadable_entry_stops_ingesting() {
     start.body_format = BODY_FORMAT + 1;
     for events in [
         vec![self::start(20, 0), Event::Decided(garbled)],
+        vec![self::start(20, 0), Event::Decided(unknown)],
         vec![other_format],
     ] {
         let (log, entries, _offers) = FakeLog::new();
@@ -358,6 +382,97 @@ async fn an_unreadable_entry_stops_ingesting() {
         let err = stopped(&log, &store).await;
         assert!(err.is::<BadEntry>(), "{err:#}");
         assert_eq!(store.bounds().await.unwrap().newest, None);
+    }
+}
+
+/// The bytes of a decide log entry with its proposal, certificate, VID common data and state.
+///
+/// Consensus nodes of other versions send them, so they must not change: a change adds fields or
+/// types, which leaves these bytes readable, and needs a new file rather than an edited one.
+/// `data/v<format>/decided.bin` holds the bytes in the body format nodes of this version write;
+/// the files of the other formats this service reads stay, and must still be read. A release that
+/// adds reading a format adds its file, as the later release that writes the format will send it.
+/// On a mismatch the test writes the bytes it got to `data/v<format>/decided-actual.bin`.
+#[tokio::test]
+async fn a_decided_entry_does_not_change() {
+    let item = &chain(1).await[0];
+    let VidCommon::V2(common) = super::genesis_vid_common(&item.proposal).unwrap() else {
+        unreachable!()
+    };
+    let mut blocks = BlockMerkleTree::new(BLOCK_MERKLE_TREE_HEIGHT);
+    blocks.push(item.proposal.block_header().commit()).unwrap();
+    let frontier = blocks.lookup(0).expect_ok().unwrap().1;
+    let state = State {
+        frontier: Some(BlocksFrontier {
+            frontier: Some(blocks_frontier::Frontier::BlocksFrontier(
+                wire::encode(&frontier).unwrap(),
+            )),
+        }),
+        config: Some(state::Config::ChainConfig(
+            wire::encode(&ChainConfig::default()).unwrap(),
+        )),
+        reward_changes: vec![RewardBalance {
+            account: Bytes::copy_from_slice(&[7; 20]),
+            amount: Bytes::copy_from_slice(&U256::from(9).to_be_bytes::<32>()),
+        }],
+    };
+    let Event::Decided(mut decided) = entry(item, Some(state)) else {
+        unreachable!()
+    };
+    decided.body.as_mut().unwrap().vid_common = Some(proto::VidCommon {
+        common: Some(vid_common::Common::AvidmGf2Common(
+            wire::encode(&common).unwrap(),
+        )),
+    });
+
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let current = data.join(format!("v{BODY_FORMAT}"));
+    let expected = std::fs::read(current.join("decided.bin")).unwrap_or_default();
+    let actual = decided.encode_to_vec();
+    if actual != expected {
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("decided-actual.bin"), &actual).unwrap();
+        panic!("changed; see data/v{BODY_FORMAT}/decided-actual.bin");
+    }
+    for format in super::BODY_FORMATS
+        .into_iter()
+        .filter(|format| *format != BODY_FORMAT)
+    {
+        let file = data.join(format!("v{format}")).join("decided.bin");
+        let bytes = std::fs::read(&file).unwrap();
+        let read = super::decode(Decided::decode(&bytes[..]).unwrap());
+        super::finish(read.unwrap()).unwrap();
+    }
+    let read = super::decode(Decided::decode(&expected[..]).unwrap()).unwrap();
+    let (stored, parts) = super::finish(read).unwrap();
+    assert_eq!(&stored, item);
+    assert_eq!(parts.vid_common, Some(VidCommon::V2(common)));
+    let state = parts.state.unwrap();
+    assert_eq!(state.frontier, Some(frontier));
+    assert_eq!(state.chain_config, ChainConfig::default());
+    let account = RewardAccountV2(Address::repeat_byte(7));
+    assert_eq!(
+        state.reward_changes,
+        vec![(account, RewardAmount(U256::from(9)))]
+    );
+}
+
+/// The entries consensus nodes send, in every body format this service reads, are read.
+///
+/// The consensus node's own reference test writes them to its
+/// `data/decide-log/v<format>/decided_entry.bin` from a decide log entry with every part present.
+#[test]
+fn reads_the_entries_consensus_nodes_send() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../consensus-node/data/decide-log");
+    for format in super::BODY_FORMATS {
+        let file = data.join(format!("v{format}")).join("decided_entry.bin");
+        let bytes = std::fs::read(&file).unwrap();
+        let read = super::decode(Decided::decode(&bytes[..]).unwrap()).unwrap();
+        let (_, parts) = super::finish(read).unwrap();
+        assert!(parts.cert2.is_some(), "{}", file.display());
+        assert!(parts.state_cert.is_some(), "{}", file.display());
+        assert!(parts.vid_common.is_some(), "{}", file.display());
+        assert!(parts.state.is_some(), "{}", file.display());
     }
 }
 
@@ -514,11 +629,13 @@ fn entry(item: &Item, state: Option<State>) -> Event {
         payload_commitment: wire::encode(&proposal.payload_commitment()).unwrap(),
         body: Some(Body {
             format: BODY_FORMAT,
-            proposal: wire::encode(proposal).unwrap(),
-            cert1: wire::encode(&item.cert1).unwrap(),
-            cert2: Bytes::new(),
-            vid_common: Bytes::new(),
-            state_cert: Bytes::new(),
+            proposal: Some(body::Proposal::Leaf2(wire::encode(proposal).unwrap())),
+            cert1: Some(body::Cert1::Certificate1(
+                wire::encode(&item.cert1).unwrap(),
+            )),
+            cert2: None,
+            vid_common: None,
+            state_cert: None,
             state,
         }),
     })
