@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Command"],"fn":["async_main","main"],"struct":["Options"]};
+window.SIDEBAR_ITEMS = {"enum":["Command"],"fn":["async_main","check_stake_table_upgrade_flags","main"],"struct":["Options"]};

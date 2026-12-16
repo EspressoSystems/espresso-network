@@ -511,269 +511,294 @@
 <a href=#511 id=511 data-nosnippet>511</a>    <span class="prelude-val">Ok</span>(operation_id)
 <a href=#512 id=512 data-nosnippet>512</a>}
 <a href=#513 id=513 data-nosnippet>513</a>
-<a href=#514 id=514 data-nosnippet>514</a><span class="doccomment">/// Parameters for proposing a StakeTable V3 upgrade through a timelock owner.
+<a href=#514 id=514 data-nosnippet>514</a><span class="doccomment">/// Parameters for proposing a stake table upgrade through a timelock owner.
 <a href=#515 id=515 data-nosnippet>515</a></span><span class="attr">#[derive(Clone, Debug)]
-<a href=#516 id=516 data-nosnippet>516</a></span><span class="kw">pub struct </span>StakeTableV3TimelockProposalParams {
+<a href=#516 id=516 data-nosnippet>516</a></span><span class="kw">pub struct </span>StakeTableTimelockProposalParams {
 <a href=#517 id=517 data-nosnippet>517</a>    <span class="doccomment">/// Salt for the timelock `schedule`/`execute` operation.
 <a href=#518 id=518 data-nosnippet>518</a>    </span><span class="kw">pub </span>salt: B256,
 <a href=#519 id=519 data-nosnippet>519</a>    <span class="doccomment">/// Delay for the timelock `schedule` operation (must be &gt;= the timelock min delay).
 <a href=#520 id=520 data-nosnippet>520</a>    </span><span class="kw">pub </span>delay: U256,
 <a href=#521 id=521 data-nosnippet>521</a>}
-<a href=#522 id=522 data-nosnippet>522</a>
-<a href=#523 id=523 data-nosnippet>523</a><span class="doccomment">/// Encoded timelock transactions for a StakeTable V3 upgrade.
-<a href=#524 id=524 data-nosnippet>524</a>///
-<a href=#525 id=525 data-nosnippet>525</a>/// `schedule` is submitted first (by a timelock proposer), then after the delay
-<a href=#526 id=526 data-nosnippet>526</a>/// elapses `execute` is submitted (by a timelock executor).
-<a href=#527 id=527 data-nosnippet>527</a></span><span class="kw">pub struct </span>StakeTableV3TimelockProposal {
-<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">pub </span>schedule: CalldataInfo,
-<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">pub </span>execute: CalldataInfo,
-<a href=#530 id=530 data-nosnippet>530</a>    <span class="doccomment">/// Address of the freshly deployed StakeTableV3 implementation.
-<a href=#531 id=531 data-nosnippet>531</a>    </span><span class="kw">pub </span>v3_impl_addr: Address,
-<a href=#532 id=532 data-nosnippet>532</a>    <span class="doccomment">/// Timelock address that must submit both txs.
-<a href=#533 id=533 data-nosnippet>533</a>    </span><span class="kw">pub </span>timelock_addr: Address,
-<a href=#534 id=534 data-nosnippet>534</a>    <span class="doccomment">/// Proxy address being upgraded.
-<a href=#535 id=535 data-nosnippet>535</a>    </span><span class="kw">pub </span>proxy_addr: Address,
-<a href=#536 id=536 data-nosnippet>536</a>}
-<a href=#537 id=537 data-nosnippet>537</a>
-<a href=#538 id=538 data-nosnippet>538</a><span class="doccomment">/// Encode timelock `schedule` + `execute` calldata wrapping a StakeTable V3 upgrade.
-<a href=#539 id=539 data-nosnippet>539</a>///
-<a href=#540 id=540 data-nosnippet>540</a>/// The inner payload is `proxy.upgradeToAndCall(v3_impl, init_data)` where
-<a href=#541 id=541 data-nosnippet>541</a>/// `init_data` is `initializeV3()` calldata (or empty if the proxy is already at V3).
-<a href=#542 id=542 data-nosnippet>542</a>///
-<a href=#543 id=543 data-nosnippet>543</a>/// This is a pure encoding helper: it does not deploy contracts or make RPC calls,
-<a href=#544 id=544 data-nosnippet>544</a>/// which keeps it unit-testable without an Anvil instance.
-<a href=#545 id=545 data-nosnippet>545</a></span><span class="kw">pub fn </span>encode_stake_table_v3_timelock_proposal(
-<a href=#546 id=546 data-nosnippet>546</a>    proxy_addr: Address,
-<a href=#547 id=547 data-nosnippet>547</a>    v3_impl_addr: Address,
-<a href=#548 id=548 data-nosnippet>548</a>    timelock_addr: Address,
-<a href=#549 id=549 data-nosnippet>549</a>    init_data: Bytes,
-<a href=#550 id=550 data-nosnippet>550</a>    params: <span class="kw-2">&amp;</span>StakeTableV3TimelockProposalParams,
-<a href=#551 id=551 data-nosnippet>551</a>) -&gt; <span class="prelude-ty">Result</span>&lt;StakeTableV3TimelockProposal&gt; {
-<a href=#552 id=552 data-nosnippet>552</a>    <span class="comment">// Inner call: proxy.upgradeToAndCall(v3_impl, init_data).
-<a href=#553 id=553 data-nosnippet>553</a>    </span><span class="kw">let </span>upgrade_calldata = encode_upgrade_calldata(proxy_addr, v3_impl_addr, init_data)<span class="question-mark">?</span>;
-<a href=#554 id=554 data-nosnippet>554</a>
-<a href=#555 id=555 data-nosnippet>555</a>    <span class="kw">let </span>schedule = encode_generic_calldata(
-<a href=#556 id=556 data-nosnippet>556</a>        timelock_addr,
-<a href=#557 id=557 data-nosnippet>557</a>        <span class="string">"schedule(address target, uint256 value, bytes data, bytes32 predecessor, bytes32 salt, \
-<a href=#558 id=558 data-nosnippet>558</a>         uint256 delay)"</span>,
-<a href=#559 id=559 data-nosnippet>559</a>        <span class="macro">vec!</span>[
-<a href=#560 id=560 data-nosnippet>560</a>            proxy_addr.to_string(),
-<a href=#561 id=561 data-nosnippet>561</a>            U256::ZERO.to_string(),
-<a href=#562 id=562 data-nosnippet>562</a>            upgrade_calldata.data.to_string(),
-<a href=#563 id=563 data-nosnippet>563</a>            B256::ZERO.to_string(),
-<a href=#564 id=564 data-nosnippet>564</a>            params.salt.to_string(),
-<a href=#565 id=565 data-nosnippet>565</a>            params.delay.to_string(),
-<a href=#566 id=566 data-nosnippet>566</a>        ],
-<a href=#567 id=567 data-nosnippet>567</a>        U256::ZERO,
-<a href=#568 id=568 data-nosnippet>568</a>    )<span class="question-mark">?
-<a href=#569 id=569 data-nosnippet>569</a>    </span>.with_description(<span class="macro">format!</span>(
-<a href=#570 id=570 data-nosnippet>570</a>        <span class="string">"Schedule StakeTable V2 -&gt; V3 upgrade via timelock {timelock_addr:#x} (proxy \
-<a href=#571 id=571 data-nosnippet>571</a>         {proxy_addr:#x}, impl {v3_impl_addr:#x})"
-<a href=#572 id=572 data-nosnippet>572</a>    </span>));
-<a href=#573 id=573 data-nosnippet>573</a>
-<a href=#574 id=574 data-nosnippet>574</a>    <span class="kw">let </span>execute = encode_generic_calldata(
-<a href=#575 id=575 data-nosnippet>575</a>        timelock_addr,
-<a href=#576 id=576 data-nosnippet>576</a>        <span class="string">"execute(address target, uint256 value, bytes payload, bytes32 predecessor, bytes32 salt)"</span>,
-<a href=#577 id=577 data-nosnippet>577</a>        <span class="macro">vec!</span>[
-<a href=#578 id=578 data-nosnippet>578</a>            proxy_addr.to_string(),
-<a href=#579 id=579 data-nosnippet>579</a>            U256::ZERO.to_string(),
-<a href=#580 id=580 data-nosnippet>580</a>            upgrade_calldata.data.to_string(),
-<a href=#581 id=581 data-nosnippet>581</a>            B256::ZERO.to_string(),
-<a href=#582 id=582 data-nosnippet>582</a>            params.salt.to_string(),
-<a href=#583 id=583 data-nosnippet>583</a>        ],
-<a href=#584 id=584 data-nosnippet>584</a>        U256::ZERO,
-<a href=#585 id=585 data-nosnippet>585</a>    )<span class="question-mark">?
-<a href=#586 id=586 data-nosnippet>586</a>    </span>.with_description(<span class="macro">format!</span>(
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="string">"Execute StakeTable V2 -&gt; V3 upgrade via timelock {timelock_addr:#x} (proxy \
-<a href=#588 id=588 data-nosnippet>588</a>         {proxy_addr:#x}, impl {v3_impl_addr:#x})"
-<a href=#589 id=589 data-nosnippet>589</a>    </span>));
-<a href=#590 id=590 data-nosnippet>590</a>
-<a href=#591 id=591 data-nosnippet>591</a>    <span class="prelude-val">Ok</span>(StakeTableV3TimelockProposal {
-<a href=#592 id=592 data-nosnippet>592</a>        schedule,
-<a href=#593 id=593 data-nosnippet>593</a>        execute,
-<a href=#594 id=594 data-nosnippet>594</a>        v3_impl_addr,
-<a href=#595 id=595 data-nosnippet>595</a>        timelock_addr,
-<a href=#596 id=596 data-nosnippet>596</a>        proxy_addr,
-<a href=#597 id=597 data-nosnippet>597</a>    })
-<a href=#598 id=598 data-nosnippet>598</a>}
-<a href=#599 id=599 data-nosnippet>599</a>
-<a href=#600 id=600 data-nosnippet>600</a><span class="doccomment">/// Upgrade the stake table proxy to StakeTableV3 through a timelock owner.
-<a href=#601 id=601 data-nosnippet>601</a>///
-<a href=#602 id=602 data-nosnippet>602</a>/// Deploys the V3 implementation, then encodes `schedule(...)` and `execute(...)`
-<a href=#603 id=603 data-nosnippet>603</a>/// timelock calldata. The inner payload is `upgradeToAndCall(v3_impl, initializeV3())`
-<a href=#604 id=604 data-nosnippet>604</a>/// targeting the stake table proxy. Mirrors `upgrade_stake_table_v3_multisig_owner`
-<a href=#605 id=605 data-nosnippet>605</a>/// but routes through the timelock instead of a multisig.
-<a href=#606 id=606 data-nosnippet>606</a></span><span class="kw">pub async fn </span>upgrade_stake_table_v3_timelock_proposal(
-<a href=#607 id=607 data-nosnippet>607</a>    provider: <span class="kw">impl </span>Provider,
-<a href=#608 id=608 data-nosnippet>608</a>    contracts: <span class="kw-2">&amp;mut </span>Contracts,
-<a href=#609 id=609 data-nosnippet>609</a>    params: StakeTableV3TimelockProposalParams,
-<a href=#610 id=610 data-nosnippet>610</a>) -&gt; <span class="prelude-ty">Result</span>&lt;StakeTableV3TimelockProposal&gt; {
-<a href=#611 id=611 data-nosnippet>611</a>    <span class="kw">let </span>expected_major_version: u8 = <span class="number">3</span>;
-<a href=#612 id=612 data-nosnippet>612</a>
-<a href=#613 id=613 data-nosnippet>613</a>    <span class="macro">tracing::info!</span>(<span class="string">"Encoding StakeTableProxy -&gt; StakeTableV3 upgrade via timelock owner"</span>);
-<a href=#614 id=614 data-nosnippet>614</a>    <span class="kw">let </span>proxy_addr = contracts
-<a href=#615 id=615 data-nosnippet>615</a>        .address(Contract::StakeTableProxy)
-<a href=#616 id=616 data-nosnippet>616</a>        .ok_or_else(|| <span class="macro">anyhow!</span>(<span class="string">"StakeTableProxy not found, can't upgrade"</span>))<span class="question-mark">?</span>;
-<a href=#617 id=617 data-nosnippet>617</a>
-<a href=#618 id=618 data-nosnippet>618</a>    <span class="kw">let </span>proxy = StakeTableV3::new(proxy_addr, <span class="kw-2">&amp;</span>provider);
-<a href=#619 id=619 data-nosnippet>619</a>
-<a href=#620 id=620 data-nosnippet>620</a>    <span class="comment">// The proxy owner must be the OpsTimelock for this flow.
-<a href=#621 id=621 data-nosnippet>621</a>    </span><span class="kw">let </span>owner_addr = proxy.owner().call().<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#622 id=622 data-nosnippet>622</a>    <span class="kw">let </span>timelock_addr =
-<a href=#623 id=623 data-nosnippet>623</a>        derive_timelock_address_from_contract_type(OwnableContract::StakeTableProxy, contracts)<span class="question-mark">?</span>;
-<a href=#624 id=624 data-nosnippet>624</a>    <span class="kw">if </span>owner_addr != timelock_addr {
-<a href=#625 id=625 data-nosnippet>625</a>        <span class="macro">anyhow::bail!</span>(
-<a href=#626 id=626 data-nosnippet>626</a>            <span class="string">"StakeTableProxy owner {owner_addr:#x} is not the OpsTimelock {timelock_addr:#x}"
-<a href=#627 id=627 data-nosnippet>627</a>        </span>);
-<a href=#628 id=628 data-nosnippet>628</a>    }
-<a href=#629 id=629 data-nosnippet>629</a>
-<a href=#630 id=630 data-nosnippet>630</a>    <span class="comment">// V3 requires V2 as a prerequisite.
-<a href=#631 id=631 data-nosnippet>631</a>    </span><span class="kw">let </span>version = proxy.getVersion().call().<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#632 id=632 data-nosnippet>632</a>    <span class="kw">if </span>version.majorVersion &lt; <span class="number">2 </span>{
-<a href=#633 id=633 data-nosnippet>633</a>        <span class="macro">anyhow::bail!</span>(
-<a href=#634 id=634 data-nosnippet>634</a>            <span class="string">"StakeTableProxy must be at major version &gt;= 2 to upgrade to V3, found {}"</span>,
-<a href=#635 id=635 data-nosnippet>635</a>            version.majorVersion
-<a href=#636 id=636 data-nosnippet>636</a>        );
-<a href=#637 id=637 data-nosnippet>637</a>    }
+<a href=#522 id=522 data-nosnippet>522</a><span class="doccomment">/// Encoded timelock transactions for a stake table upgrade.
+<a href=#523 id=523 data-nosnippet>523</a>///
+<a href=#524 id=524 data-nosnippet>524</a>/// `schedule` is submitted first (by a timelock proposer), then after the delay
+<a href=#525 id=525 data-nosnippet>525</a>/// elapses `execute` is submitted (by a timelock executor).
+<a href=#526 id=526 data-nosnippet>526</a></span><span class="kw">pub struct </span>StakeTableTimelockProposal {
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">pub </span>schedule: CalldataInfo,
+<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">pub </span>execute: CalldataInfo,
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="doccomment">/// Address of the freshly deployed implementation.
+<a href=#530 id=530 data-nosnippet>530</a>    </span><span class="kw">pub </span>impl_addr: Address,
+<a href=#531 id=531 data-nosnippet>531</a>    <span class="doccomment">/// Timelock address that must submit both txs.
+<a href=#532 id=532 data-nosnippet>532</a>    </span><span class="kw">pub </span>timelock_addr: Address,
+<a href=#533 id=533 data-nosnippet>533</a>    <span class="doccomment">/// Proxy address being upgraded.
+<a href=#534 id=534 data-nosnippet>534</a>    </span><span class="kw">pub </span>proxy_addr: Address,
+<a href=#535 id=535 data-nosnippet>535</a>}
+<a href=#536 id=536 data-nosnippet>536</a><span class="doccomment">/// Encode timelock `schedule` + `execute` calldata wrapping a stake table upgrade.
+<a href=#537 id=537 data-nosnippet>537</a>///
+<a href=#538 id=538 data-nosnippet>538</a>/// The inner payload is `proxy.upgradeToAndCall(impl, init_data)` where `init_data` is the
+<a href=#539 id=539 data-nosnippet>539</a>/// reinitializer of `upgrade` (or empty if the proxy already ran it).
+<a href=#540 id=540 data-nosnippet>540</a>///
+<a href=#541 id=541 data-nosnippet>541</a>/// This is a pure encoding helper: it does not deploy contracts or make RPC calls,
+<a href=#542 id=542 data-nosnippet>542</a>/// which keeps it unit-testable without an Anvil instance.
+<a href=#543 id=543 data-nosnippet>543</a></span><span class="kw">pub fn </span>encode_stake_table_timelock_proposal(
+<a href=#544 id=544 data-nosnippet>544</a>    upgrade: <span class="kw">crate</span>::StakeTableUpgrade,
+<a href=#545 id=545 data-nosnippet>545</a>    proxy_addr: Address,
+<a href=#546 id=546 data-nosnippet>546</a>    impl_addr: Address,
+<a href=#547 id=547 data-nosnippet>547</a>    timelock_addr: Address,
+<a href=#548 id=548 data-nosnippet>548</a>    init_data: Bytes,
+<a href=#549 id=549 data-nosnippet>549</a>    params: <span class="kw-2">&amp;</span>StakeTableTimelockProposalParams,
+<a href=#550 id=550 data-nosnippet>550</a>) -&gt; <span class="prelude-ty">Result</span>&lt;StakeTableTimelockProposal&gt; {
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="comment">// Inner call: proxy.upgradeToAndCall(impl, init_data).
+<a href=#552 id=552 data-nosnippet>552</a>    </span><span class="kw">let </span>upgrade_calldata = encode_upgrade_calldata(proxy_addr, impl_addr, init_data)<span class="question-mark">?</span>;
+<a href=#553 id=553 data-nosnippet>553</a>    <span class="kw">let </span>versions = <span class="macro">format!</span>(
+<a href=#554 id=554 data-nosnippet>554</a>        <span class="string">"V{} -&gt; V{}"</span>,
+<a href=#555 id=555 data-nosnippet>555</a>        upgrade.min_previous_major(),
+<a href=#556 id=556 data-nosnippet>556</a>        upgrade.target_major()
+<a href=#557 id=557 data-nosnippet>557</a>    );
+<a href=#558 id=558 data-nosnippet>558</a>
+<a href=#559 id=559 data-nosnippet>559</a>    <span class="kw">let </span>schedule = encode_generic_calldata(
+<a href=#560 id=560 data-nosnippet>560</a>        timelock_addr,
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="string">"schedule(address target, uint256 value, bytes data, bytes32 predecessor, bytes32 salt, \
+<a href=#562 id=562 data-nosnippet>562</a>         uint256 delay)"</span>,
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="macro">vec!</span>[
+<a href=#564 id=564 data-nosnippet>564</a>            proxy_addr.to_string(),
+<a href=#565 id=565 data-nosnippet>565</a>            U256::ZERO.to_string(),
+<a href=#566 id=566 data-nosnippet>566</a>            upgrade_calldata.data.to_string(),
+<a href=#567 id=567 data-nosnippet>567</a>            B256::ZERO.to_string(),
+<a href=#568 id=568 data-nosnippet>568</a>            params.salt.to_string(),
+<a href=#569 id=569 data-nosnippet>569</a>            params.delay.to_string(),
+<a href=#570 id=570 data-nosnippet>570</a>        ],
+<a href=#571 id=571 data-nosnippet>571</a>        U256::ZERO,
+<a href=#572 id=572 data-nosnippet>572</a>    )<span class="question-mark">?
+<a href=#573 id=573 data-nosnippet>573</a>    </span>.with_description(<span class="macro">format!</span>(
+<a href=#574 id=574 data-nosnippet>574</a>        <span class="string">"Schedule StakeTable {versions} upgrade via timelock {timelock_addr:#x} (proxy \
+<a href=#575 id=575 data-nosnippet>575</a>         {proxy_addr:#x}, impl {impl_addr:#x})"
+<a href=#576 id=576 data-nosnippet>576</a>    </span>));
+<a href=#577 id=577 data-nosnippet>577</a>
+<a href=#578 id=578 data-nosnippet>578</a>    <span class="kw">let </span>execute = encode_generic_calldata(
+<a href=#579 id=579 data-nosnippet>579</a>        timelock_addr,
+<a href=#580 id=580 data-nosnippet>580</a>        <span class="string">"execute(address target, uint256 value, bytes payload, bytes32 predecessor, bytes32 salt)"</span>,
+<a href=#581 id=581 data-nosnippet>581</a>        <span class="macro">vec!</span>[
+<a href=#582 id=582 data-nosnippet>582</a>            proxy_addr.to_string(),
+<a href=#583 id=583 data-nosnippet>583</a>            U256::ZERO.to_string(),
+<a href=#584 id=584 data-nosnippet>584</a>            upgrade_calldata.data.to_string(),
+<a href=#585 id=585 data-nosnippet>585</a>            B256::ZERO.to_string(),
+<a href=#586 id=586 data-nosnippet>586</a>            params.salt.to_string(),
+<a href=#587 id=587 data-nosnippet>587</a>        ],
+<a href=#588 id=588 data-nosnippet>588</a>        U256::ZERO,
+<a href=#589 id=589 data-nosnippet>589</a>    )<span class="question-mark">?
+<a href=#590 id=590 data-nosnippet>590</a>    </span>.with_description(<span class="macro">format!</span>(
+<a href=#591 id=591 data-nosnippet>591</a>        <span class="string">"Execute StakeTable {versions} upgrade via timelock {timelock_addr:#x} (proxy \
+<a href=#592 id=592 data-nosnippet>592</a>         {proxy_addr:#x}, impl {impl_addr:#x})"
+<a href=#593 id=593 data-nosnippet>593</a>    </span>));
+<a href=#594 id=594 data-nosnippet>594</a>
+<a href=#595 id=595 data-nosnippet>595</a>    <span class="prelude-val">Ok</span>(StakeTableTimelockProposal {
+<a href=#596 id=596 data-nosnippet>596</a>        schedule,
+<a href=#597 id=597 data-nosnippet>597</a>        execute,
+<a href=#598 id=598 data-nosnippet>598</a>        impl_addr,
+<a href=#599 id=599 data-nosnippet>599</a>        timelock_addr,
+<a href=#600 id=600 data-nosnippet>600</a>        proxy_addr,
+<a href=#601 id=601 data-nosnippet>601</a>    })
+<a href=#602 id=602 data-nosnippet>602</a>}
+<a href=#603 id=603 data-nosnippet>603</a><span class="doccomment">/// Upgrade the stake table proxy to `upgrade` through a timelock owner.
+<a href=#604 id=604 data-nosnippet>604</a>///
+<a href=#605 id=605 data-nosnippet>605</a>/// Deploys the implementation, then encodes `schedule(...)` and `execute(...)` timelock
+<a href=#606 id=606 data-nosnippet>606</a>/// calldata. The inner payload is `upgradeToAndCall(impl, &lt;reinitializer&gt;)` targeting the
+<a href=#607 id=607 data-nosnippet>607</a>/// stake table proxy, as in the multisig path, but routed through the timelock.
+<a href=#608 id=608 data-nosnippet>608</a></span><span class="kw">pub async fn </span>upgrade_stake_table_timelock_proposal(
+<a href=#609 id=609 data-nosnippet>609</a>    provider: <span class="kw">impl </span>Provider,
+<a href=#610 id=610 data-nosnippet>610</a>    contracts: <span class="kw-2">&amp;mut </span>Contracts,
+<a href=#611 id=611 data-nosnippet>611</a>    upgrade: <span class="kw">crate</span>::StakeTableUpgrade,
+<a href=#612 id=612 data-nosnippet>612</a>    params: StakeTableTimelockProposalParams,
+<a href=#613 id=613 data-nosnippet>613</a>) -&gt; <span class="prelude-ty">Result</span>&lt;StakeTableTimelockProposal&gt; {
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="macro">tracing::info!</span>(
+<a href=#615 id=615 data-nosnippet>615</a>        <span class="string">"Encoding StakeTableProxy -&gt; {} upgrade via timelock owner"</span>,
+<a href=#616 id=616 data-nosnippet>616</a>        upgrade.name()
+<a href=#617 id=617 data-nosnippet>617</a>    );
+<a href=#618 id=618 data-nosnippet>618</a>    <span class="kw">let </span>proxy_addr = contracts
+<a href=#619 id=619 data-nosnippet>619</a>        .address(Contract::StakeTableProxy)
+<a href=#620 id=620 data-nosnippet>620</a>        .ok_or_else(|| <span class="macro">anyhow!</span>(<span class="string">"StakeTableProxy not found, can't upgrade"</span>))<span class="question-mark">?</span>;
+<a href=#621 id=621 data-nosnippet>621</a>
+<a href=#622 id=622 data-nosnippet>622</a>    <span class="comment">// The proxy owner must be the OpsTimelock for this flow.
+<a href=#623 id=623 data-nosnippet>623</a>    </span><span class="kw">let </span>owner_addr = StakeTableV3::new(proxy_addr, <span class="kw-2">&amp;</span>provider)
+<a href=#624 id=624 data-nosnippet>624</a>        .owner()
+<a href=#625 id=625 data-nosnippet>625</a>        .call()
+<a href=#626 id=626 data-nosnippet>626</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#627 id=627 data-nosnippet>627</a>    <span class="kw">let </span>timelock_addr =
+<a href=#628 id=628 data-nosnippet>628</a>        derive_timelock_address_from_contract_type(OwnableContract::StakeTableProxy, contracts)<span class="question-mark">?</span>;
+<a href=#629 id=629 data-nosnippet>629</a>    <span class="kw">if </span>owner_addr != timelock_addr {
+<a href=#630 id=630 data-nosnippet>630</a>        <span class="macro">anyhow::bail!</span>(
+<a href=#631 id=631 data-nosnippet>631</a>            <span class="string">"StakeTableProxy owner {owner_addr:#x} is not the OpsTimelock {timelock_addr:#x}"
+<a href=#632 id=632 data-nosnippet>632</a>        </span>);
+<a href=#633 id=633 data-nosnippet>633</a>    }
+<a href=#634 id=634 data-nosnippet>634</a>
+<a href=#635 id=635 data-nosnippet>635</a>    upgrade.check_current_major(<span class="kw-2">&amp;</span>provider, proxy_addr).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#636 id=636 data-nosnippet>636</a>    <span class="kw">let </span>impl_addr = upgrade.deploy_implementation(<span class="kw-2">&amp;</span>provider, contracts).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#637 id=637 data-nosnippet>637</a>    <span class="kw">let </span>init_data = upgrade.init_data(<span class="kw-2">&amp;</span>provider, proxy_addr).<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#638 id=638 data-nosnippet>638</a>
-<a href=#639 id=639 data-nosnippet>639</a>    <span class="kw">let </span>v3_impl_addr = contracts
-<a href=#640 id=640 data-nosnippet>640</a>        .deploy(
-<a href=#641 id=641 data-nosnippet>641</a>            Contract::StakeTableV3,
-<a href=#642 id=642 data-nosnippet>642</a>            StakeTableV3::deploy_builder(<span class="kw-2">&amp;</span>provider),
-<a href=#643 id=643 data-nosnippet>643</a>        )
-<a href=#644 id=644 data-nosnippet>644</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#645 id=645 data-nosnippet>645</a>
-<a href=#646 id=646 data-nosnippet>646</a>    <span class="comment">// If already at V3, skip initializeV3() to avoid the "already initialized" revert.
-<a href=#647 id=647 data-nosnippet>647</a>    </span><span class="kw">let </span>init_data =
-<a href=#648 id=648 data-nosnippet>648</a>        <span class="kw">if </span><span class="kw">crate</span>::already_initialized(<span class="kw-2">&amp;</span>provider, proxy_addr, expected_major_version).<span class="kw">await</span><span class="question-mark">? </span>{
-<a href=#649 id=649 data-nosnippet>649</a>            <span class="macro">tracing::info!</span>(
-<a href=#650 id=650 data-nosnippet>650</a>                <span class="string">"StakeTableProxy already initialized at V{expected_major_version}, skipping \
-<a href=#651 id=651 data-nosnippet>651</a>                 initializeV3()"
-<a href=#652 id=652 data-nosnippet>652</a>            </span>);
-<a href=#653 id=653 data-nosnippet>653</a>            Bytes::new()
-<a href=#654 id=654 data-nosnippet>654</a>        } <span class="kw">else </span>{
-<a href=#655 id=655 data-nosnippet>655</a>            StakeTableV3::new(Address::ZERO, <span class="kw-2">&amp;</span>provider)
-<a href=#656 id=656 data-nosnippet>656</a>                .initializeV3()
-<a href=#657 id=657 data-nosnippet>657</a>                .calldata()
-<a href=#658 id=658 data-nosnippet>658</a>                .to_owned()
-<a href=#659 id=659 data-nosnippet>659</a>        };
-<a href=#660 id=660 data-nosnippet>660</a>
-<a href=#661 id=661 data-nosnippet>661</a>    encode_stake_table_v3_timelock_proposal(
-<a href=#662 id=662 data-nosnippet>662</a>        proxy_addr,
-<a href=#663 id=663 data-nosnippet>663</a>        v3_impl_addr,
-<a href=#664 id=664 data-nosnippet>664</a>        timelock_addr,
-<a href=#665 id=665 data-nosnippet>665</a>        init_data,
-<a href=#666 id=666 data-nosnippet>666</a>        <span class="kw-2">&amp;</span>params,
-<a href=#667 id=667 data-nosnippet>667</a>    )
-<a href=#668 id=668 data-nosnippet>668</a>}
-<a href=#669 id=669 data-nosnippet>669</a>
-<a href=#670 id=670 data-nosnippet>670</a><span class="attr">#[cfg(test)]
-<a href=#671 id=671 data-nosnippet>671</a></span><span class="kw">mod </span>tests {
-<a href=#672 id=672 data-nosnippet>672</a>    <span class="kw">use </span>alloy::{
-<a href=#673 id=673 data-nosnippet>673</a>        primitives::{Address, U256},
-<a href=#674 id=674 data-nosnippet>674</a>        sol_types::SolCall,
-<a href=#675 id=675 data-nosnippet>675</a>    };
-<a href=#676 id=676 data-nosnippet>676</a>    <span class="kw">use </span>hotshot_contract_adapter::sol_types::OpsTimelock;
-<a href=#677 id=677 data-nosnippet>677</a>
-<a href=#678 id=678 data-nosnippet>678</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#679 id=679 data-nosnippet>679</a>
-<a href=#680 id=680 data-nosnippet>680</a>    <span class="doccomment">/// Verify that `encode_stake_table_v3_timelock_proposal` produces non-empty
-<a href=#681 id=681 data-nosnippet>681</a>    /// `schedule` + `execute` calldata targeting the timelock, with the inner
-<a href=#682 id=682 data-nosnippet>682</a>    /// payload matching `proxy.upgradeToAndCall(v3_impl, initializeV3())`.
-<a href=#683 id=683 data-nosnippet>683</a>    </span><span class="attr">#[test]
-<a href=#684 id=684 data-nosnippet>684</a>    </span><span class="kw">fn </span>test_encode_stake_table_v3_timelock_proposal() -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
-<a href=#685 id=685 data-nosnippet>685</a>        <span class="kw">let </span>proxy_addr = Address::random();
-<a href=#686 id=686 data-nosnippet>686</a>        <span class="kw">let </span>v3_impl_addr = Address::random();
-<a href=#687 id=687 data-nosnippet>687</a>        <span class="kw">let </span>timelock_addr = Address::random();
-<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw">let </span>salt = B256::repeat_byte(<span class="number">0x42</span>);
-<a href=#689 id=689 data-nosnippet>689</a>        <span class="kw">let </span>delay = U256::from(<span class="number">3600</span>);
-<a href=#690 id=690 data-nosnippet>690</a>        <span class="kw">let </span>init_data: Bytes = StakeTableV3::initializeV3Call {}.abi_encode().into();
-<a href=#691 id=691 data-nosnippet>691</a>
-<a href=#692 id=692 data-nosnippet>692</a>        <span class="kw">let </span>proposal = encode_stake_table_v3_timelock_proposal(
-<a href=#693 id=693 data-nosnippet>693</a>            proxy_addr,
-<a href=#694 id=694 data-nosnippet>694</a>            v3_impl_addr,
-<a href=#695 id=695 data-nosnippet>695</a>            timelock_addr,
-<a href=#696 id=696 data-nosnippet>696</a>            init_data.clone(),
-<a href=#697 id=697 data-nosnippet>697</a>            <span class="kw-2">&amp;</span>StakeTableV3TimelockProposalParams { salt, delay },
-<a href=#698 id=698 data-nosnippet>698</a>        )<span class="question-mark">?</span>;
-<a href=#699 id=699 data-nosnippet>699</a>
-<a href=#700 id=700 data-nosnippet>700</a>        <span class="macro">assert_eq!</span>(proposal.timelock_addr, timelock_addr);
-<a href=#701 id=701 data-nosnippet>701</a>        <span class="macro">assert_eq!</span>(proposal.v3_impl_addr, v3_impl_addr);
-<a href=#702 id=702 data-nosnippet>702</a>        <span class="macro">assert_eq!</span>(proposal.schedule.to, timelock_addr);
-<a href=#703 id=703 data-nosnippet>703</a>        <span class="macro">assert_eq!</span>(proposal.execute.to, timelock_addr);
-<a href=#704 id=704 data-nosnippet>704</a>        <span class="macro">assert!</span>(proposal.schedule.data.len() &gt; <span class="number">4</span>);
-<a href=#705 id=705 data-nosnippet>705</a>        <span class="macro">assert!</span>(proposal.execute.data.len() &gt; <span class="number">4</span>);
-<a href=#706 id=706 data-nosnippet>706</a>
-<a href=#707 id=707 data-nosnippet>707</a>        <span class="comment">// The inner payload the timelock will run is
-<a href=#708 id=708 data-nosnippet>708</a>        // `proxy.upgradeToAndCall(v3_impl, initializeV3())`.
-<a href=#709 id=709 data-nosnippet>709</a>        </span><span class="kw">let </span>expected_inner: Bytes = StakeTableV3::upgradeToAndCallCall {
-<a href=#710 id=710 data-nosnippet>710</a>            newImplementation: v3_impl_addr,
-<a href=#711 id=711 data-nosnippet>711</a>            data: init_data,
-<a href=#712 id=712 data-nosnippet>712</a>        }
-<a href=#713 id=713 data-nosnippet>713</a>        .abi_encode()
-<a href=#714 id=714 data-nosnippet>714</a>        .into();
-<a href=#715 id=715 data-nosnippet>715</a>
-<a href=#716 id=716 data-nosnippet>716</a>        <span class="kw">let </span>expected_schedule = OpsTimelock::scheduleCall {
-<a href=#717 id=717 data-nosnippet>717</a>            target: proxy_addr,
-<a href=#718 id=718 data-nosnippet>718</a>            value: U256::ZERO,
-<a href=#719 id=719 data-nosnippet>719</a>            data: expected_inner.clone(),
-<a href=#720 id=720 data-nosnippet>720</a>            predecessor: B256::ZERO,
-<a href=#721 id=721 data-nosnippet>721</a>            salt,
-<a href=#722 id=722 data-nosnippet>722</a>            delay,
-<a href=#723 id=723 data-nosnippet>723</a>        }
-<a href=#724 id=724 data-nosnippet>724</a>        .abi_encode();
-<a href=#725 id=725 data-nosnippet>725</a>        <span class="macro">assert_eq!</span>(proposal.schedule.data.to_vec(), expected_schedule);
-<a href=#726 id=726 data-nosnippet>726</a>
-<a href=#727 id=727 data-nosnippet>727</a>        <span class="kw">let </span>expected_execute = OpsTimelock::executeCall {
-<a href=#728 id=728 data-nosnippet>728</a>            target: proxy_addr,
-<a href=#729 id=729 data-nosnippet>729</a>            value: U256::ZERO,
-<a href=#730 id=730 data-nosnippet>730</a>            payload: expected_inner,
-<a href=#731 id=731 data-nosnippet>731</a>            predecessor: B256::ZERO,
-<a href=#732 id=732 data-nosnippet>732</a>            salt,
-<a href=#733 id=733 data-nosnippet>733</a>        }
-<a href=#734 id=734 data-nosnippet>734</a>        .abi_encode();
-<a href=#735 id=735 data-nosnippet>735</a>        <span class="macro">assert_eq!</span>(proposal.execute.data.to_vec(), expected_execute);
-<a href=#736 id=736 data-nosnippet>736</a>
-<a href=#737 id=737 data-nosnippet>737</a>        <span class="prelude-val">Ok</span>(())
-<a href=#738 id=738 data-nosnippet>738</a>    }
-<a href=#739 id=739 data-nosnippet>739</a>
-<a href=#740 id=740 data-nosnippet>740</a>    <span class="doccomment">/// When the proxy is already at V3, the inner `upgradeToAndCall` carries
-<a href=#741 id=741 data-nosnippet>741</a>    /// empty init data so we don't re-run `initializeV3()`.
-<a href=#742 id=742 data-nosnippet>742</a>    </span><span class="attr">#[test]
-<a href=#743 id=743 data-nosnippet>743</a>    </span><span class="kw">fn </span>test_encode_stake_table_v3_timelock_proposal_already_initialized() -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
-<a href=#744 id=744 data-nosnippet>744</a>        <span class="kw">let </span>proxy_addr = Address::random();
-<a href=#745 id=745 data-nosnippet>745</a>        <span class="kw">let </span>v3_impl_addr = Address::random();
-<a href=#746 id=746 data-nosnippet>746</a>        <span class="kw">let </span>timelock_addr = Address::random();
-<a href=#747 id=747 data-nosnippet>747</a>        <span class="kw">let </span>salt = B256::ZERO;
-<a href=#748 id=748 data-nosnippet>748</a>        <span class="kw">let </span>delay = U256::ZERO;
-<a href=#749 id=749 data-nosnippet>749</a>
-<a href=#750 id=750 data-nosnippet>750</a>        <span class="kw">let </span>proposal = encode_stake_table_v3_timelock_proposal(
-<a href=#751 id=751 data-nosnippet>751</a>            proxy_addr,
-<a href=#752 id=752 data-nosnippet>752</a>            v3_impl_addr,
-<a href=#753 id=753 data-nosnippet>753</a>            timelock_addr,
-<a href=#754 id=754 data-nosnippet>754</a>            Bytes::new(),
-<a href=#755 id=755 data-nosnippet>755</a>            <span class="kw-2">&amp;</span>StakeTableV3TimelockProposalParams { salt, delay },
-<a href=#756 id=756 data-nosnippet>756</a>        )<span class="question-mark">?</span>;
-<a href=#757 id=757 data-nosnippet>757</a>
-<a href=#758 id=758 data-nosnippet>758</a>        <span class="kw">let </span>expected_inner: Bytes = StakeTableV3::upgradeToAndCallCall {
-<a href=#759 id=759 data-nosnippet>759</a>            newImplementation: v3_impl_addr,
-<a href=#760 id=760 data-nosnippet>760</a>            data: Bytes::new(),
-<a href=#761 id=761 data-nosnippet>761</a>        }
-<a href=#762 id=762 data-nosnippet>762</a>        .abi_encode()
-<a href=#763 id=763 data-nosnippet>763</a>        .into();
-<a href=#764 id=764 data-nosnippet>764</a>
-<a href=#765 id=765 data-nosnippet>765</a>        <span class="kw">let </span>expected_schedule = OpsTimelock::scheduleCall {
-<a href=#766 id=766 data-nosnippet>766</a>            target: proxy_addr,
-<a href=#767 id=767 data-nosnippet>767</a>            value: U256::ZERO,
-<a href=#768 id=768 data-nosnippet>768</a>            data: expected_inner,
-<a href=#769 id=769 data-nosnippet>769</a>            predecessor: B256::ZERO,
-<a href=#770 id=770 data-nosnippet>770</a>            salt,
-<a href=#771 id=771 data-nosnippet>771</a>            delay,
-<a href=#772 id=772 data-nosnippet>772</a>        }
-<a href=#773 id=773 data-nosnippet>773</a>        .abi_encode();
-<a href=#774 id=774 data-nosnippet>774</a>        <span class="macro">assert_eq!</span>(proposal.schedule.data.to_vec(), expected_schedule);
-<a href=#775 id=775 data-nosnippet>775</a>
-<a href=#776 id=776 data-nosnippet>776</a>        <span class="prelude-val">Ok</span>(())
-<a href=#777 id=777 data-nosnippet>777</a>    }
-<a href=#778 id=778 data-nosnippet>778</a>}
+<a href=#639 id=639 data-nosnippet>639</a>    encode_stake_table_timelock_proposal(
+<a href=#640 id=640 data-nosnippet>640</a>        upgrade,
+<a href=#641 id=641 data-nosnippet>641</a>        proxy_addr,
+<a href=#642 id=642 data-nosnippet>642</a>        impl_addr,
+<a href=#643 id=643 data-nosnippet>643</a>        timelock_addr,
+<a href=#644 id=644 data-nosnippet>644</a>        init_data,
+<a href=#645 id=645 data-nosnippet>645</a>        <span class="kw-2">&amp;</span>params,
+<a href=#646 id=646 data-nosnippet>646</a>    )
+<a href=#647 id=647 data-nosnippet>647</a>}
+<a href=#648 id=648 data-nosnippet>648</a><span class="attr">#[cfg(test)]
+<a href=#649 id=649 data-nosnippet>649</a></span><span class="kw">mod </span>tests {
+<a href=#650 id=650 data-nosnippet>650</a>    <span class="kw">use </span>alloy::{
+<a href=#651 id=651 data-nosnippet>651</a>        primitives::{Address, U256},
+<a href=#652 id=652 data-nosnippet>652</a>        sol_types::SolCall,
+<a href=#653 id=653 data-nosnippet>653</a>    };
+<a href=#654 id=654 data-nosnippet>654</a>    <span class="kw">use </span>hotshot_contract_adapter::sol_types::{OpsTimelock, StakeTableV3, StakeTableV4};
+<a href=#655 id=655 data-nosnippet>655</a>    <span class="kw">use </span>rstest::rstest;
+<a href=#656 id=656 data-nosnippet>656</a>
+<a href=#657 id=657 data-nosnippet>657</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#658 id=658 data-nosnippet>658</a>    <span class="kw">use </span><span class="kw">crate</span>::StakeTableUpgrade;
+<a href=#659 id=659 data-nosnippet>659</a>
+<a href=#660 id=660 data-nosnippet>660</a>    <span class="doccomment">/// Verify that `encode_stake_table_timelock_proposal` produces non-empty
+<a href=#661 id=661 data-nosnippet>661</a>    /// `schedule` + `execute` calldata targeting the timelock, with the inner
+<a href=#662 id=662 data-nosnippet>662</a>    /// payload matching `proxy.upgradeToAndCall(impl, initializeV&lt;n&gt;())`.
+<a href=#663 id=663 data-nosnippet>663</a>    </span><span class="attr">#[rstest]
+<a href=#664 id=664 data-nosnippet>664</a>    #[case::v3(
+<a href=#665 id=665 data-nosnippet>665</a>        StakeTableUpgrade::V3,
+<a href=#666 id=666 data-nosnippet>666</a>        StakeTableV3::initializeV3Call {}.abi_encode().into()
+<a href=#667 id=667 data-nosnippet>667</a>    )]
+<a href=#668 id=668 data-nosnippet>668</a>    #[case::v4(
+<a href=#669 id=669 data-nosnippet>669</a>        StakeTableUpgrade::V4,
+<a href=#670 id=670 data-nosnippet>670</a>        StakeTableV4::initializeV4Call {}.abi_encode().into()
+<a href=#671 id=671 data-nosnippet>671</a>    )]
+<a href=#672 id=672 data-nosnippet>672</a>    </span><span class="kw">fn </span>test_encode_stake_table_timelock_proposal(
+<a href=#673 id=673 data-nosnippet>673</a>        <span class="attr">#[case] </span>upgrade: StakeTableUpgrade,
+<a href=#674 id=674 data-nosnippet>674</a>        <span class="attr">#[case] </span>init_data: Bytes,
+<a href=#675 id=675 data-nosnippet>675</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#676 id=676 data-nosnippet>676</a>        <span class="kw">let </span>proxy_addr = Address::random();
+<a href=#677 id=677 data-nosnippet>677</a>        <span class="kw">let </span>impl_addr = Address::random();
+<a href=#678 id=678 data-nosnippet>678</a>        <span class="kw">let </span>timelock_addr = Address::random();
+<a href=#679 id=679 data-nosnippet>679</a>        <span class="kw">let </span>salt = B256::repeat_byte(<span class="number">0x42</span>);
+<a href=#680 id=680 data-nosnippet>680</a>        <span class="kw">let </span>delay = U256::from(<span class="number">3600</span>);
+<a href=#681 id=681 data-nosnippet>681</a>
+<a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">let </span>proposal = encode_stake_table_timelock_proposal(
+<a href=#683 id=683 data-nosnippet>683</a>            upgrade,
+<a href=#684 id=684 data-nosnippet>684</a>            proxy_addr,
+<a href=#685 id=685 data-nosnippet>685</a>            impl_addr,
+<a href=#686 id=686 data-nosnippet>686</a>            timelock_addr,
+<a href=#687 id=687 data-nosnippet>687</a>            init_data.clone(),
+<a href=#688 id=688 data-nosnippet>688</a>            <span class="kw-2">&amp;</span>StakeTableTimelockProposalParams { salt, delay },
+<a href=#689 id=689 data-nosnippet>689</a>        )<span class="question-mark">?</span>;
+<a href=#690 id=690 data-nosnippet>690</a>
+<a href=#691 id=691 data-nosnippet>691</a>        <span class="macro">assert_eq!</span>(proposal.proxy_addr, proxy_addr);
+<a href=#692 id=692 data-nosnippet>692</a>        <span class="macro">assert_eq!</span>(proposal.impl_addr, impl_addr);
+<a href=#693 id=693 data-nosnippet>693</a>        <span class="macro">assert_eq!</span>(proposal.timelock_addr, timelock_addr);
+<a href=#694 id=694 data-nosnippet>694</a>        <span class="macro">assert_eq!</span>(proposal.schedule.to, timelock_addr);
+<a href=#695 id=695 data-nosnippet>695</a>        <span class="macro">assert_eq!</span>(proposal.execute.to, timelock_addr);
+<a href=#696 id=696 data-nosnippet>696</a>        <span class="macro">assert_eq!</span>(proposal.schedule.value, U256::ZERO);
+<a href=#697 id=697 data-nosnippet>697</a>        <span class="macro">assert_eq!</span>(proposal.execute.value, U256::ZERO);
+<a href=#698 id=698 data-nosnippet>698</a>        <span class="macro">assert!</span>(proposal.schedule.data.len() &gt; <span class="number">4</span>);
+<a href=#699 id=699 data-nosnippet>699</a>        <span class="macro">assert!</span>(proposal.execute.data.len() &gt; <span class="number">4</span>);
+<a href=#700 id=700 data-nosnippet>700</a>
+<a href=#701 id=701 data-nosnippet>701</a>        <span class="comment">// The inner payload the timelock will run is
+<a href=#702 id=702 data-nosnippet>702</a>        // `proxy.upgradeToAndCall(impl, initializeV&lt;n&gt;())`.
+<a href=#703 id=703 data-nosnippet>703</a>        </span><span class="kw">let </span>expected_inner: Bytes = StakeTableV4::upgradeToAndCallCall {
+<a href=#704 id=704 data-nosnippet>704</a>            newImplementation: impl_addr,
+<a href=#705 id=705 data-nosnippet>705</a>            data: init_data,
+<a href=#706 id=706 data-nosnippet>706</a>        }
+<a href=#707 id=707 data-nosnippet>707</a>        .abi_encode()
+<a href=#708 id=708 data-nosnippet>708</a>        .into();
+<a href=#709 id=709 data-nosnippet>709</a>
+<a href=#710 id=710 data-nosnippet>710</a>        <span class="kw">let </span>schedule = OpsTimelock::scheduleCall::abi_decode(<span class="kw-2">&amp;</span>proposal.schedule.data)<span class="question-mark">?</span>;
+<a href=#711 id=711 data-nosnippet>711</a>        <span class="macro">assert_eq!</span>(schedule.target, proxy_addr);
+<a href=#712 id=712 data-nosnippet>712</a>        <span class="macro">assert_eq!</span>(schedule.value, U256::ZERO);
+<a href=#713 id=713 data-nosnippet>713</a>        <span class="macro">assert_eq!</span>(schedule.data, expected_inner);
+<a href=#714 id=714 data-nosnippet>714</a>        <span class="macro">assert_eq!</span>(schedule.predecessor, B256::ZERO);
+<a href=#715 id=715 data-nosnippet>715</a>        <span class="macro">assert_eq!</span>(schedule.salt, salt);
+<a href=#716 id=716 data-nosnippet>716</a>        <span class="macro">assert_eq!</span>(schedule.delay, delay);
+<a href=#717 id=717 data-nosnippet>717</a>
+<a href=#718 id=718 data-nosnippet>718</a>        <span class="kw">let </span>execute = OpsTimelock::executeCall::abi_decode(<span class="kw-2">&amp;</span>proposal.execute.data)<span class="question-mark">?</span>;
+<a href=#719 id=719 data-nosnippet>719</a>        <span class="macro">assert_eq!</span>(execute.target, proxy_addr);
+<a href=#720 id=720 data-nosnippet>720</a>        <span class="macro">assert_eq!</span>(execute.value, U256::ZERO);
+<a href=#721 id=721 data-nosnippet>721</a>        <span class="macro">assert_eq!</span>(execute.payload, expected_inner);
+<a href=#722 id=722 data-nosnippet>722</a>        <span class="macro">assert_eq!</span>(execute.predecessor, B256::ZERO);
+<a href=#723 id=723 data-nosnippet>723</a>        <span class="macro">assert_eq!</span>(execute.salt, salt);
+<a href=#724 id=724 data-nosnippet>724</a>
+<a href=#725 id=725 data-nosnippet>725</a>        <span class="kw">let </span>expected_schedule = OpsTimelock::scheduleCall {
+<a href=#726 id=726 data-nosnippet>726</a>            target: proxy_addr,
+<a href=#727 id=727 data-nosnippet>727</a>            value: U256::ZERO,
+<a href=#728 id=728 data-nosnippet>728</a>            data: expected_inner.clone(),
+<a href=#729 id=729 data-nosnippet>729</a>            predecessor: B256::ZERO,
+<a href=#730 id=730 data-nosnippet>730</a>            salt,
+<a href=#731 id=731 data-nosnippet>731</a>            delay,
+<a href=#732 id=732 data-nosnippet>732</a>        }
+<a href=#733 id=733 data-nosnippet>733</a>        .abi_encode();
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="macro">assert_eq!</span>(proposal.schedule.data.to_vec(), expected_schedule);
+<a href=#735 id=735 data-nosnippet>735</a>
+<a href=#736 id=736 data-nosnippet>736</a>        <span class="kw">let </span>expected_execute = OpsTimelock::executeCall {
+<a href=#737 id=737 data-nosnippet>737</a>            target: proxy_addr,
+<a href=#738 id=738 data-nosnippet>738</a>            value: U256::ZERO,
+<a href=#739 id=739 data-nosnippet>739</a>            payload: expected_inner,
+<a href=#740 id=740 data-nosnippet>740</a>            predecessor: B256::ZERO,
+<a href=#741 id=741 data-nosnippet>741</a>            salt,
+<a href=#742 id=742 data-nosnippet>742</a>        }
+<a href=#743 id=743 data-nosnippet>743</a>        .abi_encode();
+<a href=#744 id=744 data-nosnippet>744</a>        <span class="macro">assert_eq!</span>(proposal.execute.data.to_vec(), expected_execute);
+<a href=#745 id=745 data-nosnippet>745</a>
+<a href=#746 id=746 data-nosnippet>746</a>        <span class="prelude-val">Ok</span>(())
+<a href=#747 id=747 data-nosnippet>747</a>    }
+<a href=#748 id=748 data-nosnippet>748</a>
+<a href=#749 id=749 data-nosnippet>749</a>    <span class="doccomment">/// When the proxy is already at the target version, the inner `upgradeToAndCall`
+<a href=#750 id=750 data-nosnippet>750</a>    /// carries empty init data in both the `schedule` and the `execute` call, so the
+<a href=#751 id=751 data-nosnippet>751</a>    /// reinitializer does not run again.
+<a href=#752 id=752 data-nosnippet>752</a>    </span><span class="attr">#[rstest]
+<a href=#753 id=753 data-nosnippet>753</a>    #[case::v3(StakeTableUpgrade::V3, B256::ZERO)]
+<a href=#754 id=754 data-nosnippet>754</a>    #[case::v4(StakeTableUpgrade::V4, B256::repeat_byte(<span class="number">0x07</span>))]
+<a href=#755 id=755 data-nosnippet>755</a>    </span><span class="kw">fn </span>test_encode_stake_table_timelock_proposal_already_initialized(
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="attr">#[case] </span>upgrade: StakeTableUpgrade,
+<a href=#757 id=757 data-nosnippet>757</a>        <span class="attr">#[case] </span>salt: B256,
+<a href=#758 id=758 data-nosnippet>758</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#759 id=759 data-nosnippet>759</a>        <span class="kw">let </span>proxy_addr = Address::random();
+<a href=#760 id=760 data-nosnippet>760</a>        <span class="kw">let </span>impl_addr = Address::random();
+<a href=#761 id=761 data-nosnippet>761</a>        <span class="kw">let </span>timelock_addr = Address::random();
+<a href=#762 id=762 data-nosnippet>762</a>        <span class="kw">let </span>delay = U256::ZERO;
+<a href=#763 id=763 data-nosnippet>763</a>
+<a href=#764 id=764 data-nosnippet>764</a>        <span class="kw">let </span>proposal = encode_stake_table_timelock_proposal(
+<a href=#765 id=765 data-nosnippet>765</a>            upgrade,
+<a href=#766 id=766 data-nosnippet>766</a>            proxy_addr,
+<a href=#767 id=767 data-nosnippet>767</a>            impl_addr,
+<a href=#768 id=768 data-nosnippet>768</a>            timelock_addr,
+<a href=#769 id=769 data-nosnippet>769</a>            Bytes::new(),
+<a href=#770 id=770 data-nosnippet>770</a>            <span class="kw-2">&amp;</span>StakeTableTimelockProposalParams { salt, delay },
+<a href=#771 id=771 data-nosnippet>771</a>        )<span class="question-mark">?</span>;
+<a href=#772 id=772 data-nosnippet>772</a>
+<a href=#773 id=773 data-nosnippet>773</a>        <span class="kw">let </span>expected_inner: Bytes = StakeTableV4::upgradeToAndCallCall {
+<a href=#774 id=774 data-nosnippet>774</a>            newImplementation: impl_addr,
+<a href=#775 id=775 data-nosnippet>775</a>            data: Bytes::new(),
+<a href=#776 id=776 data-nosnippet>776</a>        }
+<a href=#777 id=777 data-nosnippet>777</a>        .abi_encode()
+<a href=#778 id=778 data-nosnippet>778</a>        .into();
+<a href=#779 id=779 data-nosnippet>779</a>
+<a href=#780 id=780 data-nosnippet>780</a>        <span class="kw">let </span>expected_schedule = OpsTimelock::scheduleCall {
+<a href=#781 id=781 data-nosnippet>781</a>            target: proxy_addr,
+<a href=#782 id=782 data-nosnippet>782</a>            value: U256::ZERO,
+<a href=#783 id=783 data-nosnippet>783</a>            data: expected_inner.clone(),
+<a href=#784 id=784 data-nosnippet>784</a>            predecessor: B256::ZERO,
+<a href=#785 id=785 data-nosnippet>785</a>            salt,
+<a href=#786 id=786 data-nosnippet>786</a>            delay,
+<a href=#787 id=787 data-nosnippet>787</a>        }
+<a href=#788 id=788 data-nosnippet>788</a>        .abi_encode();
+<a href=#789 id=789 data-nosnippet>789</a>        <span class="macro">assert_eq!</span>(proposal.schedule.data.to_vec(), expected_schedule);
+<a href=#790 id=790 data-nosnippet>790</a>
+<a href=#791 id=791 data-nosnippet>791</a>        <span class="kw">let </span>expected_execute = OpsTimelock::executeCall {
+<a href=#792 id=792 data-nosnippet>792</a>            target: proxy_addr,
+<a href=#793 id=793 data-nosnippet>793</a>            value: U256::ZERO,
+<a href=#794 id=794 data-nosnippet>794</a>            payload: expected_inner,
+<a href=#795 id=795 data-nosnippet>795</a>            predecessor: B256::ZERO,
+<a href=#796 id=796 data-nosnippet>796</a>            salt,
+<a href=#797 id=797 data-nosnippet>797</a>        }
+<a href=#798 id=798 data-nosnippet>798</a>        .abi_encode();
+<a href=#799 id=799 data-nosnippet>799</a>        <span class="macro">assert_eq!</span>(proposal.execute.data.to_vec(), expected_execute);
+<a href=#800 id=800 data-nosnippet>800</a>
+<a href=#801 id=801 data-nosnippet>801</a>        <span class="prelude-val">Ok</span>(())
+<a href=#802 id=802 data-nosnippet>802</a>    }
+<a href=#803 id=803 data-nosnippet>803</a>}
 </code></pre></div></section></main></body></html>
