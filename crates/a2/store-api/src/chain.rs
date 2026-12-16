@@ -170,7 +170,7 @@ impl Record {
     }
 }
 
-/// What the store finds a height by: a commitment, or a time.
+/// What the store finds a height by: a commitment, a time, or a certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     /// The block's hash, which its certificates sign.
@@ -186,6 +186,10 @@ pub enum Lookup {
 
     /// The newest stored block from before this time.
     Before(SystemTime),
+
+    /// The earliest stored block from this height on that the store holds a `Certificate2` of,
+    /// which decided it directly.
+    Cert2From(BlockNumber),
 }
 
 /// A part of a height that is stored apart from its item, and can arrive after it.

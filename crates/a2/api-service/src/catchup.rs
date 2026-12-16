@@ -29,7 +29,7 @@ use hotshot_types::{
     utils::root_block_in_epoch,
 };
 use jf_merkle_tree_compat::MerkleTreeScheme;
-use store_api::{RewardBalances, StateRow, Store};
+use store_api::{Lookup, RewardBalances, StateRow, Store};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -38,9 +38,11 @@ use crate::{
     request::{parse, required},
 };
 
-/// How many heights a leaf chain spans at most, from its first leaf to the one a Certificate2
-/// decides directly.
-const LEAF_CHAIN_LIMIT: u64 = 256;
+/// The most bytes of leaves, bincode-encoded, in one leaf chain response.
+///
+/// Main's nodes cut their leaf chains to the same size: one request-response message, less room
+/// for the message envelope.
+const LEAF_CHAIN_BYTES: usize = 10 * 1024 * 1024 - 64 * 1024;
 
 /// Catchup answered from one store.
 pub(crate) struct Catchup {
@@ -117,26 +119,48 @@ impl Catchup {
     }
 
     /// The leaves from `height` to the first one a Certificate2 the store holds decides
-    /// directly, with that certificate.
+    /// directly, with that certificate, in at most `max_bytes` of bincode.
+    ///
+    /// The leaf at `height` and the decided one always come. A chain whose leaves do not all fit
+    /// is cut: the leaves from `height` on that fit, then the decided leaf after a gap. The asker
+    /// asks again from the first missing height for the rest. A leaf the store lacks cuts the
+    /// chain the same way.
     async fn leaf_chain(
         &self,
         height: u64,
+        max_bytes: usize,
     ) -> anyhow::Result<(Vec<Leaf2>, Certificate2<SeqTypes>)> {
-        let mut leaves = Vec::new();
-        for h in height..height.saturating_add(LEAF_CHAIN_LIMIT) {
-            let item = self
-                .store
-                .item(BlockNumber::new(h))
-                .await?
-                .ok_or_else(|| not_found(format!("no leaf at height {h}")))?;
-            leaves.push(item.proposal);
-            if let Some(cert2) = self.store.cert2(BlockNumber::new(h)).await? {
-                return Ok((leaves, cert2));
-            }
+        let decided = self
+            .store
+            .height_of(&Lookup::Cert2From(BlockNumber::new(height)))
+            .await?
+            .ok_or_else(|| not_found(format!("no Certificate2 from height {height} on")))?;
+        let cert2 = self
+            .store
+            .cert2(decided)
+            .await?
+            .ok_or_else(|| not_found(format!("no Certificate2 of height {decided}")))?;
+        let first = self.leaf(height).await?;
+        if *decided == height {
+            return Ok((vec![first], cert2));
         }
-        Err(not_found(format!(
-            "no Certificate2 within {LEAF_CHAIN_LIMIT} heights from {height}"
-        )))
+        let last = self.leaf(*decided).await?;
+        let mut room = max_bytes
+            .saturating_sub(encoded_size(&first)?)
+            .saturating_sub(encoded_size(&last)?);
+        let mut leaves = vec![first];
+        for h in height + 1..*decided {
+            let Some(item) = self.store.item(BlockNumber::new(h)).await? else {
+                break;
+            };
+            let Some(left) = room.checked_sub(encoded_size(&item.proposal)?) else {
+                break;
+            };
+            room = left;
+            leaves.push(item.proposal);
+        }
+        leaves.push(last);
+        Ok((leaves, cert2))
     }
 
     /// The Certificate2 that decided the block of `height` directly.
@@ -161,12 +185,16 @@ impl Catchup {
     }
 
     async fn header(&self, height: u64) -> anyhow::Result<Header> {
+        Ok(self.leaf(height).await?.block_header().clone())
+    }
+
+    async fn leaf(&self, height: u64) -> anyhow::Result<Leaf2> {
         let item = self
             .store
             .item(BlockNumber::new(height))
             .await?
-            .ok_or_else(|| not_found(format!("no header at height {height}")))?;
-        Ok(item.proposal.block_header().clone())
+            .ok_or_else(|| not_found(format!("no leaf at height {height}")))?;
+        Ok(item.proposal)
     }
 
     async fn row(&self, height: u64) -> anyhow::Result<StateRow> {
@@ -184,7 +212,10 @@ impl CatchupService for Catchup {
         request: Request<proto::GetCatchupLeafChainRequest>,
     ) -> Result<Response<proto::CatchupLeafChainResponse>, Status> {
         let height = required(request.into_inner().height, "height")?;
-        let (leaves, cert2) = self.leaf_chain(height).await.map_err(to_status)?;
+        let (leaves, cert2) = self
+            .leaf_chain(height, LEAF_CHAIN_BYTES)
+            .await
+            .map_err(to_status)?;
         Ok(Response::new((leaves.as_slice(), Some(&cert2)).try_into()?))
     }
 
@@ -318,7 +349,7 @@ impl v1::CatchupApi for Catchup {
     }
 
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<Leaf2>> {
-        Ok(self.leaf_chain(height).await?.0)
+        Ok(self.leaf_chain(height, LEAF_CHAIN_BYTES).await?.0)
     }
 
     async fn get_cert2(&self, height: u64) -> anyhow::Result<Certificate2<SeqTypes>> {
@@ -378,6 +409,11 @@ fn reward_tree_bytes(balances: RewardBalances) -> anyhow::Result<Vec<u8>> {
     Ok(bincode::serialize(&balances)?)
 }
 
+/// The size of `leaf` bincode-encoded, as main's nodes measure the leaves of a chain.
+fn encoded_size(leaf: &Leaf2) -> anyhow::Result<usize> {
+    Ok(usize::try_from(bincode::serialized_size(leaf)?)?)
+}
+
 fn not_found(message: impl Into<String>) -> anyhow::Error {
     AvailabilityError::NotFound(message.into()).into()
 }
@@ -385,3 +421,6 @@ fn not_found(message: impl Into<String>) -> anyhow::Error {
 fn bad_request(message: impl Into<String>) -> anyhow::Error {
     AvailabilityError::BadRequest(message.into()).into()
 }
+
+#[cfg(test)]
+mod tests;

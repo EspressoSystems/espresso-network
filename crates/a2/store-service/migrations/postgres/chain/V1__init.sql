@@ -16,6 +16,7 @@ CREATE TABLE chain_parts (
     data   BYTEA NOT NULL,
     PRIMARY KEY (height, part)
 );
+CREATE INDEX chain_parts_part ON chain_parts (part, height);
 CREATE TABLE chain_transactions (
     hash         BYTEA NOT NULL,
     height       BIGINT NOT NULL,

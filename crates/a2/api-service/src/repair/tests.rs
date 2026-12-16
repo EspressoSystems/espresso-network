@@ -883,7 +883,7 @@ fn committee() -> Vec<PeerConfig<SeqTypes>> {
 }
 
 /// A Certificate2 deciding `leaf` in epoch 1, signed by the keys `signers`.
-fn cert2(leaf: &Leaf2, signers: &[u64]) -> Certificate2<SeqTypes> {
+pub(crate) fn cert2(leaf: &Leaf2, signers: &[u64]) -> Certificate2<SeqTypes> {
     cert2_in(leaf, signers, 1)
 }
 

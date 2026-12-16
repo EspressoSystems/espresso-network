@@ -155,6 +155,16 @@ impl Backend for Mem {
                     let time = seconds_up(time);
                     rows.rev().find(|(_, row)| row.time < time)
                 },
+                Lookup::Cert2From(from) => {
+                    return state
+                        .parts
+                        .range((from, Part::Cert2)..)
+                        .map(|(&key, _)| key)
+                        .find(|&(height, part)| {
+                            part == Part::Cert2 && state.rows.contains_key(&height)
+                        })
+                        .map(|(height, _)| height);
+                },
             };
             found.map(|(&height, _)| height)
         }))

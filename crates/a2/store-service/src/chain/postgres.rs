@@ -445,6 +445,20 @@ impl Backend for Postgres {
                 .await?;
                 return height.map(block).transpose();
             },
+            Lookup::Cert2From(from) => {
+                let height: Option<i64> = sqlx::query_scalar(
+                    "SELECT p.height FROM chain_parts p
+                       JOIN chain_items i ON i.height = p.height
+                      WHERE p.part = $1 AND p.height >= greatest($2, (SELECT height FROM \
+                     chain_floor))
+                      ORDER BY p.height LIMIT 1",
+                )
+                .bind(id(Part::Cert2))
+                .bind(clamped(*from))
+                .fetch_optional(&self.pool)
+                .await?;
+                return height.map(block).transpose();
+            },
         };
         let height: Option<i64> = sqlx::query_scalar(sql)
             .bind(&value[..])

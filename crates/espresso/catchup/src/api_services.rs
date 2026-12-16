@@ -35,7 +35,9 @@ use espresso_types::{
     },
 };
 use futures::{StreamExt, stream::FuturesUnordered};
-use hotshot_new_protocol::{fetch::source::PayloadSource, utils::verify_new_protocol_leaf_chain};
+use hotshot_new_protocol::{
+    fetch::source::PayloadSource, utils::verify_new_protocol_leaf_chain_parts,
+};
 use hotshot_types::{
     data::{VidCommitment, VidCommitment2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
@@ -243,29 +245,36 @@ impl StateCatchup for ApiServices {
         coordinator: EpochMembershipCoordinator<SeqTypes>,
         height: u64,
     ) -> anyhow::Result<Leaf2> {
-        self.first(format!("the leaf at height {height}"), |mut client| {
+        self.first(format!("the leaf at height {height}"), |client| {
             let coordinator = &coordinator;
             async move {
-                let request = GetCatchupLeafChainRequest {
-                    height: Some(height),
-                };
-                let response = client.get_catchup_leaf_chain(request).await?.into_inner();
-                let leaves: Vec<Leaf2> = bincode::deserialize(&response.leaves)?;
+                let (leaves, certificate) = leaf_chain(client.clone(), height).await?;
                 let first = leaves.first().context("an empty leaf chain")?;
                 if first.block_header().version() < NEW_PROTOCOL_VERSION {
                     return verify_legacy_leaf_chain(leaves, coordinator, height).await;
                 }
-                let certificate = response
-                    .certificate
-                    .context("a leaf chain without its certificate")?;
-                let certificate: Certificate2<SeqTypes> = bincode::deserialize(&certificate)?;
+                let certificate = certificate.context("a leaf chain without its certificate")?;
                 let upgrade_lock = UpgradeLock::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
-                verify_new_protocol_leaf_chain(
+                // A cut chain's missing parts come from the same service.
+                verify_new_protocol_leaf_chain_parts(
                     leaves,
                     coordinator,
                     height,
                     &upgrade_lock,
                     certificate,
+                    |from| {
+                        let client = client.clone();
+                        async move { Ok(leaf_chain(client, from).await?.0) }
+                    },
+                    |decided| {
+                        let client = client.clone();
+                        async move {
+                            let (_, certificate) = leaf_chain(client, decided).await?;
+                            certificate
+                                .filter(|certificate| certificate.data.block_number == decided)
+                                .with_context(|| format!("no Certificate2 of height {decided}"))
+                        }
+                    },
                 )
                 .await
             }
@@ -487,6 +496,24 @@ where
         pos: field(pos)?,
         proof: nodes.iter().map(merkle_node).collect::<Result<_, _>>()?,
     })
+}
+
+/// The leaf chain from `height` that the service of `client` sends, with the Certificate2 deciding
+/// its last leaf, if the leaves are of the new protocol.
+async fn leaf_chain(
+    mut client: CatchupServiceClient<Channel>,
+    height: u64,
+) -> anyhow::Result<(Vec<Leaf2>, Option<Certificate2<SeqTypes>>)> {
+    let request = GetCatchupLeafChainRequest {
+        height: Some(height),
+    };
+    let response = client.get_catchup_leaf_chain(request).await?.into_inner();
+    let leaves = bincode::deserialize(&response.leaves)?;
+    let certificate = response
+        .certificate
+        .map(|certificate| bincode::deserialize(&certificate))
+        .transpose()?;
+    Ok((leaves, certificate))
 }
 
 /// The payload `commitment` names, from the payload route of the API service at `url`, or `None`

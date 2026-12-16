@@ -156,6 +156,7 @@ impl proto::store_server::Store for Service {
             Some(Sent::BeforeUnixNanos(nanos)) => {
                 Lookup::Before(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
             },
+            Some(Sent::Cert2From(height)) => Lookup::Cert2From(BlockNumber::new(height)),
             None => return Err(Status::invalid_argument("no lookup")),
         };
         let height = self.store.height_of(&lookup).await.map_err(internal)?;

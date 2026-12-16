@@ -173,6 +173,7 @@ impl Store for RemoteStore {
                 let nanos = since.unwrap_or_default().as_nanos();
                 Sent::BeforeUnixNanos(u64::try_from(nanos).unwrap_or(u64::MAX))
             },
+            Lookup::Cert2From(height) => Sent::Cert2From(**height),
         };
         let request = proto::GetHeightRequest { lookup: Some(sent) };
         let response = self.client().get_height(request).await?.into_inner();

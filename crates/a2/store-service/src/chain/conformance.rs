@@ -34,6 +34,7 @@ where
     parts_wait_for_their_item(&fresh().await).await;
     an_empty_part_is_present(&fresh().await).await;
     a_key_finds_its_height(&fresh().await).await;
+    a_certificate_finds_the_earliest_decided_height(&fresh().await).await;
     missing_heights_come_as_ranges(&fresh().await).await;
     writing_again_fills_only_what_is_missing(&fresh().await).await;
     pruning_deletes_and_refuses_what_is_before_the_floor(&fresh().await).await;
@@ -186,6 +187,29 @@ async fn a_key_finds_its_height(backend: &dyn Backend) {
         "a block from a whole second before"
     );
     assert_eq!(find(Lookup::Before(at(100.0))).await.unwrap(), Some(h(5)));
+}
+
+/// A `Certificate2` lookup finds the earliest height from its start on with the certificate and
+/// an item.
+///
+/// Pruned heights hold neither.
+async fn a_certificate_finds_the_earliest_decided_height(backend: &dyn Backend) {
+    put(backend, 2, 0, &[(Cert2, "c2")]).await;
+    put(backend, 3, 0, &[(StateCert, "s3")]).await;
+    backend
+        .put(h(5), None, vec![(Cert2, bytes("c5"))])
+        .await
+        .unwrap();
+    put(backend, 7, 0, &[(Cert2, "c7")]).await;
+    put(backend, 9, 0, &[]).await;
+    let find = |from| async move { backend.find(&Lookup::Cert2From(h(from))).await.unwrap() };
+    assert_eq!(find(0).await, Some(h(2)));
+    assert_eq!(find(2).await, Some(h(2)));
+    assert_eq!(find(3).await, Some(h(7)), "height 5 has no item");
+    assert_eq!(find(8).await, None);
+
+    backend.prune_below(h(3)).await.unwrap();
+    assert_eq!(find(0).await, Some(h(7)));
 }
 
 /// Missing heights come as ranges, cut to the window asked for.

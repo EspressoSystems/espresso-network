@@ -33,7 +33,7 @@ mod stake_tables;
 mod state;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Where repair finds other API services, and how the chain's epochs are laid out.
 #[derive(Clone, Debug)]

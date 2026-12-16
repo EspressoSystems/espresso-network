@@ -271,6 +271,10 @@ message GetHeightRequest {
 
     // The newest stored block from before this time, in nanoseconds since the Unix epoch.
     uint64 before_unix_nanos = 4;
+
+    // The earliest stored block from this height on that the store holds a Certificate2 of,
+    // which decided it directly.
+    uint64 cert2_from = 5;
   }
 }
 
