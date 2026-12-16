@@ -494,13 +494,20 @@ mod tests {
     use super::*;
     use crate::{NsTableBuilder, Payload, SeqTypes, v0_3::ChainConfig};
 
-    /// What `Payload` reads from `bytes` with `ns_table`: the transaction count, and each
-    /// namespace's id, byte length and transaction commitments, with the transactions' bytes in
-    /// place of their ranges.
-    fn expected(
-        bytes: &[u8],
-        ns_table: &NsTable,
-    ) -> (usize, Vec<(ScannedNamespace, Vec<Vec<u8>>)>, usize) {
+    /// What `Payload` reads from a payload, to check a scan against.
+    struct Expected {
+        num_transactions: usize,
+
+        /// Each namespace's id, byte length and transaction commitments, with the transactions'
+        /// bytes in place of their ranges.
+        namespaces: Vec<(ScannedNamespace, Vec<Vec<u8>>)>,
+
+        /// The bytes the transactions span together, more than the payload has if they overlap.
+        spanned: usize,
+    }
+
+    /// What `Payload` reads from `bytes` with `ns_table`.
+    fn expected(bytes: &[u8], ns_table: &NsTable) -> Expected {
         let payload = Payload::from_bytes(bytes, ns_table);
         let byte_len = payload.byte_len();
         let mut namespaces: Vec<(ScannedNamespace, Vec<Vec<u8>>)> = ns_table
@@ -522,7 +529,11 @@ mod tests {
             namespace.transactions.push(transaction.commit());
             payloads.push(transaction.payload().to_vec());
         }
-        (payload.num_transactions(ns_table), namespaces, spanned)
+        Expected {
+            num_transactions: payload.num_transactions(ns_table),
+            namespaces,
+            spanned,
+        }
     }
 
     /// Scans `bytes` fed in random pieces.
@@ -540,7 +551,11 @@ mod tests {
 
     /// Checks the scan of `bytes` against `Payload`.
     fn check(bytes: &[u8], ns_table: &NsTable, rng: &mut ChaCha20Rng) {
-        let (num_transactions, namespaces, spanned) = expected(bytes, ns_table);
+        let Expected {
+            num_transactions,
+            namespaces,
+            spanned,
+        } = expected(bytes, ns_table);
         let scanned = scan(bytes, ns_table, rng);
         assert_eq!(scanned.num_transactions, num_transactions);
         match ns_table.validate(&PayloadByteLen(bytes.len())) {
