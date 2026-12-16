@@ -15,9 +15,9 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
   BLS key as `bls_key`, and both signatures of the same input in its last segment, the SLH-DSA one first. A verifier
   that knows a node by either key can admit it, and reads from the verified token which keys signed. The node signs with
   its BLS key; the verifier accepts all three. Optional `node_name` / `company_name` claims.
-  `service.instance.id = node_name` on log records.
 - **Instance id**: `<company>-<node>-<key slug>`, where the slug is the key's tag and its first twelve characters. It is
-  built from the BLS key for as long as the token is signed with it, so loading an SLH-DSA secret changes no id.
+  `service.instance.id` on log records and the `instance` label on metrics. It is built from the BLS key for as long as
+  the token is signed with it, so loading an SLH-DSA secret changes no id.
 
 ## How we send it
 
