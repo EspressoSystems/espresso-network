@@ -2218,6 +2218,94 @@ mod tests {
         assert!(delay_row(U256::from(400u64), U256::from(300u64)).pass);
     }
 
+    // ── version-prereq row ────────────────────────────────────────────────
+
+    /// A proxy already past the proposal's target major would be downgraded; must FAIL.
+    #[rstest]
+    #[case::stake_table_v2_at_3(ContractKindArg::StakeTableV2, 3)]
+    #[case::stake_table_v3_at_4(ContractKindArg::StakeTableV3, 4)]
+    #[case::stake_table_v4_at_5(ContractKindArg::StakeTableV4, 5)]
+    #[case::esp_token_v2_at_3(ContractKindArg::EspTokenV2, 3)]
+    fn test_version_prereq_row_rejects_downgrade(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
+        assert!(row.detail.contains("downgrade"), "{}", row.detail);
+    }
+
+    /// A proxy from the previous major up to and including the target major passes
+    /// (the target is a re-verify after the upgrade ran).
+    #[rstest]
+    #[case::stake_table_v2_at_1(ContractKindArg::StakeTableV2, 1)]
+    #[case::stake_table_v2_at_2(ContractKindArg::StakeTableV2, 2)]
+    #[case::stake_table_v3_at_2(ContractKindArg::StakeTableV3, 2)]
+    #[case::stake_table_v3_at_3(ContractKindArg::StakeTableV3, 3)]
+    #[case::stake_table_v4_at_3(ContractKindArg::StakeTableV4, 3)]
+    #[case::stake_table_v4_at_4(ContractKindArg::StakeTableV4, 4)]
+    #[case::esp_token_v2_at_1(ContractKindArg::EspTokenV2, 1)]
+    #[case::esp_token_v2_at_2(ContractKindArg::EspTokenV2, 2)]
+    fn test_version_prereq_row_allows_previous_to_target(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// A proxy below the proposal's previous major skips an upgrade; must FAIL.
+    #[rstest]
+    #[case::stake_table_v3_at_1(ContractKindArg::StakeTableV3, 1)]
+    #[case::stake_table_v4_at_2(ContractKindArg::StakeTableV4, 2)]
+    fn test_version_prereq_row_rejects_too_old_proxy(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
+    }
+
+    /// A FeeContract patch upgrade has no target major, so any major from 1 up passes.
+    #[rstest]
+    #[case::at_1(1)]
+    #[case::at_2(2)]
+    fn test_version_prereq_row_fee_contract_has_no_upper_bound(#[case] proxy_major: u8) {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::FeeContract),
+            Ok(proxy_major),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// RewardClaim has no version prerequisite, so any major passes.
+    #[rstest]
+    #[case::at_0(0)]
+    #[case::at_5(5)]
+    fn test_version_prereq_row_reward_claim_has_no_prereq(#[case] proxy_major: u8) {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::RewardClaim),
+            Ok(proxy_major),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// A failed version query must FAIL the row.
+    #[test]
+    fn test_version_prereq_row_query_error_fails() {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::StakeTableV4),
+            Err(anyhow!("getVersion() reverted")),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
+    }
+
     // ── TEST:verify-safe-tx-hash-ok ────────────────────────────────────────
 
     #[test]
