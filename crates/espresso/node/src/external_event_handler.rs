@@ -7,7 +7,7 @@ use espresso_types::{PubKey, SeqTypes, v0::traits::SequencerPersistence};
 use hotshot_metrics::Counter;
 use hotshot_new_protocol::client::ClientApi;
 use hotshot_types::message::{Message, MessageKind};
-use request_response::network::Bytes;
+use request_response::network::Received;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 use vbs::{BinarySerializer, bincode_serializer::BincodeSerializer, version::StaticVersion};
@@ -24,7 +24,7 @@ pub enum ExternalMessage {
 #[derive(Clone)]
 pub struct ExternalEventHandler {
     /// The sender to the request-response protocol
-    request_response_sender: Sender<Bytes>,
+    request_response_sender: Sender<Received<PubKey>>,
 
     /// Counts inbound request-response messages dropped because the channel was full
     dropped_messages: Arc<dyn Counter>,
@@ -38,7 +38,7 @@ pub enum OutboundMessage {
 impl ExternalEventHandler {
     pub async fn new<P>(
         tasks: &mut TaskList,
-        request_response_sender: Sender<Bytes>,
+        request_response_sender: Sender<Received<PubKey>>,
         outbound_message_receiver: Receiver<OutboundMessage>,
         consensus_handle: Arc<ConsensusHandle<SeqTypes, Arc<P>>>,
         public_key: PubKey,
@@ -59,11 +59,15 @@ impl ExternalEventHandler {
         })
     }
 
-    /// Handles an event
+    /// Handles an external message from the transport source that `source_keys` name
     ///
     /// # Errors
     /// If the message type is unknown or if there is an error serializing or deserializing the message
-    pub async fn handle_event(&self, external_message_bytes: &[u8]) -> Result<()> {
+    pub async fn handle_event(
+        &self,
+        source_keys: Vec<PubKey>,
+        external_message_bytes: &[u8],
+    ) -> Result<()> {
         // Deserialize the external message
         let external_message = bincode::deserialize(external_message_bytes)
             .with_context(|| "Failed to deserialize external message")?;
@@ -71,10 +75,10 @@ impl ExternalEventHandler {
         // Match the type
         match external_message {
             ExternalMessage::RequestResponse(request_response) => {
-                match self
-                    .request_response_sender
-                    .try_send(request_response.into())
-                {
+                match self.request_response_sender.try_send(Received {
+                    source_keys,
+                    bytes: request_response.into(),
+                }) {
                     Ok(()) => Ok(()),
                     Err(TrySendError::Full(..)) => {
                         self.dropped_messages.add(1);
