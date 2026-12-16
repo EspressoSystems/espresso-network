@@ -11,6 +11,7 @@ mod equivocation;
 mod failures;
 mod held_back;
 mod integration;
+mod key_switch;
 mod liveness;
 mod message_epoch;
 mod node_key_sites;

@@ -409,29 +409,32 @@ pub async fn upgrade_stake_table_v2_multisig_owner(
     )
 }
 
+/// The multisig that owns the stake table proxy.
 #[derive(Clone, Debug)]
-pub struct StakeTableV3UpgradeParams {
+pub struct StakeTableUpgradeParams {
     pub multisig_address: Address,
 }
-
-/// Upgrade the stake table proxy to use StakeTableV3.
-/// Deploys new implementation and returns encoded upgrade calldata.
-pub async fn upgrade_stake_table_v3_multisig_owner(
+/// Upgrade the stake table proxy to `upgrade` through its multisig owner.
+/// Deploys the new implementation and returns the encoded upgrade calldata.
+pub async fn upgrade_stake_table_multisig_owner(
     provider: impl Provider,
     contracts: &mut Contracts,
-    params: StakeTableV3UpgradeParams,
+    upgrade: crate::StakeTableUpgrade,
+    params: StakeTableUpgradeParams,
     multisig_owner_check: MultisigOwnerCheck,
 ) -> Result<CalldataInfo> {
-    let expected_major_version: u8 = 3;
-
-    tracing::info!("Upgrading StakeTableProxy to StakeTableV3 using multisig owner");
+    tracing::info!(
+        "Upgrading StakeTableProxy to {} using multisig owner",
+        upgrade.name()
+    );
     let Some(proxy_addr) = contracts.address(Contract::StakeTableProxy) else {
         anyhow::bail!("StakeTableProxy not found, can't upgrade")
     };
 
-    let proxy = StakeTableV3::new(proxy_addr, &provider);
-    let owner_addr = proxy.owner().call().await?;
-
+    let owner_addr = StakeTableV3::new(proxy_addr, &provider)
+        .owner()
+        .call()
+        .await?;
     if owner_addr != params.multisig_address {
         anyhow::bail!(
             "Proxy not owned by multisig. expected: {:#x}, got: {owner_addr:#x}",
@@ -446,41 +449,12 @@ pub async fn upgrade_stake_table_v3_multisig_owner(
         );
     }
 
-    // V3 requires V2 as a prerequisite. V1 -> V2 -> V3 is the only supported path.
-    let version = proxy.getVersion().call().await?;
-    if version.majorVersion < 2 {
-        anyhow::bail!(
-            "StakeTableProxy must be at major version >= 2 to upgrade to V3, found {}",
-            version.majorVersion
-        );
-    }
+    upgrade.check_current_major(&provider, proxy_addr).await?;
+    let impl_addr = upgrade.deploy_implementation(&provider, contracts).await?;
+    let init_data = upgrade.init_data(&provider, proxy_addr).await?;
 
-    let v3_addr = contracts
-        .deploy(
-            Contract::StakeTableV3,
-            StakeTableV3::deploy_builder(&provider),
-        )
-        .await?;
-
-    // If already initialized at V3, skip initializeV3() to avoid the "already
-    // initialized" revert. Mirrors upgrade_light_client_v3_multisig_owner.
-    let init_data =
-        if crate::already_initialized(&provider, proxy_addr, expected_major_version).await? {
-            tracing::info!(
-                "StakeTableProxy already initialized at V{expected_major_version}, skipping \
-                 initializeV3()"
-            );
-            vec![].into()
-        } else {
-            StakeTableV3::new(Address::ZERO, &provider)
-                .initializeV3()
-                .calldata()
-                .to_owned()
-        };
-
-    encode_upgrade_calldata(proxy_addr, v3_addr, init_data)
+    encode_upgrade_calldata(proxy_addr, impl_addr, init_data)
 }
-
 /// Upgrade the FeeContract proxy to a new implementation (patch upgrade).
 /// Deploys new implementation, then returns encoded upgrade calldata.
 pub async fn upgrade_fee_contract_multisig_owner(
