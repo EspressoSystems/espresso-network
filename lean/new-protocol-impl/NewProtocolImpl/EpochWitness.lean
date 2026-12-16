@@ -528,7 +528,7 @@ theorem lockedOn_lockAt (n : Nat) : (H k n).LockedOn cfg (lockAt k n) := by
       · exact Or.inr (by omega)
     rcases lockable_iff.mp hx with rfl | ⟨j, rfl, hlt⟩
     · exact lockLE_anchor u
-    · exact lockLE_blk (by rcases hlt with ⟨-, h⟩ | h <;> omega)
+    · exact lockLE_blk (by lia)
   · rw [ite_eq_right hcond]
     refine ⟨?_, fun x hx => ?_⟩
     · cases u with
@@ -544,7 +544,7 @@ theorem lockedOn_lockAt (n : Nat) : (H k n).LockedOn cfg (lockAt k n) := by
             exact absurd (by rcases hlt with ⟨hka, h⟩ | h
                              · exact Or.inl ⟨hka, by omega⟩
                              · exact Or.inr (by omega)) hcond
-          · rcases hlt with ⟨-, h⟩ | h <;> omega
+          · lia
         obtain ⟨u', rfl⟩ : ∃ u', u = u' + 1 := ⟨u - 1, by omega⟩
         exact lockLE_blk (by omega)
 
@@ -621,7 +621,7 @@ theorem sent_revote {k : PubKey} {j : Nat} {r : RevoteRequest} (hr : Output.send
   · rw [he, cert_epoch] at hcur
     have hle : 8 * u + 4 ≤ j := by
       have := eAt_ge (n := j + 1) (u := u)
-      rcases hlt with ⟨-, h⟩ | h <;> omega
+      lia
     refine ⟨u, ?_, hle⟩
     rcases hpath with ⟨-, hv1⟩ | ⟨tc, hte, -⟩
     · obtain ⟨cert, view, ev⟩ := r

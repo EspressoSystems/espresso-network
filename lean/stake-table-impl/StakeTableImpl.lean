@@ -73,11 +73,11 @@ meta def checkAxioms : Lean.MetaM Unit := do
     unless env.allImportedModuleNames.any (p.isPrefixOf ·) do
       throwError m!"the axiom check found no module of {p}"
   let mut bad : Array (Lean.Name × Lean.Name) := #[]
-  for (name, idx) in env.const2ModIdx.toList do
-    let some m := env.allImportedModuleNames[idx.toNat]? | continue
+  for m in env.allImportedModuleNames, data in env.header.moduleData do
     unless packages.any (·.isPrefixOf m) do continue
-    for a in ← Lean.collectAxioms name do
-      unless allowed.contains a do bad := bad.push (name, a)
+    for name in data.constNames do
+      for a in ← Lean.collectAxioms name do
+        unless allowed.contains a do bad := bad.push (name, a)
   unless bad.isEmpty do
     throwError m!"the stake table rests on axioms beyond Lean's own:\n{bad.toList}"
 
