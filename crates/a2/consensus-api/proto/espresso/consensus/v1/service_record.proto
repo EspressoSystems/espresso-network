@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package espresso.consensus.v1;
+
+// What a validator tells the network about its API service in an epoch.
+//
+// A validator signs the record as it encodes it, and the encoded bytes travel with the signature,
+// so a reader checks the signature without encoding the record again. A reader skips fields it
+// does not know, so fields can be added without breaking older readers. An encoded record is at
+// most 4096 bytes, fields a reader does not know included.
+message ServiceRecord {
+  // The epoch whose stake table the validator is in.
+  uint64 epoch = 1;
+
+  // The URL of the validator's API service, http or https, at most 2048 bytes.
+  string api_url = 2;
+
+  // Orders the records of one validator in an epoch: a higher sequence number replaces a lower
+  // one. Of two with the same sequence number, the one whose encoded bytes are lower, compared
+  // bytewise, replaces the other, so that every node keeps the same one.
+  uint64 sequence = 3;
+
+  // The public key the validator identifies itself with when it makes requests to API services,
+  // from its API service or its consensus node, if it has one: the requester signs each request
+  // with the matching private key, and an API service rejects requests that no key of a valid
+  // record signed. A reader that does not know the kind of key reads the record as having none,
+  // and so cannot accept that validator's requests.
+  oneof api_key {
+    // An Ed25519 public key, 32 bytes.
+    bytes ed25519 = 4;
+  }
+}
+
+// A `ServiceRecord` with the signature of the validator it describes. An encoded signed record is
+// at most 8192 bytes.
+message SignedServiceRecord {
+  // The encoded `ServiceRecord`, exactly as signed.
+  bytes record = 1;
+
+  // The validator's staking key, in its canonical byte encoding.
+  bytes signer = 2;
+
+  // The signature over the bytes of `espresso-service-record-v1` followed by `record`,
+  // bincode-encoded as consensus nodes exchange it.
+  bytes signature = 3;
+}

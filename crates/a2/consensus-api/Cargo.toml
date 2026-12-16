@@ -1,0 +1,25 @@
+[package]
+name        = "consensus-api"
+description = "The interface between a consensus node and its API service"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+bincode     = { workspace = true }
+bytes       = { workspace = true }
+hotshot-types = { workspace = true }
+prost       = { workspace = true }
+thiserror   = { workspace = true }
+tonic       = { workspace = true }
+tonic-prost = { workspace = true }
+url         = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+hotshot-example-types = { workspace = true }
+
+[lints]
+workspace = true
