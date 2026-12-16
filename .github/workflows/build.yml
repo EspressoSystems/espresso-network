@@ -216,18 +216,21 @@ jobs:
       pull-requests: read
     outputs:
       bench: ${{ steps.filter.outputs.bench }}
+      bench_a2: ${{ steps.filter.outputs.bench_a2 }}
     steps:
       - id: filter
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
-            --paginate --jq '.[].filename' \
-            | grep -vE '^scripts/network-bench/(aws/|aws-bench|test_aws_bench\.py|test_aws_fleet\.py|README\.md)' \
-            | grep -qE '^(scripts/network-bench/|\.github/workflows/network-bench)'; then
-            echo "bench=true" >> "$GITHUB_OUTPUT"
+          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --paginate --jq '.[].filename') || files=""
+          bench=$(grep -vE '^scripts/network-bench/(aws/|aws-bench|test_aws_bench\.py|test_aws_fleet\.py|README\.md)' <<< "$files" \
+            | grep -qE '^(scripts/network-bench/|\.github/workflows/network-bench)' && echo true || echo false)
+          echo "bench=$bench" >> "$GITHUB_OUTPUT"
+          if [[ "$bench" == true ]] || grep -qE '^crates/a2/' <<< "$files"; then
+            echo "bench_a2=true" >> "$GITHUB_OUTPUT"
           else
-            echo "bench=false" >> "$GITHUB_OUTPUT"
+            echo "bench_a2=false" >> "$GITHUB_OUTPUT"
           fi
 
   network-bench:
@@ -246,6 +249,24 @@ jobs:
       build_run_id: ${{ github.run_id }}
       sha: ${{ github.sha }}
       pr: ${{ github.event.pull_request.number || '' }}
+
+  network-bench-a2:
+    name: Network benchmark, a2
+    needs: [build-amd, network-bench-changes]
+    if: >-
+      ${{ !cancelled() && needs.build-amd.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      needs.network-bench-changes.outputs.bench_a2 == 'true') }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/network-bench.yml
+    with:
+      build_run_id: ${{ github.run_id }}
+      sha: ${{ github.sha }}
+      pr: ${{ github.event.pull_request.number || '' }}
+      a2: true
 
   build-dockers-amd:
     needs: build-amd

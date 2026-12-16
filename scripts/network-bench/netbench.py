@@ -188,7 +188,7 @@ A2 = Api(
     },
     payload="/v2/availability/payload?height={height}",
     proto_json=True,
-    stake_table=None,
+    stake_table="/v2/node/stake-table",
     light_client=False,
 )
 APIS = {"v1": V1, "a2": A2}
@@ -3460,11 +3460,14 @@ def quantiles(values: list[float]) -> Quantiles | None:
 
 
 def stake_amounts(path: Path) -> list[str]:
-    """Empty without the file, which an API without a stake table route leaves out."""
+    """Empty without the file, which an API without a stake table route leaves out. The v1 API
+    names fields in snake_case, the v2 API's protoJSON in lowerCamelCase."""
     if not path.exists():
         return []
-    table = read_json(path)["stake_table"]
-    return [entry["stake_table_entry"]["stake_amount"] for entry in table]
+    table = read_json(path)
+    if "stake_table" in table:
+        return [e["stake_table_entry"]["stake_amount"] for e in table["stake_table"]]
+    return [e["stakeTableEntry"]["stakeAmount"] for e in table.get("stakeTable", [])]
 
 
 def pct_change(before: float, after: float) -> float:
@@ -3711,9 +3714,10 @@ def render(
     comparison: Comparison | None,
     chart: str = "",
     chaos: ch.ChaosView | None = None,
+    title: str = "Network benchmark",
 ) -> str:
-    """The summary; `chart`, a markdown image, goes right below the headline. A `chaos` run
-    leads with its report and lists every step instead of every rate."""
+    """The summary under `title`; `chart`, a markdown image, goes right below the headline. A
+    `chaos` run leads with its report and lists every step instead of every rate."""
     head = (
         [
             f"- {status_line(result)}",
@@ -3725,7 +3729,7 @@ def render(
         else []
     )
     lines = [
-        *(["## Network benchmark", ""] if chaos is None else [*chaos["lead"], ""]),
+        *([f"## {title}", ""] if chaos is None else [*chaos["lead"], ""]),
         *head,
         *([""] if head else []),
         *([chart, ""] if chart else []),

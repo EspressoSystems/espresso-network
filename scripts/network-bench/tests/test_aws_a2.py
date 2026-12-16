@@ -285,6 +285,18 @@ def test_a_run_without_a_stake_table_reports_none(tmp_path: Path):
     assert netbench.stake_amounts(tmp_path / "stake-table.json") == []
 
 
+@pytest.mark.parametrize(
+    "table",
+    [
+        {"stake_table": [{"stake_table_entry": {"stake_amount": "0x1"}}] * 2},
+        {"epoch": "1", "stakeTable": [{"stakeTableEntry": {"stakeAmount": "0x1"}}] * 2},
+    ],
+)
+def test_the_stake_table_of_either_api_reads_as_its_amounts(tmp_path: Path, table):
+    netbench.write_json(tmp_path / "stake-table.json", table)
+    assert netbench.stake_amounts(tmp_path / "stake-table.json") == ["0x1", "0x1"]
+
+
 def test_the_api_instance_starts_once_the_storage_instance_listens():
     command = awsb.start_command("a2")
     store, wait, api = command.split(" && ")
