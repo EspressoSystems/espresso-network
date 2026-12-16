@@ -12,7 +12,7 @@ use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
-use store_api::{Bounds, Lookup, Missing, Order, Part, Totals};
+use store_api::{Bounds, Lookup, Missing, Order, Part, RangeTotals};
 use tokio::sync::watch;
 
 /// Where a [`ChainStore`](super::ChainStore) keeps its data.
@@ -41,9 +41,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// The item of `height` and those of `parts` it has, read together.
     ///
     /// The item is the encoded [`Item`](crate::Item), whose proposal has no payload. The parts come
-    /// in [`Part`] order: nothing for [`Part::CertsKnown`] and [`Part::Index`], whose presence is
-    /// all they tell, and the encoded value for every other part. A height without an item reads
-    /// as `None`, whatever parts it has.
+    /// in [`Part`] order: nothing for [`Part::CertsKnown`], [`Part::Index`] and
+    /// [`Part::PayloadStored`], whose presence is all they tell, and the encoded value for every
+    /// other part. A height without an item reads as `None`, whatever parts it has.
     async fn read(
         &self,
         height: BlockNumber,
@@ -79,12 +79,12 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// The transactions and payload bytes of the heights in `heights`.
     ///
     /// Only those of `namespace` count, if given. The totals come from the [`Part::Index`] of the
-    /// heights that have an item.
+    /// heights that have an item; a refused index counts apart, whatever the namespace.
     async fn totals(
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals>;
+    ) -> anyhow::Result<RangeTotals>;
 }
 
 /// An item as a backend stores it, by its height.

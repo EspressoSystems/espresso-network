@@ -35,7 +35,7 @@ mod tests {
     use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
     use super::*;
-    use crate::{Item, PayloadIndex, PayloadInfo, Totals};
+    use crate::{IndexRefusal, Item, PayloadIndex, PayloadInfo, Totals};
 
     /// The bytes the store keeps of a payload's info and index.
     ///
@@ -68,6 +68,7 @@ mod tests {
                 transactions: 1,
                 bytes: 5,
             },
+            refused: None,
         };
         let expected = [
             &[FORMAT][..],
@@ -79,8 +80,24 @@ mod tests {
             &4u64.to_le_bytes(),
             &1u64.to_le_bytes(),
             &5u64.to_le_bytes(),
+            &[0],
         ];
         assert_eq!(encode(&index).unwrap()[..], expected.concat());
+
+        let refused = PayloadIndex {
+            refused: Some(IndexRefusal::OverlappingTransactions),
+            ..Default::default()
+        };
+        let expected = [
+            &[FORMAT][..],
+            &0u64.to_le_bytes(),
+            &0u64.to_le_bytes(),
+            &0u64.to_le_bytes(),
+            &0u64.to_le_bytes(),
+            &[1],
+            &1u32.to_le_bytes(),
+        ];
+        assert_eq!(encode(&refused).unwrap()[..], expected.concat());
     }
 
     /// The bytes the store keeps of an item.

@@ -1,0 +1,484 @@
+//! The payloads of the chain, in an object store.
+//!
+//! The store keeps one object per payload, keyed by its VID commitment, so that blocks with the
+//! same payload share it and a payload can be stored before its block is decided. Beside the
+//! object, it records under the commitment what describes the payload: its [`PayloadInfo`] once it
+//! is durable, its [`PayloadIndex`], and whether it is in the object store. Every height whose
+//! block has the payload gets these as parts of the [`ChainStore`], whichever comes first, the
+//! block or the payload.
+//!
+//! A payload is durable before it is in the object store if the store stages it on local disk
+//! first; see [`Staging`].
+
+use std::{
+    ops::Range,
+    path::PathBuf,
+    pin::pin,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use bytes::Bytes;
+use espresso_types::{NsTable, PayloadScan};
+use futures::{
+    Stream, StreamExt, TryStreamExt,
+    future::{self, Either},
+    stream,
+};
+use hotshot_types::data::{BlockNumber, VidCommitment};
+use store_api::{
+    IndexRefusal, Lookup, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Totals,
+    wire::{CHUNK_SIZE, chunks},
+};
+
+use self::{
+    objects::ObjectWriter,
+    records::{PayloadRecord, Records},
+    staging::{StagedWriter, Staging},
+};
+pub use self::{objects::Objects, staging::Uploader};
+use crate::{chain::ChainStore, with_causes};
+
+#[cfg(test)]
+mod conformance;
+mod mem;
+mod objects;
+#[cfg(feature = "postgres")]
+mod postgres;
+mod records;
+#[cfg(feature = "sqlite")]
+mod sqlite;
+mod staging;
+
+/// How many payloads [`PayloadStore::prune`] asks the records for at a time.
+const EXPIRE_PAGE: usize = 256;
+
+/// The payloads of the chain in an object store, with what the store records of them.
+///
+/// Clones share them.
+#[derive(Clone)]
+pub struct PayloadStore {
+    chain: ChainStore,
+    objects: Objects,
+    records: Arc<dyn Records>,
+    staging: Option<Staging>,
+}
+
+impl std::fmt::Debug for PayloadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadStore").finish_non_exhaustive()
+    }
+}
+
+impl PayloadStore {
+    /// Payloads in `objects` for the heights of `chain`, with their records in memory.
+    pub fn memory(chain: ChainStore, objects: Objects) -> Self {
+        Self {
+            chain,
+            objects,
+            records: Arc::new(mem::Mem::default()),
+            staging: None,
+        }
+    }
+
+    /// Payloads in `objects` for the heights of `chain`, with their records in the tables
+    /// `payload_*` of the Postgres database of `pool`.
+    ///
+    /// This creates the tables if they do not exist yet. Several processes can share them.
+    #[cfg(feature = "postgres")]
+    pub async fn postgres(
+        pool: sqlx::PgPool,
+        chain: ChainStore,
+        objects: Objects,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            chain,
+            objects,
+            records: Arc::new(postgres::Postgres::new(pool).await?),
+            staging: None,
+        })
+    }
+
+    /// Payloads in `objects` for the heights of `chain`, with their records in the tables
+    /// `payload_*` of the SQLite database of `pool`; see [`crate::sqlite::pool`].
+    ///
+    /// This creates the tables if they do not exist yet. Only this store and its clones may use
+    /// them: open it once per database, and clone it.
+    #[cfg(feature = "sqlite")]
+    pub async fn sqlite(
+        pool: sqlx::SqlitePool,
+        chain: ChainStore,
+        objects: Objects,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            chain,
+            objects,
+            records: Arc::new(sqlite::Sqlite::new(pool).await?),
+            staging: None,
+        })
+    }
+
+    /// The store, staging the payloads [`Self::hold`] writes in `dir` before they are uploaded,
+    /// with the uploader that uploads them.
+    ///
+    /// The uploader must run for as long as the store is written to. `dir` is this process's own,
+    /// and must outlive it. Staging lets a payload be reported durable without waiting for the
+    /// object store, and suits a store on a machine of its own; a store in the consensus node's
+    /// process would only add a copy on the node's own machine, so it uploads instead.
+    pub async fn staged(mut self, dir: PathBuf) -> anyhow::Result<(Self, Uploader)> {
+        let (staging, uploader) = Staging::open(dir, self.clone()).await?;
+        self.staging = Some(staging);
+        Ok((self, uploader))
+    }
+
+    /// The chain whose heights the payloads describe.
+    pub(crate) fn chain(&self) -> &ChainStore {
+        &self.chain
+    }
+
+    /// What the store holds of the payload `commitment`.
+    pub async fn status(&self, commitment: &VidCommitment) -> anyhow::Result<PayloadStatus> {
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        Ok(PayloadStatus {
+            held: record.info.is_some(),
+            stored: record.info.is_some() && record.stored,
+        })
+    }
+
+    /// The payload `commitment`, or the bytes in `range` of it, cut to the payload.
+    ///
+    /// A request for more than a chunk gets the payload's URL, if readers can reach the object
+    /// store. `None` until the payload is in the object store.
+    pub async fn read(
+        &self,
+        commitment: &VidCommitment,
+        range: Option<Range<u64>>,
+    ) -> anyhow::Result<Option<PayloadSource>> {
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        let (Some(info), true) = (record.info, record.stored) else {
+            return Ok(None);
+        };
+        let range = range.unwrap_or(0..info.size);
+        let end = range.end.min(info.size);
+        let start = range.start.min(end);
+        if end - start > CHUNK_SIZE as u64
+            && let Some(url) = self.objects.url(commitment)
+        {
+            return Ok(Some(PayloadSource::Url(url)));
+        }
+        if start == end {
+            let empty = stream::once(future::ready(Ok(Bytes::new())));
+            return Ok(Some(PayloadSource::Chunks(empty.boxed())));
+        }
+        let Some(bytes) = self.objects.get(commitment, start..end).await? else {
+            return Ok(None);
+        };
+        // An object store may answer with the whole range at once.
+        let chunked = bytes.flat_map(|bytes| match bytes {
+            Ok(bytes) => Either::Left(stream::iter(chunks(bytes).map(Ok))),
+            Err(err) => Either::Right(stream::once(future::ready(Err(err)))),
+        });
+        Ok(Some(PayloadSource::Chunks(chunked.boxed())))
+    }
+
+    /// Makes the payload `commitment` of `size` bytes, which `chunks` gives in order, durable.
+    ///
+    /// A store that stages payloads stages it, and uploads it later; any other uploads it now.
+    /// `ns_table` is the namespace table of a block with the payload. The payload's info and index
+    /// are read from its bytes as they pass, so that the store never holds it whole. A payload the
+    /// store holds already is not written again, and `chunks` is read to its end all the same.
+    pub async fn hold(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
+    ) -> anyhow::Result<()> {
+        self.keep(commitment, ns_table, size, chunks, true).await
+    }
+
+    /// Stores `payload`, whose VID commitment is `commitment`, in the object store now, with its
+    /// info and index.
+    ///
+    /// `ns_table` is the namespace table of a block with the payload. A payload in the object store
+    /// already is not written again.
+    pub async fn upload(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        payload: Bytes,
+    ) -> anyhow::Result<()> {
+        let size = payload.len() as u64;
+        let chunks = stream::once(future::ready(Ok(payload)));
+        self.keep(commitment, ns_table, size, chunks, false).await
+    }
+
+    /// Records the payload `commitment` in use by a block about to be stored.
+    ///
+    /// It keeps the payload from expiring under the block.
+    pub(crate) async fn use_payload(&self, commitment: &VidCommitment) -> anyhow::Result<()> {
+        self.records
+            .touch(commitment, &PayloadRecord::default())
+            .await
+    }
+
+    /// Gives the stored block of `height`, whose payload is `commitment`, what the store records
+    /// of the payload, now and as it comes.
+    pub(crate) async fn describe(
+        &self,
+        height: BlockNumber,
+        commitment: &VidCommitment,
+    ) -> anyhow::Result<()> {
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        self.save_parts(height, &record).await?;
+        if record.complete() {
+            return Ok(());
+        }
+        // A writer of the record looks for waiting heights after its write, and this looks at the
+        // record after the wait is noted, so one of them sees the other.
+        self.records.wait(commitment, height).await?;
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        self.save_parts(height, &record).await?;
+        if record.complete() {
+            self.records.unwait(commitment, &[height]).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the payloads that no stored block has and that were last in use before `time`.
+    ///
+    /// Returns how many it deleted. A payload that fails to expire is left for the next prune.
+    pub async fn prune(&self, time: SystemTime) -> anyhow::Result<usize> {
+        let floor = self.chain.bounds().await?.floor;
+        self.records.unwait_below(floor).await?;
+        let time = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let mut expired = 0;
+        loop {
+            let unused = self.records.unused(time, EXPIRE_PAGE).await?;
+            let mut settled = 0;
+            for commitment in &unused {
+                let delete = async {
+                    let lookup = Lookup::Payload(*commitment);
+                    if self.chain.height_of(&lookup).await?.is_some() {
+                        return Ok(false);
+                    }
+                    self.objects.delete(commitment).await?;
+                    Ok(true)
+                };
+                match self
+                    .records
+                    .expire(commitment, time, Box::pin(delete))
+                    .await
+                {
+                    Ok(deleted) => {
+                        expired += usize::from(deleted);
+                        settled += 1;
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            %commitment,
+                            err = %with_causes(&err),
+                            "expiring a payload failed",
+                        )
+                    },
+                }
+            }
+            if unused.len() < EXPIRE_PAGE || settled == 0 {
+                return Ok(expired);
+            }
+        }
+    }
+
+    /// Writes the payload `chunks` gives unless the store has it: staged if `stage` and the store
+    /// stages, else uploaded.
+    async fn keep(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
+        stage: bool,
+    ) -> anyhow::Result<()> {
+        let mut chunks = pin!(chunks);
+        // Before the record is read, so that an expiry of the payload under way ends first, and a
+        // later one finds it in use.
+        self.records
+            .touch(commitment, &PayloadRecord::default())
+            .await?;
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        if record.stored || (stage && record.info.is_some()) {
+            while chunks.try_next().await?.is_some() {}
+            // A write that stopped before it filled the heights left them waiting.
+            return self.fill(commitment).await;
+        }
+        let mut scan = Scan::new(ns_table, size)?;
+        let staging = self.staging.as_ref().filter(|_| stage);
+        let mut writer = match staging {
+            Some(staging) => Writer::Staged(staging.writer(commitment).await?),
+            None => Writer::Object(self.objects.writer(commitment, size).await?),
+        };
+        let written = async {
+            while let Some(chunk) = chunks.try_next().await? {
+                scan.update(&chunk)?;
+                writer.write(chunk).await?;
+            }
+            scan.finish()
+        };
+        let (info, index) = match written.await {
+            Ok(read) => read,
+            Err(err) => {
+                writer.abort().await;
+                return Err(err);
+            },
+        };
+        let staged = writer.finish().await?;
+        let update = PayloadRecord {
+            info: Some(info),
+            index: Some(index),
+            stored: staged.is_none(),
+        };
+        let recorded = self.records.touch(commitment, &update).await;
+        if let (Some(staging), Some(staged)) = (staging, staged) {
+            // A staged payload without a record would be uploaded only to be deleted.
+            if recorded.is_err() {
+                staging.discard(&staged).await;
+            } else {
+                staging.queue(staged);
+            }
+        }
+        recorded?;
+        self.fill(commitment).await
+    }
+
+    /// Gives the heights that wait for the payload `commitment` what the store records of it.
+    async fn fill(&self, commitment: &VidCommitment) -> anyhow::Result<()> {
+        let heights = self.records.waiting(commitment).await?;
+        if heights.is_empty() {
+            return Ok(());
+        }
+        let record = self.records.record(commitment).await?.unwrap_or_default();
+        for height in &heights {
+            self.save_parts(*height, &record).await?;
+        }
+        if record.complete() {
+            self.records.unwait(commitment, &heights).await?;
+        }
+        Ok(())
+    }
+
+    async fn save_parts(&self, height: BlockNumber, record: &PayloadRecord) -> anyhow::Result<()> {
+        let info = record.info.as_ref();
+        let stored = info.is_some() && record.stored;
+        self.chain
+            .save_payload_parts(height, info, record.index.as_ref(), stored)
+            .await
+    }
+}
+
+/// Where [`PayloadStore::keep`] writes a payload.
+enum Writer {
+    Staged(StagedWriter),
+    Object(ObjectWriter),
+}
+
+impl Writer {
+    async fn write(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+        match self {
+            Self::Staged(writer) => writer.write(&bytes).await,
+            Self::Object(writer) => writer.write(bytes).await,
+        }
+    }
+
+    /// Makes the written payload durable; returns the name of the staged file, if staged.
+    async fn finish(self) -> anyhow::Result<Option<String>> {
+        match self {
+            Self::Staged(writer) => writer.finish().await.map(Some),
+            Self::Object(writer) => writer.finish().await.map(|()| None),
+        }
+    }
+
+    async fn abort(self) {
+        match self {
+            Self::Staged(writer) => writer.abort().await,
+            Self::Object(writer) => writer.abort().await,
+        }
+    }
+}
+
+/// What the store reads from a payload as its bytes pass: its info and its index.
+struct Scan {
+    size: u64,
+    blake3: blake3::Hasher,
+    payload: PayloadScan,
+}
+
+impl Scan {
+    /// A scan of a payload of `size` bytes whose namespace table is `ns_table`.
+    fn new(ns_table: &NsTable, size: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            size,
+            blake3: blake3::Hasher::new(),
+            payload: PayloadScan::new(ns_table, usize::try_from(size)?),
+        })
+    }
+
+    /// Reads the next `bytes` of the payload.
+    fn update(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.payload.update(bytes)?;
+        self.blake3.update(bytes);
+        Ok(())
+    }
+
+    /// The payload's info and index, once the whole payload is read.
+    ///
+    /// The index counts as main's query service counts: a namespace's bytes are its range of the
+    /// payload, and a namespace is listed once it has a transaction.
+    fn finish(self) -> anyhow::Result<(PayloadInfo, PayloadIndex)> {
+        let scanned = self.payload.finish()?;
+        let info = PayloadInfo {
+            blake3: *self.blake3.finalize().as_bytes(),
+            size: self.size,
+            num_transactions: scanned.num_transactions as u64,
+        };
+        let namespaces = match scanned.index {
+            Ok(namespaces) => namespaces,
+            Err(refusal) => {
+                let refused = match refusal {
+                    espresso_types::IndexRefusal::NamespaceTable(_) => IndexRefusal::NamespaceTable,
+                    espresso_types::IndexRefusal::OverlappingTransactions => {
+                        IndexRefusal::OverlappingTransactions
+                    },
+                };
+                let index = PayloadIndex {
+                    refused: Some(refused),
+                    ..Default::default()
+                };
+                return Ok((info, index));
+            },
+        };
+        let mut index = PayloadIndex {
+            total: Totals {
+                transactions: 0,
+                bytes: self.size,
+            },
+            ..Default::default()
+        };
+        for namespace in namespaces {
+            let transactions = namespace.transactions.len() as u64;
+            if transactions == 0 {
+                continue;
+            }
+            index.total.transactions += transactions;
+            let totals = Totals {
+                transactions,
+                bytes: namespace.byte_len as u64,
+            };
+            index.namespaces.push((namespace.id, totals));
+            index.transactions.extend(namespace.transactions);
+        }
+        Ok((info, index))
+    }
+}

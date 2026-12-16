@@ -3,42 +3,100 @@
 use std::{
     fmt,
     ops::{Range, RangeInclusive},
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use committable::Commitment;
 use espresso_types::{
-    NamespaceId, SeqTypes, Transaction,
+    NamespaceId, NsTable, SeqTypes, Transaction,
     traits::StakeTuple,
     v0_3::{EventKey, StakeTableEvent},
 };
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use hotshot_types::{
-    data::{BlockNumber, EpochNumber, VidCommon},
+    PeerConfig,
+    data::{BlockNumber, EpochNumber, VidCommitment, VidCommon},
     drb::DrbInput,
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
 };
 use membership::{EpochMembership, MembershipStore, StakeEvents};
-use store_api::{Bounds, Item, Lookup, Missing, Order, Parts, Record, Store, Totals};
+use store_api::{
+    BlockState, Bounds, Item, Lookup, Missing, Order, Parts, PayloadSource, PayloadStatus,
+    RangeTotals, Record, Store,
+};
 
-use crate::chain::ChainStore;
+use crate::{chain::ChainStore, epochs::EpochStore, payload::PayloadStore};
 
-/// A chain store and a membership store in this process.
+/// The stores of a deployment in this process.
 ///
 /// Clones share them.
 #[derive(Clone)]
 pub struct LocalStore {
     chain: ChainStore,
+    payloads: PayloadStore,
+    epochs: EpochStore,
     membership: MembershipStore,
 }
 
 impl LocalStore {
-    /// The store over `chain` and `membership`.
-    pub fn new(chain: ChainStore, membership: MembershipStore) -> Self {
-        Self { chain, membership }
+    /// The store over `payloads`, the chain they are the payloads of, `epochs` and `membership`.
+    pub fn new(payloads: PayloadStore, epochs: EpochStore, membership: MembershipStore) -> Self {
+        Self {
+            chain: payloads.chain().clone(),
+            payloads,
+            epochs,
+            membership,
+        }
+    }
+
+    /// Makes the payload `commitment` of `size` bytes, which `chunks` gives in order, durable,
+    /// staged if the payload store stages; see [`PayloadStore::hold`].
+    pub async fn hold_payload(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        size: u64,
+        chunks: impl Stream<Item = anyhow::Result<Bytes>>,
+    ) -> anyhow::Result<()> {
+        self.payloads.hold(commitment, ns_table, size, chunks).await
+    }
+
+    /// Stores the stake table of `epoch` as consensus sent it.
+    pub async fn save_stake_table(
+        &self,
+        epoch: EpochNumber,
+        table: &[PeerConfig<SeqTypes>],
+    ) -> anyhow::Result<()> {
+        self.epochs.save_stake_table(epoch, table).await
+    }
+
+    /// Joins the service records of `epoch` that consensus sent with those stored.
+    ///
+    /// Each is an encoded `SignedServiceRecord`; of each validator, the records with its highest
+    /// sequence number are kept. The records of old epochs go.
+    pub async fn save_service_records(
+        &self,
+        epoch: EpochNumber,
+        records: Vec<Bytes>,
+    ) -> anyhow::Result<()> {
+        self.epochs.save_service_records(epoch, records).await
+    }
+
+    /// Forgets the heights whose blocks are older than `retention`, but never the newest `keep`,
+    /// and the payloads no kept block has that were last in use before `retention`.
+    ///
+    /// Returns how many payloads it deleted.
+    pub async fn prune(&self, retention: Duration, keep: u64) -> anyhow::Result<usize> {
+        self.chain.prune(retention, keep).await?;
+        let unused_since = SystemTime::now()
+            .checked_sub(retention)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        self.payloads.prune(unused_since).await
     }
 }
 
@@ -83,6 +141,10 @@ impl Store for LocalStore {
         self.chain.state_cert(height).await
     }
 
+    async fn state(&self, height: BlockNumber) -> anyhow::Result<Option<BlockState>> {
+        self.chain.state(height).await
+    }
+
     async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>> {
         self.chain.record(height).await
     }
@@ -112,7 +174,7 @@ impl Store for LocalStore {
         &self,
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
-    ) -> anyhow::Result<Totals> {
+    ) -> anyhow::Result<RangeTotals> {
         self.chain.totals(heights, namespace).await
     }
 
@@ -144,12 +206,50 @@ impl Store for LocalStore {
         self.membership.drb_input(epoch).await
     }
 
+    async fn payload(
+        &self,
+        commitment: &VidCommitment,
+        range: Option<Range<u64>>,
+    ) -> anyhow::Result<Option<PayloadSource>> {
+        self.payloads.read(commitment, range).await
+    }
+
+    async fn payload_status(&self, commitment: &VidCommitment) -> anyhow::Result<PayloadStatus> {
+        self.payloads.status(commitment).await
+    }
+
+    async fn stake_table(
+        &self,
+        epoch: EpochNumber,
+    ) -> anyhow::Result<Option<Vec<PeerConfig<SeqTypes>>>> {
+        self.epochs.stake_table(epoch).await
+    }
+
+    async fn service_records(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> anyhow::Result<Option<(EpochNumber, Vec<Bytes>)>> {
+        self.epochs.service_records(epoch).await
+    }
+
     async fn save_block(&self, item: &Item, parts: &Parts) -> anyhow::Result<()> {
-        self.chain.save(item, parts).await
+        let commitment = item.proposal.payload_commitment();
+        self.payloads.use_payload(&commitment).await?;
+        self.chain.save(item, parts).await?;
+        self.payloads.describe(item.height(), &commitment).await
     }
 
     async fn save_parts(&self, height: BlockNumber, parts: &Parts) -> anyhow::Result<()> {
         self.chain.save_parts(height, parts).await
+    }
+
+    async fn save_payload(
+        &self,
+        commitment: &VidCommitment,
+        ns_table: &NsTable,
+        payload: Bytes,
+    ) -> anyhow::Result<()> {
+        self.payloads.upload(commitment, ns_table, payload).await
     }
 
     async fn save_membership(
