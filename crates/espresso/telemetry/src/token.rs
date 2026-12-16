@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tagged_base64::TaggedBase64;
 use thiserror::Error;
 
-// Without the `openssl` feature of hotshot-types no SLH-DSA token is signed or accepted
-// (doc/cargo-features.md).
+// Without the `openssl` feature of hotshot-types no SLH-DSA token is signed, and one is verified
+// by another implementation than the node's (doc/cargo-features.md).
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 #[derive(Debug, Error)]
@@ -148,6 +148,11 @@ pub struct Token {
 
 impl Token {
     /// The key the token names its node by: the SLH-DSA key when it was signed with one.
+    ///
+    /// A verifier that admits a token signed with both keys by its [`bls_key`](Self::bls_key)
+    /// has not checked this key against anything. The holder of that BLS key can sign under any
+    /// number of SLH-DSA keys, so such a verifier counts a rate limit, and names the node, by
+    /// the BLS key.
     pub fn pubkey_str(&self) -> &str {
         &self.pubkey_str
     }

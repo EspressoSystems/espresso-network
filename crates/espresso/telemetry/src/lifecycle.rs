@@ -1,6 +1,6 @@
 //! In-process OTel logs export plus a periodic Prometheus remote-write push for
-//! metrics. Both pipelines share one six-month JWT signed with the node's
-//! consensus key, BLS or SLH-DSA. Tracing events go through an OTLP/HTTP batch
+//! metrics. Both pipelines share one six-month JWT signed with the node's BLS
+//! key, its SLH-DSA key, or both. Tracing events go through an OTLP/HTTP batch
 //! exporter; an externally supplied `prometheus::Registry` is scraped on a tokio
 //! interval and POSTed to `/api/v1/write` as snappy-compressed protobuf.
 //!
