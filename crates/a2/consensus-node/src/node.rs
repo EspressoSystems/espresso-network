@@ -16,7 +16,9 @@ use consensus_store_redb::RedbStore;
 use espresso_catchup::{NullStateCatchup, StatePeers};
 use espresso_genesis::Genesis;
 use espresso_types::{
-    BackoffParams, PubKey, SeqTypes, traits::StateCatchup, v0_3::StakeTableError,
+    BackoffParams, PubKey, SeqTypes,
+    traits::StateCatchup,
+    v0_3::{StakeTableError, consensus_scheme},
 };
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::{
@@ -455,11 +457,12 @@ async fn connect_startup_peers(
         Err(err) => return Err(err.context("reading the validators active on L1")),
     };
     let held: HashSet<PubKey> = network.sender().peer_keys();
+    let scheme = consensus_scheme(version);
     let targets = validators
         .active_validators()
         .values()
         .filter_map(|v| {
-            let key = PubKey::from(*v.stake_table_key());
+            let key = v.consensus_key(scheme)?;
             let x25519 = v.x25519_key?;
             let addr = v.p2p_addr.clone()?;
             (key != own_key && !held.contains(&key)).then(|| (key, (x25519.into(), addr)))
