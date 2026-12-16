@@ -45,7 +45,7 @@ use vbs::version::StaticVersion;
 /// in the deployment process. The generated .env file will include all the addresses passed in as
 /// well as those newly deployed.
 #[derive(Clone, Debug, Parser)]
-#[command(group = ArgGroup::new("timelock_trigger").args(["perform_timelock_operation", "upgrade_stake_table_v3"]).multiple(true))]
+#[command(group = ArgGroup::new("timelock_trigger").args(["perform_timelock_operation", "upgrade_stake_table_v3", "upgrade_stake_table_v4"]).multiple(true))]
 struct Options {
     /// A JSON-RPC endpoint for the L1 to deploy to.
     #[clap(
@@ -175,6 +175,14 @@ struct Options {
     /// Option to upgrade to StakeTable V3
     #[clap(long, default_value = "false")]
     upgrade_stake_table_v3: bool,
+
+    /// Option to upgrade to StakeTable V4 (the SLH-DSA consensus key)
+    ///
+    /// Run it on a live chain only after its nodes and staking-cli read the V4 events. V4 rejects
+    /// `registerValidatorV3` and `updateConsensusKeysV2`, so new validators and key updates then
+    /// appear only as V4 events.
+    #[clap(long, default_value = "false")]
+    upgrade_stake_table_v4: bool,
 
     /// Option to deploy RewardClaimV1 proxy
     #[clap(long, default_value = "false")]
@@ -514,6 +522,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     let opt = Options::parse();
+    check_stake_table_upgrade_flags(&opt)?;
 
     opt.logging.init();
     espresso_utils::env_compat::log_migrated_env_vars(&migrated_envs);
@@ -738,17 +747,17 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
         args_builder.use_timelock_owner(true);
     }
 
-    if opt.upgrade_stake_table_v3 && opt.use_timelock_owner {
+    if (opt.upgrade_stake_table_v3 || opt.upgrade_stake_table_v4) && opt.use_timelock_owner {
         let salt = opt.timelock_operation_salt.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "Must provide --timelock-operation-salt or ESPRESSO_TIMELOCK_OPERATION_SALT env \
-                 var when upgrading StakeTable to V3 with --use-timelock-owner"
+                 var when upgrading StakeTable to V3 or V4 with --use-timelock-owner"
             )
         })?;
         let delay = opt.timelock_operation_delay.ok_or_else(|| {
             anyhow::anyhow!(
                 "Must provide --timelock-operation-delay or ESPRESSO_TIMELOCK_OPERATION_DELAY env \
-                 var when upgrading StakeTable to V3 with --use-timelock-owner"
+                 var when upgrading StakeTable to V3 or V4 with --use-timelock-owner"
             )
         })?;
         args_builder.timelock_operation_salt(salt);
@@ -919,6 +928,9 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     if opt.upgrade_stake_table_v3 {
         args.deploy(&mut contracts, Contract::StakeTableV3).await?;
     }
+    if opt.upgrade_stake_table_v4 {
+        args.deploy(&mut contracts, Contract::StakeTableV4).await?;
+    }
 
     // then perform the timelock operation if any
     if opt.perform_timelock_operation {
@@ -963,4 +975,62 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Refuse `--upgrade-stake-table-v3` together with `--upgrade-stake-table-v4` when the owner is a
+/// multisig or a timelock: both steps would write the same Safe batch file or proposal directory,
+/// and the V4 step would check a proxy that the V3 proposal has not upgraded yet. With an EOA owner
+/// the two run in order, which is how a fresh V4 chain is deployed.
+fn check_stake_table_upgrade_flags(opt: &Options) -> anyhow::Result<()> {
+    if opt.upgrade_stake_table_v3
+        && opt.upgrade_stake_table_v4
+        && (opt.use_multisig || opt.use_timelock_owner)
+    {
+        anyhow::bail!(
+            "--upgrade-stake-table-v3 and --upgrade-stake-table-v4 cannot be combined with \
+             --use-multisig or --use-timelock-owner: propose the V3 upgrade, execute it, then \
+             propose the V4 upgrade"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Both upgrade steps write the same Safe batch file or proposal directory.
+    #[rstest]
+    #[case::both_with_multisig(&[
+        "--upgrade-stake-table-v3",
+        "--upgrade-stake-table-v4",
+        "--use-multisig",
+    ])]
+    #[case::both_with_timelock_owner(&[
+        "--upgrade-stake-table-v3",
+        "--upgrade-stake-table-v4",
+        "--use-timelock-owner",
+    ])]
+    fn test_check_stake_table_upgrade_flags_rejects_both_upgrades_with_one_output(
+        #[case] flags: &[&str],
+    ) {
+        assert!(check_stake_table_upgrade_flags(&parse(flags)).is_err());
+    }
+
+    #[rstest]
+    #[case::both_with_eoa_owner(&["--upgrade-stake-table-v3", "--upgrade-stake-table-v4"])]
+    #[case::v3_with_multisig(&["--upgrade-stake-table-v3", "--use-multisig"])]
+    #[case::v4_with_multisig(&["--upgrade-stake-table-v4", "--use-multisig"])]
+    #[case::v3_with_timelock_owner(&["--upgrade-stake-table-v3", "--use-timelock-owner"])]
+    #[case::v4_with_timelock_owner(&["--upgrade-stake-table-v4", "--use-timelock-owner"])]
+    fn test_check_stake_table_upgrade_flags_allows(#[case] flags: &[&str]) {
+        check_stake_table_upgrade_flags(&parse(flags)).unwrap();
+    }
+
+    fn parse(flags: &[&str]) -> Options {
+        Options::try_parse_from(std::iter::once("deploy").chain(flags.iter().copied()))
+            .expect("the flags parse")
+    }
 }
