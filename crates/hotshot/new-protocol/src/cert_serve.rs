@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 
-use hotshot_types::{data::ViewNumber, traits::node_implementation::NodeType};
+use hotshot_types::{
+    data::ViewNumber,
+    simple_certificate::{Certificate1, Certificate2},
+    traits::node_implementation::NodeType,
+};
 
 use crate::{
     consensus::Consensus,
@@ -39,29 +43,48 @@ impl<T: NodeType> CertificateServer<T> {
         requester: &T::SignatureKey,
         consensus: &Consensus<T>,
     ) -> Option<FetchedCertificate<T>> {
-        let certificate = match id.kind {
-            CertificateKind::Certificate1 => consensus
-                .cert1_in(id.view, id.epoch)
-                .filter(|cert1| cert1.data.leaf_commit == id.leaf_commit)
-                .cloned()
-                .map(FetchedCertificate::Certificate1)?,
-            CertificateKind::Certificate2 => consensus
-                .cert2_in(id.view, id.epoch)
-                .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)
-                .cloned()
-                .map(FetchedCertificate::Certificate2)?,
-        };
+        let held = Held::of(id, consensus)?;
         self.served
             .entry(ViewEpoch(id.view, id.epoch))
             .or_default()
             .insert((id.kind, requester.clone()))
-            .then_some(certificate)
+            .then(|| held.cloned())
     }
 
     /// Forget who was sent the certificates of views before `floor`, the
     /// decide floor, which consensus has dropped.
     pub fn gc(&mut self, floor: ViewNumber) {
         self.served = self.served.split_off(&ViewEpoch::start(floor));
+    }
+}
+
+/// A certificate consensus holds, borrowed: a certificate can be large, and
+/// is copied only to be sent.
+enum Held<'a, T: NodeType> {
+    Certificate1(&'a Certificate1<T>),
+    Certificate2(&'a Certificate2<T>),
+}
+
+impl<'a, T: NodeType> Held<'a, T> {
+    /// The certificate `id` names, if consensus holds it.
+    fn of(id: &CertificateId<T>, consensus: &'a Consensus<T>) -> Option<Self> {
+        match id.kind {
+            CertificateKind::Certificate1 => consensus
+                .cert1_in(id.view, id.epoch)
+                .filter(|cert1| cert1.data.leaf_commit == id.leaf_commit)
+                .map(Self::Certificate1),
+            CertificateKind::Certificate2 => consensus
+                .cert2_in(id.view, id.epoch)
+                .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)
+                .map(Self::Certificate2),
+        }
+    }
+
+    fn cloned(self) -> FetchedCertificate<T> {
+        match self {
+            Self::Certificate1(cert1) => FetchedCertificate::Certificate1(cert1.clone()),
+            Self::Certificate2(cert2) => FetchedCertificate::Certificate2(cert2.clone()),
+        }
     }
 }
 
