@@ -2352,4 +2352,104 @@ mod test {
             SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
         }
     }
+
+    /// The node's Ed448 secret: carried by its validator config beside its BLS and SLH-DSA
+    /// secrets, while the config's public key stays the BLS key.
+    mod ed448_key {
+        use super::*;
+
+        #[test]
+        fn local_validator_config_holds_the_ed448_secret() {
+            let keys = test_keys();
+            let secret = ed448_secret();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                Some(secret.clone()),
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                Some(&secret),
+                "the config does not hold the Ed448 secret"
+            );
+            assert_eq!(
+                config.public_key,
+                bls_key(&keys),
+                "the config's public key is not the BLS key"
+            );
+        }
+
+        #[test]
+        fn local_validator_config_without_ed448_secret_holds_none() {
+            let keys = test_keys();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                None,
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                None,
+                "the config holds an Ed448 secret it was not given"
+            );
+        }
+
+        #[test]
+        fn local_validator_config_holds_the_ed448_and_slh_dsa_secrets_together() {
+            let keys = test_keys();
+            let ed448 = ed448_secret();
+            let slh_dsa = slh_dsa_secret();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                Some(slh_dsa.clone()),
+                Some(ed448.clone()),
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                Some(&ed448),
+                "the config does not hold the Ed448 secret"
+            );
+            assert_eq!(
+                config.private_key.slh_dsa(),
+                Some(&slh_dsa),
+                "the config does not hold the SLH-DSA secret"
+            );
+            assert_eq!(
+                config.public_key,
+                bls_key(&keys),
+                "the config's public key is not the BLS key"
+            );
+        }
+
+        fn bls_key(keys: &KeySet) -> PubKey {
+            PubKey::Bls(BLSPubKey::from(&keys.staking))
+        }
+
+        /// The Ed448 secret of 57 bytes 5. Any 57 bytes are an Ed448 secret.
+        fn ed448_secret() -> Ed448PrivKey {
+            Ed448PrivKey::try_from(&[5; Ed448PrivKey::LEN][..]).unwrap()
+        }
+
+        fn slh_dsa_secret() -> SlhDsaPrivKey {
+            SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+    }
 }
