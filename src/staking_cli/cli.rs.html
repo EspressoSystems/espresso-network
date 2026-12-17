@@ -733,10 +733,10 @@
 <a href=#733 id=733 data-nosnippet>733</a>            <span class="comment">// Only V3 records an x25519 key, and V1 and V2 reject one, so the mnemonic must not
 <a href=#734 id=734 data-nosnippet>734</a>            // supply a key the contract cannot store.
 <a href=#735 id=735 data-nosnippet>735</a>            </span><span class="kw">let </span>x25519_key = <span class="kw">match </span>version {
-<a href=#736 id=736 data-nosnippet>736</a>                StakeTableContractVersion::V3 =&gt; signature_args
+<a href=#736 id=736 data-nosnippet>736</a>                StakeTableContractVersion::V3 | StakeTableContractVersion::V4 =&gt; signature_args
 <a href=#737 id=737 data-nosnippet>737</a>                    .espresso_key_args
 <a href=#738 id=738 data-nosnippet>738</a>                    .resolve_x25519_key(<span class="kw-2">*</span>x25519_key)<span class="question-mark">?</span>,
-<a href=#739 id=739 data-nosnippet>739</a>                <span class="kw">_ </span>=&gt; <span class="kw-2">*</span>x25519_key,
+<a href=#739 id=739 data-nosnippet>739</a>                StakeTableContractVersion::V1 | StakeTableContractVersion::V2 =&gt; <span class="kw-2">*</span>x25519_key,
 <a href=#740 id=740 data-nosnippet>740</a>            };
 <a href=#741 id=741 data-nosnippet>741</a>            <span class="kw">if </span><span class="macro">matches!</span>(version, StakeTableContractVersion::V3)
 <a href=#742 id=742 data-nosnippet>742</a>                &amp;&amp; (x25519_key.is_none() || p2p_addr.is_none())
