@@ -280,15 +280,18 @@ fn decode_and_display_logs(logs: &[Log]) {
 
 /// A V4 stake table requires an SLH-DSA key, and older ones would drop it without a word.
 fn check_slh_dsa_key(version: StakeTableContractVersion, has_key: bool) -> Result<()> {
-    match (version, has_key) {
-        (StakeTableContractVersion::V4, false) => {
-            anyhow::bail!("StakeTable V4 requires --slh-dsa-private-key")
+    match version {
+        StakeTableContractVersion::V4 => {
+            anyhow::ensure!(has_key, "StakeTable V4 requires --slh-dsa-private-key")
         },
-        (StakeTableContractVersion::V4, true) | (_, false) => Ok(()),
-        (_, true) => anyhow::bail!(
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => anyhow::ensure!(
+            !has_key,
             "--slh-dsa-private-key needs StakeTable V4; the deployed contract is {version:?}"
         ),
     }
+    Ok(())
 }
 
 /// StakeTable V4 cannot change the BLS key, so `update-consensus-keys` there takes only the
@@ -841,10 +844,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             }
             // Only V3 and V4 record an x25519 key, and V1 and V2 reject one, so the mnemonic must
             // not supply a key the contract cannot store.
-            let records_network_config = matches!(
-                version,
-                StakeTableContractVersion::V3 | StakeTableContractVersion::V4
-            );
+            let records_network_config = match version {
+                StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => false,
+                StakeTableContractVersion::V3 | StakeTableContractVersion::V4 => true,
+            };
             let x25519_key = if records_network_config {
                 signature_args
                     .espresso_key_args
