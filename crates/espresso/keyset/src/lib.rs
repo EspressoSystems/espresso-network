@@ -14,6 +14,7 @@ use hotshot_types::{
 };
 use tagged_base64::TaggedBase64;
 use versions::{SLH_DSA_VERSION, Version};
+use zeroize::Zeroizing;
 
 /// Keys can be specified in one of three ways:
 /// * A mnemonic phrase
@@ -375,13 +376,13 @@ fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
 ///
 /// Registered public keys come from this derivation, so it must never change.
 fn ed448_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<Ed448PrivKey> {
-    let seed = blake3::derive_key("espresso ed448 key", entropy);
-    let mut secret = [0; Ed448PrivKey::LEN];
+    let seed = Zeroizing::new(blake3::derive_key("espresso ed448 key", entropy));
+    let mut secret = Zeroizing::new([0; Ed448PrivKey::LEN]);
     blake3::Hasher::new()
-        .update(&seed)
+        .update(&*seed)
         .update(&index.to_le_bytes())
         .finalize_xof()
-        .fill(&mut secret);
+        .fill(&mut *secret);
     Ed448PrivKey::try_from(&secret[..]).context("generating Ed448 key from mnemonic")
 }
 

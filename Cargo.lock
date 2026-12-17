@@ -3898,6 +3898,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "versions",
+ "zeroize",
 ]
 
 [[package]]
