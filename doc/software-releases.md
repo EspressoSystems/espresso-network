@@ -14,6 +14,15 @@
 - Required actions: the release body, section for your network.
 - Alerts: Watch > Custom > Releases. An alert means the release is ready to deploy on the network in its title.
 
+## Integrators
+
+- Alerts: Watch > Custom > Releases.
+- Required actions: the release body, section `Integrator actions` for your network.
+- Test: run your integration against the dev node image named there,
+  `ghcr.io/espressosystems/espresso-network/espresso-dev-node:<tag>`.
+- Deploy the updated integration before the network upgrades, binary or protocol. Dates follow in later release notes;
+  decaf upgrades before mainnet.
+
 ## Tags
 
 Release tags have the form `MAJOR.MINOR.PHASE.PATCH`, for example `0.6.0.7`.
@@ -49,7 +58,7 @@ or cut, and on tracker commands. Sections:
 
 - Deployed line: the release each network runs.
 - Tag log: tags on the branch with date, commit, GitHub release (`-` until published, then a link with the networks),
-  new operator-notes fragments and build runs.
+  new operator and integrator notes fragments and build runs.
 - Backports from `main` to the branch: commits on `main` since the `.0` tag. A row shows ✅ when the commit is on the
   branch: its backport PR (head `backport-<PR>-to-<branch>`) merged, `git cherry` finds the same patch, a branch commit
   has the same PR number, or a `[Backport ...]` commit has the same title. Backport PR status is appended when one
@@ -75,13 +84,15 @@ ignored. `<sha>` is a commit sha prefix of at least 7 characters.
 
 Marks are replayed from the issue's comment history, so the body can always be regenerated.
 
-### Operator notes
+### Operator and integrator notes
 
-A PR that needs operator action adds `doc/operator-notes/<topic>.md` (template in its `README.md`); backports carry it.
-`/publish` writes them into the release body: the fragments added or edited since the previous release on that network,
-across release lines. The first publish on a network starts at the previous tag of the line, for `.0` the last tag of
-the previous line. Without fragments the body says `No operator action required.` Fix a wrong fragment with a PR and tag
-again.
+A PR that needs operator action adds `doc/operator-notes/<topic>.md`, one that needs integrator action
+`doc/integrator-notes/<topic>.md` (templates in their `README.md`); backports carry them. `/publish` writes them into
+the release body, one section each: the fragments added or edited since the previous release on that network, across
+release lines. The first publish on a network starts at the previous tag of the line, for `.0` the last tag of the
+previous line. Without fragments a section says `No operator action required.` or `No integrator action required.` With
+integrator fragments the section ends with the `espresso-dev-node:<tag>` image to test against. Fix a wrong fragment
+with a PR and tag again.
 
 ### Publishing to a network
 
@@ -93,7 +104,8 @@ for that network only, such as an upgrade deadline. Tags that are never publishe
 
 - The title gets `[decaf]`, `[mainnet]` or both. The previous release on that network loses its marker and is marked
   superseded. Latest always follows mainnet.
-- Refused, with a tracker comment, unless `ghcr.io/espressosystems/espresso-network/espresso-node:<tag>` exists.
+- Refused, with a tracker comment, unless `espresso-node:<tag>` and `espresso-dev-node:<tag>` both exist under
+  `ghcr.io/espressosystems/espresso-network/`.
 - Rerun to recover from a failed run. `/publish <older tag> <network>` rolls back.
 - Do not edit release titles or the bot's `<!-- ... -->` markers by hand: they record what each network runs. The one
   exception is restoring a deleted release, see below.
