@@ -87,6 +87,7 @@ resource "aws_instance" "host" {
   key_name               = aws_key_pair.this.key_name
   vpc_security_group_ids = [aws_security_group.this.id]
   subnet_id              = local.pinned_subnet
+  iam_instance_profile   = aws_iam_instance_profile.host.name
 
   associate_public_ip_address          = true
   instance_initiated_shutdown_behavior = "terminate"

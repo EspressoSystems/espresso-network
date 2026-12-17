@@ -624,6 +624,7 @@ def test_preflight_resolves_az_ami_and_images(monkeypatch: pytest.MonkeyPatch):
         lambda _: instance_types({"c8g.2xlarge": "arm64", "c8g.4xlarge": "arm64"}),
     )
     runner.respond("get-products", pricing)
+    respond_without_s3_endpoint(runner)
     monkeypatch.setattr(
         awsb, "resolve_image", lambda _http_get, ref, _platform: fake_image(ref)
     )
@@ -830,6 +831,12 @@ def test_instance_specs_refuses_a_type_without_memory():
         awsb.instance_specs(runner, awsb.REGION, {"c8g.4xlarge"})
 
 
+def respond_without_s3_endpoint(runner: FakeRunner) -> None:
+    """A default VPC without an S3 gateway endpoint, as preflight requires."""
+    runner.respond("describe-vpcs", lambda _: completed(stdout=json.dumps(["vpc-1"])))
+    runner.respond("describe-vpc-endpoints", lambda _: completed(stdout="[]"))
+
+
 def intel_preflight_runner(ctl_arch: str = "x86_64") -> FakeRunner:
     runner = FakeRunner(
         {
@@ -847,6 +854,7 @@ def intel_preflight_runner(ctl_arch: str = "x86_64") -> FakeRunner:
         "describe-instance-type-offerings", lambda _: offerings("eu-west-1a")
     )
     runner.respond("get-products", pricing)
+    respond_without_s3_endpoint(runner)
     return runner
 
 
@@ -919,6 +927,7 @@ def test_config_from_a_manifest_without_an_instance_type_raises(key: str):
 def pricing_runner() -> FakeRunner:
     runner = FakeRunner()
     runner.respond("get-products", pricing)
+    respond_without_s3_endpoint(runner)
     return runner
 
 

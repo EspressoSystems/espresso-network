@@ -1,12 +1,13 @@
 # Network benchmark
 
-Sends a rising load of 1 MB transactions to an espresso-node network. Reports capacity in MB/s, split into the consensus
-limit and the query-node limit.
+Sends a rising load of 1 MB transactions to an espresso-node network, or with `--a2` an a2 network. Reports capacity in
+MB/s, split into the consensus limit and the query-node limit.
 
-| Driver      | Network                                              | Entry point          |
-| ----------- | ---------------------------------------------------- | -------------------- |
-| `bench`     | 3 nodes on this machine, `process-compose.yaml` (CI) | `just bench run`     |
-| `aws-bench` | N nodes plus a `ctl` host on EC2, one AZ             | `just bench aws run` |
+| Driver      | Network                                                              | Entry point           |
+| ----------- | -------------------------------------------------------------------- | --------------------- |
+| `bench`     | 3 nodes on this machine, `process-compose.yaml` (CI)                 | `just bench run`      |
+| `bench`     | 3 a2 validator-nodes on this machine, `process-compose-a2.yaml` (CI) | `just bench run --a2` |
+| `aws-bench` | N nodes plus a `ctl` host on EC2, one AZ                             | `just bench aws run`  |
 
 <!-- regenerate: npx markdown-toc --maxdepth 2 --bullets - -i README.md -->
 
@@ -48,6 +49,8 @@ just bench aws run --tag release-x --latency decaf-2025 --steps 50,60,80 --keep-
 just bench build
 just bench run
 just bench run --steps 4,8,12,16 --keep-going
+just bench build-a2
+just bench run --a2
 ```
 
 - `--latency decaf-2025` is the reference geography for comparable AWS runs. Without `--latency` all nodes share one AZ
@@ -97,7 +100,7 @@ Modules shown are for `--consensus-storage fs` (default). With `journal`, both r
   `aws-bench` and `aws/terraform/main.tf`.
 - `ssh-keygen`.
 - The rev is pushed as a `release-*` branch, so CI publishes the ghcr images.
-- Local runs need `just bench build` first.
+- Local runs need `just bench build` first, `--a2` runs `just bench build-a2`.
 
 ## Usage
 
@@ -141,6 +144,14 @@ just bench clean                                        # remove bench-out/ and 
 - `selftest` runs the load driver against `nullserver.py`, which accepts submits and serves blocks of the received txs.
   It prints submitted MB/s, queue wait and the CPU of the driver, its scan processes and the server.
 - Defaults differ from AWS: [Local bench flags](#local-bench-flags).
+- `run --a2` runs each node as one `validator-node` process, which runs consensus, the store and the a2 API. node0
+  stores on Postgres, node1 and node2 on SQLite; payloads go to a file object store through a staging directory. The
+  nodes find each other through the genesis file, which `bench` writes to the output directory: `genesis.toml` with the
+  first 3 genesis nodes of `data/genesis/demo-a2.toml`. No orchestrator or relay runs. The load uses the a2 API, the
+  metrics come from each node's metrics port.
+- CI runs both networks: on every push to main, and on pull requests that change the benchmark or, for `--a2`,
+  `crates/a2/`. Each has its own baseline artifact (`network-bench-baseline`, `network-bench-a2-baseline`) and its own
+  pull request comment. `/benchmark` runs main's network only.
 
 ### Fleets
 
@@ -190,8 +201,10 @@ just bench aws run --fleet --query-db volume --node-env ESPRESSO_QUERY_PAYLOAD_D
   preparation and runs on any fleet; it requires `--node-env ESPRESSO_QUERY_PAYLOAD_DIR=...` so payloads stay out of the
   tmpfs.
 - A fleet with `rds` refuses `--pg-iops` and `--pg-mbps` values other than the defaults.
-- `rds` needs IAM rights `iam:CreateRole`, `iam:PutRolePolicy`, `iam:PassRole`, `scheduler:CreateSchedule`. Without them
-  apply fails, the fleet is destroyed, exit 3.
+- Every fleet needs IAM rights `iam:CreateRole`, `iam:PutRolePolicy`, `iam:CreateInstanceProfile`,
+  `iam:AddRoleToInstanceProfile`, `iam:PassRole`, the S3 rights to create a bucket with a policy and a lifecycle rule,
+  and `ec2:CreateVpcEndpoint`; `rds` also `scheduler:CreateSchedule`. Without them apply fails, the fleet is destroyed,
+  exit 3.
 - The query node mounts `/data/pg/payload` as `/payload`. `ESPRESSO_QUERY_PAYLOAD_DIR=/payload` (experimental image
   feature, off by default) puts payload and VID share files there: on the `volume` store in `volume` mode, on node0's
   root disk otherwise. Size collected as `du-payload.txt`.
@@ -569,7 +582,7 @@ just bench render bench-out --baseline main-network-bench.json
 just bench compare bench-out/result.json main-network-bench.json
 ```
 
-- `render` re-analyzes a run dir and rewrites `result.json` and `summary.md`.
+- `render` re-analyzes a run dir and rewrites `result.json` and `summary.md`, of the network its `run.json` names.
 - A baseline is a `result.json` or `nextest-ci stats-fetch` output.
 - Both drivers write the same `result.json` schema, so `compare` works across them.
 - A `noisy` run never serves as a baseline.
@@ -723,6 +736,7 @@ Where: all. Each flag other than `--search` is refused without `--search`.
 | `--baseline`            | none              | `result.json` or stats-fetch output |
 | `--pr`                  | none              | PR number recorded in the result    |
 | `--ready-timeout`       | 420               | seconds to wait for the network     |
+| `--a2`                  | off               | run a2 validator-nodes              |
 
 - `selftest`: `--rate` 250 MB/s, `--step-s` 20, `--submit-workers` 32, `--out` keeps `load.jsonl` and `steps.json`.
 - `--out`, `--storage-root`, `--bin-dir` are set by the recipe from the justfile env: `BENCH_OUT` (`bench-out`),
@@ -985,12 +999,12 @@ real-world RTT. Without it, nodes see about 0.1 ms (one AZ).
 - `destroy --orphans` covers fleets past expiry, in a terminal phase, or of this owner without `fleet.json`. It never
   touches a live fleet with state.
 - Sweep order: delete schedule group, instances, rds instance (waits), its subnet and parameter groups, volumes,
-  security group, key pair, scheduler IAM role (path `/espresso-bench/`).
-- The IAM role is not in the tag API. `status --all` lists roles by path and shows a role whose fleet has no other
+  security group, key pair, IAM roles and instance profile (path `/espresso-bench/`).
+- IAM roles are not in the tag API. `status --all` lists roles by path and shows the roles of a fleet that has no other
   resource as `role without resources`. Without `iam:ListRoles` roles are not listed (warning).
 - A fleet whose `fleet.json` was renamed or deleted is `no local state` for its owner. `destroy --orphans` sweeps it.
 - `prune` deletes a fleet dir, results included, only when: older than `DAYS` (>= 1), phase `planned`, `done` or
-  `swept`, no `fleet.lock`, and AWS lists no resource or scheduler role tagged with its name. It needs AWS credentials.
+  `swept`, no `fleet.lock`, and AWS lists no resource or role of its name. It needs AWS credentials.
   Other old dirs are kept and listed with the reason. The prompt states the dir and run count. `INDEX.md` keeps the
   rows.
 
@@ -1057,6 +1071,34 @@ runs/01-run/             one measurement
 - `publish`: a run dir without `index-row.json` takes its row from `bench-state/aws/INDEX.md`; none there is an error.
   Unchanged content commits nothing. Every dir is tried; exit non-zero if any failed.
 
+### a2
+
+`--a2` runs the a2 architecture of `crates/a2` instead of espresso-node, as `crates/a2/scripts/local-network` does on
+one machine. It is a fleet flag: `up --a2` provisions an a2 fleet, and its runs stay a2.
+
+```
+just bench aws run --a2 --tag bench-x --steps 20,40,80 --max-usd 30
+```
+
+- Each node runs a consensus node, a storage instance and an API instance, from the `consensus-node`, `store-service`
+  and `api-service` images CI pushes for `--tag`, and Postgres in a container on the root volume. CI builds them for
+  `main`, `release-*` and `bench-*` branches; to measure a change, push it as a `bench-*` branch and pass its name.
+- Payloads live in an S3 bucket per fleet, one prefix per node, written with the hosts' instance profile. API instances
+  fetch large payloads by URL through the fleet's S3 gateway endpoint, which the bucket policy allows reads through.
+  Every fleet creates the bucket, the endpoint and the instance profile (`terraform/payloads.tf`); one without `--a2`
+  leaves the bucket empty. A route table takes one S3 endpoint, so preflight refuses a default VPC that has one already,
+  and one fleet runs per region at a time; `plan` is refused while one is up. Objects expire after a day; `down`,
+  `destroy` and the orphan sweep empty and delete the bucket.
+- ctl runs anvil and `deploy` from the `--tag` images, and `stake-for-demo` with `--epoch-height`. There is no
+  orchestrator: the genesis file lists the demo nodes of `data/genesis/demo-ff.toml` at the nodes' addresses, and the
+  nodes run with the demo keys of `.env`. So at most 5 nodes.
+- netbench talks the a2 API: submits to `/v2/submit/transaction`, reads heights from `/v2/status/block-height` and
+  each payload's hash and size from `/v2/availability/payload` and its bytes from `/v2/availability/payload-data/{hash}`,
+  following the redirect to the bucket for a payload over 1 MiB, reads the stake table from `/v2/node/stake-table`, and
+  scrapes the consensus nodes' Prometheus metrics, process metrics included, on port 9090.
+- Refused with `--a2`: `--chaos`, `--prover`, `--allocator`, `--leader-trace`, `--slow-nodes`, `--prune`, `--clients`,
+  `--query-engine sqlite` and any `--query-db` but `colocated`.
+
 ### 100 nodes
 
 - `--nodes 100` grows: host map, orchestrator node count, genesis capacity, peer lists (3 per node).
@@ -1086,6 +1128,7 @@ scripts/network-bench/
   instance-types.md      leader block-build time and cost per block per instance type
   genesis.toml           0.6, 100 MB blocks, 1 wei base fee
   process-compose.yaml   local 3-node network
+  process-compose-a2.yaml local 3-node a2 network, `run --a2`
   justfile               `just bench <recipe>`; `aws` forwards to aws-bench
   aws/user-data.sh       cloud-init template, every host
   aws/terraform/         key pair, security group, instances, pg volume, rds instance, delete schedule

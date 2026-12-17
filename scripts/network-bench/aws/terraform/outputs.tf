@@ -26,3 +26,12 @@ output "rds" {
     engine_version = aws_db_instance.this[0].engine_version_actual
   }
 }
+
+output "payload_bucket" {
+  description = "The payload bucket, which an `--a2` fleet keeps payloads in, and the VPC endpoint it is read through."
+  value = {
+    name         = aws_s3_bucket.payloads.id
+    region       = var.region
+    vpc_endpoint = aws_vpc_endpoint.s3.id
+  }
+}
