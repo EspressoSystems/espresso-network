@@ -288,7 +288,7 @@ fn sign_dual_fails_where_check_dual_key_fails() {
     }
 }
 
-// C4. UpgradeVote2::create_dual_signed_vote.
+// C4. UpgradeVote2::create_upgrade_vote across the signing version.
 
 #[test]
 fn dual_signed_vote_names_the_bls_key_and_carries_a_dual_signature() {
@@ -298,7 +298,7 @@ fn dual_signed_vote_names_the_bls_key_and_carries_a_dual_signature() {
     let upgrade = crossing_upgrade();
     let data = upgrade_data(&upgrade);
 
-    let vote = UpgradeVote2::create_dual_signed_vote(
+    let vote = UpgradeVote2::create_upgrade_vote(
         data.clone(),
         VIEW,
         &signer(validator, &coordinator),
@@ -327,7 +327,7 @@ fn dual_signed_vote_fails_when_another_key_is_registered() {
     let coordinator = coordinator(membership_registering_another_key(&validators));
     let upgrade = crossing_upgrade();
 
-    let result = UpgradeVote2::create_dual_signed_vote(
+    let result = UpgradeVote2::create_upgrade_vote(
         upgrade_data(&upgrade),
         VIEW,
         &signer(&validators[ODD_ONE], &coordinator),
@@ -826,18 +826,23 @@ fn vote_on_leaders_proposal(
     voter.maybe_vote(&proposal, &leader_key, Some(&leader_key), VIEW, EPOCH)
 }
 
+/// The vote of `validator` for `upgrade`, signed by its [`Signer`] with both
+/// keys, also for an upgrade that does not cross the signing version.
 fn dual_vote(
     validator: &Validator,
     coordinator: &Coordinator,
     upgrade: &Upgrade,
 ) -> UpgradeVote2<TestTypesDualKey> {
-    UpgradeVote2::create_dual_signed_vote(
-        upgrade_data(upgrade),
-        VIEW,
-        &signer(validator, coordinator),
-        &UpgradeLock::new(*upgrade),
-    )
-    .unwrap()
+    let data = upgrade_data(upgrade);
+    let commitment = vote_commitment(upgrade, data.clone());
+    let signature = signer(validator, coordinator)
+        .sign_dual(EPOCH, commitment.as_ref())
+        .unwrap();
+    SimpleVote {
+        signature: (bls_key(validator), signature),
+        data,
+        view_number: VIEW,
+    }
 }
 
 fn plain_vote(

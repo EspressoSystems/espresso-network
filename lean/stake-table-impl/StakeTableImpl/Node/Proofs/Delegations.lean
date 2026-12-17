@@ -25,7 +25,7 @@ theorem amountOf_le_total (d : Address) (ds : List (Address × Nat)) :
   | nil => simp [amountOf, total_nil]
   | cons e es ih =>
     simp only [amountOf, total_cons]
-    split <;> omega
+    lia
 
 theorem total_credit (d : Address) (amount : Nat) (ds : List (Address × Nat)) :
     total (credit d amount ds) = total ds + amount := by
