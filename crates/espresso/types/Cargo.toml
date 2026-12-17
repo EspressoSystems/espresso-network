@@ -122,7 +122,7 @@ espresso-contract-deployer = { workspace = true }
 fluent-asserter = { workspace = true }
 hotshot-example-types = { workspace = true }
 hotshot-query-service = { workspace = true, features = ["testing"] }
-# SLH-DSA test keys from a seed.
+# Tests sign SLH-DSA proofs of possession. Dev only: the library works without OpenSSL.
 hotshot-types = { workspace = true, features = ["openssl"] }
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
