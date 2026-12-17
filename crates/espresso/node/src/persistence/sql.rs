@@ -2791,6 +2791,7 @@ mod test {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         // Create an unauthenticated validator
@@ -2805,6 +2806,7 @@ mod test {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let mut validators: IndexMap<Address, RegisteredValidator<BLSPubKey>> = IndexMap::new();

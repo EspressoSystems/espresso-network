@@ -878,6 +878,7 @@ fn test_registered_validator_serialization() {
         ),
         p2p_addr: Some(NetAddr::named("localhost", 8080)),
         slh_dsa_key: None,
+        ed448_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);
@@ -913,6 +914,7 @@ fn test_registered_validator_serialization() {
         x25519_key: None,
         p2p_addr: None,
         slh_dsa_key: None,
+        ed448_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);

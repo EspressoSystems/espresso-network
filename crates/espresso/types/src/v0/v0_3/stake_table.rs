@@ -728,6 +728,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: Some(p2p_addr),
             slh_dsa_key: None,
+            ed448_key: None,
         };
         assert_eq!(
             validator.commit().to_string(),
@@ -757,6 +758,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let unauthenticated = RegisteredValidator {
@@ -770,6 +772,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let auth_commitment = authenticated.commit();
@@ -793,6 +796,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         let json = serde_json::to_string(&v).unwrap();
         let v2: RegisteredValidator<BLSPubKey> = serde_json::from_str(&json).unwrap();
@@ -813,6 +817,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         assert!(AuthenticatedValidator::try_from(&v).is_err());
         assert!(AuthenticatedValidator::try_from(v).is_err());
@@ -831,6 +836,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         assert!(AuthenticatedValidator::try_from(&v).is_err());
         assert!(AuthenticatedValidator::try_from(v).is_err());
@@ -853,6 +859,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         let without_key: RegisteredValidator<BLSPubKey> = RegisteredValidator {
             account,
@@ -865,6 +872,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         assert_ne!(
             with_key.commit().as_ref() as &[u8],
@@ -889,6 +897,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         let without_schnorr: RegisteredValidator<BLSPubKey> = RegisteredValidator {
             account,
@@ -901,6 +910,7 @@ mod tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         assert_ne!(
             with_schnorr.commit().as_ref() as &[u8],
@@ -935,6 +945,7 @@ mod rlp_tests {
             x25519_key: Some(x25519::Keypair::generate().unwrap().public_key()),
             p2p_addr: Some(NetAddr::named("localhost", 8080)),
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let mut bytes = vec![];
@@ -959,6 +970,7 @@ mod rlp_tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let mut bytes = vec![];
@@ -999,6 +1011,7 @@ mod rlp_tests {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         };
         let validator2 = RegisteredValidator::<BLSPubKey> {
             delegators: delegators2,

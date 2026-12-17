@@ -107,6 +107,7 @@ fn validator(seed: u8, slh_dsa_key: Option<[u8; 32]>) -> RegisteredValidator<BLS
             9000,
         )),
         slh_dsa_key: slh_dsa_key.map(SlhDsaKeyBytes::from),
+        ed448_key: None,
     }
 }
 

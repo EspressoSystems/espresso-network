@@ -3510,6 +3510,7 @@ mod tests {
             ),
             p2p_addr: Some(p2p_addr),
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 
