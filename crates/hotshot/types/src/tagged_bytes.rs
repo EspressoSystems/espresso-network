@@ -45,11 +45,21 @@ pub(crate) fn untagged<'a>(
 /// tagged_base64!(PublicKey<P: ParameterSet>, Error);
 /// tagged_base64!(Ed448PubKey, Error);
 /// ```
+///
+/// A type that holds its parts apart has no slice of its bytes to lend. It names the method that
+/// builds them instead, which may return a `Vec<u8>` or an array:
+///
+/// ```ignore
+/// tagged_base64!(HybridSignature, Error, to_bytes);
+/// ```
 macro_rules! tagged_base64 {
     ($ty:ident $(<$p:ident: $bound:path>)?, $error:ty) => {
+        $crate::tagged_bytes::tagged_base64!($ty $(<$p: $bound>)?, $error, as_bytes);
+    };
+    ($ty:ident $(<$p:ident: $bound:path>)?, $error:ty, $bytes:ident) => {
         impl$(<$p: $bound>)? From<&$ty$(<$p>)?> for ::tagged_base64::TaggedBase64 {
             fn from(value: &$ty$(<$p>)?) -> Self {
-                $crate::tagged_bytes::tagged($ty$(::<$p>)?::TAG, value.as_bytes())
+                $crate::tagged_bytes::tagged($ty$(::<$p>)?::TAG, &value.$bytes())
             }
         }
 
