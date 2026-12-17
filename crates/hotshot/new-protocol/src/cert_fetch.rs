@@ -17,8 +17,9 @@ use crate::message::certificate::{CertificateId, CertificateKind};
 pub const FETCH_GRACE: Duration = Duration::from_millis(150);
 
 /// How long an asked peer has to deliver the certificate before the node
-/// asks others and stops listening to that peer. It covers the way there and
-/// back and the verification of the certificate.
+/// asks others and stops listening to that peer's hints. It covers the way
+/// there and back and the verification of the certificate. An answer that
+/// comes later is still taken.
 ///
 /// A starting value, to be tuned from benchmarks.
 pub const FETCH_RETRY: Duration = Duration::from_secs(2);
@@ -78,6 +79,7 @@ impl<T: NodeType> CertificateFetcher<T> {
             .entry(FetchKey::of(&id))
             .or_insert_with(|| Fetch::starting(now + FETCH_GRACE));
         if !fetch.asked.contains_key(&announcer) {
+            fetch.wake(now);
             fetch.waiting.entry(announcer).or_insert(id);
         }
     }
@@ -115,19 +117,16 @@ impl<T: NodeType> CertificateFetcher<T> {
 
     /// Whether `sender` was asked for the certificate `id` and this is its
     /// first answer. Any other response is one nobody asked for.
+    ///
+    /// The first answer is taken however late it comes, as long as the fetch
+    /// lasts: a holder announces a certificate once and serves a requester
+    /// once, so a copy turned away would not come again.
     pub fn response(&mut self, id: &CertificateId<T>, sender: &T::SignatureKey) -> bool {
-        let asked = self
-            .fetches
+        self.fetches
             .get_mut(&FetchKey::of(id))
             .and_then(|fetch| fetch.asked.get_mut(sender))
-            .filter(|asked| asked.id == *id && !asked.answered);
-        match asked {
-            Some(asked) => {
-                asked.answered = true;
-                true
-            },
-            None => false,
-        }
+            .filter(|asked| asked.id == *id)
+            .is_some_and(|asked| asked.answer.take())
     }
 
     /// Drop the fetches at or below `floor`, the decide floor, where consensus
@@ -148,20 +147,13 @@ impl<T: NodeType> CertificateFetcher<T> {
     /// Silence the peers whose deadline has passed, and hear again those
     /// whose silence is over. A fetch that is still here is of a certificate
     /// the node lacks, so whatever such a peer sent, it was not the
-    /// certificate.
+    /// certificate. A silenced peer stays on record, and an answer it sends
+    /// later is still taken; it does not end the silence.
     fn silence_overdue(&mut self, now: Instant) {
         self.silenced.retain(|_, until| now < *until);
+        let until = now + SILENCE;
         for fetch in self.fetches.values_mut() {
-            let overdue: Vec<_> = fetch
-                .asked
-                .extract_if(|_, asked| asked.deadline <= now)
-                .map(|(peer, _)| peer)
-                .collect();
-            if overdue.is_empty() {
-                continue;
-            }
-            fetch.width = MAX_ASKED;
-            let until = now + SILENCE;
+            let overdue = fetch.pass_deadlines(now);
             self.silenced
                 .extend(overdue.into_iter().map(|peer| (peer, until)));
         }
@@ -191,21 +183,69 @@ impl FetchKey {
 }
 
 /// The fetch of one certificate.
+///
+/// A fetch lasts until [`CertificateFetcher::requests`] finds that the node
+/// holds the certificate or no longer wants it, or [`CertificateFetcher::gc`]
+/// drops it. Every peer it asked stays on record until then, so that the
+/// peer's first answer is taken whenever it comes; there is one entry per
+/// announcer, asked or not.
 struct Fetch<T: NodeType> {
     /// When the grace period ends.
     ask_at: Instant,
     /// The announcers not asked yet, and the certificate each named.
     waiting: HashMap<T::SignatureKey, CertificateId<T>>,
-    /// The announcers asked, until their deadline.
+    /// The announcers asked.
     asked: HashMap<T::SignatureKey, Asked<T>>,
-    /// How many peers are asked at a time: one, until one does not deliver.
+    /// How many asked peers are waited for at a time: one, until one does
+    /// not deliver.
     width: usize,
 }
 
 struct Asked<T: NodeType> {
     id: CertificateId<T>,
-    deadline: Instant,
-    answered: bool,
+    answer: Answer,
+}
+
+/// Where the answer of an asked peer stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// None came yet, and the peer is waited for until then.
+    Due(Instant),
+    /// None came by the deadline. One that comes now is still taken.
+    Overdue,
+    /// One came and was taken, and nothing more is taken from the peer. If it
+    /// came before the deadline, the peer is waited for until then all the
+    /// same.
+    Taken(Option<Instant>),
+}
+
+impl Answer {
+    /// Until when the peer is waited for, if that is still ahead.
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Due(deadline) | Self::Taken(Some(deadline)) => Some(deadline),
+            Self::Overdue | Self::Taken(None) => None,
+        }
+    }
+
+    /// The answer once its deadline has passed.
+    fn past_deadline(self) -> Self {
+        match self {
+            Self::Due(_) => Self::Overdue,
+            Self::Taken(_) => Self::Taken(None),
+            Self::Overdue => Self::Overdue,
+        }
+    }
+
+    /// Take an answer that came now, if it is the peer's first.
+    fn take(&mut self) -> bool {
+        *self = match *self {
+            Self::Due(deadline) => Self::Taken(Some(deadline)),
+            Self::Overdue => Self::Taken(None),
+            Self::Taken(_) => return false,
+        };
+        true
+    }
 }
 
 impl<T: NodeType> Fetch<T> {
@@ -218,6 +258,18 @@ impl<T: NodeType> Fetch<T> {
         }
     }
 
+    /// Start over, with a grace period of its own and one peer at a time, if
+    /// nobody is waited for and nobody is left to ask. Such a fetch is kept
+    /// only for the answers of the peers it asked, and a new announcer, which
+    /// may name another leaf, must not skip the grace period in which the
+    /// node's own tally usually completes.
+    fn wake(&mut self, now: Instant) {
+        if self.waiting.is_empty() && self.waited_for() == 0 {
+            self.ask_at = now + FETCH_GRACE;
+            self.width = 1;
+        }
+    }
+
     /// Ask as many waiting announcers as there is room for, once the grace
     /// period is over. They are drawn at random: the order of arrival is one
     /// a peer that announces early, and falsely, would control.
@@ -225,7 +277,7 @@ impl<T: NodeType> Fetch<T> {
         if now < self.ask_at {
             return Vec::new();
         }
-        let room = self.width.saturating_sub(self.asked.len());
+        let room = self.width.saturating_sub(self.waited_for());
         let chosen = self
             .waiting
             .keys()
@@ -238,8 +290,7 @@ impl<T: NodeType> Fetch<T> {
             };
             let asked = Asked {
                 id,
-                deadline: now + FETCH_RETRY,
-                answered: false,
+                answer: Answer::Due(now + FETCH_RETRY),
             };
             self.asked.insert(peer.clone(), asked);
             requests.push((peer, id));
@@ -247,14 +298,46 @@ impl<T: NodeType> Fetch<T> {
         requests
     }
 
-    /// When this fetch next needs [`CertificateFetcher::requests`] to run.
-    fn next_event(&self) -> Option<Instant> {
-        let has_room = !self.waiting.is_empty() && self.asked.len() < self.width;
-        let deadlines = self.asked.values().map(|asked| asked.deadline);
-        deadlines.chain(has_room.then_some(self.ask_at)).min()
+    /// Stop waiting for the asked peers whose deadline passed at `now`, and
+    /// return them. From then on [`MAX_ASKED`] peers are waited for at a
+    /// time.
+    fn pass_deadlines(&mut self, now: Instant) -> Vec<T::SignatureKey> {
+        let mut overdue = Vec::new();
+        for (peer, asked) in &mut self.asked {
+            if asked.answer.deadline().is_some_and(|at| at <= now) {
+                asked.answer = asked.answer.past_deadline();
+                overdue.push(peer.clone());
+            }
+        }
+        if !overdue.is_empty() {
+            self.width = MAX_ASKED;
+        }
+        overdue
     }
 
-    /// Nobody is asked and nobody is left to ask.
+    /// How many asked peers are waited for: those whose deadline is ahead.
+    fn waited_for(&self) -> usize {
+        self.deadlines().count()
+    }
+
+    fn deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.asked
+            .values()
+            .filter_map(|asked| asked.answer.deadline())
+    }
+
+    /// When this fetch next needs [`CertificateFetcher::requests`] to run. A
+    /// peer whose deadline passed has none: it stays on record only for its
+    /// answer.
+    fn next_event(&self) -> Option<Instant> {
+        let has_room = !self.waiting.is_empty() && self.waited_for() < self.width;
+        self.deadlines()
+            .chain(has_room.then_some(self.ask_at))
+            .min()
+    }
+
+    /// Nobody was asked and nobody is left to ask: every announcer was
+    /// silenced before its turn came.
     fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.asked.is_empty()
     }
@@ -273,10 +356,14 @@ mod tests {
     };
     use tokio::time::Instant;
 
-    use super::{CertificateFetcher, FETCH_GRACE, FETCH_RETRY, MAX_ASKED, SILENCE};
+    use super::{CertificateFetcher, FETCH_GRACE, FETCH_RETRY, FetchKey, MAX_ASKED, SILENCE};
     use crate::message::certificate::{CertificateId, CertificateKind};
 
     type Fetcher = CertificateFetcher<TestTypes>;
+
+    fn fetching(fetcher: &Fetcher, id: CertificateId<TestTypes>) -> bool {
+        fetcher.fetches.contains_key(&FetchKey::of(&id))
+    }
 
     fn key(index: u64) -> BLSPubKey {
         BLSPubKey::generated_from_seed_indexed([0; 32], index).0
@@ -376,11 +463,14 @@ mod tests {
         fetcher.hint(id(4, 1), key(0), start);
         let retry = start + FETCH_GRACE + FETCH_RETRY;
         assert!(fetcher.requests(retry, always).is_empty());
-        assert!(fetcher.fetches.is_empty(), "the pending hint is dropped");
+        assert!(!fetching(&fetcher, id(4, 1)), "the pending hint is dropped");
 
         fetcher.hint(id(5, 1), key(0), retry);
         fetcher.hint(id(12, 2), key(0), retry + SILENCE - FETCH_GRACE);
-        assert!(fetcher.fetches.is_empty(), "a later hint is ignored");
+        assert!(
+            !fetching(&fetcher, id(5, 1)) && !fetching(&fetcher, id(12, 2)),
+            "a later hint is ignored"
+        );
 
         let heard = retry + SILENCE;
         fetcher.hint(id(13, 2), key(0), heard);
@@ -430,7 +520,7 @@ mod tests {
 
         fetcher.hint(cert1, key(0), retry);
 
-        assert!(fetcher.fetches.is_empty());
+        assert!(!fetching(&fetcher, cert1));
     }
 
     /// Only the first hint of a peer for a kind of certificate at a view and
@@ -454,7 +544,7 @@ mod tests {
     }
 
     /// A response is accepted from a peer that was asked, for the certificate
-    /// it was asked for, once and within its deadline.
+    /// it was asked for, once.
     #[tokio::test]
     async fn only_the_response_to_a_request_is_accepted() {
         let start = Instant::now();
@@ -469,11 +559,68 @@ mod tests {
         assert!(!fetcher.response(&id(4, 1), &key(0)), "another view");
         assert!(fetcher.response(&id(3, 1), &key(0)));
         assert!(!fetcher.response(&id(3, 1), &key(0)), "a second answer");
+    }
 
+    /// An answer that comes after the peer's deadline is still taken, once,
+    /// and for the certificate asked for only. The peer stays silenced.
+    #[tokio::test]
+    async fn a_late_answer_is_accepted_once() {
+        let start = Instant::now();
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let late = start + FETCH_GRACE + 2 * FETCH_RETRY;
+        fetcher.requests(late, always);
+        assert!(fetcher.silenced.contains_key(&key(0)));
+
+        let other_leaf = CertificateId {
+            leaf_commit: Commitment::from_raw([9; 32]),
+            ..id(3, 1)
+        };
+        assert!(!fetcher.response(&other_leaf, &key(0)), "another leaf");
+        assert!(fetcher.response(&id(3, 1), &key(0)), "the late answer");
+        assert!(!fetcher.response(&id(3, 1), &key(0)), "a second answer");
+        fetcher.requests(late, always);
+        assert!(fetcher.silenced.contains_key(&key(0)));
+    }
+
+    /// A peer whose deadline passed stays on record for its answer, but
+    /// schedules nothing: a fetch with only such peers is due never, not at a
+    /// time already past.
+    #[tokio::test]
+    async fn a_peer_past_its_deadline_is_kept_but_not_waited_for() {
+        let start = Instant::now();
         let mut fetcher = hinted(id(3, 1), 1, start);
         fetcher.requests(start + FETCH_GRACE, always);
         fetcher.requests(start + FETCH_GRACE + FETCH_RETRY, always);
-        assert!(!fetcher.response(&id(3, 1), &key(0)), "a late answer");
+
+        assert!(fetching(&fetcher, id(3, 1)), "the fetch has ended");
+        assert_eq!(fetcher.next_due(), None);
+        assert!(fetcher.response(&id(3, 1), &key(0)));
+    }
+
+    /// A fetch that nobody is waited for or left to ask in starts over when a
+    /// new announcer comes: after a grace period, one peer at a time. The
+    /// peers it asked before stay on record.
+    #[tokio::test]
+    async fn a_new_announcer_restarts_a_quiet_fetch() {
+        let start = Instant::now();
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let quiet = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(quiet, always);
+
+        let later = quiet + FETCH_RETRY;
+        for announcer in 1..=MAX_ASKED as u64 {
+            fetcher.hint(id(3, 1), key(announcer), later);
+        }
+        assert_eq!(fetcher.next_due(), Some(later + FETCH_GRACE));
+        let early = fetcher.requests(later, always);
+        assert!(early.is_empty(), "asked during the grace period: {early:?}");
+        assert_eq!(fetcher.requests(later + FETCH_GRACE, always).len(), 1);
+        assert!(
+            fetcher.response(&id(3, 1), &key(0)),
+            "the first peer's answer"
+        );
     }
 
     /// Garbage collection drops the fetches up to the decide floor. A silence
