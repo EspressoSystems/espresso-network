@@ -458,11 +458,11 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
     {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
-        let epoch = data.epoch();
+        let epoch_signer = signer.for_epoch(data.epoch());
         let signature = (
-            signer.id(epoch).clone(),
-            signer
-                .sign(epoch, commit.as_ref())
+            epoch_signer.id().clone(),
+            epoch_signer
+                .sign(commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );
