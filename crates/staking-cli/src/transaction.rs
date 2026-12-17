@@ -615,10 +615,13 @@ impl Transaction {
             use hotshot_contract_adapter::sol_types::StakeTableV3;
             let st = StakeTableV3::new(*stake_table, provider);
             let version: StakeTableContractVersion = st.getVersion().call().await?.try_into()?;
-            if matches!(
-                version,
-                StakeTableContractVersion::V2 | StakeTableContractVersion::V3
-            ) {
+            let has_minimum = match version {
+                StakeTableContractVersion::V1 => false,
+                StakeTableContractVersion::V2
+                | StakeTableContractVersion::V3
+                | StakeTableContractVersion::V4 => true,
+            };
+            if has_minimum {
                 let min_amount = st.minDelegateAmount().call().await?;
                 if amount < &min_amount {
                     bail!(
