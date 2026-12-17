@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["deserialize_stake_table","epoch_files","view_files"],"struct":["Inner","Options","Persistence"]};
+window.SIDEBAR_ITEMS = {"fn":["deserialize_stake_table","epoch_files","event_set_path","read_bytes","read_event_set","view_files","write_event_set","write_events"],"struct":["Inner","Options","Persistence"]};
