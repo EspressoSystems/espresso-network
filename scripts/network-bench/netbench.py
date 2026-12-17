@@ -111,6 +111,8 @@ CLIENT_PROCESS_JOIN_S = 10.0
 CLIENTS_JSONL = "clients.jsonl"
 # The requests of each payload fetch, a `Fetch` per line.
 FETCHES_JSONL = "fetches.jsonl"
+# The samples of the store metrics of an a2 fleet, as `sample_metrics` writes them.
+STORE_METRICS_JSONL = "store-metrics.jsonl"
 CLIENTS_LOG = "clients.log"
 # Request bodies are slices of one random pool of this many txs' size.
 BODY_POOL_TXS = 256
@@ -138,13 +140,15 @@ class Topology(TypedDict):
     """Node name -> base URL, its role for reporting, and which node runs the query API.
     `roles` has the same keys as `nodes`; `query_node` is one of those keys. `api` names the
     nodes' API in `APIS`, `v1` if absent; `metrics` maps a node to the URL of its Prometheus
-    metrics, by default its API's `/v1/status/metrics`."""
+    metrics, by default its API's `/v1/status/metrics`, and `store_metrics` to those of its
+    store, if it has its own."""
 
     nodes: dict[str, str]
     roles: dict[str, str]
     query_node: str
     api: NotRequired[str]
     metrics: NotRequired[dict[str, str]]
+    store_metrics: NotRequired[dict[str, str]]
 
 
 HeightSource = Literal["query", "validator"]
@@ -2953,10 +2957,11 @@ def sample_metrics(
     out: Path,
     stop: threading.Event,
     clock: Clock = SYSTEM_CLOCK,
+    prefixes: tuple[str, ...] = METRIC_PREFIXES,
 ) -> None:
     """Every METRICS_EVERY_S, one JSON line per node of `urls`, node name to its metrics URL
-    (`metrics_urls`): {ts, node, ok, m}; `m` keeps the families in METRIC_PREFIXES. Often
-    enough for rates over a step's measured half."""
+    (`metrics_urls`): {ts, node, ok, m}; `m` keeps the families in `prefixes`. Often enough
+    for rates over a step's measured half."""
     pool = HttpPool(clock)
     with open(out, "a", buffering=1) as f:
         while not stop.is_set():
@@ -2970,7 +2975,7 @@ def sample_metrics(
                         rec["m"] = {
                             k: v
                             for k, v in parse_prom(body.decode()).items()
-                            if k.startswith(METRIC_PREFIXES)
+                            if k.startswith(prefixes)
                         }
                 except OSError:
                     pass

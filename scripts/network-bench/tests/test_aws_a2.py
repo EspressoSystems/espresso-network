@@ -122,6 +122,7 @@ def test_a2_env_gives_each_node_its_demo_keys_bucket_prefix_and_bootstrap():
     # The store service takes the consensus node's address, the API service its URL.
     assert node2["ESPRESSO_CONSENSUS_API_ADDRESS"] == "127.0.0.1:9978"
     assert node2["ESPRESSO_STORE_SERVICE_CONSENSUS_API"] == "127.0.0.1:9978"
+    assert node2["ESPRESSO_STORE_SERVICE_OPS_ADDRESS"] == "0.0.0.0:9091"
     assert node2["ESPRESSO_API_SERVICE_CONSENSUS_API"] == "http://127.0.0.1:9978"
     assert node2["aws_region"] == "eu-west-1"
     assert "ESPRESSO_API_SERVICE_BOOTSTRAP" not in node0
@@ -142,13 +143,17 @@ def test_a2_genesis_lists_one_demo_node_per_node_at_its_address():
     assert again == genesis, "rendering again replaces the nodes"
 
 
-def test_a2_topology_scrapes_the_consensus_nodes_metrics():
+def test_a2_topology_scrapes_the_consensus_and_store_metrics():
     topo = awsb.a2_topology(a2_hosts(nodes=2))
     assert topo["api"] == "a2"
     assert netbench.query_nodes(topo) == ["node0", "node1"]
     assert netbench.metrics_urls(topo) == {
         "node0": "http://10.0.0.2:9090/metrics",
         "node1": "http://10.0.0.3:9090/metrics",
+    }
+    assert topo.get("store_metrics") == {
+        "node0": "http://10.0.0.2:9091/metrics",
+        "node1": "http://10.0.0.3:9091/metrics",
     }
 
 

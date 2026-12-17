@@ -1042,7 +1042,7 @@ def test_the_clock_reaches_sampler_readiness_and_load(agent: Agent) -> None:
     pools: list[Any] = []
 
     def sampler(*args: Any) -> None:
-        clocks.append(args[-1])
+        clocks.append(args[3])
 
     def ready(*args: Any, **kwargs: Any) -> float:
         clocks.append(args[-1])
@@ -1062,6 +1062,31 @@ def test_the_clock_reaches_sampler_readiness_and_load(agent: Agent) -> None:
     assert ready_pool.node is agent.node
     assert ready_pool.clock is agent.clock
     assert load_http == agent.node.connect
+
+
+def test_an_a2_agent_samples_the_store_metrics_besides(agent: Agent) -> None:
+    config = netbench.read_json(agent.args.config)
+    config["topology"]["store_metrics"] = {"node0": "http://10.0.0.2:9091/metrics"}
+    netbench.write_json(agent.args.config, config)
+    sampled: list[tuple[dict[str, str], str, tuple[str, ...]]] = []
+
+    def sampler(urls: dict[str, str], out: Path, *rest: Any) -> None:
+        sampled.append((urls, out.name, rest[-1]))
+
+    agent.monkeypatch.setattr(netbench, "sample_metrics", sampler)
+    assert agent.run(lambda *a, **k: 1.0, lambda *a: (1.0, 2.0)) == awsb.EXIT_OK
+    assert sorted(sampled, key=lambda s: s[1]) == [
+        (
+            {"node0": "http://10.0.0.2:8080/v1/status/metrics"},
+            "metrics.jsonl",
+            netbench.METRIC_PREFIXES,
+        ),
+        (
+            {"node0": "http://10.0.0.2:9091/metrics"},
+            netbench.STORE_METRICS_JSONL,
+            ("store_",),
+        ),
+    ]
 
 
 def test_agent_done_state_carries_ready_window_and_progress(

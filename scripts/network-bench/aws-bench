@@ -382,6 +382,8 @@ A2_DATA_DIR = "/data/a2"
 A2_CONSENSUS_API_PORT = 9978
 A2_STORE_PORT = 8070
 A2_METRICS_PORT = 9090
+# Where the storage instance serves its metrics, the payload uploads' among them.
+A2_STORE_METRICS_PORT = 9091
 # How long the storage instance may take to listen after it starts.
 A2_STORE_READY_S = 120
 # The genesis nodes of the demo chain, whose keys `.env` holds and `stake-for-demo` stakes.
@@ -3033,6 +3035,7 @@ def render_a2_env(
         "ESPRESSO_STORE_SERVICE_PAYLOAD_STORE": f"s3://{bucket['name']}/{host['name']}",
         "ESPRESSO_STORE_SERVICE_PAYLOAD_DIR": f"{A2_DATA_DIR}/staging",
         "ESPRESSO_STORE_SERVICE_PAYLOAD_URL": bucket_url(bucket),
+        "ESPRESSO_STORE_SERVICE_OPS_ADDRESS": f"0.0.0.0:{A2_STORE_METRICS_PORT}",
         "ESPRESSO_API_SERVICE_PORT": str(NODE_API_PORT),
         "ESPRESSO_API_SERVICE_STORE": f"http://127.0.0.1:{A2_STORE_PORT}",
         "ESPRESSO_API_SERVICE_CONSENSUS_API": f"http://{consensus_api}",
@@ -6348,7 +6351,8 @@ def write_topology(run_dir: Path, cfg: RunConfig, topo: nb.Topology) -> None:
 
 
 def a2_topology(hosts: dict[str, HostInfo]) -> nb.Topology:
-    """Every a2 node votes and serves the API; its consensus node serves the metrics."""
+    """Every a2 node votes and serves the API; its consensus node serves the metrics, and its
+    storage instance those of the store."""
     names = _node_names(hosts)
     return {
         "nodes": {name: _node_url(hosts[name]) for name in names},
@@ -6357,6 +6361,10 @@ def a2_topology(hosts: dict[str, HostInfo]) -> nb.Topology:
         "api": "a2",
         "metrics": {
             name: f"http://{hosts[name]['private_ip']}:{A2_METRICS_PORT}/metrics"
+            for name in names
+        },
+        "store_metrics": {
+            name: f"http://{hosts[name]['private_ip']}:{A2_STORE_METRICS_PORT}/metrics"
             for name in names
         },
     }
@@ -10352,16 +10360,19 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
     nb.log.addHandler(reporter)
     system.trap((signal.SIGTERM,), raise_interrupt)
     stop = threading.Event()
-    sampler = threading.Thread(
-        target=nb.sample_metrics,
-        args=(
-            nb.metrics_urls(topo),
-            args.out / "metrics.jsonl",
-            stop,
-            system.clock,
-        ),
-    )
-    sampler.start()
+    samplers = [
+        threading.Thread(
+            target=nb.sample_metrics,
+            args=(urls, args.out / name, stop, system.clock, prefixes),
+        )
+        for urls, name, prefixes in [
+            (nb.metrics_urls(topo), "metrics.jsonl", nb.METRIC_PREFIXES),
+            (topo.get("store_metrics", {}), nb.STORE_METRICS_JSONL, ("store_",)),
+        ]
+        if urls
+    ]
+    for sampler in samplers:
+        sampler.start()
     pool = system.http_pool(system.clock)
     try:
         ready_s = nb.wait_ready(
@@ -10402,7 +10413,8 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
     finally:
         pool.close()
         stop.set()
-        sampler.join()
+        for sampler in samplers:
+            sampler.join()
 
 
 def diskstats(text: str) -> dict[str, dict[str, int]]:
