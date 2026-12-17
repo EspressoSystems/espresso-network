@@ -2002,6 +2002,7 @@ mod test {
         let with_addr = local_validator_config(
             keys.staking.clone(),
             None,
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -2015,8 +2016,15 @@ mod test {
             })
         );
 
-        let without_addr =
-            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
+        let without_addr = local_validator_config(
+            keys.staking,
+            None,
+            None,
+            keys.state,
+            &keys.x25519,
+            None,
+            false,
+        );
         assert_eq!(
             without_addr
                 .x25519_keypair
@@ -2034,6 +2042,7 @@ mod test {
         let config = local_validator_config(
             keys.staking.clone(),
             None,
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -2049,8 +2058,15 @@ mod test {
             Some(advertise)
         );
 
-        let unconfigured =
-            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
+        let unconfigured = local_validator_config(
+            keys.staking,
+            None,
+            None,
+            keys.state,
+            &keys.x25519,
+            None,
+            false,
+        );
         assert!(orchestrator_registration(&unconfigured).is_err());
     }
 
@@ -2258,6 +2274,7 @@ mod test {
             let config = local_validator_config(
                 keys.staking.clone(),
                 Some(secret.clone()),
+                None,
                 keys.state.clone(),
                 &keys.x25519,
                 None,
@@ -2278,6 +2295,7 @@ mod test {
 
             let config = local_validator_config(
                 keys.staking.clone(),
+                None,
                 None,
                 keys.state.clone(),
                 &keys.x25519,
@@ -2332,6 +2350,7 @@ mod test {
         fn config_with(keys: &KeySet, slh_dsa: Option<SlhDsaPrivKey>) -> ValidatorConfig<SeqTypes> {
             let config = local_validator_config(
                 keys.staking.clone(),
+                None,
                 None,
                 keys.state.clone(),
                 &keys.x25519,

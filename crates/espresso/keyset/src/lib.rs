@@ -407,6 +407,7 @@ mod tests {
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         KeySet::try_from(opts).unwrap();
     }
@@ -422,6 +423,7 @@ mod tests {
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: Some(x25519_tb64(&keys)),
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.x25519, keys.x25519);
@@ -442,6 +444,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         KeySet::try_from(opts).unwrap();
     }
@@ -462,6 +465,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.x25519, keys.x25519);
@@ -483,6 +487,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         assert!(
             KeySet::try_from(opts)
@@ -514,6 +519,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.staking, keys.staking);
