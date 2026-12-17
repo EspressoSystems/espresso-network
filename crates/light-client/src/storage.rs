@@ -771,6 +771,8 @@ impl Storage for SqlStorage {
                     used_bls_keys,
                     used_schnorr_keys,
                     used_x25519_keys,
+                    // Not stored yet: `insert_stake_table` refuses a state that has any.
+                    Default::default(),
                 ),
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
@@ -785,6 +787,11 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
+        // Storing the state without them would change its hash when it is loaded again.
+        anyhow::ensure!(
+            stake_table.used_slh_dsa_keys().is_empty(),
+            "storing the used SLH-DSA keys of a stake table is not supported yet"
+        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();
@@ -1649,6 +1656,29 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
+    /// The used SLH-DSA keys have no table yet. Storing a state that has any must fail rather
+    /// than drop them, as storage once dropped `used_x25519_keys`.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_with_slh_dsa_keys_is_not_stored(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table();
+        let state = StakeTableState::new(
+            state.validators().clone(),
+            state.validator_exits().clone(),
+            state.used_bls_keys().clone(),
+            state.used_schnorr_keys().clone(),
+            state.used_x25519_keys().clone(),
+            [[1u8; 32].into()].into_iter().collect(),
+        );
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap_err();
+
+        assert!(db.stake_table_lower_bound(epoch).await.unwrap().is_none());
+    }
+
     /// Make a stake table state with all fields populated.
     fn random_stake_table() -> StakeTableState {
         let validator = random_validator();
@@ -1670,6 +1700,7 @@ mod test {
             .into_iter()
             .collect(),
             [x25519_key].into_iter().collect(),
+            Default::default(),
         )
     }
 
@@ -1717,6 +1748,7 @@ mod test {
                 .chain([&new_x25519])
                 .cloned()
                 .collect(),
+            state.used_slh_dsa_keys().clone(),
         )
     }
 }

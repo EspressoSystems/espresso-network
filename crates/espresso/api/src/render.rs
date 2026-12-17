@@ -18,7 +18,10 @@ use espresso_types::{
     v0_6::AvidmGf2NsProof,
 };
 use hotshot_contract_adapter::{
-    sol_types::{EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol},
+    sol_types::{
+        EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol,
+        stake_table_v4::EdOnBN254::EdOnBN254Point as EdOnBN254PointV4,
+    },
     stake_table::SlhDsaKeyBytes,
 };
 use hotshot_query_service_types::{
@@ -1338,6 +1341,33 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 validator: format!("{:#x}", event.validator),
                 p2p_addr: event.p2pAddr.clone(),
             }),
+            StakeTableEvent::RegisterV4(event) => Event::RegisterV4(proto::ValidatorRegisteredV4 {
+                account: format!("{:#x}", event.account),
+                schnorr_vk: Some((&event.schnorrVK).into()),
+                commission: u32::from(event.commission),
+                schnorr_sig: event.schnorrSig.to_vec(),
+                metadata_uri: event.metadataUri.clone(),
+                x25519_key: event.x25519Key.to_vec(),
+                p2p_addr: event.p2pAddr.clone(),
+                slh_dsa_vk: event.slhDsaVK.to_vec(),
+                slh_dsa_sig: event.slhDsaSig.to_vec(),
+            }),
+            StakeTableEvent::SlhDsaKeyUpdate(event) => {
+                Event::SlhDsaKeyUpdate(proto::SlhDsaKeyUpdated {
+                    validator: format!("{:#x}", event.validator),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                })
+            },
+            StakeTableEvent::KeyUpdateV4(event) => {
+                Event::KeyUpdateV4(proto::ConsensusKeysUpdatedV4 {
+                    account: format!("{:#x}", event.account),
+                    schnorr_vk: Some((&event.schnorrVK).into()),
+                    schnorr_sig: event.schnorrSig.to_vec(),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                })
+            },
         };
         proto::StakeTableEvent { event: Some(arm) }
     }
@@ -1369,6 +1399,13 @@ impl From<&EdOnBN254PointSol> for proto::EdOnBn254Point {
             x: format!("{:#x}", point.x),
             y: format!("{:#x}", point.y),
         }
+    }
+}
+
+// The StakeTableV4 bindings have their own type for the same Solidity struct.
+impl From<&EdOnBN254PointV4> for proto::EdOnBn254Point {
+    fn from(point: &EdOnBN254PointV4) -> Self {
+        (&EdOnBN254PointSol::from(point.clone())).into()
     }
 }
 
