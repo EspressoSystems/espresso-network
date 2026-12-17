@@ -678,11 +678,13 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     .submit(Default::default())
     .config(Default::default())
     .explorer(Default::default())
-    .query_sql(Default::default(), sql);
-    let consensus_dbs = join_all((0..NUM_NODES).map(|_| DataSource::create_storage())).await;
-    let persistences: [_; NUM_NODES] = consensus_dbs
-        .iter()
-        .map(DataSource::persistence_options)
+    .query_sql(Default::default(), sql.clone());
+    // The query service fetches a payload missing at decide from consensus storage in its own
+    // database, so the node serving it keeps its consensus storage there, as a standalone node does.
+    let consensus_dbs = join_all((1..NUM_NODES).map(|_| DataSource::create_storage())).await;
+    let api_node_persistence = persistence::sql::sqlite::Options::try_from(sql)?;
+    let persistences: [_; NUM_NODES] = std::iter::once(api_node_persistence)
+        .chain(consensus_dbs.iter().map(DataSource::persistence_options))
         .collect::<Vec<_>>()
         .try_into()
         .expect("one persistence per node");
