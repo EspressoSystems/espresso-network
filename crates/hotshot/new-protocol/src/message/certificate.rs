@@ -125,6 +125,18 @@ pub struct EpochRootCertificate1<T: NodeType> {
     pub state_cert: LightClientStateUpdateCertificateV2<T>,
 }
 
+impl<T: NodeType> HasViewNumber for EpochRootCertificate1<T> {
+    fn view_number(&self) -> ViewNumber {
+        self.cert1.view_number()
+    }
+}
+
+impl<T: NodeType> HasEpoch for EpochRootCertificate1<T> {
+    fn epoch(&self) -> Option<EpochNumber> {
+        self.cert1.epoch()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::marker::PhantomData;

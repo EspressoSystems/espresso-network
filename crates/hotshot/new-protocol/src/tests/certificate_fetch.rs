@@ -12,8 +12,8 @@ use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     signature_key::BLSPubKey,
-    simple_certificate::Certificate2,
-    simple_vote::Vote2Data,
+    simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
+    simple_vote::{QuorumData2, Vote2Data},
     traits::signature_key::SignatureKey,
     vote::HasViewNumber,
 };
@@ -29,7 +29,7 @@ use crate::{
     consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
         Message, MessageType, Validated,
-        certificate::{CertificateFetchMessage, FetchedCertificate},
+        certificate::{CertificateFetchMessage, EpochRootCertificate1, FetchedCertificate},
     },
 };
 
@@ -119,6 +119,26 @@ async fn a_peer_whose_answer_awaits_its_stake_table_is_still_heard() {
     let parked = Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData);
 
     assert!(heard_after_answering(FetchedCertificate::Certificate2(parked)).await);
+}
+
+/// The same holds for the `Certificate1` of an epoch root, which waits with
+/// its state certificate in a verifier of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
+    let data = QuorumData2 {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: Some(EpochNumber::new(3)),
+        block_number: Some(25),
+    };
+    let view = ViewNumber::new(5);
+    let parked = EpochRootCertificate1 {
+        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
+        state_cert: LightClientStateUpdateCertificateV2::genesis(),
+    };
+
+    assert!(
+        heard_after_answering(FetchedCertificate::EpochRootCertificate1(Box::new(parked))).await
+    );
 }
 
 /// A peer whose answer the verifier rejects is silenced: the node does not
