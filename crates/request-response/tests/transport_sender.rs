@@ -105,7 +105,7 @@ async fn a_replayed_request_does_not_use_up_the_named_keys_allowance() {
 #[tokio::test]
 async fn a_request_naming_one_of_the_sources_keys_is_answered_to_that_key() {
     let [old, new] = [1, 2].map(key_pair);
-    let mut node = Node::new(config(10, 1), Vec::new(), Gate::Open);
+    let mut node = Node::new(config(10, 2), Vec::new(), Gate::Open);
     let from_old = signed(&old, "from the old key");
     let from_new = signed(&new, "from the new key");
 
