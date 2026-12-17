@@ -1451,6 +1451,14 @@ def test_clients_flag_defaults_to_a_sequencer_and_a_follower_per_namespace():
         node_env_config("--clients", "-1")
 
 
+def test_an_a2_run_has_no_clients_unless_asked():
+    cfg = node_env_config("--a2")
+    assert cfg.load.clients == 0
+    awsb.check_a2(cfg)
+    with pytest.raises(awsb.Refused, match="--clients"):
+        awsb.check_a2(node_env_config("--a2", "--clients", "1"))
+
+
 @pytest.mark.parametrize(("role", "serves"), [("query", True), ("validator", False)])
 def test_only_the_query_node_serves_the_light_client_module(role: str, serves: bool):
     script = awsb.render_start_sh(host("node0", role), fake_images(), 32768)

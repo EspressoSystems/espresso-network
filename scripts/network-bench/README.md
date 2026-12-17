@@ -610,7 +610,8 @@ just bench aws prune --older-than 14         # delete old local fleet dirs that 
 just bench aws publish bench-state/aws/<fleet>/runs/01-run   # retry, or backfill older runs
 ```
 
-- `run` (single-shot and `--fleet`) publishes automatically. `--no-publish` skips it.
+- `run` (single-shot and `--fleet`) asks before publishing, and publishes without asking with `--yes`. Without a tty
+  and without `--yes` it does not publish. `--no-publish` skips it and the question.
 - Destination: `runs/<fleet>/<run>/` of
   [espresso-network-bench-results](https://github.com/EspressoSystems/espresso-network-bench-results).
   `--results-remote` or env `BENCH_RESULTS_REMOTE` replaces the remote.
@@ -701,7 +702,7 @@ Where:
 | `--query-engine`                      | `postgres`                     | run          | `postgres`, `sqlite`                                                                          |
 | `--query-db`                          | `colocated`                    | run          | `colocated`, `volume`, `rds`, `tmpfs` (sqlite: not `rds`)                                     |
 | `--force`                             | off                            | run          | with `--fleet`: reset a dirty fleet, replace a stale lock                                     |
-| `--yes`                               | off                            | run          | skip the prompt, required without a tty; also on `up`, `down`, `destroy`, `prune`             |
+| `--yes`                               | off                            | run          | skip prompts, publishing too; needed without a tty; also on `up`, `down`, `destroy`, `prune`  |
 | `--no-publish`                        | off                            | run          | skip publishing                                                                               |
 | `--results-remote`                    | results repo                   | run          | git remote, also on `publish`; env `BENCH_RESULTS_REMOTE`                                     |
 

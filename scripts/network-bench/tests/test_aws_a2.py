@@ -118,6 +118,10 @@ def test_a2_env_gives_each_node_its_demo_keys_bucket_prefix_and_bootstrap():
         "postgres://root:password@"
     )
     assert node2["ESPRESSO_API_SERVICE_BOOTSTRAP"] == "http://10.0.0.2:8080"
+    # The store service takes the consensus node's address, the API service its URL.
+    assert node2["ESPRESSO_CONSENSUS_API_ADDRESS"] == "127.0.0.1:9978"
+    assert node2["ESPRESSO_STORE_SERVICE_CONSENSUS_API"] == "127.0.0.1:9978"
+    assert node2["ESPRESSO_API_SERVICE_CONSENSUS_API"] == "http://127.0.0.1:9978"
     assert node2["aws_region"] == "eu-west-1"
     assert "ESPRESSO_API_SERVICE_BOOTSTRAP" not in node0
 

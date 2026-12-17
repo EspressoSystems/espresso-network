@@ -477,6 +477,27 @@ def test_no_publish_skips_git(run_harness: RunHarness):
 
 
 @pytest.mark.usefixtures("summary")
+@pytest.mark.parametrize("publish", [True, False])
+def test_run_asks_before_publishing(run_harness: RunHarness, publish: bool):
+    runner = FakeRunner(states=[DONE_STATE], describe=DESCRIBE)
+    system = FakeSystem(run=runner)
+    asked: list[str] = []
+
+    def ask(prompt: str) -> bool:
+        asked.append(prompt)
+        return publish or not prompt.startswith("Publish")
+
+    system.ask = ask
+    args = awsb.parse_args(["run", "--tag", "t", "--nodes", "2"])
+    assert awsb.cmd_run(args, system) == awsb.EXIT_OK
+    assert asked[-1] == f"Publish {run_harness.run_dir} to {awsb.RESULTS_REMOTE}?"
+    assert runner.ran("git", "clone") == publish
+    if not publish:
+        log = run_harness.log()
+        assert f"to publish: just bench aws publish {run_harness.run_dir}" in log
+
+
+@pytest.mark.usefixtures("summary")
 def test_publish_failure_keeps_the_exit_code_and_logs_the_retry(
     run_harness: RunHarness,
 ):

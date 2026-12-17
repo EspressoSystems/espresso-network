@@ -349,6 +349,17 @@ def test_run_on_a_fleet_takes_query_nodes_from_the_manifest(harness, runner):
     assert awsb.fleet_run_config(harness.run_args(), manifest).query_nodes == 3
 
 
+def test_a_run_on_an_a2_fleet_has_no_clients_unless_asked(harness, runner):
+    manifest = harness.fleet()
+    manifest["config"]["a2"] = True
+    assert awsb.fleet_run_config(harness.run_args(), manifest).load.clients == 0
+    with pytest.raises(awsb.Refused, match="--clients"):
+        awsb.fleet_run_config(harness.run_args("--clients", "1"), manifest)
+    del manifest["config"]["a2"]
+    plain = awsb.fleet_run_config(harness.run_args(), manifest)
+    assert plain.load.clients == awsb.DEFAULT_CLIENTS
+
+
 def test_allocator_belongs_to_one_run_and_retags_the_fleet(harness, runner):
     manifest = harness.fleet()
     plain = awsb.fleet_run_config(harness.run_args(), manifest)

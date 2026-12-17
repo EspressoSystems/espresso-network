@@ -26,8 +26,8 @@ uv-managed python 3.14 from /opt/bench.
 Prerequisites: opentofu and awscli2 (nix devShell), the AWS profile `timeboost-dev` for account
 027574771971 (constants below), the default region eu-west-1 (`--region` overrides it), and `--tag`
 naming the ghcr tag CI pushed for a `release-*` branch. Each fleet gets a fresh ssh key, deleted
-after destroy. `run` pushes its results to the shared results repo unless `--no-publish`;
-`publish RUN_DIR...` retries or backfills.
+after destroy. `run` pushes its results to the shared results repo once confirmed, or with
+`--yes`, unless `--no-publish`; `publish RUN_DIR...` retries or backfills.
 Recipes: `just bench aws plan|up|run|down|status|list|collect|render|destroy|prune|publish`.
 
 Exit codes of `run`: 0 valid, 1 invalid result, 2 refused before any AWS write, 3 failed after
@@ -387,6 +387,10 @@ A2_STORE_READY_S = 120
 # The genesis nodes of the demo chain, whose keys `.env` holds and `stake-for-demo` stakes.
 A2_DEMO_GENESIS = REPO_ROOT / "data" / "genesis" / "demo-ff.toml"
 A2_MAX_NODES = 5
+
+# `--clients` when not given: a stack chain's sequencer and follower each read their namespace.
+# An a2 fleet runs none, since its API service does not serve the light-client module.
+DEFAULT_CLIENTS = 2
 
 # `--prover`: the light-client prover on ctl, deployed and started by prover.sh once node0 serves
 # its API (the deploy reads the stake table from it). Its log has one `<epoch s> <step>` line per
@@ -3031,7 +3035,7 @@ def render_a2_env(
         "ESPRESSO_STORE_SERVICE_PAYLOAD_URL": bucket_url(bucket),
         "ESPRESSO_API_SERVICE_PORT": str(NODE_API_PORT),
         "ESPRESSO_API_SERVICE_STORE": f"http://127.0.0.1:{A2_STORE_PORT}",
-        "ESPRESSO_API_SERVICE_CONSENSUS_API": consensus_api,
+        "ESPRESSO_API_SERVICE_CONSENSUS_API": f"http://{consensus_api}",
         "ESPRESSO_API_SERVICE_GENESIS_FILE": genesis,
         "ESPRESSO_API_SERVICE_L1_PROVIDER": l1,
         "ESPRESSO_API_SERVICE_PUBLIC_URL": api_url,
@@ -3359,11 +3363,9 @@ def add_run_flags(parser: argparse.ArgumentParser, tag_required: bool = True) ->
     parser.add_argument(
         "--clients",
         type=non_negative_int,
-        # A stack chain's sequencer and follower each read their namespace; the local `bench`
-        # keeps 0 since its nodes serve no light-client module.
-        default=2,
         help="light-client readers per namespace, on ctl; each follows the chain like an "
-        "espresso-stack node's reader (2 models a sequencer and a follower)",
+        f"espresso-stack node's reader (default {DEFAULT_CLIENTS}, a sequencer and a follower; "
+        "0 with --a2)",
     )
     parser.add_argument(
         "--keep-going",
@@ -3858,8 +3860,15 @@ def load_from_args(
         warmup_s=prune_warmup_s(args.warmup_s, args.prune),
         keep_going=args.keep_going,
         heartbeat_tx_s=args.heartbeat_tx_s,
-        clients=args.clients,
+        clients=clients_of(args, args.a2),
     )
+
+
+def clients_of(args: argparse.Namespace, a2: bool) -> int:
+    """`--clients`, or its default for a fleet that is a2 or not."""
+    if args.clients is not None:
+        return args.clients
+    return 0 if a2 else DEFAULT_CLIENTS
 
 
 def positive_float(text: str) -> float:
@@ -5275,7 +5284,11 @@ def fleet_run_config(args: argparse.Namespace, saved: FleetManifest) -> RunConfi
     """The fleet's own config with the flags that belong to one run: image tag and allocator, load, database mode, node env."""
     base = config_from_manifest(saved["config"])
     cli = fleet_config_from_args(args)
-    load = dataclasses.replace(cli.load, submit_nodes=submit_nodes(args, base.nodes))
+    load = dataclasses.replace(
+        cli.load,
+        submit_nodes=submit_nodes(args, base.nodes),
+        clients=clients_of(args, base.a2),
+    )
     cfg = dataclasses.replace(
         base,
         tag=base.tag if cli.tag is None else cli.tag,
@@ -10096,8 +10109,13 @@ def record_index(
 
 
 def auto_publish(run: Run) -> None:
-    """The run is over: a failure only warns and the exit code stands."""
+    """The run is over: it is published once confirmed, or with `--yes`, and a failure only
+    warns. The exit code stands either way."""
     if run.publish_remote is None:
+        return
+    prompt = f"Publish {run.run_dir} to {run.publish_remote}?"
+    if not (run.cfg.yes or run.fleet.system.ask(prompt)):
+        log.info("not published; to publish: just bench aws publish %s", run.run_dir)
         return
     try:
         publish_run(run.fleet.system, run.run_dir, run.publish_remote)
