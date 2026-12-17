@@ -8,7 +8,7 @@
 use committable::Commitment;
 use hotshot_types::{
     data::{EpochNumber, Leaf2, ViewNumber},
-    simple_certificate::{Certificate1, Certificate2},
+    simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
     simple_vote::{HasEpoch, LockView},
     traits::node_implementation::NodeType,
     vote::HasViewNumber,
@@ -95,6 +95,10 @@ pub enum CertificateKind {
 pub enum FetchedCertificate<T: NodeType> {
     Certificate2(Certificate2<T>),
     Certificate1(Certificate1<T>),
+    /// The answer to a request for the `Certificate1` of an epoch's root
+    /// block. Boxed for the size of the state certificate; the box does not
+    /// show in the encoding.
+    EpochRootCertificate1(Box<EpochRootCertificate1<T>>),
 }
 
 impl<T: NodeType> FetchedCertificate<T> {
@@ -103,8 +107,22 @@ impl<T: NodeType> FetchedCertificate<T> {
         match self {
             Self::Certificate2(certificate) => CertificateId::of_certificate2(certificate),
             Self::Certificate1(certificate) => CertificateId::of_certificate1(certificate),
+            Self::EpochRootCertificate1(root) => CertificateId::of_certificate1(&root.cert1),
         }
     }
+}
+
+/// The `Certificate1` of an epoch's root block, with the light client state
+/// certificate formed from the same votes.
+///
+/// The block after the root carries the state certificate, so a node that
+/// holds the `Certificate1` alone can lock on the root block but cannot
+/// propose on it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Hash, Eq)]
+#[serde(bound(deserialize = ""))]
+pub struct EpochRootCertificate1<T: NodeType> {
+    pub cert1: Certificate1<T>,
+    pub state_cert: LightClientStateUpdateCertificateV2<T>,
 }
 
 #[cfg(test)]
@@ -115,11 +133,14 @@ mod tests {
     use hotshot_example_types::node_types::TestTypes;
     use hotshot_types::{
         data::{EpochNumber, ViewNumber},
-        simple_certificate::{Certificate1, Certificate2},
+        simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
         simple_vote::{QuorumData2, Vote2Data},
     };
 
-    use super::{CertificateFetchMessage, CertificateId, CertificateKind, FetchedCertificate};
+    use super::{
+        CertificateFetchMessage, CertificateId, CertificateKind, EpochRootCertificate1,
+        FetchedCertificate,
+    };
     use crate::message::{MessageType, Unchecked, Validated};
 
     /// `MessageType::CertificateFetch`.
@@ -196,6 +217,10 @@ mod tests {
         let bytes = bincode::serialize(&message).unwrap();
         let decoded: MessageType<TestTypes, Unchecked> = bincode::deserialize(&bytes).unwrap();
         assert_eq!(decoded, message.into_unchecked());
+        to_hex(&bytes)
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
@@ -250,8 +275,6 @@ mod tests {
     /// epoch and block number are optional and present.
     #[test]
     fn test_certificate1_response_reference_bytes() {
-        const PRESENT: &str = "01";
-
         let response = FetchedCertificate::Certificate1(certificate1());
         assert_eq!(response.id(), id(CertificateKind::Certificate1));
 
@@ -261,18 +284,55 @@ mod tests {
                 MESSAGE_TYPE_TAG,
                 RESPONSE_TAG,
                 CERTIFICATE1_TAG,
-                // The certificate: its data, vote commitment, view and signatures.
-                &leaf_commit(),
-                PRESENT,
-                EPOCH,
-                PRESENT,
-                BLOCK_NUMBER,
-                &commitment("09", "a2"),
-                VIEW,
-                NO_SIGNATURES,
+                &certificate1_bytes()
             ]
             .concat()
         );
+    }
+
+    /// Pins the bytes of a response that carries the `Certificate1` of an
+    /// epoch root with its state certificate: the `Certificate1` as a response
+    /// carries it alone, then the state certificate as a proposal carries it,
+    /// which the message vectors pin.
+    #[test]
+    fn test_epoch_root_certificate1_response_reference_bytes() {
+        const EPOCH_ROOT_CERTIFICATE1_TAG: &str = "02000000";
+
+        let state_cert = LightClientStateUpdateCertificateV2::<TestTypes>::genesis();
+        let response = FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+            cert1: certificate1(),
+            state_cert: state_cert.clone(),
+        }));
+        assert_eq!(response.id(), id(CertificateKind::Certificate1));
+
+        assert_eq!(
+            hex(CertificateFetchMessage::Response(response)),
+            [
+                MESSAGE_TYPE_TAG,
+                RESPONSE_TAG,
+                EPOCH_ROOT_CERTIFICATE1_TAG,
+                &certificate1_bytes(),
+                &to_hex(&bincode::serialize(&state_cert).unwrap()),
+            ]
+            .concat()
+        );
+    }
+
+    /// The bytes of [`certificate1`]: its data, vote commitment, view and
+    /// signatures.
+    fn certificate1_bytes() -> String {
+        const PRESENT: &str = "01";
+        [
+            &leaf_commit(),
+            PRESENT,
+            EPOCH,
+            PRESENT,
+            BLOCK_NUMBER,
+            &commitment("09", "a2"),
+            VIEW,
+            NO_SIGNATURES,
+        ]
+        .concat()
     }
 
     /// A `Certificate1` that names no epoch has the name consensus keeps it

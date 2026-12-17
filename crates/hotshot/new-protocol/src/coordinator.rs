@@ -2005,6 +2005,8 @@ where
             FetchedCertificate::Certificate2(cert2) => {
                 self.cert_verifiers.cert2.verify(sender, cert2)
             },
+            // No node serves this answer yet.
+            FetchedCertificate::EpochRootCertificate1(_) => None,
         };
         if let Some(epoch) = missing_epoch {
             self.epoch_manager.request_drb_result(epoch);
