@@ -8,7 +8,10 @@
 //! Signatures are the pure variant of RFC 8032, not Ed448ph, under the empty context string.
 //! Signing is deterministic: a key gives one signature of a message.
 
-use std::fmt::{self, Debug, Display};
+use std::{
+    fmt::{self, Debug, Display},
+    hash::{Hash, Hasher},
+};
 
 use tagged_base64::TaggedBase64;
 use zeroize::{Zeroize, Zeroizing};
@@ -28,8 +31,9 @@ pub struct Ed448PubKey([u8; Ed448PubKey::LEN]);
 /// key they derive.
 ///
 /// The secret bytes are boxed, so moving a key leaves no copy of them behind, and zeroed when the
-/// key is dropped.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// key is dropped. Keys compare and hash by their public keys, which their secrets determine, so
+/// comparing or hashing never reads the secret.
+#[derive(Clone)]
 pub struct Ed448PrivKey {
     secret: Box<[u8; Ed448PrivKey::LEN]>,
     public: Ed448PubKey,
@@ -105,7 +109,9 @@ impl Ed448PubKey {
     ///
     /// Verification multiplies by the cofactor 4, so under a key of order 4 one signature
     /// verifies for every message, and OpenSSL takes it. No secret derives such a key. The check
-    /// sits here, before the backend, so that every backend refuses all four.
+    /// sits here, before the backend, so that every backend refuses the four canonical
+    /// encodings. The other encodings of these points do not decode under RFC 8032, so the
+    /// backend refuses them itself: OpenSSL does, and the tests pin it.
     fn has_small_order(&self) -> bool {
         SMALL_ORDER_KEYS.contains(&self.0)
     }
@@ -144,6 +150,9 @@ impl Ed448PrivKey {
         Zeroizing::new(self.secret.to_vec())
     }
 
+    /// The key in its [`TaggedBase64`] form, for a key file.
+    ///
+    /// The result holds the secret, and nothing zeroes it, nor any string made from it.
     pub fn to_tagged_base64(&self) -> TaggedBase64 {
         tagged(Self::TAG, &self.to_bytes())
     }
@@ -245,6 +254,20 @@ impl Debug for Ed448PrivKey {
 impl Debug for Ed448Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", TaggedBase64::from(self))
+    }
+}
+
+impl PartialEq for Ed448PrivKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.public == other.public
+    }
+}
+
+impl Eq for Ed448PrivKey {}
+
+impl Hash for Ed448PrivKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.public.hash(state);
     }
 }
 

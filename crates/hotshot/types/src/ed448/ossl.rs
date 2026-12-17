@@ -33,12 +33,15 @@ pub(super) fn verify(
     message: &[u8],
     signature: &Ed448Signature,
 ) -> Result<(), Error> {
-    let verified = PKey::public_key_from_raw_bytes(key.as_bytes(), Id::ED448).and_then(|key| {
-        Verifier::new_without_digest(&key)?.verify_oneshot(signature.as_bytes(), message)
-    });
-    // OpenSSL reports some signatures that do not verify as an error, not as `false`.
-    match verified {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(Error::InvalidSignature),
+    // OpenSSL checks only the length of a raw key, and decodes the point when it verifies.
+    let key = PKey::public_key_from_raw_bytes(key.as_bytes(), Id::ED448)?;
+    // A signature that does not verify, or a key that encodes no point, gives `false`. An error
+    // is a failure of OpenSSL itself.
+    let verified =
+        Verifier::new_without_digest(&key)?.verify_oneshot(signature.as_bytes(), message)?;
+    if verified {
+        Ok(())
+    } else {
+        Err(Error::InvalidSignature)
     }
 }
