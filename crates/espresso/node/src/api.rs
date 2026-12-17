@@ -60,7 +60,10 @@ use hotshot_types::{
     signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
     stake_table::HSStakeTable,
-    traits::election::{GenesisStakeTables, Membership, MembershipSnapshot},
+    traits::{
+        election::{GenesisStakeTables, Membership, MembershipSnapshot},
+        signature_key::SchemeId,
+    },
     utils::epoch_from_block_number,
     vid::avidm::{AvidMScheme, init_avidm_param},
 };
@@ -1115,18 +1118,26 @@ impl NodeKeysDataSource for ApiState {
         let ctx = self.context().await;
         let config = ctx.validator_config()?;
         let consensus_key = config.public_key;
+        let own_keys = [
+            consensus_key,
+            crate::own_consensus_key(config, SchemeId::SlhDsa),
+        ];
         let eth_account = ctx
             .consensus()
             .membership_coordinator()
             .await
             .membership()
-            .latest_account(&consensus_key);
+            .latest_account_for(&own_keys);
         Some(NodePublicKeys {
             eth_account,
             consensus_key,
             state_ver_key: config.state_public_key.clone(),
             x25519_key: config.x25519_keypair.as_ref().map(|kp| kp.public_key()),
             p2p_addr: config.p2p_addr.clone(),
+            slh_dsa_key: config
+                .private_key
+                .slh_dsa()
+                .map(|secret| secret.public_key()),
         })
     }
 }
@@ -3024,7 +3035,7 @@ mod api_tests {
     use super::{update::ApiEventConsumer, *};
     use crate::{
         persistence::sql::DECIDE_GAP_FILL_HORIZON,
-        testing::{TestConfigBuilder, wait_for_decide_on_handle},
+        testing::{TestConfigBuilder, bls_signed_vid_share, wait_for_decide_on_handle},
     };
 
     #[rstest_reuse::template]
@@ -3327,7 +3338,7 @@ mod api_tests {
             .into();
 
             persistence
-                .append_vid(&share.to_proposal(&privkey).unwrap())
+                .append_vid(&bls_signed_vid_share(share, &privkey))
                 .await
                 .unwrap();
 
@@ -3618,12 +3629,14 @@ mod test {
     use hotshot_types::{
         ValidatorConfig,
         addr::NetAddr,
+        consensus_signature::ConsensusPrivKey,
         data::EpochNumber,
         epoch_membership::EpochMembershipCoordinator,
         event::LeafInfo,
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
+        slh_dsa::SlhDsaPrivKey,
         traits::{block_contents::BlockHeader, election::Membership},
         utils::epoch_from_block_number,
         x25519,
@@ -3736,6 +3749,40 @@ mod test {
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn status_test_without_query_module() {
         status_test_helper(|opt| opt).await
+    }
+
+    /// A node with an SLH-DSA secret names its SLH-DSA key in `status/keys`, and its BLS key as
+    /// its consensus key, as before.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn status_keys_name_the_loaded_slh_dsa_key() {
+        let secret = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap();
+        let slh_dsa_key = secret.public_key();
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let mut network_config = TestConfigBuilder::default().build();
+        let node = network_config.staking_priv_keys().remove(0);
+        let bls_key = PubKey::from(node.bls.ver_key());
+        network_config.set_consensus_keys(
+            0,
+            ConsensusPrivKey::new(node.bls.sign_key_ref().clone(), Some(secret)),
+            node.state,
+        );
+        let storage = Sqlite::create_storage().await;
+        let config = TestNetworkConfigBuilder::default()
+            .api_config(Sqlite::options(&storage, Options::with_port(port)))
+            .network_config(network_config)
+            .build();
+        let _network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let client: Client<ClientErr, StaticVersion<0, 1>> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        client.connect(None).await;
+
+        let v1: NodePublicKeys = client.get("status/keys").send().await.unwrap();
+        let v2: serde_json::Value = client.get("v2/status/keys").send().await.unwrap();
+
+        assert_eq!(v1.slh_dsa_key, Some(slh_dsa_key));
+        assert_eq!(v1.consensus_key, bls_key);
+        assert_eq!(v2["slhDsaKey"]["key"], slh_dsa_key.to_string());
+        assert_eq!(v2["consensusKey"]["key"], bls_key.to_string());
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]

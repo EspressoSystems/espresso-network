@@ -373,7 +373,7 @@ theorem foldl_max_bound :
   | a :: l, d => by
     obtain ⟨hd, hl⟩ := foldl_max_bound l (max d a)
     have hda : f d ≤ f (max d a) ∧ f a ≤ f (max d a) := by
-      rw [hmax]; split <;> omega
+      rw [hmax]; lia
     refine ⟨Nat.le_trans hda.1 hd, fun x hx => ?_⟩
     rcases List.mem_cons.mp hx with rfl | hx
     · exact Nat.le_trans hda.2 hd

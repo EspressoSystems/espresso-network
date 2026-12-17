@@ -117,7 +117,7 @@ pub struct DeploymentInfo {
     pub fee_contract: Address,
     /// RewardClaim proxy address.
     pub reward_claim: Address,
-    /// StakeTable proxy address (used for StakeTableV2 and StakeTableV3).
+    /// StakeTable proxy address (used for StakeTableV2, StakeTableV3 and StakeTableV4).
     pub stake_table: Address,
 }
 

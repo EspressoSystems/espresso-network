@@ -64,7 +64,7 @@ use crate::{
         self, advz_merkle_node::Node, header_response::Header as Shape,
         resolvable_chain_config::ChainConfig,
     },
-    v1::node::StakeTableWithEpochNumber,
+    v1::{node::StakeTableWithEpochNumber, status::NodePublicKeys},
 };
 
 impl From<ResolvableChainConfig> for proto::ResolvableChainConfig {
@@ -316,6 +316,29 @@ impl From<NodeLimits> for proto::NodeLimitsResponse {
     fn from(limits: NodeLimits) -> Self {
         proto::NodeLimitsResponse {
             window_limit: limits.window_limit as u64,
+        }
+    }
+}
+
+impl From<NodePublicKeys> for proto::NodeKeysResponse {
+    fn from(keys: NodePublicKeys) -> Self {
+        proto::NodeKeysResponse {
+            eth_account: keys.eth_account.map(|account| format!("{account:#x}")),
+            // The field is BLS-typed, so it holds only a BLS key.
+            consensus_key: match keys.consensus_key {
+                PubKey::Bls(_) => Some(proto::BlsPublicKey {
+                    key: keys.consensus_key.to_string(),
+                }),
+                PubKey::SlhDsa(_) => None,
+            },
+            state_ver_key: Some(proto::SchnorrPublicKey {
+                key: keys.state_ver_key.to_string(),
+            }),
+            x25519_key: keys.x25519_key.as_ref().map(ToString::to_string),
+            p2p_addr: keys.p2p_addr.as_ref().map(ToString::to_string),
+            slh_dsa_key: keys.slh_dsa_key.map(|key| proto::SlhDsaPublicKey {
+                key: key.to_string(),
+            }),
         }
     }
 }
@@ -870,6 +893,8 @@ fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatur
         ConsensusQc::Bls(signature, _) => signature.to_string(),
         // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
         ConsensusQc::SlhDsa(_) => String::new(),
+        // Only an upgrade certificate is dual. Its BLS aggregate is the aggregate signature.
+        ConsensusQc::Dual(signature, _) => signature.to_string(),
     };
     // v1 serializes the bitvec crate's memory layout, the API publishes who signed instead.
     proto::QuorumSignatures {

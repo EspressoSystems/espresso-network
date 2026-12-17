@@ -18,6 +18,21 @@ pub type Signature<T> = <<T as NodeType>::SignatureKey as SignatureKey>::PureAss
 /// The error of signing with `T`'s consensus key.
 pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignError;
 
+/// Why this node cannot sign with both its keys in an epoch.
+#[derive(Debug, thiserror::Error)]
+pub enum DualSignError<T: NodeType> {
+    #[error("the private key holds no SLH-DSA secret")]
+    NoSlhDsaSecret,
+    #[error("the stake table of epoch {0} is not in memory")]
+    NoStakeTable(EpochNumber),
+    #[error("no SLH-DSA key is registered for this node in epoch {0}")]
+    NotRegistered(EpochNumber),
+    #[error("this node's SLH-DSA key differs from the one registered for it in epoch {0}")]
+    KeyMismatch(EpochNumber),
+    #[error(transparent)]
+    Key(SignError<T>),
+}
+
 /// Holds this node's consensus private key and signs consensus messages with it.
 ///
 /// A message is signed with the scheme of the keys in its epoch's stake table,
@@ -60,6 +75,23 @@ impl<T: NodeType> Signer<T> {
         T::SignatureKey::sign(&self.private_key, data, self.scheme(epoch))
     }
 
+    /// Signs `data` as [`Signer::sign`] does in a BLS epoch, and gives the placeholder of
+    /// [`SignatureKey::placeholder_signature`] in an SLH-DSA epoch, where stored records carry no
+    /// signature. It needs no SLH-DSA secret.
+    ///
+    /// # Errors
+    /// If the key cannot sign `data` in a BLS epoch.
+    pub fn sign_or_placeholder(
+        &self,
+        epoch: Option<EpochNumber>,
+        data: &[u8],
+    ) -> Result<Signature<T>, SignError<T>> {
+        match self.scheme(epoch) {
+            SchemeId::SlhDsa => Ok(T::SignatureKey::placeholder_signature()),
+            SchemeId::Bls => T::SignatureKey::sign(&self.private_key, data, SchemeId::Bls),
+        }
+    }
+
     /// This node's public key for a message of `epoch`, or of no epoch (`None`):
     /// its key of the scheme of that epoch's stake table, or the BLS key when
     /// the private key holds no secret of that scheme.
@@ -69,6 +101,46 @@ impl<T: NodeType> Signer<T> {
         match self.scheme(epoch) {
             SchemeId::SlhDsa => self.slh_dsa_key.as_ref().unwrap_or(&self.bls_key),
             SchemeId::Bls => &self.bls_key,
+        }
+    }
+
+    /// Signs `data` with both the BLS and the SLH-DSA secret, for a vote of
+    /// `epoch` for an upgrade to the signing version.
+    ///
+    /// It first checks, as [`Signer::check_dual_key`] does, that the node's
+    /// SLH-DSA key is the one registered for it in `epoch`.
+    ///
+    /// # Errors
+    /// If that check fails, or the key cannot sign `data`.
+    pub fn sign_dual(
+        &self,
+        epoch: EpochNumber,
+        data: &[u8],
+    ) -> Result<Signature<T>, DualSignError<T>> {
+        self.check_dual_key(epoch)?;
+        T::SignatureKey::sign_dual(&self.private_key, data).map_err(DualSignError::Key)
+    }
+
+    /// Checks that this node can sign with both its keys in `epoch`: its
+    /// private key holds an SLH-DSA secret, and the public key of that secret is
+    /// the key registered for the node's BLS key in the epoch's stake table. It
+    /// reads memory only.
+    ///
+    /// # Errors
+    /// Names the check that failed.
+    pub fn check_dual_key(&self, epoch: EpochNumber) -> Result<(), DualSignError<T>> {
+        let slh_dsa_key = self
+            .slh_dsa_key
+            .as_ref()
+            .ok_or(DualSignError::NoSlhDsaSecret)?;
+        let membership = self
+            .memberships
+            .epoch_membership(epoch)
+            .ok_or(DualSignError::NoStakeTable(epoch))?;
+        match membership.registered_slh_dsa_key(&self.bls_key) {
+            Some(registered) if registered == *slh_dsa_key => Ok(()),
+            Some(_) => Err(DualSignError::KeyMismatch(epoch)),
+            None => Err(DualSignError::NotRegistered(epoch)),
         }
     }
 
