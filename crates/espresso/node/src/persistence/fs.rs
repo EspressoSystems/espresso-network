@@ -3069,4 +3069,165 @@ mod test {
         )
         .unwrap();
     }
+
+    /// A stake table stored before validators had an Ed448 key still loads with the SLH-DSA keys
+    /// of its validators, for every stored reward, hash and scheme.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_ed448_key() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let wrong =
+            stake_files_without_ed448_key_that_load_wrong(&storage, &validators_with_both_keys())
+                .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A one-validator stake table stored before the Ed448 key. With one validator, the new
+    /// layout's extra field lines up with the reward and hash tags, so only the end of the input
+    /// stops it; every reward, hash and scheme must still load with the SLH-DSA key.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_ed448_key() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let [validator, _] = validators_with_both_keys();
+        let wrong = stake_files_without_ed448_key_that_load_wrong(&storage, &[validator]).await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Writes `validators` as stake files from before the Ed448 key, one per combination of
+    /// reward, hash and scheme. Returns the combinations that `load_stake` or `load_latest_stake`
+    /// do not give back as stored.
+    async fn stake_files_without_ed448_key_that_load_wrong(
+        storage: &Persistence,
+        validators: &[RegisteredValidator<BLSPubKey>],
+    ) -> Vec<String> {
+        assert!(
+            validators
+                .iter()
+                .all(|v| v.slh_dsa_key.is_some() && v.ed448_key.is_none())
+        );
+        let stake = authenticated_map(validators.iter().cloned());
+        let mut wrong = vec![];
+        // Epochs go up, so the latest stake table is always the one just written.
+        for (epoch, (reward, hash, scheme)) in (3u64..).zip(reward_hash_scheme_cases()) {
+            write_stake_file_without_ed448_key(storage, epoch, validators, reward, hash, scheme)
+                .await;
+            let expected = (stake.clone(), reward, hash, scheme);
+            if let Some(err) = latest_stake_load_error(storage, epoch, expected).await {
+                wrong.push(format!(
+                    "reward {}, hash {}, scheme {scheme:?}: {err}",
+                    reward.is_some(),
+                    hash.is_some()
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// Every combination of a stored reward or none, a stored hash or none, and a scheme.
+    fn reward_hash_scheme_cases() -> Vec<(Option<RewardAmount>, Option<StakeTableHash>, SchemeId)> {
+        let reward = RewardAmount(alloy::primitives::U256::from(23_456));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut cases = vec![];
+        for reward in [None, Some(reward)] {
+            for hash in [None, Some(hash)] {
+                for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+                    cases.push((reward, hash, scheme));
+                }
+            }
+        }
+        cases
+    }
+
+    /// How `load_stake` and `load_latest_stake` fail to give back `expected` for `epoch`, the
+    /// latest stored epoch, or `None` when both give it back.
+    async fn latest_stake_load_error(
+        storage: &Persistence,
+        epoch: u64,
+        expected: StakeTuple,
+    ) -> Option<String> {
+        let epoch = EpochNumber::new(epoch);
+        let loaded = match storage.load_stake(epoch).await {
+            Ok(loaded) => loaded,
+            Err(err) => return Some(format!("load_stake failed: {err:#}")),
+        };
+        if loaded.as_ref() != Some(&expected) {
+            return Some(format!(
+                "load_stake gave {}",
+                stake_summary(loaded.as_ref())
+            ));
+        }
+
+        let latest = match storage.load_latest_stake(1).await {
+            Ok(latest) => latest.unwrap_or_default(),
+            Err(err) => return Some(format!("load_latest_stake failed: {err:#}")),
+        };
+        let (stake, reward, hash, scheme) = expected;
+        if latest != vec![(epoch, (stake, reward), hash, scheme)] {
+            let first = latest
+                .into_iter()
+                .next()
+                .map(|(_, (stake, reward), hash, scheme)| (stake, reward, hash, scheme));
+            return Some(format!(
+                "load_latest_stake gave {}",
+                stake_summary(first.as_ref())
+            ));
+        }
+        None
+    }
+
+    /// Writes `validators` for `epoch` as a release from before the Ed448 key stored them: the
+    /// validators with `slh_dsa_key` and without `ed448_key`, the reward, the hash and the scheme.
+    async fn write_stake_file_without_ed448_key(
+        storage: &Persistence,
+        epoch: u64,
+        validators: &[RegisteredValidator<BLSPubKey>],
+        reward: Option<RewardAmount>,
+        hash: Option<StakeTableHash>,
+        scheme: SchemeId,
+    ) {
+        use crate::persistence::tests::ValidatorWithoutEd448Key;
+
+        let stored: (
+            indexmap::IndexMap<Address, ValidatorWithoutEd448Key>,
+            Option<RewardAmount>,
+            Option<StakeTableHash>,
+            SchemeId,
+        ) = (
+            validators
+                .iter()
+                .map(|v| (v.account, ValidatorWithoutEd448Key::from(v)))
+                .collect(),
+            reward,
+            hash,
+            scheme,
+        );
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join(format!("{epoch}.txt")),
+            bincode::serialize(&stored).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The parts of a loaded stake table that tell what went wrong: each validator's account and
+    /// whether it has an SLH-DSA and an Ed448 key, then the reward, the hash and the scheme.
+    fn stake_summary(loaded: Option<&StakeTuple>) -> String {
+        let Some((stake, reward, hash, scheme)) = loaded else {
+            return "nothing".to_string();
+        };
+        let keys: Vec<_> = stake
+            .values()
+            .map(|v| (v.account, v.slh_dsa_key.is_some(), v.ed448_key.is_some()))
+            .collect();
+        format!(
+            "validators (account, SLH-DSA key, Ed448 key) {keys:?}, reward {reward:?}, hash \
+             {hash:?}, scheme {scheme:?}"
+        )
+    }
 }

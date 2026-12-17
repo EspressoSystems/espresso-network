@@ -3433,4 +3433,95 @@ mod test {
             )
         );
     }
+
+    /// A stake table stored before validators had an Ed448 key still loads, with the SLH-DSA
+    /// keys of its validators and its reward, hash and scheme.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_ed448_key() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+        assert_loads_stake_row_without_ed448_key(&persistence, &validators_with_both_keys()).await;
+    }
+
+    /// A one-validator stake table stored before the Ed448 key still loads with its SLH-DSA key:
+    /// the new layout runs out of input, and the layout before the Ed448 key must be tried before
+    /// the older layouts, which would read the row and drop the SLH-DSA key.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_ed448_key() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+        let [validator, _] = validators_with_both_keys();
+        assert_loads_stake_row_without_ed448_key(&persistence, &[validator]).await;
+    }
+
+    /// Writes `validators` as a row from before the Ed448 key, with a reward, a hash and the
+    /// SLH-DSA scheme, and checks that `load_stake` and `load_latest_stake` give them back.
+    async fn assert_loads_stake_row_without_ed448_key(
+        persistence: &Persistence,
+        validators: &[RegisteredValidator<BLSPubKey>],
+    ) {
+        use crate::persistence::tests::ValidatorWithoutEd448Key;
+
+        assert!(
+            validators
+                .iter()
+                .all(|v| v.slh_dsa_key.is_some() && v.ed448_key.is_none())
+        );
+        let stored: IndexMap<Address, ValidatorWithoutEd448Key> = validators
+            .iter()
+            .map(|v| (v.account, ValidatorWithoutEd448Key::from(v)))
+            .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(23_456));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let scheme = SchemeId::SlhDsa;
+        let epoch = EpochNumber::new(3);
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash, \
+                 stake_scheme) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(epoch.u64() as i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap())
+            .bind(scheme_column(scheme)),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let expected = authenticated_map(validators.iter().cloned());
+        let loaded = persistence.load_stake(epoch).await.unwrap().unwrap();
+        assert_eq!(
+            stored_keys(&loaded.0),
+            stored_keys(&expected),
+            "the validators' SLH-DSA and Ed448 keys after load_stake"
+        );
+        assert_eq!(loaded, (expected.clone(), Some(reward), Some(hash), scheme));
+
+        let latest = persistence.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(
+            latest,
+            vec![(epoch, (expected, Some(reward)), Some(hash), scheme)]
+        );
+    }
+
+    /// Each validator's account with its SLH-DSA and Ed448 keys.
+    fn stored_keys(
+        stake: &AuthenticatedValidatorMap,
+    ) -> Vec<(
+        Address,
+        Option<hotshot_contract_adapter::stake_table::SlhDsaKeyBytes>,
+        Option<hotshot_contract_adapter::stake_table::Ed448KeyBytes>,
+    )> {
+        stake
+            .values()
+            .map(|v| (v.account, v.slh_dsa_key, v.ed448_key))
+            .collect()
+    }
 }
