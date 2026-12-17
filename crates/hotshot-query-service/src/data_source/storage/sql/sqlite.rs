@@ -47,7 +47,17 @@ impl Backend for Db {
     }
 
     fn delete_file(opts: &SqliteConnectOptions) -> std::io::Result<()> {
-        std::fs::remove_file(opts.get_filename())
+        // A leftover write-ahead log would be replayed into the new database, so it goes too.
+        let db = opts.get_filename().as_os_str();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db.to_owned();
+            path.push(suffix);
+            match std::fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {},
+            }
+        }
+        Ok(())
     }
 
     fn session_hooks(pool: PoolOptions<Db>, _schema: String) -> PoolOptions<Db> {
