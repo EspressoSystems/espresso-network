@@ -7,24 +7,25 @@ use std::path::{Path, PathBuf};
 
 use alloy::{
     network::EthereumWallet,
-    primitives::{Address, Bytes, FixedBytes},
+    primitives::{Address, Bytes, FixedBytes, utils::parse_ether},
     providers::ProviderBuilder,
     sol_types::SolCall,
 };
 use anyhow::{Context as _, Result};
 use assert_cmd::Command;
 use common::{Signer, TestCommand, TestSystemExt, base_cmd};
+use espresso_keyset::KeySet;
 use hotshot_contract_adapter::{
     sol_types::{EdOnBN254PointSol, StakeTableV3, StakeTableV4},
     stake_table::{
         SlhDsaKeyBytes, StakeTableContractVersion, StateSignatureSol, authenticate_slh_dsa_sig,
     },
 };
-use hotshot_types::{light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey};
+use hotshot_types::{light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519};
 use predicates::{prelude::PredicateBooleanExt as _, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use staking_cli::{
-    NodeSignatures, SlhDsaProof,
+    DEV_MNEMONIC, NodeSignatures, SlhDsaProof,
     demo::StakingKeySet,
     deploy::{AnvilTestProvider, TestSystem},
 };
@@ -649,7 +650,14 @@ fn register_validator_v4_cmd(system: &TestSystem) -> TestCommand<'_> {
     system
         .cmd(Signer::Mnemonic)
         .arg("register-validator")
-        .with_keys()
+        .arg("--consensus-private-key")
+        .arg(system.bls_private_key_str().expect("bls_private_key_str"))
+        .arg("--state-private-key")
+        .arg(
+            system
+                .state_private_key_str()
+                .expect("state_private_key_str"),
+        )
         .arg("--commission")
         .arg("12.34")
         .arg("--metadata-uri")
@@ -1125,4 +1133,463 @@ fn wallet_provider(system: &TestSystem) -> AnvilTestProvider {
     ProviderBuilder::new()
         .wallet(EthereumWallet::from(system.signer.clone()))
         .connect_http(system.rpc_url.clone())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DelegateMode {
+    /// The wallet sends the transaction.
+    Wallet,
+    /// `--export-calldata --sender-address <validator> --skip-simulation`.
+    ExportCalldata,
+}
+
+/// On V4, `delegate` below the contract minimum fails before it sends or exports anything, with
+/// the CLI's own message and the minimum, as on V3.
+#[rstest::rstest]
+#[case::wallet(DelegateMode::Wallet)]
+#[case::export_calldata(DelegateMode::ExportCalldata)]
+#[test_log::test(tokio::test)]
+async fn test_delegate_v4_below_minimum_fails(#[case] mode: DelegateMode) -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    system.set_min_delegate_amount(parse_ether("100")?).await?;
+
+    let mut cmd = match mode {
+        DelegateMode::Wallet => system.cmd(Signer::Mnemonic).into_inner(),
+        DelegateMode::ExportCalldata => export_calldata_json_cmd(&system, system.deployer_address),
+    };
+    let output = cmd
+        .arg("delegate")
+        .arg("--validator-address")
+        .arg(system.deployer_address.to_string())
+        .arg("--amount")
+        .arg("50")
+        .output()?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("below minimum"), "stderr:\n{stderr}");
+    assert!(stderr.contains("100 ESP"), "stderr:\n{stderr}");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("\"data\""), "stdout:\n{stdout}");
+    Ok(())
+}
+
+const ESPRESSO_KEY_INDEX: u64 = 7;
+
+/// `register-validator` on V4 takes the Schnorr and x25519 keys from `--espresso-mnemonic`, and the
+/// SLH-DSA key from `--slh-dsa-private-key`.
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let (key, key_arg) = slh_dsa_key();
+
+    system
+        .cmd(Signer::Mnemonic)
+        .args(["register-validator", "--espresso-mnemonic", DEV_MNEMONIC])
+        .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
+        .args(["--commission", "12.34", "--no-metadata-uri"])
+        .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .stdout(str::contains("ValidatorRegisteredV4"));
+
+    let keys = KeySet::from_mnemonic(DEV_MNEMONIC.parse()?, Some(ESPRESSO_KEY_INDEX))?;
+    let x25519_key: x25519::PublicKey = keys.x25519.into();
+    let event = only_registered_v4_event(&system).await?;
+    assert_eq!(event.account, system.deployer_address);
+    assert_eq!(
+        event.authenticate_schnorr()?,
+        StateKeyPair::from_sign_key(keys.state).ver_key()
+    );
+    assert_eq!(event.x25519Key.0, x25519_key.as_bytes());
+    assert_eq!(event.p2pAddr, P2P_ADDR);
+    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&key));
+    Ok(())
+}
+
+/// `register-validator` on V4 from the wallet takes node signatures that `export-node-signatures`
+/// made for the wallet's address.
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_node_signatures_from_wallet() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let dir = tempfile::tempdir()?;
+    let node_signatures = node_signatures_file(&system, system.deployer_address, dir.path())?;
+    let (key, key_arg) = slh_dsa_key();
+
+    system
+        .cmd(Signer::Mnemonic)
+        .arg("register-validator")
+        .arg("--node-signatures")
+        .arg(&node_signatures)
+        .args(["--commission", "12.34", "--metadata-uri", METADATA_URI])
+        .arg("--skip-metadata-validation")
+        .arg("--x25519-key")
+        .arg(system.x25519_public_key_str())
+        .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .stdout(str::contains("ValidatorRegisteredV4"));
+
+    let event = only_registered_v4_event(&system).await?;
+    assert_eq!(event.account, system.deployer_address);
+    assert_eq!(
+        event.authenticate_schnorr()?,
+        system.state_key_pair.ver_key()
+    );
+    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&key));
+    Ok(())
+}
+
+/// `update-consensus-keys` on V4 from the wallet takes node signatures with the registered BLS key
+/// and a new Schnorr key; the validator then has the new Schnorr and SLH-DSA keys.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_node_signatures_from_wallet() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let new_keys = StakingKeySet {
+        bls: system.bls_key_pair.clone(),
+        ..TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]))
+    };
+    let dir = tempfile::tempdir()?;
+    let node_signatures =
+        node_signatures_file_with_keys(&new_keys, system.deployer_address, dir.path())?;
+    let (key, key_arg) = slh_dsa_key();
+
+    system
+        .cmd(Signer::Mnemonic)
+        .arg("update-consensus-keys")
+        .arg("--node-signatures")
+        .arg(&node_signatures)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .stdout(str::contains("ConsensusKeysUpdatedV4"));
+
+    let validator = stake_table_entry_validator(&system)?;
+    assert_eq!(
+        validator["state_public_key"],
+        new_keys.state.ver_key().to_string()
+    );
+    assert_eq!(
+        validator["slh_dsa_public_key"],
+        key.public_key().to_string()
+    );
+    assert_eq!(
+        validator["consensus_public_key"],
+        system.bls_public_key_str()
+    );
+    Ok(())
+}
+
+/// `update-consensus-keys` on V4 exports for `--sender-address` with node signatures made for that
+/// address, and the SLH-DSA proof signs it.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_export_calldata_node_signatures_for_sender_address()
+-> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let sender = system.deployer_address;
+    let new_keys = StakingKeySet {
+        bls: system.bls_key_pair.clone(),
+        ..TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]))
+    };
+    let dir = tempfile::tempdir()?;
+    let node_signatures = node_signatures_file_with_keys(&new_keys, sender, dir.path())?;
+    let (key, key_arg) = slh_dsa_key();
+
+    let output = export_calldata_json_cmd(&system, sender)
+        .arg("update-consensus-keys")
+        .arg("--node-signatures")
+        .arg(&node_signatures)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let call: StakeTableV4::updateConsensusKeysV4Call = exported_call(&system, &output)?;
+    let (schnorr_vk, slh_dsa_vk) = keys_updated_event(&call, sender).authenticate()?;
+    assert_eq!(schnorr_vk, new_keys.state.ver_key());
+    assert_eq!(slh_dsa_vk, key_bytes(&key));
+    Ok(())
+}
+
+/// `update-consensus-keys` on V4 does not export a BLS key other than the one `--sender-address`
+/// registered.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_export_calldata_new_bls_key_fails() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]));
+    let (_, key_arg) = slh_dsa_key();
+
+    let mut cmd = export_calldata_json_cmd(&system, system.deployer_address);
+    cmd.arg("update-consensus-keys")
+        .arg("--consensus-private-key")
+        .arg(new_keys.bls.sign_key_ref().to_tagged_base64()?.to_string())
+        .arg("--state-private-key")
+        .arg(new_keys.state.sign_key().to_tagged_base64()?.to_string())
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+
+    assert_command_fails_with(&mut cmd, "cannot change the BLS key");
+    Ok(())
+}
+
+/// `register-validator` on V4 does not export with direct keys and no `--sender-address`: the keys
+/// need an address to sign.
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_export_calldata_direct_keys_without_sender_address_fails()
+-> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let (_, key_arg) = slh_dsa_key();
+
+    let mut cmd = export_register_validator_v4_without_sender_cmd(&system);
+    cmd.arg("--consensus-private-key")
+        .arg(system.bls_private_key_str()?)
+        .arg("--state-private-key")
+        .arg(system.state_private_key_str()?)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+
+    assert_command_fails_with(&mut cmd, "address is required");
+    Ok(())
+}
+
+/// `register-validator` on V4 exports without `--sender-address` with node signatures, and the
+/// SLH-DSA proof signs the address of the node signatures.
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_export_calldata_node_signatures_without_sender_address()
+-> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let signed = Address::random();
+    let dir = tempfile::tempdir()?;
+    let node_signatures = node_signatures_file(&system, signed, dir.path())?;
+    let (key, key_arg) = slh_dsa_key();
+
+    let output = export_register_validator_v4_without_sender_cmd(&system)
+        .arg("--node-signatures")
+        .arg(&node_signatures)
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let call: StakeTableV4::registerValidatorV4Call = exported_call(&system, &output)?;
+    assert_register_v4_signs(&system, &call, signed, &key)
+}
+
+/// A simulated `update-slh-dsa-key` export succeeds for a registered validator.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_export_calldata_simulated() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let (_, key_arg) = slh_dsa_key();
+
+    let output = simulated_export_json_cmd(&system, system.deployer_address)
+        .arg("update-slh-dsa-key")
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    exported_call::<StakeTableV4::updateSlhDsaKeyCall>(&system, &output)?;
+    Ok(())
+}
+
+/// A simulated `update-slh-dsa-key` export for an address that is not a validator fails with the
+/// decoded StakeTableV4 error.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_export_calldata_simulated_not_a_validator_fails() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let (_, key_arg) = slh_dsa_key();
+
+    let mut cmd = simulated_export_json_cmd(&system, Address::random());
+    cmd.arg("update-slh-dsa-key")
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+
+    assert_command_fails_with(&mut cmd, "ValidatorInactive");
+    Ok(())
+}
+
+/// A second validator cannot register an SLH-DSA key that another validator registered.
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_slh_dsa_key_of_another_validator_fails() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    system.register_validator().await?;
+    let other = TestSystem::gen_keys(&mut StdRng::from_seed([44u8; 32]));
+
+    let mut cmd = base_cmd();
+    cmd.arg("--rpc-url")
+        .arg(system.rpc_url.to_string())
+        .arg("--stake-table-address")
+        .arg(system.stake_table.to_string())
+        .args(["--mnemonic", DEV_MNEMONIC, "--account-index", "1"])
+        .arg("register-validator")
+        .arg("--consensus-private-key")
+        .arg(other.bls.sign_key_ref().to_tagged_base64()?.to_string())
+        .arg("--state-private-key")
+        .arg(other.state.sign_key().to_tagged_base64()?.to_string())
+        .args(["--commission", "12.34", "--no-metadata-uri"])
+        .arg("--x25519-key")
+        .arg(other.x25519.public_key().to_string())
+        .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
+        .arg("--slh-dsa-private-key")
+        .arg(system.slh_dsa_private_key_str());
+
+    assert_command_fails_with(&mut cmd, "SlhDsaKeyAlreadyUsed");
+    only_registered_v4_event(&system).await?;
+    Ok(())
+}
+
+/// `update-consensus-keys` on V4 from a wallet that is not a registered validator fails with the
+/// contract's error.
+#[test_log::test(tokio::test)]
+async fn test_update_consensus_keys_v4_not_a_validator_fails() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]));
+    let (_, key_arg) = slh_dsa_key();
+
+    let cmd = update_consensus_keys_cmd(&system, &new_keys)?
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+
+    assert_fails_with(cmd, "ValidatorInactive");
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NetworkArg {
+    X25519Key,
+    P2pAddr,
+}
+
+/// `register-validator` on V4 without the x25519 key, or without the p2p address, fails and says
+/// what V4 registration needs.
+#[rstest::rstest]
+#[case::without_x25519_key(NetworkArg::X25519Key)]
+#[case::without_p2p_addr(NetworkArg::P2pAddr)]
+#[test_log::test(tokio::test)]
+async fn test_register_validator_v4_without_network_config_fails(
+    #[case] left_out: NetworkArg,
+) -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let (_, key_arg) = slh_dsa_key();
+
+    let mut cmd = system
+        .cmd(Signer::Mnemonic)
+        .arg("register-validator")
+        .arg("--consensus-private-key")
+        .arg(system.bls_private_key_str()?)
+        .arg("--state-private-key")
+        .arg(system.state_private_key_str()?)
+        .args(["--commission", "12.34", "--no-metadata-uri"])
+        .arg("--slh-dsa-private-key")
+        .arg(&key_arg);
+    cmd = match left_out {
+        NetworkArg::X25519Key => cmd.args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"]),
+        NetworkArg::P2pAddr => cmd.arg("--x25519-key").arg(system.x25519_public_key_str()),
+    };
+
+    assert_fails_with(
+        cmd,
+        "V4 stake table requires --p2p-addr and either --x25519-key or --espresso-mnemonic for \
+         registration",
+    );
+    Ok(())
+}
+
+/// The only `ValidatorRegisteredV4` event of the stake table.
+async fn only_registered_v4_event(
+    system: &TestSystem,
+) -> Result<StakeTableV4::ValidatorRegisteredV4> {
+    let events = StakeTableV4::new(system.stake_table, &system.provider)
+        .ValidatorRegisteredV4_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    assert_eq!(events.len(), 1);
+    Ok(events.into_iter().next().context("no event")?.0)
+}
+
+/// The command fails with an error that contains `needle`, does not panic, and prints no calldata.
+fn assert_command_fails_with(cmd: &mut Command, needle: &str) {
+    cmd.assert()
+        .failure()
+        .stderr(str::contains(needle).and(str::contains("panicked").not()))
+        .stdout(str::contains("\"data\"").not());
+}
+
+/// Calldata export for `sender` as JSON, simulated from `sender`.
+fn simulated_export_json_cmd(system: &TestSystem, sender: Address) -> Command {
+    let mut cmd = base_cmd();
+    cmd.arg("--rpc-url")
+        .arg(system.rpc_url.to_string())
+        .arg("--stake-table-address")
+        .arg(system.stake_table.to_string())
+        .arg("--export-calldata")
+        .arg("--sender-address")
+        .arg(sender.to_string())
+        .arg("--format")
+        .arg("json");
+    cmd
+}
+
+/// `register-validator` on V4 exported as JSON without `--sender-address` and without simulation,
+/// with all arguments but the node signatures and the SLH-DSA key.
+fn export_register_validator_v4_without_sender_cmd(system: &TestSystem) -> Command {
+    let mut cmd = base_cmd();
+    cmd.arg("--rpc-url")
+        .arg(system.rpc_url.to_string())
+        .arg("--stake-table-address")
+        .arg(system.stake_table.to_string())
+        .arg("--export-calldata")
+        .arg("--skip-simulation")
+        .arg("--format")
+        .arg("json")
+        .arg("register-validator")
+        .arg("--commission")
+        .arg("12.34")
+        .arg("--metadata-uri")
+        .arg(METADATA_URI)
+        .arg("--skip-metadata-validation")
+        .arg("--x25519-key")
+        .arg(system.x25519_public_key_str())
+        .arg("--p2p-addr")
+        .arg(P2P_ADDR)
+        .arg("--skip-reachability-check");
+    cmd
+}
+
+/// A `--node-signatures` file in `dir`, made by `export-node-signatures` with the BLS and Schnorr
+/// keys of `keys` for `address`.
+fn node_signatures_file_with_keys(
+    keys: &StakingKeySet,
+    address: Address,
+    dir: &Path,
+) -> Result<PathBuf> {
+    let path = dir.join("node-signatures.json");
+    base_cmd()
+        .arg("export-node-signatures")
+        .arg("--address")
+        .arg(address.to_string())
+        .arg("--consensus-private-key")
+        .arg(keys.bls.sign_key_ref().to_tagged_base64()?.to_string())
+        .arg("--state-private-key")
+        .arg(keys.state.sign_key().to_tagged_base64()?.to_string())
+        .arg("--output")
+        .arg(&path)
+        .assert()
+        .success();
+    Ok(path)
 }

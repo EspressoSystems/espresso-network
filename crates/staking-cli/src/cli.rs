@@ -1197,3 +1197,137 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
         Err(err) => exit_err("Failed", err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hotshot_types::light_client::StateKeyPair;
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::BLSKeyPair;
+
+    /// The address the payloads of these tests name.
+    const PAYLOAD_ADDRESS: Address = Address::repeat_byte(0x11);
+    /// An address other than [`PAYLOAD_ADDRESS`].
+    const OTHER_ADDRESS: Address = Address::repeat_byte(0x22);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Payload {
+        /// Signatures over [`PAYLOAD_ADDRESS`].
+        Valid,
+        /// Names [`PAYLOAD_ADDRESS`], with signatures over [`OTHER_ADDRESS`].
+        Invalid,
+    }
+
+    impl Payload {
+        fn build(self) -> NodeSignatures {
+            let mut rng = StdRng::from_seed([7u8; 32]);
+            let bls = BLSKeyPair::generate(&mut rng);
+            let state = StateKeyPair::generate_from_seed(rng.r#gen());
+            let signed = match self {
+                Self::Valid => PAYLOAD_ADDRESS,
+                Self::Invalid => OTHER_ADDRESS,
+            };
+            NodeSignatures {
+                address: PAYLOAD_ADDRESS,
+                ..NodeSignatures::create(signed, &bls, &state)
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Sender {
+        None,
+        PayloadAddress,
+        Other,
+    }
+
+    impl Sender {
+        fn address(self) -> Option<Address> {
+            match self {
+                Self::None => None,
+                Self::PayloadAddress => Some(PAYLOAD_ADDRESS),
+                Self::Other => Some(OTHER_ADDRESS),
+            }
+        }
+    }
+
+    /// Versions before V4 take no SLH-DSA key, and do not ask for one.
+    #[rstest]
+    #[case::v1(StakeTableContractVersion::V1)]
+    #[case::v2(StakeTableContractVersion::V2)]
+    #[case::v3(StakeTableContractVersion::V3)]
+    fn test_check_slh_dsa_key_before_v4_without_key(#[case] version: StakeTableContractVersion) {
+        check_slh_dsa_key(version, false).unwrap();
+    }
+
+    /// Versions before V4 reject an SLH-DSA key, and the error names the deployed version.
+    #[rstest]
+    #[case::v1(StakeTableContractVersion::V1, "V1")]
+    #[case::v2(StakeTableContractVersion::V2, "V2")]
+    #[case::v3(StakeTableContractVersion::V3, "V3")]
+    fn test_check_slh_dsa_key_before_v4_with_key_fails(
+        #[case] version: StakeTableContractVersion,
+        #[case] name: &str,
+    ) {
+        let err = check_slh_dsa_key(version, true).unwrap_err().to_string();
+        assert!(err.contains(name), "{err}");
+    }
+
+    /// V4 takes an SLH-DSA key.
+    #[test]
+    fn test_check_slh_dsa_key_v4_with_key() {
+        check_slh_dsa_key(StakeTableContractVersion::V4, true).unwrap();
+    }
+
+    /// V4 requires an SLH-DSA key, and the error names the flag.
+    #[test]
+    fn test_check_slh_dsa_key_v4_without_key_fails() {
+        let err = check_slh_dsa_key(StakeTableContractVersion::V4, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--slh-dsa-private-key"), "{err}");
+    }
+
+    /// Without `--export-calldata` the wallet sends, so any payload and sender address pass.
+    #[rstest]
+    #[case::valid_without_sender(Payload::Valid, Sender::None)]
+    #[case::valid_for_sender(Payload::Valid, Sender::PayloadAddress)]
+    #[case::valid_for_other_sender(Payload::Valid, Sender::Other)]
+    #[case::invalid_without_sender(Payload::Invalid, Sender::None)]
+    #[case::invalid_for_sender(Payload::Invalid, Sender::PayloadAddress)]
+    #[case::invalid_for_other_sender(Payload::Invalid, Sender::Other)]
+    fn test_check_export_payload_without_export_accepts_any(
+        #[case] payload: Payload,
+        #[case] sender: Sender,
+    ) {
+        check_export_payload(&payload.build(), false, sender.address()).unwrap();
+    }
+
+    /// An export accepts a valid payload without `--sender-address`, or with the payload's address.
+    #[rstest]
+    #[case::without_sender(Sender::None)]
+    #[case::sender_is_payload_address(Sender::PayloadAddress)]
+    fn test_check_export_payload_accepts_valid_payload(#[case] sender: Sender) {
+        check_export_payload(&Payload::Valid.build(), true, sender.address()).unwrap();
+    }
+
+    /// An export rejects a payload whose signatures do not sign its address.
+    #[rstest]
+    #[case::without_sender(Sender::None)]
+    #[case::sender_is_payload_address(Sender::PayloadAddress)]
+    fn test_check_export_payload_rejects_invalid_payload(#[case] sender: Sender) {
+        check_export_payload(&Payload::Invalid.build(), true, sender.address()).unwrap_err();
+    }
+
+    /// An export rejects a `--sender-address` other than the payload's address, and names both.
+    #[test]
+    fn test_check_export_payload_rejects_other_sender() {
+        let err = check_export_payload(&Payload::Valid.build(), true, Sender::Other.address())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&PAYLOAD_ADDRESS.to_string()), "{err}");
+        assert!(err.contains(&OTHER_ADDRESS.to_string()), "{err}");
+    }
+}
