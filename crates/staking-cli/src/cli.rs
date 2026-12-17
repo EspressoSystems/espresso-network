@@ -733,10 +733,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             // Only V3 records an x25519 key, and V1 and V2 reject one, so the mnemonic must not
             // supply a key the contract cannot store.
             let x25519_key = match version {
-                StakeTableContractVersion::V3 => signature_args
+                StakeTableContractVersion::V3 | StakeTableContractVersion::V4 => signature_args
                     .espresso_key_args
                     .resolve_x25519_key(*x25519_key)?,
-                _ => *x25519_key,
+                StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => *x25519_key,
             };
             if matches!(version, StakeTableContractVersion::V3)
                 && (x25519_key.is_none() || p2p_addr.is_none())

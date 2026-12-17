@@ -2864,6 +2864,7 @@ mod tests {
             StakeTableContractVersion::V1 => ValidatorRegistered::from(&val).into(),
             StakeTableContractVersion::V2 => ValidatorRegisteredV2::from(&val).into(),
             StakeTableContractVersion::V3 => StakeTableEvent::RegisterV3((&val).into()),
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         };
         let delegate: StakeTableEvent = Delegated {
             delegator: Address::random(),
@@ -2938,6 +2939,7 @@ mod tests {
             StakeTableContractVersion::V1 => StakeTableEvent::Register((&validator).into()),
             StakeTableContractVersion::V2 => StakeTableEvent::RegisterV2((&validator).into()),
             StakeTableContractVersion::V3 => StakeTableEvent::RegisterV3((&validator).into()),
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         };
 
         state.apply_event(event).unwrap().unwrap();
@@ -2966,6 +2968,7 @@ mod tests {
             StakeTableContractVersion::V3 => {
                 stake_table_state.apply_event(StakeTableEvent::RegisterV3((&test_validator).into()))
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         }
         .unwrap()
         .unwrap(); // Expect the first registration to succeed
@@ -3131,6 +3134,7 @@ mod tests {
                     unlocksAt: U256::from(1000u64),
                 })
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         };
         state.apply_event(dereg).unwrap().unwrap();
         assert!(!state.validators.contains_key(&val.account));
@@ -3175,6 +3179,7 @@ mod tests {
                     undelegationId: 1,
                 })
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         };
         state.apply_event(undelegate_event).unwrap().unwrap();
         let validator = state.validators.get(&val.account).unwrap();
@@ -3202,6 +3207,7 @@ mod tests {
             StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => {
                 StakeTableEvent::KeyUpdateV2((&new_keys).into())
             },
+            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         };
 
         state.apply_event(event).unwrap().unwrap();
