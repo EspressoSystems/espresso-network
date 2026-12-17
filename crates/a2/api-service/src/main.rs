@@ -7,7 +7,7 @@ use api_service::{ApiService, Compat, Repair, Store, ops, repair::GenesisState};
 use clap::Parser;
 use espresso_genesis::{Genesis, GenesisSource};
 use hotshot_metrics::{Metrics, prometheus::PrometheusMetrics};
-use store_api::RemoteStore;
+use store_api::{DEFAULT_RETRIES, RemoteStore};
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use url::Url;
@@ -18,10 +18,25 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_PORT", default_value_t = 8080)]
     port: u16,
 
-    /// The URL of a store service of the deployment. The API service reaches the store only
-    /// through it.
-    #[arg(long, env = "ESPRESSO_API_SERVICE_STORE")]
-    store: Url,
+    /// The URLs of store services of the deployment, comma-separated, over which the API service
+    /// spreads its requests. It reaches the store only through them.
+    ///
+    /// One may be a load balancer in front of several, over `https`.
+    #[arg(
+        long,
+        env = "ESPRESSO_API_SERVICE_STORE",
+        value_delimiter = ',',
+        required = true
+    )]
+    store: Vec<Url>,
+
+    /// How many times to repeat a request a store service did not take, each time with the next
+    /// of the store services in a random order, so with a single URL with that one.
+    ///
+    /// A request is repeated when the store service cannot be connected to, or, unless a repeat
+    /// could fail where the first attempt succeeded, when it does not answer in time.
+    #[arg(long, env = "ESPRESSO_API_SERVICE_STORE_RETRIES", default_value_t = DEFAULT_RETRIES)]
+    store_retries: usize,
 
     /// The URL of the consensus node's API, for submissions.
     #[arg(long, env = "ESPRESSO_API_SERVICE_CONSENSUS_API")]
@@ -62,8 +77,11 @@ struct Options {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
     init_logging();
-    let store: Arc<dyn Store> =
-        Arc::new(RemoteStore::connect(&options.store).context("connecting to the store")?);
+    let store: Arc<dyn Store> = Arc::new(
+        RemoteStore::connect(&options.store)
+            .context("connecting to the store")?
+            .with_retries(options.store_retries),
+    );
     let listener = TcpListener::bind(("0.0.0.0", options.port))
         .await
         .with_context(|| format!("binding port {}", options.port))?;

@@ -48,7 +48,7 @@ pub use crate::{
         Order, Part, Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals,
         Record, Totals, TransactionLocation, TransactionPlace,
     },
-    remote::RemoteStore,
+    remote::{DEFAULT_RETRIES, RemoteStore},
     state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
 };
 

@@ -1,6 +1,7 @@
 //! A client of the store service reads and writes as the store it serves.
 
 use std::{
+    collections::HashSet,
     ops::Range,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -33,7 +34,7 @@ use store_api::{
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     time::{sleep, timeout},
 };
 use tonic::{
@@ -213,6 +214,121 @@ async fn ranges_read_back_through_the_client() {
         assert_eq!(heights(4, 2).await, Vec::<u64>::new(), "an empty range");
         assert_eq!(heights(u64::MAX - 1, u64::MAX).await, Vec::<u64>::new());
     }
+}
+
+/// A client of several store services spreads its requests over all of them.
+#[tokio::test]
+async fn a_client_spreads_its_requests_over_the_store_services() {
+    let (_, with_block, with_url) = serve(memory_store(None)).await;
+    let (_, _, without_url) = serve(memory_store(None)).await;
+    with_block
+        .save_block(&genesis().await, &Parts::default())
+        .await
+        .unwrap();
+    let remote =
+        RemoteStore::connect(&[with_url.parse().unwrap(), without_url.parse().unwrap()]).unwrap();
+    let mut found = HashSet::new();
+    for _ in 0..1000 {
+        let item = remote.item(BlockNumber::new(0)).await.unwrap();
+        found.insert(item.is_some());
+        if found.len() == 2 {
+            return;
+        }
+    }
+    panic!("every request went to the same store service");
+}
+
+/// A client of several store services answers from those it reaches while one is down, also one
+/// that goes down while the client uses it.
+#[tokio::test]
+async fn a_client_answers_while_a_store_service_is_down() {
+    let (_, _, up) = serve(memory_store(None)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let later = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(server(Arc::new(memory_store(None))))
+            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
+                stopped.await.ok();
+            }),
+    );
+    let (_kept, down) = unreachable();
+    let urls = [up, down, later].map(|url| url.parse().unwrap());
+    let remote = RemoteStore::connect(&urls).unwrap();
+    for _ in 0..20 {
+        remote.bounds().await.unwrap();
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    for _ in 0..20 {
+        remote.bounds().await.unwrap();
+    }
+}
+
+/// A client whose store services are all down fails its requests.
+#[tokio::test]
+async fn a_client_fails_while_every_store_service_is_down() {
+    let (_kept, down) = unreachable();
+    let remote = RemoteStore::connect(&[down.parse().unwrap()]).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(1), remote.bounds()).await;
+    assert!(answer.expect("the request waited").is_err());
+}
+
+/// A request a store service takes but never answers goes to another, and fails if there is
+/// none.
+#[tokio::test]
+async fn a_client_gives_up_on_a_store_service_that_does_not_answer() {
+    // Connections complete in the listener's backlog, but nothing ever answers them.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url: url::Url = format!("http://{}", silent.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let (_, _, up) = serve(memory_store(None)).await;
+    let remote = RemoteStore::connect(&[silent_url.clone(), up.parse().unwrap()]).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(15), remote.bounds()).await;
+    answer.expect("the request waited").unwrap();
+    let remote = RemoteStore::connect(&[silent_url]).unwrap().with_retries(0);
+    let answer = tokio::time::timeout(Duration::from_secs(15), remote.bounds()).await;
+    assert!(answer.expect("the request waited").is_err());
+}
+
+/// The URL of a port nothing listens on, which the socket keeps for no one else to take.
+fn unreachable() -> (TcpSocket, String) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
+/// A client repeats a request as often as it is set to, also to the same store service, and
+/// fails it then.
+#[tokio::test]
+async fn a_client_repeats_a_request_as_often_as_set() {
+    let (_kept, down) = unreachable();
+    let (_, _, up) = serve(memory_store(None)).await;
+    let remote = RemoteStore::connect(&[down.parse().unwrap()])
+        .unwrap()
+        .with_retries(4);
+    let err = remote.bounds().await.unwrap_err();
+    assert!(err.to_string().contains("in 5 attempts"), "{err:#}");
+    let remote = RemoteStore::connect(&[down.parse().unwrap(), up.parse().unwrap()])
+        .unwrap()
+        .with_retries(0);
+    let mut failed = 0;
+    for _ in 0..50 {
+        failed += usize::from(remote.bounds().await.is_err());
+    }
+    assert!(
+        failed > 0,
+        "a request went to another store service without retries"
+    );
+}
+
+/// A client needs a store service to connect to.
+#[test]
+fn a_client_needs_a_store_service() {
+    assert!(RemoteStore::connect(&[]).is_err());
 }
 
 /// The client finds missing heights and parts as the store does.
@@ -693,7 +809,7 @@ async fn serve(local: LocalStore) -> (LocalStore, RemoteStore, String) {
             .add_service(server(Arc::new(local.clone())))
             .serve_with_incoming(TcpIncoming::from(listener)),
     );
-    let remote = RemoteStore::connect(&url.parse().unwrap()).unwrap();
+    let remote = RemoteStore::connect(&[url.parse().unwrap()]).unwrap();
     (local, remote, url)
 }
 
