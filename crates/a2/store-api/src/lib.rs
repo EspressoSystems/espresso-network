@@ -55,8 +55,12 @@ pub use crate::{
 /// The most transaction places one [`Store::transaction_places`] answer holds.
 pub const TRANSACTION_PLACES_LIMIT: usize = 10_000;
 
-/// The most heights one [`Store::items`] call reads.
-pub const ITEMS_LIMIT: u64 = 32;
+/// The most items one [`Store::items`] or [`Store::records`] answer holds.
+pub const RANGE_LIMIT: u64 = 500;
+
+/// About the most bytes of items and parts one [`Store::items`] or [`Store::records`] answer
+/// holds: it ends with the item that reaches them.
+pub const RANGE_BYTES: u64 = 8 * 1024 * 1024;
 
 mod chain;
 pub mod encoding;
@@ -89,10 +93,12 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// The item of `height`, whose proposal has no payload.
     async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>>;
 
-    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    /// The items of the heights in `heights` that have one, whose proposals have no payload, in
+    /// height order.
     ///
-    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
-    /// `heights` are read; the rest of a longer range is not.
+    /// The answer holds the first item of the range, if there is one, and ends after
+    /// [`RANGE_LIMIT`] items or with the item that brings their bytes to [`RANGE_BYTES`]. A reader
+    /// asks again from the height after the last item for the rest.
     async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>>;
 
     /// The VID common data of `height`.
@@ -115,6 +121,12 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// A record is meant for passing on to another store unchanged. It leaves out the payload
     /// index, the state and [`Part::PayloadStored`]; see [`Part`].
     async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>>;
+
+    /// The records of the heights in `heights` that have an item, in height order.
+    ///
+    /// Each is as [`Store::record`] reads it, and the answer ends as one of [`Store::items`] does,
+    /// counting the bytes of the parts too.
+    async fn records(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Record>>;
 
     /// The height that `lookup` finds.
     async fn height_of(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>>;

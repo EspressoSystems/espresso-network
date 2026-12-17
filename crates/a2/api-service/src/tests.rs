@@ -594,6 +594,88 @@ async fn a_stream_waits_for_a_part() {
     assert!(common.unwrap().is_ok());
 }
 
+/// A range reads as its heights do one at a time: a height the store lacks is not found at once,
+/// and one that lacks the part the range sends is waited for briefly.
+#[tokio::test]
+async fn a_range_reads_as_its_heights_do() {
+    let (store, api) = service();
+    for height in [0, 1, 2, 4] {
+        let block = Block::new(height, 0, &[]).await;
+        let parts = Parts {
+            vid_common: (height < 2).then_some(block.common),
+            ..Default::default()
+        };
+        store.save_block(&block.item, &parts).await.unwrap();
+    }
+    caught_up(&api, 4).await;
+    let leaves = |ranges: Vec<(u64, u64)>| {
+        let ranges = ranges.into_iter().map(|(from, until)| proto::HeightRange {
+            from: Some(from),
+            until: Some(until),
+        });
+        let ranges = ranges.collect();
+        api.get_leaf_ranges(Request::new(proto::GetLeafRangesRequest { ranges }))
+    };
+    let read = leaves(vec![(0, 3), (4, 5)])
+        .await
+        .unwrap()
+        .into_inner()
+        .leaves;
+    assert_eq!(read.len(), 4);
+    for (leaf, height) in read.into_iter().zip([0, 1, 2, 4]) {
+        let request = proto::GetLeafRequest {
+            height: Some(height),
+            hash: None,
+        };
+        let single = api.get_leaf(Request::new(request)).await.unwrap();
+        assert_eq!(leaf, single.into_inner());
+    }
+    let start = Instant::now();
+    let missing = leaves(vec![(0, 5)]).await.unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+    assert!(start.elapsed() < Duration::from_millis(100));
+
+    let commons = |until| {
+        let request = proto::GetVidCommonRangeRequest {
+            from: Some(0),
+            until: Some(until),
+        };
+        api.get_vid_common_range(Request::new(request))
+    };
+    let read = commons(2).await.unwrap().into_inner();
+    assert_eq!(read.vid_common.len(), 2);
+    let start = Instant::now();
+    let incomplete = commons(3).await.unwrap_err();
+    assert_eq!(incomplete.code(), Code::NotFound);
+    assert!(start.elapsed() >= Duration::from_millis(400));
+}
+
+/// A stream behind the newest height waits at a height the store lacks, and goes on past it once
+/// it is stored.
+#[tokio::test]
+async fn a_stream_waits_at_a_gap() {
+    let (store, api) = service();
+    for height in [0, 1, 3] {
+        let item = item_at(height).await;
+        store.save_block(&item, &Parts::default()).await.unwrap();
+    }
+    caught_up(&api, 3).await;
+    let request = Request::new(proto::StreamLeavesRequest { from: Some(0) });
+    let mut leaves = api.stream_leaves(request).await.unwrap().into_inner();
+    for height in 0..4 {
+        if height == 2 {
+            let waiting = timeout(Duration::from_millis(200), leaves.next()).await;
+            assert!(waiting.is_err(), "height 2 is not stored yet");
+            let item = item_at(2).await;
+            store.save_block(&item, &Parts::default()).await.unwrap();
+        }
+        let leaf = timeout(PATIENCE, leaves.next()).await.unwrap();
+        let leaf = leaf.unwrap().unwrap().leaf.unwrap();
+        let stored = store.item(BlockNumber::new(height)).await.unwrap().unwrap();
+        assert_eq!(leaf, proto::Leaf2::from(&stored.proposal));
+    }
+}
+
 /// With payloads in an object store that clients reach, the payload route redirects to a large
 /// payload's object, and the API service fetches it itself, whole or by range, for blocks.
 #[tokio::test]

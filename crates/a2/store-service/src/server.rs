@@ -5,12 +5,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use espresso_types::NsTable;
 use futures::{StreamExt, stream::BoxStream};
 use hotshot_types::data::{BlockNumber, EpochNumber};
 use store_api::{
-    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, PayloadSource, RewardWrite, Store,
+    CheckpointMoved, FeeBalances, Item, Lookup, Missing, Order, Part, PayloadSource, RewardWrite,
+    Store,
     proto::{
         self, get_payload_response::Data, save_payload_request::Event, store_server::StoreServer,
     },
@@ -145,16 +146,26 @@ impl proto::store_server::Store for Service {
         let Some(record) = self.store.record(height).await.map_err(internal)? else {
             return Ok(Response::new(proto::GetRecordResponse::default()));
         };
-        let parts = record
-            .parts
-            .into_iter()
-            .map(|(part, value)| proto::PartValue {
-                part: part_to(part).into(),
-                value,
-            });
         Ok(Response::new(proto::GetRecordResponse {
             item: Some(record.item),
-            parts: parts.collect(),
+            parts: part_values(record.parts),
+        }))
+    }
+
+    async fn get_records(
+        &self,
+        request: Request<proto::GetRecordsRequest>,
+    ) -> Answer<proto::GetRecordsResponse> {
+        let request = request.into_inner();
+        let heights = BlockNumber::new(request.start)..BlockNumber::new(request.end);
+        let records = self.store.records(heights).await.map_err(internal)?;
+        let records = records.into_iter().map(|record| proto::Record {
+            height: *record.height,
+            item: record.item,
+            parts: part_values(record.parts),
+        });
+        Ok(Response::new(proto::GetRecordsResponse {
+            records: records.collect(),
         }))
     }
 
@@ -705,4 +716,15 @@ fn internal(err: anyhow::Error) -> Status {
 
 fn invalid(err: anyhow::Error) -> Status {
     Status::invalid_argument(format!("{err:#}"))
+}
+
+/// `parts` as the service sends them.
+fn part_values(parts: Vec<(Part, Bytes)>) -> Vec<proto::PartValue> {
+    parts
+        .into_iter()
+        .map(|(part, value)| proto::PartValue {
+            part: part_to(part).into(),
+            value,
+        })
+        .collect()
 }

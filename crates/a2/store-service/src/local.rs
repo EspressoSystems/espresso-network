@@ -156,6 +156,10 @@ impl Store for LocalStore {
         self.chain.record(height).await
     }
 
+    async fn records(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Record>> {
+        self.chain.records(heights).await
+    }
+
     async fn height_of(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
         self.chain.height_of(lookup).await
     }

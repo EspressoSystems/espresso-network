@@ -34,13 +34,14 @@ use hotshot_types::{
 };
 use serde::de::DeserializeOwned;
 use store_api::{
-    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
-    PayloadIndex, PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
+    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
+    PayloadInfo, RANGE_BYTES, RANGE_LIMIT, RangeTotals, Record, TRANSACTION_PLACES_LIMIT,
+    TransactionPlace,
     encoding::{decode, encode},
 };
 use tokio::sync::watch;
 
-use self::backend::{Backend, Row};
+use self::backend::{Backend, Limit, Row};
 
 mod backend;
 mod mem;
@@ -54,6 +55,12 @@ mod sqlite;
 
 #[cfg(test)]
 pub(crate) mod conformance;
+
+/// Where an answer of [`ChainStore::items`] or [`ChainStore::records`] ends.
+const RANGE: Limit = Limit {
+    heights: RANGE_LIMIT,
+    bytes: RANGE_BYTES,
+};
 
 /// The record of the chain, in memory, in Postgres or in SQLite.
 ///
@@ -139,19 +146,14 @@ impl ChainStore {
         }
     }
 
-    /// The items of the heights in `heights`, whose proposals have no payload, in height order.
+    /// The items of the heights in `heights` that have one, whose proposals have no payload, in
+    /// height order.
     ///
-    /// Heights without an item are left out. At most [`ITEMS_LIMIT`] heights from the start of
-    /// `heights` are read.
+    /// The answer holds the first item of the range, if there is one, and ends after
+    /// [`RANGE_LIMIT`] items or with the item that brings their bytes to [`RANGE_BYTES`].
     pub async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
-        if heights.is_empty() {
-            return Ok(Vec::new());
-        }
-        let end = heights
-            .end
-            .min(BlockNumber::new(heights.start.saturating_add(ITEMS_LIMIT)));
-        let items = self.backend.items(heights.start..end).await?;
-        items.iter().map(|item| decode(item)).collect()
+        let reads = self.backend.read_range(heights, &[], RANGE).await?;
+        reads.iter().map(|read| decode(&read.item)).collect()
     }
 
     /// The VID common data of `height`.
@@ -193,6 +195,20 @@ impl ChainStore {
             item,
             parts,
         }))
+    }
+
+    /// The records of the heights in `heights` that have an item, in height order.
+    ///
+    /// Each is as [`ChainStore::record`] reads it, and the answer ends as one of
+    /// [`ChainStore::items`] does, counting the bytes of the parts too.
+    pub async fn records(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Record>> {
+        let reads = self.backend.read_range(heights, &RECORD, RANGE).await?;
+        let records = reads.into_iter().map(|read| Record {
+            height: read.height,
+            item: read.item,
+            parts: read.parts,
+        });
+        Ok(records.collect())
     }
 
     /// The height that `lookup` finds.

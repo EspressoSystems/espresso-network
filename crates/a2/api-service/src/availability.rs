@@ -37,7 +37,7 @@ type Stream<T> = BoxStream<'static, Result<T, Status>>;
 
 impl ApiService {
     /// The values `read` gives for each height of `ranges`, which together cover at most `limit`
-    /// heights.
+    /// heights, with their records read ahead.
     async fn read_ranges<T, F, Fut>(
         &self,
         ranges: impl IntoIterator<Item = Range<u64>>,
@@ -59,8 +59,12 @@ impl ApiService {
                 Status::invalid_argument(format!("at most {limit} heights at a time"))
             })?;
         let mut values = Vec::with_capacity(total as usize);
-        for height in ranges.into_iter().flatten() {
-            values.push(read(self.reader.clone(), height).await?);
+        let mut reader = self.reader.clone();
+        for range in ranges {
+            for height in range.clone() {
+                reader = reader.read_ahead(height..range.end).await;
+                values.push(read(reader.clone(), height).await?);
+            }
         }
         Ok(values)
     }

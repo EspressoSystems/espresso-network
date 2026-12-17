@@ -5,6 +5,8 @@ use espresso_types::NamespaceId;
 use hotshot_types::data::BlockNumber;
 use store_api::{HeightTotals, Part, Totals, TransactionLocation, TransactionPlace};
 
+use super::backend::Read;
+
 /// How many heights one transaction of an advance walks at most.
 pub(crate) const ADVANCE_STEPS: i64 = 10_000;
 
@@ -31,6 +33,39 @@ pub(crate) fn id(part: Part) -> i16 {
         Part::PayloadStored => 6,
         Part::State => 7,
     }
+}
+
+/// A row of a range read: a height, its item, and one of its parts if it has any of those asked
+/// for.
+pub(crate) type ReadRow = (i64, Vec<u8>, Option<i16>, Option<Vec<u8>>);
+
+/// The reads of `rows`, which come in height order, of the parts `asked`.
+pub(crate) fn reads_of(rows: Vec<ReadRow>, asked: &[Part]) -> anyhow::Result<Vec<Read>> {
+    let mut reads: Vec<Read> = Vec::new();
+    for (height, item, part, data) in rows {
+        let height = block(height)?;
+        if reads.last().is_none_or(|read| read.height != height) {
+            reads.push(Read {
+                height,
+                item: item.into(),
+                parts: Vec::new(),
+            });
+        }
+        let Some(stored) = part else {
+            continue;
+        };
+        let part = asked
+            .iter()
+            .copied()
+            .find(|part| id(*part) == stored)
+            .context("a part that was not asked for")?;
+        let read = reads.last_mut().expect("pushed above");
+        read.parts.push((part, data.unwrap_or_default().into()));
+    }
+    for read in &mut reads {
+        read.parts.sort_by_key(|(part, _)| *part);
+    }
+    Ok(reads)
 }
 
 /// `n` as a 64-bit integer, for a value to store.

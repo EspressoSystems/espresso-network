@@ -57,10 +57,22 @@ pub(crate) trait Backend: Send + Sync + 'static {
         &self,
         height: BlockNumber,
         parts: &[Part],
-    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>>;
+    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>> {
+        let next = BlockNumber::new(height.saturating_add(1));
+        let mut read = self.read_range(height..next, parts, Limit::ONE).await?;
+        Ok(read.pop().map(|read| (read.item, read.parts)))
+    }
 
-    /// The encoded items of the heights in `heights` that have one, in height order.
-    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>>;
+    /// What [`Backend::read`] reads of each height in `heights` that has an item, in height order,
+    /// read together.
+    ///
+    /// The answer holds the first such height, and ends as `limit` says.
+    async fn read_range(
+        &self,
+        heights: Range<BlockNumber>,
+        parts: &[Part],
+        limit: Limit,
+    ) -> anyhow::Result<Vec<Read>>;
 
     /// The height that `lookup` finds.
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>>;
@@ -114,6 +126,43 @@ pub(crate) trait Backend: Send + Sync + 'static {
         heights: RangeInclusive<BlockNumber>,
         namespace: Option<NamespaceId>,
     ) -> anyhow::Result<RangeTotals>;
+}
+
+/// The item of a height and the parts asked for, as [`Backend::read_range`] reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Read {
+    pub(crate) height: BlockNumber,
+    pub(crate) item: Bytes,
+    pub(crate) parts: Vec<(Part, Bytes)>,
+}
+
+impl Read {
+    /// The bytes of the item and parts.
+    pub(crate) fn len(&self) -> u64 {
+        let parts = self.parts.iter().map(|(_, bytes)| bytes.len());
+        (self.item.len() + parts.sum::<usize>()) as u64
+    }
+}
+
+/// Where a [`Backend::read_range`] answer ends: after `heights` items, or with the item that
+/// brings the bytes of the items and parts to `bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limit {
+    pub(crate) heights: u64,
+    pub(crate) bytes: u64,
+}
+
+impl Limit {
+    /// One item, however large.
+    pub(crate) const ONE: Self = Self {
+        heights: 1,
+        bytes: 0,
+    };
+
+    /// Whether an answer of `heights` items of `bytes` in all ends there.
+    pub(crate) fn reached(&self, heights: u64, bytes: u64) -> bool {
+        heights >= self.heights || bytes >= self.bytes
+    }
 }
 
 /// An item as a backend stores it, by its height.

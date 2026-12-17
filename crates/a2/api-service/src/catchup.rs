@@ -29,7 +29,7 @@ use hotshot_types::{
     utils::root_block_in_epoch,
 };
 use jf_merkle_tree_compat::MerkleTreeScheme;
-use store_api::{ITEMS_LIMIT, Lookup, RewardBalances, StateRow, Store};
+use store_api::{Lookup, RANGE_LIMIT, RewardBalances, StateRow, Store};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -156,12 +156,15 @@ impl Catchup {
             // large leaves stays close to what can still be sent.
             let fits = u64::try_from(room / leaf_size.max(1)).unwrap_or(u64::MAX);
             let end = next
-                .saturating_add(ITEMS_LIMIT.min(fits.saturating_add(1)))
+                .saturating_add(RANGE_LIMIT.min(fits.saturating_add(1)))
                 .min(*decided);
             let items = self
                 .store
                 .items(BlockNumber::new(next)..BlockNumber::new(end))
                 .await?;
+            if items.is_empty() {
+                break;
+            }
             for item in items {
                 if *item.height() != next {
                     break 'read;
@@ -173,9 +176,6 @@ impl Catchup {
                 room = left;
                 leaves.push(item.proposal);
                 next += 1;
-            }
-            if next < end {
-                break;
             }
         }
         leaves.push(last);

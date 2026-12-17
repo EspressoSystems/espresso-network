@@ -21,8 +21,9 @@ service Store {
   // The item of a height, whose proposal has no payload.
   rpc GetItem(GetItemRequest) returns (GetItemResponse);
 
-  // The items of a range of heights, in height order, leaving out heights without one. At most
-  // the first 32 heights of the range are read.
+  // The items of a range of heights, in height order, leaving out heights without one. The
+  // answer holds the first item of the range and ends after 500 items or with the item that
+  // brings their bytes to 8 MiB.
   rpc GetItems(GetItemsRequest) returns (GetItemsResponse);
 
   // The VID common data of a height.
@@ -40,6 +41,10 @@ service Store {
   // The item and parts of a height in the store's own encoding, for passing on unchanged:
   // a format byte, then bincode.
   rpc GetRecord(GetRecordRequest) returns (GetRecordResponse);
+
+  // The records of a range of heights, in height order, leaving out heights without an item. The
+  // answer ends as one of `GetItems` does, counting the bytes of the parts too.
+  rpc GetRecords(GetRecordsRequest) returns (GetRecordsResponse);
 
   // The height a commitment or a time finds.
   rpc GetHeight(GetHeightRequest) returns (GetHeightResponse);
@@ -266,6 +271,25 @@ message GetRecordResponse {
   // The parts the height has, in `Part` order, without `PART_INDEX`, `PART_PAYLOAD_STORED` and
   // `PART_STATE`.
   repeated PartValue parts = 2;
+}
+
+message GetRecordsRequest {
+  // The first height of the range.
+  uint64 start = 1;
+
+  // The height after the range.
+  uint64 end = 2;
+}
+
+message GetRecordsResponse {
+  repeated Record records = 1;
+}
+
+// The item and parts of a height, as `GetRecordResponse` holds them.
+message Record {
+  uint64 height = 1;
+  bytes item = 2;
+  repeated PartValue parts = 3;
 }
 
 // A part of a height in the store's own encoding; empty for `PART_CERTS_KNOWN`.

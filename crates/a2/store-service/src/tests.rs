@@ -27,8 +27,8 @@ use hotshot_types::{
 use membership::{Checkpoint, CheckpointMoved, EpochMembership, MembershipStore};
 use object_store::memory::InMemory;
 use store_api::{
-    BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
-    PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RemoteStore, RewardWrite, StateRow,
+    BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
+    PayloadInfo, PayloadSource, PayloadStatus, RANGE_LIMIT, RemoteStore, RewardWrite, StateRow,
     Store, StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
@@ -173,35 +173,43 @@ async fn a_block_reads_back_as_written() {
     }
 }
 
-/// The client reads the items of a range as the store does: those it has, in height order, of at
-/// most `ITEMS_LIMIT` heights from the start of the range.
+/// The client reads the items and records of a range as the store does: those it has, in height
+/// order, ending after `RANGE_LIMIT` of them.
 #[tokio::test]
-async fn items_of_a_range_read_back_through_the_client() {
+async fn ranges_read_back_through_the_client() {
     let (local, remote, _) = serve(memory_store(None)).await;
-    for height in (0..ITEMS_LIMIT + 5).filter(|height| *height != 3) {
-        let mut item = genesis().await;
+    let genesis = genesis().await;
+    for height in (0..RANGE_LIMIT + 5).filter(|height| *height != 3) {
+        let mut item = genesis.clone();
         *item.proposal.block_header_mut().height_mut() = height;
-        remote.save_block(&item, &Parts::default()).await.unwrap();
+        let parts = Parts {
+            certs_known: height % 2 == 0,
+            ..Parts::default()
+        };
+        remote.save_block(&item, &parts).await.unwrap();
     }
     for store in [&local as &dyn Store, &remote] {
         let heights = |start: u64, end: u64| async move {
-            let items = store
-                .items(BlockNumber::new(start)..BlockNumber::new(end))
-                .await
-                .unwrap();
-            items
-                .iter()
-                .map(|item| item.proposal.height())
-                .collect::<Vec<_>>()
+            let heights = BlockNumber::new(start)..BlockNumber::new(end);
+            let items = store.items(heights.clone()).await.unwrap();
+            let records = store.records(heights).await.unwrap();
+            for record in &records {
+                let read = store.record(record.height).await.unwrap();
+                assert_eq!(Some(record), read.as_ref());
+            }
+            let of_records = records.iter().map(|record| *record.height);
+            let of_items = items.iter().map(|item| item.proposal.height());
+            assert!(of_items.clone().eq(of_records));
+            of_items.collect::<Vec<_>>()
         };
         assert_eq!(heights(1, 6).await, [1, 2, 4, 5]);
         assert_eq!(
             heights(0, 1000).await,
-            (0..ITEMS_LIMIT)
+            (0..=RANGE_LIMIT)
                 .filter(|height| *height != 3)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(heights(ITEMS_LIMIT + 5, 1000).await, Vec::<u64>::new());
+        assert_eq!(heights(RANGE_LIMIT + 5, 1000).await, Vec::<u64>::new());
         assert_eq!(heights(4, 2).await, Vec::<u64>::new(), "an empty range");
         assert_eq!(heights(u64::MAX - 1, u64::MAX).await, Vec::<u64>::new());
     }

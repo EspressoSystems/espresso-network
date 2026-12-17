@@ -17,7 +17,7 @@ use store_api::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use super::backend::{Backend, Row, seconds_up};
+use super::backend::{Backend, Limit, Read, Row, seconds_up};
 
 #[derive(Debug)]
 pub(crate) struct Mem {
@@ -128,29 +128,36 @@ impl Backend for Mem {
         Ok(held)
     }
 
-    async fn read(
+    async fn read_range(
         &self,
-        height: BlockNumber,
+        heights: Range<BlockNumber>,
         parts: &[Part],
-    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>> {
+        limit: Limit,
+    ) -> anyhow::Result<Vec<Read>> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(self.read_state(|state| {
-            let item = state.rows.get(&height)?.item.clone();
-            let found = Part::ALL
-                .into_iter()
-                .filter(|part| parts.contains(part))
-                .filter_map(|part| Some((part, state.parts.get(&(height, part))?.clone())))
-                .collect();
-            Some((item, found))
-        }))
-    }
-
-    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
-        Ok(self.read_state(|state| {
-            state
-                .rows
-                .range(heights)
-                .map(|(_, row)| row.item.clone())
-                .collect()
+            let mut reads = Vec::new();
+            let mut bytes = 0;
+            for (&height, row) in state.rows.range(heights) {
+                let found = Part::ALL
+                    .into_iter()
+                    .filter(|part| parts.contains(part))
+                    .filter_map(|part| Some((part, state.parts.get(&(height, part))?.clone())))
+                    .collect();
+                let read = Read {
+                    height,
+                    item: row.item.clone(),
+                    parts: found,
+                };
+                bytes += read.len();
+                reads.push(read);
+                if limit.reached(reads.len() as u64, bytes) {
+                    break;
+                }
+            }
+            reads
         }))
     }
 

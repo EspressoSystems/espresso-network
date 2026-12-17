@@ -158,21 +158,20 @@ impl Store for RemoteStore {
         let Some(item) = response.item else {
             return Ok(None);
         };
-        let parts = response
-            .parts
+        Ok(Some(record_from(height, item, response.parts)?))
+    }
+
+    async fn records(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Record>> {
+        let request = proto::GetRecordsRequest {
+            start: *heights.start,
+            end: *heights.end,
+        };
+        let response = self.client().get_records(request).await?.into_inner();
+        response
+            .records
             .into_iter()
-            .map(|part| {
-                Ok((
-                    part_from(part.part).context("decoding a record")?,
-                    part.value,
-                ))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Some(Record {
-            height,
-            item,
-            parts,
-        }))
+            .map(|record| record_from(BlockNumber::new(record.height), record.item, record.parts))
+            .collect()
     }
 
     async fn height_of(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
@@ -625,6 +624,28 @@ impl Store for RemoteStore {
         };
         Ok(self.client().lease(request).await?.into_inner().held)
     }
+}
+
+/// The record of `height` from its item and parts as the service sends them.
+fn record_from(
+    height: BlockNumber,
+    item: Bytes,
+    parts: Vec<proto::PartValue>,
+) -> anyhow::Result<Record> {
+    let parts = parts
+        .into_iter()
+        .map(|part| {
+            Ok((
+                part_from(part.part).context("decoding a record")?,
+                part.value,
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Record {
+        height,
+        item,
+        parts,
+    })
 }
 
 /// The store's changes, read from the service's notifications as they come.

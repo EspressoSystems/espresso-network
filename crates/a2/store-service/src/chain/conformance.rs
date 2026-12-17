@@ -18,7 +18,13 @@ use store_api::{
 };
 use versions::NEW_PROTOCOL_VERSION;
 
-use super::backend::{Backend, Row};
+use super::backend::{Backend, Limit, Read, Row};
+
+/// A limit no check reaches.
+const UNLIMITED: Limit = Limit {
+    heights: u64::MAX,
+    bytes: u64::MAX,
+};
 
 /// Runs every check on a new empty backend from `fresh()`.
 ///
@@ -34,7 +40,8 @@ where
     parts_wait_for_their_item(&fresh().await).await;
     an_empty_part_is_present(&fresh().await).await;
     a_key_finds_its_height(&fresh().await).await;
-    items_of_a_range_come_in_height_order(&fresh().await).await;
+    a_range_reads_its_items_in_height_order(&fresh().await).await;
+    a_range_read_ends_at_its_limit(&fresh().await).await;
     a_certificate_finds_the_earliest_decided_height(&fresh().await).await;
     missing_heights_come_as_ranges(&fresh().await).await;
     writing_again_fills_only_what_is_missing(&fresh().await).await;
@@ -190,28 +197,88 @@ async fn a_key_finds_its_height(backend: &dyn Backend) {
     assert_eq!(find(Lookup::Before(at(100.0))).await.unwrap(), Some(h(5)));
 }
 
-/// The items of a range come in height order, without the heights that have none or are before
-/// the floor.
-async fn items_of_a_range_come_in_height_order(backend: &dyn Backend) {
+/// A range reads the items of its heights in height order, with the parts asked for, without the
+/// heights that have none or are before the floor.
+async fn a_range_reads_its_items_in_height_order(backend: &dyn Backend) {
     for height in [5, 2, 8, 3] {
-        put(backend, height, 0, &[]).await;
+        put(backend, height, 0, &[(VidCommon, "v"), (Cert2, "c")]).await;
     }
-    let items = |start, end| async move { backend.items(h(start)..h(end)).await.unwrap() };
-    let rows = |heights: &[u64]| {
-        heights
-            .iter()
-            .map(|&height| row(height, 0).item)
-            .collect::<Vec<_>>()
+    let heights = |start, end| async move {
+        let reads = backend.read_range(h(start)..h(end), &[], UNLIMITED);
+        let reads = reads.await.unwrap();
+        for read in &reads {
+            assert_eq!(read.item, row(*read.height, 0).item);
+            assert_eq!(read.parts, vec![]);
+        }
+        reads.iter().map(|read| *read.height).collect::<Vec<_>>()
     };
-    assert_eq!(items(0, 10).await, rows(&[2, 3, 5, 8]));
+    assert_eq!(heights(0, 10).await, [2, 3, 5, 8]);
+    assert_eq!(heights(3, 8).await, [3, 5], "the end is not in the range");
+    assert_eq!(heights(9, 20).await, [0u64; 0]);
+    assert_eq!(heights(8, 3).await, [0u64; 0], "an empty range");
+
+    let reads = backend.read_range(h(3)..h(4), &[Cert2, StateCert], UNLIMITED);
     assert_eq!(
-        items(3, 8).await,
-        rows(&[3, 5]),
-        "the end is not in the range"
+        reads.await.unwrap(),
+        [Read {
+            height: h(3),
+            item: row(3, 0).item,
+            parts: vec![(Cert2, bytes("c"))],
+        }]
     );
-    assert_eq!(items(9, 20).await, rows(&[]));
+
     backend.prune_below(h(3)).await.unwrap();
-    assert_eq!(items(0, 10).await, rows(&[3, 5, 8]));
+    assert_eq!(heights(0, 10).await, [3, 5, 8]);
+}
+
+/// A range read ends after as many items as its limit allows, or with the item that brings the
+/// bytes to its limit, and always holds the first item. An index counts no bytes, since it reads
+/// as an empty part.
+async fn a_range_read_ends_at_its_limit(backend: &dyn Backend) {
+    for height in 0..5 {
+        put(backend, height, 0, &[(Cert2, "certificate")]).await;
+    }
+    let heights = |parts: &'static [Part], heights, bytes| async move {
+        let limit = Limit { heights, bytes };
+        let reads = backend.read_range(h(0)..h(5), parts, limit);
+        let reads = reads.await.unwrap();
+        reads.iter().map(|read| *read.height).collect::<Vec<_>>()
+    };
+    let item = row(0, 0).item.len() as u64;
+    let with_cert = item + "certificate".len() as u64;
+    assert_eq!(heights(&[], 2, u64::MAX).await, [0, 1]);
+    assert_eq!(heights(&[], 10, 2 * item).await, [0, 1]);
+    assert_eq!(heights(&[], 10, 2 * item + 1).await, [0, 1, 2]);
+    assert_eq!(heights(&[Cert2], 10, 2 * with_cert).await, [0, 1]);
+    assert_eq!(heights(&[Cert2], 10, with_cert + 1).await, [0, 1]);
+    assert_eq!(
+        heights(&[], 10, with_cert + 1).await,
+        [0, 1, 2],
+        "only the parts asked for count"
+    );
+    assert_eq!(
+        heights(&[Cert2], 10, 1).await,
+        [0],
+        "the first comes whatever its size"
+    );
+    assert_eq!(heights(&[Cert2], 10, 0).await, [0]);
+
+    let large = index(&[1; 100], &[(7, 100, 100)]);
+    backend
+        .put(h(5), Some(row(5, 0)), vec![large])
+        .await
+        .unwrap();
+    put(backend, 6, 0, &[]).await;
+    let limit = Limit {
+        heights: 10,
+        bytes: item + 1,
+    };
+    let reads = backend
+        .read_range(h(5)..h(7), &[Index], limit)
+        .await
+        .unwrap();
+    assert_eq!(reads.len(), 2, "the index counts no bytes");
+    assert_eq!(reads[0].parts, vec![(Index, Bytes::new())]);
 }
 
 /// A `Certificate2` lookup finds the earliest height from its start on with the certificate and

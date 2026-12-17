@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use espresso_types::Leaf2;
 use hotshot_types::data::BlockNumber;
-use store_api::{ITEMS_LIMIT, Parts, Store};
+use store_api::{Parts, RANGE_LIMIT, Store};
 use store_service::LocalStore;
 
 use super::{Catchup, LEAF_CHAIN_BYTES, encoded_size};
@@ -39,14 +39,14 @@ async fn a_chain_that_does_not_fit_is_cut() {
 /// fitting, also within a later read.
 #[tokio::test]
 async fn a_chain_longer_than_one_read_is_read_in_parts() {
-    let last = 3 + 2 * ITEMS_LIMIT + 1;
+    let last = 3 + 2 * RANGE_LIMIT + 1;
     let store = chain(3..=last, &[last]).await;
     let whole: Vec<u64> = (3..=last).collect();
     assert_eq!(heights(&store, 3, LEAF_CHAIN_BYTES).await, whole);
 
     let stored = store.item(BlockNumber::new(3)).await.unwrap().unwrap();
     let leaf = encoded_size(&stored.proposal).unwrap();
-    let between = ITEMS_LIMIT + 2;
+    let between = RANGE_LIMIT + 2;
     let cut: Vec<u64> = (3..=3 + between).chain([last]).collect();
     let max_bytes = (usize::try_from(between).unwrap() + 2) * leaf;
     assert_eq!(heights(&store, 3, max_bytes).await, cut);

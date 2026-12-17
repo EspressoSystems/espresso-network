@@ -1,11 +1,16 @@
 //! Reads from the store, which wait as a request may for what the store lacks yet.
 //!
 //! A [`Follower`] keeps the store's bounds as of its latest change, so a reader knows the newest
-//! height without asking, and a stream learns when a height arrives. Every read of a height goes
-//! to the store.
+//! height without asking, and a stream learns when a height arrives. A read of a height goes to
+//! the store, unless the reader read its record ahead, as a range request and a stream do, with
+//! the records of many heights in one request.
 
 use std::{
-    collections::VecDeque, convert::Infallible, future::Future, ops::Range, sync::Arc,
+    collections::{BTreeMap, VecDeque},
+    convert::Infallible,
+    future::Future,
+    ops::Range,
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,8 +27,8 @@ use hotshot_types::{
     vid::avidm_gf2::{AvidmGf2Common, AvidmGf2Scheme},
 };
 use store_api::{
-    Bounds, Item, Lookup, Parts, PayloadInfo, Store, TRANSACTION_PLACES_LIMIT, TransactionLocation,
-    TransactionPlace,
+    Bounds, Item, Lookup, Parts, PayloadInfo, Record, Store, TRANSACTION_PLACES_LIMIT,
+    TransactionLocation, TransactionPlace,
 };
 use tokio::{
     sync::watch,
@@ -56,6 +61,7 @@ pub(crate) fn follow(store: Arc<dyn Store>) -> (Follower, Reader) {
         store: store.clone(),
         bounds: receiver,
         http: crate::payload::client(),
+        ahead: Arc::default(),
     };
     (Follower { store, bounds }, reader)
 }
@@ -97,6 +103,9 @@ pub(crate) struct Reader {
 
     /// For payloads the store answers with where they are.
     http: reqwest::Client,
+
+    /// The records read ahead, by height.
+    ahead: Arc<BTreeMap<u64, Record>>,
 }
 
 /// How long a read waits for what the store lacks.
@@ -127,6 +136,42 @@ impl Reader {
     /// The newest stored height.
     pub(crate) async fn newest(&self) -> Result<Option<u64>, Status> {
         Ok(self.bounds().await?.newest.map(|height| height.u64()))
+    }
+
+    /// This reader with the records of `heights` read ahead, as far as one answer of the store
+    /// reaches.
+    ///
+    /// It stays as it is if the first height is among or between those it read ahead: a height
+    /// between them is one the store lacked. A single height is not read ahead,
+    /// since a read of it asks the store anyway. A read of a height not read ahead, or whose record
+    /// lacks what the read needs, asks the store and waits as it would; so does every read if
+    /// reading ahead fails.
+    pub(crate) async fn read_ahead(&self, heights: Range<u64>) -> Reader {
+        let first = self.ahead.first_key_value().map(|(&height, _)| height);
+        let last = self.ahead.last_key_value().map(|(&height, _)| height);
+        if first
+            .zip(last)
+            .is_some_and(|(first, last)| (first..=last).contains(&heights.start))
+        {
+            return self.clone();
+        }
+        let records = match heights.end.saturating_sub(heights.start) > 1 {
+            true => {
+                let range = BlockNumber::new(heights.start)..BlockNumber::new(heights.end);
+                self.store.records(range).await.unwrap_or_else(|err| {
+                    tracing::debug!("reading the records of {heights:?} ahead: {err:#}");
+                    Vec::new()
+                })
+            },
+            false => Vec::new(),
+        };
+        let ahead = records
+            .into_iter()
+            .map(|record| (record.height.u64(), record));
+        Reader {
+            ahead: Arc::new(ahead.collect()),
+            ..self.clone()
+        }
     }
 
     /// The height of the block `key` names. A height is taken as given; a commitment the store
@@ -489,6 +534,8 @@ impl Reader {
 
     /// The values `read` gives for the heights from `from` on, in order, each once the store has
     /// it. The stream ends after the first error, so a subscriber cannot miss a height unawares.
+    ///
+    /// Behind the newest height, it reads the records ahead, one answer of the store at a time.
     pub(crate) fn stream<T, F, Fut>(
         &self,
         from: u64,
@@ -499,14 +546,20 @@ impl Reader {
         F: Fn(Reader, u64) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Status>> + Send + 'static,
     {
-        let reader = self.clone();
         let read = Arc::new(read);
-        stream::unfold(Some(from), move |height| {
-            let (reader, read) = (reader.clone(), read.clone());
+        stream::unfold(Some((self.clone(), from)), move |state| {
+            let read = read.clone();
             async move {
-                let height = height?;
-                let value = read(reader, height).await;
-                let next = value.is_ok().then_some(height + 1);
+                let (reader, height) = state?;
+                let reader = match reader.newest().await {
+                    Ok(newest) => {
+                        let end = newest.map_or(height, |newest| height.max(newest + 1));
+                        reader.read_ahead(height..end).await
+                    },
+                    Err(status) => return Some((Err(status), None)),
+                };
+                let value = read(reader.clone(), height).await;
+                let next = value.is_ok().then_some((reader, height + 1));
                 Some((value, next))
             }
         })
@@ -575,8 +628,9 @@ impl Reader {
 
     /// The item and parts of `height` once the parts are as `complete` requires.
     ///
-    /// A height the store lacks is not found if `deadline` is given, and waited for otherwise. A
-    /// stored height whose parts are not complete is waited for until `deadline`.
+    /// A record read ahead serves if its parts are complete. A height the store lacks is not found
+    /// if `deadline` is given, and waited for otherwise. A stored height whose parts are not
+    /// complete is waited for until `deadline`.
     async fn stored(
         &self,
         height: u64,
@@ -590,6 +644,12 @@ impl Reader {
             let bounds = self.bounds().await?;
             if height < bounds.floor.u64() {
                 return Err(Status::not_found(format!("height {height} is pruned")));
+            }
+            if let Some(record) = self.ahead.get(&height) {
+                let parts = record.parts().map_err(to_status)?;
+                if complete(&parts) {
+                    return Ok((record.item().map_err(to_status)?, parts));
+                }
             }
             // A waiting read skips a height past the newest the follower has seen: the follower
             // reads the bounds after each commit, so the next change says when it may be stored.
@@ -774,4 +834,40 @@ fn ns_position(header: &Header, namespace: NamespaceId) -> Option<usize> {
 fn pos_in_namespace(location: &TransactionLocation) -> Result<u32, Status> {
     u32::try_from(location.index_in_namespace)
         .map_err(|_| Status::internal("too many transactions in a namespace"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use store_api::{Parts, Store};
+
+    use super::*;
+    use crate::tests::{item_at, memory_store};
+
+    /// Reading ahead reads one answer of the store, and keeps it for a height among or between
+    /// those it holds; a single height is not read ahead.
+    #[tokio::test]
+    async fn reading_ahead_keeps_one_answer() {
+        let store = memory_store();
+        for height in [0, 1, 2, 4] {
+            let item = item_at(height).await;
+            store.save_block(&item, &Parts::default()).await.unwrap();
+        }
+        let (_, reader) = follow(Arc::new(store));
+        let held = |reader: &Reader| reader.ahead.keys().copied().collect::<Vec<_>>();
+        let reader = reader.read_ahead(0..5).await;
+        assert_eq!(held(&reader), [0, 1, 2, 4]);
+        let kept = reader.read_ahead(3..5).await;
+        assert!(
+            Arc::ptr_eq(&kept.ahead, &reader.ahead),
+            "a gap is not read again"
+        );
+        assert_eq!(held(&reader.read_ahead(2..3).await), [0, 1, 2, 4]);
+        assert_eq!(held(&reader.read_ahead(5..6).await), [0u64; 0]);
+        assert_eq!(held(&reader.read_ahead(1..5).await), [0, 1, 2, 4]);
+        assert_eq!(held(&reader.read_ahead(5..9).await), [0u64; 0]);
+        let fresh = reader.read_ahead(9..9).await;
+        assert_eq!(held(&fresh.read_ahead(1..4).await), [1, 2]);
+    }
 }

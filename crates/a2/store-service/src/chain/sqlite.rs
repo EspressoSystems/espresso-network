@@ -26,10 +26,10 @@ use store_api::{
 use tokio::sync::watch;
 
 use super::{
-    backend::{Backend, Row, seconds_up},
+    backend::{Backend, Limit, Read, Row, seconds_up},
     sql::{
-        ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, block, clamped,
-        height_totals_of, id, int, location_columns, place_of, uint,
+        ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, ReadRow, block, clamped,
+        height_totals_of, id, int, location_columns, place_of, reads_of, uint,
     },
 };
 
@@ -274,60 +274,49 @@ impl Backend for Sqlite {
         Ok(held.is_some())
     }
 
-    async fn read(
+    async fn read_range(
         &self,
-        height: BlockNumber,
+        heights: Range<BlockNumber>,
         parts: &[Part],
-    ) -> anyhow::Result<Option<(Bytes, Vec<(Part, Bytes)>)>> {
-        let Ok(height) = i64::try_from(*height) else {
-            return Ok(None);
-        };
+        limit: Limit,
+    ) -> anyhow::Result<Vec<Read>> {
         // The ids are this crate's own numbers, so they go into the statement as they are.
         let ids: Vec<String> = parts.iter().map(|part| id(*part).to_string()).collect();
+        let ids = ids.join(", ");
+        // `before` is the bytes of the items and parts before each item, so the answer ends with
+        // the item that reaches the limit, and always holds the first.
         let sql = format!(
-            "SELECT i.item, p.part, CASE WHEN p.part = $2 THEN X'' ELSE p.data END AS data
-               FROM chain_items i
-             LEFT JOIN chain_parts p ON p.height = i.height AND p.part IN ({})
-             WHERE i.height = $1 AND i.height >= (SELECT height FROM chain_floor)",
-            ids.join(", ")
+            "WITH sized AS (
+               SELECT i.height, i.item,
+                      length(i.item) + COALESCE((
+                        SELECT sum(CASE WHEN p.part = $3 THEN 0 ELSE length(p.data) END)
+                          FROM chain_parts p
+                         WHERE p.height = i.height AND p.part IN ({ids})), 0) AS size
+                 FROM chain_items i
+                WHERE i.height >= max($1, (SELECT height FROM chain_floor)) AND i.height < $2
+                ORDER BY i.height
+                LIMIT $4
+             ), chosen AS (
+               SELECT height, item FROM (
+                 SELECT height, item, sum(size) OVER (ORDER BY height) - size AS before FROM sized
+               ) s
+                WHERE before < max($5, 1)
+             )
+             SELECT c.height, c.item, p.part,
+                    CASE WHEN p.part = $3 THEN X'' ELSE p.data END AS data
+               FROM chosen c
+             LEFT JOIN chain_parts p ON p.height = c.height AND p.part IN ({ids})
+             ORDER BY c.height"
         );
-        let rows = sqlx::query(&sql)
-            .bind(height)
+        let rows: Vec<ReadRow> = sqlx::query_as(&sql)
+            .bind(clamped(*heights.start))
+            .bind(clamped(*heights.end))
             .bind(id(Part::Index))
+            .bind(clamped(limit.heights))
+            .bind(clamped(limit.bytes))
             .fetch_all(&self.pool)
             .await?;
-        let Some(first) = rows.first() else {
-            return Ok(None);
-        };
-        let item: Vec<u8> = first.try_get("item")?;
-        let mut found = Vec::new();
-        for row in &rows {
-            let Some(stored) = row.try_get::<Option<i16>, _>("part")? else {
-                continue;
-            };
-            let part = parts
-                .iter()
-                .copied()
-                .find(|part| id(*part) == stored)
-                .ok_or_else(|| anyhow::anyhow!("a part that was not asked for"))?;
-            let data: Vec<u8> = row.try_get("data")?;
-            found.push((part, data.into()));
-        }
-        found.sort_by_key(|(part, _)| *part);
-        Ok(Some((item.into(), found)))
-    }
-
-    async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Bytes>> {
-        let items: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT item FROM chain_items
-              WHERE height >= max($1, (SELECT height FROM chain_floor)) AND height < $2
-              ORDER BY height",
-        )
-        .bind(clamped(*heights.start))
-        .bind(clamped(*heights.end))
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(items.into_iter().map(Bytes::from).collect())
+        reads_of(rows, parts)
     }
 
     async fn find(&self, lookup: &Lookup) -> anyhow::Result<Option<BlockNumber>> {
