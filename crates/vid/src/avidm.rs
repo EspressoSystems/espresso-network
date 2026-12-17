@@ -388,8 +388,10 @@ impl AvidMScheme {
                 if p.len() != num_polys {
                     return Err(VidError::InvalidShare);
                 }
+                // Shares are verified against the commitment, so a repeated index holds the same
+                // evaluations and adds nothing.
                 if raw_shares.contains_key(&i) {
-                    return Err(VidError::InvalidShare);
+                    continue;
                 }
                 raw_shares.insert(i, p);
                 if raw_shares.len() >= recovery_threshold {
