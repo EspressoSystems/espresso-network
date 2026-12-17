@@ -2,7 +2,7 @@
     genesis: <a class="struct" href="../genesis/struct.Genesis.html" title="struct espresso_node::genesis::Genesis">Genesis</a>,
     params: <a class="struct" href="struct.FollowerParams.html" title="struct espresso_node::follower::FollowerParams">FollowerParams</a>,
     metrics: <a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/boxed/struct.Box.html" title="struct alloc::boxed::Box">Box</a>&lt;dyn <a class="trait" href="../../hotshot_metrics/trait.Metrics.html" title="trait hotshot_metrics::Metrics">Metrics</a>&gt;,
-    light_client_metrics: <a class="struct" href="../../light_client/metrics/struct.LightClientMetrics.html" title="struct light_client::metrics::LightClientMetrics">LightClientMetrics</a>,
+    light_client_metrics: LightClientMetrics,
     persistence: P,
     l1_params: <a class="struct" href="../struct.L1Params.html" title="struct espresso_node::L1Params">L1Params</a>,
     sink: impl <a class="trait" href="../api/trait.DecideSink.html" title="trait espresso_node::api::DecideSink">DecideSink</a> + 'static,
