@@ -486,6 +486,13 @@ def test_submits_at_the_offered_rate(load):
     assert run.meta["cap_waits"] == 0
 
 
+def test_every_scanned_block_has_its_fetch_recorded(tmp_path: Path, load):
+    run = load(1.0, include=True, cap_txs=100, tx_timeout_s=5)
+    fetched = [f["height"] for f in netbench.read_jsonl(tmp_path / "fetches.jsonl")]
+    scanned = [h["height"] for h in run.heights if h["scanned"] is not None]
+    assert fetched and sorted(fetched) == scanned
+
+
 def test_round_robin_over_submit_nodes(load):
     run = load(0.5, include=True, nodes=3, submit_nodes=2, tx_timeout_s=5)
     assert [tx["node"] for tx in run.txs[:4]] == [0, 1, 0, 1]
@@ -752,6 +759,7 @@ def write_load_files(out: Path, state: netbench.LoadState) -> dict[str, str]:
         netbench.Heights(7),
         [],
         [],
+        [],
         b"\x01",
         {"drain_s": None, "refine_skipped": False, "stop_reason": "ramp exhausted"},
     )
@@ -762,6 +770,7 @@ def test_cut_short_load_keeps_raw_files_without_steps(tmp_path: Path):
     files = write_load_files(tmp_path, netbench.LoadState())
     assert sorted(files) == [
         "consensus.jsonl",
+        "fetches.jsonl",
         "heights.jsonl",
         "load-meta.json",
         "load.jsonl",
@@ -1554,6 +1563,25 @@ def test_stale_connection_is_retried_on_a_fresh_one(monkeypatch: pytest.MonkeyPa
     assert pool.request("GET", "http://x/y") == (200, b"42")
     stale, fresh = connections.made
     assert (stale.closed, stale.requests, fresh.requests) == (True, 2, 1)
+
+
+def test_requests_record_their_hops(monkeypatch: pytest.MonkeyPatch):
+    connections = fakes.FakeConnections(
+        b"42", netbench.http.client.RemoteDisconnected("closed"), sent=False
+    )
+    monkeypatch.setattr(netbench.http.client, "HTTPConnection", connections)
+    pool = netbench.HttpPool(fakes.FakeClock())
+    hops: list[netbench.Hop] = []
+    for _ in range(3):
+        assert pool.request("GET", "http://x/y?z", hops=hops) == (200, b"42")
+    pool.request("GET", "http://x/y")
+    # The second request goes to a fresh connection once the stale one fails.
+    assert [h["reused"] for h in hops] == [False, False, True]
+    assert {(h["host"], h["path"], h["status"], h["bytes"]) for h in hops} == {
+        ("x", "/y", 200, 2)
+    }
+    for h in hops:
+        assert h["t_start"] <= h["t_connected"] <= h["t_head"] <= h["t_end"]
 
 
 def test_a_reused_connection_that_times_out_after_sending_is_not_retried(

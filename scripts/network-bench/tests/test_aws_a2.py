@@ -4,6 +4,7 @@ import json
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import netbench
 import pytest
@@ -216,10 +217,30 @@ class Pool:
         self.requests: list[tuple[str, str, bytes | None]] = []
 
     def request(
-        self, method: str, url: str, body: bytes | None = None, timeout: float = 10.0
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        hops: list[netbench.Hop] | None = None,
     ) -> tuple[int, bytes]:
         self.requests.append((method, url, body))
-        return self.replies[url]
+        status, data = self.replies[url]
+        if hops is not None:
+            hops.append(
+                {
+                    "host": "n",
+                    "path": urlsplit(url).path,
+                    "status": status,
+                    "bytes": len(data),
+                    "reused": True,
+                    "t_start": 0.0,
+                    "t_connected": 0.0,
+                    "t_head": 0.0,
+                    "t_end": 0.0,
+                }
+            )
+        return status, data
 
     def close(self) -> None:
         pass
@@ -240,6 +261,26 @@ def test_netbench_reads_a2_heights_and_payloads_as_protobuf_json():
     assert netbench.block_count(pool, "http://n", "query", api) == 12
     assert netbench.block_height(pool, "http://n", api) == 12
     assert netbench.scan_block(pool, ["http://n"], b"marker", 3, api) == [7]
+
+
+def test_netbench_times_both_requests_of_an_a2_payload():
+    raw = b"marker" + (7).to_bytes(8, "big")
+    payload = json.dumps({"height": "3", "hash": "HASH~x", "size": str(len(raw))})
+    pool = Pool(
+        {
+            "http://n/v2/availability/payload?height=3": (200, payload.encode()),
+            "http://n/v2/availability/payload-data/HASH~x": (200, raw),
+        }
+    )
+    ids, fetch = netbench.scan_block_timed(
+        pool, ["http://n"], b"marker", 3, netbench.A2
+    )
+    assert ids == [7]
+    assert fetch["height"] == 3
+    assert [(h["path"], h["bytes"]) for h in fetch["hops"]] == [
+        ("/v2/availability/payload", len(payload)),
+        ("/v2/availability/payload-data/HASH~x", len(raw)),
+    ]
 
 
 def test_netbench_refuses_a2_payload_bytes_of_the_wrong_size():

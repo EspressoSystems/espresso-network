@@ -109,6 +109,8 @@ CLIENT_POLL_S = 0.5
 CLIENT_RANGE = 100
 CLIENT_PROCESS_JOIN_S = 10.0
 CLIENTS_JSONL = "clients.jsonl"
+# The requests of each payload fetch, a `Fetch` per line.
+FETCHES_JSONL = "fetches.jsonl"
 CLIENTS_LOG = "clients.log"
 # Request bodies are slices of one random pool of this many txs' size.
 BODY_POOL_TXS = 256
@@ -689,6 +691,29 @@ class SystemClock:
 SYSTEM_CLOCK = SystemClock()
 
 
+class Hop(TypedDict):
+    """One HTTP request of a payload fetch, a redirect's target being one of its own. The
+    times are when it started, had its connection (a new one connected, TLS included), had
+    the response head and had the whole body."""
+
+    host: str
+    path: str
+    status: int
+    bytes: int
+    reused: bool
+    t_start: float
+    t_connected: float
+    t_head: float
+    t_end: float
+
+
+class Fetch(TypedDict):
+    """The requests that read block `height`'s payload, in order."""
+
+    height: int
+    hops: list[Hop]
+
+
 class Http(Protocol):
     """What the load path needs of an HTTP client. `clock` times its retrying readers,
     `closed` tells them to give up."""
@@ -697,7 +722,12 @@ class Http(Protocol):
     closed: threading.Event
 
     def request(
-        self, method: str, url: str, body: bytes | None = None, timeout: float = 10.0
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        hops: list[Hop] | None = None,
     ) -> tuple[int, bytes]: ...
 
     def close(self) -> None: ...
@@ -727,7 +757,8 @@ class HttpPool:
     tells a refusing node from a failing one). `closed` tells retrying readers to give up.
 
     Redirects are followed, up to `MAX_REDIRECTS`, also to HTTPS: the a2 payload route sends a
-    large payload's reader to the object store."""
+    large payload's reader to the object store. With `hops`, each request that got a response
+    is added to it."""
 
     def __init__(self, clock: Clock = SYSTEM_CLOCK) -> None:
         self.clock = clock
@@ -736,17 +767,27 @@ class HttpPool:
         self.closed = threading.Event()
 
     def request(
-        self, method: str, url: str, body: bytes | None = None, timeout: float = 10.0
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        hops: list[Hop] | None = None,
     ) -> tuple[int, bytes]:
         for _ in range(MAX_REDIRECTS + 1):
-            status, data, location = self._request(method, url, body, timeout)
+            status, data, location = self._request(method, url, body, timeout, hops)
             if status not in REDIRECTS or location is None:
                 return status, data
             url = urljoin(url, location)
         raise OSError(f"{method} {url}: more than {MAX_REDIRECTS} redirects")
 
     def _request(
-        self, method: str, url: str, body: bytes | None, timeout: float
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        timeout: float,
+        hops: list[Hop] | None,
     ) -> tuple[int, bytes, str | None]:
         parts = urlsplit(url)
         path = parts.path + (f"?{parts.query}" if parts.query else "")
@@ -768,10 +809,15 @@ class HttpPool:
             elif conn.sock is not None:
                 conn.sock.settimeout(timeout)
             sent = False
+            t_start = self.clock.time()
             try:
+                if not reused:
+                    conn.connect()
+                t_connected = self.clock.time()
                 conn.request(method, path, body=body, headers=headers)
                 sent = True
                 resp = conn.getresponse()
+                t_head = self.clock.time()
                 data = resp.read()
             except (OSError, http.client.HTTPException) as err:
                 conn.close()
@@ -787,6 +833,20 @@ class HttpPool:
                 continue
             with self._lock:
                 idle.append(conn)
+            if hops is not None:
+                hops.append(
+                    {
+                        "host": parts.netloc,
+                        "path": parts.path,
+                        "status": resp.status,
+                        "bytes": len(data),
+                        "reused": reused,
+                        "t_start": t_start,
+                        "t_connected": t_connected,
+                        "t_head": t_head,
+                        "t_end": self.clock.time(),
+                    }
+                )
             return resp.status, data, resp.getheader("Location")
         raise AssertionError("unreachable")
 
@@ -957,14 +1017,20 @@ def block_count(pool: Http, url: str, source: HeightSource, api: Api = V1) -> in
     return parse_height(api, get_ok(pool, url + path)) + extra
 
 
-def get_first(pool: Http, query_urls: Sequence[str], path: str) -> bytes | None:
+def get_first(
+    pool: Http, query_urls: Sequence[str], path: str, hops: list[Hop] | None = None
+) -> bytes | None:
     """Body of `path` from the first query node that has it. A node that fails, answers 5xx
     or 404 (still syncing) is skipped; None if none has it yet. NoAnswer if every node refused
-    the connection."""
+    the connection. With `hops`, the requests that got a response are added to it."""
     answered = False
     for query_url in query_urls:
         try:
-            status, body = pool.request("GET", query_url + path)
+            status, body = (
+                pool.request("GET", query_url + path)
+                if hops is None
+                else pool.request("GET", query_url + path, hops=hops)
+            )
         except OSError as err:
             log.debug("%s, trying the next query node", err)
             answered |= not isinstance(err, ConnectionError)
@@ -980,11 +1046,15 @@ def get_first(pool: Http, query_urls: Sequence[str], path: str) -> bytes | None:
 
 
 def block_payload(
-    pool: Http, query_urls: Sequence[str], height: int, api: Api = V1
+    pool: Http,
+    query_urls: Sequence[str],
+    height: int,
+    api: Api = V1,
+    hops: list[Hop] | None = None,
 ) -> bytes | None:
     """Raw payload bytes of block `height` from the first query node that has it; None if
-    none has it yet."""
-    body = get_first(pool, query_urls, api.payload.format(height=height))
+    none has it yet. With `hops`, the requests it made are added to it."""
+    body = get_first(pool, query_urls, api.payload.format(height=height), hops)
     if body is None:
         return None
     if not api.proto_json:
@@ -995,7 +1065,7 @@ def block_payload(
     if size == 0:
         return b""
     raw = get_first(
-        pool, query_urls, f"/v2/availability/payload-data/{payload['hash']}"
+        pool, query_urls, f"/v2/availability/payload-data/{payload['hash']}", hops
     )
     if raw is None:
         return None
@@ -1010,12 +1080,26 @@ def find_tx_ids(raw: bytes, marker: bytes) -> list[int]:
 
 
 def scan_block(
-    pool: Http, query_urls: Sequence[str], marker: bytes, height: int, api: Api = V1
+    pool: Http,
+    query_urls: Sequence[str],
+    marker: bytes,
+    height: int,
+    api: Api = V1,
+    hops: list[Hop] | None = None,
 ) -> list[int] | None:
     """Ids of our transactions in block `height`, None if no query node has it yet. Pure of
-    the load's state, so it can run in another process."""
-    raw = block_payload(pool, query_urls, height, api)
+    the load's state, so it can run in another process. With `hops`, the requests it made
+    are added to it."""
+    raw = block_payload(pool, query_urls, height, api, hops)
     return None if raw is None else find_tx_ids(raw, marker)
+
+
+def scan_block_timed(
+    pool: Http, query_urls: Sequence[str], marker: bytes, height: int, api: Api = V1
+) -> tuple[list[int] | None, Fetch]:
+    """`scan_block`, and the requests it made."""
+    fetch: Fetch = {"height": height, "hops": []}
+    return scan_block(pool, query_urls, marker, height, api, fetch["hops"]), fetch
 
 
 @functools.cache
@@ -1034,8 +1118,8 @@ def configure_scan_logging(level: int) -> None:
 
 def scan_block_remote(
     query_urls: Sequence[str], marker: bytes, height: int, api: Api = V1
-) -> list[int] | None:
-    return scan_block(scan_http(), query_urls, marker, height, api)
+) -> tuple[list[int] | None, Fetch]:
+    return scan_block_timed(scan_http(), query_urls, marker, height, api)
 
 
 # Fetches and scans one block: `Scan(height)`.
@@ -1048,10 +1132,21 @@ async def scan_in_processes(
     marker: bytes,
     height: int,
     api: Api = V1,
-) -> list[int] | None:
+) -> tuple[list[int] | None, Fetch]:
     return await asyncio.get_running_loop().run_in_executor(
         procs, scan_block_remote, query_urls, marker, height, api
     )
+
+
+async def scan_recorded(
+    scan: Callable[[int], Awaitable[tuple[list[int] | None, Fetch]]],
+    fetches: list[Fetch],
+    height: int,
+) -> list[int] | None:
+    """A `Scan` of `scan`, which keeps the requests of each fetch in `fetches`."""
+    ids, fetch = await scan(height)
+    fetches.append(fetch)
+    return ids
 
 
 @dataclass
@@ -1396,9 +1491,10 @@ async def generate_load(
     metrics the consensus counters come from, by default each validator's v1 metrics. Returns when the
     steps started and ended. Writes one line per transaction to load.jsonl, per block height
     to heights.jsonl, per consensus counter sample (the highest over the validators) to
-    consensus.jsonl, per step to steps.json, and the counters to load-meta.json. Payload scans
-    run in `scan_processes` processes, or on a thread of this one if 0. With `cfg.clients`,
-    readers in one more process write clients.jsonl."""
+    consensus.jsonl, per payload fetch to fetches.jsonl, per step to steps.json, and the
+    counters to load-meta.json. Payload scans run in `scan_processes` processes, or on a
+    thread of this one if 0. With `cfg.clients`, readers in one more process write
+    clients.jsonl."""
     state = LoadState()
     marker = hashlib.sha256(f"network-bench:{cfg.seed}".encode()).digest()[:16]
     bodies = TxBodies(cfg, marker)
@@ -1414,14 +1510,20 @@ async def generate_load(
         if scan_processes
         else None
     )
-    scan: Scan = (
+    fetches: list[Fetch] = []
+    scan: Scan = functools.partial(
+        scan_recorded,
         functools.partial(
-            tracking.call, functools.partial(scan_block, api=api), query_urls, marker
+            tracking.call,
+            functools.partial(scan_block_timed, api=api),
+            query_urls,
+            marker,
         )
         if scan_procs is None
         else functools.partial(
             scan_in_processes, scan_procs, query_urls, marker, api=api
-        )
+        ),
+        fetches,
     )
     if counter_urls is None:
         counter_urls = [url + V1_METRICS for url in validator_urls]
@@ -1525,7 +1627,7 @@ async def generate_load(
         polling.close()
         # In `finally` so a load cut short (SIGTERM of the AWS agent) keeps its raw data.
         if heights is not None:
-            write_load_files(out, state, heights, counters, steps, marker, end)
+            write_load_files(out, state, heights, counters, steps, fetches, marker, end)
     return steps[0]["t_start"], steps[-1]["t_end"]
 
 
@@ -1535,6 +1637,7 @@ def write_load_files(
     heights: "Heights",
     counters: list[dict[str, Any]],
     steps: list[dict[str, Any]],
+    fetches: list[Fetch],
     marker: bytes,
     end: StaircaseEnd,
 ) -> None:
@@ -1543,6 +1646,7 @@ def write_load_files(
     write_jsonl(out / "load.jsonl", (dataclasses.asdict(tx) for tx in sent))
     write_jsonl(out / "heights.jsonl", heights.records())
     write_jsonl(out / "consensus.jsonl", iter(counters))
+    write_jsonl(out / FETCHES_JSONL, iter(fetches))
     if steps:
         write_json(out / "steps.json", steps)
     write_json(

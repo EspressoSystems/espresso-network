@@ -402,7 +402,12 @@ class FakePool:
         self.closed = threading.Event()
 
     def request(
-        self, method: str, url: str, body: bytes | None = None, timeout: float = 10.0
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        hops: list[netbench.Hop] | None = None,
     ) -> tuple[int, bytes]:
         return self.node.request(method, url, body)
 
@@ -541,7 +546,12 @@ class FakeClusterPool:
         self.closed = threading.Event()
 
     def request(
-        self, method: str, url: str, body: bytes | None = None, timeout: float = 10.0
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        hops: list[netbench.Hop] | None = None,
     ) -> tuple[int, bytes]:
         return self.cluster.request(method, url, body)
 
@@ -1057,6 +1067,9 @@ class FakeConnection:
         self.sent = sent
         self.requests = 0
         self.closed = False
+
+    def connect(self) -> None:
+        pass
 
     def request(self, method: str, path: str, body=None, headers=None) -> None:
         self.requests += 1
