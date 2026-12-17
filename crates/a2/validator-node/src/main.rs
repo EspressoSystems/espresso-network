@@ -10,7 +10,7 @@
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -40,7 +40,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{Objects, PayloadStore, UploadMetrics},
+    payload::{DEFAULT_UPLOAD_STREAMS, Objects, PayloadStore, UploadMetrics},
     state::StateStore,
     with_causes,
 };
@@ -174,6 +174,13 @@ struct StoreOptions {
     #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_PAYLOAD_URL")]
     payload_url: Option<Url>,
 
+    /// How many parts of payloads upload to the payload store at once, of all payloads.
+    ///
+    /// Each holds 8 MiB in memory while it uploads, and together they bound the bandwidth uploads
+    /// take from the link consensus uses.
+    #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_UPLOAD_STREAMS", default_value_t = DEFAULT_UPLOAD_STREAMS)]
+    upload_streams: NonZeroU32,
+
     /// Where payloads wait, durable, until they are uploaded.
     ///
     /// It must outlive restarts of the node: a payload staged here is reported durable to
@@ -297,7 +304,8 @@ async fn main() -> anyhow::Result<()> {
         .context("starting the runtime of the store and the API")?;
     let handle = runtime.handle().clone();
     let opened = handle.spawn(async move {
-        let objects = Objects::from_url(&store.payload_store, store.payload_url)?;
+        let objects = Objects::from_url(&store.payload_store, store.payload_url)?
+            .with_upload_streams(store.upload_streams);
         let database = &store.database;
         let (payloads, epochs, membership, states) = match database.scheme() {
             "postgres" | "postgresql" => {

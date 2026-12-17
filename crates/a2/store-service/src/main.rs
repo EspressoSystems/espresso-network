@@ -4,7 +4,7 @@
 //! Store services are the only processes that reach the store's database and its object store. Any
 //! number of them can share one database and one object store.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use bytesize::ByteSize;
@@ -18,7 +18,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{Objects, PayloadStore, UploadMetrics},
+    payload::{DEFAULT_UPLOAD_STREAMS, Objects, PayloadStore, UploadMetrics},
     server,
     state::StateStore,
 };
@@ -51,6 +51,13 @@ struct Options {
     /// The store then answers a read of a large payload with where it is rather than its bytes.
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_PAYLOAD_URL")]
     payload_url: Option<Url>,
+
+    /// How many parts of payloads upload to the payload store at once, of all payloads.
+    ///
+    /// Each holds 8 MiB in memory while it uploads, and together they bound the bandwidth uploads
+    /// take, which a host whose link consensus shares may want to keep low.
+    #[arg(long, env = "ESPRESSO_STORE_SERVICE_UPLOAD_STREAMS", default_value_t = DEFAULT_UPLOAD_STREAMS)]
+    upload_streams: NonZeroU32,
 
     /// Where payloads from the decide log wait, durable, until they are uploaded.
     ///
@@ -118,7 +125,8 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connecting to the database")?;
     let chain = ChainStore::postgres(pool.clone()).await?;
-    let objects = Objects::from_url(&options.payload_store, options.payload_url.clone())?;
+    let objects = Objects::from_url(&options.payload_store, options.payload_url.clone())?
+        .with_upload_streams(options.upload_streams);
     let mut payloads = PayloadStore::postgres(pool.clone(), chain, objects).await?;
     let registry = PrometheusMetrics::default();
     let metrics = registry.subgroup("store".into());

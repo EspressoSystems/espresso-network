@@ -1,6 +1,6 @@
 //! The object store payloads live in.
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
 use bytes::Bytes;
@@ -24,12 +24,13 @@ use crate::with_causes;
 /// Object stores need parts of 5 MiB at least, and some need them all the same size.
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
-/// How many parts upload at once, of all the payloads a store writes.
+/// How many parts upload at once, of all the payloads a store writes, unless set otherwise.
 ///
 /// A payload reserves turns for its parts, up to this many, once its first part is ready, so that
 /// once started it never waits for another; payloads go up side by side only while their parts
-/// fit. A small payload uploaded whole takes one turn.
-const PARALLEL_PARTS: usize = 8;
+/// fit. A small payload uploaded whole takes one turn. Each turn holds a part of [`PART_SIZE`] in
+/// memory while it uploads.
+pub const DEFAULT_UPLOAD_STREAMS: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// The object store payloads live in, one object per payload under its VID commitment.
 #[derive(Clone, Debug)]
@@ -42,9 +43,12 @@ pub struct Objects {
     /// The URL readers fetch the objects from, if they can reach the object store, ending in `/`.
     public_url: Option<Url>,
 
-    /// The turns of the parts being uploaded, [`PARALLEL_PARTS`] of them, which writers reserve in
+    /// The turns of the parts being uploaded, `upload_streams` of them, which writers reserve in
     /// the order they start.
     turns: Arc<Semaphore>,
+
+    /// How many parts upload at once; see [`DEFAULT_UPLOAD_STREAMS`].
+    upload_streams: NonZeroU32,
 }
 
 impl Objects {
@@ -60,7 +64,8 @@ impl Objects {
             store,
             prefix: Path::from(prefix),
             public_url: public_url.map(base).transpose()?,
-            turns: Arc::new(Semaphore::new(PARALLEL_PARTS)),
+            turns: Arc::new(Semaphore::new(DEFAULT_UPLOAD_STREAMS.get() as usize)),
+            upload_streams: DEFAULT_UPLOAD_STREAMS,
         })
     }
 
@@ -89,8 +94,18 @@ impl Objects {
             store: Arc::from(store),
             prefix,
             public_url: public_url.map(base).transpose()?,
-            turns: Arc::new(Semaphore::new(PARALLEL_PARTS)),
+            turns: Arc::new(Semaphore::new(DEFAULT_UPLOAD_STREAMS.get() as usize)),
+            upload_streams: DEFAULT_UPLOAD_STREAMS,
         })
+    }
+
+    /// These payloads, with `parts` parts uploading at once; see [`DEFAULT_UPLOAD_STREAMS`].
+    pub fn with_upload_streams(self, parts: NonZeroU32) -> Self {
+        Self {
+            turns: Arc::new(Semaphore::new(parts.get() as usize)),
+            upload_streams: parts,
+            ..self
+        }
     }
 
     /// Where readers fetch the payload `commitment`, if they can reach the object store.
@@ -133,7 +148,7 @@ impl Objects {
     ) -> anyhow::Result<ObjectWriter> {
         let wanted = size
             .div_ceil(PART_SIZE as u64)
-            .clamp(1, PARALLEL_PARTS as u64) as u32;
+            .clamp(1, self.upload_streams.get().into()) as u32;
         let key = self.key(commitment);
         let parts = if size > PART_SIZE as u64 {
             Some(Parts {
@@ -398,7 +413,7 @@ mod tests {
         let taken = objects
             .turns
             .clone()
-            .acquire_many_owned(PARALLEL_PARTS as u32 - 2)
+            .acquire_many_owned(DEFAULT_UPLOAD_STREAMS.get() - 2)
             .await
             .unwrap();
         let (large, small) = (
@@ -422,12 +437,31 @@ mod tests {
         futures::future::try_join(large_put, small_put)
             .await
             .unwrap();
-        assert_eq!(objects.turns.available_permits(), PARALLEL_PARTS);
+        assert_eq!(
+            objects.turns.available_permits(),
+            DEFAULT_UPLOAD_STREAMS.get() as usize
+        );
         for (commitment, payload) in [(large, large_payload), (small, small_payload)] {
             let chunks = objects.get(&commitment, 0..payload.len() as u64).await;
             let read: Vec<Bytes> = chunks.unwrap().unwrap().try_collect().await.unwrap();
             assert_eq!(Bytes::from(read.concat()), payload);
         }
+    }
+
+    /// A store with fewer turns than a payload has parts uploads it a turn at a time, and has all
+    /// its turns free again afterwards.
+    #[tokio::test]
+    async fn a_payload_of_more_parts_than_turns_goes_up() {
+        let objects = Objects::new(Arc::new(InMemory::new()), "p", None)
+            .unwrap()
+            .with_upload_streams(NonZeroU32::MIN);
+        let commitment = crate::chain::conformance::payload_commitment(1);
+        let payload = Bytes::from((0..3 * PART_SIZE + 1).map(|n| n as u8).collect::<Vec<_>>());
+        objects.put(&commitment, payload.clone()).await.unwrap();
+        assert_eq!(objects.turns.available_permits(), 1);
+        let chunks = objects.get(&commitment, 0..payload.len() as u64).await;
+        let read: Vec<Bytes> = chunks.unwrap().unwrap().try_collect().await.unwrap();
+        assert_eq!(Bytes::from(read.concat()), payload);
     }
 
     /// A payload given up leaves nothing behind.

@@ -39,7 +39,7 @@ use self::{
     staging::{StagedWriter, Staging},
 };
 pub use self::{
-    objects::Objects,
+    objects::{DEFAULT_UPLOAD_STREAMS, Objects},
     staging::{StagedBytes, UploadMetrics, Uploader},
 };
 use crate::{chain::ChainStore, with_causes};
