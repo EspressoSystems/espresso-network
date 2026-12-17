@@ -257,6 +257,42 @@ fn verify_rejects_the_public_keys_of_small_order() {
     }
 }
 
+/// The other encodings of the small-order points: a y-coordinate of p or more, which stands for
+/// y - p, and the sign bit set where x = 0. RFC 8032 section 5.2.3 decodes none of them. `verify`
+/// lists only the canonical encodings, so it relies on the backend to refuse these.
+#[test]
+fn verify_rejects_the_non_canonical_encodings_of_small_order_points() {
+    let minus_one = hex::decode(P_MINUS_ONE).unwrap();
+    let mut p = minus_one.clone();
+    p[0] = 0xff;
+    let mut p_plus_one = vec![0; 57];
+    p_plus_one[28..56].fill(0xff);
+    let mut identity = vec![0; 57];
+    identity[0] = 1;
+    let with_sign_bit = |key: &[u8]| {
+        let mut key = key.to_vec();
+        key[56] |= 0x80;
+        key
+    };
+    let keys = [
+        ("y = p, which stands for (-1, 0)", p.clone()),
+        ("y = p and the sign bit, for (1, 0)", with_sign_bit(&p)),
+        ("y = p + 1, which stands for (0, 1)", p_plus_one.clone()),
+        ("y = p + 1 and the sign bit", with_sign_bit(&p_plus_one)),
+        ("y = 1 and the sign bit", with_sign_bit(&identity)),
+        ("y = p - 1 and the sign bit", with_sign_bit(&minus_one)),
+    ];
+    let signature = base_point_signature();
+
+    for (encoding, key) in keys {
+        let public = Ed448PubKey::try_from(key.as_slice()).unwrap();
+        for message in [MESSAGE, b"another message".as_slice()] {
+            let result = public.verify(message, &signature);
+            assert_invalid(result, &format!("R = B, S = 1 under the key {encoding}"));
+        }
+    }
+}
+
 #[test]
 fn public_key_of_a_wrong_length_is_rejected() {
     assert_wrong_lengths_rejected::<Ed448PubKey>(PUBLIC_KEY_TAG, "public key", 57);
@@ -592,6 +628,14 @@ fn add_little_endian(a: &[u8], b: &[u8]) -> Vec<u8> {
         .collect();
     assert_eq!(carry, 0, "the sum does not fit");
     sum
+}
+
+/// The signature R = B, S = 1, which every key of order 4 takes for every message.
+fn base_point_signature() -> Ed448Signature {
+    let mut signature = hex::decode(BASE_POINT).unwrap();
+    signature.push(1);
+    signature.resize(114, 0);
+    Ed448Signature::try_from(signature.as_slice()).unwrap()
 }
 
 /// A test vector of RFC 8032: its values in hex, as the RFC prints them.
