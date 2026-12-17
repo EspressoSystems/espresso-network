@@ -450,6 +450,11 @@ async fn bls_signed_lockless_timeout_votes_add_no_weight_in_an_slh_dsa_epoch() {
 /// and sends a timeout vote named by its BLS key. A live peer accepts it, and
 /// the late node then gets catchup evidence from a peer before the peers time
 /// out view 44, the first view the late node leads.
+///
+/// This checks the peers' side: they hear the vote and reply to the BLS key.
+/// The runner gives every node all keys of every peer, so the late node also
+/// accepts the reply, which the peer names by its SLH-DSA key. A real node
+/// accepts it only once its peer window reaches the switch epoch (tracker F94).
 #[tokio::test(flavor = "multi_thread")]
 async fn late_nodes_bls_timeout_vote_is_answered_with_catchup_evidence_after_the_switch() {
     /// Leads views 4, 9, ..., 39 while offline, and next leads view 44.
