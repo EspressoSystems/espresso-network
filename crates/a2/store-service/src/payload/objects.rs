@@ -1,6 +1,6 @@
 //! The object store payloads live in.
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
 use bytes::Bytes;
@@ -10,7 +10,11 @@ use object_store::{
     GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
     local::LocalFileSystem, path::Path,
 };
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::Instant,
+};
 use url::Url;
 
 use crate::with_causes;
@@ -20,7 +24,11 @@ use crate::with_causes;
 /// Object stores need parts of 5 MiB at least, and some need them all the same size.
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
-/// How many parts of one payload upload at once.
+/// How many parts upload at once, of all the payloads a store writes.
+///
+/// A payload reserves turns for its parts, up to this many, once its first part is ready, so that
+/// once started it never waits for another; payloads go up side by side only while their parts
+/// fit. A small payload uploaded whole takes one turn.
 const PARALLEL_PARTS: usize = 8;
 
 /// The object store payloads live in, one object per payload under its VID commitment.
@@ -33,6 +41,10 @@ pub struct Objects {
 
     /// The URL readers fetch the objects from, if they can reach the object store, ending in `/`.
     public_url: Option<Url>,
+
+    /// The turns of the parts being uploaded, [`PARALLEL_PARTS`] of them, which writers reserve in
+    /// the order they start.
+    turns: Arc<Semaphore>,
 }
 
 impl Objects {
@@ -48,6 +60,7 @@ impl Objects {
             store,
             prefix: Path::from(prefix),
             public_url: public_url.map(base).transpose()?,
+            turns: Arc::new(Semaphore::new(PARALLEL_PARTS)),
         })
     }
 
@@ -76,6 +89,7 @@ impl Objects {
             store: Arc::from(store),
             prefix,
             public_url: public_url.map(base).transpose()?,
+            turns: Arc::new(Semaphore::new(PARALLEL_PARTS)),
         })
     }
 
@@ -117,6 +131,9 @@ impl Objects {
         commitment: &VidCommitment,
         size: u64,
     ) -> anyhow::Result<ObjectWriter> {
+        let wanted = size
+            .div_ceil(PART_SIZE as u64)
+            .clamp(1, PARALLEL_PARTS as u64) as u32;
         let key = self.key(commitment);
         let parts = if size > PART_SIZE as u64 {
             Some(Parts {
@@ -130,6 +147,11 @@ impl Objects {
             store: self.store.clone(),
             key,
             commitment: *commitment,
+            turns: Turns {
+                all: self.turns.clone(),
+                wanted,
+                held: None,
+            },
             part: Vec::new(),
             part_len: 0,
             parts,
@@ -145,7 +167,8 @@ impl Objects {
     ) -> anyhow::Result<()> {
         let mut writer = self.writer(commitment, payload.len() as u64).await?;
         writer.write(payload).await?;
-        writer.finish().await
+        writer.finish().await?;
+        Ok(())
     }
 
     /// Deletes the payload `commitment`, if it is there.
@@ -169,12 +192,13 @@ impl Objects {
 
 /// Writes a payload to the object store as its bytes come.
 ///
-/// A payload of more than one [`PART_SIZE`] goes up in parts, each as soon as it is full and
-/// [`PARALLEL_PARTS`] at a time; a smaller one goes up whole at the end.
+/// A payload of more than one [`PART_SIZE`] goes up in parts, each as soon as it is full and as
+/// many at a time as it has turns; a smaller one goes up whole at the end.
 pub(crate) struct ObjectWriter {
     store: Arc<dyn ObjectStore>,
     key: Path,
     commitment: VidCommitment,
+    turns: Turns,
 
     /// The bytes of the part not uploaded yet, as they came.
     part: Vec<Bytes>,
@@ -182,6 +206,35 @@ pub(crate) struct ObjectWriter {
 
     /// The upload in parts, of a payload of more than one part.
     parts: Option<Parts>,
+}
+
+/// The turns of one writer, which it reserves once its first part is ready, rather than while it
+/// waits for its bytes, and gives back as it stops needing them.
+struct Turns {
+    /// The turns every writer shares.
+    all: Arc<Semaphore>,
+
+    /// How many this writer reserves.
+    wanted: u32,
+
+    /// The turns it has, and since when, once reserved.
+    held: Option<(OwnedSemaphorePermit, Instant)>,
+}
+
+impl Turns {
+    /// The turns reserved, once they are free and every writer that asked before has its own.
+    async fn reserved(&mut self) -> &mut OwnedSemaphorePermit {
+        if self.held.is_none() {
+            let reserved = self
+                .all
+                .clone()
+                .acquire_many_owned(self.wanted)
+                .await
+                .expect("the turns are never closed");
+            self.held = Some((reserved, Instant::now()));
+        }
+        &mut self.held.as_mut().expect("the turns are reserved").0
+    }
 }
 
 /// An upload in parts under way.
@@ -205,7 +258,8 @@ impl ObjectWriter {
             if self.part_len < PART_SIZE {
                 continue;
             }
-            while parts.uploading.len() >= PARALLEL_PARTS {
+            let reserved = self.turns.reserved().await;
+            while parts.uploading.len() >= reserved.num_permits() {
                 joined(parts.uploading.join_next().await)?;
             }
             let part = PutPayload::from_iter(std::mem::take(&mut self.part));
@@ -215,21 +269,30 @@ impl ObjectWriter {
         Ok(())
     }
 
-    /// Makes the written payload appear in the object store.
+    /// Makes the written payload appear in the object store; how long it took once it had its
+    /// turns.
     ///
     /// A writer that fails aborts its upload, as [`Self::abort`] does.
-    pub(crate) async fn finish(mut self) -> anyhow::Result<()> {
+    pub(crate) async fn finish(mut self) -> anyhow::Result<Duration> {
         let part = PutPayload::from_iter(std::mem::take(&mut self.part));
         let Some(parts) = &mut self.parts else {
+            self.turns.reserved().await;
             self.store.put(&self.key, part).await?;
-            return Ok(());
+            return Ok(self.uploading_for());
         };
         let uploaded = async {
+            let reserved = self.turns.reserved().await;
             if self.part_len > 0 {
+                while parts.uploading.len() >= reserved.num_permits() {
+                    joined(parts.uploading.join_next().await)?;
+                }
                 parts.uploading.spawn(parts.upload.put_part(part));
             }
+            // No part is left to start, so each that ends gives its turn to the next writer.
             while let Some(done) = parts.uploading.join_next().await {
                 joined(Some(done))?;
+                let unused = reserved.num_permits() - parts.uploading.len();
+                drop(reserved.split(unused));
             }
             parts.upload.complete().await?;
             anyhow::Ok(())
@@ -238,7 +301,15 @@ impl ObjectWriter {
             self.abort().await;
             return Err(err);
         }
-        Ok(())
+        Ok(self.uploading_for())
+    }
+
+    /// How long since the writer had its turns.
+    fn uploading_for(&self) -> Duration {
+        self.turns
+            .held
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, since)| since.elapsed())
     }
 
     /// Gives up the payload, and the parts uploaded of it.
@@ -316,6 +387,46 @@ mod tests {
                 let expected = payload.slice(range.start as usize..range.end as usize);
                 assert_eq!(Bytes::from(read.concat()), expected);
             }
+        }
+    }
+
+    /// A payload starts only once the turns for its parts are free, and a later one does not
+    /// overtake it even if its own turns are; once done, every turn is free again.
+    #[tokio::test]
+    async fn payloads_start_in_order_once_their_turns_are_free() {
+        let objects = Objects::new(Arc::new(InMemory::new()), "p", None).unwrap();
+        let taken = objects
+            .turns
+            .clone()
+            .acquire_many_owned(PARALLEL_PARTS as u32 - 2)
+            .await
+            .unwrap();
+        let (large, small) = (
+            crate::chain::conformance::payload_commitment(1),
+            crate::chain::conformance::payload_commitment(2),
+        );
+        let (large_payload, small_payload) = (
+            Bytes::from(vec![1; 2 * PART_SIZE + 1]),
+            Bytes::from_static(b"small"),
+        );
+        let wait = Duration::from_millis(100);
+        let large_put = objects.put(&large, large_payload.clone());
+        tokio::pin!(large_put);
+        let waited = tokio::time::timeout(wait, &mut large_put).await;
+        assert!(waited.is_err(), "a payload started without its turns");
+        let small_put = objects.put(&small, small_payload.clone());
+        tokio::pin!(small_put);
+        let waited = tokio::time::timeout(wait, &mut small_put).await;
+        assert!(waited.is_err(), "a later payload overtook an earlier one");
+        drop(taken);
+        futures::future::try_join(large_put, small_put)
+            .await
+            .unwrap();
+        assert_eq!(objects.turns.available_permits(), PARALLEL_PARTS);
+        for (commitment, payload) in [(large, large_payload), (small, small_payload)] {
+            let chunks = objects.get(&commitment, 0..payload.len() as u64).await;
+            let read: Vec<Bytes> = chunks.unwrap().unwrap().try_collect().await.unwrap();
+            assert_eq!(Bytes::from(read.concat()), payload);
         }
     }
 

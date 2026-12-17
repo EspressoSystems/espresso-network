@@ -40,7 +40,7 @@ use self::{
 };
 pub use self::{
     objects::Objects,
-    staging::{StagedBytes, Uploader},
+    staging::{StagedBytes, UploadMetrics, Uploader},
 };
 use crate::{chain::ChainStore, with_causes};
 
@@ -447,7 +447,7 @@ impl Writer {
     async fn finish(self) -> anyhow::Result<Option<String>> {
         match self {
             Self::Staged(writer) => writer.finish().await.map(Some),
-            Self::Object(writer) => writer.finish().await.map(|()| None),
+            Self::Object(writer) => writer.finish().await.map(|_| None),
         }
     }
 

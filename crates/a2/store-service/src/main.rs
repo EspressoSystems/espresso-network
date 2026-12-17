@@ -18,7 +18,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{Objects, PayloadStore},
+    payload::{Objects, PayloadStore, UploadMetrics},
     server,
     state::StateStore,
 };
@@ -120,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
     let chain = ChainStore::postgres(pool.clone()).await?;
     let objects = Objects::from_url(&options.payload_store, options.payload_url.clone())?;
     let mut payloads = PayloadStore::postgres(pool.clone(), chain, objects).await?;
+    let registry = PrometheusMetrics::default();
+    let metrics = registry.subgroup("store".into());
     // The service runs as long as all of its tasks do.
     let mut tasks = JoinSet::new();
     if let Some(dir) = &options.payload_dir {
@@ -128,8 +130,9 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("staging payloads")?;
         payloads = staged;
+        let upload_metrics = UploadMetrics::new(&*metrics);
         tasks.spawn(async move {
-            uploader.run().await;
+            uploader.run(upload_metrics).await;
             anyhow!("the payload uploader stopped")
         });
     }
@@ -150,8 +153,7 @@ async fn main() -> anyhow::Result<()> {
         tasks.spawn(async move { store.keep_pruned(retention.into()).await });
     }
     if let Some(address) = options.ops_address {
-        let registry = PrometheusMetrics::default();
-        let metrics = StoreMetrics::new(&*registry.subgroup("store".into()), staged);
+        let metrics = StoreMetrics::new(&*metrics, staged);
         let sampled = store.clone();
         tasks.spawn(async move { metrics.sample(&sampled).await });
         tasks.spawn(async move {

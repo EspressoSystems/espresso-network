@@ -2,8 +2,8 @@
 //!
 //! A consensus node votes on a block only once a store service reports its payload durable, so
 //! the store service stages it locally, reports it, and uploads it after. An [`Uploader`] copies
-//! staged payloads to the object store, records them as stored, and deletes the staged copies. A
-//! restarted uploader uploads what is still staged.
+//! staged payloads to the object store, several at once, records them as stored, and deletes the
+//! staged copies. A restarted uploader uploads what is still staged.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,13 +16,15 @@ use std::{
 
 use anyhow::Context;
 use bytes::BytesMut;
+use futures::{StreamExt, stream};
+use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::data::VidCommitment;
 use store_api::wire::CHUNK_SIZE;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, watch},
-    time::sleep,
+    time::{Instant, sleep},
 };
 
 use super::{PayloadStore, records::PayloadRecord};
@@ -34,6 +36,14 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long the uploader waits after a failed upload at most.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+/// How many staged payloads upload at once.
+///
+/// Each reserves the object store's turns for its parts before its first part goes up, in about the
+/// order they were staged, so more uploads do not take more bandwidth or slow one under way: they
+/// run side by side only while their parts fit, and use the turns of an upload that completes or
+/// records its payload.
+const PARALLEL_UPLOADS: usize = 4;
+
 /// Payloads this process made durable in a local directory and has not uploaded yet.
 ///
 /// Each write stages a file of its own, `{commitment}.{write}`, which only its own upload deletes,
@@ -41,7 +51,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub(crate) struct Staging {
     dir: PathBuf,
-    uploads: mpsc::UnboundedSender<String>,
+    uploads: mpsc::UnboundedSender<Queued>,
 
     /// How many bytes the staged files hold.
     staged: Arc<watch::Sender<u64>>,
@@ -78,11 +88,13 @@ impl Staging {
             writes: Arc::new(AtomicU64::new(opened)),
         };
         let uploader = Uploader {
-            dir,
-            payloads,
             queue,
-            staged,
             leftovers,
+            copier: Copier {
+                dir,
+                payloads,
+                staged,
+            },
         };
         Ok((staging, uploader))
     }
@@ -117,7 +129,10 @@ impl Staging {
     ///
     /// The payload's record says it is held before this, so that the uploader finds the record.
     pub(crate) fn queue(&self, name: String) {
-        let _ = self.uploads.send(name);
+        let _ = self.uploads.send(Queued {
+            name,
+            since: Instant::now(),
+        });
     }
 }
 
@@ -224,36 +239,100 @@ async fn remove(path: &Path) -> bool {
     }
 }
 
-/// Uploads staged payloads, oldest first, for as long as their store is written to.
+/// Uploads staged payloads, oldest first and [`PARALLEL_UPLOADS`] at once, for as long as their
+/// store is written to.
 pub struct Uploader {
-    dir: PathBuf,
-    payloads: PayloadStore,
-    queue: mpsc::UnboundedReceiver<String>,
-
-    /// The bytes staged, which each upload takes its payload off.
-    staged: Arc<watch::Sender<u64>>,
+    queue: mpsc::UnboundedReceiver<Queued>,
 
     /// The payloads a previous run left staged.
     leftovers: Vec<String>,
+
+    copier: Copier,
 }
 
 impl Uploader {
-    /// Uploads what a previous run left staged, then each payload as it is staged.
-    pub async fn run(mut self) {
-        for name in std::mem::take(&mut self.leftovers) {
-            self.upload(&name).await;
-        }
-        while let Some(name) = self.queue.recv().await {
-            self.upload(&name).await;
+    /// Uploads what a previous run left staged, then each payload as it is staged, recording how
+    /// long they take in `metrics`.
+    ///
+    /// The staging time of what a previous run left is not known, so it is not recorded.
+    pub async fn run(self, metrics: UploadMetrics) {
+        let Self {
+            queue,
+            leftovers,
+            copier,
+        } = self;
+        let leftovers = stream::iter(leftovers).map(|name| (name, None));
+        let queued = stream::unfold(queue, async |mut queue| {
+            let queued = queue.recv().await?;
+            Some(((queued.name, Some(queued.since)), queue))
+        });
+        let (copier, metrics) = (&copier, &metrics);
+        leftovers
+            .chain(queued)
+            .for_each_concurrent(PARALLEL_UPLOADS, |(name, since)| async move {
+                copier.upload(&name, since, metrics).await
+            })
+            .await;
+    }
+}
+
+/// How the uploads of a store service go.
+pub struct UploadMetrics {
+    /// Seconds from staging a payload until it is stored.
+    ///
+    /// Readers of a height whose payload is staged wait for the rest of this, as the height is
+    /// complete only once its payload is stored.
+    staged: Box<dyn Histogram>,
+
+    /// Seconds an upload that succeeds takes, from having its turns until the payload is in the
+    /// object store.
+    upload: Box<dyn Histogram>,
+}
+
+impl UploadMetrics {
+    /// The histograms in `metrics`.
+    pub fn new(metrics: &dyn Metrics) -> Self {
+        Self {
+            staged: metrics.create_histogram("payload_staged_seconds".into(), Some("s".into())),
+            upload: metrics.create_histogram("payload_upload_seconds".into(), Some("s".into())),
         }
     }
+}
 
-    /// Uploads the payload staged as `name`, trying again until it succeeds.
-    async fn upload(&self, name: &str) {
+/// A payload staged for upload.
+#[derive(Debug)]
+struct Queued {
+    /// The name of its staged file.
+    name: String,
+
+    /// When it was staged.
+    since: Instant,
+}
+
+/// Copies staged payloads to the object store.
+struct Copier {
+    dir: PathBuf,
+    payloads: PayloadStore,
+
+    /// The bytes staged, which each upload takes its payload off.
+    staged: Arc<watch::Sender<u64>>,
+}
+
+impl Copier {
+    /// Uploads the payload staged as `name` at `since`, if known, trying again until it succeeds.
+    async fn upload(&self, name: &str, since: Option<Instant>, metrics: &UploadMetrics) {
         let mut delay = RETRY_DELAY;
         loop {
             match self.try_upload(name).await {
-                Ok(()) => return,
+                Ok(uploaded) => {
+                    if let Some(took) = uploaded {
+                        metrics.upload.add_point(took.as_secs_f64());
+                        if let Some(since) = since {
+                            metrics.staged.add_point(since.elapsed().as_secs_f64());
+                        }
+                    }
+                    return;
+                },
                 Err(err) => {
                     tracing::warn!(
                         name,
@@ -268,18 +347,19 @@ impl Uploader {
     }
 
     /// Uploads the payload staged as `name`, records it as stored, gives the heights waiting for it
-    /// what the store records of it, and deletes the staged copy.
+    /// what the store records of it, and deletes the staged copy; how long the upload took once it
+    /// had its turns, if it uploaded it.
     ///
     /// One no longer staged was uploaded already.
-    async fn try_upload(&self, name: &str) -> anyhow::Result<()> {
+    async fn try_upload(&self, name: &str) -> anyhow::Result<Option<Duration>> {
         let path = self.dir.join(name);
         let Some(commitment) = staged_payload(name) else {
             tracing::warn!(name, "leaving a staged file that names no payload");
-            return Ok(());
+            return Ok(None);
         };
         let mut file = match fs::File::open(&path).await {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
         let records = &self.payloads.records;
@@ -298,7 +378,7 @@ impl Uploader {
             // durable.
             fs::remove_file(&path).await?;
             self.unstaged(size);
-            return Ok(());
+            return Ok(None);
         }
         let mut writer = self.payloads.objects.writer(&commitment, size).await?;
         let copied = async {
@@ -314,7 +394,7 @@ impl Uploader {
             writer.abort().await;
             return Err(err);
         }
-        writer.finish().await?;
+        let took = writer.finish().await?;
         let stored = PayloadRecord {
             stored: true,
             ..Default::default()
@@ -324,7 +404,7 @@ impl Uploader {
         self.payloads.fill(&commitment).await?;
         fs::remove_file(&path).await?;
         self.unstaged(size);
-        Ok(())
+        Ok(Some(took))
     }
 
     /// Takes a staged file of `size` bytes, which is removed, off the bytes staged.

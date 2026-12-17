@@ -11,6 +11,7 @@ use espresso_types::{
     Leaf2, NamespaceId, NodeState, NsTable, Payload, Transaction, ValidatedState,
 };
 use futures::TryStreamExt;
+use hotshot_metrics::{NoMetrics, prometheus::PrometheusMetrics};
 use hotshot_types::{
     data::{BlockNumber, VidCommitment},
     simple_certificate::QuorumCertificate2,
@@ -24,7 +25,7 @@ use tokio::time::{sleep, timeout};
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use super::{
-    Objects, PayloadStore, Scan,
+    Objects, PayloadStore, Scan, UploadMetrics,
     records::{PayloadRecord, Records},
 };
 use crate::chain::{ChainStore, conformance::h};
@@ -43,6 +44,7 @@ where
     saving_again_fills_what_a_stopped_write_left(store(fresh().await)).await;
     a_payload_that_cannot_be_indexed_is_marked(store(fresh().await)).await;
     uploads_staged_payloads_also_after_a_restart(store(fresh().await)).await;
+    uploads_staged_payloads_at_once_and_times_them(store(fresh().await)).await;
     serves_recent_payloads_from_memory(store(fresh().await)).await;
     prunes_only_payloads_no_block_has(store(fresh().await)).await;
 }
@@ -227,7 +229,7 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
     let (staged, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
     let mut staged_bytes = staged.staged_bytes().expect("the store stages");
     assert_eq!(staged_bytes.now(), payload.len() as u64);
-    tokio::spawn(uploader.run());
+    tokio::spawn(uploader.run(UploadMetrics::new(&NoMetrics)));
     timeout(Duration::from_secs(10), async {
         while !store.status(&commitment).await.unwrap().stored {
             sleep(Duration::from_millis(10)).await;
@@ -254,6 +256,45 @@ async fn uploads_staged_payloads_also_after_a_restart(store: PayloadStore) {
     std::fs::write(dir.path().join("notes"), b"not a payload").unwrap();
     let (staged, _uploader) = store.clone().staged(dir.path().into()).await.unwrap();
     assert_eq!(staged.staged_bytes().expect("the store stages").now(), 0);
+}
+
+async fn uploads_staged_payloads_at_once_and_times_them(store: PayloadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let ns_table = empty_ns_table();
+    let (staged, uploader) = store.clone().staged(dir.path().into()).await.unwrap();
+    let metrics = PrometheusMetrics::default();
+    tokio::spawn(uploader.run(UploadMetrics::new(&metrics)));
+    let count = 10;
+    let payloads: Vec<_> = (0..count)
+        .map(|n| (commitment(100 + n), Bytes::from(vec![n as u8; 10])))
+        .collect();
+    for (n, (commitment, payload)) in payloads.iter().enumerate() {
+        save(&store, &item(n as u64, *commitment).await).await;
+        hold(&staged, commitment, &ns_table, payload.clone()).await;
+    }
+    for (commitment, payload) in &payloads {
+        timeout(Duration::from_secs(10), async {
+            while !store.status(commitment).await.unwrap().stored {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the payload is uploaded");
+        assert_eq!(read(&store, commitment, None).await, *payload);
+    }
+    // Each upload is timed once it has recorded its payload as stored.
+    let timed = |exported: &str| {
+        ["payload_staged_seconds", "payload_upload_seconds"]
+            .iter()
+            .all(|histogram| exported.contains(&format!("{histogram}_count {count}")))
+    };
+    timeout(Duration::from_secs(10), async {
+        while !timed(&metrics.export().unwrap()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every upload is timed");
 }
 
 async fn prunes_only_payloads_no_block_has(store: PayloadStore) {

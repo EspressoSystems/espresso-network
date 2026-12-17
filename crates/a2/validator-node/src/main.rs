@@ -40,7 +40,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{Objects, PayloadStore},
+    payload::{Objects, PayloadStore, UploadMetrics},
     state::StateStore,
     with_causes,
 };
@@ -398,8 +398,12 @@ async fn main() -> anyhow::Result<()> {
             false => bound,
         };
         if let Some(uploader) = uploader {
+            let upload_metrics = match &registry {
+                Some(registry) => UploadMetrics::new(&*registry.subgroup("store".into())),
+                None => UploadMetrics::new(&NoMetrics),
+            };
             tasks.spawn(on(handle.clone(), async move {
-                uploader.run().await;
+                uploader.run(upload_metrics).await;
                 anyhow!("the payload uploader stopped")
             }));
         }
