@@ -96,14 +96,18 @@ mod test {
 
     use super::*;
     use crate::{
-        deploy::TestSystem, metadata::MetadataUri, receipt::ReceiptExt as _,
-        signature::NodeSignatures, transaction::Transaction,
+        deploy::TestSystem,
+        metadata::MetadataUri,
+        receipt::ReceiptExt as _,
+        signature::{NodeSignatures, SlhDsaProof},
+        transaction::Transaction,
     };
 
     #[rstest]
     #[case(StakeTableContractVersion::V1)]
     #[case(StakeTableContractVersion::V2)]
     #[case(StakeTableContractVersion::V3)]
+    #[case(StakeTableContractVersion::V4)]
     #[tokio::test]
     async fn test_register_validator(#[case] version: StakeTableContractVersion) -> Result<()> {
         let system = TestSystem::deploy_version(version).await?;
@@ -116,25 +120,37 @@ mod test {
 
         let metadata_uri = "https://example.com/metadata".parse()?;
         let (x25519_key, p2p_addr): (Option<x25519::PublicKey>, Option<NetAddr>) = match version {
-            StakeTableContractVersion::V3 => (
+            StakeTableContractVersion::V3 | StakeTableContractVersion::V4 => (
                 Some(system.x25519_keypair.public_key()),
                 Some("127.0.0.1:8080".parse().unwrap()),
             ),
-            _ => (None, None),
+            StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => (None, None),
         };
-        let receipt = Transaction::RegisterValidator {
-            stake_table: system.stake_table,
-            commission: system.commission,
-            metadata_uri,
-            payload,
-            version,
-            x25519_key,
-            p2p_addr,
-        }
-        .send(&system.provider)
-        .await?
-        .assert_success()
-        .await?;
+        let tx = match version {
+            StakeTableContractVersion::V1
+            | StakeTableContractVersion::V2
+            | StakeTableContractVersion::V3 => Transaction::RegisterValidator {
+                stake_table: system.stake_table,
+                commission: system.commission,
+                metadata_uri,
+                payload,
+                version,
+                x25519_key,
+                p2p_addr,
+            },
+            // V4 registers no BLS key: only the Schnorr proof of the payload, and an SLH-DSA proof.
+            StakeTableContractVersion::V4 => Transaction::RegisterValidatorV4 {
+                stake_table: system.stake_table,
+                commission: system.commission,
+                metadata_uri,
+                schnorr_vk: payload.schnorr_vk,
+                schnorr_signature: payload.schnorr_signature,
+                x25519_key: x25519_key.unwrap(),
+                p2p_addr: p2p_addr.unwrap(),
+                slh_dsa: SlhDsaProof::create(validator_address, &system.slh_dsa_key)?,
+            },
+        };
+        let receipt = tx.send(&system.provider).await?.assert_success().await?;
 
         match version {
             StakeTableContractVersion::V1 => {
@@ -168,7 +184,26 @@ mod test {
                 assert_eq!(event.x25519Key, FixedBytes(expected_key.as_bytes()));
                 assert_eq!(event.p2pAddr, "127.0.0.1:8080");
             },
-            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
+            StakeTableContractVersion::V4 => {
+                let event = receipt
+                    .decoded_log::<StakeTableV4::ValidatorRegisteredV4>()
+                    .unwrap();
+                assert_eq!(event.account, validator_address);
+                assert_eq!(event.commission, system.commission.to_evm());
+                assert_eq!(event.metadataUri, "https://example.com/metadata");
+                let expected_key = system.x25519_keypair.public_key();
+                assert_eq!(event.x25519Key, FixedBytes(expected_key.as_bytes()));
+                assert_eq!(event.p2pAddr, "127.0.0.1:8080");
+                assert_eq!(event.slhDsaVK, slh_dsa_vk(&system.slh_dsa_key));
+                assert_eq!(
+                    event.data.authenticate_schnorr()?,
+                    system.state_key_pair.ver_key()
+                );
+                assert_eq!(
+                    event.data.authenticate_slh_dsa()?.as_slice(),
+                    system.slh_dsa_key.public_key().as_bytes()
+                );
+            },
         }
         Ok(())
     }
@@ -177,6 +212,7 @@ mod test {
     #[case(StakeTableContractVersion::V1)]
     #[case(StakeTableContractVersion::V2)]
     #[case(StakeTableContractVersion::V3)]
+    #[case(StakeTableContractVersion::V4)]
     #[tokio::test]
     async fn test_deregister_validator(#[case] version: StakeTableContractVersion) -> Result<()> {
         let system = TestSystem::deploy_version(version).await?;
@@ -197,7 +233,9 @@ mod test {
                     .unwrap();
                 assert_eq!(event.validator, system.deployer_address);
             },
-            StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => {
+            StakeTableContractVersion::V2
+            | StakeTableContractVersion::V3
+            | StakeTableContractVersion::V4 => {
                 let event = receipt
                     .decoded_log::<StakeTableV3::ValidatorExitV2>()
                     .unwrap();
@@ -210,7 +248,6 @@ mod test {
                 let expected_unlock = block.header.timestamp + system.exit_escrow_period.as_secs();
                 assert_eq!(event.unlocksAt, U256::from(expected_unlock));
             },
-            StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
         }
 
         Ok(())

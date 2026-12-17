@@ -649,7 +649,14 @@ fn register_validator_v4_cmd(system: &TestSystem) -> TestCommand<'_> {
     system
         .cmd(Signer::Mnemonic)
         .arg("register-validator")
-        .with_keys()
+        .arg("--consensus-private-key")
+        .arg(system.bls_private_key_str().expect("bls_private_key_str"))
+        .arg("--state-private-key")
+        .arg(
+            system
+                .state_private_key_str()
+                .expect("state_private_key_str"),
+        )
         .arg("--commission")
         .arg("12.34")
         .arg("--metadata-uri")
