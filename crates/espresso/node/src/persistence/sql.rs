@@ -2379,21 +2379,24 @@ fn serialize_events(events: Vec<(EventKey, StakeTableEvent)>) -> anyhow::Result<
         .collect()
 }
 
+/// The events of one `INSERT`. An event takes three binds, and a statement at most 32766 of them
+/// on SQLite and 65535 on Postgres.
+const EVENTS_PER_INSERT: usize = 5000;
+
 /// Insert stake table events, keeping the ones already stored.
 async fn insert_events(tx: &mut Transaction<Write>, events: &[EventRow]) -> anyhow::Result<()> {
-    if events.is_empty() {
-        return Ok(());
+    for events in events.chunks(EVENTS_PER_INSERT) {
+        let mut query_builder: sqlx::QueryBuilder<Db> =
+            sqlx::QueryBuilder::new("INSERT INTO stake_table_events (l1_block, log_index, event) ");
+        query_builder.push_values(
+            events.iter().cloned(),
+            |mut b, (l1_block, log_index, event)| {
+                b.push_bind(l1_block).push_bind(log_index).push_bind(event);
+            },
+        );
+        query_builder.push(" ON CONFLICT DO NOTHING");
+        query_builder.build().execute(tx.as_mut()).await?;
     }
-    let mut query_builder: sqlx::QueryBuilder<Db> =
-        sqlx::QueryBuilder::new("INSERT INTO stake_table_events (l1_block, log_index, event) ");
-    query_builder.push_values(
-        events.iter().cloned(),
-        |mut b, (l1_block, log_index, event)| {
-            b.push_bind(l1_block).push_bind(log_index).push_bind(event);
-        },
-    );
-    query_builder.push(" ON CONFLICT DO NOTHING");
-    query_builder.build().execute(tx.as_mut()).await?;
     Ok(())
 }
 
@@ -2531,8 +2534,10 @@ mod testing {
 mod test {
     use std::time::Duration;
 
+    use alloy::primitives::U256;
     use espresso_types::{Leaf, NodeState, PubKey, ValidatedState, traits::NullEventConsumer};
     use futures::stream::TryStreamExt;
+    use hotshot_contract_adapter::sol_types::StakeTableV3::Delegated;
     use hotshot_example_types::node_types::TEST_VERSIONS;
     use hotshot_types::{
         data::{
@@ -3224,6 +3229,31 @@ mod test {
                 event_set: 1
             })
         );
+    }
+
+    /// A scan can return more events than one statement binds: the first scan of a node and a
+    /// rescan store the events of every block since the deployment of the contract.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_more_stake_table_events_than_one_insert_binds() {
+        // Postgres binds 65535 values in a statement, three an event.
+        const EVENTS: u64 = 22_000;
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+        let events: Vec<_> = (0..EVENTS)
+            .map(|block| {
+                let delegation = Delegated {
+                    delegator: Address::ZERO,
+                    validator: Address::ZERO,
+                    amount: U256::from(block),
+                };
+                ((block, 0), StakeTableEvent::Delegate(delegation))
+            })
+            .collect();
+
+        storage.store_events(EVENTS, events.clone()).await.unwrap();
+
+        assert_eq!(storage.load_events(0, EVENTS).await.unwrap().1, events);
     }
 
     /// A gap-fill decide reports the older view it filled, after a newer decide already moved
