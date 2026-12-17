@@ -265,7 +265,7 @@ mod tests {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, PubKey, SeqTypes, TEST_UPGRADE,
+        L1Client, L1ClientOptions, Leaf, Leaf2, NodeState, Payload, PubKey, SeqTypes, TEST_UPGRADE,
         ValidatedState,
         traits::{
             EventConsumer, EventsPersistenceRead, MembershipPersistence, NullEventConsumer,
@@ -282,7 +282,11 @@ mod tests {
     };
     use hotshot_example_types::node_types::TEST_VERSIONS;
     use hotshot_new_protocol::message::Certificate2;
-    use hotshot_query_service::{availability::BlockQueryData, testing::mocks::MOCK_UPGRADE};
+    use hotshot_query_service::{
+        availability::BlockQueryData,
+        fetching::{Provider as FetchProvider, request::PayloadRequest},
+        testing::mocks::MOCK_UPGRADE,
+    };
     use hotshot_types::{
         data::{
             DaProposal2, EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment,
@@ -306,7 +310,7 @@ mod tests {
         },
         traits::{
             EncodeBytes,
-            block_contents::BlockHeader,
+            block_contents::{BlockHeader, BlockPayload},
             signature_key::{SchemeId, SignatureKey},
         },
         utils::EpochTransitionIndicator,
@@ -1992,6 +1996,108 @@ mod tests {
             received_views(&consumer).await,
             vec![0, 1, 2, 3, 4],
             "after the gap fills, every leaf is delivered in order, exactly once"
+        );
+    }
+
+    fn empty_da_proposal(view: ViewNumber) -> Proposal<SeqTypes, DaProposal2<SeqTypes>> {
+        let (_, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let (payload, metadata) = Payload::empty();
+        let encoded_transactions = payload.encode();
+        let signature = BLSPubKey::sign(&privkey, &encoded_transactions, SchemeId::Bls).unwrap();
+        Proposal {
+            data: DaProposal2::<SeqTypes> {
+                encoded_transactions,
+                metadata,
+                view_number: view,
+                epoch: None,
+                epoch_transition_indicator: EpochTransitionIndicator::NotInTransition,
+            },
+            signature,
+            _pd: Default::default(),
+        }
+    }
+
+    /// Stores a DA proposal while the decide of its view goes out without a payload, which is
+    /// when the storage worker's write lands if it commits during decide processing.
+    #[derive(Debug)]
+    struct LateDaWrite<P> {
+        storage: Arc<P>,
+        da: Proposal<SeqTypes, DaProposal2<SeqTypes>>,
+        commitment: VidCommitment,
+        written: Arc<RwLock<bool>>,
+    }
+
+    #[async_trait]
+    impl<P: SequencerPersistence + std::fmt::Debug> EventConsumer for LateDaWrite<P> {
+        async fn handle_event(&self, event: &CoordinatorEvent<SeqTypes>) -> anyhow::Result<()> {
+            let CoordinatorEvent::NewDecide { leaf_infos, .. } = event else {
+                return Ok(());
+            };
+            let view = self.da.data.view_number;
+            if leaf_infos
+                .iter()
+                .any(|info| info.leaf.view_number() == view && info.leaf.block_payload().is_none())
+            {
+                self.storage.append_da2(&self.da, self.commitment).await?;
+                *self.written.write().await = true;
+            }
+            Ok(())
+        }
+    }
+
+    /// A DA proposal stored after its leaf's decide went out without the payload must survive
+    /// decide processing, so the query service can fetch the payload from consensus storage.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_late_da_proposal_survives_decide<P>(#[case] _p: PhantomData<P>)
+    where
+        P: TestablePersistence + FetchProvider<SeqTypes, PayloadRequest> + std::fmt::Debug,
+    {
+        let tmp = P::tmp_storage().await;
+        let storage = Arc::new(P::connect(&tmp).await);
+        let chain = consecutive_height_chain(4).await;
+        let on_time = [chain[1].0.view_number(), chain[3].0.view_number()];
+        let late = &chain[2].0;
+        let commitment = late.block_header().payload_commitment();
+
+        for view in on_time {
+            storage
+                .append_da2(&empty_da_proposal(view), commitment)
+                .await
+                .unwrap();
+        }
+        let consumer = LateDaWrite {
+            storage: storage.clone(),
+            da: empty_da_proposal(late.view_number()),
+            commitment,
+            written: Default::default(),
+        };
+        decide_range(&*storage, &chain, 0..4, &consumer).await;
+        assert!(
+            *consumer.written.read().await,
+            "the decide must go out before the late DA write lands"
+        );
+
+        for view in on_time {
+            assert!(
+                storage.load_da_proposal(view).await.unwrap().is_none(),
+                "a DA proposal the decide consumed is still garbage collected: {view:?}"
+            );
+        }
+        assert!(
+            storage
+                .load_da_proposal(late.view_number())
+                .await
+                .unwrap()
+                .is_some(),
+            "a DA proposal that landed after its decide must be kept"
+        );
+        assert_eq!(
+            FetchProvider::fetch(&*storage, PayloadRequest(commitment)).await,
+            Some(Payload::empty().0),
+            "the query service fetches the late payload from consensus storage"
         );
     }
 

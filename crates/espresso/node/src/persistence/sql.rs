@@ -558,6 +558,7 @@ impl Persistence {
                 .last()
                 .map(|(leaf, _)| leaf.block_header().block_number());
 
+            let mut decided_without_payload = vec![];
             // Collate all the information by view number and construct a chain of leaves.
             let chain = leaves
                 .into_iter()
@@ -584,6 +585,7 @@ impl Persistence {
                         leaf.fill_block_payload_unchecked(Payload::empty().0);
                     } else {
                         tracing::debug!(?view, "DA proposal not available at decide");
+                        decided_without_payload.push(view.u64() as i64);
                     }
 
                     let state_cert = state_certs.get(&view).cloned();
@@ -600,6 +602,7 @@ impl Persistence {
                     DecidedLeaf { info, cert }
                 })
                 .collect();
+            decided_without_payload.sort_unstable();
 
             tracing::debug!(
                 ?from_view,
@@ -653,12 +656,25 @@ impl Persistence {
                         .bind(to_view_i64),
                 )
                 .await?;
-                tx.execute(
-                    query("DELETE FROM da_proposal2 where view >= $1 AND view <= $2")
-                        .bind(from_view_i64)
-                        .bind(to_view_i64),
-                )
-                .await?;
+                // A leaf that went out without its payload may still be waiting for its DA write.
+                // The query service fetches that payload from this table by hash, so the row
+                // must outlive this pass. Retention pruning removes it later.
+                let mut start = from_view_i64;
+                for kept in decided_without_payload
+                    .iter()
+                    .copied()
+                    .chain([to_view_i64 + 1])
+                {
+                    if start < kept {
+                        tx.execute(
+                            query("DELETE FROM da_proposal2 WHERE view >= $1 AND view < $2")
+                                .bind(start)
+                                .bind(kept),
+                        )
+                        .await?;
+                    }
+                    start = kept + 1;
+                }
                 tx.execute(
                     query("DELETE FROM quorum_proposals2 where view >= $1 AND view <= $2")
                         .bind(from_view_i64)
