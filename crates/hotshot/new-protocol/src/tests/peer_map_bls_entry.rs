@@ -32,7 +32,7 @@ use hotshot_example_types::{
 };
 use hotshot_metrics::NoMetrics;
 use hotshot_types::{
-    PeerConnectInfo,
+    PeerConfig, PeerConnectInfo,
     addr::NetAddr,
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusPrivKey, ConsensusSignature},
@@ -491,6 +491,69 @@ async fn late_nodes_bls_timeout_vote_is_answered_with_catchup_evidence_after_the
     // the networks still running.
     let tap = std::mem::take(&mut *tap.lock().unwrap());
     tap.assert_vote_answered_before_timeout(started, FIRST_LED_VIEW);
+}
+
+// A DA committee that still names its members by their BLS keys.
+
+/// A node's configuration names the DA committee by BLS keys, also after the
+/// switch, and its copy of a member may have no connect info. The peer map
+/// still lists the member under its BLS key, with the connect info of its
+/// validator record, so a message to that key reaches the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn da_copy_without_connect_info_keeps_the_members_bls_key_in_the_peer_map() {
+    let past = PastSwitch::with_bls_named_da(DaCopy::Missing).await;
+    let bls_key = past.nodes[MEMBER].bls_key;
+    let peer_keys = past.network.sender().peer_keys();
+    assert!(
+        peer_keys.contains(&bls_key),
+        "the DA committee of epoch {PAST_SWITCH_EPOCH} names member {MEMBER} by its BLS key \
+         without connect info, and the peer map does not list the member under that key; peer \
+         keys: {peer_keys:?}"
+    );
+    assert_unicast_to_bls_key_reaches_member(&past, DaCopy::Missing).await;
+}
+
+/// A stale DA copy of a member, with another x25519 key at an address where
+/// nothing listens, does not replace the connect info of the member's
+/// validator record. A message to the member's BLS key still reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_da_copy_does_not_replace_the_connect_info_of_the_members_bls_key() {
+    let past = PastSwitch::with_bls_named_da(DaCopy::Stale).await;
+    assert_unicast_to_bls_key_reaches_member(&past, DaCopy::Stale).await;
+}
+
+/// The BLS key that the DA committee names a member by is still no consensus
+/// key, whatever connect info the DA copy holds. From the member's source, the
+/// observer rejects every consensus message but a timeout vote named by it, and
+/// accepts a timeout vote named by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn bls_key_in_the_da_committee_is_still_no_consensus_key_after_the_switch() {
+    for copy in [DaCopy::Current, DaCopy::Missing, DaCopy::Stale] {
+        let mut past = PastSwitch::with_bls_named_da(copy).await;
+        let kinds = Kinds::new(&past.nodes[MEMBER], &past.membership).await;
+        let mut member_net = MemberNet::start(&past.nodes[MEMBER], &past.nodes[OBSERVER]).await;
+
+        let consensus = past
+            .bls_named_deliveries(&mut member_net, |named| kinds.consensus(named))
+            .await;
+        let not_rejected = not_rejected(&consensus);
+        assert!(
+            not_rejected.is_empty(),
+            "with a DA copy {}, the observer does not reject these consensus messages named by \
+             member {MEMBER}'s BLS key from its source: {not_rejected:#?}",
+            copy.describe()
+        );
+        let timeout_votes = past
+            .bls_named_deliveries(&mut member_net, |named| kinds.timeout_votes(named))
+            .await;
+        let not_accepted = not_accepted(&timeout_votes);
+        assert!(
+            not_accepted.is_empty(),
+            "with a DA copy {}, the observer does not accept these timeout votes named by member \
+             {MEMBER}'s BLS key from its source: {not_accepted:#?}",
+            copy.describe()
+        );
+    }
 }
 
 // Helpers.
@@ -1549,4 +1612,154 @@ fn evidence_view(message: &ConsensusMessage<TestTypesDualKey, Unchecked>) -> Opt
         ConsensusMessage::TimeoutCertificate3(certificate) => Some(certificate.view_number),
         _ => None,
     }
+}
+
+/// The connect info that a DA committee named by BLS keys holds for member
+/// [`MEMBER`].
+#[derive(Clone, Copy)]
+enum DaCopy {
+    /// The connect info of the member's validator record.
+    Current,
+    /// No connect info.
+    Missing,
+    /// Another x25519 key, at an address where nothing listens.
+    Stale,
+}
+
+impl DaCopy {
+    /// The connect info this copy holds for `node`.
+    fn connect_info(self, node: &Node) -> Option<PeerConnectInfo> {
+        match self {
+            Self::Current => Some(node.info.clone()),
+            Self::Missing => None,
+            Self::Stale => Some(PeerConnectInfo {
+                x25519_key: Keypair::generate().expect("a keypair").public_key(),
+                p2p_addr: NetAddr::Inet(
+                    Ipv4Addr::LOCALHOST.into(),
+                    test_utils::reserve_tcp_port().expect("a free port"),
+                ),
+            }),
+        }
+    }
+
+    /// The copy in a few words, for a failure message.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Current => "with the connect info of the validator record",
+            Self::Missing => "without connect info",
+            Self::Stale => "with another x25519 key and address",
+        }
+    }
+}
+
+impl PastSwitch {
+    /// The observer at [`PAST_SWITCH_EPOCH`], in a network whose DA
+    /// committees name every node by its BLS key from [`SWITCH_EPOCH`] on, as
+    /// a node's configuration does. Each node's DA copy holds the connect info
+    /// of its validator record, but member [`MEMBER`]'s holds `copy`.
+    ///
+    /// The observer's network applies no epoch before [`PAST_SWITCH_EPOCH`],
+    /// as a node that restarts there: it has never seen the member's BLS key in
+    /// a stake table named by BLS keys.
+    async fn with_bls_named_da(copy: DaCopy) -> Self {
+        let nodes: Vec<_> = (0..NUM_NODES).map(Node::new).collect();
+        let (membership, leaf_fetcher) = memberships(&nodes, None);
+        name_da_by_bls_keys(&membership, &nodes, copy);
+        let bls_key = nodes[MEMBER].bls_key;
+        let stake_table = membership
+            .stake_table_for_epoch(PAST_SWITCH_EPOCH)
+            .expect("setup: the stake table of the epoch is registered");
+        assert!(
+            stake_table.da_stake(&bls_key).is_some() && stake_table.stake(&bls_key).is_none(),
+            "setup: in epoch {PAST_SWITCH_EPOCH}, the DA committee names member {MEMBER} by its \
+             BLS key, and the stake table does not"
+        );
+        let observer = &nodes[OBSERVER];
+        let network = Cliquenet::create(
+            NETWORK_NAME,
+            observer.bls_key,
+            observer.keypair.clone(),
+            observer.info.p2p_addr.clone(),
+            vec![],
+            None,
+            test_upgrade_lock(),
+            Box::new(NoMetrics),
+        )
+        .await
+        .expect("cliquenet creation should succeed");
+        let mut past = Self {
+            nodes,
+            membership,
+            network,
+            _leaf_fetcher: leaf_fetcher,
+        };
+        past.apply_epoch(PAST_SWITCH_EPOCH);
+        past
+    }
+}
+
+/// Name every node in the DA committees of `memberships` by its BLS key from
+/// [`SWITCH_EPOCH`] on, as a node's configuration does. Each node's copy holds
+/// the connect info of its validator record, but member [`MEMBER`]'s holds
+/// `copy`.
+fn name_da_by_bls_keys(
+    memberships: &EpochMembershipCoordinator<TestTypesDualKey>,
+    nodes: &[Node],
+    copy: DaCopy,
+) {
+    let switch = memberships
+        .stake_table_for_epoch(SWITCH_EPOCH)
+        .expect("setup: the stake table of the switch epoch is registered");
+    let da: Vec<_> = switch
+        .da_stake_table()
+        .map(|peer| {
+            let index = nodes
+                .iter()
+                .position(|node| node.slh_dsa_key == peer.stake_table_entry.stake_key)
+                .expect("setup: every DA member is a node, named by its SLH-DSA key");
+            let node = &nodes[index];
+            PeerConfig {
+                stake_table_entry: node
+                    .bls_key
+                    .stake_table_entry(peer.stake_table_entry.stake_amount),
+                connect_info: if index == MEMBER {
+                    copy.connect_info(node)
+                } else {
+                    Some(node.info.clone())
+                },
+                ..peer.clone()
+            }
+        })
+        .collect();
+    assert_eq!(da.len(), NUM_NODES, "setup: every node is a DA member");
+    memberships.membership().add_da_committee(SWITCH_EPOCH, da);
+}
+
+/// A message the observer unicasts to member [`MEMBER`]'s BLS key reaches
+/// the member's network, which listens at the address of its validator
+/// record. `copy` is the member's DA copy, for the failure message.
+async fn assert_unicast_to_bls_key_reaches_member(past: &PastSwitch, copy: DaCopy) {
+    let observer = &past.nodes[OBSERVER];
+    let member = &past.nodes[MEMBER];
+    let mut member_net = member.start_behind_the_switch(observer).await;
+    let message = high_qc(observer.slh_dsa_key, VIEW);
+    // Sent after the message, in the same slot, to the member's SLH-DSA key,
+    // which only its validator record names.
+    let marker = high_qc(observer.slh_dsa_key, VIEW + 1);
+
+    let sender = past.network.sender();
+    sender
+        .unicast(VIEW, &member.bls_key, &message)
+        .expect("the network should take the message");
+    sender
+        .unicast(VIEW, &member.slh_dsa_key, &marker)
+        .expect("the network should take the marker");
+
+    let received = received_until(&mut member_net, &marker.into_unchecked()).await;
+    assert!(
+        received.contains(&message.into_unchecked()),
+        "with a DA copy {} of member {MEMBER}, the message to its BLS key did not reach it at the \
+         address of its validator record before the marker; received: {received:#?}",
+        copy.describe()
+    );
 }
