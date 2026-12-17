@@ -586,6 +586,10 @@ networking key. There are two ways to supply them:
    three keys are derived with the same derivation `espresso-node` performs at startup, so a single mnemonic configures
    both the node and its on-chain registration.
 
+On a V4 stake table, `register-validator` and `update-consensus-keys` also need a fourth key: the node's SLH-DSA key,
+`--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`). Neither the mnemonic nor a pre-signed payload supplies it, so give
+it as a flag or an environment variable on the host that sends the transaction.
+
 **The Espresso mnemonic is not the Ethereum wallet mnemonic.** They are independent and both may be given:
 
 |               | Ethereum wallet                    | Espresso node keys                       |
@@ -626,10 +630,14 @@ staking-cli register-validator --commission 4.99 \
     --p2p-addr validator.example.com:9000
 ```
 
+On a V4 stake table, also set `SLH_DSA_PRIVATE_KEY`; without it the command fails with
+`StakeTable V4 requires --slh-dsa-private-key`.
+
 **Security:** the mnemonic is the validator's consensus identity, and it derives every keyset index, not just the one in
 use. Prefer the environment variable over the command line, where it is visible in the process list and the shell
 history. To keep Espresso and Ethereum keys on separate hosts, pre-sign instead (see
-[Exporting Node Signatures](#exporting-node-signatures)).
+[Exporting Node Signatures](#exporting-node-signatures)). On a V4 stake table this works only in part: the SLH-DSA key
+must still be on the host that sends the transaction.
 
 ### Registering a validator
 
@@ -700,7 +708,8 @@ staking-cli register-validator \
 On a V4 stake table, registration also needs the node's SLH-DSA key, `--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`,
 the tagged base64 key the node reads from `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`). The CLI signs your Ethereum address with
 it, the proof of possession nodes check. V4 registers no BLS key: such a validator takes part in consensus only from the
-switch to SLH-DSA. Older stake tables refuse `--slh-dsa-private-key`.
+switch to SLH-DSA. The CLI still needs the BLS key (directly, from the mnemonic or in a pre-signed payload): it checks
+the metadata URI against it, but does not send it. Older stake tables refuse `--slh-dsa-private-key`.
 
 The `--x25519-key` and `--p2p-addr` arguments configure cliquenet peer discovery and are **required** on V3 and V4 stake
 tables, unless `--espresso-mnemonic` supplies the x25519 key, in which case `--x25519-key` must be omitted. See
@@ -708,7 +717,8 @@ tables, unless `--espresso-mnemonic` supplies the x25519 key, in which case `--x
 accepted address format.
 
 To avoid keys on the command line, use env vars (`CONSENSUS_PRIVATE_KEY`, `STATE_PRIVATE_KEY`, `X25519_KEY`, `P2P_ADDR`,
-or `ESPRESSO_NODE_KEY_MNEMONIC`) or pre-signed signatures (see [Exporting Node Signatures](#exporting-node-signatures)):
+`SLH_DSA_PRIVATE_KEY`, or `ESPRESSO_NODE_KEY_MNEMONIC`) or pre-signed signatures (see
+[Exporting Node Signatures](#exporting-node-signatures)):
 
 ```bash
 staking-cli register-validator --node-signatures signatures.json --commission 4.99 \
@@ -719,7 +729,7 @@ staking-cli register-validator --node-signatures signatures.json --commission 4.
 Notes:
 
 - Each Ethereum account needs gas funds (~300k gas for registration)
-- Each BLS key can only be registered once
+- Each BLS key (V1 to V3) and each SLH-DSA key (V4) can only be registered once
 - Each Ethereum account can only register one validator
 - Commission can be updated later via `update-commission` (subject to rate limits)
 - Metadata URL can be updated anytime via `update-metadata-uri`
@@ -822,7 +832,11 @@ staking-cli deregister-validator
 
     On a V4 stake table, add `--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`): V4 rotates the state key and the
     SLH-DSA key together, and keeps the registered BLS key. The command refuses a BLS key other than the registered one,
-    because the node must keep signing with it until the network switches to SLH-DSA.
+    because the node must keep signing with it until the network switches to SLH-DSA. So on V4 pass the registered key
+    with `--consensus-private-key` and the new one with `--state-private-key`. For a validator with a registered BLS
+    key, `--espresso-mnemonic` cannot rotate keys on V4: one key index derives both keys, and the contract refuses a
+    state key that is already registered. A validator registered on V4 has no BLS key: the command warns and sends no
+    BLS key.
 
 ### Setting your SLH-DSA key (StakeTable V4)
 
@@ -898,6 +912,10 @@ when the name only resolves once the node is deployed.
 
 To avoid mixing Espresso and Ethereum keys on a single host we can pre-sign the validator address for registration and
 key updates. The exported payload can later be used to build the Ethereum transaction on another host.
+
+The payload holds the BLS and Schnorr proofs only. On a V4 stake table, `register-validator` and `update-consensus-keys`
+also need `--slh-dsa-private-key`, so the SLH-DSA key must be on the host that sends the transaction. Pre-signing keeps
+all Espresso keys off that host only on V1 to V3 stake tables.
 
 ```bash
 staking-cli export-node-signatures --address 0x12...34 \

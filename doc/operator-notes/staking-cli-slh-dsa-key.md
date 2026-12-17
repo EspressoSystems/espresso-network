@@ -1,6 +1,6 @@
 ### Register your SLH-DSA key once the stake table is on V4
 
-Urgency: Low
+Urgency: Medium
 
 After the stake table contract is upgraded to StakeTableV4, every validator registers the SLH-DSA key its node signs
 with: `staking-cli update-slh-dsa-key --slh-dsa-private-key <key>` (or `SLH_DSA_PRIVATE_KEY`), with the tagged base64
