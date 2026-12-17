@@ -602,7 +602,6 @@ impl Persistence {
                     DecidedLeaf { info, cert }
                 })
                 .collect();
-            decided_without_payload.sort_unstable();
 
             tracing::debug!(
                 ?from_view,
@@ -622,6 +621,19 @@ impl Persistence {
                 .into_iter()
                 .map(|(epoch, cert)| Ok((epoch as i64, bincode::serialize(&cert)?)))
                 .collect::<anyhow::Result<Vec<(i64, Vec<u8>)>>>()?;
+            // A JSON array is one bind however many views it holds, so a long backlog cannot
+            // exceed the database's bind parameter limit.
+            let kept_views = serde_json::to_string(&decided_without_payload)?;
+            let delete_consumed_da = match Db::KIND {
+                DbKind::Sqlite => {
+                    "DELETE FROM da_proposal2 WHERE view >= $1 AND view <= $2 AND view NOT IN \
+                     (SELECT value FROM json_each($3))"
+                },
+                DbKind::Postgres => {
+                    "DELETE FROM da_proposal2 WHERE view >= $1 AND view <= $2 AND view NOT IN \
+                     (SELECT jsonb_array_elements_text($3::jsonb)::bigint)"
+                },
+            };
 
             // Now that we have definitely processed leaves up to `to_view`, we can update
             // `last_processed_view` so we don't process these leaves again. We may still fail at
@@ -659,22 +671,13 @@ impl Persistence {
                 // A leaf that went out without its payload may still be waiting for its DA write.
                 // The query service fetches that payload from this table by hash, so the row
                 // must outlive this pass. Retention pruning removes it later.
-                let mut start = from_view_i64;
-                for kept in decided_without_payload
-                    .iter()
-                    .copied()
-                    .chain([to_view_i64 + 1])
-                {
-                    if start < kept {
-                        tx.execute(
-                            query("DELETE FROM da_proposal2 WHERE view >= $1 AND view < $2")
-                                .bind(start)
-                                .bind(kept),
-                        )
-                        .await?;
-                    }
-                    start = kept + 1;
-                }
+                tx.execute(
+                    query(delete_consumed_da)
+                        .bind(from_view_i64)
+                        .bind(to_view_i64)
+                        .bind(kept_views.as_str()),
+                )
+                .await?;
                 tx.execute(
                     query("DELETE FROM quorum_proposals2 where view >= $1 AND view <= $2")
                         .bind(from_view_i64)
