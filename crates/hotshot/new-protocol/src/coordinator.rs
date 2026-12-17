@@ -46,7 +46,7 @@ use versions::Version;
 
 use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
-    cert_fetch::CertificateFetcher,
+    cert_fetch::{CertificateFetcher, Wanted},
     cert_serve::CertificateServer,
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
@@ -1963,11 +1963,11 @@ where
     /// Ask for the announced certificates this node still lacks.
     fn request_certificates(&mut self) {
         let node = self.node_id;
-        let consensus = &self.consensus;
+        let (consensus, verifiers) = (&self.consensus, &self.cert_verifiers);
         let requests = self
             .cert_fetcher
             .requests(tokio::time::Instant::now(), |kind, view, epoch| {
-                wants_certificate(consensus, kind, view, epoch)
+                wanted_for_fetch(consensus, verifiers, kind, view, epoch)
             });
         for (peer, id) in requests {
             let view = id.view;
@@ -2823,6 +2823,31 @@ fn wants_certificate<T: NodeType>(
     match kind {
         CertificateKind::Certificate1 => consensus.wants_cert1(view, epoch),
         CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
+    }
+}
+
+/// Whether `consensus` still wants the certificate of `kind` at `view` of
+/// `epoch`, and if so whether `verifiers` hold a copy of it: one being
+/// verified, or one waiting for the stake table of its epoch.
+fn wanted_for_fetch<T: NodeType>(
+    consensus: &Consensus<T>,
+    verifiers: &CertVerifiers<T>,
+    kind: CertificateKind,
+    view: ViewNumber,
+    epoch: EpochNumber,
+) -> Wanted {
+    if !wants_certificate(consensus, kind, view, epoch) {
+        return Wanted::No;
+    }
+    let key = ViewEpoch(view, epoch);
+    let verifying = match kind {
+        CertificateKind::Certificate1 => verifiers.cert1.is_pending(key),
+        CertificateKind::Certificate2 => verifiers.cert2.is_pending(key),
+    };
+    if verifying {
+        Wanted::Verifying
+    } else {
+        Wanted::Yes
     }
 }
 

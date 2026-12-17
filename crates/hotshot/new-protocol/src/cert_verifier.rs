@@ -513,6 +513,14 @@ impl<T: NodeType, C: Verifiable<T> + Send + 'static> CertVerifier<T, C> {
             .collect()
     }
 
+    /// Whether an item of `key` is being checked or waits to be: behind
+    /// another sender's, or for the stake table of its epoch.
+    pub fn is_pending(&self, key: C::Key) -> bool {
+        self.tasks.contains_key(&key)
+            || self.pending_task.contains_key(&key)
+            || self.pending_membership.contains_key(&key)
+    }
+
     pub async fn next(&mut self) -> Option<ValidCert<C::Output>> {
         loop {
             match self.tasks.join_next().await? {
@@ -944,7 +952,7 @@ mod tests {
 
     use super::{CertBySenderVerifier, Completion, CompletionKey};
     use crate::{
-        helpers::{test_timeout_epoch_lock, test_upgrade_lock},
+        helpers::{ViewEpoch, test_timeout_epoch_lock, test_upgrade_lock},
         tests::common::utils::{
             TEST_DRB_RESULT, build_cert1, build_timeout_cert, build_timeout_cert3_with_lock,
             mock_membership,
@@ -1088,6 +1096,52 @@ mod tests {
             .await
             .expect("verified once the lock's committee is known");
         assert_eq!(valid.into_cert(), tc);
+    }
+
+    /// A certificate is pending while it waits for the stake table of its
+    /// epoch and while it is checked, and no longer once it is verified or
+    /// rejected.
+    #[tokio::test]
+    async fn a_certificate_is_pending_until_verified_or_rejected() {
+        let epoch = EpochNumber::new(3);
+        let known = mock_membership();
+        known.membership().register_epoch(epoch, TEST_DRB_RESULT);
+        let membership = known.membership_for_epoch(epoch).unwrap();
+        let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let cert = |block: u64| {
+            let leaf = committable::RawCommitmentBuilder::new("leaf")
+                .u64(block)
+                .finalize();
+            build_cert1(leaf, epoch, block, &membership, ViewNumber::new(block), &sk)
+        };
+        let (valid, mut invalid) = (cert(21), cert(22));
+        invalid.signatures = cert(23).signatures;
+        let key = |cert: &super::Certificate1<TestTypes>| ViewEpoch(cert.view_number(), epoch);
+
+        let coordinator = mock_membership();
+        let mut verifier = super::CertVerifier::<TestTypes, super::Certificate1<TestTypes>>::new(
+            coordinator.clone(),
+            test_upgrade_lock(),
+        );
+        assert_eq!(verifier.verify(pk, valid.clone()), Some(epoch));
+        assert_eq!(verifier.verify(pk, invalid.clone()), Some(epoch));
+        let both_pending = |verifier: &super::CertVerifier<_, _>| {
+            verifier.is_pending(key(&valid)) && verifier.is_pending(key(&invalid))
+        };
+        assert!(both_pending(&verifier), "waiting for the stake table");
+
+        coordinator
+            .membership()
+            .register_epoch(epoch, TEST_DRB_RESULT);
+        assert!(verifier.retry_pending().is_empty());
+        assert!(both_pending(&verifier), "being checked");
+
+        let verified = verifier.next().await.map(|cert| cert.into_cert());
+        assert_eq!(verified.as_ref(), Some(&valid));
+        assert!(!verifier.is_pending(key(&valid)), "verified");
+        assert!(verifier.next().await.is_none());
+        assert!(!verifier.is_pending(key(&invalid)), "rejected");
+        assert_eq!(verifier.num_invalid_certs(), 1);
     }
 
     // ==================== Parking ====================

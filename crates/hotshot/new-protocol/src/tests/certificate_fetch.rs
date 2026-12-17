@@ -5,10 +5,18 @@
 //! waits [`FETCH_RETRY`] before it asks others too. These tests send the
 //! hints and answers as the peer, and watch what reaches consensus.
 
-use std::time::Duration;
+use std::{marker::PhantomData, time::Duration};
 
+use committable::Commitment;
 use hotshot_example_types::node_types::TestTypes;
-use hotshot_types::{signature_key::BLSPubKey, traits::signature_key::SignatureKey};
+use hotshot_types::{
+    data::{EpochNumber, ViewNumber},
+    signature_key::BLSPubKey,
+    simple_certificate::Certificate2,
+    simple_vote::Vote2Data,
+    traits::signature_key::SignatureKey,
+    vote::HasViewNumber,
+};
 use tokio::time::timeout;
 
 use super::common::{
@@ -18,6 +26,7 @@ use super::common::{
 };
 use crate::{
     cert_fetch::{FETCH_GRACE, FETCH_RETRY},
+    consensus::ConsensusInput,
     message::{
         Message, MessageType, Validated,
         certificate::{CertificateFetchMessage, FetchedCertificate},
@@ -55,4 +64,61 @@ async fn a_late_answer_reaches_consensus() {
     )
     .await
     .expect("the late answer reaches consensus");
+}
+
+/// A peer whose answer waits for the stake table of its epoch is not
+/// silenced when its deadline passes: the node asks it for the next
+/// certificate it announces, and takes that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_answer_awaits_its_stake_table_is_still_heard() {
+    // No stake table of epoch 3 is loaded, and the verifier holds the
+    // certificate until one is: it never checks the missing signatures.
+    let data = Vote2Data {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: EpochNumber::new(3),
+        block_number: 25,
+    };
+    let view = ViewNumber::new(5);
+    let parked = Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData);
+
+    assert!(heard_after_answering(FetchedCertificate::Certificate2(parked)).await);
+}
+
+/// A peer whose answer the verifier rejects is silenced: the node does not
+/// ask it for the next certificate it announces, and drops that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_answer_is_rejected_is_silenced() {
+    let views = TestData::new(2).await.views;
+    let mut forged = views[1].cert2.clone();
+    forged.signatures = views[0].cert2.signatures.clone();
+
+    assert!(!heard_after_answering(FetchedCertificate::Certificate2(forged)).await);
+}
+
+/// Have the peer announce `first` and answer with it when asked, then let
+/// its deadline pass, then have it announce a valid `Certificate2` of view 1
+/// and answer with that. Whether that second answer reaches consensus.
+async fn heard_after_answering(first: FetchedCertificate<TestTypes>) -> bool {
+    let next = TestData::new(1).await.views.swap_remove(0).cert2;
+    assert_ne!(first.id().view, next.view_number(), "setup: two fetches");
+    let mut harness = TestHarness::new(0).await;
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(first.id())));
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(CertificateFetchMessage::Response(first)));
+    let before_deadline = harness.process_for(FETCH_RETRY).await;
+    assert!(
+        !any(&before_deadline, is_cert2),
+        "setup: the first answer is not the certificate"
+    );
+
+    let next = FetchedCertificate::Certificate2(next);
+    harness.message(from_peer(CertificateFetchMessage::Hint(next.id())));
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(CertificateFetchMessage::Response(next)));
+    let inputs = harness.process_for(Duration::from_secs(1)).await;
+    any(
+        &inputs,
+        |input| matches!(input, ConsensusInput::Certificate2(cert) if cert.view_number() == ViewNumber::new(1)),
+    )
 }
