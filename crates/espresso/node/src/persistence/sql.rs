@@ -6,7 +6,7 @@ use std::{
 };
 
 use alloy::primitives::Address;
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
@@ -2404,10 +2404,12 @@ async fn insert_events(tx: &mut Transaction<Write>, events: &[EventRow]) -> anyh
 
 /// Record the event set that the stored scan of stake table events covers.
 async fn record_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow::Result<()> {
-    query("UPDATE stake_table_events_l1_block SET event_set_version = $1 WHERE id = 0")
+    let scans = query("UPDATE stake_table_events_l1_block SET event_set_version = $1 WHERE id = 0")
         .bind(i32::try_from(event_set)?)
         .execute(tx.as_mut())
-        .await?;
+        .await?
+        .rows_affected();
+    ensure!(scans == 1, "no scan of stake table events");
     Ok(())
 }
 

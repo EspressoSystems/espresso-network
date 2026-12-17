@@ -3611,6 +3611,12 @@ mod tests {
         let before = ((10, 0), delegation(1));
         let skipped = ((20, 0), key_update);
         let after = ((30, 0), delegation(2));
+
+        // With no scan there are no scanned blocks to add events to.
+        storage
+            .store_rescanned_events(CURRENT, vec![skipped.clone()])
+            .await
+            .unwrap_err();
         storage
             .store_events(40, vec![before.clone(), after.clone()])
             .await?;
