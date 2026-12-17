@@ -36,7 +36,8 @@ pub enum DualSignError<T: NodeType> {
 /// Holds this node's consensus private key and signs consensus messages with it.
 ///
 /// A message is signed with the scheme of the keys in its epoch's stake table,
-/// and the node's key for the message is its key of that scheme.
+/// and the node's key for the message is its key of that scheme. A message that
+/// needs both takes them from one [`Signer::for_epoch`], so they cannot disagree.
 #[derive(Clone)]
 pub struct Signer<T: NodeType> {
     private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
@@ -61,6 +62,15 @@ impl<T: NodeType> Signer<T> {
         }
     }
 
+    /// This node's signer for a message of `epoch`, or of no epoch (`None`),
+    /// bound to the scheme [`Signer::scheme`] gives for the epoch now.
+    pub fn for_epoch(&self, epoch: Option<EpochNumber>) -> EpochSigner<'_, T> {
+        EpochSigner {
+            signer: self,
+            scheme: self.scheme(epoch),
+        }
+    }
+
     /// Signs `data` for a message of `epoch`, or of no epoch (`None`) for a
     /// message from before epochs existed, with the scheme of that epoch's
     /// stake table.
@@ -72,7 +82,7 @@ impl<T: NodeType> Signer<T> {
         epoch: Option<EpochNumber>,
         data: &[u8],
     ) -> Result<Signature<T>, SignError<T>> {
-        T::SignatureKey::sign(&self.private_key, data, self.scheme(epoch))
+        self.for_epoch(epoch).sign(data)
     }
 
     /// Signs `data` as [`Signer::sign`] does in a BLS epoch, and gives the placeholder of
@@ -86,22 +96,17 @@ impl<T: NodeType> Signer<T> {
         epoch: Option<EpochNumber>,
         data: &[u8],
     ) -> Result<Signature<T>, SignError<T>> {
-        match self.scheme(epoch) {
-            SchemeId::SlhDsa => Ok(T::SignatureKey::placeholder_signature()),
-            SchemeId::Bls => T::SignatureKey::sign(&self.private_key, data, SchemeId::Bls),
-        }
+        self.for_epoch(epoch).sign_or_placeholder(data)
     }
 
     /// This node's public key for a message of `epoch`, or of no epoch (`None`):
     /// its key of the scheme of that epoch's stake table, or the BLS key when
     /// the private key holds no secret of that scheme.
     ///
-    /// It is the key that checks what [`Signer::sign`] signs for the same epoch.
+    /// It is the key that checks what [`Signer::sign`] signs for the same epoch,
+    /// unless the scheme changes between the two calls; see [`Signer::for_epoch`].
     pub fn id(&self, epoch: Option<EpochNumber>) -> &T::SignatureKey {
-        match self.scheme(epoch) {
-            SchemeId::SlhDsa => self.slh_dsa_key.as_ref().unwrap_or(&self.bls_key),
-            SchemeId::Bls => &self.bls_key,
-        }
+        self.for_epoch(epoch).id()
     }
 
     /// Signs `data` with both the BLS and the SLH-DSA secret, for a vote of
@@ -162,6 +167,52 @@ impl<T: NodeType> Signer<T> {
         match self.memberships.membership().first_slh_dsa_epoch() {
             Some(first) if first <= epoch => SchemeId::SlhDsa,
             _ => SchemeId::Bls,
+        }
+    }
+}
+
+/// A [`Signer`] bound to one scheme, read once by [`Signer::for_epoch`].
+pub struct EpochSigner<'a, T: NodeType> {
+    signer: &'a Signer<T>,
+    scheme: SchemeId,
+}
+
+impl<'a, T: NodeType> EpochSigner<'a, T> {
+    /// The scheme this signer is bound to.
+    pub fn scheme(&self) -> SchemeId {
+        self.scheme
+    }
+
+    /// This node's public key of the bound scheme, or its BLS key when the
+    /// private key holds no secret of that scheme.
+    pub fn id(&self) -> &'a T::SignatureKey {
+        match self.scheme {
+            SchemeId::SlhDsa => self
+                .signer
+                .slh_dsa_key
+                .as_ref()
+                .unwrap_or(&self.signer.bls_key),
+            SchemeId::Bls => &self.signer.bls_key,
+        }
+    }
+
+    /// Signs `data` with the bound scheme.
+    ///
+    /// # Errors
+    /// If the key cannot sign `data` with that scheme.
+    pub fn sign(&self, data: &[u8]) -> Result<Signature<T>, SignError<T>> {
+        T::SignatureKey::sign(&self.signer.private_key, data, self.scheme)
+    }
+
+    /// Signs `data` with BLS when that is the bound scheme, and gives the
+    /// placeholder of [`SignatureKey::placeholder_signature`] for SLH-DSA.
+    ///
+    /// # Errors
+    /// If the key cannot sign `data` with BLS.
+    pub fn sign_or_placeholder(&self, data: &[u8]) -> Result<Signature<T>, SignError<T>> {
+        match self.scheme {
+            SchemeId::SlhDsa => Ok(T::SignatureKey::placeholder_signature()),
+            SchemeId::Bls => self.sign(data),
         }
     }
 }
