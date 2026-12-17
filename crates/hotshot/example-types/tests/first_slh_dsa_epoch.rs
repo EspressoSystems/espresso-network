@@ -181,8 +181,8 @@ fn signer_id_for_an_epoch_not_in_memory_below_the_first_slh_dsa_epoch_is_the_bls
     }
 }
 
-/// For an epoch not in memory, below the first SLH-DSA epoch, a signer makes no SLH-DSA
-/// signature. If it signs, its BLS key validates the signature.
+/// For an epoch not in memory, below the first SLH-DSA epoch, a signer signs with BLS, and its
+/// BLS key validates the signature.
 #[test]
 fn signer_makes_no_slh_dsa_signature_for_an_epoch_not_in_memory_below_the_first_slh_dsa_epoch() {
     let coordinator = coordinator(switched_membership());
@@ -190,13 +190,14 @@ fn signer_makes_no_slh_dsa_signature_for_an_epoch_not_in_memory_below_the_first_
     let validator = &quorum()[2];
     let signer = Signer::new(validator.private_key.clone(), coordinator);
 
-    if let Ok(signature) = signer.sign(Some(UNLOADED_BLS_EPOCH), DATA) {
-        assert!(
-            matches!(signature, ConsensusSignature::Bls(_)),
-            "{signature:?}"
-        );
-        assert!(form_key(validator, SchemeId::Bls).validate(&signature, DATA));
-    }
+    let signature = signer
+        .sign(Some(UNLOADED_BLS_EPOCH), DATA)
+        .expect("a BLS signature");
+    assert!(
+        matches!(signature, ConsensusSignature::Bls(_)),
+        "{signature:?}"
+    );
+    assert!(form_key(validator, SchemeId::Bls).validate(&signature, DATA));
 }
 
 /// When the membership knows no SLH-DSA epoch, a signer's key for an epoch not in memory is its

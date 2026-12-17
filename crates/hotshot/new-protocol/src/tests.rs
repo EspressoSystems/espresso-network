@@ -36,5 +36,6 @@ mod trace_contract;
 mod trace_recorder;
 mod transactions;
 mod transport_sender;
+mod unsigned_requests;
 mod upgrade;
 mod vid;

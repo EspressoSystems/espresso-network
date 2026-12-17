@@ -75,6 +75,23 @@ impl<T: NodeType> Signer<T> {
         T::SignatureKey::sign(&self.private_key, data, self.scheme(epoch))
     }
 
+    /// Signs `data` as [`Signer::sign`] does in a BLS epoch, and gives the placeholder of
+    /// [`SignatureKey::placeholder_signature`] in an SLH-DSA epoch, where stored records carry no
+    /// signature. It needs no SLH-DSA secret.
+    ///
+    /// # Errors
+    /// If the key cannot sign `data` in a BLS epoch.
+    pub fn sign_or_placeholder(
+        &self,
+        epoch: Option<EpochNumber>,
+        data: &[u8],
+    ) -> Result<Signature<T>, SignError<T>> {
+        match self.scheme(epoch) {
+            SchemeId::SlhDsa => Ok(T::SignatureKey::placeholder_signature()),
+            SchemeId::Bls => T::SignatureKey::sign(&self.private_key, data, SchemeId::Bls),
+        }
+    }
+
     /// This node's public key for a message of `epoch`, or of no epoch (`None`):
     /// its key of the scheme of that epoch's stake table, or the BLS key when
     /// the private key holds no secret of that scheme.
