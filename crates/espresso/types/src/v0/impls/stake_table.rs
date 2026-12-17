@@ -1579,7 +1579,7 @@ impl Fetcher {
         contract: Address,
         to_block: u64,
     ) -> anyhow::Result<Vec<(EventKey, StakeTableEvent)>> {
-        self.rescan_skipped_events(contract)
+        self.rescan_skipped_events(contract, to_block)
             .await
             .context("scanning L1 again for the events an older release skipped")?;
 
@@ -1676,13 +1676,19 @@ impl Fetcher {
     /// The event set is recorded only once the events are stored. A failure before that leaves
     /// the old event set, and the next call scans again.
     #[cfg(feature = "node")]
-    async fn rescan_skipped_events(&self, contract: Address) -> anyhow::Result<()> {
+    async fn rescan_skipped_events(&self, contract: Address, to_block: u64) -> anyhow::Result<()> {
         let scan = self.persistence.lock().await.load_events_scan().await?;
         let Some(scan) = scan.filter(|scan| scan.event_set < Self::EVENT_SET_VERSION) else {
             return Ok(());
         };
 
-        let events = if Self::emits_v4_events(&self.l1_client, contract).await {
+        // Not at the head of the L1 provider: one that lags below the cursor may not have seen
+        // the upgrade yet, and its answer would mark the store complete for good. At a block it
+        // lacks, the call fails instead. Any block from the cursor on answers for the blocks
+        // scanned, as a contract is not downgraded, and a provider without history is more
+        // likely to serve the later one.
+        let version_block = scan.last_l1_block.max(to_block);
+        let events = if Self::emits_v4_events(&self.l1_client, contract, version_block).await {
             tracing::warn!(
                 to_block = scan.last_l1_block,
                 "the stored stake table events were scanned without the StakeTableV4 events, \
@@ -1715,10 +1721,10 @@ impl Fetcher {
             .await
     }
 
-    /// Whether `contract` is a StakeTableV4 or later, which emit the events that
-    /// [`Self::EVENT_SET_VERSION`] 2 added.
+    /// Whether `contract` is a StakeTableV4 or later at the L1 block `block`. Those emit the
+    /// events that [`Self::EVENT_SET_VERSION`] 2 added.
     #[cfg(feature = "node")]
-    async fn emits_v4_events(l1_client: &L1Client, contract: Address) -> bool {
+    async fn emits_v4_events(l1_client: &L1Client, contract: Address, block: u64) -> bool {
         const V4: u8 = 4;
 
         let stake_table = StakeTableV3::new(contract, l1_client.provider.clone());
@@ -1729,7 +1735,13 @@ impl Fetcher {
             "stake table version",
             move || {
                 let stake_table = stake_table.clone();
-                Box::pin(async move { stake_table.getVersion().call().await })
+                Box::pin(async move {
+                    stake_table
+                        .getVersion()
+                        .block(BlockId::number(block))
+                        .call()
+                        .await
+                })
             },
         )
         .await;

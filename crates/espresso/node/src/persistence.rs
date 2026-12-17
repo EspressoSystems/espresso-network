@@ -325,6 +325,7 @@ mod tests {
     use staking_cli::demo::{DelegationConfig, StakingKeySet, StakingTransactions};
     use test_utils::reserve_tcp_port;
     use tokio::{spawn, time::sleep};
+    use url::Url;
     use vbs::version::Version;
     use versions::Upgrade;
 
@@ -2794,6 +2795,22 @@ mod tests {
             current_scan(v3_block)
         );
 
+        // An L1 provider behind the cursor has not seen what the contract became by then. Its
+        // StakeTableV3 does not say that the blocks scanned hold no StakeTableV4 event.
+        let ahead_of_l1 = v3_block + 1000;
+        let tmp = P::tmp_storage().await;
+        let scanned_ahead =
+            store_of_older_release::<P>(&tmp, ahead_of_l1, v3_events.clone()).await?;
+        let lagging_l1 = gives_up_at_once(network_config.l1_url())?;
+        assert_failed_rescan_keeps_the_store(
+            &scanned_ahead,
+            &lagging_l1,
+            st_addr,
+            ahead_of_l1,
+            &v3_events,
+        )
+        .await?;
+
         let to_block = upgrade_to_v4_and_update_slh_dsa_key(
             &network_config,
             &planned_txns,
@@ -2820,19 +2837,22 @@ mod tests {
         let tmp = P::tmp_storage().await;
         let old = store_of_older_release::<P>(&tmp, to_block, without_v4.clone()).await?;
 
-        assert_failed_rescan_keeps_the_store(&old, st_addr, to_block, &without_v4).await?;
+        let unreachable_l1 = unreachable_l1()?;
+        assert_failed_rescan_keeps_the_store(&old, &unreachable_l1, st_addr, to_block, &without_v4)
+            .await?;
         assert_rescanned_once(&old, &fresh, &l1_client, st_addr, to_block).await
     }
 
-    /// A rescan that cannot reach L1 gives up as the fetch does, by a panic once the retries
-    /// are spent. The store is as it was, to be scanned again.
+    /// A rescan that `l1_client` does not answer gives up as the fetch does, by a panic once the
+    /// retries are spent. The store is as it was, to be scanned again.
     async fn assert_failed_rescan_keeps_the_store<P: TestablePersistence>(
         old: &P,
+        l1_client: &L1Client,
         st_addr: Address,
         to_block: u64,
         stored: &[(EventKey, StakeTableEvent)],
     ) -> anyhow::Result<()> {
-        let rescan = fetcher(old, &unreachable_l1()?, st_addr);
+        let rescan = fetcher(old, l1_client, st_addr);
         let failed = std::panic::AssertUnwindSafe(
             rescan.fetch_and_store_stake_table_events(st_addr, to_block),
         )
@@ -2897,12 +2917,17 @@ mod tests {
     /// An L1 client that nothing answers and that does not retry.
     fn unreachable_l1() -> anyhow::Result<L1Client> {
         let nothing_listens = format!("http://localhost:{}", reserve_tcp_port()?);
+        gives_up_at_once(nothing_listens.parse()?)
+    }
+
+    /// An L1 client of `url` that does not retry.
+    fn gives_up_at_once(url: Url) -> anyhow::Result<L1Client> {
         L1ClientOptions {
             l1_retry_delay: Duration::from_millis(10),
             l1_events_max_retry_duration: Duration::ZERO,
             ..Default::default()
         }
-        .connect(vec![nothing_listens.parse()?])
+        .connect(vec![url])
     }
 
     /// The scan of a store that covers the current event set up to `last_l1_block`.
