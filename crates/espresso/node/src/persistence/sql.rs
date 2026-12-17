@@ -2499,6 +2499,7 @@ mod test {
             TestablePersistence as _, ValidatorWithoutSlhDsaKey, authenticated_map,
             slh_dsa_test_validators,
         },
+        testing::bls_signed_vid_share,
     };
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -2797,7 +2798,7 @@ mod test {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let vid_share = convert_proposal(
+        let vid_share = convert_proposal(bls_signed_vid_share(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
                 payload_commitment,
@@ -2806,11 +2807,9 @@ mod test {
                 epoch: None,
                 target_epoch: None,
                 common: avidm_param.clone(),
-            }
-            .to_proposal(&privkey)
-            .unwrap()
-            .clone(),
-        );
+            },
+            &privkey,
+        ));
 
         let quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
@@ -2932,7 +2931,7 @@ mod test {
                 .unwrap();
 
         let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
-        let vid = convert_proposal(
+        let vid = convert_proposal(bls_signed_vid_share(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: data_view,
                 payload_commitment,
@@ -2941,11 +2940,9 @@ mod test {
                 epoch: None,
                 target_epoch: None,
                 common: avidm_param,
-            }
-            .to_proposal(&privkey)
-            .unwrap()
-            .clone(),
-        );
+            },
+            &privkey,
+        ));
         let quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 epoch: None,

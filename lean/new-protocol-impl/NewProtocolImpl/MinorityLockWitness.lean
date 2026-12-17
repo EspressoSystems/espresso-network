@@ -94,9 +94,9 @@ theorem parentOf_number (u : Nat) : (parentOf u).blockHeader.blockNumber = ⟨u�
 theorem vOf_succ (u : Nat) : vOf (u + 1) = u + 3 := by simp [vOf]
 
 theorem vOf_inj {u u' : Nat} (h : vOf u = vOf u') : u = u' := by
-  unfold vOf at h; split at h <;> split at h <;> omega
+  unfold vOf at h; lia
 
-theorem vOf_ne_two (u : Nat) : vOf u ≠ 2 := by unfold vOf; split <;> omega
+theorem vOf_ne_two (u : Nat) : vOf u ≠ 2 := by unfold vOf; lia
 
 /-! ## The schedule -/
 
@@ -153,10 +153,10 @@ def pAt (k : PubKey) (u : Nat) : Nat := if u = 0 ∧ k = c then 8 else sAt u + 4
 theorem sAt_succ (u : Nat) : sAt (u + 1) = 9 + 6 * u := by simp [sAt]
 
 theorem pAt_ge (k : PubKey) (u : Nat) : sAt u + 4 ≤ pAt k u := by
-  unfold pAt sAt; split <;> split <;> omega
+  unfold pAt sAt; lia
 
 theorem pAt_le (k : PubKey) (u : Nat) : pAt k u ≤ sAt u + 8 := by
-  unfold pAt sAt; split <;> split <;> omega
+  unfold pAt sAt; lia
 
 /-- In views one and two, only the first block's payload has reached anyone, and not `c`. -/
 theorem pAt_small {k : PubKey} {u n : Nat} (h : pAt k u < n) (hn : n ≤ 8) : u = 0 ∧ k ≠ c := by
@@ -444,7 +444,7 @@ theorem viewGround {n : Nat} {v : ViewNumber} (hv : (H k n).ViewGround cfg v) : 
   rcases hv with ⟨x, hx, rfl⟩ | ⟨tc, htc, rfl⟩ | ⟨c1, c2, p, ⟨hr, -⟩, -⟩
   · rcases hasCert1 hx with rfl | ⟨u, rfl, hlt⟩
     · show 0 + 1 ≤ viewAt n
-      unfold viewAt; split <;> (try split) <;> (try split) <;> omega
+      unfold viewAt; lia
     · show (certOf (blk u)).view.toNat + 1 ≤ viewAt n
       rw [certOf_view]
       exact view_after u n hlt
@@ -586,7 +586,7 @@ theorem blk_justified (u n : Nat) (hn : sAt u + 1 ≤ n) :
   · rcases u with _ | u
     · exact Or.inl rfl
     · right; simp only [Nat.add_sub_cancel]
-      unfold sAt at hn ⊢; split at hn <;> split <;> omega
+      unfold sAt at hn ⊢; lia
   · rw [blk_view]
     show vOf u ≤ viewAt n
     rcases u with _ | u
@@ -729,7 +729,7 @@ theorem sent_proposal {k : PubKey} {j : Nat} {p : Proposal}
       rcases hasCert1 (Liveness.hasCert1_of_buildable hpj) with h | ⟨i', h, -⟩
       · rw [h, hvw] at hnext
         have h1 : 0 + 1 = vOf u := congrArg ViewNumber.toNat hnext
-        have hu : u = 0 := by unfold vOf at h1; split at h1 <;> omega
+        have hu : u = 0 := by unfold vOf at h1; lia
         subst hu
         exact ⟨h, by rw [hte]; rfl⟩
       · rw [h, hvw] at hnext
@@ -747,7 +747,7 @@ theorem sent_proposal {k : PubKey} {j : Nat} {p : Proposal}
         · rw [hte] at hte'; cases hte'
           rw [hvw] at htv
           have : 2 + 1 = vOf u := congrArg ViewNumber.toNat htv
-          unfold vOf at this; split at this <;> omega
+          unfold vOf at this; lia
       subst hu
       rw [hte] at hpj
       rcases hasCert1 hpj.1 with h | ⟨i', h, -⟩
@@ -818,7 +818,7 @@ theorem parent_ready {k : PubKey} (u : Nat) : ParentReady cfg (H k (sAt u + 2 + 
   rcases u with _ | w
   · exact Or.inl rfl
   · refine Or.inr (Or.inr ⟨blk w, hasProposal_of w ?_, ?_, ?_, Or.inr ?_⟩)
-    · rw [sAt_succ]; unfold sAt; split <;> omega
+    · rw [sAt_succ]; unfold sAt; lia
     · rw [blk_parent]; exact Nat.le_refl _
     · rw [blk_parent]; rfl
     · rw [blk_view]
@@ -879,7 +879,7 @@ theorem votes2 (k : PubKey) (u : Nat) (hu : u ≠ 0 ∨ k ≠ c) : ∃ j, j ≤ 
   refine Classical.byContradiction fun hneg => settled k (sAt u + 4) (.vote2 (certOf (blk u)))
     ⟨⟨blk u, Or.inr (Or.inl (recv_cert1 u (by omega))), hasProposal_of u (by omega),
       ⟨Nat.le_refl _, rfl⟩, Or.inr ?_⟩, notBehind, fun vote hs _ hvv => ?_, fun c2 hc2 _ hv2 => ?_,
-      hpast, by rw [certOf_view]; show 0 < vOf u; unfold vOf; split <;> omega,
+      hpast, by rw [certOf_view]; show 0 < vOf u; unfold vOf; lia,
       Kit.decidedBefore_of fun c2 hc2 => by
         obtain ⟨x, rfl, hlt⟩ := hasCert2 hc2
         rw [certOf_view]
@@ -926,20 +926,20 @@ variable (hv : ∀ b, BlockValid b)
 /-- The time of step `n`: the step, but view two's timer fires `τ = 25` after the nodes entered the view. -/
 def tm (n : Nat) : Nat := if n ≤ 4 then n else n + 23
 
-theorem tm_mono (n : Nat) : tm n ≤ tm (n + 1) := by unfold tm; split <;> split <;> omega
+theorem tm_mono (n : Nat) : tm n ≤ tm (n + 1) := by unfold tm; lia
 
-theorem tm_lt {i j : Nat} (h : i < j) : tm i < tm j := by unfold tm; split <;> split <;> omega
+theorem tm_lt {i j : Nat} (h : i < j) : tm i < tm j := by unfold tm; lia
 
 /-- Three steps after step `j` is within `Δ = 3` of its time, counted from GST `28`. -/
 theorem tm_within {i j t : Nat} (hi : i ≤ j + 3) (ht : tm j ≤ t) : tm i ≤ max t 28 + 3 := by
   have := Nat.le_max_left t 28
   have := Nat.le_max_right t 28
-  unfold tm at ht ⊢; split at ht <;> split <;> omega
+  unfold tm at ht ⊢; lia
 
 /-- Views one and two end within `Δ` of GST. -/
 theorem tm_early {i : Nat} (hi : i ≤ 8) (t : Nat) : tm i ≤ max t 28 + 3 := by
   have := Nat.le_max_right t 28
-  unfold tm; split <;> omega
+  unfold tm; lia
 
 /-- A payload arrives within `Δ` of its block's proposal, or, for the first at `c`, of GST. -/
 theorem tm_pAt (k : PubKey) {u j t : Nat} (hj : sAt u + 1 ≤ j) (ht : tm j ≤ t) :
@@ -1089,7 +1089,7 @@ theorem header_arrives {k : PubKey} {hk : C.Honest k} {n : Nat} {p : Proposal}
           omega
       · rw [← htv] at hlt
         have hi : vOf i < 3 := by rw [certOf_view] at hlt; exact hlt
-        obtain rfl : i = 0 := by unfold vOf at hi; split at hi <;> omega
+        obtain rfl : i = 0 := by unfold vOf at hi; lia
         exact Or.inr (Or.inl ⟨hpc, htv.symm, h6⟩)
   rcases hcase with ⟨hpc, hpv⟩ | ⟨hpc, hpv, hn⟩ | ⟨i, hpc, hpv, hi⟩
   · refine by_within hv (j := n) (n := 1) (by omega) (Nat.le_refl _) ⟨hdr 1, ?_, ?_⟩
@@ -1194,7 +1194,7 @@ theorem sync : Synchrony (net hv) 28 3 25 where
     rw [blk_view]
     exact recv_validated u (by omega)
   header _ _ _ _ _ _ hready := header_arrives hv hready
-  timeUnbounded _ _ T := ⟨T + 1, by show T < tm (T + 1); unfold tm; split <;> omega⟩
+  timeUnbounded _ _ T := ⟨T + 1, by show T < tm (T + 1); unfold tm; lia⟩
   timerNotEarly k _ n m v hin hnot hnm hinp := by
     obtain ⟨rfl, rfl⟩ := input_timeout hinp
     have h1 : 2 = viewAt (n + 1) := congrArg ViewNumber.toNat (inView_eq hin)
@@ -1215,18 +1215,18 @@ theorem sync : Synchrony (net hv) 28 3 25 where
     · have hlt : viewAt (n + 1) < viewAt 4 := by
         unfold viewAt; repeat' split
         all_goals omega
-      exact ⟨3, h3, by show tm 3 ≤ tm n + 25; unfold tm; split <;> split <;> omega,
+      exact ⟨3, h3, by show tm 3 ≤ tm n + 25; unfold tm; lia,
         Or.inr ⟨⟨viewAt 4⟩, hlt, inView 4⟩⟩
     by_cases h5 : n < 5
     · have h2 : viewAt (n + 1) = 2 := by
         unfold viewAt; repeat' split
         all_goals omega
-      refine ⟨5, by omega, by show tm 5 ≤ tm n + 25; unfold tm; split <;> split <;> omega, Or.inl ?_⟩
+      refine ⟨5, by omega, by show tm 5 ≤ tm n + 25; unfold tm; lia, Or.inl ?_⟩
       rw [h2]; rfl
     · have hlt : viewAt (n + 1) < viewAt (n + 7) := by
         unfold viewAt; repeat' split
         all_goals omega
-      exact ⟨n + 6, by omega, by show tm (n + 6) ≤ tm n + 25; unfold tm; split <;> split <;> omega,
+      exact ⟨n + 6, by omega, by show tm (n + 6) ≤ tm n + 25; unfold tm; lia,
         Or.inr ⟨⟨viewAt (n + 7)⟩, hlt, inView (n + 7)⟩⟩
 
 theorem rotation : LeaderRotation C leader := by
