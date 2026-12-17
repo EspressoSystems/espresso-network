@@ -2,6 +2,6 @@
     reads: &amp;impl <a class="trait" href="trait.HeaderProofReads.html" title="trait espresso_node::api::light_client::HeaderProofReads">HeaderProofReads</a>,
     root: <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u64.html">u64</a>,
     requested: BlockId&lt;<a class="struct" href="../../../espresso_types/v0/struct.SeqTypes.html" title="struct espresso_types::v0::SeqTypes">SeqTypes</a>&gt;,
-) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;HeaderProof, Error&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>The header <code>requested</code> with its block Merkle path at snapshot <code>root</code>.</p>
+) -&gt; <a class="type" href="https://docs.rs/anyhow/1.0.104/anyhow/type.Result.html" title="type anyhow::Result">Result</a>&lt;<a class="struct" href="../../../light_client/consensus/header/struct.HeaderProof.html" title="struct light_client::consensus::header::HeaderProof">HeaderProof</a>, Error&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>The header <code>requested</code> with its block Merkle path at snapshot <code>root</code>.</p>
 <p>Falls back to a path rebuilt from the newest snapshot when the state at <code>root</code> is pruned.</p>
 </div></details></section></div></main></body></html>
