@@ -1800,7 +1800,9 @@ impl MembershipPersistence for Persistence {
                 tracing::debug!(?persisted_l1_block, ?to_l1_block, "stored l1 is greater");
                 return Ok(());
             }
-            read_event_set(&events_dir, persisted_l1_block)?
+            // The blocks from here on are searched for the events this release asks for, which
+            // are fewer than those of a later release that recorded its event set.
+            read_event_set(&events_dir, persisted_l1_block)?.min(Fetcher::EVENT_SET_VERSION)
         } else {
             // A new scan covers the events this release asks for.
             Fetcher::EVENT_SET_VERSION

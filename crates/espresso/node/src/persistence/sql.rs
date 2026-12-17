@@ -2129,9 +2129,11 @@ impl MembershipPersistence for Persistence {
             )
             .await?;
             // A new scan covers the events this release asks for. An existing one keeps its
-            // event set until it is scanned again.
-            if last_processed_l1_block.is_none() {
-                record_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?;
+            // event set until it is scanned again, unless a later release recorded one with
+            // more events than the blocks from here on are searched for.
+            match last_processed_l1_block {
+                None => record_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?,
+                Some(_) => lower_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?,
             }
 
             tx.commit().await?;
@@ -2406,6 +2408,18 @@ async fn record_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow
         .bind(i32::try_from(event_set)?)
         .execute(tx.as_mut())
         .await?;
+    Ok(())
+}
+
+/// Record that the stored scan of stake table events covers no more than `event_set`.
+async fn lower_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow::Result<()> {
+    query(
+        "UPDATE stake_table_events_l1_block SET event_set_version = $1
+         WHERE id = 0 AND event_set_version > $1",
+    )
+    .bind(i32::try_from(event_set)?)
+    .execute(tx.as_mut())
+    .await?;
     Ok(())
 }
 

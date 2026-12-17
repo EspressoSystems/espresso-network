@@ -3636,6 +3636,13 @@ mod tests {
             )
         );
 
+        // A later release recorded an event set that this one does not ask for. The blocks
+        // this release scans are searched for its own.
+        storage.store_rescanned_events(CURRENT + 1, vec![]).await?;
+        assert_eq!(storage.load_events_scan().await?, scan(50, CURRENT + 1));
+        storage.store_events(55, vec![]).await?;
+        assert_eq!(storage.load_events_scan().await?, scan(55, CURRENT));
+
         // A scan that starts over is of this release again.
         storage.delete_stake_tables().await?;
         assert_eq!(storage.load_events_scan().await?, None);
