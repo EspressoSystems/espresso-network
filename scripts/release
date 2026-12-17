@@ -562,11 +562,13 @@ def render_fragments(fragments: list[Fragment], kind: NoteKind) -> str:
 def render_integrator_section(
     network: Network, since: str, fragments: list[Fragment], dev_image: str
 ) -> str:
-    """The `Test with:` line appears only when integrator fragments exist."""
-    text = render_fragments(fragments, INTEGRATOR_NOTES)
-    lines = [f"## {INTEGRATOR_NOTES.heading} for {network}{since}", "", text]
-    if _of_kind(fragments, INTEGRATOR_NOTES):
-        lines += ["", f"Test with: `docker pull {dev_image}`"]
+    lines = [
+        f"## {INTEGRATOR_NOTES.heading} for {network}{since}",
+        "",
+        render_fragments(fragments, INTEGRATOR_NOTES),
+        "",
+        f"Test with: `docker pull {dev_image}`",
+    ]
     return "\n".join(lines)
 
 
@@ -670,6 +672,10 @@ def publish_block_notes(body: str, network: Network) -> str | None:
     return notes.group(1) if notes else None
 
 
+def is_rollback(prev: Tag | None, target: Tag) -> bool:
+    return prev is not None and target < prev
+
+
 def render_publish_block(
     network: Network,
     prev: Tag | None,
@@ -679,9 +685,11 @@ def render_publish_block(
     fragments: list[Fragment],
     repo: str,
     base: Tag | None,
+    has_integrator_readme: bool,
 ) -> str:
-    """`base` is where the fragment range starts; it is only named when there is no `prev`."""
-    rollback = prev is not None and target < prev
+    """`base` is where the fragment range starts; it is only named when there is no `prev`.
+    `has_integrator_readme`: the target tag has `doc/integrator-notes/README.md`."""
+    rollback = is_rollback(prev, target)
     image = image_ref(repo, NODE_IMAGE, target)
     status = f"Deployable on **{network}** since {date}."
     if prev is not None:
@@ -697,7 +705,7 @@ def render_publish_block(
     if prev is not None and not rollback:
         compare = f"https://github.com/{repo}/compare/{prev}...{target}"
         sections.append(f"Compare: [{prev}...{target}]({compare})")
-    if not rollback:
+    if has_integrator_readme and not rollback:
         dev_image = image_ref(repo, DEV_NODE_IMAGE, target)
         sections.append(render_integrator_section(network, since, fragments, dev_image))
     heading = (
@@ -764,6 +772,7 @@ def plan_publish(
     whats_changed: WhatsChanged,
     date: str,
     repo: str,
+    has_integrator_readme: bool,
 ) -> tuple[Tag | None, list[ReleaseEdit]]:
     """Edits that make `target` the release for `network`: the target first, so its block carries
     prev before any holder is superseded and a rerun after a partial failure finds it. The first
@@ -785,7 +794,15 @@ def plan_publish(
     base = publish_base(prev, target, tags() if prev is None else [])
     fragments = collect(base, target) if base is not None else []
     block = render_publish_block(
-        network, prev, target, since, network_notes, fragments, repo, base
+        network,
+        prev,
+        target,
+        since,
+        network_notes,
+        fragments,
+        repo,
+        base,
+        has_integrator_readme,
     )
     body = with_block(release.body, network, block)
     action = _publish_action(existing, network)
@@ -1243,6 +1260,14 @@ class Git:
         if self.remote is not None:
             ref = f"+refs/tags/{tag}:refs/tags/{tag}"
             self._run(["git", "fetch", "--quiet", self.remote, ref])
+
+    def has_path(self, tag: Tag, path: str) -> bool:
+        cmd = ["git", "ls-tree", "--full-tree", "--name-only", str(tag), path]
+        try:
+            out = self._run(cmd)
+        except RuntimeError as e:
+            raise ValueError(f"tag {tag} not found") from e
+        return bool(out.strip())
 
     def tag_list(self, pattern: str) -> list[str]:
         return [
@@ -1845,8 +1870,9 @@ def cmd_tag(args: argparse.Namespace, git: Git, gh: Gh) -> int:
             return report_failure(gh, args.issue, "/tag", message, args.dry_run)
         if command.text is not None:
             message = (
-                "/tag takes no text; operator notes go in a fragment under "
-                f"{OPERATOR_NOTES.dir}/ (see {OPERATOR_NOTES.dir}/README.md)"
+                "/tag takes no text; notes go in a fragment under "
+                f"{OPERATOR_NOTES.dir}/ or {INTEGRATOR_NOTES.dir}/ "
+                "(see doc/software-releases.md)"
             )
             return report_failure(gh, args.issue, "/tag", message, args.dry_run)
         comment_explicit = command.arg
@@ -1926,6 +1952,14 @@ class PublishPlan:
     edits: list[ReleaseEdit]
     comment: str
     repo: str
+    has_integrator_readme: bool
+
+    @property
+    def images(self) -> tuple[str, ...]:
+        """The dev-node image is gated only when the block names it."""
+        if self.has_integrator_readme and not is_rollback(self.prev, self.target):
+            return PUBLISH_IMAGES
+        return (NODE_IMAGE,)
 
 
 def cmd_publish(args: argparse.Namespace, git: Git, gh: Gh) -> int:
@@ -1954,7 +1988,7 @@ def cmd_publish(args: argparse.Namespace, git: Git, gh: Gh) -> int:
     except ValueError as error:
         return fail(str(error))
     tag = str(target)
-    for name in PUBLISH_IMAGES:
+    for name in plan.images:
         try:
             found = gh.image_exists(plan.repo, name, tag)
         except RuntimeError as error:
@@ -1983,6 +2017,7 @@ def _plan_publish(
     repo, releases = gh.repo(), gh.release_list()
     network = cast(Network, command.network)
     git.fetch(target.version, [])
+    has_integrator_readme = git.has_path(target, f"{INTEGRATOR_NOTES.dir}/README.md")
     prev, edits = plan_publish(
         releases,
         target,
@@ -1993,11 +2028,14 @@ def _plan_publish(
         gh.generate_notes,
         datetime.now(UTC).date().isoformat(),
         repo,
+        has_integrator_readme,
     )
     comment = render_publish_comment(
         target, network, prev, repo, args.actor, args.run_url
     )
-    return PublishPlan(network, target, prev, edits, comment, repo)
+    return PublishPlan(
+        network, target, prev, edits, comment, repo, has_integrator_readme
+    )
 
 
 def _base_tags(git: Git, target: Tag) -> list[Tag]:

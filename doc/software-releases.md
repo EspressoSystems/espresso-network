@@ -90,9 +90,10 @@ A PR that needs operator action adds `doc/operator-notes/<topic>.md`, one that n
 `doc/integrator-notes/<topic>.md` (templates in their `README.md`); backports carry them. `/publish` writes them into
 the release body, one section each: the fragments added or edited since the previous release on that network, across
 release lines. The first publish on a network starts at the previous tag of the line, for `.0` the last tag of the
-previous line. Without fragments a section says `No operator action required.` or `No integrator action required.` With
-integrator fragments the section ends with the `espresso-dev-node:<tag>` image to test against. Fix a wrong fragment
-with a PR and tag again.
+previous line. Without fragments a section says `No operator action required.` or `No integrator action required.` The
+integrator section ends with the `espresso-dev-node:<tag>` image to test against. It is left out for tags without
+`doc/integrator-notes/README.md`, release lines cut before integrator notes existed. A rollback renders no fragments and
+no integrator section. Fix a wrong fragment with a PR and tag again.
 
 ### Publishing to a network
 
@@ -104,8 +105,8 @@ for that network only, such as an upgrade deadline. Tags that are never publishe
 
 - The title gets `[decaf]`, `[mainnet]` or both. The previous release on that network loses its marker and is marked
   superseded. Latest always follows mainnet.
-- Refused, with a tracker comment, unless `espresso-node:<tag>` and `espresso-dev-node:<tag>` both exist under
-  `ghcr.io/espressosystems/espresso-network/`.
+- Refused, with a tracker comment, unless `espresso-node:<tag>` exists under
+  `ghcr.io/espressosystems/espresso-network/`, and `espresso-dev-node:<tag>` when the network's block names it.
 - Rerun to recover from a failed run. `/publish <older tag> <network>` rolls back.
 - Do not edit release titles or the bot's `<!-- ... -->` markers by hand: they record what each network runs. The one
   exception is restoring a deleted release, see below.

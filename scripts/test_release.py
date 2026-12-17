@@ -696,6 +696,29 @@ class CmdTagBadComment(unittest.TestCase):
         self.assertFalse(runner.ran("git", "push"))
         self.assertFalse(runner.ran("gh", "release", "create"))
 
+    def test_release_cmd_tag_text_names_both_note_dirs_fails(self):
+        runner = FakeRunner(
+            {
+                ("gh", "repo", "view"): REPO,
+                ("gh", "issue", "comment"): "",
+                PERMISSION: "write",
+            }
+        )
+        args = argparse.Namespace(
+            issue=42,
+            branch="release-0.6.0",
+            comment="/tag\nUrgency: High",
+            explicit=None,
+            actor="alice",
+            run_url=None,
+            dry_run=False,
+        )
+        self.assertEqual(rel.cmd_tag(args, rel.Git(runner), rel.Gh(runner)), 1)
+        comment = next(c for c in runner.calls if c[:3] == ["gh", "issue", "comment"])
+        for text in ("doc/operator-notes/", "doc/integrator-notes/"):
+            self.assertIn(text, comment[-1])
+        self.assertIn("doc/software-releases.md", comment[-1])
+
     def test_release_cmd_tag_bot_marker_comments_fails(self):
         runner = FakeRunner(
             {
@@ -1586,6 +1609,32 @@ class Fragments(unittest.TestCase):
         self.assertFalse(runner.ran("git", "fetch"))
         self.assertFalse(runner.ran("git", "ls-remote"))
 
+    def test_release_git_has_path_ok(self):
+        runner = FakeRunner({("git", "ls-tree"): "doc/x/README.md\n"})
+        self.assertTrue(rel.Git(runner).has_path(t("0.7.0.3"), "doc/x/README.md"))
+        runner = FakeRunner({("git", "ls-tree"): ""})
+        self.assertFalse(rel.Git(runner).has_path(t("0.7.0.3"), "doc/x/README.md"))
+        self.assertEqual(
+            runner.calls,
+            [
+                [
+                    "git",
+                    "ls-tree",
+                    "--full-tree",
+                    "--name-only",
+                    "0.7.0.3",
+                    "doc/x/README.md",
+                ]
+            ],
+        )
+
+    def test_release_git_has_path_missing_tag_fails(self):
+        def run(argv):
+            raise RuntimeError("fatal: Not a valid object name 0.7.0.3")
+
+        with self.assertRaisesRegex(ValueError, "tag 0.7.0.3 not found"):
+            rel.Git(run).has_path(t("0.7.0.3"), "doc/x/README.md")
+
     def test_release_git_fetch_tag_refspec_ok(self):
         runner = FakeRunner({("git", "fetch"): ""})
         rel.Git(runner).fetch_tag(t("0.6.3.14"))
@@ -1650,6 +1699,7 @@ def plan(
         whats_changed or (lambda *_: GENERATED),
         date,
         REPO,
+        True,
     )
 
 
@@ -1781,7 +1831,7 @@ class FragmentRange(unittest.TestCase):
 
 
 class PublishBlock(unittest.TestCase):
-    def _block(self, prev, target, fragments, notes=None, base=None):
+    def _block(self, prev, target, fragments, notes=None, base=None, integrator=True):
         return rel.render_publish_block(
             "decaf",
             prev and t(prev),
@@ -1791,6 +1841,7 @@ class PublishBlock(unittest.TestCase):
             fragments,
             REPO,
             base and t(base),
+            integrator,
         )
 
     def test_release_publish_block_header_ok(self):
@@ -1863,7 +1914,15 @@ class PublishBlock(unittest.TestCase):
         block = self._block("0.7.0.1", "0.7.0.3", [frag()])
         self.assertIn("## Integrator actions for decaf since 0.7.0.1", block)
         self.assertIn(rel.INTEGRATOR_NOTES.empty, block)
+        self.assertIn("Test with: `docker pull", block)
+
+    def test_release_publish_block_no_integrator_readme_omits_section_ok(self):
+        block = self._block("0.7.0.1", "0.7.0.3", [frag()], integrator=False)
+        self.assertNotIn("Integrator", block)
         self.assertNotIn("Test with:", block)
+        lines = block.splitlines()
+        self.assertTrue(lines[-2].startswith("Compare:"), lines[-2:])
+        self.assertEqual(lines[-1], "<!-- /publish:decaf -->")
 
     def test_release_publish_block_first_publish_integrator_ok(self):
         block = self._block(None, "0.7.0.3", [ifrag()])
@@ -1922,6 +1981,7 @@ class PublishBlock(unittest.TestCase):
             [],
             REPO,
             None,
+            True,
         )
         once = rel.mark_superseded(block, "decaf", "0.7.0.4", "2026-10-23")
         twice = rel.mark_superseded(once, "decaf", "0.7.0.5", "2026-10-24")
@@ -2304,6 +2364,7 @@ class CmdPublish(unittest.TestCase):
                 ("git", "fetch"): "",
                 ("git", "diff"): "",
                 ("git", "show"): "### A\n",
+                ("git", "ls-tree"): "doc/integrator-notes/README.md\n",
                 (
                     "git",
                     "tag",
@@ -2490,6 +2551,50 @@ class CmdPublish(unittest.TestCase):
             "ghcr.io/espressosystems/espresso-network/espresso-dev-node:0.7.0.2 not found",
             comment[-1],
         )
+
+    def _no_dev_node(self, runner):
+        def run(argv):
+            if argv[:2] == ["curl", "-sS"] and "espresso-dev-node" in argv[-1]:
+                raise AssertionError("dev-node image must not be checked")
+            return runner(argv)
+
+        return run
+
+    def test_release_cmd_publish_rollback_skips_dev_node_gate_ok(self):
+        held = published([release("0.7.0.1"), release("0.7.0.2")], "0.7.0.2", "decaf")
+        rows = [release_row(r.tag, r.title, r.body) for r in held]
+        runner = self._runner(releases=rows)
+        run = self._no_dev_node(runner)
+        args = self._args("/publish 0.7.0.1 decaf", dry_run=True)
+        self.assertEqual(rel.cmd_publish(args, rel.Git(run), rel.Gh(run)), 0)
+        self.assertTrue(self._checked_node_manifest(runner, "0.7.0.1"))
+
+    def test_release_cmd_publish_no_integrator_readme_skips_dev_node_gate_ok(self):
+        runner = self._runner()
+        runner.responses[("git", "ls-tree")] = ""
+        run = self._no_dev_node(runner)
+        args = self._args(dry_run=True)
+        self.assertEqual(rel.cmd_publish(args, rel.Git(run), rel.Gh(run)), 0)
+        self.assertTrue(self._checked_node_manifest(runner, "0.7.0.2"))
+
+    def test_release_cmd_publish_missing_tag_comments_fails(self):
+        runner = self._runner()
+
+        def run(argv):
+            if argv[:2] == ["git", "ls-tree"]:
+                raise RuntimeError("fatal: Not a valid object name 0.7.0.2")
+            return runner(argv)
+
+        code = rel.cmd_publish(self._args(), rel.Git(run), rel.Gh(run))
+        self.assertEqual(code, 1)
+        self.assertFalse(runner.ran("gh", "release", "edit"))
+        comment = next(c for c in runner.calls if c[:3] == ["gh", "issue", "comment"])
+        self.assertIn("/publish failed: tag 0.7.0.2 not found", comment[-1])
+
+    @staticmethod
+    def _checked_node_manifest(runner, tag):
+        suffix = f"espresso-node/manifests/{tag}"
+        return any(c[-1].endswith(suffix) for c in runner.calls)
 
     def _failing_gate_runner(self):
         runner = self._runner()
