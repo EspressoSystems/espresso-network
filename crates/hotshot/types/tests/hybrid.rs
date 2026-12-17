@@ -525,6 +525,18 @@ fn verify_rejects_halves_swapped_between_two_signers() {
     );
 }
 
+/// Both halves of junk fail, and the Ed448 half is checked first: it costs a fraction of an
+/// SLH-DSA verification, so junk from the network is rejected before the expensive check.
+#[test]
+fn verify_checks_the_ed448_half_first() {
+    let key = generated_key();
+
+    let junk = filler_signature(7);
+
+    let result = key.public_key().verify(MESSAGE, &junk);
+    assert!(matches!(result, Err(Error::Ed448(_))), "{result:?}");
+}
+
 #[test]
 fn signature_holds_its_halves() {
     let (slh_dsa, ed448) = filler_halves(1, 3);
