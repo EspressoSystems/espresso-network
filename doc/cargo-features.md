@@ -72,6 +72,11 @@ The same feature gates Ed448 in `hotshot_types::ed448`. Without it, keys and sig
 serialize, but `Ed448PubKey::verify` and `Ed448PrivKey::sign` return `Error::Unsupported`, and so does parsing a secret
 key, which derives its public key. Key generation is compiled out. A zkVM build cannot check Ed448 signatures yet.
 
+Hybrid keys and signatures in `hotshot_types::hybrid` pair an SLH-DSA value with an Ed448 value, and a hybrid signature
+or certificate holds only if both halves verify. Without the feature, `HybridPubKey::verify` and `HybridQc::check`
+therefore fail on the Ed448 half (`Error::Ed448` and `HybridQcError::Ed448Signature`, both from `Unsupported`), and
+`HybridPrivKey::sign` fails.
+
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
 OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and

@@ -40,6 +40,21 @@ pub trait ParameterSet:
     /// `TaggedBase64` form.
     const DUAL_CERTIFICATE_TAG: &'static str;
 
+    /// The tag of a hybrid public key, a key of this set and an Ed448 key, in its `TaggedBase64`
+    /// form.
+    const HYBRID_PUBLIC_KEY_TAG: &'static str;
+
+    /// The tag of a hybrid signature, a signature of this set and an Ed448 signature of the same
+    /// labelled message, in its `TaggedBase64` form.
+    const HYBRID_SIGNATURE_TAG: &'static str;
+
+    /// The tag of a hybrid certificate's signatures in their `TaggedBase64` form.
+    const HYBRID_CERTIFICATE_TAG: &'static str;
+
+    /// What each half of a hybrid signature signs before the message. It names the construction
+    /// and the set, and a `/` ends each part, so no set's label is a prefix of another's.
+    const HYBRID_LABEL: &'static [u8];
+
     /// Length of a public key, in bytes: `PK.seed` and `PK.root`.
     const PUBLIC_KEY_LEN: usize = 2 * Self::N;
 
@@ -77,6 +92,11 @@ macro_rules! parameter_sets {
             const CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_QC");
             const DUAL_CERTIFICATE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_QC");
             const DUAL_SIGNATURE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_SIG");
+            const HYBRID_CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_ED448_QC");
+            const HYBRID_LABEL: &'static [u8] =
+                concat!("ESPRESSO-HYBRID-V1/", $name, "/Ed448/").as_bytes();
+            const HYBRID_PUBLIC_KEY_TAG: &'static str = concat!("SLH_DSA_", $tag, "_ED448_VER_KEY");
+            const HYBRID_SIGNATURE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_ED448_SIG");
             const N: usize = $n;
             const NAME: &'static CStr = nul_terminated(concat!($name, "\0"));
             const PUBLIC_KEY_TAG: &'static str = concat!("SLH_DSA_", $tag, "_VER_KEY");
