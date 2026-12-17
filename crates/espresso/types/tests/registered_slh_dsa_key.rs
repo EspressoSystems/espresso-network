@@ -1,6 +1,7 @@
-//! The SLH-DSA key registered for a member of an epoch's stake table, as the validator records
-//! the epoch was selected with hold it. A vote for an upgrade to the signing version is checked
-//! against it.
+//! The SLH-DSA and BLS keys registered for a member of an epoch's stake table, as the validator
+//! records the epoch was selected with hold them. A vote for an upgrade to the signing version is
+//! checked against the SLH-DSA key. The network lists a member of an SLH-DSA epoch under the BLS
+//! key too.
 //!
 //! The committees are built from stored stake tables, which keep their validator records, and
 //! from the configured genesis table, which keeps none.
@@ -375,5 +376,146 @@ impl MembershipPersistence for StoredStakes {
         _limit: u64,
     ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         Ok(vec![])
+    }
+}
+
+/// From the signing version a member is named by its SLH-DSA key, and the BLS key on its record
+/// is how a node behind the switch still names itself. That BLS key carries no stake.
+#[tokio::test]
+async fn registered_bls_key_of_a_member_of_an_slh_dsa_table_is_the_bls_key_of_its_record() {
+    let validators = [validator(71, 3000), validator(72, 1000)];
+    let committees = reloaded(stored_table(validators.clone()), SchemeId::SlhDsa).await;
+    let snapshot = stored_snapshot(&committees);
+
+    for v in &validators {
+        let registered = snapshot.registered_bls_key(&slh_dsa_key(v));
+        assert_eq!(registered, Some(bls_key(v)), "validator {}", v.account);
+        assert!(
+            snapshot.stake(&registered.unwrap()).is_none(),
+            "validator {}: the BLS key is not a stake-table key",
+            v.account
+        );
+    }
+}
+
+/// An SLH-DSA table does not name a member by its BLS key, so that key has no registered BLS
+/// key. Nor has a key of a validator outside the committee, or a genesis member's key.
+#[tokio::test]
+async fn registered_bls_key_of_a_key_outside_an_slh_dsa_table_is_none() {
+    let member = validator(73, 3000);
+    let committees = reloaded(
+        stored_table([member.clone(), validator(74, 1000)]),
+        SchemeId::SlhDsa,
+    )
+    .await;
+    let snapshot = stored_snapshot(&committees);
+    let outsider = validator(75, 1000);
+
+    for key in [
+        bls_key(&member),
+        bls_key(&outsider),
+        slh_dsa_key(&outsider),
+        genesis_peer(0).stake_table_entry.stake_key,
+    ] {
+        assert_eq!(snapshot.registered_bls_key(&key), None, "{key}");
+    }
+}
+
+/// Below the signing version a member is named by its BLS key, which is the key its record
+/// holds. This holds also for a member without an SLH-DSA key.
+#[tokio::test]
+async fn registered_bls_key_of_a_member_of_a_bls_table_is_its_own_key() {
+    let validators = [
+        validator(76, 3000),
+        validator(77, 1000),
+        without_slh_dsa_key(validator(78, 2000)),
+    ];
+    let committees = reloaded(stored_table(validators.clone()), SchemeId::Bls).await;
+    let snapshot = stored_snapshot(&committees);
+
+    for v in &validators {
+        assert_eq!(
+            snapshot.registered_bls_key(&bls_key(v)),
+            Some(bls_key(v)),
+            "validator {}",
+            v.account
+        );
+    }
+}
+
+/// A BLS table does not name a member by its SLH-DSA key, so that key has no registered BLS
+/// key. Nor has a key of a validator outside the committee, or a genesis member's key.
+#[tokio::test]
+async fn registered_bls_key_of_a_key_outside_a_bls_table_is_none() {
+    let member = validator(79, 3000);
+    let committees = reloaded(
+        stored_table([member.clone(), validator(80, 1000)]),
+        SchemeId::Bls,
+    )
+    .await;
+    let snapshot = stored_snapshot(&committees);
+    let outsider = validator(81, 1000);
+
+    for key in [
+        slh_dsa_key(&member),
+        bls_key(&outsider),
+        slh_dsa_key(&outsider),
+        genesis_peer(0).stake_table_entry.stake_key,
+    ] {
+        assert_eq!(snapshot.registered_bls_key(&key), None, "{key}");
+    }
+}
+
+/// The configured genesis table keeps no validator records, so no member of the first epoch or
+/// the epoch after it has a registered BLS key, not even its own.
+#[tokio::test]
+async fn registered_bls_key_in_the_genesis_seeded_epochs_is_none() {
+    let committees = reloaded(stored_table([validator(82, 3000)]), SchemeId::Bls).await;
+
+    for epoch in [FIRST_EPOCH, FIRST_EPOCH + 1] {
+        let snapshot = committees
+            .snapshot(epoch)
+            .unwrap_or_else(|| panic!("epoch {epoch} is seeded with the genesis table"));
+        let keys: Vec<_> = snapshot
+            .stake_table()
+            .map(|peer| peer.stake_table_entry.stake_key)
+            .collect();
+        assert!(!keys.is_empty(), "epoch {epoch} has members");
+        for key in keys {
+            assert_eq!(
+                snapshot.registered_bls_key(&key),
+                None,
+                "epoch {epoch}, {key}"
+            );
+        }
+    }
+}
+
+/// From the signing version a validator may register no BLS key. It is a member, named by its
+/// SLH-DSA key, but it has no registered BLS key.
+#[tokio::test]
+async fn registered_bls_key_of_an_slh_dsa_member_without_a_bls_key_is_none() {
+    let without_key = without_bls_key(validator(84, 2000));
+    let committees = reloaded(
+        stored_table([validator(83, 3000), without_key.clone()]),
+        SchemeId::SlhDsa,
+    )
+    .await;
+    let snapshot = stored_snapshot(&committees);
+    assert!(
+        snapshot.stake(&slh_dsa_key(&without_key)).is_some(),
+        "the validator without a BLS key is a member"
+    );
+
+    assert_eq!(
+        snapshot.registered_bls_key(&slh_dsa_key(&without_key)),
+        None
+    );
+}
+
+fn without_bls_key(v: RegisteredValidator<BLSPubKey>) -> RegisteredValidator<BLSPubKey> {
+    RegisteredValidator {
+        stake_table_key: None,
+        ..v
     }
 }

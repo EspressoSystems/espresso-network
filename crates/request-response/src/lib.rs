@@ -520,14 +520,20 @@ impl<
         let self_clone = Arc::clone(self);
 
         // Attempt to acquire a permit for the request. Warn if there are too many requests currently being processed
-        // either globally or per-key
-        let permit = incoming_requests.try_acquire(request_message.public_key.clone());
+        // either globally or per source. A source holds one allowance, whichever of its keys the
+        // request names, so it is kept under the source's smallest key.
+        let source_key = source_keys
+            .iter()
+            .min()
+            .unwrap_or(&request_message.public_key)
+            .clone();
+        let permit = incoming_requests.try_acquire(source_key);
         match permit {
             Ok(ref permit) => permit,
             Err(NamedSemaphoreError::PerKeyLimitReached) => {
                 info!(
-                    "Failed to process request from {}: too many requests from the same key are \
-                     already being processed",
+                    "Failed to process request from {}: too many requests from the same source \
+                     are already being processed",
                     request_message.public_key
                 );
                 return;

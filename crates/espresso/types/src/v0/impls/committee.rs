@@ -1798,6 +1798,17 @@ impl MembershipSnapshot<SeqTypes> for EpochSnapshot {
             .consensus_key(SchemeId::SlhDsa)
     }
 
+    /// Read from the validator record the committee was selected with, like
+    /// `registered_slh_dsa_key`.
+    fn registered_bls_key(&self, key: &PubKey) -> Option<PubKey> {
+        let committee = &self.inner.committee;
+        let address = committee.address_mapping.get(key)?;
+        committee
+            .validators
+            .get(address)?
+            .consensus_key(SchemeId::Bls)
+    }
+
     fn has_stake(&self, key: &PubKey) -> bool {
         self.stake(key)
             .map(|x| x.stake_table_entry.stake() > U256::ZERO)
