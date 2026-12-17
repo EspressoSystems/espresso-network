@@ -15,5 +15,9 @@ refinery-core = { workspace = true }
 sqlx          = { workspace = true }
 time          = { workspace = true, features = ["parsing"] }
 
+[dev-dependencies]
+sqlx  = { workspace = true, features = ["sqlite"] }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

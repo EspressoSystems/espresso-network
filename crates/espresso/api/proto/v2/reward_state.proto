@@ -98,8 +98,11 @@ message GetRewardMerkleTreeV2Request {
 }
 
 message RewardMerkleTreeV2Response {
-  // bincode-serialized `RewardMerkleTreeV2Data`, base64 in JSON
-  bytes tree = 1;
+  // The tree, tagged by type: bincode-serialized, base64 in JSON, in a field named after its type.
+  // A reader refuses a tree of a type it does not know
+  oneof tree {
+    bytes reward_merkle_tree_v2_data = 1;
+  }
 }
 
 // The reward tree, backed by RewardMerkleTreeV2. The height of the newest persisted snapshot is one

@@ -2,7 +2,16 @@
 //!
 //! They are for the tables of a store in a Postgres database that other stores share, or in a
 //! SQLite database of one process (feature `sqlite`).
+//!
+//! Binaries a release apart share a database while a deployment upgrades, and a binary rolled back
+//! by a release runs against the tables its successor migrated. So a migration leaves the database
+//! usable by the release before it. Adding a table, or a column that is nullable or has a default,
+//! always does. Removing a table or column, rewriting values into a format the earlier release
+//! cannot read, or adding a constraint its writes break, waits for a release after the one that
+//! stopped depending on the old shape. refinery logs an error for each migration a binary finds in
+//! the database but does not know, at every start of a binary older than the database.
 
+use anyhow::ensure;
 use async_trait::async_trait;
 use refinery_core::{
     Migration, Runner,
@@ -17,8 +26,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// migrations applied, so that stores sharing a database keep theirs apart. The transaction holds
 /// the advisory lock `lock`, which orders the processes that start together. It runs on a
 /// connection of the pool, so it sees the database as the pool's other connections do, schema
-/// included. A database with a migration that `migrations` lacks is refused, so that a binary does
-/// not run against tables a newer one changed.
+/// included. A database with a migration that `migrations` lacks, from a newer binary, is taken
+/// as it is, since every migration leaves the database usable by the release before it.
 ///
 /// # Usage
 ///
@@ -67,6 +76,11 @@ fn parse(migrations: &[(&str, &str)]) -> anyhow::Result<Vec<Migration>> {
     Ok(parsed)
 }
 
+/// Applies the `migrations` that the database of `connection` lacks, recording them in `table`.
+///
+/// A database with migrations from a newer binary is taken as it is. A database that lacks one
+/// of `migrations` but has a later one, as when a release branch numbered a migration after it,
+/// is refused, since refinery does not apply a migration earlier than the database's latest.
 async fn run<DB>(
     connection: &mut DB::Connection,
     table: &str,
@@ -76,11 +90,22 @@ where
     DB: Database,
     for<'c> Migrator<'c, DB>: AsyncMigrate + Send,
 {
-    Runner::new(migrations)
+    let mut runner = Runner::new(migrations)
         .set_grouped(true)
-        .set_migration_table_name(table)
-        .run_async(&mut Migrator::<DB>(connection))
-        .await?;
+        .set_abort_missing(false);
+    runner.set_migration_table_name(table);
+    let mut migrator = Migrator::<DB>(connection);
+    runner.run_async(&mut migrator).await?;
+    let applied = runner.get_applied_migrations_async(&mut migrator).await?;
+    let skipped: Vec<_> = migrations
+        .iter()
+        .filter(|migration| !applied.iter().any(|a| a.version() == migration.version()))
+        .map(Migration::name)
+        .collect();
+    ensure!(
+        skipped.is_empty(),
+        "the database lacks migrations {skipped:?} but has later ones"
+    );
     Ok(())
 }
 
@@ -145,4 +170,69 @@ where
     for<'r> i32: Decode<'r, DB> + Type<DB>,
     usize: sqlx::ColumnIndex<DB::Row>,
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{Connection, SqliteConnection};
+
+    use super::*;
+
+    const TABLE: &str = "test_migrations";
+
+    const FIRST: (&str, &str) = ("V1__first", "CREATE TABLE first (id INTEGER)");
+
+    const SECOND: (&str, &str) = ("V2__second", "CREATE TABLE second (id INTEGER)");
+
+    const THIRD: (&str, &str) = ("V3__third", "CREATE TABLE third (id INTEGER)");
+
+    /// A binary applies the migrations a database lacks.
+    #[tokio::test]
+    async fn applies_the_migrations_a_database_lacks() {
+        let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        migrate_with(&mut connection, &[FIRST]).await;
+        migrate_with(&mut connection, &[FIRST, SECOND]).await;
+        assert_eq!(applied(&mut connection).await, 2);
+        sqlx::query("SELECT id FROM second")
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
+    }
+
+    /// A binary a release behind uses a database that its successor migrated further, and
+    /// applies nothing.
+    #[tokio::test]
+    async fn uses_a_database_a_newer_binary_migrated() {
+        let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        migrate_with(&mut connection, &[FIRST, SECOND]).await;
+        migrate_with(&mut connection, &[FIRST]).await;
+        assert_eq!(applied(&mut connection).await, 2);
+    }
+
+    /// A database that lacks a migration but has a later one is refused, since the migration
+    /// would never be applied.
+    #[tokio::test]
+    async fn refuses_a_database_with_a_later_migration_than_one_it_lacks() {
+        let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        migrate_with(&mut connection, &[FIRST, THIRD]).await;
+        let migrations = parse(&[FIRST, SECOND, THIRD]).unwrap();
+        let err = run::<sqlx::Sqlite>(&mut connection, TABLE, &migrations)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("second"), "{err:#}");
+    }
+
+    async fn migrate_with(connection: &mut SqliteConnection, migrations: &[(&str, &str)]) {
+        run::<sqlx::Sqlite>(connection, TABLE, &parse(migrations).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// How many migrations the database records as applied.
+    async fn applied(connection: &mut SqliteConnection) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {TABLE}"))
+            .fetch_one(connection)
+            .await
+            .unwrap()
+    }
 }

@@ -399,21 +399,4 @@ mod tests {
         let epochs = store.stored_stake_epochs().await.unwrap();
         assert_eq!(epochs.len(), 16);
     }
-
-    /// A database with a migration this binary does not know is refused.
-    #[tokio::test]
-    async fn refuses_a_database_from_a_newer_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = pool(&dir.path().join("membership.db")).await;
-        Sqlite::new(pool.clone()).await.unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
-             VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        let err = Sqlite::new(pool).await.err().expect("refused");
-        assert!(format!("{err:#}").contains("missing"), "{err:#}");
-    }
 }

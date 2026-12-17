@@ -32,11 +32,10 @@ use hotshot_types::{
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
     traits::block_contents::BlockHeader,
 };
-use serde::de::DeserializeOwned;
 use store_api::{
     BlockState, Bounds, HeightTotals, ITEMS_LIMIT, Item, Lookup, Missing, Order, Part, Parts,
     PayloadIndex, PayloadInfo, RangeTotals, Record, TRANSACTION_PLACES_LIMIT, TransactionPlace,
-    encoding::{decode, encode},
+    encoding::{Stored, decode, encode},
 };
 use tokio::sync::watch;
 
@@ -349,7 +348,7 @@ impl ChainStore {
         self.backend.lease(name, holder, ttl).await
     }
 
-    async fn decoded_part<T: DeserializeOwned>(
+    async fn decoded_part<T: Stored>(
         &self,
         height: BlockNumber,
         part: Part,

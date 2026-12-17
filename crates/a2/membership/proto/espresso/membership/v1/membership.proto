@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package espresso.membership.v1;
+
+// The parts of an epoch's membership a store keeps, in the store's encoding: a format byte, then
+// one of these messages. Registered validators, L1 stake-table events and checkpoints are JSON
+// instead, as `espresso-node` keeps them.
+//
+// A reader must know how to decode every value it finds, including values written by an earlier or
+// a later version of the store. Fields are only ever added, so a reader skips fields it does not
+// know and takes the default for fields a writer left out. A value of a protocol type, such as a
+// header, is its bincode encoding in a field named after the type, inside a `oneof`. A later type of
+// the same value is a new field of that `oneof`, so a reader that does not know it fails on it
+// rather than misread its bytes.
+//
+// A release that adds a field or a type only reads it, and a later release writes it, so that
+// binaries a release apart that share the store read each other's values.
+
+// The stake table of an epoch.
+message Stake {
+  oneof validators {
+    bytes authenticated_validator_map = 1;
+  }
+
+  // The block reward, 32 bytes, big-endian; absent until known.
+  optional bytes block_reward = 2;
+
+  // Absent until known.
+  StakeTableHash hash = 3;
+
+  // The scheme of the keys that name the validators.
+  Scheme scheme = 4;
+}
+
+message StakeTableHash {
+  oneof hash {
+    bytes stake_table_hash = 1;
+  }
+}
+
+enum Scheme {
+  SCHEME_BLS = 0;
+  SCHEME_SLH_DSA = 1;
+}
+
+message DrbResult {
+  // 32 bytes.
+  bytes drb_result = 1;
+}
+
+// The progress of a DRB computation.
+message DrbInput {
+  oneof input {
+    bytes drb_input = 1;
+  }
+}
+
+// The header of the epoch's root block.
+message EpochRoot {
+  oneof root {
+    bytes header = 1;
+  }
+}

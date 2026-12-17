@@ -23,6 +23,7 @@ consensus-store  = { workspace = true }
 espresso-types   = { workspace = true }
 hotshot-types    = { workspace = true }
 indexmap         = { workspace = true }
+prost            = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 sqlx             = { workspace = true, optional = true }
@@ -30,6 +31,9 @@ sqlx-refinery    = { workspace = true, optional = true }
 thiserror        = { workspace = true }
 tokio            = { workspace = true }
 tracing          = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 committable     = { workspace = true }

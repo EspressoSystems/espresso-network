@@ -50,6 +50,7 @@ alloy                 = { workspace = true }
 consensus-store       = { workspace = true, features = ["testing"] }
 espresso-types        = { workspace = true, features = ["testing"] }
 hotshot-example-types = { workspace = true }
+prost                 = { workspace = true }
 reqwest               = { workspace = true }
 test-utils            = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

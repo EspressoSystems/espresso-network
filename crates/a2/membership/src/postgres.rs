@@ -491,23 +491,6 @@ mod tests {
         assert_eq!(store.retained, None);
     }
 
-    /// A database with a migration this binary does not know is refused.
-    #[tokio::test]
-    async fn refuses_a_database_from_a_newer_binary() {
-        let db = TmpPostgres::init().await;
-        let pool = PgPool::connect(&db.url()).await.unwrap();
-        Postgres::new(pool.clone()).await.unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum)
-             VALUES (999999, 'newer', '2026-12-07T00:00:00Z', '0')"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        let err = Postgres::new(pool).await.err().expect("refused");
-        assert!(format!("{err:#}").contains("missing"), "{err:#}");
-    }
-
     /// Processes that start together on an empty database all create the tables, or find them.
     #[tokio::test]
     async fn processes_start_together() {

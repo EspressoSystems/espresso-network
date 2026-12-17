@@ -35,11 +35,11 @@ use url::Url;
 use crate::{
     BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
     PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
-    Totals, TransactionPlace,
+    Totals, TransactionPlace, encoding,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
-        MAX_MESSAGE_SIZE, chunks, decode, decode_json, decode_maybe, encode, encode_json, limit_to,
-        part_from, part_to, parts_to, place_from, range_from, range_to,
+        MAX_MESSAGE_SIZE, chunks, decode_json, encode, encode_json, limit_to, part_from, part_to,
+        parts_to, place_from, range_from, range_to,
     },
 };
 
@@ -109,7 +109,7 @@ impl Store for RemoteStore {
     async fn item(&self, height: BlockNumber) -> anyhow::Result<Option<Item>> {
         let request = proto::GetItemRequest { height: *height };
         let response = self.client().get_item(request).await?.into_inner();
-        decode_maybe(response.item).context("decoding an item")
+        encoding::decode_maybe(response.item).context("decoding an item")
     }
 
     async fn items(&self, heights: Range<BlockNumber>) -> anyhow::Result<Vec<Item>> {
@@ -121,20 +121,20 @@ impl Store for RemoteStore {
         response
             .items
             .iter()
-            .map(|item| decode(item).context("decoding an item"))
+            .map(|item| encoding::decode(item).context("decoding an item"))
             .collect()
     }
 
     async fn vid_common(&self, height: BlockNumber) -> anyhow::Result<Option<VidCommon>> {
         let request = proto::GetVidCommonRequest { height: *height };
         let response = self.client().get_vid_common(request).await?.into_inner();
-        decode_maybe(response.vid_common).context("decoding VID common data")
+        encoding::decode_maybe(response.vid_common).context("decoding VID common data")
     }
 
     async fn cert2(&self, height: BlockNumber) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
         let request = proto::GetCert2Request { height: *height };
         let response = self.client().get_cert2(request).await?.into_inner();
-        decode_maybe(response.cert2).context("decoding a Certificate2")
+        encoding::decode_maybe(response.cert2).context("decoding a Certificate2")
     }
 
     async fn state_cert(
@@ -143,13 +143,13 @@ impl Store for RemoteStore {
     ) -> anyhow::Result<Option<LightClientStateUpdateCertificateV2<SeqTypes>>> {
         let request = proto::GetStateCertRequest { height: *height };
         let response = self.client().get_state_cert(request).await?.into_inner();
-        decode_maybe(response.state_cert).context("decoding a state certificate")
+        encoding::decode_maybe(response.state_cert).context("decoding a state certificate")
     }
 
     async fn state(&self, height: BlockNumber) -> anyhow::Result<Option<BlockState>> {
         let request = proto::GetStateRequest { height: *height };
         let response = self.client().get_state(request).await?.into_inner();
-        decode_maybe(response.state).context("decoding a state")
+        encoding::decode_maybe(response.state).context("decoding a state")
     }
 
     async fn record(&self, height: BlockNumber) -> anyhow::Result<Option<Record>> {
@@ -358,7 +358,7 @@ impl Store for RemoteStore {
     async fn drb_input(&self, epoch: u64) -> anyhow::Result<Option<DrbInput>> {
         let request = proto::GetDrbInputRequest { epoch };
         let response = self.client().get_drb_input(request).await?.into_inner();
-        decode_maybe(response.input).context("decoding DRB progress")
+        encoding::decode_maybe(response.input).context("decoding DRB progress")
     }
 
     async fn payload(
@@ -416,7 +416,7 @@ impl Store for RemoteStore {
     ) -> anyhow::Result<Option<Vec<PeerConfig<SeqTypes>>>> {
         let request = proto::GetStakeTableRequest { epoch: *epoch };
         let response = self.client().get_stake_table(request).await?.into_inner();
-        decode_maybe(response.table).context("decoding a stake table")
+        encoding::decode_maybe(response.table).context("decoding a stake table")
     }
 
     async fn service_records(
@@ -436,14 +436,14 @@ impl Store for RemoteStore {
     async fn state_row(&self, height: BlockNumber) -> anyhow::Result<Option<StateRow>> {
         let request = proto::GetStateRowRequest { height: *height };
         let response = self.client().get_state_row(request).await?.into_inner();
-        decode_maybe(response.row).context("decoding a state row")
+        encoding::decode_maybe(response.row).context("decoding a state row")
     }
 
     async fn newest_state_row(&self) -> anyhow::Result<Option<(BlockNumber, StateRow)>> {
         let request = proto::GetNewestStateRowRequest {};
         let response = self.client().get_newest_state_row(request).await?;
         let response = response.into_inner();
-        let row = decode_maybe(response.row).context("decoding a state row")?;
+        let row = encoding::decode_maybe(response.row).context("decoding a state row")?;
         Ok(response
             .height
             .zip(row)
@@ -453,7 +453,7 @@ impl Store for RemoteStore {
     async fn reward_balances(&self, height: BlockNumber) -> anyhow::Result<Option<StoredRewards>> {
         let request = proto::GetRewardBalancesRequest { height: *height };
         let response = self.client().get_reward_balances(request).await?;
-        decode_maybe(response.into_inner().rewards).context("decoding reward balances")
+        encoding::decode_maybe(response.into_inner().rewards).context("decoding reward balances")
     }
 
     async fn chain_config(
@@ -464,13 +464,14 @@ impl Store for RemoteStore {
             commitment: encode(&commitment)?,
         };
         let response = self.client().get_chain_config(request).await?;
-        decode_maybe(response.into_inner().chain_config).context("decoding a chain config")
+        encoding::decode_maybe(response.into_inner().chain_config)
+            .context("decoding a chain config")
     }
 
     async fn fee_balances(&self) -> anyhow::Result<Option<FeeBalances>> {
         let request = proto::GetFeeBalancesRequest {};
         let response = self.client().get_fee_balances(request).await?;
-        decode_maybe(response.into_inner().balances).context("decoding fee balances")
+        encoding::decode_maybe(response.into_inner().balances).context("decoding fee balances")
     }
 
     async fn save_state_row(
@@ -481,8 +482,8 @@ impl Store for RemoteStore {
     ) -> anyhow::Result<()> {
         let request = proto::SaveStateRowRequest {
             height: *height,
-            row: encode(row)?,
-            rewards: rewards.map(encode).transpose()?,
+            row: encoding::encode(row)?,
+            rewards: rewards.map(encoding::encode).transpose()?,
         };
         self.client().save_state_row(request).await?;
         Ok(())
@@ -490,7 +491,7 @@ impl Store for RemoteStore {
 
     async fn save_chain_config(&self, config: &ChainConfig) -> anyhow::Result<()> {
         let request = proto::SaveChainConfigRequest {
-            chain_config: encode(config)?,
+            chain_config: encoding::encode(config)?,
         };
         self.client().save_chain_config(request).await?;
         Ok(())
@@ -498,7 +499,7 @@ impl Store for RemoteStore {
 
     async fn save_fee_balances(&self, balances: &FeeBalances) -> anyhow::Result<()> {
         let request = proto::SaveFeeBalancesRequest {
-            balances: encode(balances)?,
+            balances: encoding::encode(balances)?,
         };
         self.client().save_fee_balances(request).await?;
         Ok(())
@@ -512,7 +513,7 @@ impl Store for RemoteStore {
             cert1: item.cert1.clone(),
         };
         let request = proto::SaveBlockRequest {
-            item: encode(&item)?,
+            item: encoding::encode(&item)?,
             parts: Some(parts_to(parts)?),
         };
         self.client().save_block(request).await?;
@@ -574,7 +575,7 @@ impl Store for RemoteStore {
 
     async fn save_drb_input(&self, input: DrbInput) -> anyhow::Result<()> {
         let request = proto::SaveDrbInputRequest {
-            input: encode(&input)?,
+            input: encoding::encode(&input)?,
         };
         self.client().save_drb_input(request).await?;
         Ok(())
@@ -587,7 +588,7 @@ impl Store for RemoteStore {
     ) -> anyhow::Result<()> {
         let request = proto::SaveStakeTableRequest {
             epoch: *epoch,
-            table: encode(&table)?,
+            table: encoding::encode(&table.to_vec())?,
         };
         self.client().save_stake_table(request).await?;
         Ok(())

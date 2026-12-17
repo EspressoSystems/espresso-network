@@ -7,10 +7,16 @@ use bytes::Bytes;
 use committable::Committable;
 use consensus_api::{
     BODY_FORMAT,
-    proto::{Body, Decided as Entry, StakeTable, State},
+    proto::{
+        BlocksFrontier, Body, Certificate2, Decided as Entry, RewardBalance, StakeTable, State,
+        StateCert, VidCommon, blocks_frontier, body, certificate2, state, state_cert, vid_common,
+    },
 };
 use consensus_store::Store;
-use espresso_types::v0_3::EventKey;
+use espresso_types::{
+    v0_3::{EventKey, RewardAmount},
+    v0_4::RewardAccountV2,
+};
 use hotshot_types::{data::EpochNumber, traits::node_implementation::NodeType};
 use membership::StakeEvents;
 use serde::Serialize;
@@ -101,20 +107,72 @@ impl<T: NodeType, S: Store> Source for StoreSource<T, S> {
 }
 
 /// A decide log entry as the service sends it.
+///
+/// A state whose reward changes do not decode is left out, as a store does with a state it cannot
+/// read, so that the entry is still sent.
 pub(super) fn entry<T: NodeType>(decided: Decided<T>, epoch_height: u64) -> anyhow::Result<Entry> {
     let leaf = &decided.leaf;
+    let state = decided.state.as_ref().and_then(|change| {
+        let changes: Vec<(RewardAccountV2, RewardAmount)> =
+            match bincode::deserialize(&change.reward_changes) {
+                Ok(changes) => changes,
+                Err(err) => {
+                    tracing::warn!(%err, height = leaf.height(), "leaving out a state that does not decode");
+                    return None;
+                },
+            };
+        let frontier = (!change.frontier.is_empty()).then(|| BlocksFrontier {
+            frontier: Some(blocks_frontier::Frontier::BlocksFrontier(
+                change.frontier.clone().into(),
+            )),
+        });
+        Some(State {
+            frontier,
+            config: Some(state::Config::ChainConfig(change.chain_config.clone().into())),
+            reward_changes: changes
+                .into_iter()
+                .map(|(account, amount)| RewardBalance {
+                    account: Bytes::copy_from_slice(account.0.as_slice()),
+                    amount: Bytes::copy_from_slice(&amount.0.to_be_bytes::<32>()),
+                })
+                .collect(),
+        })
+    });
     let body = Body {
         format: BODY_FORMAT,
-        proposal: encode(leaf)?,
-        cert1: encode(&decided.cert1)?,
-        cert2: encode_maybe(decided.cert2.as_ref())?,
-        vid_common: encode_maybe(decided.vid_common.as_ref())?,
-        state_cert: encode_maybe(decided.state_cert.as_ref())?,
-        state: decided.state.as_ref().map(|state| State {
-            frontier: state.frontier.clone().into(),
-            chain_config: state.chain_config.clone().into(),
-            reward_changes: state.reward_changes.clone().into(),
-        }),
+        proposal: Some(body::Proposal::Leaf2(encode(leaf)?)),
+        cert1: Some(body::Cert1::Certificate1(encode(&decided.cert1)?)),
+        cert2: decided
+            .cert2
+            .as_ref()
+            .map(|cert2| {
+                anyhow::Ok(Certificate2 {
+                    certificate: Some(certificate2::Certificate::Certificate2(encode(cert2)?)),
+                })
+            })
+            .transpose()?,
+        vid_common: decided
+            .vid_common
+            .as_ref()
+            .map(|common| {
+                anyhow::Ok(VidCommon {
+                    common: Some(vid_common::Common::AvidmGf2Common(encode(common)?)),
+                })
+            })
+            .transpose()?,
+        state_cert: decided
+            .state_cert
+            .as_ref()
+            .map(|cert| {
+                let bytes = encode(cert)?;
+                anyhow::Ok(StateCert {
+                    certificate: Some(
+                        state_cert::Certificate::LightClientStateUpdateCertificateV2(bytes),
+                    ),
+                })
+            })
+            .transpose()?,
+        state,
     };
     Ok(Entry {
         height: leaf.height(),
@@ -129,9 +187,4 @@ pub(super) fn entry<T: NodeType>(decided: Decided<T>, epoch_height: u64) -> anyh
 
 fn encode<V: Serialize>(value: &V) -> anyhow::Result<Bytes> {
     Ok(bincode::serialize(value)?.into())
-}
-
-/// `value` encoded, or no bytes for no value.
-fn encode_maybe<V: Serialize>(value: Option<&V>) -> anyhow::Result<Bytes> {
-    Ok(value.map(encode).transpose()?.unwrap_or_default())
 }

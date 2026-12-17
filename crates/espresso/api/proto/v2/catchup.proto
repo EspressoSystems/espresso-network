@@ -8,9 +8,14 @@ import "v2/common.proto";
 import "v2/merklized_state.proto";
 import "v2/reward_state.proto";
 
+// Values of protocol types are tagged by type: each is the type's bincode encoding, base64 in
+// JSON, in a field named after the type inside a `oneof`. A later type is a new field of the
+// `oneof`, so a reader that does not know it refuses the value rather than misread its bytes.
+
 message FeeMerkleTreeResponse {
-  // bincode-serialized `FeeMerkleTree`, base64 in JSON
-  bytes tree = 1;
+  oneof tree {
+    bytes fee_merkle_tree = 1;
+  }
 }
 
 message GetCatchupFeeAccountsRequest {
@@ -46,13 +51,29 @@ message GetCatchupLeafChainRequest {
 }
 
 message CatchupLeafChainResponse {
-  // The leaves as a bincode `Vec<Leaf2>`, oldest first, as v1 orders them. The last leaf is the
-  // first one at or after the requested height that `certificate` decides directly
-  bytes leaves = 1;
+  reserved 1, 2;
 
-  // The bincode `Certificate2` deciding the last leaf. Absent for leaves before the new protocol,
-  // whose chain proves the decide by its QCs instead
-  optional bytes certificate = 2;
+  // The leaves, oldest first, as v1 orders them. The last leaf is the first one at or after the
+  // requested height that `certificate` decides directly
+  repeated CatchupLeaf leaves = 3;
+
+  // The certificate deciding the last leaf. Absent for leaves before the new protocol, whose chain
+  // proves the decide by its QCs instead
+  CatchupCertificate2 certificate = 4;
+}
+
+// A leaf of a leaf chain, without its payload
+message CatchupLeaf {
+  oneof leaf {
+    bytes leaf2 = 1;
+  }
+}
+
+// The phase-2 certificate that decides a leaf
+message CatchupCertificate2 {
+  oneof certificate {
+    bytes certificate2 = 1;
+  }
 }
 
 message GetCatchupRewardMerkleTreeV2Request {
@@ -66,8 +87,9 @@ message GetCatchupStateCertRequest {
 }
 
 message CatchupStateCertResponse {
-  // The bincode `LightClientStateUpdateCertificateV2`
-  bytes certificate = 1;
+  oneof certificate {
+    bytes light_client_state_update_certificate_v2 = 1;
+  }
 }
 
 message HasCatchupPayloadRequest {
@@ -94,7 +116,7 @@ message HasCatchupPayloadResponse {
 service CatchupService {
   // Get the leaves from the given height up to the first one a phase-2 certificate decides
   // directly, with that certificate. A chain whose leaves take more than one request-response
-  // message (10 MiB of bincode, less 64 KiB) is cut: it still ends with the decided leaf, after a
+  // message (10 MiB, less 64 KiB) is cut: it still ends with the decided leaf, after a
   // gap; ask again at the first missing height for the rest. A cut response can still be larger
   // than a gRPC client's default 4 MiB receive limit
   rpc GetCatchupLeafChain(GetCatchupLeafChainRequest) returns (CatchupLeafChainResponse) {

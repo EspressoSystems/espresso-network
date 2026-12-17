@@ -4,8 +4,8 @@ use alloy::primitives::Address;
 use committable::Committable;
 use espresso_api::proto::{self, catchup_service_server::CatchupService};
 use espresso_types::{
-    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, ChainConfig, FeeAccount, FeeAmount, FeeMerkleTree,
-    Header, NodeState, ValidatedState,
+    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, ChainConfig, FeeAccount, FeeAmount, Header,
+    NodeState, ValidatedState,
     v0_3::RewardAmount,
     v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardAccountV2, RewardMerkleTreeV2},
 };
@@ -347,8 +347,8 @@ async fn serves_the_v2_fee_tree() {
         .await
         .unwrap()
         .into_inner()
-        .tree;
-    let tree: FeeMerkleTree = bincode::deserialize(&tree).unwrap();
+        .decode_tree()
+        .unwrap();
     let header = chain.blocks[2].item.proposal.block_header();
     assert_eq!(tree.commitment(), header.fee_merkle_tree_root());
 
