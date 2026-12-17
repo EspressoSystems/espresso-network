@@ -68,6 +68,7 @@ use hotshot_types::{
     addr::NetAddr,
     consensus_signature::ConsensusPrivKey,
     data::ViewNumber,
+    ed448::Ed448PrivKey,
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
@@ -119,6 +120,9 @@ pub struct NetworkParams {
     pub x25519_secret_key: x25519::SecretKey,
     /// SLH-DSA secret key, the post-quantum consensus key, if one is configured.
     pub private_slh_dsa_key: Option<SlhDsaPrivKey>,
+    /// Ed448 secret key, the classical half of the post-quantum consensus key, if one is
+    /// configured.
+    pub private_ed448_key: Option<Ed448PrivKey>,
 }
 
 pub struct L1Params {
@@ -310,6 +314,7 @@ where
     let validator_config = local_validator_config(
         network_params.private_staking_key,
         network_params.private_slh_dsa_key,
+        network_params.private_ed448_key,
         network_params.private_state_key,
         &network_params.x25519_secret_key,
         network_params.cliquenet_advertise_addr,
@@ -473,6 +478,7 @@ where
 fn local_validator_config(
     staking_key: BLSPrivKey,
     slh_dsa_key: Option<SlhDsaPrivKey>,
+    ed448_key: Option<Ed448PrivKey>,
     state_key: StateSignKey,
     x25519_key: &x25519::SecretKey,
     advertise_addr: Option<NetAddr>,
@@ -481,7 +487,7 @@ fn local_validator_config(
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
         public_key: PubKey::from(BLSPubKey::from(&staking_key)),
-        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key),
+        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key).with_ed448(ed448_key),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
