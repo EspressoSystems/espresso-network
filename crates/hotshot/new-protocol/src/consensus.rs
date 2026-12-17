@@ -916,6 +916,17 @@ impl<T: NodeType> Consensus<T> {
         self.certs1.get(&ViewEpoch(view, epoch))
     }
 
+    /// The light-client state certificate this node holds for the epoch root
+    /// `cert1` certifies.
+    pub(crate) fn state_cert_of(
+        &self,
+        cert1: &Certificate1<T>,
+    ) -> Option<&LightClientStateUpdateCertificateV2<T>> {
+        let state_cert = self.state_certs.get(&cert1.data.epoch?)?;
+        check_qc_state_cert_correspondence(cert1, state_cert, self.epoch_length)
+            .then_some(state_cert)
+    }
+
     /// The `Certificate2` this node holds at `view` of `epoch`.
     pub(crate) fn cert2_in(
         &self,
