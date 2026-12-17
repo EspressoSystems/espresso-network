@@ -67,7 +67,11 @@ fn v1_key_is_the_one_new_field_of_a_validator() {
     ];
     assert_eq!(
         fields,
-        BTreeSet::from_iter(before_the_key.into_iter().chain(["slh_dsa_key"]))
+        BTreeSet::from_iter(
+            before_the_key
+                .into_iter()
+                .chain(["slh_dsa_key", "ed448_key"])
+        )
     );
     // Registering a key changes no other field.
     with_key["slh_dsa_key"] = Value::Null;
@@ -107,6 +111,7 @@ fn validator(seed: u8, slh_dsa_key: Option<[u8; 32]>) -> RegisteredValidator<BLS
             9000,
         )),
         slh_dsa_key: slh_dsa_key.map(SlhDsaKeyBytes::from),
+        ed448_key: None,
     }
 }
 

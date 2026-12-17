@@ -605,6 +605,7 @@ mod test {
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr.clone()),
             slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_key)),
+            ed448_key: None,
         })
         .unwrap();
 

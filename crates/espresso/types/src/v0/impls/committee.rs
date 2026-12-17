@@ -5317,6 +5317,7 @@ mod tests {
                 x25519_key: None,
                 p2p_addr: None,
                 slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
+                ed448_key: None,
             }
             .try_into()
             .expect("an authenticated validator with keys")

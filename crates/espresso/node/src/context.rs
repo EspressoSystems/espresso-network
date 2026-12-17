@@ -1425,6 +1425,7 @@ mod tests {
             x25519_key: x25519_key_of(seed),
             p2p_addr: addr_of(seed),
             slh_dsa_key: has_slh_dsa.then(|| SlhDsaKeyBytes::from(slh_dsa_bytes_of(seed))),
+            ed448_key: None,
         })
         .unwrap()
     }
