@@ -30,9 +30,12 @@ pub const MAX_ASKED: usize = 3;
 
 /// How long a node ignores the hints of a peer that did not deliver.
 ///
-/// Long enough that a peer that announces falsely costs a request a minute,
-/// and short enough that a peer whose one answer was lost or late is heard
-/// again: there may be few peers that hold a certificate.
+/// The silence starts only when one of the peer's deadlines passes. Until
+/// then the peer is asked once for each certificate it announced, and a peer
+/// that announces falsely can announce each kind at every view and epoch the
+/// node admits. It can do so again once its silence ends. The silence is
+/// short enough that a peer whose answer was lost is heard again: there may
+/// be few peers that hold a certificate.
 pub const SILENCE: Duration = Duration::from_secs(60);
 
 /// The requesting half of certificate fetching.
@@ -42,10 +45,13 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// certificate has not come by other means when the grace period ends, asks
 /// one of the announcers for it.
 ///
-/// A hint is a claim nobody checked, so it only ever costs a request: one
-/// peer is asked first, [`MAX_ASKED`] at a time once one did not deliver, and
-/// a peer that did not deliver is not listened to for [`SILENCE`], whichever
-/// kind of certificate it announces.
+/// A hint is a claim nobody checked, so each costs at most a request: one
+/// announcer is asked first, [`MAX_ASKED`] at a time once one did not
+/// deliver, and a peer that sent nothing by its deadline, or whose answer the
+/// verifier rejected, is not listened to for [`SILENCE`], whichever kind of
+/// certificate it announces. That does not bound how many requests a peer
+/// that announces falsely draws before one of its deadlines passes: see
+/// [`SILENCE`].
 ///
 /// The two certificates of a view are fetched separately: they are obtained
 /// at different times, and a node can lack either.
