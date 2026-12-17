@@ -315,790 +315,828 @@
 <a href=#315 id=315 data-nosnippet>315</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
 <a href=#316 id=316 data-nosnippet>316</a>        epoch: EpochNumber,
 <a href=#317 id=317 data-nosnippet>317</a>    ) -&gt; <span class="prelude-ty">Option</span>&lt;HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt;&gt; {
-<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">let </span>membership = <span class="self">self</span>.stake_table_for_epoch(epoch).ok()<span class="question-mark">?</span>;
-<a href=#319 id=319 data-nosnippet>319</a>        <span class="kw">let </span><span class="kw-2">mut </span>out: HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt; = HashMap::new();
-<a href=#320 id=320 data-nosnippet>320</a>        <span class="kw">let </span><span class="kw-2">mut </span>merge =
-<a href=#321 id=321 data-nosnippet>321</a>            |key: TYPES::SignatureKey, info: <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;| <span class="kw">match </span>out.entry(key) {
-<a href=#322 id=322 data-nosnippet>322</a>                Entry::Vacant(slot) =&gt; {
-<a href=#323 id=323 data-nosnippet>323</a>                    slot.insert(info);
-<a href=#324 id=324 data-nosnippet>324</a>                },
-<a href=#325 id=325 data-nosnippet>325</a>                Entry::Occupied(<span class="kw-2">mut </span>slot) =&gt; {
-<a href=#326 id=326 data-nosnippet>326</a>                    <span class="kw">if </span>slot.get().is_none() &amp;&amp; info.is_some() {
-<a href=#327 id=327 data-nosnippet>327</a>                        slot.insert(info);
-<a href=#328 id=328 data-nosnippet>328</a>                    }
-<a href=#329 id=329 data-nosnippet>329</a>                },
-<a href=#330 id=330 data-nosnippet>330</a>            };
-<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw">for </span>m <span class="kw">in </span>membership.stake_table().chain(membership.da_stake_table()) {
-<a href=#332 id=332 data-nosnippet>332</a>            merge(m.stake_table_entry.public_key(), m.connect_info.clone());
-<a href=#333 id=333 data-nosnippet>333</a>        }
-<a href=#334 id=334 data-nosnippet>334</a>        <span class="prelude-val">Some</span>(out)
-<a href=#335 id=335 data-nosnippet>335</a>    }
-<a href=#336 id=336 data-nosnippet>336</a>
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="doccomment">/// Collect the union of `epoch-1`, `epoch`, and `epoch+1` stake tables
-<a href=#338 id=338 data-nosnippet>338</a>    /// (each merged with its DA committee) as a flat map of peers to dial.
-<a href=#339 id=339 data-nosnippet>339</a>    ///
-<a href=#340 id=340 data-nosnippet>340</a>    /// Newest-wins ordering for `connect_info`: next overrides curr overrides
-<a href=#341 id=341 data-nosnippet>341</a>    /// prev. Entries with no `connect_info` are filtered out.
-<a href=#342 id=342 data-nosnippet>342</a>    ///
-<a href=#343 id=343 data-nosnippet>343</a>    /// Used to seed networks like cliquenet with the same window
-<a href=#344 id=344 data-nosnippet>344</a>    /// `on_epoch_change` would build for `epoch`.
-<a href=#345 id=345 data-nosnippet>345</a>    </span><span class="kw">pub fn </span>window_peers(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber) -&gt; HashMap&lt;TYPES::SignatureKey, PeerConnectInfo&gt; {
-<a href=#346 id=346 data-nosnippet>346</a>        <span class="kw">let </span>curr = <span class="self">self</span>.epoch_peers(e).unwrap_or_default();
-<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">let </span>prev = <span class="kw">if </span><span class="kw-2">*</span>e &gt; <span class="number">0 </span>{
-<a href=#348 id=348 data-nosnippet>348</a>            <span class="self">self</span>.epoch_peers(e - <span class="number">1</span>).unwrap_or_default()
-<a href=#349 id=349 data-nosnippet>349</a>        } <span class="kw">else </span>{
-<a href=#350 id=350 data-nosnippet>350</a>            HashMap::new()
-<a href=#351 id=351 data-nosnippet>351</a>        };
-<a href=#352 id=352 data-nosnippet>352</a>        <span class="kw">let </span>next = <span class="self">self</span>.epoch_peers(e + <span class="number">1</span>).unwrap_or_default();
-<a href=#353 id=353 data-nosnippet>353</a>
-<a href=#354 id=354 data-nosnippet>354</a>        <span class="comment">// Newest-wins merge: start from prev, overlay curr and next.
-<a href=#355 id=355 data-nosnippet>355</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>merged: HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt; = prev;
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="kw">for </span>(k, v) <span class="kw">in </span>curr.into_iter().chain(next) {
-<a href=#357 id=357 data-nosnippet>357</a>            merged.insert(k, v);
-<a href=#358 id=358 data-nosnippet>358</a>        }
-<a href=#359 id=359 data-nosnippet>359</a>
-<a href=#360 id=360 data-nosnippet>360</a>        merged
-<a href=#361 id=361 data-nosnippet>361</a>            .into_iter()
-<a href=#362 id=362 data-nosnippet>362</a>            .filter_map(|(k, v)| v.map(|info| (k, info)))
-<a href=#363 id=363 data-nosnippet>363</a>            .collect()
-<a href=#364 id=364 data-nosnippet>364</a>    }
-<a href=#365 id=365 data-nosnippet>365</a>
-<a href=#366 id=366 data-nosnippet>366</a>    <span class="doccomment">/// Start a catchup task for `epoch` unless one is already running.
-<a href=#367 id=367 data-nosnippet>367</a>    ///
-<a href=#368 id=368 data-nosnippet>368</a>    /// Returns `true` if this call started one.
-<a href=#369 id=369 data-nosnippet>369</a>    ///
-<a href=#370 id=370 data-nosnippet>370</a>    /// The work runs in its own task. The task spawned here holds the claim on
-<a href=#371 id=371 data-nosnippet>371</a>    /// the epoch and reports a failure nobody happened to be waiting for, so
-<a href=#372 id=372 data-nosnippet>372</a>    /// killing it releases the claim and lets the next caller start again,
-<a href=#373 id=373 data-nosnippet>373</a>    /// while the work itself runs on until its steps time out.
-<a href=#374 id=374 data-nosnippet>374</a>    </span><span class="kw">fn </span>spawn_catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
-<a href=#375 id=375 data-nosnippet>375</a>        <span class="kw">if </span><span class="self">self</span>.stake_table_map.contains_attempt(epoch) {
-<a href=#376 id=376 data-nosnippet>376</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#377 id=377 data-nosnippet>377</a>        }
-<a href=#378 id=378 data-nosnippet>378</a>        <span class="kw">let </span>(attempt, entry) = <span class="self">self</span>.catchup_map.get_or_insert(epoch, || {
-<a href=#379 id=379 data-nosnippet>379</a>            <span class="kw">let </span>coordinator = <span class="self">self</span>.clone();
-<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">async move </span>{ coordinator.catchup(epoch).<span class="kw">await </span>}.boxed()
-<a href=#381 id=381 data-nosnippet>381</a>        });
-<a href=#382 id=382 data-nosnippet>382</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(entry) = entry <span class="kw">else </span>{
-<a href=#383 id=383 data-nosnippet>383</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#384 id=384 data-nosnippet>384</a>        };
-<a href=#385 id=385 data-nosnippet>385</a>        spawn(<span class="kw">async move </span>{
-<a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">let </span>_entry = entry; <span class="comment">// Dropping the entry removes the attempt.
-<a href=#387 id=387 data-nosnippet>387</a>            </span><span class="kw">if let </span><span class="prelude-val">Err</span>(err) = attempt.<span class="kw">await </span>{
-<a href=#388 id=388 data-nosnippet>388</a>                <span class="macro">error!</span>(%epoch, %err, <span class="string">"catchup failed"</span>);
-<a href=#389 id=389 data-nosnippet>389</a>            }
-<a href=#390 id=390 data-nosnippet>390</a>        });
-<a href=#391 id=391 data-nosnippet>391</a>        <span class="bool-val">true
-<a href=#392 id=392 data-nosnippet>392</a>    </span>}
-<a href=#393 id=393 data-nosnippet>393</a>
-<a href=#394 id=394 data-nosnippet>394</a>    <span class="doccomment">/// Bring `epoch` to a usable membership: its stake table, then its DRB.
-<a href=#395 id=395 data-nosnippet>395</a>    ///
-<a href=#396 id=396 data-nosnippet>396</a>    /// Walks from the latest consecutive pair of stake tables this node holds
-<a href=#397 id=397 data-nosnippet>397</a>    /// to `epoch`, fetching what is missing one epoch at a time. `epoch` is
-<a href=#398 id=398 data-nosnippet>398</a>    /// where the walk stops, not where it starts, so an epoch nobody can serve
-<a href=#399 id=399 data-nosnippet>399</a>    /// costs one fetch attempt at the first gap rather than a probe of every
-<a href=#400 id=400 data-nosnippet>400</a>    /// earlier epoch.
-<a href=#401 id=401 data-nosnippet>401</a>    /// A set catchup seed hook may move the start; it runs under `seed_lock`. An error from the hook
-<a href=#402 id=402 data-nosnippet>402</a>    /// is logged and the walk runs from the held pair.
-<a href=#403 id=403 data-nosnippet>403</a>    ///
-<a href=#404 id=404 data-nosnippet>404</a>    /// Concurrent catchups walk the same epochs and share one attempt per
-<a href=#405 id=405 data-nosnippet>405</a>    /// epoch, so whichever reaches an epoch first fetches it while the others
-<a href=#406 id=406 data-nosnippet>406</a>    /// wait for its result. Every walk awaits attempts in increasing epoch
-<a href=#407 id=407 data-nosnippet>407</a>    /// order and an attempt awaits none, so no two can wait on each other.
-<a href=#408 id=408 data-nosnippet>408</a>    </span><span class="kw">async fn </span>catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
-<a href=#409 id=409 data-nosnippet>409</a>        <span class="kw">let </span>seeded = <span class="self">self</span>.membership.first_epoch() + <span class="number">1</span>;
-<a href=#410 id=410 data-nosnippet>410</a>
-<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">if </span>epoch &lt;= seeded {
-<a href=#412 id=412 data-nosnippet>412</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#413 id=413 data-nosnippet>413</a>                <span class="string">"catchup requested for epoch {epoch}, which the membership seeds at construction \
-<a href=#414 id=414 data-nosnippet>414</a>                 rather than deriving it from an epoch root"
-<a href=#415 id=415 data-nosnippet>415</a>            </span>));
-<a href=#416 id=416 data-nosnippet>416</a>        }
-<a href=#417 id=417 data-nosnippet>417</a>
-<a href=#418 id=418 data-nosnippet>418</a>        <span class="kw">let </span><span class="kw-2">mut </span>start = <span class="self">self</span>.held_pair_top(epoch, seeded).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#419 id=419 data-nosnippet>419</a>
-<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">if </span>start + <span class="number">1 </span>&lt; epoch
-<a href=#421 id=421 data-nosnippet>421</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(seed) = <span class="self">self</span>.catchup_seed.get()
-<a href=#422 id=422 data-nosnippet>422</a>        {
-<a href=#423 id=423 data-nosnippet>423</a>            <span class="comment">// One seed at a time; a seed that ran meanwhile may have made this one unnecessary.
-<a href=#424 id=424 data-nosnippet>424</a>            </span><span class="kw">let </span>_seeding = <span class="self">self</span>.seed_lock.lock().<span class="kw">await</span>;
-<a href=#425 id=425 data-nosnippet>425</a>            start = <span class="self">self</span>.held_pair_top(epoch, seeded).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#426 id=426 data-nosnippet>426</a>            <span class="kw">if </span>start + <span class="number">1 </span>&lt; epoch {
-<a href=#427 id=427 data-nosnippet>427</a>                <span class="kw">match </span>seed(epoch, start, <span class="self">self</span>.clone()).<span class="kw">await </span>{
-<a href=#428 id=428 data-nosnippet>428</a>                    <span class="prelude-val">Ok</span>(seeded_start) =&gt; start = seeded_start,
-<a href=#429 id=429 data-nosnippet>429</a>                    <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">warn!</span>(%epoch, %start, <span class="string">"catchup seed failed, walking: {err:#}"</span>),
-<a href=#430 id=430 data-nosnippet>430</a>                }
-<a href=#431 id=431 data-nosnippet>431</a>            }
-<a href=#432 id=432 data-nosnippet>432</a>        }
-<a href=#433 id=433 data-nosnippet>433</a>
-<a href=#434 id=434 data-nosnippet>434</a>        <span class="macro">info!</span>(target: <span class="string">"announce::catchup"</span>, %epoch, %start, <span class="string">"catching up to epoch"</span>);
-<a href=#435 id=435 data-nosnippet>435</a>
-<a href=#436 id=436 data-nosnippet>436</a>        <span class="kw">let </span><span class="kw-2">mut </span>try_epoch = start + <span class="number">1</span>;
-<a href=#437 id=437 data-nosnippet>437</a>        <span class="kw">while </span>try_epoch &lt;= epoch {
-<a href=#438 id=438 data-nosnippet>438</a>            <span class="kw">let </span>(attempt, _entry) = <span class="self">self</span>.stake_table_map.get_or_insert(try_epoch, || {
-<a href=#439 id=439 data-nosnippet>439</a>                <span class="kw">let </span>coordinator = <span class="self">self</span>.clone();
-<a href=#440 id=440 data-nosnippet>440</a>                <span class="kw">async move </span>{
-<a href=#441 id=441 data-nosnippet>441</a>                    <span class="kw">if </span>coordinator.stake_table_present(try_epoch).<span class="kw">await</span><span class="question-mark">? </span>{
-<a href=#442 id=442 data-nosnippet>442</a>                        <span class="kw">return </span><span class="prelude-val">Ok</span>(());
-<a href=#443 id=443 data-nosnippet>443</a>                    }
-<a href=#444 id=444 data-nosnippet>444</a>                    coordinator.fetch_stake_table(try_epoch).<span class="kw">await
-<a href=#445 id=445 data-nosnippet>445</a>                </span>}
-<a href=#446 id=446 data-nosnippet>446</a>                .boxed()
-<a href=#447 id=447 data-nosnippet>447</a>            });
-<a href=#448 id=448 data-nosnippet>448</a>            attempt.<span class="kw">await</span>.map_err(|err| {
-<a href=#449 id=449 data-nosnippet>449</a>                <span class="macro">anytrace::error!</span>(<span class="string">"catchup for epoch {epoch} failed at epoch {try_epoch}: {err:?}"</span>)
-<a href=#450 id=450 data-nosnippet>450</a>            })<span class="question-mark">?</span>;
-<a href=#451 id=451 data-nosnippet>451</a>            try_epoch += <span class="number">1</span>;
-<a href=#452 id=452 data-nosnippet>452</a>        }
-<a href=#453 id=453 data-nosnippet>453</a>
-<a href=#454 id=454 data-nosnippet>454</a>        <span class="self">self</span>.drb_ready(epoch).<span class="kw">await
-<a href=#455 id=455 data-nosnippet>455</a>    </span>}
-<a href=#456 id=456 data-nosnippet>456</a>
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="doccomment">/// The top `start` of the highest consecutive held pair `(start-1, start)` with
-<a href=#458 id=458 data-nosnippet>458</a>    /// `start &lt;= epoch - 1`, floored at `seeded`.
-<a href=#459 id=459 data-nosnippet>459</a>    </span><span class="kw">async fn </span>held_pair_top(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber, seeded: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochNumber&gt; {
-<a href=#460 id=460 data-nosnippet>460</a>        <span class="kw">let </span>known = <span class="self">self</span>.membership.highest_known_epoch().unwrap_or(seeded);
-<a href=#461 id=461 data-nosnippet>461</a>
-<a href=#462 id=462 data-nosnippet>462</a>        <span class="kw">let </span><span class="kw-2">mut </span>start = known
-<a href=#463 id=463 data-nosnippet>463</a>            .min(EpochNumber::new(epoch.saturating_sub(<span class="number">1</span>)))
-<a href=#464 id=464 data-nosnippet>464</a>            .max(seeded);
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="self">self</span>.epoch_members_by(epoch, |<span class="kw">_</span>, key| <span class="prelude-val">Some</span>(key))
+<a href=#319 id=319 data-nosnippet>319</a>    }
+<a href=#320 id=320 data-nosnippet>320</a>
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="doccomment">/// The BLS entries of `epoch`: for each member of its stake table and DA committee that
+<a href=#322 id=322 data-nosnippet>322</a>    /// they name by another key, the BLS key of its validator record, with its connect info
+<a href=#323 id=323 data-nosnippet>323</a>    /// as in [`Self::epoch_peers`].
+<a href=#324 id=324 data-nosnippet>324</a>    ///
+<a href=#325 id=325 data-nosnippet>325</a>    /// A node behind the switch to SLH-DSA keys still names itself by its BLS key, so its
+<a href=#326 id=326 data-nosnippet>326</a>    /// peers hear its requests and timeout votes under it, and reply to it. The key is not in
+<a href=#327 id=327 data-nosnippet>327</a>    /// the stake table and carries no stake.
+<a href=#328 id=328 data-nosnippet>328</a>    ///
+<a href=#329 id=329 data-nosnippet>329</a>    /// Returns `None` if the stake table for `epoch` is unavailable.
+<a href=#330 id=330 data-nosnippet>330</a>    </span><span class="kw">pub fn </span>epoch_bls_entries(
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#332 id=332 data-nosnippet>332</a>        epoch: EpochNumber,
+<a href=#333 id=333 data-nosnippet>333</a>    ) -&gt; <span class="prelude-ty">Option</span>&lt;HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt;&gt; {
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="self">self</span>.epoch_members_by(epoch, |membership, key| {
+<a href=#335 id=335 data-nosnippet>335</a>            membership
+<a href=#336 id=336 data-nosnippet>336</a>                .registered_bls_key(<span class="kw-2">&amp;</span>key)
+<a href=#337 id=337 data-nosnippet>337</a>                .filter(|bls_key| <span class="kw-2">*</span>bls_key != key)
+<a href=#338 id=338 data-nosnippet>338</a>        })
+<a href=#339 id=339 data-nosnippet>339</a>    }
+<a href=#340 id=340 data-nosnippet>340</a>
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="doccomment">/// The members of `epoch`'s stake table and DA committee under the key `key_of` gives
+<a href=#342 id=342 data-nosnippet>342</a>    /// for their table key, if any, with their connect info as in [`Self::epoch_peers`].
+<a href=#343 id=343 data-nosnippet>343</a>    </span><span class="kw">fn </span>epoch_members_by(
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#345 id=345 data-nosnippet>345</a>        epoch: EpochNumber,
+<a href=#346 id=346 data-nosnippet>346</a>        key_of: <span class="kw">impl </span>Fn(<span class="kw-2">&amp;</span>EpochMembership&lt;TYPES&gt;, TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;TYPES::SignatureKey&gt;,
+<a href=#347 id=347 data-nosnippet>347</a>    ) -&gt; <span class="prelude-ty">Option</span>&lt;HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt;&gt; {
+<a href=#348 id=348 data-nosnippet>348</a>        <span class="kw">let </span>membership = <span class="self">self</span>.stake_table_for_epoch(epoch).ok()<span class="question-mark">?</span>;
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="kw">let </span><span class="kw-2">mut </span>out: HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt; = HashMap::new();
+<a href=#350 id=350 data-nosnippet>350</a>        <span class="kw">let </span><span class="kw-2">mut </span>merge =
+<a href=#351 id=351 data-nosnippet>351</a>            |key: TYPES::SignatureKey, info: <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;| <span class="kw">match </span>out.entry(key) {
+<a href=#352 id=352 data-nosnippet>352</a>                Entry::Vacant(slot) =&gt; {
+<a href=#353 id=353 data-nosnippet>353</a>                    slot.insert(info);
+<a href=#354 id=354 data-nosnippet>354</a>                },
+<a href=#355 id=355 data-nosnippet>355</a>                Entry::Occupied(<span class="kw-2">mut </span>slot) =&gt; {
+<a href=#356 id=356 data-nosnippet>356</a>                    <span class="kw">if </span>slot.get().is_none() &amp;&amp; info.is_some() {
+<a href=#357 id=357 data-nosnippet>357</a>                        slot.insert(info);
+<a href=#358 id=358 data-nosnippet>358</a>                    }
+<a href=#359 id=359 data-nosnippet>359</a>                },
+<a href=#360 id=360 data-nosnippet>360</a>            };
+<a href=#361 id=361 data-nosnippet>361</a>        <span class="kw">for </span>m <span class="kw">in </span>membership.stake_table().chain(membership.da_stake_table()) {
+<a href=#362 id=362 data-nosnippet>362</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(key) = key_of(<span class="kw-2">&amp;</span>membership, m.stake_table_entry.public_key()) {
+<a href=#363 id=363 data-nosnippet>363</a>                merge(key, m.connect_info.clone());
+<a href=#364 id=364 data-nosnippet>364</a>            }
+<a href=#365 id=365 data-nosnippet>365</a>        }
+<a href=#366 id=366 data-nosnippet>366</a>        <span class="prelude-val">Some</span>(out)
+<a href=#367 id=367 data-nosnippet>367</a>    }
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a>    <span class="doccomment">/// Collect the union of `epoch-1`, `epoch`, and `epoch+1` stake tables
+<a href=#370 id=370 data-nosnippet>370</a>    /// (each merged with its DA committee) as a flat map of peers to dial.
+<a href=#371 id=371 data-nosnippet>371</a>    ///
+<a href=#372 id=372 data-nosnippet>372</a>    /// Newest-wins ordering for `connect_info`: next overrides curr overrides
+<a href=#373 id=373 data-nosnippet>373</a>    /// prev. Entries with no `connect_info` are filtered out.
+<a href=#374 id=374 data-nosnippet>374</a>    ///
+<a href=#375 id=375 data-nosnippet>375</a>    /// Used to seed networks like cliquenet with the same window
+<a href=#376 id=376 data-nosnippet>376</a>    /// `on_epoch_change` would build for `epoch`.
+<a href=#377 id=377 data-nosnippet>377</a>    </span><span class="kw">pub fn </span>window_peers(<span class="kw-2">&amp;</span><span class="self">self</span>, e: EpochNumber) -&gt; HashMap&lt;TYPES::SignatureKey, PeerConnectInfo&gt; {
+<a href=#378 id=378 data-nosnippet>378</a>        <span class="kw">let </span>curr = <span class="self">self</span>.epoch_peers(e).unwrap_or_default();
+<a href=#379 id=379 data-nosnippet>379</a>        <span class="kw">let </span>prev = <span class="kw">if </span><span class="kw-2">*</span>e &gt; <span class="number">0 </span>{
+<a href=#380 id=380 data-nosnippet>380</a>            <span class="self">self</span>.epoch_peers(e - <span class="number">1</span>).unwrap_or_default()
+<a href=#381 id=381 data-nosnippet>381</a>        } <span class="kw">else </span>{
+<a href=#382 id=382 data-nosnippet>382</a>            HashMap::new()
+<a href=#383 id=383 data-nosnippet>383</a>        };
+<a href=#384 id=384 data-nosnippet>384</a>        <span class="kw">let </span>next = <span class="self">self</span>.epoch_peers(e + <span class="number">1</span>).unwrap_or_default();
+<a href=#385 id=385 data-nosnippet>385</a>
+<a href=#386 id=386 data-nosnippet>386</a>        <span class="comment">// Newest-wins merge: start from prev, overlay curr and next.
+<a href=#387 id=387 data-nosnippet>387</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>merged: HashMap&lt;TYPES::SignatureKey, <span class="prelude-ty">Option</span>&lt;PeerConnectInfo&gt;&gt; = prev;
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">for </span>(k, v) <span class="kw">in </span>curr.into_iter().chain(next) {
+<a href=#389 id=389 data-nosnippet>389</a>            merged.insert(k, v);
+<a href=#390 id=390 data-nosnippet>390</a>        }
+<a href=#391 id=391 data-nosnippet>391</a>
+<a href=#392 id=392 data-nosnippet>392</a>        merged
+<a href=#393 id=393 data-nosnippet>393</a>            .into_iter()
+<a href=#394 id=394 data-nosnippet>394</a>            .filter_map(|(k, v)| v.map(|info| (k, info)))
+<a href=#395 id=395 data-nosnippet>395</a>            .collect()
+<a href=#396 id=396 data-nosnippet>396</a>    }
+<a href=#397 id=397 data-nosnippet>397</a>
+<a href=#398 id=398 data-nosnippet>398</a>    <span class="doccomment">/// Start a catchup task for `epoch` unless one is already running.
+<a href=#399 id=399 data-nosnippet>399</a>    ///
+<a href=#400 id=400 data-nosnippet>400</a>    /// Returns `true` if this call started one.
+<a href=#401 id=401 data-nosnippet>401</a>    ///
+<a href=#402 id=402 data-nosnippet>402</a>    /// The work runs in its own task. The task spawned here holds the claim on
+<a href=#403 id=403 data-nosnippet>403</a>    /// the epoch and reports a failure nobody happened to be waiting for, so
+<a href=#404 id=404 data-nosnippet>404</a>    /// killing it releases the claim and lets the next caller start again,
+<a href=#405 id=405 data-nosnippet>405</a>    /// while the work itself runs on until its steps time out.
+<a href=#406 id=406 data-nosnippet>406</a>    </span><span class="kw">fn </span>spawn_catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
+<a href=#407 id=407 data-nosnippet>407</a>        <span class="kw">if </span><span class="self">self</span>.stake_table_map.contains_attempt(epoch) {
+<a href=#408 id=408 data-nosnippet>408</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#409 id=409 data-nosnippet>409</a>        }
+<a href=#410 id=410 data-nosnippet>410</a>        <span class="kw">let </span>(attempt, entry) = <span class="self">self</span>.catchup_map.get_or_insert(epoch, || {
+<a href=#411 id=411 data-nosnippet>411</a>            <span class="kw">let </span>coordinator = <span class="self">self</span>.clone();
+<a href=#412 id=412 data-nosnippet>412</a>            <span class="kw">async move </span>{ coordinator.catchup(epoch).<span class="kw">await </span>}.boxed()
+<a href=#413 id=413 data-nosnippet>413</a>        });
+<a href=#414 id=414 data-nosnippet>414</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(entry) = entry <span class="kw">else </span>{
+<a href=#415 id=415 data-nosnippet>415</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#416 id=416 data-nosnippet>416</a>        };
+<a href=#417 id=417 data-nosnippet>417</a>        spawn(<span class="kw">async move </span>{
+<a href=#418 id=418 data-nosnippet>418</a>            <span class="kw">let </span>_entry = entry; <span class="comment">// Dropping the entry removes the attempt.
+<a href=#419 id=419 data-nosnippet>419</a>            </span><span class="kw">if let </span><span class="prelude-val">Err</span>(err) = attempt.<span class="kw">await </span>{
+<a href=#420 id=420 data-nosnippet>420</a>                <span class="macro">error!</span>(%epoch, %err, <span class="string">"catchup failed"</span>);
+<a href=#421 id=421 data-nosnippet>421</a>            }
+<a href=#422 id=422 data-nosnippet>422</a>        });
+<a href=#423 id=423 data-nosnippet>423</a>        <span class="bool-val">true
+<a href=#424 id=424 data-nosnippet>424</a>    </span>}
+<a href=#425 id=425 data-nosnippet>425</a>
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="doccomment">/// Bring `epoch` to a usable membership: its stake table, then its DRB.
+<a href=#427 id=427 data-nosnippet>427</a>    ///
+<a href=#428 id=428 data-nosnippet>428</a>    /// Walks from the latest consecutive pair of stake tables this node holds
+<a href=#429 id=429 data-nosnippet>429</a>    /// to `epoch`, fetching what is missing one epoch at a time. `epoch` is
+<a href=#430 id=430 data-nosnippet>430</a>    /// where the walk stops, not where it starts, so an epoch nobody can serve
+<a href=#431 id=431 data-nosnippet>431</a>    /// costs one fetch attempt at the first gap rather than a probe of every
+<a href=#432 id=432 data-nosnippet>432</a>    /// earlier epoch.
+<a href=#433 id=433 data-nosnippet>433</a>    /// A set catchup seed hook may move the start; it runs under `seed_lock`. An error from the hook
+<a href=#434 id=434 data-nosnippet>434</a>    /// is logged and the walk runs from the held pair.
+<a href=#435 id=435 data-nosnippet>435</a>    ///
+<a href=#436 id=436 data-nosnippet>436</a>    /// Concurrent catchups walk the same epochs and share one attempt per
+<a href=#437 id=437 data-nosnippet>437</a>    /// epoch, so whichever reaches an epoch first fetches it while the others
+<a href=#438 id=438 data-nosnippet>438</a>    /// wait for its result. Every walk awaits attempts in increasing epoch
+<a href=#439 id=439 data-nosnippet>439</a>    /// order and an attempt awaits none, so no two can wait on each other.
+<a href=#440 id=440 data-nosnippet>440</a>    </span><span class="kw">async fn </span>catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">let </span>seeded = <span class="self">self</span>.membership.first_epoch() + <span class="number">1</span>;
+<a href=#442 id=442 data-nosnippet>442</a>
+<a href=#443 id=443 data-nosnippet>443</a>        <span class="kw">if </span>epoch &lt;= seeded {
+<a href=#444 id=444 data-nosnippet>444</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#445 id=445 data-nosnippet>445</a>                <span class="string">"catchup requested for epoch {epoch}, which the membership seeds at construction \
+<a href=#446 id=446 data-nosnippet>446</a>                 rather than deriving it from an epoch root"
+<a href=#447 id=447 data-nosnippet>447</a>            </span>));
+<a href=#448 id=448 data-nosnippet>448</a>        }
+<a href=#449 id=449 data-nosnippet>449</a>
+<a href=#450 id=450 data-nosnippet>450</a>        <span class="kw">let </span><span class="kw-2">mut </span>start = <span class="self">self</span>.held_pair_top(epoch, seeded).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#451 id=451 data-nosnippet>451</a>
+<a href=#452 id=452 data-nosnippet>452</a>        <span class="kw">if </span>start + <span class="number">1 </span>&lt; epoch
+<a href=#453 id=453 data-nosnippet>453</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(seed) = <span class="self">self</span>.catchup_seed.get()
+<a href=#454 id=454 data-nosnippet>454</a>        {
+<a href=#455 id=455 data-nosnippet>455</a>            <span class="comment">// One seed at a time; a seed that ran meanwhile may have made this one unnecessary.
+<a href=#456 id=456 data-nosnippet>456</a>            </span><span class="kw">let </span>_seeding = <span class="self">self</span>.seed_lock.lock().<span class="kw">await</span>;
+<a href=#457 id=457 data-nosnippet>457</a>            start = <span class="self">self</span>.held_pair_top(epoch, seeded).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#458 id=458 data-nosnippet>458</a>            <span class="kw">if </span>start + <span class="number">1 </span>&lt; epoch {
+<a href=#459 id=459 data-nosnippet>459</a>                <span class="kw">match </span>seed(epoch, start, <span class="self">self</span>.clone()).<span class="kw">await </span>{
+<a href=#460 id=460 data-nosnippet>460</a>                    <span class="prelude-val">Ok</span>(seeded_start) =&gt; start = seeded_start,
+<a href=#461 id=461 data-nosnippet>461</a>                    <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">warn!</span>(%epoch, %start, <span class="string">"catchup seed failed, walking: {err:#}"</span>),
+<a href=#462 id=462 data-nosnippet>462</a>                }
+<a href=#463 id=463 data-nosnippet>463</a>            }
+<a href=#464 id=464 data-nosnippet>464</a>        }
 <a href=#465 id=465 data-nosnippet>465</a>
-<a href=#466 id=466 data-nosnippet>466</a>        <span class="kw">while </span>start &gt; seeded {
-<a href=#467 id=467 data-nosnippet>467</a>            <span class="kw">if </span><span class="self">self</span>.stake_table_present(start).<span class="kw">await</span><span class="question-mark">? </span>&amp;&amp; <span class="self">self</span>.stake_table_present(start - <span class="number">1</span>).<span class="kw">await</span><span class="question-mark">?
-<a href=#468 id=468 data-nosnippet>468</a>            </span>{
-<a href=#469 id=469 data-nosnippet>469</a>                <span class="kw">break</span>;
-<a href=#470 id=470 data-nosnippet>470</a>            }
-<a href=#471 id=471 data-nosnippet>471</a>            start = start - <span class="number">1</span>;
-<a href=#472 id=472 data-nosnippet>472</a>        }
-<a href=#473 id=473 data-nosnippet>473</a>        <span class="prelude-val">Ok</span>(start)
-<a href=#474 id=474 data-nosnippet>474</a>    }
-<a href=#475 id=475 data-nosnippet>475</a>
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="doccomment">/// The membership for `epoch`, if its stake table is in memory.
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>epoch_membership(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
-<a href=#478 id=478 data-nosnippet>478</a>        <span class="prelude-val">Some</span>(<span class="self">self</span>.membership_of(epoch, <span class="self">self</span>.membership.snapshot(epoch)<span class="question-mark">?</span>))
-<a href=#479 id=479 data-nosnippet>479</a>    }
-<a href=#480 id=480 data-nosnippet>480</a>
-<a href=#481 id=481 data-nosnippet>481</a>    <span class="doccomment">/// The membership for `epoch` over `snapshot`.
-<a href=#482 id=482 data-nosnippet>482</a>    </span><span class="kw">fn </span>membership_of(
-<a href=#483 id=483 data-nosnippet>483</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#484 id=484 data-nosnippet>484</a>        epoch: EpochNumber,
-<a href=#485 id=485 data-nosnippet>485</a>        snapshot: Snapshot&lt;TYPES&gt;,
-<a href=#486 id=486 data-nosnippet>486</a>    ) -&gt; EpochMembership&lt;TYPES&gt; {
-<a href=#487 id=487 data-nosnippet>487</a>        EpochMembership {
-<a href=#488 id=488 data-nosnippet>488</a>            epoch,
-<a href=#489 id=489 data-nosnippet>489</a>            snapshot,
-<a href=#490 id=490 data-nosnippet>490</a>            coordinator: <span class="self">self</span>.clone(),
-<a href=#491 id=491 data-nosnippet>491</a>        }
-<a href=#492 id=492 data-nosnippet>492</a>    }
+<a href=#466 id=466 data-nosnippet>466</a>        <span class="macro">info!</span>(target: <span class="string">"announce::catchup"</span>, %epoch, %start, <span class="string">"catching up to epoch"</span>);
+<a href=#467 id=467 data-nosnippet>467</a>
+<a href=#468 id=468 data-nosnippet>468</a>        <span class="kw">let </span><span class="kw-2">mut </span>try_epoch = start + <span class="number">1</span>;
+<a href=#469 id=469 data-nosnippet>469</a>        <span class="kw">while </span>try_epoch &lt;= epoch {
+<a href=#470 id=470 data-nosnippet>470</a>            <span class="kw">let </span>(attempt, _entry) = <span class="self">self</span>.stake_table_map.get_or_insert(try_epoch, || {
+<a href=#471 id=471 data-nosnippet>471</a>                <span class="kw">let </span>coordinator = <span class="self">self</span>.clone();
+<a href=#472 id=472 data-nosnippet>472</a>                <span class="kw">async move </span>{
+<a href=#473 id=473 data-nosnippet>473</a>                    <span class="kw">if </span>coordinator.stake_table_present(try_epoch).<span class="kw">await</span><span class="question-mark">? </span>{
+<a href=#474 id=474 data-nosnippet>474</a>                        <span class="kw">return </span><span class="prelude-val">Ok</span>(());
+<a href=#475 id=475 data-nosnippet>475</a>                    }
+<a href=#476 id=476 data-nosnippet>476</a>                    coordinator.fetch_stake_table(try_epoch).<span class="kw">await
+<a href=#477 id=477 data-nosnippet>477</a>                </span>}
+<a href=#478 id=478 data-nosnippet>478</a>                .boxed()
+<a href=#479 id=479 data-nosnippet>479</a>            });
+<a href=#480 id=480 data-nosnippet>480</a>            attempt.<span class="kw">await</span>.map_err(|err| {
+<a href=#481 id=481 data-nosnippet>481</a>                <span class="macro">anytrace::error!</span>(<span class="string">"catchup for epoch {epoch} failed at epoch {try_epoch}: {err:?}"</span>)
+<a href=#482 id=482 data-nosnippet>482</a>            })<span class="question-mark">?</span>;
+<a href=#483 id=483 data-nosnippet>483</a>            try_epoch += <span class="number">1</span>;
+<a href=#484 id=484 data-nosnippet>484</a>        }
+<a href=#485 id=485 data-nosnippet>485</a>
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="self">self</span>.drb_ready(epoch).<span class="kw">await
+<a href=#487 id=487 data-nosnippet>487</a>    </span>}
+<a href=#488 id=488 data-nosnippet>488</a>
+<a href=#489 id=489 data-nosnippet>489</a>    <span class="doccomment">/// The top `start` of the highest consecutive held pair `(start-1, start)` with
+<a href=#490 id=490 data-nosnippet>490</a>    /// `start &lt;= epoch - 1`, floored at `seeded`.
+<a href=#491 id=491 data-nosnippet>491</a>    </span><span class="kw">async fn </span>held_pair_top(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber, seeded: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochNumber&gt; {
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="kw">let </span>known = <span class="self">self</span>.membership.highest_known_epoch().unwrap_or(seeded);
 <a href=#493 id=493 data-nosnippet>493</a>
-<a href=#494 id=494 data-nosnippet>494</a>    <span class="doccomment">/// Whether `epoch`'s stake table is in memory.
-<a href=#495 id=495 data-nosnippet>495</a>    ///
-<a href=#496 id=496 data-nosnippet>496</a>    /// It is read from storage if it is not already in RAM.
-<a href=#497 id=497 data-nosnippet>497</a>    </span><span class="kw">async fn </span>stake_table_present(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;bool&gt; {
-<a href=#498 id=498 data-nosnippet>498</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.held_snapshot(epoch).<span class="kw">await</span><span class="question-mark">?</span>.is_some())
-<a href=#499 id=499 data-nosnippet>499</a>    }
-<a href=#500 id=500 data-nosnippet>500</a>
-<a href=#501 id=501 data-nosnippet>501</a>    <span class="doccomment">/// The snapshot of `epoch`, read from storage if it is not already in RAM.
-<a href=#502 id=502 data-nosnippet>502</a>    </span><span class="kw">async fn </span>held_snapshot(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;Snapshot&lt;TYPES&gt;&gt;&gt; {
-<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(snapshot) = <span class="self">self</span>.membership.snapshot(epoch) {
-<a href=#504 id=504 data-nosnippet>504</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(snapshot));
-<a href=#505 id=505 data-nosnippet>505</a>        }
-<a href=#506 id=506 data-nosnippet>506</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"loading stake table from storage"</span>);
-<a href=#507 id=507 data-nosnippet>507</a>        timeout(
-<a href=#508 id=508 data-nosnippet>508</a>            <span class="self">self</span>.catchup_timeout,
-<a href=#509 id=509 data-nosnippet>509</a>            <span class="self">self</span>.membership.load_stake_table(epoch),
-<a href=#510 id=510 data-nosnippet>510</a>        )
-<a href=#511 id=511 data-nosnippet>511</a>        .<span class="kw">await
-<a href=#512 id=512 data-nosnippet>512</a>        </span>.map_err(|<span class="kw">_</span>| {
-<a href=#513 id=513 data-nosnippet>513</a>            <span class="macro">anytrace::error!</span>(
-<a href=#514 id=514 data-nosnippet>514</a>                <span class="string">"loading the stake table for epoch {epoch} from storage exceeded {:?}"</span>,
-<a href=#515 id=515 data-nosnippet>515</a>                <span class="self">self</span>.catchup_timeout
-<a href=#516 id=516 data-nosnippet>516</a>            )
-<a href=#517 id=517 data-nosnippet>517</a>        })
-<a href=#518 id=518 data-nosnippet>518</a>    }
-<a href=#519 id=519 data-nosnippet>519</a>
-<a href=#520 id=520 data-nosnippet>520</a>    <span class="doccomment">/// Make `epoch`'s DRB result present.
-<a href=#521 id=521 data-nosnippet>521</a>    ///
-<a href=#522 id=522 data-nosnippet>522</a>    /// From peers if they have it, by computing it locally if they do not.
-<a href=#523 id=523 data-nosnippet>523</a>    </span><span class="kw">async fn </span>drb_ready(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
-<a href=#524 id=524 data-nosnippet>524</a>        <span class="kw">if </span><span class="self">self
-<a href=#525 id=525 data-nosnippet>525</a>            </span>.membership
-<a href=#526 id=526 data-nosnippet>526</a>            .snapshot(epoch)
-<a href=#527 id=527 data-nosnippet>527</a>            .is_some_and(|snapshot| snapshot.has_drb())
-<a href=#528 id=528 data-nosnippet>528</a>        {
-<a href=#529 id=529 data-nosnippet>529</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(());
-<a href=#530 id=530 data-nosnippet>530</a>        }
-<a href=#531 id=531 data-nosnippet>531</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"fetching drb result from peers"</span>);
-<a href=#532 id=532 data-nosnippet>532</a>        <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, <span class="self">self</span>.get_epoch_drb(epoch))
-<a href=#533 id=533 data-nosnippet>533</a>            .<span class="kw">await
-<a href=#534 id=534 data-nosnippet>534</a>            </span>.map_err(|<span class="kw">_</span>| {
-<a href=#535 id=535 data-nosnippet>535</a>                <span class="macro">anytrace::error!</span>(
-<a href=#536 id=536 data-nosnippet>536</a>                    <span class="string">"fetching the DRB result for epoch {epoch} from peers exceeded {:?}"</span>,
-<a href=#537 id=537 data-nosnippet>537</a>                    <span class="self">self</span>.catchup_timeout
-<a href=#538 id=538 data-nosnippet>538</a>                )
-<a href=#539 id=539 data-nosnippet>539</a>            })<span class="question-mark">?</span>;
-<a href=#540 id=540 data-nosnippet>540</a>        <span class="kw">match </span>fetched {
-<a href=#541 id=541 data-nosnippet>541</a>            <span class="prelude-val">Ok</span>(drb_result) =&gt; {
-<a href=#542 id=542 data-nosnippet>542</a>                <span class="macro">info!</span>(
-<a href=#543 id=543 data-nosnippet>543</a>                    target: <span class="string">"announce::catchup"</span>,
-<a href=#544 id=544 data-nosnippet>544</a>                    %epoch,
-<a href=#545 id=545 data-nosnippet>545</a>                    <span class="question-mark">?</span>drb_result,
-<a href=#546 id=546 data-nosnippet>546</a>                    <span class="string">"drb result retrieved from peers"
-<a href=#547 id=547 data-nosnippet>547</a>                </span>);
-<a href=#548 id=548 data-nosnippet>548</a>                <span class="self">self</span>.membership.add_drb_result(epoch, drb_result);
-<a href=#549 id=549 data-nosnippet>549</a>            },
-<a href=#550 id=550 data-nosnippet>550</a>            <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#551 id=551 data-nosnippet>551</a>                <span class="macro">info!</span>(
-<a href=#552 id=552 data-nosnippet>552</a>                    target: <span class="string">"announce::catchup"</span>,
-<a href=#553 id=553 data-nosnippet>553</a>                    %epoch,
-<a href=#554 id=554 data-nosnippet>554</a>                    %err,
-<a href=#555 id=555 data-nosnippet>555</a>                    <span class="string">"recalculating the drb result the peers lack"
-<a href=#556 id=556 data-nosnippet>556</a>                </span>);
-<a href=#557 id=557 data-nosnippet>557</a>                <span class="kw">let </span>root_leaf = <span class="self">self</span>.epoch_root_leaf(epoch).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#558 id=558 data-nosnippet>558</a>                <span class="self">self</span>.compute_drb_result(epoch, root_leaf).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#559 id=559 data-nosnippet>559</a>            },
-<a href=#560 id=560 data-nosnippet>560</a>        }
-<a href=#561 id=561 data-nosnippet>561</a>
-<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">if </span><span class="self">self
-<a href=#563 id=563 data-nosnippet>563</a>            </span>.membership
-<a href=#564 id=564 data-nosnippet>564</a>            .snapshot(epoch)
-<a href=#565 id=565 data-nosnippet>565</a>            .is_some_and(|snapshot| snapshot.has_drb())
-<a href=#566 id=566 data-nosnippet>566</a>        {
-<a href=#567 id=567 data-nosnippet>567</a>            <span class="prelude-val">Ok</span>(())
-<a href=#568 id=568 data-nosnippet>568</a>        } <span class="kw">else </span>{
-<a href=#569 id=569 data-nosnippet>569</a>            <span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#570 id=570 data-nosnippet>570</a>                <span class="string">"the drb result for epoch {epoch} was not stored; its stake table is gone"
-<a href=#571 id=571 data-nosnippet>571</a>            </span>))
-<a href=#572 id=572 data-nosnippet>572</a>        }
-<a href=#573 id=573 data-nosnippet>573</a>    }
-<a href=#574 id=574 data-nosnippet>574</a>
-<a href=#575 id=575 data-nosnippet>575</a>    <span class="doccomment">/// Get the stake table for `epoch`, blocking on catchup if necessary.
-<a href=#576 id=576 data-nosnippet>576</a>    ///
-<a href=#577 id=577 data-nosnippet>577</a>    /// Unlike `stake_table_for_epoch`, this returns the result rather than
-<a href=#578 id=578 data-nosnippet>578</a>    /// kicking off catchup and immediately returning an error. Used at startup
-<a href=#579 id=579 data-nosnippet>579</a>    /// to drive the existing catchup chain synchronously before consensus is
-<a href=#580 id=580 data-nosnippet>580</a>    /// running.
-<a href=#581 id=581 data-nosnippet>581</a>    </span><span class="kw">pub async fn </span>wait_for_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
-<a href=#582 id=582 data-nosnippet>582</a>        <span class="kw">match </span><span class="self">self</span>.stake_table_for_epoch(epoch) {
-<a href=#583 id=583 data-nosnippet>583</a>            <span class="prelude-val">Ok</span>(mem) =&gt; <span class="prelude-val">Ok</span>(mem),
-<a href=#584 id=584 data-nosnippet>584</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="self">self</span>.wait_for_catchup(epoch).<span class="kw">await</span>,
-<a href=#585 id=585 data-nosnippet>585</a>        }
-<a href=#586 id=586 data-nosnippet>586</a>    }
-<a href=#587 id=587 data-nosnippet>587</a>
-<a href=#588 id=588 data-nosnippet>588</a>    <span class="doccomment">/// Call this method if you think catchup is in progress for a given epoch
-<a href=#589 id=589 data-nosnippet>589</a>    /// and you want to wait for it to finish and get the stake table.
-<a href=#590 id=590 data-nosnippet>590</a>    /// If it's not, it will try to return the stake table if already available.
-<a href=#591 id=591 data-nosnippet>591</a>    /// Returns an error if the catchup failed or the catchup is not in progress
-<a href=#592 id=592 data-nosnippet>592</a>    /// and the stake table is not available.
-<a href=#593 id=593 data-nosnippet>593</a>    </span><span class="kw">pub async fn </span>wait_for_catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
-<a href=#594 id=594 data-nosnippet>594</a>        <span class="kw">let </span>failed = |err| <span class="macro">anytrace::error!</span>(<span class="string">"Catchup for epoch {epoch} failed: {err:?}"</span>);
-<a href=#595 id=595 data-nosnippet>595</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(attempt) = <span class="self">self</span>.catchup_map.get_attempt(epoch) {
-<a href=#596 id=596 data-nosnippet>596</a>            attempt.<span class="kw">await</span>.map_err(failed)<span class="question-mark">?</span>;
-<a href=#597 id=597 data-nosnippet>597</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(attempt) = <span class="self">self</span>.stake_table_map.get_attempt(epoch) {
-<a href=#598 id=598 data-nosnippet>598</a>            attempt.<span class="kw">await</span>.map_err(failed)<span class="question-mark">?</span>;
-<a href=#599 id=599 data-nosnippet>599</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(membership) = <span class="self">self</span>.epoch_membership(epoch) {
-<a href=#600 id=600 data-nosnippet>600</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(membership);
-<a href=#601 id=601 data-nosnippet>601</a>        } <span class="kw">else </span>{
-<a href=#602 id=602 data-nosnippet>602</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#603 id=603 data-nosnippet>603</a>                <span class="string">"No catchup in progress for epoch {epoch} and we don't have a stake table for it"
-<a href=#604 id=604 data-nosnippet>604</a>            </span>));
-<a href=#605 id=605 data-nosnippet>605</a>        }
-<a href=#606 id=606 data-nosnippet>606</a>        <span class="self">self</span>.epoch_membership(epoch).ok_or_else(|| {
-<a href=#607 id=607 data-nosnippet>607</a>            <span class="macro">anytrace::error!</span>(<span class="string">"Catchup for epoch {epoch} reported success but left no stake table"</span>)
-<a href=#608 id=608 data-nosnippet>608</a>        })
-<a href=#609 id=609 data-nosnippet>609</a>    }
-<a href=#610 id=610 data-nosnippet>610</a>
-<a href=#611 id=611 data-nosnippet>611</a>    <span class="doccomment">/// The epoch root leaf `epoch`'s stake table is derived from.
-<a href=#612 id=612 data-nosnippet>612</a>    ///
-<a href=#613 id=613 data-nosnippet>613</a>    /// Fetched from peers and verified against the stake table of `epoch - 2`,
-<a href=#614 id=614 data-nosnippet>614</a>    /// which must already be present. Also seeds the local DRB computation, so
-<a href=#615 id=615 data-nosnippet>615</a>    /// it is fetched on that path too, without a stake table to install.
-<a href=#616 id=616 data-nosnippet>616</a>    </span><span class="kw">async fn </span>epoch_root_leaf(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;Leaf2&lt;TYPES&gt;&gt; {
-<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">let </span>root_epoch = EpochNumber::new(epoch.saturating_sub(<span class="number">2</span>));
-<a href=#618 id=618 data-nosnippet>618</a>        <span class="comment">// Snapshot eviction can drop the root epoch from memory while a catchup
-<a href=#619 id=619 data-nosnippet>619</a>        // is in progress, so load it back from local storage. Deliberately not
-<a href=#620 id=620 data-nosnippet>620</a>        // `stake_table_for_epoch`, which on a miss claims the root epoch and
-<a href=#621 id=621 data-nosnippet>621</a>        // spawns a nested catchup for it: that is how one step turns into a
-<a href=#622 id=622 data-nosnippet>622</a>        // cascade.
-<a href=#623 id=623 data-nosnippet>623</a>        </span><span class="kw">let </span><span class="prelude-val">Some</span>(root_snapshot) = <span class="self">self</span>.held_snapshot(root_epoch).<span class="kw">await</span><span class="question-mark">? </span><span class="kw">else </span>{
-<a href=#624 id=624 data-nosnippet>624</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#625 id=625 data-nosnippet>625</a>                <span class="string">"the stake table for epoch {epoch} is derived from epoch {root_epoch}, which is \
-<a href=#626 id=626 data-nosnippet>626</a>                 in neither memory nor local storage"
-<a href=#627 id=627 data-nosnippet>627</a>            </span>));
-<a href=#628 id=628 data-nosnippet>628</a>        };
-<a href=#629 id=629 data-nosnippet>629</a>        <span class="kw">let </span>root_membership = <span class="self">self</span>.membership_of(root_epoch, root_snapshot);
-<a href=#630 id=630 data-nosnippet>630</a>
-<a href=#631 id=631 data-nosnippet>631</a>        <span class="comment">// Verification of the root is handled in get_epoch_root_and_drb
-<a href=#632 id=632 data-nosnippet>632</a>        </span><span class="macro">debug!</span>(%epoch, %root_epoch, <span class="string">"fetching epoch root"</span>);
-<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, root_membership.get_epoch_root())
-<a href=#634 id=634 data-nosnippet>634</a>            .<span class="kw">await
-<a href=#635 id=635 data-nosnippet>635</a>            </span>.map_err(|<span class="kw">_</span>| {
-<a href=#636 id=636 data-nosnippet>636</a>                <span class="macro">anytrace::error!</span>(
-<a href=#637 id=637 data-nosnippet>637</a>                    <span class="string">"fetching the epoch root of epoch {epoch} exceeded {:?}"</span>,
-<a href=#638 id=638 data-nosnippet>638</a>                    <span class="self">self</span>.catchup_timeout
-<a href=#639 id=639 data-nosnippet>639</a>                )
-<a href=#640 id=640 data-nosnippet>640</a>            })<span class="question-mark">?</span>;
-<a href=#641 id=641 data-nosnippet>641</a>        fetched.map_err(|err| {
-<a href=#642 id=642 data-nosnippet>642</a>            <span class="macro">anytrace::error!</span>(<span class="string">"get epoch root leaf failed for epoch {root_epoch:?}: {err:#}"</span>)
-<a href=#643 id=643 data-nosnippet>643</a>        })
-<a href=#644 id=644 data-nosnippet>644</a>    }
-<a href=#645 id=645 data-nosnippet>645</a>
-<a href=#646 id=646 data-nosnippet>646</a>    <span class="doccomment">/// Fetch `epoch`'s stake table and add it to the membership.
-<a href=#647 id=647 data-nosnippet>647</a>    </span><span class="kw">async fn </span>fetch_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
-<a href=#648 id=648 data-nosnippet>648</a>        <span class="kw">let </span>root_leaf = <span class="self">self</span>.epoch_root_leaf(epoch).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#649 id=649 data-nosnippet>649</a>
-<a href=#650 id=650 data-nosnippet>650</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"adding epoch root to membership"</span>);
-<a href=#651 id=651 data-nosnippet>651</a>        timeout(
-<a href=#652 id=652 data-nosnippet>652</a>            <span class="self">self</span>.catchup_timeout,
-<a href=#653 id=653 data-nosnippet>653</a>            <span class="self">self</span>.add_epoch_root(root_leaf.block_header().clone()),
-<a href=#654 id=654 data-nosnippet>654</a>        )
-<a href=#655 id=655 data-nosnippet>655</a>        .<span class="kw">await
-<a href=#656 id=656 data-nosnippet>656</a>        </span>.map_err(|<span class="kw">_</span>| {
-<a href=#657 id=657 data-nosnippet>657</a>            <span class="macro">anytrace::error!</span>(
-<a href=#658 id=658 data-nosnippet>658</a>                <span class="string">"adding the epoch root of epoch {epoch} to membership exceeded {:?}"</span>,
-<a href=#659 id=659 data-nosnippet>659</a>                <span class="self">self</span>.catchup_timeout
-<a href=#660 id=660 data-nosnippet>660</a>            )
-<a href=#661 id=661 data-nosnippet>661</a>        })<span class="question-mark">?
-<a href=#662 id=662 data-nosnippet>662</a>        </span>.map_err(|e| {
-<a href=#663 id=663 data-nosnippet>663</a>            <span class="macro">anytrace::error!</span>(<span class="string">"Failed to add epoch root for epoch {epoch:?} to membership: {e}"</span>)
-<a href=#664 id=664 data-nosnippet>664</a>        })
-<a href=#665 id=665 data-nosnippet>665</a>    }
-<a href=#666 id=666 data-nosnippet>666</a>
-<a href=#667 id=667 data-nosnippet>667</a>    <span class="doccomment">/// Compute `epoch`'s DRB result locally, claiming the epoch for the
-<a href=#668 id=668 data-nosnippet>668</a>    /// duration so that only one computation runs per epoch.
-<a href=#669 id=669 data-nosnippet>669</a>    ///
-<a href=#670 id=670 data-nosnippet>670</a>    /// Bounded by progress rather than by time: the hash chain is
-<a href=#671 id=671 data-nosnippet>671</a>    /// purposefully long, so it is given as long as it keeps hashing and
-<a href=#672 id=672 data-nosnippet>672</a>    /// abandoned once it stops, which a chain queued behind a saturated
-<a href=#673 id=673 data-nosnippet>673</a>    /// blocking pool does.
-<a href=#674 id=674 data-nosnippet>674</a>    </span><span class="kw">pub async fn </span>compute_drb_result(
-<a href=#675 id=675 data-nosnippet>675</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#676 id=676 data-nosnippet>676</a>        epoch: EpochNumber,
-<a href=#677 id=677 data-nosnippet>677</a>        root_leaf: Leaf2&lt;TYPES&gt;,
-<a href=#678 id=678 data-nosnippet>678</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;DrbResult&gt; {
-<a href=#679 id=679 data-nosnippet>679</a>        <span class="kw">let </span>cancel_token = {
-<a href=#680 id=680 data-nosnippet>680</a>            <span class="kw">let </span><span class="kw-2">mut </span>computations = <span class="self">self</span>.drb_computations.lock();
-<a href=#681 id=681 data-nosnippet>681</a>            <span class="kw">if </span>computations.contains_key(<span class="kw-2">&amp;</span>epoch) {
-<a href=#682 id=682 data-nosnippet>682</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::debug!</span>(
-<a href=#683 id=683 data-nosnippet>683</a>                    <span class="string">"DRB calculation for epoch {epoch} already in progress"
-<a href=#684 id=684 data-nosnippet>684</a>                </span>));
-<a href=#685 id=685 data-nosnippet>685</a>            }
-<a href=#686 id=686 data-nosnippet>686</a>            <span class="kw">let </span>token = CancellationToken::new();
-<a href=#687 id=687 data-nosnippet>687</a>            computations.insert(epoch, token.clone());
-<a href=#688 id=688 data-nosnippet>688</a>            token
-<a href=#689 id=689 data-nosnippet>689</a>        };
-<a href=#690 id=690 data-nosnippet>690</a>        <span class="comment">// The single owner of the bookkeeping inserted above: cleared on drop.
-<a href=#691 id=691 data-nosnippet>691</a>        </span><span class="kw">let </span>_drb_state = DrbStateGuard {
-<a href=#692 id=692 data-nosnippet>692</a>            coordinator: <span class="self">self</span>.clone(),
-<a href=#693 id=693 data-nosnippet>693</a>            epoch,
-<a href=#694 id=694 data-nosnippet>694</a>        };
-<a href=#695 id=695 data-nosnippet>695</a>
-<a href=#696 id=696 data-nosnippet>696</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(drb_seed_input_vec) = bincode::serialize(<span class="kw-2">&amp;</span>root_leaf.justify_qc().signatures) <span class="kw">else </span>{
-<a href=#697 id=697 data-nosnippet>697</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#698 id=698 data-nosnippet>698</a>                <span class="string">"Failed to serialize the QC signature for leaf {root_leaf:?}"
-<a href=#699 id=699 data-nosnippet>699</a>            </span>));
-<a href=#700 id=700 data-nosnippet>700</a>        };
-<a href=#701 id=701 data-nosnippet>701</a>
-<a href=#702 id=702 data-nosnippet>702</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(drb_difficulty_selector) = <span class="self">self</span>.drb_difficulty_selector.read().clone() <span class="kw">else </span>{
-<a href=#703 id=703 data-nosnippet>703</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#704 id=704 data-nosnippet>704</a>                <span class="string">"The DRB difficulty selector is missing from the epoch membership coordinator. \
-<a href=#705 id=705 data-nosnippet>705</a>                 This node will not be able to spawn any DRB calculation tasks from catchup."
-<a href=#706 id=706 data-nosnippet>706</a>            </span>));
-<a href=#707 id=707 data-nosnippet>707</a>        };
-<a href=#708 id=708 data-nosnippet>708</a>
-<a href=#709 id=709 data-nosnippet>709</a>        <span class="kw">let </span>drb_difficulty = drb_difficulty_selector(root_leaf.block_header().version()).<span class="kw">await</span>;
-<a href=#710 id=710 data-nosnippet>710</a>
-<a href=#711 id=711 data-nosnippet>711</a>        <span class="kw">let </span><span class="kw-2">mut </span>drb_seed_input = [<span class="number">0u8</span>; <span class="number">32</span>];
-<a href=#712 id=712 data-nosnippet>712</a>
-<a href=#713 id=713 data-nosnippet>713</a>        <span class="kw">if </span>root_leaf.block_header().version() &gt;= DRB_FIX_VERSION {
-<a href=#714 id=714 data-nosnippet>714</a>            drb_seed_input = Sha256::digest(<span class="kw-2">&amp;</span>drb_seed_input_vec).into();
-<a href=#715 id=715 data-nosnippet>715</a>        } <span class="kw">else </span>{
-<a href=#716 id=716 data-nosnippet>716</a>            <span class="kw">let </span>len = drb_seed_input_vec.len().min(<span class="number">32</span>);
-<a href=#717 id=717 data-nosnippet>717</a>            drb_seed_input[..len].copy_from_slice(<span class="kw-2">&amp;</span>drb_seed_input_vec[..len]);
-<a href=#718 id=718 data-nosnippet>718</a>        }
-<a href=#719 id=719 data-nosnippet>719</a>
-<a href=#720 id=720 data-nosnippet>720</a>        <span class="kw">let </span>drb_input = DrbInput {
-<a href=#721 id=721 data-nosnippet>721</a>            epoch: <span class="kw-2">*</span>epoch,
-<a href=#722 id=722 data-nosnippet>722</a>            iteration: <span class="number">0</span>,
-<a href=#723 id=723 data-nosnippet>723</a>            value: drb_seed_input,
-<a href=#724 id=724 data-nosnippet>724</a>            difficulty_level: drb_difficulty,
-<a href=#725 id=725 data-nosnippet>725</a>        };
-<a href=#726 id=726 data-nosnippet>726</a>
-<a href=#727 id=727 data-nosnippet>727</a>        <span class="kw">let </span>store_drb_progress_fn = <span class="self">self</span>.store_drb_progress_fn.clone();
-<a href=#728 id=728 data-nosnippet>728</a>        <span class="kw">let </span>load_drb_progress_fn = <span class="self">self</span>.load_drb_progress_fn.clone();
-<a href=#729 id=729 data-nosnippet>729</a>
-<a href=#730 id=730 data-nosnippet>730</a>        <span class="kw">let </span>heartbeat = Heartbeat::default();
-<a href=#731 id=731 data-nosnippet>731</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(computed) = heartbeat
-<a href=#732 id=732 data-nosnippet>732</a>            .while_alive(
-<a href=#733 id=733 data-nosnippet>733</a>                <span class="self">self</span>.catchup_timeout,
-<a href=#734 id=734 data-nosnippet>734</a>                compute_drb_result(
-<a href=#735 id=735 data-nosnippet>735</a>                    drb_input,
-<a href=#736 id=736 data-nosnippet>736</a>                    store_drb_progress_fn,
-<a href=#737 id=737 data-nosnippet>737</a>                    load_drb_progress_fn,
-<a href=#738 id=738 data-nosnippet>738</a>                    DRB_PROGRESS_LOAD_TIMEOUT,
-<a href=#739 id=739 data-nosnippet>739</a>                    heartbeat.clone(),
-<a href=#740 id=740 data-nosnippet>740</a>                    cancel_token,
-<a href=#741 id=741 data-nosnippet>741</a>                ),
-<a href=#742 id=742 data-nosnippet>742</a>            )
-<a href=#743 id=743 data-nosnippet>743</a>            .<span class="kw">await
-<a href=#744 id=744 data-nosnippet>744</a>        else </span>{
-<a href=#745 id=745 data-nosnippet>745</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#746 id=746 data-nosnippet>746</a>                <span class="string">"the DRB computation for epoch {epoch} reported no progress for {:?}"</span>,
-<a href=#747 id=747 data-nosnippet>747</a>                <span class="self">self</span>.catchup_timeout
-<a href=#748 id=748 data-nosnippet>748</a>            ));
-<a href=#749 id=749 data-nosnippet>749</a>        };
-<a href=#750 id=750 data-nosnippet>750</a>        <span class="kw">let </span>drb = <span class="kw">match </span>computed {
-<a href=#751 id=751 data-nosnippet>751</a>            <span class="prelude-val">Some</span>(drb) =&gt; drb,
-<a href=#752 id=752 data-nosnippet>752</a>            <span class="prelude-val">None </span>=&gt; {
-<a href=#753 id=753 data-nosnippet>753</a>                <span class="macro">info!</span>(
-<a href=#754 id=754 data-nosnippet>754</a>                    %epoch,
-<a href=#755 id=755 data-nosnippet>755</a>                    <span class="string">"the local drb computation was cancelled; fetching the externally supplied \
-<a href=#756 id=756 data-nosnippet>756</a>                     result"
-<a href=#757 id=757 data-nosnippet>757</a>                </span>);
-<a href=#758 id=758 data-nosnippet>758</a>                <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, <span class="self">self</span>.get_epoch_drb(epoch))
-<a href=#759 id=759 data-nosnippet>759</a>                    .<span class="kw">await
-<a href=#760 id=760 data-nosnippet>760</a>                    </span>.map_err(|<span class="kw">_</span>| {
-<a href=#761 id=761 data-nosnippet>761</a>                        <span class="macro">anytrace::error!</span>(
-<a href=#762 id=762 data-nosnippet>762</a>                            <span class="string">"fetching the DRB result for epoch {epoch} from peers after \
-<a href=#763 id=763 data-nosnippet>763</a>                             cancellation exceeded {:?}"</span>,
-<a href=#764 id=764 data-nosnippet>764</a>                            <span class="self">self</span>.catchup_timeout
-<a href=#765 id=765 data-nosnippet>765</a>                        )
-<a href=#766 id=766 data-nosnippet>766</a>                    })<span class="question-mark">?</span>;
-<a href=#767 id=767 data-nosnippet>767</a>                <span class="kw">return </span>fetched.map_err(|e| {
-<a href=#768 id=768 data-nosnippet>768</a>                    <span class="macro">anytrace::error!</span>(
-<a href=#769 id=769 data-nosnippet>769</a>                        <span class="string">"DRB calculation for epoch {epoch} was cancelled but no externally \
-<a href=#770 id=770 data-nosnippet>770</a>                         supplied result is available: {e}"
-<a href=#771 id=771 data-nosnippet>771</a>                    </span>)
-<a href=#772 id=772 data-nosnippet>772</a>                });
-<a href=#773 id=773 data-nosnippet>773</a>            },
-<a href=#774 id=774 data-nosnippet>774</a>        };
-<a href=#775 id=775 data-nosnippet>775</a>
-<a href=#776 id=776 data-nosnippet>776</a>        <span class="comment">// Publish the result in memory before persisting it, mirroring
-<a href=#777 id=777 data-nosnippet>777</a>        // `supply_drb`.
-<a href=#778 id=778 data-nosnippet>778</a>        </span><span class="self">self</span>.membership.add_drb_result(epoch, drb);
-<a href=#779 id=779 data-nosnippet>779</a>
-<a href=#780 id=780 data-nosnippet>780</a>        <span class="comment">// The result is already published in memory, so the epoch resolves
-<a href=#781 id=781 data-nosnippet>781</a>        // whether or not the write gets through.
-<a href=#782 id=782 data-nosnippet>782</a>        </span><span class="macro">info!</span>(%epoch, <span class="question-mark">?</span>drb, <span class="string">"writing the computed drb result to storage"</span>);
-<a href=#783 id=783 data-nosnippet>783</a>        <span class="kw">match </span>timeout(<span class="self">self</span>.catchup_timeout, (<span class="self">self</span>.store_drb_result_fn)(epoch, drb)).<span class="kw">await </span>{
-<a href=#784 id=784 data-nosnippet>784</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(err)) =&gt; <span class="macro">warn!</span>(%epoch, %err, <span class="string">"failed to store the drb result"</span>),
-<a href=#785 id=785 data-nosnippet>785</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(())) =&gt; {},
-<a href=#786 id=786 data-nosnippet>786</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="macro">warn!</span>(
-<a href=#787 id=787 data-nosnippet>787</a>                %epoch,
-<a href=#788 id=788 data-nosnippet>788</a>                timeout = <span class="question-mark">?</span><span class="self">self</span>.catchup_timeout,
-<a href=#789 id=789 data-nosnippet>789</a>                <span class="string">"storing the drb result timed out"
-<a href=#790 id=790 data-nosnippet>790</a>            </span>),
-<a href=#791 id=791 data-nosnippet>791</a>        }
-<a href=#792 id=792 data-nosnippet>792</a>
-<a href=#793 id=793 data-nosnippet>793</a>        <span class="prelude-val">Ok</span>(drb)
-<a href=#794 id=794 data-nosnippet>794</a>    }
-<a href=#795 id=795 data-nosnippet>795</a>
-<a href=#796 id=796 data-nosnippet>796</a>    <span class="doccomment">/// Supply a DRB result obtained from an external source (e.g. a decided
-<a href=#797 id=797 data-nosnippet>797</a>    /// leaf carrying `next_drb_result`). Adds the result to membership,
-<a href=#798 id=798 data-nosnippet>798</a>    /// persists it to storage, and cancels any in-flight local computation
-<a href=#799 id=799 data-nosnippet>799</a>    /// for `epoch`.
-<a href=#800 id=800 data-nosnippet>800</a>    ///
-<a href=#801 id=801 data-nosnippet>801</a>    /// If the stake table for `epoch` has not yet been loaded (e.g. the async
-<a href=#802 id=802 data-nosnippet>802</a>    /// catchup that registers it is still in flight), this logs an error and
-<a href=#803 id=803 data-nosnippet>803</a>    /// returns; the in-flight catchup will compute the DRB itself once it
-<a href=#804 id=804 data-nosnippet>804</a>    /// completes.
-<a href=#805 id=805 data-nosnippet>805</a>    </span><span class="kw">pub fn </span>supply_drb(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber, drb: DrbResult) {
-<a href=#806 id=806 data-nosnippet>806</a>        <span class="kw">if </span><span class="self">self</span>.membership.snapshot(epoch).is_none() {
-<a href=#807 id=807 data-nosnippet>807</a>            <span class="macro">error!</span>(
-<a href=#808 id=808 data-nosnippet>808</a>                %epoch,
-<a href=#809 id=809 data-nosnippet>809</a>                <span class="string">"supply_drb called before the stake table is loaded; dropping the externally \
-<a href=#810 id=810 data-nosnippet>810</a>                 supplied drb and relying on the in-flight catchup"
-<a href=#811 id=811 data-nosnippet>811</a>            </span>);
-<a href=#812 id=812 data-nosnippet>812</a>            <span class="kw">return</span>;
-<a href=#813 id=813 data-nosnippet>813</a>        }
-<a href=#814 id=814 data-nosnippet>814</a>        <span class="self">self</span>.membership.add_drb_result(epoch, drb);
-<a href=#815 id=815 data-nosnippet>815</a>        <span class="comment">// Left in place: the claim belongs to the computation, which clears it
-<a href=#816 id=816 data-nosnippet>816</a>        // on its way out.
-<a href=#817 id=817 data-nosnippet>817</a>        </span><span class="kw">let </span>maybe_token = <span class="self">self</span>.drb_computations.lock().get(<span class="kw-2">&amp;</span>epoch).cloned();
-<a href=#818 id=818 data-nosnippet>818</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(token) = maybe_token {
-<a href=#819 id=819 data-nosnippet>819</a>            token.cancel();
-<a href=#820 id=820 data-nosnippet>820</a>        }
-<a href=#821 id=821 data-nosnippet>821</a>        <span class="kw">let </span>store_drb_result_fn = <span class="self">self</span>.store_drb_result_fn.clone();
-<a href=#822 id=822 data-nosnippet>822</a>        spawn(<span class="kw">async move </span>{
-<a href=#823 id=823 data-nosnippet>823</a>            <span class="macro">info!</span>(%epoch, <span class="question-mark">?</span>drb, <span class="string">"writing the supplied drb result to storage"</span>);
-<a href=#824 id=824 data-nosnippet>824</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store_drb_result_fn(epoch, drb).<span class="kw">await </span>{
-<a href=#825 id=825 data-nosnippet>825</a>                <span class="macro">warn!</span>(%epoch, %e, <span class="string">"failed to store the supplied drb result"</span>);
-<a href=#826 id=826 data-nosnippet>826</a>            }
-<a href=#827 id=827 data-nosnippet>827</a>        });
-<a href=#828 id=828 data-nosnippet>828</a>    }
-<a href=#829 id=829 data-nosnippet>829</a>
-<a href=#830 id=830 data-nosnippet>830</a>    <span class="doccomment">/// The cancel token of the in-flight DRB computation for `epoch`, if one
-<a href=#831 id=831 data-nosnippet>831</a>    /// is running. Test observability: lets a test assert that dropping a
-<a href=#832 id=832 data-nosnippet>832</a>    /// computation's future fires its token.
-<a href=#833 id=833 data-nosnippet>833</a>    </span><span class="kw">pub fn </span>drb_cancel_token(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;CancellationToken&gt; {
-<a href=#834 id=834 data-nosnippet>834</a>        <span class="self">self</span>.drb_computations.lock().get(<span class="kw-2">&amp;</span>epoch).cloned()
-<a href=#835 id=835 data-nosnippet>835</a>    }
-<a href=#836 id=836 data-nosnippet>836</a>
-<a href=#837 id=837 data-nosnippet>837</a>    <span class="doccomment">/// Cancel all in-flight DRB calculations (e.g. on shutdown).
-<a href=#838 id=838 data-nosnippet>838</a>    </span><span class="kw">pub fn </span>cancel_all_drb(<span class="kw-2">&amp;</span><span class="self">self</span>) {
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="comment">// Claims are left for the computations to release as they unwind, so
-<a href=#840 id=840 data-nosnippet>840</a>        // that none of them is replaced by a fresh one on the way out.
-<a href=#841 id=841 data-nosnippet>841</a>        </span><span class="kw">let </span>tokens: Vec&lt;<span class="kw">_</span>&gt; = <span class="self">self</span>.drb_computations.lock().values().cloned().collect();
-<a href=#842 id=842 data-nosnippet>842</a>        <span class="kw">for </span>token <span class="kw">in </span>tokens {
-<a href=#843 id=843 data-nosnippet>843</a>            token.cancel();
-<a href=#844 id=844 data-nosnippet>844</a>        }
-<a href=#845 id=845 data-nosnippet>845</a>    }
-<a href=#846 id=846 data-nosnippet>846</a>}
-<a href=#847 id=847 data-nosnippet>847</a>
-<a href=#848 id=848 data-nosnippet>848</a><span class="doccomment">/// Owns one computation's entry in `drb_computations`. Dropping it releases
-<a href=#849 id=849 data-nosnippet>849</a>/// the claim and fires the token it held.
-<a href=#850 id=850 data-nosnippet>850</a></span><span class="kw">struct </span>DrbStateGuard&lt;TYPES: NodeType&gt; {
-<a href=#851 id=851 data-nosnippet>851</a>    coordinator: EpochMembershipCoordinator&lt;TYPES&gt;,
-<a href=#852 id=852 data-nosnippet>852</a>    epoch: EpochNumber,
-<a href=#853 id=853 data-nosnippet>853</a>}
-<a href=#854 id=854 data-nosnippet>854</a>
-<a href=#855 id=855 data-nosnippet>855</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; Drop <span class="kw">for </span>DrbStateGuard&lt;TYPES&gt; {
-<a href=#856 id=856 data-nosnippet>856</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">let </span>token = <span class="self">self</span>.coordinator.drb_computations.lock().remove(<span class="kw-2">&amp;</span><span class="self">self</span>.epoch);
-<a href=#858 id=858 data-nosnippet>858</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(token) = token {
-<a href=#859 id=859 data-nosnippet>859</a>            token.cancel();
-<a href=#860 id=860 data-nosnippet>860</a>        }
-<a href=#861 id=861 data-nosnippet>861</a>    }
-<a href=#862 id=862 data-nosnippet>862</a>}
-<a href=#863 id=863 data-nosnippet>863</a>
-<a href=#864 id=864 data-nosnippet>864</a><span class="doccomment">/// Default upper bound on a single catchup step.
-<a href=#865 id=865 data-nosnippet>865</a></span><span class="kw">const </span>DEFAULT_CATCHUP_TIMEOUT: Duration = Duration::from_secs(<span class="number">300</span>);
-<a href=#866 id=866 data-nosnippet>866</a>
-<a href=#867 id=867 data-nosnippet>867</a><span class="doccomment">/// The in-flight attempts of one kind of work, keyed by the epoch they serve.
-<a href=#868 id=868 data-nosnippet>868</a></span><span class="attr">#[derive(Clone, Default)]
-<a href=#869 id=869 data-nosnippet>869</a></span><span class="kw">struct </span>Attempts {
-<a href=#870 id=870 data-nosnippet>870</a>    map: Arc&lt;Mutex&lt;HashMap&lt;EpochNumber, Attempt&gt;&gt;&gt;,
-<a href=#871 id=871 data-nosnippet>871</a>}
-<a href=#872 id=872 data-nosnippet>872</a>
-<a href=#873 id=873 data-nosnippet>873</a><span class="kw">impl </span>Attempts {
-<a href=#874 id=874 data-nosnippet>874</a>    <span class="kw">fn </span>get_or_insert(
-<a href=#875 id=875 data-nosnippet>875</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#876 id=876 data-nosnippet>876</a>        epoch: EpochNumber,
-<a href=#877 id=877 data-nosnippet>877</a>        action: <span class="kw">impl </span>FnOnce() -&gt; BoxFuture&lt;<span class="lifetime">'static</span>, <span class="prelude-ty">Result</span>&lt;()&gt;&gt;,
-<a href=#878 id=878 data-nosnippet>878</a>    ) -&gt; (Attempt, <span class="prelude-ty">Option</span>&lt;AttemptEntry&gt;) {
-<a href=#879 id=879 data-nosnippet>879</a>        <span class="kw">let </span><span class="kw-2">mut </span>map = <span class="self">self</span>.map.lock();
-<a href=#880 id=880 data-nosnippet>880</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(running) = map.get(<span class="kw-2">&amp;</span>epoch) {
-<a href=#881 id=881 data-nosnippet>881</a>            <span class="kw">return </span>(running.clone(), <span class="prelude-val">None</span>);
-<a href=#882 id=882 data-nosnippet>882</a>        }
-<a href=#883 id=883 data-nosnippet>883</a>        <span class="comment">// The work runs in its own task so that a panic in it is contained by
-<a href=#884 id=884 data-nosnippet>884</a>        // the runtime: a `Shared` whose future panics poisons itself, and every
-<a href=#885 id=885 data-nosnippet>885</a>        // task that later polls a handle panics too, so one panicking step
-<a href=#886 id=886 data-nosnippet>886</a>        // would take down every caller waiting on the epoch. What the `Shared`
-<a href=#887 id=887 data-nosnippet>887</a>        // holds is the join, which cannot panic.
-<a href=#888 id=888 data-nosnippet>888</a>        //
-<a href=#889 id=889 data-nosnippet>889</a>        // TODO: Remove explicit panic calls in drb.rs and committee.rs.
-<a href=#890 id=890 data-nosnippet>890</a>        </span><span class="kw">let </span>task = spawn(action());
-<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span>attempt = <span class="kw">async move </span>{
-<a href=#892 id=892 data-nosnippet>892</a>            task.<span class="kw">await</span>.unwrap_or_else(|err| {
-<a href=#893 id=893 data-nosnippet>893</a>                <span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
-<a href=#894 id=894 data-nosnippet>894</a>                    <span class="string">"the attempt for epoch {epoch} died: {err}"
-<a href=#895 id=895 data-nosnippet>895</a>                </span>))
-<a href=#896 id=896 data-nosnippet>896</a>            })
-<a href=#897 id=897 data-nosnippet>897</a>        }
-<a href=#898 id=898 data-nosnippet>898</a>        .boxed()
-<a href=#899 id=899 data-nosnippet>899</a>        .shared();
-<a href=#900 id=900 data-nosnippet>900</a>        map.insert(epoch, attempt.clone());
-<a href=#901 id=901 data-nosnippet>901</a>        (
-<a href=#902 id=902 data-nosnippet>902</a>            attempt,
-<a href=#903 id=903 data-nosnippet>903</a>            <span class="prelude-val">Some</span>(AttemptEntry {
-<a href=#904 id=904 data-nosnippet>904</a>                attempts: <span class="self">self</span>.clone(),
-<a href=#905 id=905 data-nosnippet>905</a>                epoch,
-<a href=#906 id=906 data-nosnippet>906</a>            }),
-<a href=#907 id=907 data-nosnippet>907</a>        )
-<a href=#908 id=908 data-nosnippet>908</a>    }
-<a href=#909 id=909 data-nosnippet>909</a>
-<a href=#910 id=910 data-nosnippet>910</a>    <span class="kw">fn </span>contains_attempt(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
-<a href=#911 id=911 data-nosnippet>911</a>        <span class="self">self</span>.map.lock().contains_key(<span class="kw-2">&amp;</span>epoch)
-<a href=#912 id=912 data-nosnippet>912</a>    }
-<a href=#913 id=913 data-nosnippet>913</a>
-<a href=#914 id=914 data-nosnippet>914</a>    <span class="kw">fn </span>get_attempt(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;Attempt&gt; {
-<a href=#915 id=915 data-nosnippet>915</a>        <span class="self">self</span>.map.lock().get(<span class="kw-2">&amp;</span>epoch).cloned()
-<a href=#916 id=916 data-nosnippet>916</a>    }
-<a href=#917 id=917 data-nosnippet>917</a>}
-<a href=#918 id=918 data-nosnippet>918</a>
-<a href=#919 id=919 data-nosnippet>919</a><span class="doccomment">/// Holds an epoch's place in an [`Attempts`] map for as long as its owner is driving it.
-<a href=#920 id=920 data-nosnippet>920</a></span><span class="kw">struct </span>AttemptEntry {
-<a href=#921 id=921 data-nosnippet>921</a>    attempts: Attempts,
-<a href=#922 id=922 data-nosnippet>922</a>    epoch: EpochNumber,
-<a href=#923 id=923 data-nosnippet>923</a>}
-<a href=#924 id=924 data-nosnippet>924</a>
-<a href=#925 id=925 data-nosnippet>925</a><span class="kw">impl </span>Drop <span class="kw">for </span>AttemptEntry {
-<a href=#926 id=926 data-nosnippet>926</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#927 id=927 data-nosnippet>927</a>        <span class="self">self</span>.attempts.map.lock().remove(<span class="kw-2">&amp;</span><span class="self">self</span>.epoch);
-<a href=#928 id=928 data-nosnippet>928</a>    }
-<a href=#929 id=929 data-nosnippet>929</a>}
-<a href=#930 id=930 data-nosnippet>930</a>
-<a href=#931 id=931 data-nosnippet>931</a><span class="doccomment">/// Wrapper around a membership that holds a captured snapshot for a given
-<a href=#932 id=932 data-nosnippet>932</a>/// epoch. All accessors observe one consistent view because the snapshot is
-<a href=#933 id=933 data-nosnippet>933</a>/// held inline.
-<a href=#934 id=934 data-nosnippet>934</a></span><span class="kw">pub struct </span>EpochMembership&lt;TYPES: NodeType&gt; {
-<a href=#935 id=935 data-nosnippet>935</a>    epoch: EpochNumber,
-<a href=#936 id=936 data-nosnippet>936</a>    <span class="doccomment">/// The captured snapshot of `epoch`.
-<a href=#937 id=937 data-nosnippet>937</a>    </span>snapshot: &lt;TYPES::Membership <span class="kw">as </span>Membership&lt;TYPES&gt;&gt;::Snapshot,
-<a href=#938 id=938 data-nosnippet>938</a>    <span class="doccomment">/// Underlying coordinator, retained so navigation methods like
-<a href=#939 id=939 data-nosnippet>939</a>    /// `next_epoch` can construct fresh snapshots.
-<a href=#940 id=940 data-nosnippet>940</a>    </span><span class="kw">pub </span>coordinator: EpochMembershipCoordinator&lt;TYPES&gt;,
-<a href=#941 id=941 data-nosnippet>941</a>}
-<a href=#942 id=942 data-nosnippet>942</a>
-<a href=#943 id=943 data-nosnippet>943</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; Clone <span class="kw">for </span>EpochMembership&lt;TYPES&gt; {
-<a href=#944 id=944 data-nosnippet>944</a>    <span class="kw">fn </span>clone(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
-<a href=#945 id=945 data-nosnippet>945</a>        <span class="self">Self </span>{
-<a href=#946 id=946 data-nosnippet>946</a>            epoch: <span class="self">self</span>.epoch,
-<a href=#947 id=947 data-nosnippet>947</a>            snapshot: <span class="self">self</span>.snapshot.clone(),
-<a href=#948 id=948 data-nosnippet>948</a>            coordinator: <span class="self">self</span>.coordinator.clone(),
-<a href=#949 id=949 data-nosnippet>949</a>        }
-<a href=#950 id=950 data-nosnippet>950</a>    }
-<a href=#951 id=951 data-nosnippet>951</a>}
-<a href=#952 id=952 data-nosnippet>952</a>
-<a href=#953 id=953 data-nosnippet>953</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; EpochMembership&lt;TYPES&gt; {
-<a href=#954 id=954 data-nosnippet>954</a>    <span class="kw">pub fn </span>epoch(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; EpochNumber {
-<a href=#955 id=955 data-nosnippet>955</a>        <span class="self">self</span>.epoch
-<a href=#956 id=956 data-nosnippet>956</a>    }
-<a href=#957 id=957 data-nosnippet>957</a>
-<a href=#958 id=958 data-nosnippet>958</a>    <span class="kw">pub fn </span>next_epoch(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
-<a href=#959 id=959 data-nosnippet>959</a>        <span class="self">self</span>.coordinator.membership_for_epoch(<span class="self">self</span>.epoch + <span class="number">1</span>)
+<a href=#494 id=494 data-nosnippet>494</a>        <span class="kw">let </span><span class="kw-2">mut </span>start = known
+<a href=#495 id=495 data-nosnippet>495</a>            .min(EpochNumber::new(epoch.saturating_sub(<span class="number">1</span>)))
+<a href=#496 id=496 data-nosnippet>496</a>            .max(seeded);
+<a href=#497 id=497 data-nosnippet>497</a>
+<a href=#498 id=498 data-nosnippet>498</a>        <span class="kw">while </span>start &gt; seeded {
+<a href=#499 id=499 data-nosnippet>499</a>            <span class="kw">if </span><span class="self">self</span>.stake_table_present(start).<span class="kw">await</span><span class="question-mark">? </span>&amp;&amp; <span class="self">self</span>.stake_table_present(start - <span class="number">1</span>).<span class="kw">await</span><span class="question-mark">?
+<a href=#500 id=500 data-nosnippet>500</a>            </span>{
+<a href=#501 id=501 data-nosnippet>501</a>                <span class="kw">break</span>;
+<a href=#502 id=502 data-nosnippet>502</a>            }
+<a href=#503 id=503 data-nosnippet>503</a>            start = start - <span class="number">1</span>;
+<a href=#504 id=504 data-nosnippet>504</a>        }
+<a href=#505 id=505 data-nosnippet>505</a>        <span class="prelude-val">Ok</span>(start)
+<a href=#506 id=506 data-nosnippet>506</a>    }
+<a href=#507 id=507 data-nosnippet>507</a>
+<a href=#508 id=508 data-nosnippet>508</a>    <span class="doccomment">/// The membership for `epoch`, if its stake table is in memory.
+<a href=#509 id=509 data-nosnippet>509</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>epoch_membership(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="prelude-val">Some</span>(<span class="self">self</span>.membership_of(epoch, <span class="self">self</span>.membership.snapshot(epoch)<span class="question-mark">?</span>))
+<a href=#511 id=511 data-nosnippet>511</a>    }
+<a href=#512 id=512 data-nosnippet>512</a>
+<a href=#513 id=513 data-nosnippet>513</a>    <span class="doccomment">/// The membership for `epoch` over `snapshot`.
+<a href=#514 id=514 data-nosnippet>514</a>    </span><span class="kw">fn </span>membership_of(
+<a href=#515 id=515 data-nosnippet>515</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#516 id=516 data-nosnippet>516</a>        epoch: EpochNumber,
+<a href=#517 id=517 data-nosnippet>517</a>        snapshot: Snapshot&lt;TYPES&gt;,
+<a href=#518 id=518 data-nosnippet>518</a>    ) -&gt; EpochMembership&lt;TYPES&gt; {
+<a href=#519 id=519 data-nosnippet>519</a>        EpochMembership {
+<a href=#520 id=520 data-nosnippet>520</a>            epoch,
+<a href=#521 id=521 data-nosnippet>521</a>            snapshot,
+<a href=#522 id=522 data-nosnippet>522</a>            coordinator: <span class="self">self</span>.clone(),
+<a href=#523 id=523 data-nosnippet>523</a>        }
+<a href=#524 id=524 data-nosnippet>524</a>    }
+<a href=#525 id=525 data-nosnippet>525</a>
+<a href=#526 id=526 data-nosnippet>526</a>    <span class="doccomment">/// Whether `epoch`'s stake table is in memory.
+<a href=#527 id=527 data-nosnippet>527</a>    ///
+<a href=#528 id=528 data-nosnippet>528</a>    /// It is read from storage if it is not already in RAM.
+<a href=#529 id=529 data-nosnippet>529</a>    </span><span class="kw">async fn </span>stake_table_present(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;bool&gt; {
+<a href=#530 id=530 data-nosnippet>530</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.held_snapshot(epoch).<span class="kw">await</span><span class="question-mark">?</span>.is_some())
+<a href=#531 id=531 data-nosnippet>531</a>    }
+<a href=#532 id=532 data-nosnippet>532</a>
+<a href=#533 id=533 data-nosnippet>533</a>    <span class="doccomment">/// The snapshot of `epoch`, read from storage if it is not already in RAM.
+<a href=#534 id=534 data-nosnippet>534</a>    </span><span class="kw">async fn </span>held_snapshot(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;Snapshot&lt;TYPES&gt;&gt;&gt; {
+<a href=#535 id=535 data-nosnippet>535</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(snapshot) = <span class="self">self</span>.membership.snapshot(epoch) {
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(snapshot));
+<a href=#537 id=537 data-nosnippet>537</a>        }
+<a href=#538 id=538 data-nosnippet>538</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"loading stake table from storage"</span>);
+<a href=#539 id=539 data-nosnippet>539</a>        timeout(
+<a href=#540 id=540 data-nosnippet>540</a>            <span class="self">self</span>.catchup_timeout,
+<a href=#541 id=541 data-nosnippet>541</a>            <span class="self">self</span>.membership.load_stake_table(epoch),
+<a href=#542 id=542 data-nosnippet>542</a>        )
+<a href=#543 id=543 data-nosnippet>543</a>        .<span class="kw">await
+<a href=#544 id=544 data-nosnippet>544</a>        </span>.map_err(|<span class="kw">_</span>| {
+<a href=#545 id=545 data-nosnippet>545</a>            <span class="macro">anytrace::error!</span>(
+<a href=#546 id=546 data-nosnippet>546</a>                <span class="string">"loading the stake table for epoch {epoch} from storage exceeded {:?}"</span>,
+<a href=#547 id=547 data-nosnippet>547</a>                <span class="self">self</span>.catchup_timeout
+<a href=#548 id=548 data-nosnippet>548</a>            )
+<a href=#549 id=549 data-nosnippet>549</a>        })
+<a href=#550 id=550 data-nosnippet>550</a>    }
+<a href=#551 id=551 data-nosnippet>551</a>
+<a href=#552 id=552 data-nosnippet>552</a>    <span class="doccomment">/// Make `epoch`'s DRB result present.
+<a href=#553 id=553 data-nosnippet>553</a>    ///
+<a href=#554 id=554 data-nosnippet>554</a>    /// From peers if they have it, by computing it locally if they do not.
+<a href=#555 id=555 data-nosnippet>555</a>    </span><span class="kw">async fn </span>drb_ready(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#556 id=556 data-nosnippet>556</a>        <span class="kw">if </span><span class="self">self
+<a href=#557 id=557 data-nosnippet>557</a>            </span>.membership
+<a href=#558 id=558 data-nosnippet>558</a>            .snapshot(epoch)
+<a href=#559 id=559 data-nosnippet>559</a>            .is_some_and(|snapshot| snapshot.has_drb())
+<a href=#560 id=560 data-nosnippet>560</a>        {
+<a href=#561 id=561 data-nosnippet>561</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(());
+<a href=#562 id=562 data-nosnippet>562</a>        }
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"fetching drb result from peers"</span>);
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, <span class="self">self</span>.get_epoch_drb(epoch))
+<a href=#565 id=565 data-nosnippet>565</a>            .<span class="kw">await
+<a href=#566 id=566 data-nosnippet>566</a>            </span>.map_err(|<span class="kw">_</span>| {
+<a href=#567 id=567 data-nosnippet>567</a>                <span class="macro">anytrace::error!</span>(
+<a href=#568 id=568 data-nosnippet>568</a>                    <span class="string">"fetching the DRB result for epoch {epoch} from peers exceeded {:?}"</span>,
+<a href=#569 id=569 data-nosnippet>569</a>                    <span class="self">self</span>.catchup_timeout
+<a href=#570 id=570 data-nosnippet>570</a>                )
+<a href=#571 id=571 data-nosnippet>571</a>            })<span class="question-mark">?</span>;
+<a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">match </span>fetched {
+<a href=#573 id=573 data-nosnippet>573</a>            <span class="prelude-val">Ok</span>(drb_result) =&gt; {
+<a href=#574 id=574 data-nosnippet>574</a>                <span class="macro">info!</span>(
+<a href=#575 id=575 data-nosnippet>575</a>                    target: <span class="string">"announce::catchup"</span>,
+<a href=#576 id=576 data-nosnippet>576</a>                    %epoch,
+<a href=#577 id=577 data-nosnippet>577</a>                    <span class="question-mark">?</span>drb_result,
+<a href=#578 id=578 data-nosnippet>578</a>                    <span class="string">"drb result retrieved from peers"
+<a href=#579 id=579 data-nosnippet>579</a>                </span>);
+<a href=#580 id=580 data-nosnippet>580</a>                <span class="self">self</span>.membership.add_drb_result(epoch, drb_result);
+<a href=#581 id=581 data-nosnippet>581</a>            },
+<a href=#582 id=582 data-nosnippet>582</a>            <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#583 id=583 data-nosnippet>583</a>                <span class="macro">info!</span>(
+<a href=#584 id=584 data-nosnippet>584</a>                    target: <span class="string">"announce::catchup"</span>,
+<a href=#585 id=585 data-nosnippet>585</a>                    %epoch,
+<a href=#586 id=586 data-nosnippet>586</a>                    %err,
+<a href=#587 id=587 data-nosnippet>587</a>                    <span class="string">"recalculating the drb result the peers lack"
+<a href=#588 id=588 data-nosnippet>588</a>                </span>);
+<a href=#589 id=589 data-nosnippet>589</a>                <span class="kw">let </span>root_leaf = <span class="self">self</span>.epoch_root_leaf(epoch).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#590 id=590 data-nosnippet>590</a>                <span class="self">self</span>.compute_drb_result(epoch, root_leaf).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#591 id=591 data-nosnippet>591</a>            },
+<a href=#592 id=592 data-nosnippet>592</a>        }
+<a href=#593 id=593 data-nosnippet>593</a>
+<a href=#594 id=594 data-nosnippet>594</a>        <span class="kw">if </span><span class="self">self
+<a href=#595 id=595 data-nosnippet>595</a>            </span>.membership
+<a href=#596 id=596 data-nosnippet>596</a>            .snapshot(epoch)
+<a href=#597 id=597 data-nosnippet>597</a>            .is_some_and(|snapshot| snapshot.has_drb())
+<a href=#598 id=598 data-nosnippet>598</a>        {
+<a href=#599 id=599 data-nosnippet>599</a>            <span class="prelude-val">Ok</span>(())
+<a href=#600 id=600 data-nosnippet>600</a>        } <span class="kw">else </span>{
+<a href=#601 id=601 data-nosnippet>601</a>            <span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#602 id=602 data-nosnippet>602</a>                <span class="string">"the drb result for epoch {epoch} was not stored; its stake table is gone"
+<a href=#603 id=603 data-nosnippet>603</a>            </span>))
+<a href=#604 id=604 data-nosnippet>604</a>        }
+<a href=#605 id=605 data-nosnippet>605</a>    }
+<a href=#606 id=606 data-nosnippet>606</a>
+<a href=#607 id=607 data-nosnippet>607</a>    <span class="doccomment">/// Get the stake table for `epoch`, blocking on catchup if necessary.
+<a href=#608 id=608 data-nosnippet>608</a>    ///
+<a href=#609 id=609 data-nosnippet>609</a>    /// Unlike `stake_table_for_epoch`, this returns the result rather than
+<a href=#610 id=610 data-nosnippet>610</a>    /// kicking off catchup and immediately returning an error. Used at startup
+<a href=#611 id=611 data-nosnippet>611</a>    /// to drive the existing catchup chain synchronously before consensus is
+<a href=#612 id=612 data-nosnippet>612</a>    /// running.
+<a href=#613 id=613 data-nosnippet>613</a>    </span><span class="kw">pub async fn </span>wait_for_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
+<a href=#614 id=614 data-nosnippet>614</a>        <span class="kw">match </span><span class="self">self</span>.stake_table_for_epoch(epoch) {
+<a href=#615 id=615 data-nosnippet>615</a>            <span class="prelude-val">Ok</span>(mem) =&gt; <span class="prelude-val">Ok</span>(mem),
+<a href=#616 id=616 data-nosnippet>616</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="self">self</span>.wait_for_catchup(epoch).<span class="kw">await</span>,
+<a href=#617 id=617 data-nosnippet>617</a>        }
+<a href=#618 id=618 data-nosnippet>618</a>    }
+<a href=#619 id=619 data-nosnippet>619</a>
+<a href=#620 id=620 data-nosnippet>620</a>    <span class="doccomment">/// Call this method if you think catchup is in progress for a given epoch
+<a href=#621 id=621 data-nosnippet>621</a>    /// and you want to wait for it to finish and get the stake table.
+<a href=#622 id=622 data-nosnippet>622</a>    /// If it's not, it will try to return the stake table if already available.
+<a href=#623 id=623 data-nosnippet>623</a>    /// Returns an error if the catchup failed or the catchup is not in progress
+<a href=#624 id=624 data-nosnippet>624</a>    /// and the stake table is not available.
+<a href=#625 id=625 data-nosnippet>625</a>    </span><span class="kw">pub async fn </span>wait_for_catchup(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;EpochMembership&lt;TYPES&gt;&gt; {
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>failed = |err| <span class="macro">anytrace::error!</span>(<span class="string">"Catchup for epoch {epoch} failed: {err:?}"</span>);
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(attempt) = <span class="self">self</span>.catchup_map.get_attempt(epoch) {
+<a href=#628 id=628 data-nosnippet>628</a>            attempt.<span class="kw">await</span>.map_err(failed)<span class="question-mark">?</span>;
+<a href=#629 id=629 data-nosnippet>629</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(attempt) = <span class="self">self</span>.stake_table_map.get_attempt(epoch) {
+<a href=#630 id=630 data-nosnippet>630</a>            attempt.<span class="kw">await</span>.map_err(failed)<span class="question-mark">?</span>;
+<a href=#631 id=631 data-nosnippet>631</a>        } <span class="kw">else if let </span><span class="prelude-val">Some</span>(membership) = <span class="self">self</span>.epoch_membership(epoch) {
+<a href=#632 id=632 data-nosnippet>632</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(membership);
+<a href=#633 id=633 data-nosnippet>633</a>        } <span class="kw">else </span>{
+<a href=#634 id=634 data-nosnippet>634</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#635 id=635 data-nosnippet>635</a>                <span class="string">"No catchup in progress for epoch {epoch} and we don't have a stake table for it"
+<a href=#636 id=636 data-nosnippet>636</a>            </span>));
+<a href=#637 id=637 data-nosnippet>637</a>        }
+<a href=#638 id=638 data-nosnippet>638</a>        <span class="self">self</span>.epoch_membership(epoch).ok_or_else(|| {
+<a href=#639 id=639 data-nosnippet>639</a>            <span class="macro">anytrace::error!</span>(<span class="string">"Catchup for epoch {epoch} reported success but left no stake table"</span>)
+<a href=#640 id=640 data-nosnippet>640</a>        })
+<a href=#641 id=641 data-nosnippet>641</a>    }
+<a href=#642 id=642 data-nosnippet>642</a>
+<a href=#643 id=643 data-nosnippet>643</a>    <span class="doccomment">/// The epoch root leaf `epoch`'s stake table is derived from.
+<a href=#644 id=644 data-nosnippet>644</a>    ///
+<a href=#645 id=645 data-nosnippet>645</a>    /// Fetched from peers and verified against the stake table of `epoch - 2`,
+<a href=#646 id=646 data-nosnippet>646</a>    /// which must already be present. Also seeds the local DRB computation, so
+<a href=#647 id=647 data-nosnippet>647</a>    /// it is fetched on that path too, without a stake table to install.
+<a href=#648 id=648 data-nosnippet>648</a>    </span><span class="kw">async fn </span>epoch_root_leaf(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;Leaf2&lt;TYPES&gt;&gt; {
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="kw">let </span>root_epoch = EpochNumber::new(epoch.saturating_sub(<span class="number">2</span>));
+<a href=#650 id=650 data-nosnippet>650</a>        <span class="comment">// Snapshot eviction can drop the root epoch from memory while a catchup
+<a href=#651 id=651 data-nosnippet>651</a>        // is in progress, so load it back from local storage. Deliberately not
+<a href=#652 id=652 data-nosnippet>652</a>        // `stake_table_for_epoch`, which on a miss claims the root epoch and
+<a href=#653 id=653 data-nosnippet>653</a>        // spawns a nested catchup for it: that is how one step turns into a
+<a href=#654 id=654 data-nosnippet>654</a>        // cascade.
+<a href=#655 id=655 data-nosnippet>655</a>        </span><span class="kw">let </span><span class="prelude-val">Some</span>(root_snapshot) = <span class="self">self</span>.held_snapshot(root_epoch).<span class="kw">await</span><span class="question-mark">? </span><span class="kw">else </span>{
+<a href=#656 id=656 data-nosnippet>656</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#657 id=657 data-nosnippet>657</a>                <span class="string">"the stake table for epoch {epoch} is derived from epoch {root_epoch}, which is \
+<a href=#658 id=658 data-nosnippet>658</a>                 in neither memory nor local storage"
+<a href=#659 id=659 data-nosnippet>659</a>            </span>));
+<a href=#660 id=660 data-nosnippet>660</a>        };
+<a href=#661 id=661 data-nosnippet>661</a>        <span class="kw">let </span>root_membership = <span class="self">self</span>.membership_of(root_epoch, root_snapshot);
+<a href=#662 id=662 data-nosnippet>662</a>
+<a href=#663 id=663 data-nosnippet>663</a>        <span class="comment">// Verification of the root is handled in get_epoch_root_and_drb
+<a href=#664 id=664 data-nosnippet>664</a>        </span><span class="macro">debug!</span>(%epoch, %root_epoch, <span class="string">"fetching epoch root"</span>);
+<a href=#665 id=665 data-nosnippet>665</a>        <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, root_membership.get_epoch_root())
+<a href=#666 id=666 data-nosnippet>666</a>            .<span class="kw">await
+<a href=#667 id=667 data-nosnippet>667</a>            </span>.map_err(|<span class="kw">_</span>| {
+<a href=#668 id=668 data-nosnippet>668</a>                <span class="macro">anytrace::error!</span>(
+<a href=#669 id=669 data-nosnippet>669</a>                    <span class="string">"fetching the epoch root of epoch {epoch} exceeded {:?}"</span>,
+<a href=#670 id=670 data-nosnippet>670</a>                    <span class="self">self</span>.catchup_timeout
+<a href=#671 id=671 data-nosnippet>671</a>                )
+<a href=#672 id=672 data-nosnippet>672</a>            })<span class="question-mark">?</span>;
+<a href=#673 id=673 data-nosnippet>673</a>        fetched.map_err(|err| {
+<a href=#674 id=674 data-nosnippet>674</a>            <span class="macro">anytrace::error!</span>(<span class="string">"get epoch root leaf failed for epoch {root_epoch:?}: {err:#}"</span>)
+<a href=#675 id=675 data-nosnippet>675</a>        })
+<a href=#676 id=676 data-nosnippet>676</a>    }
+<a href=#677 id=677 data-nosnippet>677</a>
+<a href=#678 id=678 data-nosnippet>678</a>    <span class="doccomment">/// Fetch `epoch`'s stake table and add it to the membership.
+<a href=#679 id=679 data-nosnippet>679</a>    </span><span class="kw">async fn </span>fetch_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#680 id=680 data-nosnippet>680</a>        <span class="kw">let </span>root_leaf = <span class="self">self</span>.epoch_root_leaf(epoch).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#681 id=681 data-nosnippet>681</a>
+<a href=#682 id=682 data-nosnippet>682</a>        <span class="macro">debug!</span>(%epoch, <span class="string">"adding epoch root to membership"</span>);
+<a href=#683 id=683 data-nosnippet>683</a>        timeout(
+<a href=#684 id=684 data-nosnippet>684</a>            <span class="self">self</span>.catchup_timeout,
+<a href=#685 id=685 data-nosnippet>685</a>            <span class="self">self</span>.add_epoch_root(root_leaf.block_header().clone()),
+<a href=#686 id=686 data-nosnippet>686</a>        )
+<a href=#687 id=687 data-nosnippet>687</a>        .<span class="kw">await
+<a href=#688 id=688 data-nosnippet>688</a>        </span>.map_err(|<span class="kw">_</span>| {
+<a href=#689 id=689 data-nosnippet>689</a>            <span class="macro">anytrace::error!</span>(
+<a href=#690 id=690 data-nosnippet>690</a>                <span class="string">"adding the epoch root of epoch {epoch} to membership exceeded {:?}"</span>,
+<a href=#691 id=691 data-nosnippet>691</a>                <span class="self">self</span>.catchup_timeout
+<a href=#692 id=692 data-nosnippet>692</a>            )
+<a href=#693 id=693 data-nosnippet>693</a>        })<span class="question-mark">?
+<a href=#694 id=694 data-nosnippet>694</a>        </span>.map_err(|e| {
+<a href=#695 id=695 data-nosnippet>695</a>            <span class="macro">anytrace::error!</span>(<span class="string">"Failed to add epoch root for epoch {epoch:?} to membership: {e}"</span>)
+<a href=#696 id=696 data-nosnippet>696</a>        })
+<a href=#697 id=697 data-nosnippet>697</a>    }
+<a href=#698 id=698 data-nosnippet>698</a>
+<a href=#699 id=699 data-nosnippet>699</a>    <span class="doccomment">/// Compute `epoch`'s DRB result locally, claiming the epoch for the
+<a href=#700 id=700 data-nosnippet>700</a>    /// duration so that only one computation runs per epoch.
+<a href=#701 id=701 data-nosnippet>701</a>    ///
+<a href=#702 id=702 data-nosnippet>702</a>    /// Bounded by progress rather than by time: the hash chain is
+<a href=#703 id=703 data-nosnippet>703</a>    /// purposefully long, so it is given as long as it keeps hashing and
+<a href=#704 id=704 data-nosnippet>704</a>    /// abandoned once it stops, which a chain queued behind a saturated
+<a href=#705 id=705 data-nosnippet>705</a>    /// blocking pool does.
+<a href=#706 id=706 data-nosnippet>706</a>    </span><span class="kw">pub async fn </span>compute_drb_result(
+<a href=#707 id=707 data-nosnippet>707</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#708 id=708 data-nosnippet>708</a>        epoch: EpochNumber,
+<a href=#709 id=709 data-nosnippet>709</a>        root_leaf: Leaf2&lt;TYPES&gt;,
+<a href=#710 id=710 data-nosnippet>710</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;DrbResult&gt; {
+<a href=#711 id=711 data-nosnippet>711</a>        <span class="kw">let </span>cancel_token = {
+<a href=#712 id=712 data-nosnippet>712</a>            <span class="kw">let </span><span class="kw-2">mut </span>computations = <span class="self">self</span>.drb_computations.lock();
+<a href=#713 id=713 data-nosnippet>713</a>            <span class="kw">if </span>computations.contains_key(<span class="kw-2">&amp;</span>epoch) {
+<a href=#714 id=714 data-nosnippet>714</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::debug!</span>(
+<a href=#715 id=715 data-nosnippet>715</a>                    <span class="string">"DRB calculation for epoch {epoch} already in progress"
+<a href=#716 id=716 data-nosnippet>716</a>                </span>));
+<a href=#717 id=717 data-nosnippet>717</a>            }
+<a href=#718 id=718 data-nosnippet>718</a>            <span class="kw">let </span>token = CancellationToken::new();
+<a href=#719 id=719 data-nosnippet>719</a>            computations.insert(epoch, token.clone());
+<a href=#720 id=720 data-nosnippet>720</a>            token
+<a href=#721 id=721 data-nosnippet>721</a>        };
+<a href=#722 id=722 data-nosnippet>722</a>        <span class="comment">// The single owner of the bookkeeping inserted above: cleared on drop.
+<a href=#723 id=723 data-nosnippet>723</a>        </span><span class="kw">let </span>_drb_state = DrbStateGuard {
+<a href=#724 id=724 data-nosnippet>724</a>            coordinator: <span class="self">self</span>.clone(),
+<a href=#725 id=725 data-nosnippet>725</a>            epoch,
+<a href=#726 id=726 data-nosnippet>726</a>        };
+<a href=#727 id=727 data-nosnippet>727</a>
+<a href=#728 id=728 data-nosnippet>728</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(drb_seed_input_vec) = bincode::serialize(<span class="kw-2">&amp;</span>root_leaf.justify_qc().signatures) <span class="kw">else </span>{
+<a href=#729 id=729 data-nosnippet>729</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#730 id=730 data-nosnippet>730</a>                <span class="string">"Failed to serialize the QC signature for leaf {root_leaf:?}"
+<a href=#731 id=731 data-nosnippet>731</a>            </span>));
+<a href=#732 id=732 data-nosnippet>732</a>        };
+<a href=#733 id=733 data-nosnippet>733</a>
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(drb_difficulty_selector) = <span class="self">self</span>.drb_difficulty_selector.read().clone() <span class="kw">else </span>{
+<a href=#735 id=735 data-nosnippet>735</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#736 id=736 data-nosnippet>736</a>                <span class="string">"The DRB difficulty selector is missing from the epoch membership coordinator. \
+<a href=#737 id=737 data-nosnippet>737</a>                 This node will not be able to spawn any DRB calculation tasks from catchup."
+<a href=#738 id=738 data-nosnippet>738</a>            </span>));
+<a href=#739 id=739 data-nosnippet>739</a>        };
+<a href=#740 id=740 data-nosnippet>740</a>
+<a href=#741 id=741 data-nosnippet>741</a>        <span class="kw">let </span>drb_difficulty = drb_difficulty_selector(root_leaf.block_header().version()).<span class="kw">await</span>;
+<a href=#742 id=742 data-nosnippet>742</a>
+<a href=#743 id=743 data-nosnippet>743</a>        <span class="kw">let </span><span class="kw-2">mut </span>drb_seed_input = [<span class="number">0u8</span>; <span class="number">32</span>];
+<a href=#744 id=744 data-nosnippet>744</a>
+<a href=#745 id=745 data-nosnippet>745</a>        <span class="kw">if </span>root_leaf.block_header().version() &gt;= DRB_FIX_VERSION {
+<a href=#746 id=746 data-nosnippet>746</a>            drb_seed_input = Sha256::digest(<span class="kw-2">&amp;</span>drb_seed_input_vec).into();
+<a href=#747 id=747 data-nosnippet>747</a>        } <span class="kw">else </span>{
+<a href=#748 id=748 data-nosnippet>748</a>            <span class="kw">let </span>len = drb_seed_input_vec.len().min(<span class="number">32</span>);
+<a href=#749 id=749 data-nosnippet>749</a>            drb_seed_input[..len].copy_from_slice(<span class="kw-2">&amp;</span>drb_seed_input_vec[..len]);
+<a href=#750 id=750 data-nosnippet>750</a>        }
+<a href=#751 id=751 data-nosnippet>751</a>
+<a href=#752 id=752 data-nosnippet>752</a>        <span class="kw">let </span>drb_input = DrbInput {
+<a href=#753 id=753 data-nosnippet>753</a>            epoch: <span class="kw-2">*</span>epoch,
+<a href=#754 id=754 data-nosnippet>754</a>            iteration: <span class="number">0</span>,
+<a href=#755 id=755 data-nosnippet>755</a>            value: drb_seed_input,
+<a href=#756 id=756 data-nosnippet>756</a>            difficulty_level: drb_difficulty,
+<a href=#757 id=757 data-nosnippet>757</a>        };
+<a href=#758 id=758 data-nosnippet>758</a>
+<a href=#759 id=759 data-nosnippet>759</a>        <span class="kw">let </span>store_drb_progress_fn = <span class="self">self</span>.store_drb_progress_fn.clone();
+<a href=#760 id=760 data-nosnippet>760</a>        <span class="kw">let </span>load_drb_progress_fn = <span class="self">self</span>.load_drb_progress_fn.clone();
+<a href=#761 id=761 data-nosnippet>761</a>
+<a href=#762 id=762 data-nosnippet>762</a>        <span class="kw">let </span>heartbeat = Heartbeat::default();
+<a href=#763 id=763 data-nosnippet>763</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(computed) = heartbeat
+<a href=#764 id=764 data-nosnippet>764</a>            .while_alive(
+<a href=#765 id=765 data-nosnippet>765</a>                <span class="self">self</span>.catchup_timeout,
+<a href=#766 id=766 data-nosnippet>766</a>                compute_drb_result(
+<a href=#767 id=767 data-nosnippet>767</a>                    drb_input,
+<a href=#768 id=768 data-nosnippet>768</a>                    store_drb_progress_fn,
+<a href=#769 id=769 data-nosnippet>769</a>                    load_drb_progress_fn,
+<a href=#770 id=770 data-nosnippet>770</a>                    DRB_PROGRESS_LOAD_TIMEOUT,
+<a href=#771 id=771 data-nosnippet>771</a>                    heartbeat.clone(),
+<a href=#772 id=772 data-nosnippet>772</a>                    cancel_token,
+<a href=#773 id=773 data-nosnippet>773</a>                ),
+<a href=#774 id=774 data-nosnippet>774</a>            )
+<a href=#775 id=775 data-nosnippet>775</a>            .<span class="kw">await
+<a href=#776 id=776 data-nosnippet>776</a>        else </span>{
+<a href=#777 id=777 data-nosnippet>777</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#778 id=778 data-nosnippet>778</a>                <span class="string">"the DRB computation for epoch {epoch} reported no progress for {:?}"</span>,
+<a href=#779 id=779 data-nosnippet>779</a>                <span class="self">self</span>.catchup_timeout
+<a href=#780 id=780 data-nosnippet>780</a>            ));
+<a href=#781 id=781 data-nosnippet>781</a>        };
+<a href=#782 id=782 data-nosnippet>782</a>        <span class="kw">let </span>drb = <span class="kw">match </span>computed {
+<a href=#783 id=783 data-nosnippet>783</a>            <span class="prelude-val">Some</span>(drb) =&gt; drb,
+<a href=#784 id=784 data-nosnippet>784</a>            <span class="prelude-val">None </span>=&gt; {
+<a href=#785 id=785 data-nosnippet>785</a>                <span class="macro">info!</span>(
+<a href=#786 id=786 data-nosnippet>786</a>                    %epoch,
+<a href=#787 id=787 data-nosnippet>787</a>                    <span class="string">"the local drb computation was cancelled; fetching the externally supplied \
+<a href=#788 id=788 data-nosnippet>788</a>                     result"
+<a href=#789 id=789 data-nosnippet>789</a>                </span>);
+<a href=#790 id=790 data-nosnippet>790</a>                <span class="kw">let </span>fetched = timeout(<span class="self">self</span>.catchup_timeout, <span class="self">self</span>.get_epoch_drb(epoch))
+<a href=#791 id=791 data-nosnippet>791</a>                    .<span class="kw">await
+<a href=#792 id=792 data-nosnippet>792</a>                    </span>.map_err(|<span class="kw">_</span>| {
+<a href=#793 id=793 data-nosnippet>793</a>                        <span class="macro">anytrace::error!</span>(
+<a href=#794 id=794 data-nosnippet>794</a>                            <span class="string">"fetching the DRB result for epoch {epoch} from peers after \
+<a href=#795 id=795 data-nosnippet>795</a>                             cancellation exceeded {:?}"</span>,
+<a href=#796 id=796 data-nosnippet>796</a>                            <span class="self">self</span>.catchup_timeout
+<a href=#797 id=797 data-nosnippet>797</a>                        )
+<a href=#798 id=798 data-nosnippet>798</a>                    })<span class="question-mark">?</span>;
+<a href=#799 id=799 data-nosnippet>799</a>                <span class="kw">return </span>fetched.map_err(|e| {
+<a href=#800 id=800 data-nosnippet>800</a>                    <span class="macro">anytrace::error!</span>(
+<a href=#801 id=801 data-nosnippet>801</a>                        <span class="string">"DRB calculation for epoch {epoch} was cancelled but no externally \
+<a href=#802 id=802 data-nosnippet>802</a>                         supplied result is available: {e}"
+<a href=#803 id=803 data-nosnippet>803</a>                    </span>)
+<a href=#804 id=804 data-nosnippet>804</a>                });
+<a href=#805 id=805 data-nosnippet>805</a>            },
+<a href=#806 id=806 data-nosnippet>806</a>        };
+<a href=#807 id=807 data-nosnippet>807</a>
+<a href=#808 id=808 data-nosnippet>808</a>        <span class="comment">// Publish the result in memory before persisting it, mirroring
+<a href=#809 id=809 data-nosnippet>809</a>        // `supply_drb`.
+<a href=#810 id=810 data-nosnippet>810</a>        </span><span class="self">self</span>.membership.add_drb_result(epoch, drb);
+<a href=#811 id=811 data-nosnippet>811</a>
+<a href=#812 id=812 data-nosnippet>812</a>        <span class="comment">// The result is already published in memory, so the epoch resolves
+<a href=#813 id=813 data-nosnippet>813</a>        // whether or not the write gets through.
+<a href=#814 id=814 data-nosnippet>814</a>        </span><span class="macro">info!</span>(%epoch, <span class="question-mark">?</span>drb, <span class="string">"writing the computed drb result to storage"</span>);
+<a href=#815 id=815 data-nosnippet>815</a>        <span class="kw">match </span>timeout(<span class="self">self</span>.catchup_timeout, (<span class="self">self</span>.store_drb_result_fn)(epoch, drb)).<span class="kw">await </span>{
+<a href=#816 id=816 data-nosnippet>816</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(err)) =&gt; <span class="macro">warn!</span>(%epoch, %err, <span class="string">"failed to store the drb result"</span>),
+<a href=#817 id=817 data-nosnippet>817</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(())) =&gt; {},
+<a href=#818 id=818 data-nosnippet>818</a>            <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="macro">warn!</span>(
+<a href=#819 id=819 data-nosnippet>819</a>                %epoch,
+<a href=#820 id=820 data-nosnippet>820</a>                timeout = <span class="question-mark">?</span><span class="self">self</span>.catchup_timeout,
+<a href=#821 id=821 data-nosnippet>821</a>                <span class="string">"storing the drb result timed out"
+<a href=#822 id=822 data-nosnippet>822</a>            </span>),
+<a href=#823 id=823 data-nosnippet>823</a>        }
+<a href=#824 id=824 data-nosnippet>824</a>
+<a href=#825 id=825 data-nosnippet>825</a>        <span class="prelude-val">Ok</span>(drb)
+<a href=#826 id=826 data-nosnippet>826</a>    }
+<a href=#827 id=827 data-nosnippet>827</a>
+<a href=#828 id=828 data-nosnippet>828</a>    <span class="doccomment">/// Supply a DRB result obtained from an external source (e.g. a decided
+<a href=#829 id=829 data-nosnippet>829</a>    /// leaf carrying `next_drb_result`). Adds the result to membership,
+<a href=#830 id=830 data-nosnippet>830</a>    /// persists it to storage, and cancels any in-flight local computation
+<a href=#831 id=831 data-nosnippet>831</a>    /// for `epoch`.
+<a href=#832 id=832 data-nosnippet>832</a>    ///
+<a href=#833 id=833 data-nosnippet>833</a>    /// If the stake table for `epoch` has not yet been loaded (e.g. the async
+<a href=#834 id=834 data-nosnippet>834</a>    /// catchup that registers it is still in flight), this logs an error and
+<a href=#835 id=835 data-nosnippet>835</a>    /// returns; the in-flight catchup will compute the DRB itself once it
+<a href=#836 id=836 data-nosnippet>836</a>    /// completes.
+<a href=#837 id=837 data-nosnippet>837</a>    </span><span class="kw">pub fn </span>supply_drb(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber, drb: DrbResult) {
+<a href=#838 id=838 data-nosnippet>838</a>        <span class="kw">if </span><span class="self">self</span>.membership.snapshot(epoch).is_none() {
+<a href=#839 id=839 data-nosnippet>839</a>            <span class="macro">error!</span>(
+<a href=#840 id=840 data-nosnippet>840</a>                %epoch,
+<a href=#841 id=841 data-nosnippet>841</a>                <span class="string">"supply_drb called before the stake table is loaded; dropping the externally \
+<a href=#842 id=842 data-nosnippet>842</a>                 supplied drb and relying on the in-flight catchup"
+<a href=#843 id=843 data-nosnippet>843</a>            </span>);
+<a href=#844 id=844 data-nosnippet>844</a>            <span class="kw">return</span>;
+<a href=#845 id=845 data-nosnippet>845</a>        }
+<a href=#846 id=846 data-nosnippet>846</a>        <span class="self">self</span>.membership.add_drb_result(epoch, drb);
+<a href=#847 id=847 data-nosnippet>847</a>        <span class="comment">// Left in place: the claim belongs to the computation, which clears it
+<a href=#848 id=848 data-nosnippet>848</a>        // on its way out.
+<a href=#849 id=849 data-nosnippet>849</a>        </span><span class="kw">let </span>maybe_token = <span class="self">self</span>.drb_computations.lock().get(<span class="kw-2">&amp;</span>epoch).cloned();
+<a href=#850 id=850 data-nosnippet>850</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(token) = maybe_token {
+<a href=#851 id=851 data-nosnippet>851</a>            token.cancel();
+<a href=#852 id=852 data-nosnippet>852</a>        }
+<a href=#853 id=853 data-nosnippet>853</a>        <span class="kw">let </span>store_drb_result_fn = <span class="self">self</span>.store_drb_result_fn.clone();
+<a href=#854 id=854 data-nosnippet>854</a>        spawn(<span class="kw">async move </span>{
+<a href=#855 id=855 data-nosnippet>855</a>            <span class="macro">info!</span>(%epoch, <span class="question-mark">?</span>drb, <span class="string">"writing the supplied drb result to storage"</span>);
+<a href=#856 id=856 data-nosnippet>856</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store_drb_result_fn(epoch, drb).<span class="kw">await </span>{
+<a href=#857 id=857 data-nosnippet>857</a>                <span class="macro">warn!</span>(%epoch, %e, <span class="string">"failed to store the supplied drb result"</span>);
+<a href=#858 id=858 data-nosnippet>858</a>            }
+<a href=#859 id=859 data-nosnippet>859</a>        });
+<a href=#860 id=860 data-nosnippet>860</a>    }
+<a href=#861 id=861 data-nosnippet>861</a>
+<a href=#862 id=862 data-nosnippet>862</a>    <span class="doccomment">/// The cancel token of the in-flight DRB computation for `epoch`, if one
+<a href=#863 id=863 data-nosnippet>863</a>    /// is running. Test observability: lets a test assert that dropping a
+<a href=#864 id=864 data-nosnippet>864</a>    /// computation's future fires its token.
+<a href=#865 id=865 data-nosnippet>865</a>    </span><span class="kw">pub fn </span>drb_cancel_token(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;CancellationToken&gt; {
+<a href=#866 id=866 data-nosnippet>866</a>        <span class="self">self</span>.drb_computations.lock().get(<span class="kw-2">&amp;</span>epoch).cloned()
+<a href=#867 id=867 data-nosnippet>867</a>    }
+<a href=#868 id=868 data-nosnippet>868</a>
+<a href=#869 id=869 data-nosnippet>869</a>    <span class="doccomment">/// Cancel all in-flight DRB calculations (e.g. on shutdown).
+<a href=#870 id=870 data-nosnippet>870</a>    </span><span class="kw">pub fn </span>cancel_all_drb(<span class="kw-2">&amp;</span><span class="self">self</span>) {
+<a href=#871 id=871 data-nosnippet>871</a>        <span class="comment">// Claims are left for the computations to release as they unwind, so
+<a href=#872 id=872 data-nosnippet>872</a>        // that none of them is replaced by a fresh one on the way out.
+<a href=#873 id=873 data-nosnippet>873</a>        </span><span class="kw">let </span>tokens: Vec&lt;<span class="kw">_</span>&gt; = <span class="self">self</span>.drb_computations.lock().values().cloned().collect();
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="kw">for </span>token <span class="kw">in </span>tokens {
+<a href=#875 id=875 data-nosnippet>875</a>            token.cancel();
+<a href=#876 id=876 data-nosnippet>876</a>        }
+<a href=#877 id=877 data-nosnippet>877</a>    }
+<a href=#878 id=878 data-nosnippet>878</a>}
+<a href=#879 id=879 data-nosnippet>879</a>
+<a href=#880 id=880 data-nosnippet>880</a><span class="doccomment">/// Owns one computation's entry in `drb_computations`. Dropping it releases
+<a href=#881 id=881 data-nosnippet>881</a>/// the claim and fires the token it held.
+<a href=#882 id=882 data-nosnippet>882</a></span><span class="kw">struct </span>DrbStateGuard&lt;TYPES: NodeType&gt; {
+<a href=#883 id=883 data-nosnippet>883</a>    coordinator: EpochMembershipCoordinator&lt;TYPES&gt;,
+<a href=#884 id=884 data-nosnippet>884</a>    epoch: EpochNumber,
+<a href=#885 id=885 data-nosnippet>885</a>}
+<a href=#886 id=886 data-nosnippet>886</a>
+<a href=#887 id=887 data-nosnippet>887</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; Drop <span class="kw">for </span>DrbStateGuard&lt;TYPES&gt; {
+<a href=#888 id=888 data-nosnippet>888</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#889 id=889 data-nosnippet>889</a>        <span class="kw">let </span>token = <span class="self">self</span>.coordinator.drb_computations.lock().remove(<span class="kw-2">&amp;</span><span class="self">self</span>.epoch);
+<a href=#890 id=890 data-nosnippet>890</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(token) = token {
+<a href=#891 id=891 data-nosnippet>891</a>            token.cancel();
+<a href=#892 id=892 data-nosnippet>892</a>        }
+<a href=#893 id=893 data-nosnippet>893</a>    }
+<a href=#894 id=894 data-nosnippet>894</a>}
+<a href=#895 id=895 data-nosnippet>895</a>
+<a href=#896 id=896 data-nosnippet>896</a><span class="doccomment">/// Default upper bound on a single catchup step.
+<a href=#897 id=897 data-nosnippet>897</a></span><span class="kw">const </span>DEFAULT_CATCHUP_TIMEOUT: Duration = Duration::from_secs(<span class="number">300</span>);
+<a href=#898 id=898 data-nosnippet>898</a>
+<a href=#899 id=899 data-nosnippet>899</a><span class="doccomment">/// The in-flight attempts of one kind of work, keyed by the epoch they serve.
+<a href=#900 id=900 data-nosnippet>900</a></span><span class="attr">#[derive(Clone, Default)]
+<a href=#901 id=901 data-nosnippet>901</a></span><span class="kw">struct </span>Attempts {
+<a href=#902 id=902 data-nosnippet>902</a>    map: Arc&lt;Mutex&lt;HashMap&lt;EpochNumber, Attempt&gt;&gt;&gt;,
+<a href=#903 id=903 data-nosnippet>903</a>}
+<a href=#904 id=904 data-nosnippet>904</a>
+<a href=#905 id=905 data-nosnippet>905</a><span class="kw">impl </span>Attempts {
+<a href=#906 id=906 data-nosnippet>906</a>    <span class="kw">fn </span>get_or_insert(
+<a href=#907 id=907 data-nosnippet>907</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#908 id=908 data-nosnippet>908</a>        epoch: EpochNumber,
+<a href=#909 id=909 data-nosnippet>909</a>        action: <span class="kw">impl </span>FnOnce() -&gt; BoxFuture&lt;<span class="lifetime">'static</span>, <span class="prelude-ty">Result</span>&lt;()&gt;&gt;,
+<a href=#910 id=910 data-nosnippet>910</a>    ) -&gt; (Attempt, <span class="prelude-ty">Option</span>&lt;AttemptEntry&gt;) {
+<a href=#911 id=911 data-nosnippet>911</a>        <span class="kw">let </span><span class="kw-2">mut </span>map = <span class="self">self</span>.map.lock();
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(running) = map.get(<span class="kw-2">&amp;</span>epoch) {
+<a href=#913 id=913 data-nosnippet>913</a>            <span class="kw">return </span>(running.clone(), <span class="prelude-val">None</span>);
+<a href=#914 id=914 data-nosnippet>914</a>        }
+<a href=#915 id=915 data-nosnippet>915</a>        <span class="comment">// The work runs in its own task so that a panic in it is contained by
+<a href=#916 id=916 data-nosnippet>916</a>        // the runtime: a `Shared` whose future panics poisons itself, and every
+<a href=#917 id=917 data-nosnippet>917</a>        // task that later polls a handle panics too, so one panicking step
+<a href=#918 id=918 data-nosnippet>918</a>        // would take down every caller waiting on the epoch. What the `Shared`
+<a href=#919 id=919 data-nosnippet>919</a>        // holds is the join, which cannot panic.
+<a href=#920 id=920 data-nosnippet>920</a>        //
+<a href=#921 id=921 data-nosnippet>921</a>        // TODO: Remove explicit panic calls in drb.rs and committee.rs.
+<a href=#922 id=922 data-nosnippet>922</a>        </span><span class="kw">let </span>task = spawn(action());
+<a href=#923 id=923 data-nosnippet>923</a>        <span class="kw">let </span>attempt = <span class="kw">async move </span>{
+<a href=#924 id=924 data-nosnippet>924</a>            task.<span class="kw">await</span>.unwrap_or_else(|err| {
+<a href=#925 id=925 data-nosnippet>925</a>                <span class="prelude-val">Err</span>(<span class="macro">anytrace::error!</span>(
+<a href=#926 id=926 data-nosnippet>926</a>                    <span class="string">"the attempt for epoch {epoch} died: {err}"
+<a href=#927 id=927 data-nosnippet>927</a>                </span>))
+<a href=#928 id=928 data-nosnippet>928</a>            })
+<a href=#929 id=929 data-nosnippet>929</a>        }
+<a href=#930 id=930 data-nosnippet>930</a>        .boxed()
+<a href=#931 id=931 data-nosnippet>931</a>        .shared();
+<a href=#932 id=932 data-nosnippet>932</a>        map.insert(epoch, attempt.clone());
+<a href=#933 id=933 data-nosnippet>933</a>        (
+<a href=#934 id=934 data-nosnippet>934</a>            attempt,
+<a href=#935 id=935 data-nosnippet>935</a>            <span class="prelude-val">Some</span>(AttemptEntry {
+<a href=#936 id=936 data-nosnippet>936</a>                attempts: <span class="self">self</span>.clone(),
+<a href=#937 id=937 data-nosnippet>937</a>                epoch,
+<a href=#938 id=938 data-nosnippet>938</a>            }),
+<a href=#939 id=939 data-nosnippet>939</a>        )
+<a href=#940 id=940 data-nosnippet>940</a>    }
+<a href=#941 id=941 data-nosnippet>941</a>
+<a href=#942 id=942 data-nosnippet>942</a>    <span class="kw">fn </span>contains_attempt(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
+<a href=#943 id=943 data-nosnippet>943</a>        <span class="self">self</span>.map.lock().contains_key(<span class="kw-2">&amp;</span>epoch)
+<a href=#944 id=944 data-nosnippet>944</a>    }
+<a href=#945 id=945 data-nosnippet>945</a>
+<a href=#946 id=946 data-nosnippet>946</a>    <span class="kw">fn </span>get_attempt(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; <span class="prelude-ty">Option</span>&lt;Attempt&gt; {
+<a href=#947 id=947 data-nosnippet>947</a>        <span class="self">self</span>.map.lock().get(<span class="kw-2">&amp;</span>epoch).cloned()
+<a href=#948 id=948 data-nosnippet>948</a>    }
+<a href=#949 id=949 data-nosnippet>949</a>}
+<a href=#950 id=950 data-nosnippet>950</a>
+<a href=#951 id=951 data-nosnippet>951</a><span class="doccomment">/// Holds an epoch's place in an [`Attempts`] map for as long as its owner is driving it.
+<a href=#952 id=952 data-nosnippet>952</a></span><span class="kw">struct </span>AttemptEntry {
+<a href=#953 id=953 data-nosnippet>953</a>    attempts: Attempts,
+<a href=#954 id=954 data-nosnippet>954</a>    epoch: EpochNumber,
+<a href=#955 id=955 data-nosnippet>955</a>}
+<a href=#956 id=956 data-nosnippet>956</a>
+<a href=#957 id=957 data-nosnippet>957</a><span class="kw">impl </span>Drop <span class="kw">for </span>AttemptEntry {
+<a href=#958 id=958 data-nosnippet>958</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#959 id=959 data-nosnippet>959</a>        <span class="self">self</span>.attempts.map.lock().remove(<span class="kw-2">&amp;</span><span class="self">self</span>.epoch);
 <a href=#960 id=960 data-nosnippet>960</a>    }
-<a href=#961 id=961 data-nosnippet>961</a>
-<a href=#962 id=962 data-nosnippet>962</a>    <span class="kw">pub fn </span>next_epoch_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
-<a href=#963 id=963 data-nosnippet>963</a>        <span class="self">self</span>.coordinator.stake_table_for_epoch(<span class="self">self</span>.epoch + <span class="number">1</span>)
-<a href=#964 id=964 data-nosnippet>964</a>    }
-<a href=#965 id=965 data-nosnippet>965</a>
-<a href=#966 id=966 data-nosnippet>966</a>    <span class="kw">async fn </span>get_epoch_root(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; anyhow::Result&lt;Leaf2&lt;TYPES&gt;&gt; {
-<a href=#967 id=967 data-nosnippet>967</a>        <span class="kw">let </span>leaf = <span class="self">self</span>.coordinator.get_epoch_root(<span class="self">self</span>.epoch).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#968 id=968 data-nosnippet>968</a>        <span class="prelude-val">Ok</span>(leaf)
-<a href=#969 id=969 data-nosnippet>969</a>    }
-<a href=#970 id=970 data-nosnippet>970</a>
-<a href=#971 id=971 data-nosnippet>971</a>    <span class="kw">pub async fn </span>get_epoch_drb(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;DrbResult&gt; {
-<a href=#972 id=972 data-nosnippet>972</a>        <span class="self">self</span>.coordinator.get_epoch_drb(<span class="self">self</span>.epoch).<span class="kw">await</span>.wrap()
-<a href=#973 id=973 data-nosnippet>973</a>    }
+<a href=#961 id=961 data-nosnippet>961</a>}
+<a href=#962 id=962 data-nosnippet>962</a>
+<a href=#963 id=963 data-nosnippet>963</a><span class="doccomment">/// Wrapper around a membership that holds a captured snapshot for a given
+<a href=#964 id=964 data-nosnippet>964</a>/// epoch. All accessors observe one consistent view because the snapshot is
+<a href=#965 id=965 data-nosnippet>965</a>/// held inline.
+<a href=#966 id=966 data-nosnippet>966</a></span><span class="kw">pub struct </span>EpochMembership&lt;TYPES: NodeType&gt; {
+<a href=#967 id=967 data-nosnippet>967</a>    epoch: EpochNumber,
+<a href=#968 id=968 data-nosnippet>968</a>    <span class="doccomment">/// The captured snapshot of `epoch`.
+<a href=#969 id=969 data-nosnippet>969</a>    </span>snapshot: &lt;TYPES::Membership <span class="kw">as </span>Membership&lt;TYPES&gt;&gt;::Snapshot,
+<a href=#970 id=970 data-nosnippet>970</a>    <span class="doccomment">/// Underlying coordinator, retained so navigation methods like
+<a href=#971 id=971 data-nosnippet>971</a>    /// `next_epoch` can construct fresh snapshots.
+<a href=#972 id=972 data-nosnippet>972</a>    </span><span class="kw">pub </span>coordinator: EpochMembershipCoordinator&lt;TYPES&gt;,
+<a href=#973 id=973 data-nosnippet>973</a>}
 <a href=#974 id=974 data-nosnippet>974</a>
-<a href=#975 id=975 data-nosnippet>975</a>    <span class="doccomment">/// Borrow the per-epoch snapshot.
-<a href=#976 id=976 data-nosnippet>976</a>    </span><span class="kw">pub fn </span>snapshot(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>&lt;TYPES::Membership <span class="kw">as </span>Membership&lt;TYPES&gt;&gt;::Snapshot {
-<a href=#977 id=977 data-nosnippet>977</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot
-<a href=#978 id=978 data-nosnippet>978</a>    }
-<a href=#979 id=979 data-nosnippet>979</a>
-<a href=#980 id=980 data-nosnippet>980</a>    <span class="doccomment">/// Add the DRB result for this epoch to the membership.
-<a href=#981 id=981 data-nosnippet>981</a>    </span><span class="kw">pub fn </span>add_drb_result(<span class="kw-2">&amp;</span><span class="self">self</span>, drb_result: DrbResult) {
-<a href=#982 id=982 data-nosnippet>982</a>        <span class="self">self</span>.coordinator
-<a href=#983 id=983 data-nosnippet>983</a>            .membership
-<a href=#984 id=984 data-nosnippet>984</a>            .add_drb_result(<span class="self">self</span>.epoch, drb_result);
-<a href=#985 id=985 data-nosnippet>985</a>    }
-<a href=#986 id=986 data-nosnippet>986</a>
-<a href=#987 id=987 data-nosnippet>987</a>    <span class="comment">// ---------------------------------------------------------------------
-<a href=#988 id=988 data-nosnippet>988</a>    // Single-call convenience accessors. Each delegates to the snapshot
-<a href=#989 id=989 data-nosnippet>989</a>    // captured at construction time, so a single accessor
-<a href=#990 id=990 data-nosnippet>990</a>    // call observes one consistent view. For *sequences* of related reads
-<a href=#991 id=991 data-nosnippet>991</a>    // that must observe the same view, take a snapshot via
-<a href=#992 id=992 data-nosnippet>992</a>    // [`Self::snapshot`] and call methods on it directly.
-<a href=#993 id=993 data-nosnippet>993</a>    // ---------------------------------------------------------------------
-<a href=#994 id=994 data-nosnippet>994</a>
-<a href=#995 id=995 data-nosnippet>995</a>    </span><span class="kw">pub fn </span>stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>PeerConfig&lt;TYPES&gt;&gt; + Send {
-<a href=#996 id=996 data-nosnippet>996</a>        <span class="self">self</span>.snapshot.stake_table()
-<a href=#997 id=997 data-nosnippet>997</a>    }
-<a href=#998 id=998 data-nosnippet>998</a>
-<a href=#999 id=999 data-nosnippet>999</a>    <span class="kw">pub fn </span>da_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>PeerConfig&lt;TYPES&gt;&gt; + Send {
-<a href=#1000 id=1000 data-nosnippet>1000</a>        <span class="self">self</span>.snapshot.da_stake_table()
+<a href=#975 id=975 data-nosnippet>975</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; Clone <span class="kw">for </span>EpochMembership&lt;TYPES&gt; {
+<a href=#976 id=976 data-nosnippet>976</a>    <span class="kw">fn </span>clone(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
+<a href=#977 id=977 data-nosnippet>977</a>        <span class="self">Self </span>{
+<a href=#978 id=978 data-nosnippet>978</a>            epoch: <span class="self">self</span>.epoch,
+<a href=#979 id=979 data-nosnippet>979</a>            snapshot: <span class="self">self</span>.snapshot.clone(),
+<a href=#980 id=980 data-nosnippet>980</a>            coordinator: <span class="self">self</span>.coordinator.clone(),
+<a href=#981 id=981 data-nosnippet>981</a>        }
+<a href=#982 id=982 data-nosnippet>982</a>    }
+<a href=#983 id=983 data-nosnippet>983</a>}
+<a href=#984 id=984 data-nosnippet>984</a>
+<a href=#985 id=985 data-nosnippet>985</a><span class="kw">impl</span>&lt;TYPES: NodeType&gt; EpochMembership&lt;TYPES&gt; {
+<a href=#986 id=986 data-nosnippet>986</a>    <span class="kw">pub fn </span>epoch(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; EpochNumber {
+<a href=#987 id=987 data-nosnippet>987</a>        <span class="self">self</span>.epoch
+<a href=#988 id=988 data-nosnippet>988</a>    }
+<a href=#989 id=989 data-nosnippet>989</a>
+<a href=#990 id=990 data-nosnippet>990</a>    <span class="kw">pub fn </span>next_epoch(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#991 id=991 data-nosnippet>991</a>        <span class="self">self</span>.coordinator.membership_for_epoch(<span class="self">self</span>.epoch + <span class="number">1</span>)
+<a href=#992 id=992 data-nosnippet>992</a>    }
+<a href=#993 id=993 data-nosnippet>993</a>
+<a href=#994 id=994 data-nosnippet>994</a>    <span class="kw">pub fn </span>next_epoch_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#995 id=995 data-nosnippet>995</a>        <span class="self">self</span>.coordinator.stake_table_for_epoch(<span class="self">self</span>.epoch + <span class="number">1</span>)
+<a href=#996 id=996 data-nosnippet>996</a>    }
+<a href=#997 id=997 data-nosnippet>997</a>
+<a href=#998 id=998 data-nosnippet>998</a>    <span class="kw">async fn </span>get_epoch_root(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; anyhow::Result&lt;Leaf2&lt;TYPES&gt;&gt; {
+<a href=#999 id=999 data-nosnippet>999</a>        <span class="kw">let </span>leaf = <span class="self">self</span>.coordinator.get_epoch_root(<span class="self">self</span>.epoch).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1000 id=1000 data-nosnippet>1000</a>        <span class="prelude-val">Ok</span>(leaf)
 <a href=#1001 id=1001 data-nosnippet>1001</a>    }
 <a href=#1002 id=1002 data-nosnippet>1002</a>
-<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">pub fn </span>committee_members(
-<a href=#1004 id=1004 data-nosnippet>1004</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#1005 id=1005 data-nosnippet>1005</a>        view: ViewNumber,
-<a href=#1006 id=1006 data-nosnippet>1006</a>    ) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>TYPES::SignatureKey&gt; + Send {
-<a href=#1007 id=1007 data-nosnippet>1007</a>        <span class="self">self</span>.snapshot.committee_members(view)
-<a href=#1008 id=1008 data-nosnippet>1008</a>    }
-<a href=#1009 id=1009 data-nosnippet>1009</a>
-<a href=#1010 id=1010 data-nosnippet>1010</a>    <span class="kw">pub fn </span>da_committee_members(
-<a href=#1011 id=1011 data-nosnippet>1011</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#1012 id=1012 data-nosnippet>1012</a>        view: ViewNumber,
-<a href=#1013 id=1013 data-nosnippet>1013</a>    ) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>TYPES::SignatureKey&gt; + Send {
-<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="self">self</span>.snapshot.da_committee_members(view)
-<a href=#1015 id=1015 data-nosnippet>1015</a>    }
-<a href=#1016 id=1016 data-nosnippet>1016</a>
-<a href=#1017 id=1017 data-nosnippet>1017</a>    <span class="kw">pub fn </span>stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;PeerConfig&lt;TYPES&gt;&gt; {
-<a href=#1018 id=1018 data-nosnippet>1018</a>        <span class="self">self</span>.snapshot.stake(key)
-<a href=#1019 id=1019 data-nosnippet>1019</a>    }
-<a href=#1020 id=1020 data-nosnippet>1020</a>
-<a href=#1021 id=1021 data-nosnippet>1021</a>    <span class="kw">pub fn </span>da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;PeerConfig&lt;TYPES&gt;&gt; {
-<a href=#1022 id=1022 data-nosnippet>1022</a>        <span class="self">self</span>.snapshot.da_stake(key)
-<a href=#1023 id=1023 data-nosnippet>1023</a>    }
-<a href=#1024 id=1024 data-nosnippet>1024</a>
-<a href=#1025 id=1025 data-nosnippet>1025</a>    <span class="kw">pub fn </span>has_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
-<a href=#1026 id=1026 data-nosnippet>1026</a>        <span class="self">self</span>.snapshot.has_stake(key)
-<a href=#1027 id=1027 data-nosnippet>1027</a>    }
-<a href=#1028 id=1028 data-nosnippet>1028</a>
-<a href=#1029 id=1029 data-nosnippet>1029</a>    <span class="doccomment">/// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
-<a href=#1030 id=1030 data-nosnippet>1030</a>    /// table. See [`MembershipSnapshot::registered_slh_dsa_key`].
-<a href=#1031 id=1031 data-nosnippet>1031</a>    </span><span class="kw">pub fn </span>registered_slh_dsa_key(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;TYPES::SignatureKey&gt; {
-<a href=#1032 id=1032 data-nosnippet>1032</a>        <span class="self">self</span>.snapshot.registered_slh_dsa_key(key)
+<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">pub async fn </span>get_epoch_drb(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;DrbResult&gt; {
+<a href=#1004 id=1004 data-nosnippet>1004</a>        <span class="self">self</span>.coordinator.get_epoch_drb(<span class="self">self</span>.epoch).<span class="kw">await</span>.wrap()
+<a href=#1005 id=1005 data-nosnippet>1005</a>    }
+<a href=#1006 id=1006 data-nosnippet>1006</a>
+<a href=#1007 id=1007 data-nosnippet>1007</a>    <span class="doccomment">/// Borrow the per-epoch snapshot.
+<a href=#1008 id=1008 data-nosnippet>1008</a>    </span><span class="kw">pub fn </span>snapshot(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>&lt;TYPES::Membership <span class="kw">as </span>Membership&lt;TYPES&gt;&gt;::Snapshot {
+<a href=#1009 id=1009 data-nosnippet>1009</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot
+<a href=#1010 id=1010 data-nosnippet>1010</a>    }
+<a href=#1011 id=1011 data-nosnippet>1011</a>
+<a href=#1012 id=1012 data-nosnippet>1012</a>    <span class="doccomment">/// Add the DRB result for this epoch to the membership.
+<a href=#1013 id=1013 data-nosnippet>1013</a>    </span><span class="kw">pub fn </span>add_drb_result(<span class="kw-2">&amp;</span><span class="self">self</span>, drb_result: DrbResult) {
+<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="self">self</span>.coordinator
+<a href=#1015 id=1015 data-nosnippet>1015</a>            .membership
+<a href=#1016 id=1016 data-nosnippet>1016</a>            .add_drb_result(<span class="self">self</span>.epoch, drb_result);
+<a href=#1017 id=1017 data-nosnippet>1017</a>    }
+<a href=#1018 id=1018 data-nosnippet>1018</a>
+<a href=#1019 id=1019 data-nosnippet>1019</a>    <span class="comment">// ---------------------------------------------------------------------
+<a href=#1020 id=1020 data-nosnippet>1020</a>    // Single-call convenience accessors. Each delegates to the snapshot
+<a href=#1021 id=1021 data-nosnippet>1021</a>    // captured at construction time, so a single accessor
+<a href=#1022 id=1022 data-nosnippet>1022</a>    // call observes one consistent view. For *sequences* of related reads
+<a href=#1023 id=1023 data-nosnippet>1023</a>    // that must observe the same view, take a snapshot via
+<a href=#1024 id=1024 data-nosnippet>1024</a>    // [`Self::snapshot`] and call methods on it directly.
+<a href=#1025 id=1025 data-nosnippet>1025</a>    // ---------------------------------------------------------------------
+<a href=#1026 id=1026 data-nosnippet>1026</a>
+<a href=#1027 id=1027 data-nosnippet>1027</a>    </span><span class="kw">pub fn </span>stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>PeerConfig&lt;TYPES&gt;&gt; + Send {
+<a href=#1028 id=1028 data-nosnippet>1028</a>        <span class="self">self</span>.snapshot.stake_table()
+<a href=#1029 id=1029 data-nosnippet>1029</a>    }
+<a href=#1030 id=1030 data-nosnippet>1030</a>
+<a href=#1031 id=1031 data-nosnippet>1031</a>    <span class="kw">pub fn </span>da_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>PeerConfig&lt;TYPES&gt;&gt; + Send {
+<a href=#1032 id=1032 data-nosnippet>1032</a>        <span class="self">self</span>.snapshot.da_stake_table()
 <a href=#1033 id=1033 data-nosnippet>1033</a>    }
 <a href=#1034 id=1034 data-nosnippet>1034</a>
-<a href=#1035 id=1035 data-nosnippet>1035</a>    <span class="kw">pub fn </span>has_da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
-<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="self">self</span>.snapshot.has_da_stake(key)
-<a href=#1037 id=1037 data-nosnippet>1037</a>    }
-<a href=#1038 id=1038 data-nosnippet>1038</a>
-<a href=#1039 id=1039 data-nosnippet>1039</a>    <span class="doccomment">/// The leader for `view`, returning a HotShot-internal error type.
-<a href=#1040 id=1040 data-nosnippet>1040</a>    ///
-<a href=#1041 id=1041 data-nosnippet>1041</a>    /// # Errors
-<a href=#1042 id=1042 data-nosnippet>1042</a>    ///
-<a href=#1043 id=1043 data-nosnippet>1043</a>    /// Returns an error if the leader cannot be calculated.
-<a href=#1044 id=1044 data-nosnippet>1044</a>    </span><span class="kw">pub fn </span>leader(<span class="kw-2">&amp;</span><span class="self">self</span>, view: ViewNumber) -&gt; <span class="prelude-ty">Result</span>&lt;TYPES::SignatureKey&gt; {
-<a href=#1045 id=1045 data-nosnippet>1045</a>        <span class="self">self</span>.snapshot.leader(view)
-<a href=#1046 id=1046 data-nosnippet>1046</a>    }
-<a href=#1047 id=1047 data-nosnippet>1047</a>
-<a href=#1048 id=1048 data-nosnippet>1048</a>    <span class="kw">pub fn </span>total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
-<a href=#1049 id=1049 data-nosnippet>1049</a>        <span class="self">self</span>.snapshot.total_nodes()
-<a href=#1050 id=1050 data-nosnippet>1050</a>    }
-<a href=#1051 id=1051 data-nosnippet>1051</a>
-<a href=#1052 id=1052 data-nosnippet>1052</a>    <span class="kw">pub fn </span>da_total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
-<a href=#1053 id=1053 data-nosnippet>1053</a>        <span class="self">self</span>.snapshot.da_total_nodes()
-<a href=#1054 id=1054 data-nosnippet>1054</a>    }
-<a href=#1055 id=1055 data-nosnippet>1055</a>
-<a href=#1056 id=1056 data-nosnippet>1056</a>    <span class="kw">pub fn </span>success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1057 id=1057 data-nosnippet>1057</a>        <span class="self">self</span>.snapshot.success_threshold()
-<a href=#1058 id=1058 data-nosnippet>1058</a>    }
-<a href=#1059 id=1059 data-nosnippet>1059</a>
-<a href=#1060 id=1060 data-nosnippet>1060</a>    <span class="kw">pub fn </span>da_success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1061 id=1061 data-nosnippet>1061</a>        <span class="self">self</span>.snapshot.da_success_threshold()
-<a href=#1062 id=1062 data-nosnippet>1062</a>    }
-<a href=#1063 id=1063 data-nosnippet>1063</a>
-<a href=#1064 id=1064 data-nosnippet>1064</a>    <span class="kw">pub fn </span>failure_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1065 id=1065 data-nosnippet>1065</a>        <span class="self">self</span>.snapshot.failure_threshold()
-<a href=#1066 id=1066 data-nosnippet>1066</a>    }
-<a href=#1067 id=1067 data-nosnippet>1067</a>
-<a href=#1068 id=1068 data-nosnippet>1068</a>    <span class="kw">pub fn </span>upgrade_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
-<a href=#1069 id=1069 data-nosnippet>1069</a>        <span class="self">self</span>.snapshot.upgrade_threshold()
-<a href=#1070 id=1070 data-nosnippet>1070</a>    }
-<a href=#1071 id=1071 data-nosnippet>1071</a>
-<a href=#1072 id=1072 data-nosnippet>1072</a>    <span class="kw">pub fn </span>stake_table_hash(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Commitment&lt;SnapshotStakeTableHash&lt;TYPES&gt;&gt;&gt; {
-<a href=#1073 id=1073 data-nosnippet>1073</a>        <span class="self">self</span>.snapshot.stake_table_hash()
-<a href=#1074 id=1074 data-nosnippet>1074</a>    }
-<a href=#1075 id=1075 data-nosnippet>1075</a>
-<a href=#1076 id=1076 data-nosnippet>1076</a>    <span class="doccomment">/// The signature scheme of the keys in this epoch's quorum stake table.
-<a href=#1077 id=1077 data-nosnippet>1077</a>    /// Every consensus message of the epoch is signed with it.
+<a href=#1035 id=1035 data-nosnippet>1035</a>    <span class="kw">pub fn </span>committee_members(
+<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#1037 id=1037 data-nosnippet>1037</a>        view: ViewNumber,
+<a href=#1038 id=1038 data-nosnippet>1038</a>    ) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>TYPES::SignatureKey&gt; + Send {
+<a href=#1039 id=1039 data-nosnippet>1039</a>        <span class="self">self</span>.snapshot.committee_members(view)
+<a href=#1040 id=1040 data-nosnippet>1040</a>    }
+<a href=#1041 id=1041 data-nosnippet>1041</a>
+<a href=#1042 id=1042 data-nosnippet>1042</a>    <span class="kw">pub fn </span>da_committee_members(
+<a href=#1043 id=1043 data-nosnippet>1043</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#1044 id=1044 data-nosnippet>1044</a>        view: ViewNumber,
+<a href=#1045 id=1045 data-nosnippet>1045</a>    ) -&gt; <span class="kw">impl </span>ExactSizeIterator&lt;Item = <span class="kw-2">&amp;</span>TYPES::SignatureKey&gt; + Send {
+<a href=#1046 id=1046 data-nosnippet>1046</a>        <span class="self">self</span>.snapshot.da_committee_members(view)
+<a href=#1047 id=1047 data-nosnippet>1047</a>    }
+<a href=#1048 id=1048 data-nosnippet>1048</a>
+<a href=#1049 id=1049 data-nosnippet>1049</a>    <span class="kw">pub fn </span>stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;PeerConfig&lt;TYPES&gt;&gt; {
+<a href=#1050 id=1050 data-nosnippet>1050</a>        <span class="self">self</span>.snapshot.stake(key)
+<a href=#1051 id=1051 data-nosnippet>1051</a>    }
+<a href=#1052 id=1052 data-nosnippet>1052</a>
+<a href=#1053 id=1053 data-nosnippet>1053</a>    <span class="kw">pub fn </span>da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;PeerConfig&lt;TYPES&gt;&gt; {
+<a href=#1054 id=1054 data-nosnippet>1054</a>        <span class="self">self</span>.snapshot.da_stake(key)
+<a href=#1055 id=1055 data-nosnippet>1055</a>    }
+<a href=#1056 id=1056 data-nosnippet>1056</a>
+<a href=#1057 id=1057 data-nosnippet>1057</a>    <span class="kw">pub fn </span>has_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
+<a href=#1058 id=1058 data-nosnippet>1058</a>        <span class="self">self</span>.snapshot.has_stake(key)
+<a href=#1059 id=1059 data-nosnippet>1059</a>    }
+<a href=#1060 id=1060 data-nosnippet>1060</a>
+<a href=#1061 id=1061 data-nosnippet>1061</a>    <span class="doccomment">/// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
+<a href=#1062 id=1062 data-nosnippet>1062</a>    /// table. See [`MembershipSnapshot::registered_slh_dsa_key`].
+<a href=#1063 id=1063 data-nosnippet>1063</a>    </span><span class="kw">pub fn </span>registered_slh_dsa_key(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;TYPES::SignatureKey&gt; {
+<a href=#1064 id=1064 data-nosnippet>1064</a>        <span class="self">self</span>.snapshot.registered_slh_dsa_key(key)
+<a href=#1065 id=1065 data-nosnippet>1065</a>    }
+<a href=#1066 id=1066 data-nosnippet>1066</a>
+<a href=#1067 id=1067 data-nosnippet>1067</a>    <span class="doccomment">/// The BLS key registered for the validator that `key` names in this epoch's stake table.
+<a href=#1068 id=1068 data-nosnippet>1068</a>    /// See [`MembershipSnapshot::registered_bls_key`].
+<a href=#1069 id=1069 data-nosnippet>1069</a>    </span><span class="kw">pub fn </span>registered_bls_key(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; <span class="prelude-ty">Option</span>&lt;TYPES::SignatureKey&gt; {
+<a href=#1070 id=1070 data-nosnippet>1070</a>        <span class="self">self</span>.snapshot.registered_bls_key(key)
+<a href=#1071 id=1071 data-nosnippet>1071</a>    }
+<a href=#1072 id=1072 data-nosnippet>1072</a>
+<a href=#1073 id=1073 data-nosnippet>1073</a>    <span class="kw">pub fn </span>has_da_stake(<span class="kw-2">&amp;</span><span class="self">self</span>, key: <span class="kw-2">&amp;</span>TYPES::SignatureKey) -&gt; bool {
+<a href=#1074 id=1074 data-nosnippet>1074</a>        <span class="self">self</span>.snapshot.has_da_stake(key)
+<a href=#1075 id=1075 data-nosnippet>1075</a>    }
+<a href=#1076 id=1076 data-nosnippet>1076</a>
+<a href=#1077 id=1077 data-nosnippet>1077</a>    <span class="doccomment">/// The leader for `view`, returning a HotShot-internal error type.
 <a href=#1078 id=1078 data-nosnippet>1078</a>    ///
-<a href=#1079 id=1079 data-nosnippet>1079</a>    /// The DA committee is not read. It can come from another source than the
-<a href=#1080 id=1080 data-nosnippet>1080</a>    /// stake table (in the node, from its config or from genesis), and its keys
-<a href=#1081 id=1081 data-nosnippet>1081</a>    /// may be of another scheme: nothing verifies a DA vote, so a BLS DA
-<a href=#1082 id=1082 data-nosnippet>1082</a>    /// committee can stay beside an SLH-DSA stake table.
-<a href=#1083 id=1083 data-nosnippet>1083</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
-<a href=#1084 id=1084 data-nosnippet>1084</a>        stake_table_scheme(<span class="self">self</span>.stake_table())
-<a href=#1085 id=1085 data-nosnippet>1085</a>    }
-<a href=#1086 id=1086 data-nosnippet>1086</a>}
-<a href=#1087 id=1087 data-nosnippet>1087</a>
-<a href=#1088 id=1088 data-nosnippet>1088</a><span class="doccomment">/// The signature scheme of the keys in `stake_table`: that of its first key, as
-<a href=#1089 id=1089 data-nosnippet>1089</a>/// a stake table holds keys of one scheme. A stake table without keys reports
-<a href=#1090 id=1090 data-nosnippet>1090</a>/// BLS rather than fail a signer.
-<a href=#1091 id=1091 data-nosnippet>1091</a></span><span class="kw">pub fn </span>stake_table_scheme&lt;<span class="lifetime">'a</span>, TYPES: NodeType&gt;(
-<a href=#1092 id=1092 data-nosnippet>1092</a>    stake_table: <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>PeerConfig&lt;TYPES&gt;&gt;,
-<a href=#1093 id=1093 data-nosnippet>1093</a>) -&gt; SchemeId {
-<a href=#1094 id=1094 data-nosnippet>1094</a>    <span class="kw">let </span><span class="kw-2">mut </span>schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
-<a href=#1095 id=1095 data-nosnippet>1095</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = schemes.next() <span class="kw">else </span>{
-<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="kw">return </span>SchemeId::Bls;
-<a href=#1097 id=1097 data-nosnippet>1097</a>    };
-<a href=#1098 id=1098 data-nosnippet>1098</a>    <span class="macro">debug_assert!</span>(
-<a href=#1099 id=1099 data-nosnippet>1099</a>        schemes.all(|scheme| scheme == first),
-<a href=#1100 id=1100 data-nosnippet>1100</a>        <span class="string">"a stake table mixes signature schemes"
-<a href=#1101 id=1101 data-nosnippet>1101</a>    </span>);
-<a href=#1102 id=1102 data-nosnippet>1102</a>    first
-<a href=#1103 id=1103 data-nosnippet>1103</a>}
+<a href=#1079 id=1079 data-nosnippet>1079</a>    /// # Errors
+<a href=#1080 id=1080 data-nosnippet>1080</a>    ///
+<a href=#1081 id=1081 data-nosnippet>1081</a>    /// Returns an error if the leader cannot be calculated.
+<a href=#1082 id=1082 data-nosnippet>1082</a>    </span><span class="kw">pub fn </span>leader(<span class="kw-2">&amp;</span><span class="self">self</span>, view: ViewNumber) -&gt; <span class="prelude-ty">Result</span>&lt;TYPES::SignatureKey&gt; {
+<a href=#1083 id=1083 data-nosnippet>1083</a>        <span class="self">self</span>.snapshot.leader(view)
+<a href=#1084 id=1084 data-nosnippet>1084</a>    }
+<a href=#1085 id=1085 data-nosnippet>1085</a>
+<a href=#1086 id=1086 data-nosnippet>1086</a>    <span class="kw">pub fn </span>total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#1087 id=1087 data-nosnippet>1087</a>        <span class="self">self</span>.snapshot.total_nodes()
+<a href=#1088 id=1088 data-nosnippet>1088</a>    }
+<a href=#1089 id=1089 data-nosnippet>1089</a>
+<a href=#1090 id=1090 data-nosnippet>1090</a>    <span class="kw">pub fn </span>da_total_nodes(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#1091 id=1091 data-nosnippet>1091</a>        <span class="self">self</span>.snapshot.da_total_nodes()
+<a href=#1092 id=1092 data-nosnippet>1092</a>    }
+<a href=#1093 id=1093 data-nosnippet>1093</a>
+<a href=#1094 id=1094 data-nosnippet>1094</a>    <span class="kw">pub fn </span>success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1095 id=1095 data-nosnippet>1095</a>        <span class="self">self</span>.snapshot.success_threshold()
+<a href=#1096 id=1096 data-nosnippet>1096</a>    }
+<a href=#1097 id=1097 data-nosnippet>1097</a>
+<a href=#1098 id=1098 data-nosnippet>1098</a>    <span class="kw">pub fn </span>da_success_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1099 id=1099 data-nosnippet>1099</a>        <span class="self">self</span>.snapshot.da_success_threshold()
+<a href=#1100 id=1100 data-nosnippet>1100</a>    }
+<a href=#1101 id=1101 data-nosnippet>1101</a>
+<a href=#1102 id=1102 data-nosnippet>1102</a>    <span class="kw">pub fn </span>failure_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1103 id=1103 data-nosnippet>1103</a>        <span class="self">self</span>.snapshot.failure_threshold()
+<a href=#1104 id=1104 data-nosnippet>1104</a>    }
+<a href=#1105 id=1105 data-nosnippet>1105</a>
+<a href=#1106 id=1106 data-nosnippet>1106</a>    <span class="kw">pub fn </span>upgrade_threshold(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; U256 {
+<a href=#1107 id=1107 data-nosnippet>1107</a>        <span class="self">self</span>.snapshot.upgrade_threshold()
+<a href=#1108 id=1108 data-nosnippet>1108</a>    }
+<a href=#1109 id=1109 data-nosnippet>1109</a>
+<a href=#1110 id=1110 data-nosnippet>1110</a>    <span class="kw">pub fn </span>stake_table_hash(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;Commitment&lt;SnapshotStakeTableHash&lt;TYPES&gt;&gt;&gt; {
+<a href=#1111 id=1111 data-nosnippet>1111</a>        <span class="self">self</span>.snapshot.stake_table_hash()
+<a href=#1112 id=1112 data-nosnippet>1112</a>    }
+<a href=#1113 id=1113 data-nosnippet>1113</a>
+<a href=#1114 id=1114 data-nosnippet>1114</a>    <span class="doccomment">/// The signature scheme of the keys in this epoch's quorum stake table.
+<a href=#1115 id=1115 data-nosnippet>1115</a>    /// Every consensus message of the epoch is signed with it.
+<a href=#1116 id=1116 data-nosnippet>1116</a>    ///
+<a href=#1117 id=1117 data-nosnippet>1117</a>    /// The DA committee is not read. It can come from another source than the
+<a href=#1118 id=1118 data-nosnippet>1118</a>    /// stake table (in the node, from its config or from genesis), and its keys
+<a href=#1119 id=1119 data-nosnippet>1119</a>    /// may be of another scheme: nothing verifies a DA vote, so a BLS DA
+<a href=#1120 id=1120 data-nosnippet>1120</a>    /// committee can stay beside an SLH-DSA stake table.
+<a href=#1121 id=1121 data-nosnippet>1121</a>    </span><span class="kw">pub fn </span>signature_scheme(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemeId {
+<a href=#1122 id=1122 data-nosnippet>1122</a>        stake_table_scheme(<span class="self">self</span>.stake_table())
+<a href=#1123 id=1123 data-nosnippet>1123</a>    }
+<a href=#1124 id=1124 data-nosnippet>1124</a>}
+<a href=#1125 id=1125 data-nosnippet>1125</a>
+<a href=#1126 id=1126 data-nosnippet>1126</a><span class="doccomment">/// The signature scheme of the keys in `stake_table`: that of its first key, as
+<a href=#1127 id=1127 data-nosnippet>1127</a>/// a stake table holds keys of one scheme. A stake table without keys reports
+<a href=#1128 id=1128 data-nosnippet>1128</a>/// BLS rather than fail a signer.
+<a href=#1129 id=1129 data-nosnippet>1129</a></span><span class="kw">pub fn </span>stake_table_scheme&lt;<span class="lifetime">'a</span>, TYPES: NodeType&gt;(
+<a href=#1130 id=1130 data-nosnippet>1130</a>    stake_table: <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span><span class="lifetime">'a </span>PeerConfig&lt;TYPES&gt;&gt;,
+<a href=#1131 id=1131 data-nosnippet>1131</a>) -&gt; SchemeId {
+<a href=#1132 id=1132 data-nosnippet>1132</a>    <span class="kw">let </span><span class="kw-2">mut </span>schemes = stake_table.map(|peer| peer.stake_table_entry.public_key().scheme());
+<a href=#1133 id=1133 data-nosnippet>1133</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(first) = schemes.next() <span class="kw">else </span>{
+<a href=#1134 id=1134 data-nosnippet>1134</a>        <span class="kw">return </span>SchemeId::Bls;
+<a href=#1135 id=1135 data-nosnippet>1135</a>    };
+<a href=#1136 id=1136 data-nosnippet>1136</a>    <span class="macro">debug_assert!</span>(
+<a href=#1137 id=1137 data-nosnippet>1137</a>        schemes.all(|scheme| scheme == first),
+<a href=#1138 id=1138 data-nosnippet>1138</a>        <span class="string">"a stake table mixes signature schemes"
+<a href=#1139 id=1139 data-nosnippet>1139</a>    </span>);
+<a href=#1140 id=1140 data-nosnippet>1140</a>    first
+<a href=#1141 id=1141 data-nosnippet>1141</a>}
 </code></pre></div></section></main></body></html>

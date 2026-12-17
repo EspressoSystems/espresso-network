@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Inner","StrictEpochSnapshot","StrictMembership","StrictMembershipError"]};
+window.SIDEBAR_ITEMS = {"struct":["Inner","RegisteredKeys","StrictEpochSnapshot","StrictMembership","StrictMembershipError"]};

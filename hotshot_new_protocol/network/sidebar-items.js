@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MESSAGE_HEADROOM","MIN_MESSAGE_LIMIT"],"enum":["NetAddr","NetworkError","Role"],"fn":["is_bound_to_source","message_limit"],"struct":["Cliquenet","CliquenetConfig","CliquenetMetrics","Counters","Gauges","Inbound","Sender","Shared"]};
+window.SIDEBAR_ITEMS = {"constant":["MESSAGE_HEADROOM","MIN_MESSAGE_LIMIT"],"enum":["NetAddr","NetworkError","Role"],"fn":["is_bound_to_source","is_granted_to_bls_entry","message_limit"],"struct":["Cliquenet","CliquenetConfig","CliquenetMetrics","Counters","EpochPeers","Gauges","Inbound","Sender","Shared"]};
