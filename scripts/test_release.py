@@ -696,6 +696,29 @@ class CmdTagBadComment(unittest.TestCase):
         self.assertFalse(runner.ran("git", "push"))
         self.assertFalse(runner.ran("gh", "release", "create"))
 
+    def test_release_cmd_tag_text_names_both_note_dirs_fails(self):
+        runner = FakeRunner(
+            {
+                ("gh", "repo", "view"): REPO,
+                ("gh", "issue", "comment"): "",
+                PERMISSION: "write",
+            }
+        )
+        args = argparse.Namespace(
+            issue=42,
+            branch="release-0.6.0",
+            comment="/tag\nUrgency: High",
+            explicit=None,
+            actor="alice",
+            run_url=None,
+            dry_run=False,
+        )
+        self.assertEqual(rel.cmd_tag(args, rel.Git(runner), rel.Gh(runner)), 1)
+        comment = next(c for c in runner.calls if c[:3] == ["gh", "issue", "comment"])
+        for text in ("doc/operator-notes/", "doc/integrator-notes/"):
+            self.assertIn(text, comment[-1])
+        self.assertIn("doc/software-releases.md", comment[-1])
+
     def test_release_cmd_tag_bot_marker_comments_fails(self):
         runner = FakeRunner(
             {
@@ -940,6 +963,10 @@ class CmdTagHappyPath(unittest.TestCase):
     def test_release_cmd_tag_fragment_invalid_path_fails(self):
         runner = self._fragment_runner("doc/operator-notes/sub/a.md\0", "x")
         self._assert_tag_blocked(runner, "is not a fragment")
+
+    def test_release_cmd_tag_integrator_bot_marker_fails(self):
+        runner = self._fragment_runner("doc/integrator-notes/a.md\0", "<!-- x -->")
+        self._assert_tag_blocked(runner, "doc/integrator-notes/a.md")
 
     def test_release_cmd_tag_first_tag_without_earlier_line_fails(self):
         runner = self._fragment_runner("", "", tags="")
@@ -1340,6 +1367,14 @@ class TagLogReleases(unittest.TestCase):
             counts, {"0.6.3.1": rel.NoteCounts(1, 0), "0.6.3.2": rel.NoteCounts(1, 0)}
         )
 
+    def test_release_fragment_counts_integrator_ok(self):
+        runner = FakeRunner(
+            {("git", "diff"): "doc/operator-notes/a.md\0doc/integrator-notes/b.md\0"}
+        )
+        tags = [(f"0.6.3.{n}", "d", "c" * 40) for n in range(2)]
+        counts = rel.fragment_counts(rel.Git(runner), tags)
+        self.assertEqual(counts, {"0.6.3.1": rel.NoteCounts(2, 0)})
+
     def test_release_fragment_counts_invalid_path_ok(self):
         diff = "doc/operator-notes/a.md\0doc/operator-notes/sub/b.md\0"
         runner = FakeRunner({("git", "diff"): diff})
@@ -1355,6 +1390,10 @@ class TagLogReleases(unittest.TestCase):
 
 def frag(name="a", text="### A\n\nUrgency: High\n") -> "rel.Fragment":
     return rel.Fragment(f"doc/operator-notes/{name}.md", text)
+
+
+def ifrag(name="i", text="### I\n\nPull the image.\n") -> "rel.Fragment":
+    return rel.Fragment(f"doc/integrator-notes/{name}.md", text)
 
 
 class GitFragmentsRealRepo(unittest.TestCase):
@@ -1384,9 +1423,9 @@ class GitFragmentsRealRepo(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", *args], check=True, capture_output=True)
 
-    def commit(self, tag, **files):
+    def commit(self, tag, directory="doc/operator-notes", **files):
         for name, text in files.items():
-            path = self.root / "doc/operator-notes" / name
+            path = self.root / directory / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         self.git("add", "-A")
@@ -1419,6 +1458,22 @@ class GitFragmentsRealRepo(unittest.TestCase):
             [rel.Fragment("doc/operator-notes/\u00fcber.md", "### U\n")],
         )
 
+    def test_release_git_fragments_both_dirs_base_lacks_integrator_ok(self):
+        self.commit("0.6.0.0", **{"README.md": "readme\n"})
+        self.commit("0.6.0.1", **{"a.md": "### A\n", "README.md": "readme\n"})
+        self.commit(
+            "0.6.0.2",
+            "doc/integrator-notes",
+            **{"i.md": "### I\n", "README.md": "readme\n"},
+        )
+        self.assertEqual(
+            rel.Git(remote=None).fragments("0.6.0.0", "0.6.0.2"),
+            [
+                rel.Fragment("doc/integrator-notes/i.md", "### I\n"),
+                rel.Fragment("doc/operator-notes/a.md", "### A\n"),
+            ],
+        )
+
     def test_release_git_fragments_nested_path_fails(self):
         self.commit("0.6.0.0")
         self.commit("0.6.0.1", **{"sub/a.md": "### A\n"})
@@ -1437,15 +1492,37 @@ class Fragments(unittest.TestCase):
             self.assertFalse(rel.is_fragment_path(path), path)
 
     def test_release_render_fragments_sorted_ok(self):
-        text = rel.render_fragments([frag("b", "### B\n"), frag("a", "### A\n\nx\n")])
+        text = rel.render_fragments(
+            [frag("b", "### B\n"), frag("a", "### A\n\nx\n")], rel.OPERATOR_NOTES
+        )
         self.assertEqual(text, "### A\n\nx\n\n### B")
 
     def test_release_render_fragments_empty_ok(self):
-        self.assertEqual(rel.render_fragments([]), rel.NO_ACTION)
+        self.assertEqual(
+            rel.render_fragments([], rel.OPERATOR_NOTES), rel.OPERATOR_NOTES.empty
+        )
+
+    def test_release_fragment_path_integrator_ok(self):
+        self.assertTrue(rel.is_fragment_path("doc/integrator-notes/a.md"))
+        self.assertFalse(rel.is_fragment_path("doc/integrator-notes/sub/a.md"))
+
+    def test_release_render_fragments_by_kind_ok(self):
+        mixed = [frag("a"), ifrag("b", "### I\n")]
+        self.assertEqual(rel.render_fragments(mixed, rel.INTEGRATOR_NOTES), "### I")
+        self.assertEqual(
+            rel.render_fragments([ifrag()], rel.OPERATOR_NOTES),
+            rel.OPERATOR_NOTES.empty,
+        )
+        self.assertEqual(
+            rel.render_fragments([], rel.INTEGRATOR_NOTES),
+            rel.INTEGRATOR_NOTES.empty,
+        )
 
     def test_release_render_fragments_bot_marker_fails(self):
         with self.assertRaisesRegex(ValueError, "doc/operator-notes/bad.md"):
-            rel.render_fragments([frag("ok"), frag("bad", "### X\n<!-- publish -->")])
+            rel.render_fragments(
+                [frag("ok"), frag("bad", "### X\n<!-- publish -->")], rel.OPERATOR_NOTES
+            )
 
     def test_release_git_fragments_ok(self):
         diff = "doc/operator-notes/a.md\0doc/operator-notes/README.md\0"
@@ -1478,6 +1555,23 @@ class Fragments(unittest.TestCase):
             rel.Git(runner).fragment_paths("0.6.0.1", "0.6.0.2"),
             ["doc/operator-notes/a.md"],
         )
+
+    def test_release_git_fragments_integrator_ok(self):
+        diff = (
+            "doc/operator-notes/a.md\0doc/integrator-notes/b.md\0"
+            "doc/integrator-notes/README.md\0doc/operator-notes/README.md\0"
+        )
+        runner = FakeRunner({("git", "diff"): diff, ("git", "show"): "### A\n"})
+        fragments = rel.Git(runner).fragments("0.6.0.1", "0.6.0.2")
+        self.assertEqual(
+            [f.path for f in fragments],
+            ["doc/operator-notes/a.md", "doc/integrator-notes/b.md"],
+        )
+
+    def test_release_git_fragments_integrator_bad_path_fails(self):
+        runner = FakeRunner({("git", "diff"): "doc/integrator-notes/sub/a.md\0"})
+        with self.assertRaisesRegex(ValueError, "doc/integrator-notes/sub/a.md"):
+            rel.Git(runner).fragments("0.6.0.1", "0.6.0.2")
 
     def test_release_tag_base_ok(self):
         tags = [t("0.6.3.0"), t("0.6.3.2"), t("0.6.3.4"), t("0.7.0.1")]
@@ -1514,6 +1608,32 @@ class Fragments(unittest.TestCase):
         git.fetch_tag(t("0.6.3.9"))
         self.assertFalse(runner.ran("git", "fetch"))
         self.assertFalse(runner.ran("git", "ls-remote"))
+
+    def test_release_git_has_path_ok(self):
+        runner = FakeRunner({("git", "ls-tree"): "doc/x/README.md\n"})
+        self.assertTrue(rel.Git(runner).has_path(t("0.7.0.3"), "doc/x/README.md"))
+        runner = FakeRunner({("git", "ls-tree"): ""})
+        self.assertFalse(rel.Git(runner).has_path(t("0.7.0.3"), "doc/x/README.md"))
+        self.assertEqual(
+            runner.calls,
+            [
+                [
+                    "git",
+                    "ls-tree",
+                    "--full-tree",
+                    "--name-only",
+                    "0.7.0.3",
+                    "doc/x/README.md",
+                ]
+            ],
+        )
+
+    def test_release_git_has_path_missing_tag_fails(self):
+        def run(argv):
+            raise RuntimeError("fatal: Not a valid object name 0.7.0.3")
+
+        with self.assertRaisesRegex(ValueError, "tag 0.7.0.3 not found"):
+            rel.Git(run).has_path(t("0.7.0.3"), "doc/x/README.md")
 
     def test_release_git_fetch_tag_refspec_ok(self):
         runner = FakeRunner({("git", "fetch"): ""})
@@ -1579,6 +1699,7 @@ def plan(
         whats_changed or (lambda *_: GENERATED),
         date,
         REPO,
+        True,
     )
 
 
@@ -1689,7 +1810,7 @@ class FragmentRange(unittest.TestCase):
         calls, edit = self._plan(releases, "0.7.0.1")
         self.assertEqual(calls, [])
         self.assertIn("Rollback from 0.7.0.2.", edit.body)
-        self.assertNotIn(rel.NO_ACTION, edit.body)
+        self.assertNotIn(rel.OPERATOR_NOTES.empty, edit.body)
 
     def test_release_plan_bad_fragment_fails(self):
         releases = [release("0.7.0.0"), release("0.7.0.1")]
@@ -1710,7 +1831,7 @@ class FragmentRange(unittest.TestCase):
 
 
 class PublishBlock(unittest.TestCase):
-    def _block(self, prev, target, fragments, notes=None, base=None):
+    def _block(self, prev, target, fragments, notes=None, base=None, integrator=True):
         return rel.render_publish_block(
             "decaf",
             prev and t(prev),
@@ -1720,6 +1841,7 @@ class PublishBlock(unittest.TestCase):
             fragments,
             REPO,
             base and t(base),
+            integrator,
         )
 
     def test_release_publish_block_header_ok(self):
@@ -1736,7 +1858,7 @@ class PublishBlock(unittest.TestCase):
             block,
         )
         self.assertIn("## Operator actions for decaf since 0.7.0.1", block)
-        self.assertIn(rel.NO_ACTION, block)
+        self.assertIn(rel.OPERATOR_NOTES.empty, block)
         self.assertIn(
             f"Compare: [0.7.0.1...0.7.0.3](https://github.com/{REPO}/compare/0.7.0.1...0.7.0.3)",
             block,
@@ -1747,7 +1869,7 @@ class PublishBlock(unittest.TestCase):
             "0.7.0.1", "0.7.0.4", [frag("b", "### B\n"), frag("a")], "V0_7 at view 5"
         )
         self.assertIn("### A\n\nUrgency: High\n\n### B", block)
-        self.assertNotIn(rel.NO_ACTION, block)
+        self.assertNotIn(rel.OPERATOR_NOTES.empty, block)
         self.assertLess(block.index("V0_7 at view 5"), block.index("### A"))
         self.assertEqual(rel.publish_block_notes(block, "decaf"), "V0_7 at view 5")
 
@@ -1767,7 +1889,7 @@ class PublishBlock(unittest.TestCase):
     def test_release_publish_block_first_publish_empty_says_so_ok(self):
         block = self._block(None, "0.6.3.12", [], base="0.6.3.11")
         self.assertIn("No previous release recorded on decaf;", block)
-        self.assertIn(rel.NO_ACTION, block)
+        self.assertIn(rel.OPERATOR_NOTES.empty, block)
 
     def test_release_publish_block_first_dot_zero_says_so_ok(self):
         block = self._block(None, "0.6.3.0", [])
@@ -1777,10 +1899,41 @@ class PublishBlock(unittest.TestCase):
         block = self._block("0.7.0.1", "0.7.0.3", [], base="0.7.0.1")
         self.assertNotIn("No previous release", block)
 
+    def test_release_publish_block_integrator_ok(self):
+        block = self._block("0.7.0.1", "0.7.0.3", [frag(), ifrag()])
+        self.assertIn("## Integrator actions for decaf since 0.7.0.1\n", block)
+        self.assertLess(block.index("### A"), block.index("## Integrator actions"))
+        self.assertLess(block.index("## Integrator actions"), block.index("### I"))
+        self.assertEqual(block.count("### A"), 1)
+        self.assertIn(
+            "\nTest with: `docker pull ghcr.io/espressosystems/espresso-network/espresso-dev-node:0.7.0.3`\n<!-- /publish:decaf -->",
+            block,
+        )
+
+    def test_release_publish_block_integrator_empty_ok(self):
+        block = self._block("0.7.0.1", "0.7.0.3", [frag()])
+        self.assertIn("## Integrator actions for decaf since 0.7.0.1", block)
+        self.assertIn(rel.INTEGRATOR_NOTES.empty, block)
+        self.assertIn("Test with: `docker pull", block)
+
+    def test_release_publish_block_no_integrator_readme_omits_section_ok(self):
+        block = self._block("0.7.0.1", "0.7.0.3", [frag()], integrator=False)
+        self.assertNotIn("Integrator", block)
+        self.assertNotIn("Test with:", block)
+        lines = block.splitlines()
+        self.assertTrue(lines[-2].startswith("Compare:"), lines[-2:])
+        self.assertEqual(lines[-1], "<!-- /publish:decaf -->")
+
+    def test_release_publish_block_first_publish_integrator_ok(self):
+        block = self._block(None, "0.7.0.3", [ifrag()])
+        self.assertIn("## Integrator actions for decaf\n", block)
+        self.assertIn("Test with:", block)
+
     def test_release_publish_block_rollback_ok(self):
-        block = self._block("0.7.0.4", "0.7.0.2", [])
+        block = self._block("0.7.0.4", "0.7.0.2", [ifrag()])
         self.assertIn("Rollback from 0.7.0.4.", block)
         self.assertNotIn("Operator actions", block)
+        self.assertNotIn("Integrator actions", block)
         self.assertNotIn("Compare", block)
 
     def test_release_publish_block_prev_ok(self):
@@ -1828,6 +1981,7 @@ class PublishBlock(unittest.TestCase):
             [],
             REPO,
             None,
+            True,
         )
         once = rel.mark_superseded(block, "decaf", "0.7.0.4", "2026-10-23")
         twice = rel.mark_superseded(once, "decaf", "0.7.0.5", "2026-10-24")
@@ -1870,7 +2024,7 @@ class PlanPublish(unittest.TestCase):
         self.assertIn("Superseded on decaf by 0.7.0.3 (2026-10-23)", old.body)
         self.assertEqual(new.title, "0.7.0.3 [decaf]")
         self.assertIn("Supersedes 0.7.0.1", new.body)
-        self.assertIn(rel.NO_ACTION, new.body)
+        self.assertIn(rel.OPERATOR_NOTES.empty, new.body)
 
     def test_release_plan_mainnet_takes_latest_ok(self):
         releases = [
@@ -1886,7 +2040,7 @@ class PlanPublish(unittest.TestCase):
         self.assertEqual((old.title, old.make_latest), ("0.6.3.12 [decaf]", False))
         self.assertEqual((new.title, new.make_latest), ("0.7.0.1 [mainnet]", True))
         self.assertIn("## Operator actions for mainnet since 0.6.3.12", new.body)
-        self.assertIn(rel.NO_ACTION, new.body)
+        self.assertIn(rel.OPERATOR_NOTES.empty, new.body)
 
     def test_release_plan_old_holder_keeps_latest_on_other_network_ok(self):
         releases = [
@@ -2210,6 +2364,7 @@ class CmdPublish(unittest.TestCase):
                 ("git", "fetch"): "",
                 ("git", "diff"): "",
                 ("git", "show"): "### A\n",
+                ("git", "ls-tree"): "doc/integrator-notes/README.md\n",
                 (
                     "git",
                     "tag",
@@ -2362,6 +2517,85 @@ class CmdPublish(unittest.TestCase):
             comment[-1],
         )
 
+    def test_release_cmd_publish_dev_node_image_missing_fails(self):
+        runner = self._runner()
+
+        def run(argv):
+            if argv[:2] == ["curl", "-sS"] and "espresso-dev-node" in argv[-1]:
+                runner.calls.append(argv)
+                return "404"
+            return runner(argv)
+
+        code = rel.cmd_publish(self._args(), rel.Git(run), rel.Gh(run))
+        self.assertEqual(code, 1)
+        self.assertFalse(runner.ran("gh", "release", "edit"))
+        calls = runner.calls
+        comment = next(c for c in calls if c[:3] == ["gh", "issue", "comment"])
+        node_manifest = next(
+            i
+            for i, c in enumerate(calls)
+            if c[-1].endswith("espresso-node/manifests/0.7.0.2")
+        )
+        self.assertLess(node_manifest, calls.index(comment))
+        self.assertTrue(
+            any(
+                c[:2] == ["curl", "-fsS"]
+                and c[-1].endswith(
+                    "scope=repository:espressosystems/espresso-network/espresso-dev-node:pull"
+                )
+                for c in calls
+            )
+        )
+        self.assertIn(
+            "/publish failed: image "
+            "ghcr.io/espressosystems/espresso-network/espresso-dev-node:0.7.0.2 not found",
+            comment[-1],
+        )
+
+    def _no_dev_node(self, runner):
+        def run(argv):
+            if argv[:2] == ["curl", "-sS"] and "espresso-dev-node" in argv[-1]:
+                raise AssertionError("dev-node image must not be checked")
+            return runner(argv)
+
+        return run
+
+    def test_release_cmd_publish_rollback_skips_dev_node_gate_ok(self):
+        held = published([release("0.7.0.1"), release("0.7.0.2")], "0.7.0.2", "decaf")
+        rows = [release_row(r.tag, r.title, r.body) for r in held]
+        runner = self._runner(releases=rows)
+        run = self._no_dev_node(runner)
+        args = self._args("/publish 0.7.0.1 decaf", dry_run=True)
+        self.assertEqual(rel.cmd_publish(args, rel.Git(run), rel.Gh(run)), 0)
+        self.assertTrue(self._checked_node_manifest(runner, "0.7.0.1"))
+
+    def test_release_cmd_publish_no_integrator_readme_skips_dev_node_gate_ok(self):
+        runner = self._runner()
+        runner.responses[("git", "ls-tree")] = ""
+        run = self._no_dev_node(runner)
+        args = self._args(dry_run=True)
+        self.assertEqual(rel.cmd_publish(args, rel.Git(run), rel.Gh(run)), 0)
+        self.assertTrue(self._checked_node_manifest(runner, "0.7.0.2"))
+
+    def test_release_cmd_publish_missing_tag_comments_fails(self):
+        runner = self._runner()
+
+        def run(argv):
+            if argv[:2] == ["git", "ls-tree"]:
+                raise RuntimeError("fatal: Not a valid object name 0.7.0.2")
+            return runner(argv)
+
+        code = rel.cmd_publish(self._args(), rel.Git(run), rel.Gh(run))
+        self.assertEqual(code, 1)
+        self.assertFalse(runner.ran("gh", "release", "edit"))
+        comment = next(c for c in runner.calls if c[:3] == ["gh", "issue", "comment"])
+        self.assertIn("/publish failed: tag 0.7.0.2 not found", comment[-1])
+
+    @staticmethod
+    def _checked_node_manifest(runner, tag):
+        suffix = f"espresso-node/manifests/{tag}"
+        return any(c[-1].endswith(suffix) for c in runner.calls)
+
     def _failing_gate_runner(self):
         runner = self._runner()
 
@@ -2434,6 +2668,7 @@ class CmdPublish(unittest.TestCase):
                 "0.7.0.2",
                 "--",
                 "doc/operator-notes/",
+                "doc/integrator-notes/",
             ],
             runner.calls,
         )
@@ -2561,7 +2796,11 @@ class ImageExists(unittest.TestCase):
 
     def test_release_image_exists_ok(self):
         runner, gh = self._gh("200")
-        self.assertTrue(gh.image_exists("EspressoSystems/espresso-network", "0.7.0.3"))
+        self.assertTrue(
+            gh.image_exists(
+                "EspressoSystems/espresso-network", "espresso-node", "0.7.0.3"
+            )
+        )
         self.assertIn(
             "https://ghcr.io/token?scope=repository:espressosystems/espresso-network/espresso-node:pull",
             runner.calls[0],
@@ -2574,12 +2813,12 @@ class ImageExists(unittest.TestCase):
 
     def test_release_image_missing_ok(self):
         _runner, gh = self._gh("404")
-        self.assertFalse(gh.image_exists(REPO, "9.9.9.9"))
+        self.assertFalse(gh.image_exists(REPO, "espresso-node", "9.9.9.9"))
 
     def test_release_image_unexpected_status_fails(self):
         _runner, gh = self._gh("500")
         with self.assertRaisesRegex(RuntimeError, "returned 500"):
-            gh.image_exists(REPO, "0.7.0.3")
+            gh.image_exists(REPO, "espresso-node", "0.7.0.3")
 
 
 class GhReleaseEdit(unittest.TestCase):

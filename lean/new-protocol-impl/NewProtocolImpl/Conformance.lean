@@ -97,7 +97,7 @@ theorem chainFrom_nodup (h : History) (seen : List ViewNumber) : ∀ (fuel : Nat
       refine List.nodup_cons.mpr ⟨fun hm => ?_, chainFrom_nodup h seen fuel q⟩
       obtain ⟨x, hx, hxv⟩ := List.mem_map.mp hm
       have hxv' : x.viewNumber.toNat = b.viewNumber.toNat := congrArg ViewNumber.toNat hxv
-      rcases mem_chainFrom h seen fuel q x hx with rfl | ⟨-, -, -, -, hlt''⟩ <;> omega
+      lia [mem_chainFrom h seen fuel q x hx]
     · simp
 
 /-- The views a list of outputs decides. -/

@@ -574,9 +574,12 @@ pub(crate) trait PruningDataSource {
 
 #[cfg(test)]
 mod test {
+    use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
     use hotshot_types::{
-        addr::NetAddr, light_client::StateKeyPair, traits::signature_key::SignatureKey as _, x25519,
+        addr::NetAddr, light_client::StateKeyPair, slh_dsa::SlhDsaPubKey,
+        traits::signature_key::SignatureKey as _, x25519,
     };
+    use tagged_base64::TaggedBase64;
 
     use super::*;
 
@@ -589,6 +592,7 @@ mod test {
             .unwrap()
             .public_key();
         let p2p_addr: NetAddr = "node.example.com:9977".parse().unwrap();
+        let slh_dsa_key = [4; 32];
 
         let validator = serde_json::to_value(RegisteredValidator::<BLSPubKey> {
             account,
@@ -600,7 +604,7 @@ mod test {
             authenticated: true,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr.clone()),
-            slh_dsa_key: None,
+            slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_key)),
         })
         .unwrap();
 
@@ -610,6 +614,7 @@ mod test {
             state_ver_key,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr),
+            slh_dsa_key: Some(SlhDsaPubKey::try_from(&slh_dsa_key[..]).unwrap()),
         })
         .unwrap();
 
@@ -619,6 +624,15 @@ mod test {
         assert_eq!(keys["x25519_key"], x25519_key.to_string());
         assert_eq!(keys["p2p_addr"], validator["p2p_addr"]);
         assert_eq!(keys["p2p_addr"], "node.example.com:9977");
+
+        // The SLH-DSA key is the exception: tagged here, `0x` hex in the validator record. Both
+        // decode to the same bytes.
+        let tagged = TaggedBase64::parse(keys["slh_dsa_key"].as_str().unwrap()).unwrap();
+        assert_eq!(tagged.tag(), SlhDsaPubKey::TAG);
+        assert_eq!(tagged.value(), slh_dsa_key);
+        let hex = validator["slh_dsa_key"].as_str().unwrap();
+        let hex = hex.strip_prefix("0x").expect("0x-prefixed hex");
+        assert_eq!(alloy::hex::decode(hex).unwrap(), slh_dsa_key);
     }
 
     #[test]

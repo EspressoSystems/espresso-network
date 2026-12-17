@@ -235,14 +235,18 @@ impl<
 > RequestResponseInner<S, R, Req, RS, DS, K>
 {
     /// Request something from the protocol indefinitely until we get a response
-    /// or there was a critical error (e.g. the request could not be signed)
+    /// or there was a critical error (e.g. the request could not be signed).
+    ///
+    /// Each attempt is named by the key `public_key` gives at that moment, so a
+    /// request that outlives a change of the node's key changes its name with it.
     ///
     /// # Errors
     /// - If the request was invalid
     /// - If there was a critical error (e.g. the channel was closed)
-    pub async fn request_indefinitely<F, Fut, O>(
+    pub async fn request_indefinitely<KF, KFut, F, Fut, O>(
         self: &Arc<Self>,
-        public_key: &K,
+        // The key to name the next attempt by
+        public_key: KF,
         private_key: &K::PrivateKey,
         // The estimated TTL of other participants. This is used to decide when to
         // stop making requests and sign a new one
@@ -253,18 +257,22 @@ impl<
         response_validation_fn: F,
     ) -> std::result::Result<O, RequestError>
     where
+        KF: Fn() -> KFut + Send + Sync,
+        KFut: Future<Output = K> + Send,
         F: Fn(&Req, Req::Response) -> Fut + Send + Sync + Clone,
         Fut: Future<Output = anyhow::Result<O>> + Send,
         O: Send,
     {
         loop {
-            // Sign a request message
-            let request_message = RequestMessage::new_signed(public_key, private_key, &request)
-                .map_err(|e| {
-                    RequestError::InvalidRequest(anyhow::anyhow!(
-                        "failed to sign request message: {e}"
-                    ))
-                })?;
+            // Sign a request message, named by the key of this attempt
+            let request_message = RequestMessage::new_signed(
+                &public_key().await,
+                private_key,
+                &request,
+            )
+            .map_err(|e| {
+                RequestError::InvalidRequest(anyhow::anyhow!("failed to sign request message: {e}"))
+            })?;
 
             // Request the data, handling the errors appropriately
             match self
@@ -487,7 +495,7 @@ impl<
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                self.handle_request(request, incoming_requests);
+                self.handle_request(request, message.source_keys.clone(), incoming_requests);
             },
             MessageFrame::Response { request_hash, body } => {
                 self.handle_response(request_hash, body);
@@ -496,10 +504,11 @@ impl<
         Ok(())
     }
 
-    /// Handle a request sent to us
+    /// Handle a request sent to us from a transport source that holds `source_keys`
     fn handle_request(
         self: &Arc<Self>,
         request_message: RequestMessage<Req, K>,
+        source_keys: Vec<K>,
         incoming_requests: &mut IncomingRequests<K>,
     ) {
         trace!("Handling request {:?}", request_message);
@@ -511,14 +520,20 @@ impl<
         let self_clone = Arc::clone(self);
 
         // Attempt to acquire a permit for the request. Warn if there are too many requests currently being processed
-        // either globally or per-key
-        let permit = incoming_requests.try_acquire(request_message.public_key.clone());
+        // either globally or per source. A source holds one allowance, whichever of its keys the
+        // request names, so it is kept under the source's smallest key.
+        let source_key = source_keys
+            .iter()
+            .min()
+            .unwrap_or(&request_message.public_key)
+            .clone();
+        let permit = incoming_requests.try_acquire(source_key);
         match permit {
             Ok(ref permit) => permit,
             Err(NamedSemaphoreError::PerKeyLimitReached) => {
                 info!(
-                    "Failed to process request from {}: too many requests from the same key are \
-                     already being processed",
+                    "Failed to process request from {}: too many requests from the same source \
+                     are already being processed",
                     request_message.public_key
                 );
                 return;
@@ -536,11 +551,13 @@ impl<
         tokio::spawn(async move {
             let result = timeout(self_clone.config.incoming_request_timeout, async move {
                 // Validate the request message. This includes:
-                // - Checking the signature and making sure it's valid
+                // - Checking that its sender holds the key it names
+                // - Checking the signature and making sure it's valid, or that a request
+                //   without one is named by an SLH-DSA key
                 // - Checking the timestamp and making sure it's not too old
                 // - Calling the request's application-specific validation function
                 request_message
-                    .validate(self_clone.config.incoming_request_ttl)
+                    .validate_from(self_clone.config.incoming_request_ttl, &source_keys)
                     .with_context(|| "failed to validate request")?;
 
                 // Try to fetch the response data from the data source
