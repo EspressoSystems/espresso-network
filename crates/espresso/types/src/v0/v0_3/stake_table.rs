@@ -18,7 +18,7 @@ use hotshot_contract_adapter::{
         },
         StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
-    stake_table::SlhDsaKeyBytes,
+    stake_table::{Ed448KeyBytes, SlhDsaKeyBytes},
 };
 use hotshot_types::{
     PeerConfig,
@@ -98,6 +98,8 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
     pub p2p_addr: Option<NetAddr>,
     /// SLH-DSA key, which signs consensus messages from `SLH_DSA_VERSION` on.
     pub slh_dsa_key: Option<SlhDsaKeyBytes>,
+    /// Ed448 key, to sign consensus messages beside the SLH-DSA key. Nothing sets or reads it yet.
+    pub ed448_key: Option<Ed448KeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
@@ -128,6 +130,8 @@ mod registered_validator_rlp {
         p2p_addr: Option<Vec<u8>>,
         // An RLP string of the 32 bytes L1 stores; decoding rejects any other length.
         slh_dsa_key: Option<FixedBytes<32>>,
+        // An RLP string of the key's 57 bytes; decoding rejects any other length.
+        ed448_key: Option<FixedBytes<57>>,
     }
 
     impl<KEY: SignatureKey> TryFrom<&RegisteredValidator<KEY>> for RegisteredValidatorRlp {
@@ -170,6 +174,7 @@ mod registered_validator_rlp {
                     None => None,
                 },
                 slh_dsa_key: v.slh_dsa_key.map(|key| FixedBytes(<[u8; 32]>::from(key))),
+                ed448_key: v.ed448_key.map(|key| FixedBytes(<[u8; 57]>::from(key))),
             })
         }
     }
@@ -209,6 +214,7 @@ mod registered_validator_rlp {
                     None
                 },
                 slh_dsa_key: v.slh_dsa_key.map(|bytes| SlhDsaKeyBytes::from(bytes.0)),
+                ed448_key: v.ed448_key.map(|bytes| Ed448KeyBytes::from(bytes.0)),
             })
         }
     }
@@ -472,6 +478,9 @@ impl<KEY: SignatureKey> Committable for RegisteredValidator<KEY> {
         // Likewise, slh_dsa_key is None until StakeTableV4 is deployed and the validator sets it.
         if let Some(key) = &self.slh_dsa_key {
             builder = builder.var_size_field("slh_dsa_key", key.as_slice());
+        }
+        if let Some(key) = &self.ed448_key {
+            builder = builder.var_size_field("ed448_key", key.as_slice());
         }
 
         builder = builder.constant_str("delegators");

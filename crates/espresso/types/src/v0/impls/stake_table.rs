@@ -579,6 +579,7 @@ impl StakeTableState {
                     x25519_key: None,
                     p2p_addr: None,
                     slh_dsa_key: None,
+                    ed448_key: None,
                 });
             },
 
@@ -616,6 +617,7 @@ impl StakeTableState {
                     x25519_key: None,
                     p2p_addr: None,
                     slh_dsa_key: None,
+                    ed448_key: None,
                 })?;
             },
 
@@ -867,6 +869,7 @@ impl StakeTableState {
                     x25519_key,
                     p2p_addr,
                     slh_dsa_key: None,
+                    ed448_key: None,
                 })?;
             },
 
@@ -963,6 +966,7 @@ impl StakeTableState {
             x25519_key,
             p2p_addr,
             slh_dsa_key,
+            ed448_key: None,
         })
     }
 

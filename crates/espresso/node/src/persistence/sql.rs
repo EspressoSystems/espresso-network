@@ -1809,6 +1809,22 @@ fn deserialize_authenticated_validator_map(
         return Ok(map);
     }
 
+    // Pre-Ed448: with slh_dsa_key, no ed448_key. It comes before the older layouts, because one
+    // of them reads a one-validator map of this layout and loses its key.
+    if let Ok(pre_ed448) = bincode::deserialize::<
+        IndexMap<Address, crate::persistence::RegisteredValidatorPreEd448>,
+    >(bytes)
+    {
+        return pre_ed448
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect();
+    }
+
     // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
     if let Ok(pre_slh_dsa) = bincode::deserialize::<
         IndexMap<Address, crate::persistence::RegisteredValidatorPreSlhDsa>,

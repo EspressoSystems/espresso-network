@@ -59,6 +59,7 @@ impl RegisteredValidatorNoX25519 {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }
@@ -91,6 +92,42 @@ impl RegisteredValidatorPreOption {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
+        }
+    }
+}
+
+// Layout written before the Ed448 key: with slh_dsa_key, no ed448_key. No release wrote it, but
+// nodes built from `main` between the two keys did.
+// Field order must match exactly (bincode is order-sensitive).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegisteredValidatorPreEd448 {
+    pub account: Address,
+    pub stake_table_key: Option<BLSPubKey>,
+    pub state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+    pub stake: U256,
+    pub commission: u16,
+    pub delegators: HashMap<Address, U256>,
+    pub authenticated: bool,
+    pub x25519_key: Option<hotshot_types::x25519::PublicKey>,
+    pub p2p_addr: Option<hotshot_types::addr::NetAddr>,
+    pub slh_dsa_key: Option<hotshot_contract_adapter::stake_table::SlhDsaKeyBytes>,
+}
+
+impl RegisteredValidatorPreEd448 {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
+        RegisteredValidator {
+            account: self.account,
+            stake_table_key: self.stake_table_key,
+            state_ver_key: self.state_ver_key,
+            stake: self.stake,
+            commission: self.commission,
+            delegators: self.delegators,
+            authenticated: self.authenticated,
+            x25519_key: self.x25519_key,
+            p2p_addr: self.p2p_addr,
+            slh_dsa_key: self.slh_dsa_key,
+            ed448_key: None,
         }
     }
 }
@@ -124,6 +161,7 @@ impl RegisteredValidatorPreSlhDsa {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }
@@ -158,6 +196,7 @@ impl RegisteredValidatorPreSchnorrOption {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }

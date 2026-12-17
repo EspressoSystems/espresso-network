@@ -51,8 +51,8 @@ use hotshot_types::{
 use itertools::Itertools;
 
 use super::{
-    RegisteredValidatorNoX25519, RegisteredValidatorPreOption, RegisteredValidatorPreSchnorrOption,
-    RegisteredValidatorPreSlhDsa,
+    RegisteredValidatorNoX25519, RegisteredValidatorPreEd448, RegisteredValidatorPreOption,
+    RegisteredValidatorPreSchnorrOption, RegisteredValidatorPreSlhDsa,
 };
 use crate::{
     RECENT_STAKE_TABLES_LIMIT, ViewNumber,
@@ -66,9 +66,31 @@ use crate::{
 /// Deserialize a stake table from bytes, trying current and legacy formats.
 /// Returns (stake_tuple, needs_rewrite) where needs_rewrite=true means legacy format was used.
 fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
-    // Try current format (both keys as Option<KEY>, with slh_dsa_key, and the scheme).
+    // Try current format (both keys as Option<KEY>, with slh_dsa_key, ed448_key and the scheme).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
+    }
+
+    // Pre-Ed448: with slh_dsa_key and the scheme, no ed448_key. It comes before the older
+    // layouts, because one of them reads a one-validator table of this layout and loses its key.
+    type PreEd448Map = indexmap::IndexMap<Address, RegisteredValidatorPreEd448>;
+    type PreEd448Tuple = (
+        PreEd448Map,
+        Option<RewardAmount>,
+        Option<StakeTableHash>,
+        SchemeId,
+    );
+    if let Ok(pre_ed448) = bincode::deserialize::<PreEd448Tuple>(bytes) {
+        let migrated: AuthenticatedValidatorMap = pre_ed448
+            .0
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        return Ok(((migrated, pre_ed448.1, pre_ed448.2, pre_ed448.3), true));
     }
 
     // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
