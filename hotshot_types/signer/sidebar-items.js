@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DualSignError"],"struct":["Signer"],"type":["SignError","Signature"]};
+window.SIDEBAR_ITEMS = {"enum":["DualSignError"],"struct":["EpochSigner","Signer"],"type":["SignError","Signature"]};

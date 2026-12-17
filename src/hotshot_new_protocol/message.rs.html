@@ -652,14 +652,14 @@
 <a href=#652 id=652 data-nosnippet>652</a>        signer: <span class="kw-2">&amp;</span>Signer&lt;T&gt;,
 <a href=#653 id=653 data-nosnippet>653</a>        epoch: EpochNumber,
 <a href=#654 id=654 data-nosnippet>654</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, SignError&lt;T&gt;&gt; {
-<a href=#655 id=655 data-nosnippet>655</a>        <span class="kw">let </span>epoch = <span class="prelude-val">Some</span>(epoch);
+<a href=#655 id=655 data-nosnippet>655</a>        <span class="kw">let </span>epoch_signer = signer.for_epoch(<span class="prelude-val">Some</span>(epoch));
 <a href=#656 id=656 data-nosnippet>656</a>        <span class="kw">let </span>payload: ProposalRequestPayload&lt;T&gt; = ProposalRequestPayload {
 <a href=#657 id=657 data-nosnippet>657</a>            view_number,
-<a href=#658 id=658 data-nosnippet>658</a>            key: signer.id(epoch).clone(),
+<a href=#658 id=658 data-nosnippet>658</a>            key: epoch_signer.id().clone(),
 <a href=#659 id=659 data-nosnippet>659</a>        };
 <a href=#660 id=660 data-nosnippet>660</a>        <span class="kw">let </span>signature = <span class="kw">match </span>payload.key.scheme() {
 <a href=#661 id=661 data-nosnippet>661</a>            SchemeId::SlhDsa =&gt; T::SignatureKey::placeholder_signature(),
-<a href=#662 id=662 data-nosnippet>662</a>            SchemeId::Bls =&gt; signer.sign(epoch, payload.commit().as_ref())<span class="question-mark">?</span>,
+<a href=#662 id=662 data-nosnippet>662</a>            SchemeId::Bls =&gt; epoch_signer.sign(payload.commit().as_ref())<span class="question-mark">?</span>,
 <a href=#663 id=663 data-nosnippet>663</a>        };
 <a href=#664 id=664 data-nosnippet>664</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{ payload, signature })
 <a href=#665 id=665 data-nosnippet>665</a>    }
