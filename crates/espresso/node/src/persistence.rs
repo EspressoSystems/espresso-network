@@ -274,23 +274,11 @@ mod tests {
         simple_vote::{
             NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
         },
-<<<<<<< HEAD
-        traits::{EncodeBytes, block_contents::BlockHeader, signature_key::SignatureKey},
-||||||| parent of 2d558d55c (keep da proposals that land after their decide (#5781))
-        slh_dsa::SlhDsaPrivKey,
-        traits::{
-            EncodeBytes,
-            block_contents::BlockHeader,
-            signature_key::{SchemeId, SignatureKey},
-        },
-=======
-        slh_dsa::SlhDsaPrivKey,
         traits::{
             EncodeBytes,
             block_contents::{BlockHeader, BlockPayload},
-            signature_key::{SchemeId, SignatureKey},
+            signature_key::SignatureKey,
         },
->>>>>>> 2d558d55c (keep da proposals that land after their decide (#5781))
         utils::EpochTransitionIndicator,
         vid::{
             avidm::{AvidMScheme, init_avidm_param},
@@ -1978,7 +1966,7 @@ mod tests {
         let (_, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let (payload, metadata) = Payload::empty();
         let encoded_transactions = payload.encode();
-        let signature = BLSPubKey::sign(&privkey, &encoded_transactions, SchemeId::Bls).unwrap();
+        let signature = BLSPubKey::sign(&privkey, &encoded_transactions).unwrap();
         Proposal {
             data: DaProposal2::<SeqTypes> {
                 encoded_transactions,
