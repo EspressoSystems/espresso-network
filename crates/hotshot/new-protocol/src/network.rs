@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     hash::Hash,
     num::NonZeroUsize,
     sync::Arc,
@@ -128,7 +128,20 @@ impl<K: Clone + Eq + Hash> EpochPeers<K> {
     {
         let mut infos = coord.epoch_bls_entries(epoch)?;
         let bls_entries = infos.keys().cloned().collect();
-        infos.extend(coord.epoch_peers(epoch)?);
+        // A key in both is a BLS key that the DA committee also lists. It keeps the connect info
+        // of the validator record, unless the record has none: the DA copy may be stale.
+        for (key, info) in coord.epoch_peers(epoch)? {
+            match infos.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(info);
+                },
+                Entry::Occupied(mut slot) => {
+                    if slot.get().is_none() {
+                        slot.insert(info);
+                    }
+                },
+            }
+        }
         Some(Self { infos, bls_entries })
     }
 
