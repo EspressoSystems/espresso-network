@@ -160,10 +160,13 @@ impl HybridPubKey {
     ///
     /// A valid signature shows only that the holder of this key signed. The caller looks the key
     /// up in a stake table to learn whether that matters.
+    ///
+    /// The Ed448 half is checked first: it costs a fraction of the SLH-DSA check, so a signature
+    /// of junk fails before the expensive one runs.
     pub fn verify(&self, message: &[u8], signature: &HybridSignature) -> Result<(), Error> {
         let labelled = labelled(message);
-        self.slh_dsa.verify(&labelled, &signature.slh_dsa)?;
         self.ed448.verify(&labelled, &signature.ed448)?;
+        self.slh_dsa.verify(&labelled, &signature.slh_dsa)?;
         Ok(())
     }
 
@@ -281,9 +284,10 @@ impl HybridQc {
     ) -> Result<U256, HybridQcError> {
         let labelled = labelled(message);
         let entries = slh_dsa_entries(params.entries);
+        // The SLH-DSA check runs first because it also matches the signer bits to the stake table
+        // and checks the stake. After it, each set bit names an entry. It stops at the first bad
+        // signature, so a certificate of junk costs one SLH-DSA check, not one per signer.
         let stake = self.slh_dsa.check(&params.slh_dsa(&entries), &labelled)?;
-        // The SLH-DSA check has matched the signer bits to the stake table, so each set bit names
-        // an entry.
         for (entry, signature) in self.signers().iter_ones().zip(&self.ed448) {
             params.entries[entry]
                 .stake_key
