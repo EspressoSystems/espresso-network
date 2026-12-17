@@ -279,10 +279,11 @@ where
         Dispersal::Encode(params) => (params, None, LeaderEvent::NsDisperseEnd),
     };
 
+    let epoch_signer = signer.for_epoch(Some(epoch));
     let signature = debug_span!("sign")
-        .in_scope(|| signer.sign(Some(epoch), payload_commitment.as_ref()))
+        .in_scope(|| epoch_signer.sign(payload_commitment.as_ref()))
         .map_err(|err| VidDisperseError::Sign(err.into()))?;
-    let sender = signer.id(Some(epoch));
+    let sender = epoch_signer.id();
 
     // Coalesce namespaces into size-balanced buckets, roughly one per core,
     // but never below the minimum size, so a block of many tiny namespaces
