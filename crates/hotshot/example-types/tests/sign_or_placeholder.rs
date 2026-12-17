@@ -100,9 +100,10 @@ fn sign_or_placeholder_in_an_slh_dsa_epoch_needs_no_slh_dsa_secret() {
     }
 }
 
-/// An epoch whose stake table is not in memory signs with BLS, as `Signer::sign` does.
+/// An epoch past the switch whose stake table is not in memory gets the placeholder: from the
+/// first SLH-DSA epoch on, the signer's scheme for such an epoch is SLH-DSA.
 #[test]
-fn sign_or_placeholder_for_an_epoch_without_a_stake_table_signs_with_bls() {
+fn sign_or_placeholder_for_an_epoch_without_a_stake_table_past_the_switch_is_the_placeholder() {
     let quorum = members();
     let signer = Signer::new(quorum[2].private_key.clone(), switching(&quorum));
 
@@ -110,15 +111,7 @@ fn sign_or_placeholder_for_an_epoch_without_a_stake_table_signs_with_bls() {
         .sign_or_placeholder(Some(EPOCH_WITHOUT_STAKE_TABLE), DATA)
         .expect("a signature");
 
-    assert!(
-        matches!(signature, ConsensusSignature::Bls(_)),
-        "{signature:?}"
-    );
-    assert_eq!(
-        signature,
-        signer.sign(Some(EPOCH_WITHOUT_STAKE_TABLE), DATA).unwrap()
-    );
-    assert!(form_key(&quorum[2], SchemeId::Bls).validate(&signature, DATA));
+    assert_eq!(signature, ConsensusSignature::Placeholder);
 }
 
 /// No epoch follows the genesis stake table: a BLS signature when it is a BLS table.
