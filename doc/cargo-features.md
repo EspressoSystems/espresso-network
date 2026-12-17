@@ -8,7 +8,7 @@ features they need explicitly in their manifests.
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | espresso-types              | `node`        | L1 client, persistence traits, Fetcher L1 methods, block proposal, full alloy                                                           |
 | hotshot-metrics             | `prometheus`  | the Prometheus backend (`PrometheusMetrics`); the `Metrics` traits and `NoMetrics` stay                                                 |
-| hotshot-types               | `openssl`     | SLH-DSA key generation and signing, and verification through OpenSSL; without it `fips205` verifies; the types in `slh_dsa` stay        |
+| hotshot-types               | `openssl`     | SLH-DSA and Ed448 key generation, signing and verification through OpenSSL; without it `fips205` verifies SLH-DSA; the types stay       |
 | hotshot-query-service-types | `sqlx`, `web` | sql storage types; events-service error conversion and `http_client::ClientError` impl (error types stay unconditional via disco-types) |
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
@@ -65,6 +65,12 @@ signs or verifies SLH-DSA asserts it at compile time:
 ```rust
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 ```
+
+## Footguns: Ed448 without `openssl`
+
+The same feature gates Ed448 in `hotshot_types::ed448`. Without it, keys and signatures still parse, compare and
+serialize, but `Ed448PubKey::verify` and `Ed448PrivKey::sign` return `Error::Unsupported`, and so does parsing a secret
+key, which derives its public key. Key generation is compiled out. A zkVM build cannot check Ed448 signatures yet.
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses

@@ -33,6 +33,7 @@ pub mod constants;
 pub mod data;
 /// Holds the types and functions for DRB computation.
 pub mod drb;
+pub mod ed448;
 pub mod epoch;
 /// Epoch Membership wrappers
 pub mod epoch_membership;
