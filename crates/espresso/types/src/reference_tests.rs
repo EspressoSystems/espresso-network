@@ -968,7 +968,10 @@ fn test_registered_validator_ed448_serialization() {
     settings.bind(|| {
         insta::assert_binary_snapshot!("registered_validator_ed448.bin", bytes);
     });
-    assert_eq!(validator.commit().to_string(), "FILL_AFTER_IMPLEMENTATION");
+    assert_eq!(
+        validator.commit().to_string(),
+        "VALIDATOR~TbFheRSoOBrQ3w9xH-KzaPQXLt-my7BD5PCpgRYfnJ7b"
+    );
 }
 
 #[test_log::test]
