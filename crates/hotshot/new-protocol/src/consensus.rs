@@ -84,9 +84,8 @@ pub enum ConsensusInput<T: NodeType> {
     ///
     /// Used to help divergent nodes re-converge on restart.
     AdvanceView(ValidCert<Certificate1<T>>),
-    /// Atomic pair emitted by the `EpochRootTally` for epoch-root views:
-    /// a `Certificate1` and its matching `LightClientStateUpdateCertificateV2`.
-    /// Consensus never sees an epoch-root Cert1 without the matching state_cert.
+    /// A `Certificate1` and its matching state certificate, formed locally or
+    /// fetched together. A bare Certificate1 may also arrive through catch-up.
     EpochRootCertificates {
         cert1: ValidCert<Certificate1<T>>,
         state_cert: LightClientStateUpdateCertificateV2<T>,
@@ -897,6 +896,32 @@ impl<T: NodeType> Consensus<T> {
         self.state_certs.insert(key, state_cert);
     }
 
+    /// Announce a previously locked root QC once a matching state certificate
+    /// makes it possible to serve the pair. The certificate may come from a
+    /// fetch, the local tally, or the root's child proposal.
+    fn hold_state_cert(
+        &mut self,
+        state_cert: LightClientStateUpdateCertificateV2<T>,
+        outbox: &mut Outbox<ConsensusOutput<T>>,
+    ) {
+        let key = ViewEpoch(state_cert.view_number(), state_cert.epoch);
+        let announce = self
+            .certs1
+            .get(&key)
+            .filter(|cert1| {
+                self.state_cert_of(cert1).is_none()
+                    && self.locked_cert.as_ref().is_some_and(|locked| {
+                        locked.view_number() == cert1.view_number()
+                            && locked.data.leaf_commit == cert1.data.leaf_commit
+                    })
+            })
+            .cloned();
+        self.insert_state_cert(state_cert);
+        if let Some(cert1) = announce {
+            self.relay_cert1(&cert1, outbox);
+        }
+    }
+
     /// The proposal with the highest view below `view`, if any.
     pub fn last_proposal_before(&self, view: ViewNumber) -> Option<&Proposal<T>> {
         let v = self.proposals.range(..view).last()?.view_number;
@@ -1112,20 +1137,7 @@ impl<T: NodeType> Consensus<T> {
                     epoch = %state_cert.epoch,
                     "apply: epoch root certificates"
                 );
-                // A bare root QC may have arrived in catch-up. Announce it
-                // once the matching state certificate makes it servable.
-                let announce = self.state_cert_of(&cert1).is_none()
-                    && self
-                        .certs1
-                        .contains_key(&ViewEpoch(cert1.view_number(), cert1.epoch()))
-                    && self.locked_cert.as_ref().is_some_and(|locked| {
-                        locked.view_number() == cert1.view_number()
-                            && locked.data.leaf_commit == cert1.data.leaf_commit
-                    });
-                self.insert_state_cert(state_cert);
-                if announce {
-                    self.relay_cert1(&cert1, outbox);
-                }
+                self.hold_state_cert(state_cert, outbox);
                 self.handle_certificate1(cert1, outbox)
             },
             ConsensusInput::TimeoutCertificate(certificate) => {
@@ -1802,7 +1814,7 @@ impl<T: NodeType> Consensus<T> {
         self.request_parent_proposal_if_missing(&proposal, outbox);
 
         if let Some(state_cert) = validated_state_cert(&proposal, self.epoch_length) {
-            self.insert_state_cert(state_cert.clone());
+            self.hold_state_cert(state_cert.clone(), outbox);
         }
 
         // Request the DRB if we don't have it yet.  A mismatching DRB is
