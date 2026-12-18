@@ -97,7 +97,8 @@ async fn takes_and_acknowledges_offered_payloads() {
     let items = chain(2).await;
     let commitment = items[1].proposal.payload_commitment();
     let encoded = wire::encode(&commitment).unwrap();
-    let payload = Bytes::from(vec![7; store_api::wire::CHUNK_SIZE + 5]);
+    // The second chunk is as large as a consensus node sends.
+    let payload = Bytes::from(vec![7; consensus_api::PAYLOAD_CHUNK_SIZE + 3]);
     let head = PayloadHead {
         view: 1,
         payload_commitment: encoded.clone(),

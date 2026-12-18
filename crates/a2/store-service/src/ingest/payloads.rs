@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
 use consensus_api::{
-    DecideLogClient,
+    DecideLogClient, MAX_PAYLOAD_OFFER_SIZE,
     proto::{AckPayloadRequest, PayloadOffer, TakePayloadsRequest, payload_offer::Event},
 };
 use espresso_types::NsTable;
@@ -95,7 +95,8 @@ async fn take(
 ) -> anyhow::Result<Stopped> {
     let mut client = DecideLogClient::connect(format!("http://{addr}"))
         .await
-        .context("connecting to the decide log")?;
+        .context("connecting to the decide log")?
+        .max_decoding_message_size(MAX_PAYLOAD_OFFER_SIZE);
     let mut offers = client
         .take_payloads(TakePayloadsRequest {})
         .await?

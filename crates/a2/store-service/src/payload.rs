@@ -45,6 +45,8 @@ pub use self::{
 };
 use crate::{chain::ChainStore, with_causes};
 
+#[cfg(all(test, feature = "sqlite", feature = "postgres"))]
+mod bench;
 #[cfg(test)]
 mod conformance;
 mod mem;

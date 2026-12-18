@@ -33,3 +33,13 @@ pub const BODY_FORMAT: u32 = 1;
 /// only within this many views of the newest decide. A consensus node announces it in
 /// [`proto::Start::finality_views`].
 pub const FINALITY_VIEWS: u64 = 20;
+
+/// The most payload bytes in one [`proto::PayloadChunk`] a consensus node sends.
+///
+/// Large chunks let a store service scan the transactions within a chunk in parallel; a
+/// transaction split across chunks is hashed piece by piece.
+pub const PAYLOAD_CHUNK_SIZE: usize = 16 << 20;
+
+/// The largest [`proto::PayloadOffer`] a store service takes: a chunk with room for its encoding
+/// and for a head, rather than tonic's default of 4 MiB.
+pub const MAX_PAYLOAD_OFFER_SIZE: usize = 2 * PAYLOAD_CHUNK_SIZE;

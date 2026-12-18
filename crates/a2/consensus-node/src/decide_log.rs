@@ -20,7 +20,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use consensus_api::{
-    BODY_FORMAT, DecideLogServer, FINALITY_VIEWS,
+    BODY_FORMAT, DecideLogServer, FINALITY_VIEWS, PAYLOAD_CHUNK_SIZE,
     proto::{
         AckPayloadRequest, AckRequest, AckResponse, Decided, PayloadChunk, PayloadHead,
         PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, SubscribeRequest,
@@ -51,9 +51,6 @@ use crate::{
 
 mod source;
 mod work;
-
-/// The largest payload chunk sent of an offered payload.
-const CHUNK_SIZE: usize = 1 << 20;
 
 /// How many entries the server reads from the store at a time.
 const BATCH: usize = 64;
@@ -686,7 +683,7 @@ async fn send_offer(
     .await?;
     let mut start = 0;
     while start < offer.payload.len() {
-        let end = (start + CHUNK_SIZE).min(offer.payload.len());
+        let end = (start + PAYLOAD_CHUNK_SIZE).min(offer.payload.len());
         send(OfferEvent::Chunk(PayloadChunk {
             data: offer.payload.slice(start..end),
         }))
