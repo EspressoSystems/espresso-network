@@ -1975,6 +1975,38 @@ async fn a_locked_root_is_announced_once_the_pair_is_complete() {
     assert!(!harness.consensus.wants_cert1(id.view, id.epoch));
 }
 
+#[tokio::test]
+async fn a_child_proposal_completes_and_announces_a_bare_root() {
+    let data = TestData::new_with_epoch_height(6, 10).await;
+    let root = &data.views[4];
+    let child = &data.views[5];
+    let id = CertificateId::of_certificate1(&root.cert1);
+    let mut harness = ConsensusHarness::new(0).await;
+    harness.consensus.withhold_certificates_from(id.epoch);
+    harness.seed_proposals([root.proposal.data.clone()]);
+    harness.apply(root.block_reconstructed_input()).await;
+    harness
+        .apply(ConsensusInput::AdvanceView(ValidCert::new(
+            root.cert1.clone(),
+            id.epoch,
+        )))
+        .await;
+    assert!(harness.consensus.state_cert_of(&root.cert1).is_none());
+
+    let key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    harness
+        .apply_pair(child.proposal_input_consensus(&key))
+        .await;
+
+    assert!(harness.consensus.state_cert_of(&root.cert1).is_some());
+    assert_eq!(
+        count_matching(harness.outputs(), |out| {
+            matches!(out, ConsensusOutput::SendCertificateHint(hint) if *hint == id)
+        }),
+        1
+    );
+}
+
 /// Withholding starts at an epoch: the certificates of an earlier one are
 /// relayed as they are without it.
 #[tokio::test]
