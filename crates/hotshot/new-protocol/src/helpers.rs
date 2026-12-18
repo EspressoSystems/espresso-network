@@ -4,7 +4,9 @@ use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{EpochNumber, Leaf2, ViewNumber},
     epoch::EpochLength,
-    simple_certificate::{LightClientStateUpdateCertificateV2, check_qc_state_cert_correspondence},
+    simple_certificate::{
+        Certificate1, LightClientStateUpdateCertificateV2, check_qc_state_cert_correspondence,
+    },
     traits::node_implementation::NodeType,
 };
 
@@ -61,6 +63,18 @@ pub fn validated_state_cert<T: NodeType>(
     let state_cert = proposal.state_cert.as_ref()?;
     check_qc_state_cert_correspondence(&proposal.justify_qc, state_cert, epoch_length)
         .then_some(state_cert)
+}
+
+/// Whether `cert1` certifies an epoch's root block, whose child must carry
+/// the light-client state certificate formed with it.
+pub fn certifies_epoch_root<T: NodeType>(
+    cert1: &Certificate1<T>,
+    epoch_length: EpochLength,
+) -> bool {
+    cert1
+        .data
+        .block_number
+        .is_some_and(|block| epoch_length.position(block).is_root())
 }
 
 /// The protocol version a test runs at unless it chooses one.

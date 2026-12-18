@@ -35,7 +35,9 @@ use hotshot_new_protocol::message::{
     EpochChangeMessage, Message as NewProtocolMessage, MessageType, ProposalFetchMessage,
     ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutVoteMessage,
     TimeoutVoteMessage3, TransactionMessage, Unchecked, Validated, Vote1,
-    certificate::{CertificateFetchMessage, CertificateId, FetchedCertificate},
+    certificate::{
+        CertificateFetchMessage, CertificateId, EpochRootCertificate1, FetchedCertificate,
+    },
     fetch::{Request, Response},
     payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
 };
@@ -668,6 +670,24 @@ async fn reference_new_protocol_messages(
         auth_root,
         signed_state_digest,
     };
+    // The state certificate of that one vote, as the epoch-root tally assembles it.
+    let state_cert = LightClientStateUpdateCertificateV2::<SeqTypes> {
+        epoch,
+        light_client_state,
+        next_stake_table_state,
+        signatures: vec![(
+            state_key_pair.ver_key(),
+            state_vote.signature.clone(),
+            state_vote.v2_signature.clone(),
+        )],
+        auth_root,
+    };
+    let epoch_root_response = CertificateFetchMessage::Response(
+        FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+            cert1: cert1.clone(),
+            state_cert,
+        })),
+    );
 
     // A full VID share, and one fragment of it, produced the way the disperser produces them.
     let vid_share = VidDisperse2::<SeqTypes>::calculate_vid_disperse(
@@ -800,7 +820,8 @@ async fn reference_new_protocol_messages(
             // encoding of the variant itself.
             MessageType::External(vec![1, 2, 3]),
         ])
-        .chain(certificate_fetch_messages.map(MessageType::CertificateFetch));
+        .chain(certificate_fetch_messages.map(MessageType::CertificateFetch))
+        .chain([MessageType::CertificateFetch(epoch_root_response)]);
 
     message_types
         .map(|message_type| NewProtocolMessage {
