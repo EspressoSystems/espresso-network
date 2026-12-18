@@ -173,6 +173,47 @@ mod tests {
         assert_ne!(zero, one);
     }
 
+    /// The SLH-DSA key is the one `espresso-node` derives from the mnemonic at the index.
+    #[test]
+    fn resolves_slh_dsa_key_from_mnemonic_at_index() {
+        let expected = KeySet::from_mnemonic(DEV_MNEMONIC.parse().unwrap(), Some(20))
+            .unwrap()
+            .slh_dsa;
+
+        let resolved = args(Some(20)).resolve_slh_dsa_key(None).unwrap();
+
+        assert!(resolved.is_some());
+        assert_eq!(resolved, expected);
+    }
+
+    /// Without an index the SLH-DSA key comes from index 0, and another index gives another key.
+    #[test]
+    fn slh_dsa_key_index_defaults_to_zero() {
+        let index_zero = KeySet::from_mnemonic(DEV_MNEMONIC.parse().unwrap(), Some(0))
+            .unwrap()
+            .slh_dsa;
+
+        let zero = args(None).resolve_slh_dsa_key(None).unwrap();
+        let one = args(Some(1)).resolve_slh_dsa_key(None).unwrap();
+
+        assert!(zero.is_some());
+        assert_eq!(zero, index_zero);
+        assert_ne!(zero, one);
+    }
+
+    /// Without a mnemonic the given SLH-DSA key is returned as it is, and none stays none.
+    #[test]
+    fn resolves_given_slh_dsa_key_without_mnemonic() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let empty = EspressoKeyArgs::default();
+
+        assert_eq!(
+            empty.resolve_slh_dsa_key(Some(key.clone())).unwrap(),
+            Some(key)
+        );
+        assert_eq!(empty.resolve_slh_dsa_key(None).unwrap(), None);
+    }
+
     /// One key alone is not enough, and without a mnemonic the missing one is named.
     #[test]
     fn partial_keys_without_mnemonic_fail() {

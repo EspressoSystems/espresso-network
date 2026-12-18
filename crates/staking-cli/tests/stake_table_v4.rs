@@ -1176,12 +1176,11 @@ async fn test_delegate_v4_below_minimum_fails(#[case] mode: DelegateMode) -> Res
 
 const ESPRESSO_KEY_INDEX: u64 = 7;
 
-/// `register-validator` on V4 takes the Schnorr and x25519 keys from `--espresso-mnemonic`, and the
-/// SLH-DSA key from `--slh-dsa-private-key`.
+/// `register-validator` on V4 takes the Schnorr, x25519 and SLH-DSA keys from
+/// `--espresso-mnemonic`.
 #[test_log::test(tokio::test)]
 async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
     let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
-    let (key, key_arg) = slh_dsa_key();
 
     system
         .cmd(Signer::Mnemonic)
@@ -1189,14 +1188,15 @@ async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
         .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
         .args(["--commission", "12.34", "--no-metadata-uri"])
         .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
-        .arg("--slh-dsa-private-key")
-        .arg(&key_arg)
         .assert()
         .success()
         .stdout(str::contains("ValidatorRegisteredV4"));
 
     let keys = KeySet::from_mnemonic(DEV_MNEMONIC.parse()?, Some(ESPRESSO_KEY_INDEX))?;
     let x25519_key: x25519::PublicKey = keys.x25519.into();
+    let slh_dsa = keys
+        .slh_dsa
+        .context("the mnemonic derives an SLH-DSA key")?;
     let event = only_registered_v4_event(&system).await?;
     assert_eq!(event.account, system.deployer_address);
     assert_eq!(
@@ -1205,7 +1205,7 @@ async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
     );
     assert_eq!(event.x25519Key.0, x25519_key.as_bytes());
     assert_eq!(event.p2pAddr, P2P_ADDR);
-    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&key));
+    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&slh_dsa));
     Ok(())
 }
 
@@ -1420,6 +1420,101 @@ async fn test_update_slh_dsa_key_export_calldata_simulated_not_a_validator_fails
 
     assert_command_fails_with(&mut cmd, "ValidatorInactive");
     Ok(())
+}
+
+/// `update-slh-dsa-key` takes the SLH-DSA key from the Espresso node key mnemonic, as flags or as
+/// the environment variables `espresso-node` reads, and sets the key the node derives.
+#[rstest::rstest]
+#[case::flag(false)]
+#[case::env(true)]
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_with_espresso_mnemonic(#[case] from_env: bool) -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let key = mnemonic_slh_dsa_key()?;
+
+    let cmd = update_slh_dsa_key_cmd(&system);
+    let cmd = if from_env {
+        cmd.env("ESPRESSO_NODE_KEY_MNEMONIC", DEV_MNEMONIC)
+            .env("ESPRESSO_NODE_KEY_INDEX", ESPRESSO_KEY_INDEX.to_string())
+    } else {
+        cmd.args(["--espresso-mnemonic", DEV_MNEMONIC])
+            .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
+    };
+    cmd.assert()
+        .success()
+        .stdout(str::contains("SlhDsaKeyUpdated"));
+
+    let events = StakeTableV4::new(system.stake_table, &system.provider)
+        .SlhDsaKeyUpdated_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    assert_eq!(events.len(), 1);
+    let event = &events[0].0;
+    assert_eq!(event.validator, system.deployer_address);
+    assert_eq!(event.authenticate()?, key_bytes(&key));
+    Ok(())
+}
+
+/// `update-slh-dsa-key --export-calldata` with the Espresso node key mnemonic prints an
+/// `updateSlhDsaKey` call with the mnemonic's SLH-DSA key, whose proof signs `--sender-address`.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_export_calldata_with_espresso_mnemonic() -> Result<()> {
+    let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
+    let sender = Address::random();
+    let key = mnemonic_slh_dsa_key()?;
+
+    let output = export_calldata_json_cmd(&system, sender)
+        .arg("update-slh-dsa-key")
+        .args(["--espresso-mnemonic", DEV_MNEMONIC])
+        .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let call: StakeTableV4::updateSlhDsaKeyCall = exported_call(&system, &output)?;
+    assert_eq!(call.slhDsaVK.as_slice(), key.public_key().as_bytes());
+    authenticate_slh_dsa_sig(&key_bytes(&key), sender, &call.slhDsaSig)?;
+    Ok(())
+}
+
+/// `espresso-node` takes `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY` over the key its mnemonic derives, so
+/// `update-slh-dsa-key` with the mnemonic refuses to run while the variable is set: it names the
+/// variable and `--slh-dsa-private-key`, does not show the value, and sets no key.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_key_with_espresso_mnemonic_rejects_node_slh_dsa_key() -> Result<()> {
+    let system = registered_validator_upgraded_to_v4().await?;
+    let value = "SLH_DSA_SHA2_128F_SIGNING_KEY~AAAA";
+
+    update_slh_dsa_key_cmd(&system)
+        .env("ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY", value)
+        .args(["--espresso-mnemonic", DEV_MNEMONIC])
+        .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
+        .assert()
+        .failure()
+        .stderr(
+            str::contains("ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY")
+                .and(str::contains("--slh-dsa-private-key"))
+                .and(str::contains(value).not())
+                .and(str::contains("panicked").not()),
+        );
+
+    let events = StakeTableV4::new(system.stake_table, &system.provider)
+        .SlhDsaKeyUpdated_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    assert!(events.is_empty(), "{events:?}");
+    Ok(())
+}
+
+/// The SLH-DSA key that `espresso-node` derives from `DEV_MNEMONIC` at `ESPRESSO_KEY_INDEX`.
+fn mnemonic_slh_dsa_key() -> Result<SlhDsaPrivKey> {
+    KeySet::from_mnemonic(DEV_MNEMONIC.parse()?, Some(ESPRESSO_KEY_INDEX))?
+        .slh_dsa
+        .context("the mnemonic derives an SLH-DSA key")
 }
 
 /// A second validator cannot register an SLH-DSA key that another validator registered.

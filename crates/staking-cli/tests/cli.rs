@@ -20,7 +20,10 @@ use hotshot_contract_adapter::{
     stake_table::StakeTableContractVersion,
 };
 use hotshot_types::{
-    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey, slh_dsa::SlhDsaPrivKey,
+    addr::NetAddr,
+    light_client::StateKeyPair,
+    signature_key::BLSPubKey,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
     x25519,
 };
 use predicates::{prelude::PredicateBooleanExt, str};
@@ -3928,9 +3931,7 @@ async fn test_cli_update_consensus_keys_with_espresso_mnemonic(
         },
         // The validator registered on V4 without a BLS key, so the mnemonic's is not sent.
         StakeTableContractVersion::V4 => {
-            cmd.arg("--slh-dsa-private-key")
-                .arg(new_slh_dsa_key_str()?)
-                .assert()
+            cmd.assert()
                 .success()
                 .stdout(str::contains("ConsensusKeysUpdatedV4"))
                 .stderr(str::contains(
@@ -3942,6 +3943,13 @@ async fn test_cli_update_consensus_keys_with_espresso_mnemonic(
             assert_eq!(
                 validator.state_ver_key,
                 Some(StateKeyPair::from_sign_key(keys.state).ver_key())
+            );
+            let slh_dsa = keys
+                .slh_dsa
+                .context("the mnemonic derives an SLH-DSA key")?;
+            assert_eq!(
+                validator.slh_dsa_key.map(SlhDsaPubKey::from),
+                Some(slh_dsa.public_key())
             );
         },
     }
@@ -4033,6 +4041,7 @@ fn conflicting_value(flag: &str) -> Result<String> {
         "--state-private-key" => keys.state.sign_key().to_tagged_base64()?.to_string(),
         "--node-signatures" => "/dev/null".to_string(),
         "--x25519-key" => keys.x25519.public_key().to_string(),
+        "--slh-dsa-private-key" => new_slh_dsa_key_str()?,
         _ => unreachable!("no value for {flag}"),
     })
 }
@@ -4060,6 +4069,9 @@ fn conflicting_value(flag: &str) -> Result<String> {
     &["export-node-signatures", "--address", "0x1234567890123456789012345678901234567890"],
     "--state-private-key"
 )]
+#[case::register_slh_dsa(&["register-validator", "--commission", "12.34"], "--slh-dsa-private-key")]
+#[case::update_consensus_keys_slh_dsa(&["update-consensus-keys"], "--slh-dsa-private-key")]
+#[case::update_slh_dsa_key(&["update-slh-dsa-key"], "--slh-dsa-private-key")]
 #[test_log::test]
 fn test_cli_espresso_mnemonic_conflicts(
     #[case] command: &[&str],
@@ -4098,6 +4110,10 @@ fn test_cli_espresso_mnemonic_conflicts(
 #[case::staking("ESPRESSO_NODE_PRIVATE_STAKING_KEY", "BLS_SIGNING_KEY~AAAA")]
 #[case::state("ESPRESSO_NODE_PRIVATE_STATE_KEY", "SCHNORR_SIGNING_KEY~AAAA")]
 #[case::x25519("ESPRESSO_NODE_PRIVATE_X25519_KEY", "X25519_PRIV_KEY~AAAA")]
+#[case::slh_dsa(
+    "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
+    "SLH_DSA_SHA2_128F_SIGNING_KEY~AAAA"
+)]
 #[case::key_file("ESPRESSO_NODE_KEY_FILE", "/dev/null")]
 #[test_log::test]
 fn test_cli_espresso_mnemonic_rejects_node_key_overrides(
@@ -4153,6 +4169,35 @@ fn test_cli_espresso_key_index_requires_mnemonic(#[case] from_env: bool) {
     cmd.assert()
         .failure()
         .stderr(str::contains("--espresso-mnemonic <ESPRESSO_MNEMONIC>"));
+}
+
+/// `SLH_DSA_PRIVATE_KEY` in the environment conflicts with `--espresso-mnemonic` as the flag does,
+/// so a stale key there cannot replace the mnemonic's. The error does not echo the key.
+#[rstest::rstest]
+#[case::register_validator(&["register-validator", "--commission", "12.34"])]
+#[case::update_consensus_keys(&["update-consensus-keys"])]
+#[case::update_slh_dsa_key(&["update-slh-dsa-key"])]
+#[test_log::test]
+fn test_cli_espresso_mnemonic_conflicts_with_slh_dsa_key_env(
+    #[case] command: &[&str],
+) -> Result<()> {
+    let key = new_slh_dsa_key_str()?;
+    let (_, secret) = key.split_once('~').context("a tagged base64 key")?;
+
+    base_cmd()
+        .env("SLH_DSA_PRIVATE_KEY", &key)
+        .args(command)
+        .args(["--espresso-mnemonic", DEV_MNEMONIC])
+        .assert()
+        .failure()
+        .stderr(
+            str::contains("cannot be used with")
+                .and(str::contains("--espresso-mnemonic"))
+                .and(str::contains("--slh-dsa-private-key"))
+                .and(str::contains(secret).not()),
+        );
+
+    Ok(())
 }
 
 /// A mistyped phrase must not be echoed: stderr reaches shell history, CI logs and journals.
