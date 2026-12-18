@@ -1713,10 +1713,14 @@ pub(crate) fn router_status(state: StatusState) -> ApiRouter {
             routes::v1::STATUS_KEYS_ROUTE,
             get_with(status_keys, |op| {
                 op.summary("Get node public keys").description(
-                    "Get this node's public keys (Ethereum account, BLS, Schnorr, x25519). The \
-                     BLS and Schnorr keys are formatted as in stake-table responses; the x25519 \
-                     key is tagged base64. The Ethereum account is taken from the node's \
-                     stake-table registration and is null if the node is not registered.",
+                    "Get this node's public keys (Ethereum account, BLS, Schnorr, x25519, \
+                     SLH-DSA). The BLS and Schnorr keys are formatted as in stake-table \
+                     responses; the x25519 and SLH-DSA keys are tagged base64. The Ethereum \
+                     account is taken from the node's stake-table registration and is null if the \
+                     node is not registered. `consensus_key` is always the BLS key; in an epoch \
+                     that signs with SLH-DSA, the stake table names the node by `slh_dsa_key` \
+                     instead. `slh_dsa_key` is null if the node has loaded no SLH-DSA secret; \
+                     `node/validators` writes the same bytes as `0x`-prefixed hex.",
                 )
             }),
         )
@@ -2262,15 +2266,19 @@ pub(crate) fn router_node(state: NodeState) -> ApiRouter {
         .api_route(
             routes::v1::NODE_STAKE_TABLE_CURRENT_ROUTE,
             get_with(node_stake_table_current, |op| {
-                op.summary("Get current stake table")
-                    .description("Get the stake table for the current epoch.")
+                op.summary("Get current stake table").description(
+                    "Get the stake table for the current epoch. A peer of a stake table selected \
+                     from L1 also has its validator's `account`.",
+                )
             }),
         )
         .api_route(
             routes::v1::NODE_STAKE_TABLE_ROUTE,
             get_with(node_stake_table, |op| {
-                op.summary("Get stake table for epoch")
-                    .description("Get the stake table for the given epoch.")
+                op.summary("Get stake table for epoch").description(
+                    "Get the stake table for the given epoch. A peer of a stake table selected \
+                     from L1 also has its validator's `account`.",
+                )
             }),
         )
         .api_route(
@@ -4388,15 +4396,10 @@ mod tests {
         async fn limits(&self) -> anyhow::Result<hotshot_query_service_types::node::Limits> {
             unimplemented!()
         }
-        async fn stake_table(
-            &self,
-            _epoch: u64,
-        ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
+        async fn stake_table(&self, _epoch: u64) -> anyhow::Result<Vec<v1::node::StakeTablePeer>> {
             unimplemented!()
         }
-        async fn stake_table_current(
-            &self,
-        ) -> anyhow::Result<v1::node::StakeTableWithEpochNumber<SeqTypes>> {
+        async fn stake_table_current(&self) -> anyhow::Result<v1::node::CurrentStakeTable> {
             unimplemented!()
         }
         async fn da_stake_table(

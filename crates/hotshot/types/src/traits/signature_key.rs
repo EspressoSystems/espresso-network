@@ -158,6 +158,53 @@ pub trait SignatureKey:
         scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
+    /// The placeholder that a request named by an SLH-DSA key, and a record stored in an SLH-DSA
+    /// epoch, carry instead of a signature. No key validates it.
+    fn placeholder_signature() -> Self::PureAssembledSignatureType;
+
+    /// Whether `signature` is the placeholder of [`SignatureKey::placeholder_signature`].
+    fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool;
+
+    /// Sign `data` with both the BLS and the SLH-DSA secret of `private_key`, as a vote for an
+    /// upgrade to the signing version is signed.
+    ///
+    /// # Errors
+    /// If `private_key` holds no SLH-DSA secret, or the key type has no dual form.
+    fn sign_dual(
+        private_key: &Self::PrivateKey,
+        data: &[u8],
+    ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
+
+    /// Whether `signature` is a dual signature over `data` whose BLS half verifies under `self`,
+    /// a BLS key, and whose SLH-DSA half verifies under `registered`, the SLH-DSA key registered
+    /// for the same validator.
+    ///
+    /// [`SignatureKey::validate`] accepts no dual signature, so this is the only way one counts.
+    fn validate_dual(
+        &self,
+        registered: &Self,
+        signature: &Self::PureAssembledSignatureType,
+        data: &[u8],
+    ) -> bool;
+
+    /// Check a dual certificate over `data`: its BLS aggregate and the stake of its signers
+    /// against `real_qc_pp`, a BLS stake table, and the SLH-DSA signature of each signer against
+    /// the key `registered` holds at the signer's index.
+    ///
+    /// `registered` has one entry per stake table entry, `None` where a validator registered no
+    /// SLH-DSA key. [`SignatureKey::check`] accepts no dual certificate.
+    ///
+    /// # Errors
+    /// If `qc` is not a dual certificate, the table is not a BLS table, `registered` does not fit
+    /// the table, the stake is below the threshold, a signer has no registered key, or a
+    /// signature does not verify.
+    fn check_dual(
+        real_qc_pp: &Self::QcParams<'_>,
+        registered: &[Option<Self>],
+        data: &[u8],
+        qc: &Self::QcType,
+    ) -> Result<(), SignatureError>;
+
     /// Produce a public key from a private key
     fn from_private(private_key: &Self::PrivateKey) -> Self;
 

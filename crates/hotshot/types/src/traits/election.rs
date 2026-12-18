@@ -82,6 +82,20 @@ pub trait MembershipSnapshot<T: NodeType>: Clone + Send + Sync {
     /// The DA stake-table entry for `key`, or `None`.
     fn da_stake(&self, key: &T::SignatureKey) -> Option<PeerConfig<T>>;
 
+    /// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
+    /// table, as the validator record this epoch was selected with holds it.
+    ///
+    /// `None` if `key` is not in the table, or its validator registered no SLH-DSA key. A vote
+    /// for an upgrade to the signing version is checked against it.
+    fn registered_slh_dsa_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey>;
+
+    /// The BLS key registered for the validator that `key` names in this epoch's stake table,
+    /// as the validator record this epoch was selected with holds it.
+    ///
+    /// `None` if `key` is not in the table, or its validator registered no BLS key. In an
+    /// SLH-DSA epoch it is not in the stake table and carries no stake.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey>;
+
     /// Whether `key` has stake in this epoch.
     fn has_stake(&self, key: &T::SignatureKey) -> bool;
 
@@ -280,6 +294,14 @@ pub trait Membership<T: NodeType>: Debug + Send + Sync {
     /// from, so an implementation that leaves it at `None` makes catchup
     /// rediscover that point one epoch at a time.
     fn highest_known_epoch(&self) -> Option<EpochNumber>;
+
+    /// The lowest epoch, from the first epoch on, whose stake table this
+    /// membership has held with SLH-DSA keys, in memory now or earlier, or found
+    /// in storage. `None` if it knows no such epoch.
+    ///
+    /// The switch from BLS to SLH-DSA has no way back, so every later epoch is
+    /// SLH-DSA too, also one whose stake table is not in memory.
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber>;
 
     /// Gets the validated block header and epoch number of the epoch root
     /// at the given block height.

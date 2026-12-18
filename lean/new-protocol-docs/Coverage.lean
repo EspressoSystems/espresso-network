@@ -95,10 +95,10 @@ def needsSpec (env : Environment) (name : Name) : Bool :=
 /-- The declarations a reader must find in the document. -/
 def required (env : Environment) : IO (Array Name) := do
   let mut out := #[]
-  for (name, idx) in env.const2ModIdx.toList do
-    let some m := env.allImportedModuleNames[idx.toNat]? | continue
+  for m in env.allImportedModuleNames, data in env.header.moduleData do
     unless contractModules.contains m do continue
-    if ← isDefinition env name then out := out.push name
+    for name in data.constNames do
+      if ← isDefinition env name then out := out.push name
   return out ++ mainResults.toArray
 
 /-- The declarations the document shows, by name, through any of `roles`. -/

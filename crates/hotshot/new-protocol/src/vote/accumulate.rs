@@ -1,6 +1,6 @@
 use std::{any::type_name, mem};
 
-use committable::Committable;
+use committable::{Commitment, Committable};
 use hotshot_types::{
     epoch_membership::EpochMembership,
     message::UpgradeLock,
@@ -166,16 +166,8 @@ where
 
     /// Check the vote's signature.
     fn is_valid_vote(&self, vote: &V) -> bool {
-        let commit = match VersionedVoteData::new(
-            vote.date().clone(),
-            vote.view_number(),
-            &self.upgrade_lock,
-        ) {
-            Ok(data) => data.commit(),
-            Err(err) => {
-                warn!(%err, "failed to generate versioned vote data");
-                return false;
-            },
+        let Some(commit) = vote_commitment(vote, &self.upgrade_lock) else {
+            return false;
         };
         let valid = vote
             .signing_key()
@@ -189,6 +181,21 @@ where
             );
         }
         valid
+    }
+}
+
+/// The commitment `vote` signs under `upgrade_lock`, or `None` with a warning when it cannot be
+/// built.
+pub(crate) fn vote_commitment<T: NodeType, V: Vote<T>>(
+    vote: &V,
+    upgrade_lock: &UpgradeLock<T>,
+) -> Option<Commitment<VersionedVoteData<T, V::Commitment>>> {
+    match VersionedVoteData::new(vote.date().clone(), vote.view_number(), upgrade_lock) {
+        Ok(data) => Some(data.commit()),
+        Err(err) => {
+            warn!(%err, "failed to generate versioned vote data");
+            None
+        },
     }
 }
 
