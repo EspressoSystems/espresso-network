@@ -21,13 +21,15 @@ pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignErr
 /// Why this node cannot sign with both its keys in an epoch.
 #[derive(Debug, thiserror::Error)]
 pub enum DualSignError<T: NodeType> {
-    #[error("the private key holds no SLH-DSA secret")]
+    #[error("the private key does not hold both an SLH-DSA and an Ed448 secret")]
     NoSlhDsaSecret,
     #[error("the stake table of epoch {0} is not in memory")]
     NoStakeTable(EpochNumber),
-    #[error("no SLH-DSA key is registered for this node in epoch {0}")]
+    #[error("no SLH-DSA and Ed448 key pair is registered for this node in epoch {0}")]
     NotRegistered(EpochNumber),
-    #[error("this node's SLH-DSA key differs from the one registered for it in epoch {0}")]
+    #[error(
+        "this node's SLH-DSA and Ed448 keys differ from the pair registered for it in epoch {0}"
+    )]
     KeyMismatch(EpochNumber),
     #[error(transparent)]
     Key(SignError<T>),
@@ -43,7 +45,7 @@ pub struct Signer<T: NodeType> {
     private_key: <T::SignatureKey as SignatureKey>::PrivateKey,
     /// The BLS public key of `private_key`, which every private key gives.
     bls_key: T::SignatureKey,
-    /// The SLH-DSA public key of `private_key`, if it holds an SLH-DSA secret.
+    /// The post-quantum public key of `private_key`, if it holds an SLH-DSA and an Ed448 secret.
     slh_dsa_key: Option<T::SignatureKey>,
     /// Where the stake table of a message's epoch is found.
     memberships: EpochMembershipCoordinator<T>,
@@ -127,9 +129,10 @@ impl<T: NodeType> Signer<T> {
     }
 
     /// Checks that this node can sign with both its keys in `epoch`: its
-    /// private key holds an SLH-DSA secret, and the public key of that secret is
-    /// the key registered for the node's BLS key in the epoch's stake table. It
-    /// reads memory only.
+    /// private key holds an SLH-DSA and an Ed448 secret, and their public keys are
+    /// the pair registered for the node's BLS key in the epoch's stake table. The
+    /// vote signs with the SLH-DSA secret alone, but a node without the registered
+    /// Ed448 secret could not sign after the switch. It reads memory only.
     ///
     /// # Errors
     /// Names the check that failed.

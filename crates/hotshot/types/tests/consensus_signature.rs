@@ -1,8 +1,9 @@
-//! The consensus signature, certificate and private key types hold BLS or SLH-DSA.
+//! The consensus signature, certificate and private key types hold BLS, or SLH-DSA and Ed448
+//! together.
 //!
 //! A BLS value must encode to exactly the bytes the bare BLS type encodes to, so binaries with and
-//! without these types read each other's BLS messages. An SLH-DSA value encodes under its own
-//! tags, which a binary from before it rejects.
+//! without these types read each other's BLS messages. An SLH-DSA value, the hybrid of SLH-DSA and
+//! Ed448, encodes under the hybrid tags, which a binary from before it rejects.
 
 use std::{collections::BTreeMap, fmt::Debug, path::Path};
 
@@ -13,8 +14,9 @@ use hotshot_types::{
     consensus_signature::{
         ConsensusDecodeError, ConsensusPrivKey, ConsensusQc, ConsensusSignature,
     },
+    hybrid::{HybridPrivKey, HybridPubKey, HybridQc, HybridQcParams, HybridSignature},
     signature_key::{BLSPrivKey, BLSPubKey, BLSSignature},
-    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::SlhDsaPrivKey,
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
     utils::bincode_opts,
@@ -175,7 +177,7 @@ fn slh_dsa_signature_tagged_base64_is_the_bare_signatures() {
     let value = ConsensusSignature::SlhDsa(signature.clone());
 
     let tagged = TaggedBase64::from(&value);
-    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_SIG");
+    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_ED448_SIG");
     assert_eq!(tagged, TaggedBase64::from(&signature));
     assert_eq!(TaggedBase64::from(value.clone()), tagged);
     assert_eq!(ConsensusSignature::try_from(&tagged).unwrap(), value);
@@ -232,24 +234,27 @@ fn signature_with_an_unknown_tag_is_rejected() {
     assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
 }
 
-/// The bytes of one valid signature, under the tag of a certificate.
+/// The bytes of one valid signature, under the tag of a hybrid or a bare SLH-DSA certificate.
 #[test]
 fn signature_with_a_certificate_tag_is_rejected() {
     let signature = slh_dsa_signature();
-    let tagged = TaggedBase64::new("SLH_DSA_SHA2_128F_QC", signature.as_bytes()).unwrap();
 
-    let result = ConsensusSignature::try_from(&tagged);
-    assert!(
-        matches!(&result, Err(ConsensusDecodeError::UnknownTag(tag)) if tag == "SLH_DSA_SHA2_128F_QC"),
-        "{result:?}"
-    );
-    assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
+    for certificate_tag in ["SLH_DSA_SHA2_128F_ED448_QC", "SLH_DSA_SHA2_128F_QC"] {
+        let tagged = TaggedBase64::new(certificate_tag, &signature.to_bytes()).unwrap();
+
+        let result = ConsensusSignature::try_from(&tagged);
+        assert!(
+            matches!(&result, Err(ConsensusDecodeError::UnknownTag(tag)) if tag == certificate_tag),
+            "{certificate_tag}: {result:?}"
+        );
+        assert_does_not_decode_as::<ConsensusSignature, _>(&tagged);
+    }
 }
 
 /// A known tag over bytes that are not a value of its scheme.
 #[test]
 fn signature_with_a_known_tag_and_bad_bytes_is_rejected() {
-    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_SIG"] {
+    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_ED448_SIG"] {
         let tagged = TaggedBase64::new(tag, &[7; 3]).unwrap();
 
         let result = ConsensusSignature::try_from(&tagged);
@@ -280,13 +285,13 @@ fn certificate_with_a_signature_tag_is_rejected() {
         BitVec::from_bitslice(bits![0, 1, 0, 0]),
     );
 
-    assert_certificate_rejected(&pair, "unknown tag SLH_DSA_SHA2_128F_SIG");
+    assert_certificate_rejected(&pair, "unknown tag SLH_DSA_SHA2_128F_ED448_SIG");
 }
 
 /// A known tag over bytes that are not a certificate of its scheme.
 #[test]
 fn certificate_with_a_known_tag_and_bad_bytes_is_rejected() {
-    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_QC"] {
+    for tag in ["BLS_SIG", "SLH_DSA_SHA2_128F_ED448_QC"] {
         let pair = (
             TaggedBase64::new(tag, &[7; 3]).unwrap(),
             BitVec::from_bitslice(bits![0, 1, 1, 0]),
@@ -434,13 +439,13 @@ fn bls_certificate() -> (BLSSignature, BitVec) {
     (signature, signers)
 }
 
-fn slh_dsa_signature() -> SlhDsaSignature {
-    let key = SlhDsaPrivKey::generate().unwrap();
+fn slh_dsa_signature() -> HybridSignature {
+    let key = HybridPrivKey::generate().unwrap();
     key.sign(MESSAGE).unwrap()
 }
 
-/// An SLH-DSA certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
-fn slh_dsa_certificate() -> SlhDsaQc {
+/// A hybrid certificate of `MESSAGE` by the `SIGNERS` of a stake table with `STAKES`.
+fn slh_dsa_certificate() -> HybridQc {
     let members = slh_dsa_members();
     let entries: Vec<_> = members
         .iter()
@@ -454,11 +459,11 @@ fn slh_dsa_certificate() -> SlhDsaQc {
         .iter()
         .map(|&index| (index, members[index].1.sign(MESSAGE).unwrap()))
         .collect();
-    let params = CertificateParams {
+    let params = HybridQcParams {
         entries: &entries,
         threshold: U256::from(THRESHOLD),
     };
-    SlhDsaQc::assemble(&params, &signatures).unwrap()
+    HybridQc::assemble(&params, &signatures).unwrap()
 }
 
 fn bls_members() -> Vec<(BLSPubKey, BLSPrivKey)> {
@@ -471,11 +476,11 @@ fn bls_members() -> Vec<(BLSPubKey, BLSPrivKey)> {
         .collect()
 }
 
-fn slh_dsa_members() -> Vec<(SlhDsaPubKey, SlhDsaPrivKey)> {
+fn slh_dsa_members() -> Vec<(HybridPubKey, HybridPrivKey)> {
     STAKES
         .iter()
         .map(|_| {
-            let key = SlhDsaPrivKey::generate().unwrap();
+            let key = HybridPrivKey::generate().unwrap();
             (key.public_key(), key)
         })
         .collect()

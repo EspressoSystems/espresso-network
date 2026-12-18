@@ -1,6 +1,7 @@
 //! `Ed448KeyBytes`: the 57 raw bytes of a validator's Ed448 public key, kept without parsing.
 
 use hotshot_contract_adapter::stake_table::Ed448KeyBytes;
+use hotshot_types::ed448::Ed448PubKey;
 
 #[test]
 fn from_array_keeps_the_57_bytes() {
@@ -67,6 +68,23 @@ fn bytes_that_are_not_an_ed448_point_are_kept() {
 
     let decoded: Ed448KeyBytes = bincode::deserialize(&bincode::serialize(&key).unwrap()).unwrap();
     assert_eq!(decoded, key);
+}
+
+/// The public key consensus names a validator by holds the record's 57 bytes as they are.
+#[test]
+fn converts_into_the_ed448_public_key_of_the_same_57_bytes() {
+    let bytes = key_bytes(3);
+    let key = Ed448PubKey::from(Ed448KeyBytes::from(bytes));
+    assert_eq!(key.as_bytes(), bytes.as_slice());
+}
+
+/// Bytes that are no Ed448 point still convert: a record holds what L1 gives it, and a signature
+/// under such a key simply never verifies.
+#[test]
+fn bytes_that_are_not_an_ed448_point_convert_unchanged() {
+    let bytes = [0xff; 57];
+    let key = Ed448PubKey::from(Ed448KeyBytes::from(bytes));
+    assert_eq!(key.as_bytes(), bytes.as_slice());
 }
 
 /// 57 distinct bytes, with values above 0x9f so that their hex form has the digits `a` to `f`.

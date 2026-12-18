@@ -3012,7 +3012,8 @@ mod test {
         );
     }
 
-    /// From `SLH_DSA_VERSION` on, the quorum names each member by its SLH-DSA key.
+    /// From `SLH_DSA_VERSION` on, the quorum names each member by the pair of its SLH-DSA and
+    /// Ed448 keys.
     #[test]
     fn test_quorum_at_slh_dsa_version_names_members_by_slh_dsa_key() {
         use versions::SLH_DSA_VERSION;
@@ -3035,7 +3036,7 @@ mod test {
     }
 
     /// Below `SLH_DSA_VERSION`, the quorum names each member by its BLS key, also when the
-    /// validator has an SLH-DSA key.
+    /// validator has an SLH-DSA and an Ed448 key.
     #[test]
     fn test_quorum_below_slh_dsa_version_names_members_by_bls_key() {
         use versions::MAX_SUPPORTED_VERSION;
@@ -3062,7 +3063,8 @@ mod test {
     }
 
     /// A validator registered without a BLS key is left out of a quorum named by BLS keys, and
-    /// is in the quorum from `SLH_DSA_VERSION` on, named by its SLH-DSA key.
+    /// is in the quorum from `SLH_DSA_VERSION` on, named by the pair of its SLH-DSA and Ed448
+    /// keys.
     #[test]
     fn test_quorum_at_slh_dsa_version_includes_validator_without_bls_key() {
         use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION};
@@ -3106,9 +3108,10 @@ mod test {
     }
 
     /// An authenticated validator with stake, a delegator, an x25519 key, a valid p2p address,
-    /// a BLS key and an SLH-DSA key: eligible at every version. Its address orders it by `seed`.
+    /// a BLS key, an SLH-DSA key and an Ed448 key: eligible at every version. Its address orders
+    /// it by `seed`.
     fn validator_with_slh_dsa_key(seed: u8) -> RegisteredValidator<BLSPubKey> {
-        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 
         let stake = U256::from(1000 * u64::from(seed));
         RegisteredValidator {
@@ -3131,17 +3134,20 @@ mod test {
                 9000,
             )),
             slh_dsa_key: Some(SlhDsaKeyBytes::from([seed.wrapping_add(50); 32])),
-            ed448_key: None,
+            ed448_key: Some(Ed448KeyBytes::from([seed.wrapping_add(60); 57])),
         }
     }
 
-    /// The SLH-DSA key of `validator` as a consensus key.
+    /// The pair of the SLH-DSA and Ed448 keys of `validator` as a consensus key.
     fn slh_dsa_pub_key(validator: &RegisteredValidator<BLSPubKey>) -> PubKey {
-        let bytes = validator.slh_dsa_key.expect("validator has an SLH-DSA key");
-        PubKey::SlhDsa(
-            hotshot_types::slh_dsa::SlhDsaPubKey::try_from(bytes.as_slice())
+        let slh_dsa = validator.slh_dsa_key.expect("validator has an SLH-DSA key");
+        let ed448 = validator.ed448_key.expect("validator has an Ed448 key");
+        PubKey::SlhDsa(hotshot_types::hybrid::HybridPubKey::new(
+            hotshot_types::slh_dsa::SlhDsaPubKey::try_from(slh_dsa.as_slice())
                 .expect("32 bytes are an SLH-DSA key"),
-        )
+            hotshot_types::ed448::Ed448PubKey::try_from(ed448.as_slice())
+                .expect("57 bytes are an Ed448 key"),
+        ))
     }
 
     /// A stake table state with `validators` registered in the given order.

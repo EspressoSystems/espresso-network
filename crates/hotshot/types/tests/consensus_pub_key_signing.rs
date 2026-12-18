@@ -1,5 +1,6 @@
 //! `ConsensusPubKey` as a `SignatureKey`. Its BLS form signs, verifies and assembles exactly as a
-//! bare `BLSPubKey` does. Its SLH-DSA form does the same with SLH-DSA signatures and certificates.
+//! bare `BLSPubKey` does. Its SLH-DSA form, the pair of an SLH-DSA and an Ed448 key, does the same
+//! with hybrid signatures and certificates.
 //! A key verifies only signatures and certificates of its own form, and a stake table of both
 //! forms neither assembles nor checks a certificate.
 
@@ -10,9 +11,11 @@ use bitvec::vec::BitVec;
 use hotshot_types::{
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
+    ed448::Ed448PrivKey,
+    hybrid::{HybridPubKey, HybridQc, HybridQcParams, HybridSignature},
     qc::QcParams,
     signature_key::BLSPubKey,
-    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::SlhDsaPrivKey,
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
 };
@@ -166,14 +169,14 @@ fn bls_form_rejects_another_keys_bls_signature() {
     assert!(!bls_form(&own).validate(&signature, MESSAGE));
 }
 
-/// Also the SLH-DSA signature by the secret beside the key's own BLS secret.
+/// Also the hybrid signature by the secrets beside the key's own BLS secret.
 #[test]
 fn bls_form_rejects_every_slh_dsa_signature() {
     let own = validator(0);
     let other = validator(1);
 
     let signatures = [&own, &other].map(|signer| {
-        let signature = signer.slh_dsa().unwrap().sign(MESSAGE).unwrap();
+        let signature = signer.hybrid().unwrap().sign(MESSAGE).unwrap();
         slh_dsa_key(signer).verify(MESSAGE, &signature).unwrap();
         ConsensusSignature::SlhDsa(signature)
     });
@@ -194,7 +197,7 @@ fn slh_dsa_form_accepts_its_own_slh_dsa_signature() {
 #[test]
 fn slh_dsa_form_rejects_a_signature_of_other_data() {
     let own = validator(0);
-    let signature = own.slh_dsa().unwrap().sign(OTHER_MESSAGE).unwrap();
+    let signature = own.hybrid().unwrap().sign(OTHER_MESSAGE).unwrap();
     slh_dsa_key(&own).verify(OTHER_MESSAGE, &signature).unwrap();
 
     let signature = ConsensusSignature::SlhDsa(signature);
@@ -205,14 +208,14 @@ fn slh_dsa_form_rejects_a_signature_of_other_data() {
 fn slh_dsa_form_rejects_another_keys_signature() {
     let own = validator(0);
     let other = validator(1);
-    let signature = other.slh_dsa().unwrap().sign(MESSAGE).unwrap();
+    let signature = other.hybrid().unwrap().sign(MESSAGE).unwrap();
     slh_dsa_key(&other).verify(MESSAGE, &signature).unwrap();
 
     let signature = ConsensusSignature::SlhDsa(signature);
     assert!(!slh_dsa_form(&own).validate(&signature, MESSAGE));
 }
 
-/// Also the BLS signature by the secret beside the key's own SLH-DSA secret.
+/// Also the BLS signature by the secret beside the key's own SLH-DSA and Ed448 secrets.
 #[test]
 fn slh_dsa_form_rejects_every_bls_signature() {
     let own = validator(0);
@@ -350,8 +353,8 @@ fn slh_dsa_table_assembles_the_bare_certificate_and_checks_it() {
     let params = params(&entries, THRESHOLD);
     let bare_signatures = bare_slh_dsa_signatures(&validators, &SIGNERS);
     let bare_entries = bare_slh_dsa_table(&validators);
-    let expected = SlhDsaQc::assemble(
-        &CertificateParams {
+    let expected = HybridQc::assemble(
+        &HybridQcParams {
             entries: &bare_entries,
             threshold: U256::from(THRESHOLD),
         },
@@ -618,16 +621,16 @@ fn bare_bls_certificate(validators: &[ConsensusPrivKey]) -> ConsensusQc {
     BLSPubKey::assemble(&params, &bls_signatures(validators, &SIGNERS)).unwrap()
 }
 
-/// An SLH-DSA certificate of `MESSAGE` by the `SIGNERS`, assembled and checked by the bare
+/// A hybrid certificate of `MESSAGE` by the `SIGNERS`, assembled and checked by the bare
 /// certificate type.
 fn bare_slh_dsa_certificate(validators: &[ConsensusPrivKey]) -> ConsensusQc {
     let entries = bare_slh_dsa_table(validators);
-    let params = CertificateParams {
+    let params = HybridQcParams {
         entries: &entries,
         threshold: U256::from(THRESHOLD),
     };
     let certificate =
-        SlhDsaQc::assemble(&params, &bare_slh_dsa_signatures(validators, &SIGNERS)).unwrap();
+        HybridQc::assemble(&params, &bare_slh_dsa_signatures(validators, &SIGNERS)).unwrap();
     certificate.check(&params, MESSAGE).unwrap();
     ConsensusQc::SlhDsa(certificate)
 }
@@ -666,7 +669,7 @@ fn bare_bls_table(validators: &[ConsensusPrivKey]) -> Vec<StakeTableEntry<BLSPub
     table(validators, bls_key)
 }
 
-fn bare_slh_dsa_table(validators: &[ConsensusPrivKey]) -> Vec<StakeTableEntry<SlhDsaPubKey>> {
+fn bare_slh_dsa_table(validators: &[ConsensusPrivKey]) -> Vec<StakeTableEntry<HybridPubKey>> {
     table(validators, slh_dsa_key)
 }
 
@@ -684,18 +687,18 @@ fn bls_signatures(
 fn bare_slh_dsa_signatures(
     validators: &[ConsensusPrivKey],
     signers: &[usize],
-) -> BTreeMap<usize, SlhDsaSignature> {
+) -> BTreeMap<usize, HybridSignature> {
     signers
         .iter()
         .map(|&index| {
-            let signature = validators[index].slh_dsa().unwrap().sign(MESSAGE).unwrap();
+            let signature = validators[index].hybrid().unwrap().sign(MESSAGE).unwrap();
             (index, signature)
         })
         .collect()
 }
 
 fn consensus_signatures(
-    signatures: BTreeMap<usize, SlhDsaSignature>,
+    signatures: BTreeMap<usize, HybridSignature>,
 ) -> BTreeMap<usize, ConsensusSignature> {
     signatures
         .into_iter()
@@ -708,7 +711,7 @@ fn bls_signature(validator: &ConsensusPrivKey, message: &[u8]) -> ConsensusSigna
 }
 
 fn slh_dsa_signature(validator: &ConsensusPrivKey, message: &[u8]) -> ConsensusSignature {
-    ConsensusSignature::SlhDsa(validator.slh_dsa().unwrap().sign(message).unwrap())
+    ConsensusSignature::SlhDsa(validator.hybrid().unwrap().sign(message).unwrap())
 }
 
 fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
@@ -723,8 +726,12 @@ fn bls_key(validator: &ConsensusPrivKey) -> BLSPubKey {
     BLSPubKey::from(validator.bls())
 }
 
-fn slh_dsa_key(validator: &ConsensusPrivKey) -> SlhDsaPubKey {
-    validator.slh_dsa().unwrap().public_key()
+/// The pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.
+fn slh_dsa_key(validator: &ConsensusPrivKey) -> HybridPubKey {
+    HybridPubKey::new(
+        validator.slh_dsa().unwrap().public_key(),
+        validator.ed448().unwrap().public_key(),
+    )
 }
 
 /// The validators of the stake tables, one for each of `STAKES`.
@@ -732,9 +739,11 @@ fn validators() -> Vec<ConsensusPrivKey> {
     (0..STAKES.len()).map(validator).collect()
 }
 
-/// A private key with the BLS secret of `generated_from_seed_indexed` and a seeded SLH-DSA secret.
+/// A private key with the BLS secret of `generated_from_seed_indexed`, a seeded SLH-DSA secret and
+/// a seeded Ed448 secret.
 fn validator(index: usize) -> ConsensusPrivKey {
     let (_, bls_only) = BLSPubKey::generated_from_seed_indexed([0; 32], index as u64);
     let slh_dsa = SlhDsaPrivKey::from_seed(&[index as u8 + 1; 48]).unwrap();
-    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa))
+    let ed448 = Ed448PrivKey::try_from(&[index as u8 + 1; Ed448PrivKey::LEN][..]).unwrap();
+    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448))
 }

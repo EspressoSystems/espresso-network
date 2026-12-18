@@ -24,10 +24,10 @@ use hotshot_types::{
     PeerConfig,
     addr::{InvalidNetAddr, NetAddr},
     data::EpochNumber,
+    hybrid::HybridPubKey,
     light_client::StateVerKey,
     network::PeerConfigKeys,
     signature_key::BLSPubKey,
-    slh_dsa::SlhDsaPubKey,
     traits::signature_key::{SchemeId, SignatureKey},
     x25519,
 };
@@ -98,7 +98,8 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
     pub p2p_addr: Option<NetAddr>,
     /// SLH-DSA key, which signs consensus messages from `SLH_DSA_VERSION` on.
     pub slh_dsa_key: Option<SlhDsaKeyBytes>,
-    /// Ed448 key, to sign consensus messages beside the SLH-DSA key. Nothing sets or reads it yet.
+    /// Ed448 key, which signs consensus messages beside the SLH-DSA key from `SLH_DSA_VERSION`
+    /// on. No L1 event sets it yet.
     pub ed448_key: Option<Ed448KeyBytes>,
 }
 
@@ -245,8 +246,9 @@ mod registered_validator_rlp {
 }
 
 /// Validator eligible for consensus participation.
-/// Guaranteed to have a Schnorr key and at least one consensus key (BLS or SLH-DSA), with
-/// valid registration signatures.
+/// Guaranteed to have a Schnorr key and a BLS or an SLH-DSA key, with valid registration
+/// signatures. The post-quantum consensus key also needs the Ed448 key, which
+/// [`AuthenticatedValidator::ensure_eligible`] checks.
 /// This is a newtype wrapper around RegisteredValidator that guarantees authenticated=true.
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedValidator<KEY: SignatureKey>(RegisteredValidator<KEY>);
@@ -306,9 +308,10 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
     /// Operators are warned at startup on the version immediately preceding
     /// NEW_PROTOCOL if their on-chain entry is missing network info.
     ///
-    /// # The SLH-DSA key
+    /// # The SLH-DSA and Ed448 keys
     ///
-    /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key. The same
+    /// From [`SLH_DSA_VERSION`] on, a validator also needs an SLH-DSA key and an Ed448 key,
+    /// which name it together in a post-quantum stake table. The same
     /// two-epoch window applies: the sets for the first two epochs at that version were
     /// selected before it, so they may hold validators without one. Those epochs still sign
     /// with BLS: an epoch's signature scheme follows the keys of its stake table
@@ -338,8 +341,13 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
                 addr: addr.clone(),
                 source,
             })?;
-        if protocol_version >= SLH_DSA_VERSION && self.slh_dsa_key.is_none() {
-            return Err(IneligibleValidator::MissingSlhDsaKey);
+        if protocol_version >= SLH_DSA_VERSION {
+            if self.slh_dsa_key.is_none() {
+                return Err(IneligibleValidator::MissingSlhDsaKey);
+            }
+            if self.ed448_key.is_none() {
+                return Err(IneligibleValidator::MissingEd448Key);
+            }
         }
         Ok(())
     }
@@ -354,16 +362,14 @@ impl<KEY: SignatureKey> AuthenticatedValidator<KEY> {
 
 impl AuthenticatedValidator<BLSPubKey> {
     /// The key that names this validator in a stake table of `scheme`, or `None` if it has no
-    /// key of that scheme.
+    /// key of that scheme. The post-quantum form needs both its SLH-DSA and its Ed448 key.
     pub fn consensus_key(&self, scheme: SchemeId) -> Option<PubKey> {
         match scheme {
             SchemeId::Bls => self.stake_table_key.map(PubKey::Bls),
-            SchemeId::SlhDsa => {
-                let key = self.slh_dsa_key?;
-                SlhDsaPubKey::try_from(key.as_slice())
-                    .ok()
-                    .map(PubKey::SlhDsa)
-            },
+            SchemeId::SlhDsa => Some(PubKey::SlhDsa(HybridPubKey::new(
+                self.slh_dsa_key?.into(),
+                self.ed448_key?.into(),
+            ))),
         }
     }
 }
@@ -399,6 +405,8 @@ pub enum IneligibleValidator {
     MissingP2pAddr,
     #[error("missing SLH-DSA key")]
     MissingSlhDsaKey,
+    #[error("missing Ed448 key")]
+    MissingEd448Key,
     #[error("missing BLS key")]
     MissingBlsKey,
     #[error("invalid p2p address {addr:?}: {source}")]

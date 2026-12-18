@@ -2307,6 +2307,9 @@ mod tests {
         validator.slh_dsa_key = Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
             [0x5a; 32],
         ));
+        validator.ed448_key = Some(hotshot_contract_adapter::stake_table::Ed448KeyBytes::from(
+            [0x5b; 57],
+        ));
         let validator =
             AuthenticatedValidator::try_from(validator).expect("an authenticated validator");
         let table: AuthenticatedValidatorMap =
@@ -5178,10 +5181,10 @@ mod tests {
     /// A node holds a key of each scheme, and each epoch names its members by the keys of one
     /// scheme: `latest_account_for` takes the newest epoch that names the node by either key.
     mod latest_account_for {
-        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
         use hotshot_types::{
-            light_client::StateVerKey, slh_dsa::SlhDsaPubKey,
-            traits::signature_key::StateSignatureKey,
+            ed448::Ed448PubKey, hybrid::HybridPubKey, light_client::StateVerKey,
+            slh_dsa::SlhDsaPubKey, traits::signature_key::StateSignatureKey,
         };
 
         use super::*;
@@ -5303,8 +5306,8 @@ mod tests {
             (epoch, (table, None), None, scheme)
         }
 
-        /// A validator under the account of `account`, with the BLS key and the SLH-DSA key of
-        /// `key_seed`.
+        /// A validator under the account of `account`, with the BLS key, the SLH-DSA key and the
+        /// Ed448 key of `key_seed`.
         fn validator(account: u8, key_seed: u8) -> AuthenticatedValidator<BLSPubKey> {
             RegisteredValidator {
                 account: Address::repeat_byte(account),
@@ -5317,7 +5320,7 @@ mod tests {
                 x25519_key: None,
                 p2p_addr: None,
                 slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
-                ed448_key: None,
+                ed448_key: Some(Ed448KeyBytes::from(ed448_bytes(key_seed))),
             }
             .try_into()
             .expect("an authenticated validator with keys")
@@ -5327,13 +5330,23 @@ mod tests {
             PubKey::Bls(BLSPubKey::generated_from_seed_indexed([key_seed; 32], 0).0)
         }
 
+        /// The pair of the SLH-DSA key and the Ed448 key of `key_seed`.
         fn slh_dsa_key(key_seed: u8) -> PubKey {
-            PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap())
+            PubKey::SlhDsa(HybridPubKey::new(
+                SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap(),
+                Ed448PubKey::try_from(ed448_bytes(key_seed).as_slice()).unwrap(),
+            ))
         }
 
         fn slh_dsa_bytes(key_seed: u8) -> [u8; 32] {
             let mut bytes = [key_seed; 32];
             bytes[31] = 0x5a;
+            bytes
+        }
+
+        fn ed448_bytes(key_seed: u8) -> [u8; 57] {
+            let mut bytes = [key_seed; 57];
+            bytes[56] = 0x5a;
             bytes
         }
     }

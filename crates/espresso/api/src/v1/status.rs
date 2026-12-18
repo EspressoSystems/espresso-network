@@ -19,8 +19,8 @@ pub struct NodePublicKeys {
     pub x25519_key: Option<x25519::PublicKey>,
     /// Cliquenet address peers dial: the configured advertise address, `None` when there is none.
     pub p2p_addr: Option<NetAddr>,
-    /// The node's SLH-DSA key, which names it in epochs that sign with SLH-DSA. `None` when the
-    /// node has loaded no SLH-DSA secret.
+    /// The node's SLH-DSA key: the SLH-DSA half of the key that names it in post-quantum epochs,
+    /// beside its Ed448 key. `None` when the node has loaded no SLH-DSA secret.
     pub slh_dsa_key: Option<SlhDsaPubKey>,
 }
 

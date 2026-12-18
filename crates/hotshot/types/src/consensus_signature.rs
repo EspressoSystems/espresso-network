@@ -1,9 +1,9 @@
 //! The signature, certificate and private key types of consensus.
 //!
-//! Each holds a BLS value or an SLH-DSA value. A BLS value encodes to exactly the bytes the bare
-//! BLS type encodes to, in bincode and in JSON, so binaries with and without these types read
-//! each other's BLS messages. An SLH-DSA value encodes under its own tags, which an older binary
-//! rejects.
+//! Each holds a BLS value or a post-quantum value: an SLH-DSA and an Ed448 value together (see
+//! [`crate::hybrid`]). A BLS value encodes to exactly the bytes the bare BLS type encodes to, in
+//! bincode and in JSON, so binaries with and without these types read each other's BLS messages.
+//! A post-quantum value encodes under the hybrid tags, which an older binary rejects.
 
 use std::fmt::Display;
 
@@ -14,8 +14,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 
 use crate::{
+    ed448::Ed448PrivKey,
+    hybrid::{HybridPrivKey, HybridQc, HybridSignature},
     signature_key::{BLSPrivKey, BLSSignature},
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
+    tagged_bytes::tagged,
     traits::signature_key::PrivateSignatureKey,
     utils::bincode_opts,
 };
@@ -24,7 +27,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConsensusSignature {
     Bls(BLSSignature),
-    SlhDsa(SlhDsaSignature),
+    /// The post-quantum form: an SLH-DSA and an Ed448 signature of one message.
+    SlhDsa(HybridSignature),
     /// A BLS and an SLH-DSA signature over the same data, as a vote for an upgrade to the signing
     /// version carries them.
     Dual(BLSSignature, SlhDsaSignature),
@@ -42,22 +46,24 @@ pub const PLACEHOLDER_SIGNATURE_TAG: &str = "PLACEHOLDER_SIG";
 pub enum ConsensusQc {
     /// A BLS aggregate and its signer bits.
     Bls(BLSSignature, BitVec),
-    /// The SLH-DSA signatures and their signer bits.
-    SlhDsa(SlhDsaQc),
+    /// The hybrid signatures and their signer bits.
+    SlhDsa(HybridQc),
     /// The BLS aggregate of a BLS stake table's signers, and one SLH-DSA signature for each of
     /// them, under the one bit vector the SLH-DSA certificate holds.
     Dual(BLSSignature, SlhDsaQc),
 }
 
-/// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret once the node has
-/// one.
+/// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret and an Ed448 secret
+/// once the node has them. It signs the post-quantum form only with both.
 ///
 /// It encodes as its BLS secret alone, in the bytes and under the tag of a bare BLS secret, so
-/// key files and key strings keep their form. The SLH-DSA secret is loaded on its own.
+/// key files and key strings keep their form. The SLH-DSA and Ed448 secrets are loaded on their
+/// own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConsensusPrivKey {
     bls: BLSPrivKey,
     slh_dsa: Option<SlhDsaPrivKey>,
+    ed448: Option<Ed448PrivKey>,
 }
 
 /// Why a tagged value is not a consensus signature or certificate.
@@ -76,7 +82,8 @@ impl ConsensusQc {
     pub fn signer_bits(&self) -> &BitSlice {
         match self {
             Self::Bls(_, signers) => signers,
-            Self::SlhDsa(certificate) | Self::Dual(_, certificate) => certificate.signers(),
+            Self::SlhDsa(certificate) => certificate.signers(),
+            Self::Dual(_, certificate) => certificate.signers(),
         }
     }
 
@@ -102,8 +109,8 @@ impl ConsensusQc {
         if tag == BLSSignature::tag() {
             let signature = BLSSignature::try_from(&tagged).map_err(|err| malformed(tag, err))?;
             Ok(Self::Bls(signature, signers))
-        } else if tag == SlhDsaQc::TAG {
-            SlhDsaQc::try_from((tagged, signers))
+        } else if tag == HybridQc::TAG {
+            HybridQc::try_from((tagged, signers))
                 .map(Self::SlhDsa)
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_CERTIFICATE_TAG {
@@ -116,7 +123,16 @@ impl ConsensusQc {
 
 impl ConsensusPrivKey {
     pub fn new(bls: BLSPrivKey, slh_dsa: Option<SlhDsaPrivKey>) -> Self {
-        Self { bls, slh_dsa }
+        Self {
+            bls,
+            slh_dsa,
+            ed448: None,
+        }
+    }
+
+    /// The key with `ed448` as its Ed448 secret, replacing any it held.
+    pub fn with_ed448(self, ed448: Option<Ed448PrivKey>) -> Self {
+        Self { ed448, ..self }
     }
 
     pub fn bls(&self) -> &BLSPrivKey {
@@ -125,6 +141,20 @@ impl ConsensusPrivKey {
 
     pub fn slh_dsa(&self) -> Option<&SlhDsaPrivKey> {
         self.slh_dsa.as_ref()
+    }
+
+    pub fn ed448(&self) -> Option<&Ed448PrivKey> {
+        self.ed448.as_ref()
+    }
+
+    /// The SLH-DSA and Ed448 secrets as one hybrid key, or `None` unless both are loaded.
+    ///
+    /// It copies both secrets; each copy zeroes itself when it is dropped.
+    pub fn hybrid(&self) -> Option<HybridPrivKey> {
+        Some(HybridPrivKey::new(
+            self.slh_dsa.clone()?,
+            self.ed448.clone()?,
+        ))
     }
 }
 
@@ -204,8 +234,8 @@ impl TryFrom<&TaggedBase64> for ConsensusSignature {
             BLSSignature::try_from(tagged)
                 .map(Self::Bls)
                 .map_err(|err| malformed(tag, err))
-        } else if tag == SlhDsaSignature::TAG {
-            SlhDsaSignature::try_from(tagged)
+        } else if tag == HybridSignature::TAG {
+            HybridSignature::try_from(tagged)
                 .map(Self::SlhDsa)
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_SIGNATURE_TAG {
@@ -234,7 +264,7 @@ impl<'de> Deserialize<'de> for ConsensusSignature {
 }
 
 /// A BLS certificate serializes as the pair of its signature's [`TaggedBase64`] and its signer
-/// bits, and an SLH-DSA certificate as a pair of the same shape.
+/// bits, and a hybrid certificate as a pair of the same shape.
 impl Serialize for ConsensusQc {
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         match self {
@@ -340,10 +370,6 @@ fn placeholder(bytes: &[u8]) -> Result<ConsensusSignature, String> {
             bytes.len()
         ))
     }
-}
-
-fn tagged(tag: &str, bytes: &[u8]) -> TaggedBase64 {
-    TaggedBase64::new(tag, bytes).expect("the tags of this module are valid base64 tags")
 }
 
 pub(crate) fn malformed(tag: String, error: impl Display) -> ConsensusDecodeError {

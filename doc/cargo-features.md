@@ -8,7 +8,7 @@ features they need explicitly in their manifests.
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | espresso-types              | `node`        | L1 client, persistence traits, Fetcher L1 methods, block proposal, full alloy                                                           |
 | hotshot-metrics             | `prometheus`  | the Prometheus backend (`PrometheusMetrics`); the `Metrics` traits and `NoMetrics` stay                                                 |
-| hotshot-types               | `openssl`     | SLH-DSA key generation and signing, and verification through OpenSSL; without it `fips205` verifies; the types in `slh_dsa` stay        |
+| hotshot-types               | `openssl`     | SLH-DSA and Ed448 key generation, signing and verification through OpenSSL; without it `fips205` verifies SLH-DSA; the types stay       |
 | hotshot-query-service-types | `sqlx`, `web` | sql storage types; events-service error conversion and `http_client::ClientError` impl (error types stay unconditional via disco-types) |
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
@@ -65,6 +65,19 @@ signs or verifies SLH-DSA asserts it at compile time:
 ```rust
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 ```
+
+## Footguns: Ed448 without `openssl`
+
+The same feature gates Ed448 in `hotshot_types::ed448`. Without it, keys and signatures still parse, compare and
+serialize, but `Ed448PubKey::verify` and `Ed448PrivKey::sign` return `Error::Unsupported`, and so does parsing a secret
+key, which derives its public key. Key generation is compiled out. A zkVM build cannot check Ed448 signatures yet.
+
+Hybrid keys and signatures in `hotshot_types::hybrid` pair an SLH-DSA value with an Ed448 value, and a hybrid signature
+or certificate holds only if both halves verify. Without the feature, `HybridPubKey::verify` and `HybridQc::check`
+therefore fail on the Ed448 half (`Error::Ed448` and `HybridQcError::Ed448Signature`, both from `Unsupported`), and
+`HybridPrivKey::sign` fails. The post-quantum form of the consensus types (`ConsensusPubKey::SlhDsa` and the matching
+signature and certificate) holds these hybrid values, so without the feature no signature or certificate of a
+post-quantum epoch verifies.
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses

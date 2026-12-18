@@ -6542,7 +6542,9 @@ mod fetch_v4_tests {
     }
 
     /// The path of a validator registered before StakeTableV4: the key is on its record and in
-    /// the stake table hash, and the validator is eligible from `SLH_DSA_VERSION` on.
+    /// the stake table hash. From `SLH_DSA_VERSION` a validator also needs an Ed448 key, which no
+    /// L1 event sets yet, so it is not eligible there until StakeTableV4 events carry the Ed448
+    /// key.
     #[test]
     fn test_fetched_slh_dsa_key_update_sets_the_key_of_a_v3_validator() {
         let validator = TestValidator::random();
@@ -6573,11 +6575,13 @@ mod fetch_v4_tests {
         );
 
         assert!(validator_set(before, SLH_DSA_VERSION).is_err());
-        let set_at_slh_dsa = validator_set(after, SLH_DSA_VERSION).unwrap();
+        let err = validator_set(after, SLH_DSA_VERSION).unwrap_err();
         assert!(
-            set_at_slh_dsa
-                .active_validators()
-                .contains_key(&validator.account)
+            matches!(
+                err.downcast_ref::<StakeTableError>(),
+                Some(StakeTableError::NoValidValidators)
+            ),
+            "{err:#}"
         );
     }
 

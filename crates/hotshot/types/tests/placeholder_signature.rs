@@ -13,6 +13,8 @@ use hotshot_types::{
     consensus_signature::{
         ConsensusDecodeError, ConsensusPrivKey, ConsensusSignature, PLACEHOLDER_SIGNATURE_TAG,
     },
+    ed448::Ed448PrivKey,
+    hybrid::HybridPubKey,
     qc::QcParams,
     signature_key::BLSPubKey,
     slh_dsa::SlhDsaPrivKey,
@@ -129,7 +131,7 @@ fn bls_key_does_not_validate_the_placeholder() {
 }
 
 /// Neither form of a key validates the placeholder, alone or as the dual signature of a BLS key
-/// and its registered SLH-DSA key.
+/// and its registered pair of an SLH-DSA and an Ed448 key.
 #[test]
 fn consensus_key_of_either_form_does_not_validate_the_placeholder() {
     let own = validator(0);
@@ -321,8 +323,12 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
     ConsensusPubKey::Bls(bls_key(validator))
 }
 
+/// The SLH-DSA form: the pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.
 fn slh_dsa_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(validator.slh_dsa().unwrap().public_key())
+    ConsensusPubKey::SlhDsa(HybridPubKey::new(
+        validator.slh_dsa().unwrap().public_key(),
+        validator.ed448().unwrap().public_key(),
+    ))
 }
 
 fn bls_key(validator: &ConsensusPrivKey) -> BLSPubKey {
@@ -334,9 +340,11 @@ fn validators() -> Vec<ConsensusPrivKey> {
     (0..STAKES.len()).map(validator).collect()
 }
 
-/// A private key with the BLS secret of `generated_from_seed_indexed` and a seeded SLH-DSA secret.
+/// A private key with the BLS secret of `generated_from_seed_indexed`, a seeded SLH-DSA secret and
+/// a seeded Ed448 secret.
 fn validator(index: usize) -> ConsensusPrivKey {
     let (_, bls_only) = BLSPubKey::generated_from_seed_indexed([0; 32], index as u64);
     let slh_dsa = SlhDsaPrivKey::from_seed(&[index as u8 + 1; 48]).unwrap();
-    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa))
+    let ed448 = Ed448PrivKey::try_from(&[index as u8 + 1; Ed448PrivKey::LEN][..]).unwrap();
+    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448))
 }
