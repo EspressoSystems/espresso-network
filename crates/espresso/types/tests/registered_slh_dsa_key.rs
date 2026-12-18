@@ -1,7 +1,7 @@
 //! The SLH-DSA and BLS keys registered for a member of an epoch's stake table, as the validator
-//! records the epoch was selected with hold them. A vote for an upgrade to the signing version is
-//! checked against the SLH-DSA key. The network lists a member of an SLH-DSA epoch under the BLS
-//! key too.
+//! records the epoch was selected with hold them. The registered SLH-DSA key is the pair of the
+//! validator's SLH-DSA and Ed448 keys. A vote for an upgrade to the signing version is checked
+//! against its SLH-DSA half. The network lists a member of an SLH-DSA epoch under the BLS key too.
 //!
 //! The committees are built from stored stake tables, which keep their validator records, and
 //! from the configured genesis table, which keeps none.
@@ -21,12 +21,14 @@ use espresso_types::{
         StakeTableEvent,
     },
 };
-use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 use hotshot_types::{
     PeerConfig, ValidatorConfig,
     addr::NetAddr,
     data::EpochNumber,
     drb::DrbResult,
+    ed448::Ed448PubKey,
+    hybrid::HybridPubKey,
     light_client::StateVerKey,
     signature_key::BLSPubKey,
     slh_dsa::SlhDsaPubKey,
@@ -142,8 +144,8 @@ async fn registered_key_in_the_genesis_seeded_epochs_is_none() {
     }
 }
 
-/// From the signing version a member is named by its SLH-DSA key, which is the key its record
-/// holds.
+/// From the signing version a member is named by the pair of its SLH-DSA and Ed448 keys, which
+/// is the pair its record holds.
 #[tokio::test]
 async fn registered_key_of_a_member_of_an_slh_dsa_table_is_its_own_key() {
     let validators = [validator(69, 3000), validator(70, 1000)];
@@ -177,7 +179,7 @@ fn stored_snapshot(
 }
 
 /// An authenticated validator with stake, a delegator, an x25519 key, a valid p2p address, a
-/// BLS key and an SLH-DSA key: eligible at every version.
+/// BLS key, an SLH-DSA key and an Ed448 key: eligible at every version.
 fn validator(seed: u8, stake: u64) -> RegisteredValidator<BLSPubKey> {
     let delegator = Address::repeat_byte(seed.wrapping_add(100));
     RegisteredValidator {
@@ -198,7 +200,7 @@ fn validator(seed: u8, stake: u64) -> RegisteredValidator<BLSPubKey> {
             9000,
         )),
         slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(seed))),
-        ed448_key: None,
+        ed448_key: Some(Ed448KeyBytes::from(ed448_bytes(seed))),
     }
 }
 
@@ -216,14 +218,25 @@ fn slh_dsa_bytes(seed: u8) -> [u8; 32] {
     bytes
 }
 
+/// The bytes of an Ed448 test key, distinct for each seed. Any 57 bytes are an Ed448 public key.
+fn ed448_bytes(seed: u8) -> [u8; 57] {
+    let mut bytes = [seed; 57];
+    bytes[56] = 0x5a;
+    bytes
+}
+
 fn bls_key(v: &RegisteredValidator<BLSPubKey>) -> PubKey {
     PubKey::Bls(v.stake_table_key.expect("a BLS key"))
 }
 
-/// The validator's SLH-DSA key, from its raw bytes.
+/// The pair of the validator's SLH-DSA and Ed448 keys, from their raw bytes.
 fn slh_dsa_key(v: &RegisteredValidator<BLSPubKey>) -> PubKey {
-    let bytes = v.slh_dsa_key.expect("an SLH-DSA key");
-    PubKey::SlhDsa(SlhDsaPubKey::try_from(bytes.as_slice()).unwrap())
+    let slh_dsa = v.slh_dsa_key.expect("an SLH-DSA key");
+    let ed448 = v.ed448_key.expect("an Ed448 key");
+    PubKey::SlhDsa(HybridPubKey::new(
+        SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
+        Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
+    ))
 }
 
 /// The stored table of `validators`, in the given order. Each one is authenticated.
@@ -380,8 +393,9 @@ impl MembershipPersistence for StoredStakes {
     }
 }
 
-/// From the signing version a member is named by its SLH-DSA key, and the BLS key on its record
-/// is how a node behind the switch still names itself. That BLS key carries no stake.
+/// From the signing version a member is named by the pair of its SLH-DSA and Ed448 keys, and the
+/// BLS key on its record is how a node behind the switch still names itself. That BLS key carries
+/// no stake.
 #[tokio::test]
 async fn registered_bls_key_of_a_member_of_an_slh_dsa_table_is_the_bls_key_of_its_record() {
     let validators = [validator(71, 3000), validator(72, 1000)];
@@ -444,8 +458,8 @@ async fn registered_bls_key_of_a_member_of_a_bls_table_is_its_own_key() {
     }
 }
 
-/// A BLS table does not name a member by its SLH-DSA key, so that key has no registered BLS
-/// key. Nor has a key of a validator outside the committee, or a genesis member's key.
+/// A BLS table does not name a member by the pair of its SLH-DSA and Ed448 keys, so that pair has
+/// no registered BLS key. Nor has a key of a validator outside the committee, or a genesis member's key.
 #[tokio::test]
 async fn registered_bls_key_of_a_key_outside_a_bls_table_is_none() {
     let member = validator(79, 3000);
@@ -492,8 +506,8 @@ async fn registered_bls_key_in_the_genesis_seeded_epochs_is_none() {
     }
 }
 
-/// From the signing version a validator may register no BLS key. It is a member, named by its
-/// SLH-DSA key, but it has no registered BLS key.
+/// From the signing version a validator may register no BLS key. It is a member, named by the
+/// pair of its SLH-DSA and Ed448 keys, but it has no registered BLS key.
 #[tokio::test]
 async fn registered_bls_key_of_an_slh_dsa_member_without_a_bls_key_is_none() {
     let without_key = without_bls_key(validator(84, 2000));

@@ -13,7 +13,7 @@ use espresso_types::{
     RegisteredValidatorMap, StakeTableState, ValidatorSet,
     v0_3::{AuthenticatedValidator, IneligibleValidator, RegisteredValidator},
 };
-use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 use hotshot_types::{
     addr::NetAddr,
     light_client::StateVerKey,
@@ -159,7 +159,7 @@ fn ensure_eligible_requires_slh_dsa_key_from_slh_dsa_version() {
             "version {protocol_version}: expected MissingSlhDsaKey, got {result:?}"
         );
 
-        let with_key = authenticated(with_slh_dsa_key(validator(8), 8));
+        let with_key = authenticated(with_ed448_key(with_slh_dsa_key(validator(8), 8), 8));
         let result = with_key.ensure_eligible(protocol_version);
         assert!(
             result.is_ok(),
@@ -205,7 +205,7 @@ fn ensure_eligible_before_new_protocol_needs_no_network_info_nor_slh_dsa_key() {
 
 #[test]
 fn ensure_eligible_at_slh_dsa_version_keeps_the_network_info_rules() {
-    let with_key = with_slh_dsa_key(validator(11), 11);
+    let with_key = with_ed448_key(with_slh_dsa_key(validator(11), 11), 11);
 
     let no_x25519 = RegisteredValidator {
         x25519_key: None,
@@ -240,7 +240,7 @@ fn ensure_eligible_at_slh_dsa_version_keeps_the_network_info_rules() {
 
 #[test]
 fn active_set_needs_slh_dsa_key_only_from_slh_dsa_version() {
-    let with_key = with_slh_dsa_key(validator(12), 12);
+    let with_key = with_ed448_key(with_slh_dsa_key(validator(12), 12), 12);
     let without_key = validator(13);
     let validators: RegisteredValidatorMap = [
         (with_key.account, with_key.clone()),
@@ -268,7 +268,8 @@ fn active_set_needs_slh_dsa_key_only_from_slh_dsa_version() {
 }
 
 /// An authenticated validator with stake, a delegator, an x25519 key and a valid p2p address:
-/// eligible at every version before `SLH_DSA_VERSION`. It has no SLH-DSA key.
+/// eligible at every version before `SLH_DSA_VERSION`. It has neither an SLH-DSA key nor an Ed448
+/// key.
 fn validator(seed: u8) -> RegisteredValidator<BLSPubKey> {
     let account = Address::repeat_byte(seed);
     let delegator = Address::repeat_byte(seed.wrapping_add(100));
@@ -297,6 +298,15 @@ fn validator(seed: u8) -> RegisteredValidator<BLSPubKey> {
 fn with_slh_dsa_key(v: RegisteredValidator<BLSPubKey>, seed: u8) -> RegisteredValidator<BLSPubKey> {
     RegisteredValidator {
         slh_dsa_key: Some(SlhDsaKeyBytes::from([seed; 32])),
+        ..v
+    }
+}
+
+/// The validator with an Ed448 key, which it needs beside the SLH-DSA key to be eligible from
+/// `SLH_DSA_VERSION` on.
+fn with_ed448_key(v: RegisteredValidator<BLSPubKey>, seed: u8) -> RegisteredValidator<BLSPubKey> {
+    RegisteredValidator {
+        ed448_key: Some(Ed448KeyBytes::from([seed; 57])),
         ..v
     }
 }

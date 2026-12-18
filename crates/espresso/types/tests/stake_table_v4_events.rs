@@ -407,9 +407,10 @@ fn rejected_key_update_v4_leaves_the_state_unchanged() {
 }
 
 /// A validator without a BLS key takes delegations. It is in no active set below
-/// `SLH_DSA_VERSION`, where an active set needs a BLS key, and in the active set from that
-/// version on. A validator registered before StakeTableV4 is eligible at `SLH_DSA_VERSION` once
-/// it sets its SLH-DSA key.
+/// `SLH_DSA_VERSION`, where an active set needs a BLS key. From `SLH_DSA_VERSION` a validator
+/// also needs an Ed448 key, which no L1 event sets yet, so no validator registered through L1 is
+/// active there until StakeTableV4 events carry the Ed448 key: not even one registered before
+/// StakeTableV4 that sets its SLH-DSA key.
 #[test]
 fn validator_without_bls_key_is_active_only_from_the_slh_dsa_version() {
     let v4_only = TestValidator::random();
@@ -436,7 +437,7 @@ fn validator_without_bls_key_is_active_only_from_the_slh_dsa_version() {
     for version in [EPOCH_VERSION, NEW_PROTOCOL_VERSION] {
         assert_eq!(active(&state, version), Some(vec![upgraded.account]));
     }
-    assert_eq!(active(&state, SLH_DSA_VERSION), Some(vec![v4_only.account]));
+    assert_eq!(active(&state, SLH_DSA_VERSION), None);
 
     apply(
         &mut state,
@@ -446,9 +447,7 @@ fn validator_without_bls_key_is_active_only_from_the_slh_dsa_version() {
     for version in [EPOCH_VERSION, NEW_PROTOCOL_VERSION] {
         assert_eq!(active(&state, version), Some(vec![upgraded.account]));
     }
-    let mut both = vec![v4_only.account, upgraded.account];
-    both.sort();
-    assert_eq!(active(&state, SLH_DSA_VERSION), Some(both));
+    assert_eq!(active(&state, SLH_DSA_VERSION), None);
 }
 
 /// A state hashed or stored before the set existed keeps its hash and its bytes. The hash

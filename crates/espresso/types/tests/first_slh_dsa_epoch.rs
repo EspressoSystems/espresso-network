@@ -30,7 +30,7 @@ use espresso_types::{
         StakeTableEvent,
     },
 };
-use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 use hotshot_example_types::storage_types::TestStorage;
 use hotshot_types::{
     PeerConfig, ValidatorConfig,
@@ -38,7 +38,9 @@ use hotshot_types::{
     consensus_signature::ConsensusPrivKey,
     data::EpochNumber,
     drb::DrbResult,
+    ed448::{Ed448PrivKey, Ed448PubKey},
     epoch_membership::EpochMembershipCoordinator,
+    hybrid::HybridPubKey,
     light_client::StateVerKey,
     signature_key::BLSPubKey,
     signer::Signer,
@@ -331,7 +333,8 @@ async fn loading_a_stored_slh_dsa_table_without_a_restart_answers_its_epoch() {
 }
 
 /// After a restart whose switch epoch lies below the tables in memory, a signer's key for an
-/// epoch not in memory is its SLH-DSA key from the switch epoch on, and its BLS key below it.
+/// epoch not in memory is the pair of its SLH-DSA and Ed448 keys from the switch epoch on, and
+/// its BLS key below it.
 #[tokio::test]
 async fn signer_id_for_an_epoch_not_in_memory_follows_the_switch_epoch_found_at_restart() {
     let storage = switched_storage(10);
@@ -427,13 +430,17 @@ fn coordinator_for(committees: EpochCommittees) -> EpochMembershipCoordinator<Se
     )
 }
 
-/// A private key with a BLS secret and an SLH-DSA secret, its BLS key and its SLH-DSA key.
+/// A private key with a BLS secret, an SLH-DSA secret and an Ed448 secret, its BLS key and the
+/// pair of its SLH-DSA and Ed448 keys.
 fn signer_keys() -> (ConsensusPrivKey, PubKey, PubKey) {
     let (bls_key, bls_private_key) = BLSPubKey::generated_from_seed_indexed([60; 32], 0);
     let slh_dsa = SlhDsaPrivKey::from_seed(&[61; ConsensusParameterSet::SEED_LEN])
         .expect("an SLH-DSA key from a seed");
-    let slh_dsa_key = PubKey::SlhDsa(slh_dsa.public_key());
-    let private_key = ConsensusPrivKey::new(bls_private_key.bls().clone(), Some(slh_dsa));
+    let ed448 = Ed448PrivKey::try_from([62; Ed448PrivKey::LEN].as_slice())
+        .expect("an Ed448 key from 57 bytes");
+    let slh_dsa_key = PubKey::SlhDsa(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()));
+    let private_key =
+        ConsensusPrivKey::new(bls_private_key.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448));
     (private_key, PubKey::Bls(bls_key), slh_dsa_key)
 }
 
@@ -450,7 +457,7 @@ fn stored_table() -> AuthenticatedValidatorMap {
 }
 
 /// An authenticated validator with stake, a delegator, an x25519 key, a valid p2p address, a
-/// BLS key and an SLH-DSA key: eligible at every version.
+/// BLS key, an SLH-DSA key and an Ed448 key: eligible at every version.
 fn validator(seed: u8, stake: u64) -> RegisteredValidator<BLSPubKey> {
     let delegator = Address::repeat_byte(seed.wrapping_add(100));
     RegisteredValidator {
@@ -471,7 +478,7 @@ fn validator(seed: u8, stake: u64) -> RegisteredValidator<BLSPubKey> {
             9000,
         )),
         slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(seed, 0))),
-        ed448_key: None,
+        ed448_key: Some(Ed448KeyBytes::from(ed448_bytes(seed, 0))),
     }
 }
 
@@ -489,18 +496,31 @@ fn slh_dsa_bytes(seed: u8, index: u8) -> [u8; 32] {
     bytes
 }
 
+/// The bytes of an Ed448 test key, distinct for each seed and index. Any 57 bytes are an Ed448
+/// public key.
+fn ed448_bytes(seed: u8, index: u8) -> [u8; 57] {
+    let mut bytes = [seed; 57];
+    bytes[0] = index;
+    bytes[56] = 0x5a;
+    bytes
+}
+
 /// `count` peers of `seed` named by their BLS keys, each with stake.
 fn bls_peers(seed: u8, count: u64) -> Vec<PeerConfig<SeqTypes>> {
     (0..count).map(|index| bls_peer(seed, index)).collect()
 }
 
-/// `count` peers of `seed` named by SLH-DSA keys, each with stake.
+/// `count` peers of `seed` named by pairs of SLH-DSA and Ed448 keys, each with stake.
 fn slh_dsa_peers(seed: u8, count: u64) -> Vec<PeerConfig<SeqTypes>> {
     (0..count)
         .map(|index| {
             let peer = bls_peer(seed, index);
-            let bytes = slh_dsa_bytes(seed, index as u8);
-            let key = PubKey::SlhDsa(SlhDsaPubKey::try_from(bytes.as_slice()).unwrap());
+            let slh_dsa = slh_dsa_bytes(seed, index as u8);
+            let ed448 = ed448_bytes(seed, index as u8);
+            let key = PubKey::SlhDsa(HybridPubKey::new(
+                SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
+                Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
+            ));
             PeerConfig {
                 stake_table_entry: key.stake_table_entry(peer.stake_table_entry.stake_amount),
                 ..peer

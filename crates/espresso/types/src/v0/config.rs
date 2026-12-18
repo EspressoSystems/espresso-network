@@ -469,12 +469,14 @@ mod tests {
     }
 
     /// A node finds its index in `known_nodes_with_stake` by either of its keys: its BLS key, or
-    /// the SLH-DSA key of the secret its private key holds.
+    /// the pair of SLH-DSA and Ed448 keys of the secrets its private key holds.
     mod node_index {
         use alloy::primitives::U256;
         use hotshot_types::{
             PeerConfig, ValidatorConfig,
             consensus_signature::ConsensusPrivKey,
+            ed448::{Ed448PrivKey, Ed448PubKey},
+            hybrid::HybridPubKey,
             slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
             traits::signature_key::SignatureKey,
         };
@@ -498,7 +500,10 @@ mod tests {
             let peers = vec![
                 slh_dsa_peer(1),
                 slh_dsa_peer(2),
-                peer_named(PubKey::SlhDsa(secret.public_key())),
+                peer_named(PubKey::SlhDsa(HybridPubKey::new(
+                    secret.public_key(),
+                    node_ed448_secret().public_key(),
+                ))),
                 slh_dsa_peer(3),
             ];
 
@@ -523,7 +528,8 @@ mod tests {
                 .node_index
         }
 
-        /// The node's validator config, whose private key holds `slh_dsa` beside its BLS secret.
+        /// The node's validator config, whose private key holds `slh_dsa` and the secret of
+        /// [`node_ed448_secret`] beside its BLS secret.
         fn node_config(slh_dsa: SlhDsaPrivKey) -> ValidatorConfig<SeqTypes> {
             let config = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
                 [7; 32],
@@ -532,7 +538,8 @@ mod tests {
                 true,
             );
             let private_key =
-                ConsensusPrivKey::new(config.private_key.bls().clone(), Some(slh_dsa));
+                ConsensusPrivKey::new(config.private_key.bls().clone(), Some(slh_dsa))
+                    .with_ed448(Some(node_ed448_secret()));
             ValidatorConfig {
                 private_key,
                 ..config
@@ -544,16 +551,21 @@ mod tests {
             SlhDsaPrivKey::try_from(bytes.as_slice()).unwrap()
         }
 
+        fn node_ed448_secret() -> Ed448PrivKey {
+            Ed448PrivKey::try_from([7; Ed448PrivKey::LEN].as_slice()).unwrap()
+        }
+
         fn bls_peer(seed: u8) -> PeerConfig<SeqTypes> {
             ValidatorConfig::<SeqTypes>::generated_from_seed_indexed([seed; 32], 0, U256::ONE, true)
                 .public_config()
         }
 
-        /// A peer named by an SLH-DSA key that is not the node's.
+        /// A peer named by a pair of SLH-DSA and Ed448 keys that is not the node's.
         fn slh_dsa_peer(seed: u8) -> PeerConfig<SeqTypes> {
-            peer_named(PubKey::SlhDsa(
+            peer_named(PubKey::SlhDsa(HybridPubKey::new(
                 SlhDsaPubKey::try_from([seed; 32].as_slice()).unwrap(),
-            ))
+                Ed448PubKey::try_from([seed; Ed448PubKey::LEN].as_slice()).unwrap(),
+            )))
         }
 
         fn peer_named(key: PubKey) -> PeerConfig<SeqTypes> {
