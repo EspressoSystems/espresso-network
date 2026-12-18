@@ -46,6 +46,7 @@ use versions::Version;
 
 use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
+    cert_fetch::{CertificateFetcher, Wanted},
     cert_serve::CertificateServer,
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
@@ -63,7 +64,9 @@ use crate::{
         self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
         MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
         TransactionMessage, Validated, Vote2,
-        certificate::{CertificateFetchMessage, CertificateId},
+        certificate::{
+            CertificateFetchMessage, CertificateId, CertificateKind, FetchedCertificate,
+        },
         payload::PayloadFetchMessage,
     },
     network::{Cliquenet, Inbound},
@@ -156,6 +159,8 @@ pub struct Coordinator<T: NodeType, S> {
     fetcher: Fetcher<T>,
     #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
+    #[builder(default)]
+    cert_fetcher: CertificateFetcher<T>,
     #[builder(default)]
     cert_server: CertificateServer<T>,
     #[builder(skip)]
@@ -668,6 +673,7 @@ where
                         .seed_from_header(epoch_change.proposal.clone());
                     return Ok(ConsensusInput::EpochChange(epoch_change))
                 }
+                () = self.cert_fetcher.due() => self.request_certificates(),
                 Some(cert) = self.upgrade_vote_collector.next() => {
                     return Ok(ConsensusInput::UpgradeCertificateFormed(cert))
                 }
@@ -1920,13 +1926,18 @@ where
                 }
                 None
             },
-            MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
-                self.on_certificate_request(&message.sender, id);
-                None
-            },
-            MessageType::CertificateFetch(message) => {
-                let view = message.view_number();
-                debug!(%node, %sender, %view, "ignoring certificate fetch message");
+            MessageType::CertificateFetch(fetch) => {
+                match fetch {
+                    CertificateFetchMessage::Hint(id) => {
+                        self.on_certificate_hint(message.sender, id)
+                    },
+                    CertificateFetchMessage::Request(id) => {
+                        self.on_certificate_request(&message.sender, id)
+                    },
+                    CertificateFetchMessage::Response(certificate) => {
+                        self.on_certificate_response(message.sender, certificate)
+                    },
+                }
                 None
             },
             MessageType::External(data) => {
@@ -1939,6 +1950,71 @@ where
                 let _ = self.external_tx.send(OpaqueMessage { source_keys, data });
                 None
             },
+        }
+    }
+
+    /// Note the peer that says it holds a certificate this node lacks, to ask
+    /// it once the node's own votes had the time to produce the certificate.
+    fn on_certificate_hint(&mut self, announcer: T::SignatureKey, id: CertificateId<T>) {
+        let node = self.node_id;
+        let peer = KeyPrefix::from(&announcer);
+        let (view, epoch) = (id.view, id.epoch);
+        debug!(%node, %peer, %view, %epoch, "recv certificate hint");
+        if !self.admits_certificate(&id) {
+            warn!(%node, %peer, %view, %epoch, "certificate hint is out of range");
+            return;
+        }
+        if wants_certificate(&self.consensus, id.kind, view, epoch) {
+            self.cert_fetcher
+                .hint(id, announcer, tokio::time::Instant::now());
+        }
+    }
+
+    /// Ask for the announced certificates this node still lacks.
+    fn request_certificates(&mut self) {
+        let node = self.node_id;
+        let (consensus, verifiers) = (&self.consensus, &self.cert_verifiers);
+        let requests = self
+            .cert_fetcher
+            .requests(tokio::time::Instant::now(), |kind, view, epoch| {
+                wanted_for_fetch(consensus, verifiers, kind, view, epoch)
+            });
+        for (peer, id) in requests {
+            let view = id.view;
+            debug!(%node, peer = %KeyPrefix::from(&peer), %view, "send certificate request");
+            if let Err(err) = self.unicast_in(
+                self.slot_for(view),
+                &peer,
+                MessageType::CertificateFetch(CertificateFetchMessage::Request(id)),
+                "certificate request",
+            ) {
+                warn!(%node, %view, %err, "failed to send certificate request");
+            }
+        }
+    }
+
+    /// Verify a certificate this node asked `sender` for, as it verifies a
+    /// relayed one. A response it did not ask for is dropped.
+    fn on_certificate_response(
+        &mut self,
+        sender: T::SignatureKey,
+        certificate: FetchedCertificate<T>,
+    ) {
+        let node = self.node_id;
+        let peer = KeyPrefix::from(&sender);
+        let id = certificate.id();
+        debug!(%node, %peer, view = %id.view, epoch = %id.epoch, "recv certificate response");
+        if !self.cert_fetcher.response(&id, &sender) {
+            warn!(%node, %peer, view = %id.view, "certificate response nobody asked for");
+            return;
+        }
+        let missing_epoch = match certificate {
+            FetchedCertificate::Certificate2(cert2) => {
+                self.cert_verifiers.cert2.verify(sender, cert2)
+            },
+        };
+        if let Some(epoch) = missing_epoch {
+            self.epoch_manager.request_drb_result(epoch);
         }
     }
 
@@ -2428,6 +2504,7 @@ where
                 self.epoch_manager.gc(epoch);
                 self.epoch_root_collector.gc(view);
                 self.cert_verifiers.gc(decide_floor, epoch);
+                self.cert_fetcher.gc(decide_floor);
                 self.cert_server.gc(decide_floor);
                 self.pending_proposal_fetches.gc(view);
                 self.requested_missing_proposals
@@ -2740,6 +2817,43 @@ pub enum GcScope {
     Decided(ViewNumber),
     /// GC is invoked on a view that advanced via timeout certificate.
     Timeout(ViewNumber),
+}
+
+/// Whether `consensus` lacks the certificate of `kind` at `view` of `epoch`
+/// and would still act on it.
+fn wants_certificate<T: NodeType>(
+    consensus: &Consensus<T>,
+    kind: CertificateKind,
+    view: ViewNumber,
+    epoch: EpochNumber,
+) -> bool {
+    match kind {
+        CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
+    }
+}
+
+/// Whether `consensus` still wants the certificate of `kind` at `view` of
+/// `epoch`, and if so whether `verifiers` hold a copy of it: one being
+/// verified, or one waiting for the stake table of its epoch.
+fn wanted_for_fetch<T: NodeType>(
+    consensus: &Consensus<T>,
+    verifiers: &CertVerifiers<T>,
+    kind: CertificateKind,
+    view: ViewNumber,
+    epoch: EpochNumber,
+) -> Wanted {
+    if !wants_certificate(consensus, kind, view, epoch) {
+        return Wanted::No;
+    }
+    let key = ViewEpoch(view, epoch);
+    let verifying = match kind {
+        CertificateKind::Certificate2 => verifiers.cert2.is_pending(key),
+    };
+    if verifying {
+        Wanted::Verifying
+    } else {
+        Wanted::Yes
+    }
 }
 
 /// The admissible window around `current`.
