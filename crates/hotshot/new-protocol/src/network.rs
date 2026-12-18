@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    hash::Hash,
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -19,7 +20,7 @@ use hotshot_utils::anytrace;
 use parking_lot::RwLock;
 use tracing::{error, info};
 
-use crate::message::{Message, MessageType, Unchecked, Validated};
+use crate::message::{ConsensusMessage, Message, MessageType, Unchecked, Validated};
 
 /// A predicate that discards inbound messages.
 ///
@@ -47,7 +48,8 @@ impl<T: NodeType> std::fmt::Debug for Cliquenet<T> {
 ///
 /// External and proposal fetch messages are bound to their transport source: whatever key
 /// they name, `source_keys` holds every key the peer map has for the source. Every other
-/// message names a key the source holds, and `source_keys` is that key alone.
+/// message names a key the source holds, and `source_keys` is that key alone. A BLS entry
+/// (see [`Cliquenet::apply_epoch`]) names no consensus message but a timeout vote.
 ///
 /// The coordinator trusts `source_keys` as the transport's word, so only this crate builds one.
 #[derive(Debug, Clone)]
@@ -77,6 +79,9 @@ pub struct Sender<T: NodeType> {
 #[derive(Debug)]
 struct Shared<K> {
     peers: HashMap<K, PeerConnectInfo>,
+    /// The keys of `peers` that are BLS entries only: no stake table of the window names a
+    /// validator by them.
+    bls_entries: HashSet<K>,
     epoch: EpochNumber,
 }
 
@@ -95,6 +100,62 @@ impl<K> Shared<K> {
             .into_iter()
             .filter(|key| !used.contains(key))
             .map(Into::into)
+            .collect()
+    }
+}
+
+/// The peers of one epoch, by key, and which of those keys are BLS entries.
+struct EpochPeers<K> {
+    infos: HashMap<K, Option<PeerConnectInfo>>,
+    bls_entries: HashSet<K>,
+}
+
+impl<K> Default for EpochPeers<K> {
+    fn default() -> Self {
+        Self {
+            infos: HashMap::new(),
+            bls_entries: HashSet::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> EpochPeers<K> {
+    /// The stake table and DA members of `epoch`, and its BLS entries. `None` if the stake
+    /// table of `epoch` is unavailable.
+    fn of<T>(coord: &EpochMembershipCoordinator<T>, epoch: EpochNumber) -> Option<Self>
+    where
+        T: NodeType<SignatureKey = K>,
+    {
+        let mut infos = coord.epoch_bls_entries(epoch)?;
+        let bls_entries = infos.keys().cloned().collect();
+        // A key in both is a BLS key that the DA committee also lists. It keeps the connect info
+        // of the validator record, unless the record has none: the DA copy may be stale.
+        for (key, info) in coord.epoch_peers(epoch)? {
+            match infos.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(info);
+                },
+                Entry::Occupied(mut slot) => {
+                    if slot.get().is_none() {
+                        slot.insert(info);
+                    }
+                },
+            }
+        }
+        Some(Self { infos, bls_entries })
+    }
+
+    /// The BLS entries of `epochs` that none of them names a validator by.
+    fn bls_entries_of<const N: usize>(epochs: [&Self; N]) -> HashSet<K> {
+        let table_keys: HashSet<&K> = epochs
+            .iter()
+            .flat_map(|e| e.infos.keys().filter(|k| !e.bls_entries.contains(*k)))
+            .collect();
+        epochs
+            .iter()
+            .flat_map(|e| &e.bls_entries)
+            .filter(|k| !table_keys.contains(k))
+            .cloned()
             .collect()
     }
 }
@@ -175,6 +236,7 @@ impl<T: NodeType> Cliquenet<T> {
                 sender: send,
                 shared: Arc::new(RwLock::new(Shared {
                     peers,
+                    bls_entries: HashSet::new(),
                     epoch: EpochNumber::new(0),
                 })),
                 upgrade_lock,
@@ -286,6 +348,11 @@ impl<T: NodeType> Cliquenet<T> {
     ///
     /// We keep validators that were in `e-1` but not in `e` for one additional
     /// epoch and eagerly connect to new validators of `e+1`.
+    ///
+    /// A member of an SLH-DSA epoch is also listed under the BLS key of its validator record
+    /// (a BLS entry), with its connect info: a node behind the switch still names itself by
+    /// that key. Unless a stake table of the window names a validator by it, the key is no
+    /// consensus key: it names only requests, payload fetches and timeout votes.
     pub fn apply_epoch(
         &mut self,
         epoch: EpochNumber,
@@ -298,26 +365,28 @@ impl<T: NodeType> Cliquenet<T> {
         }
 
         // Validators of the new epoch.
-        let Some(curr_infos) = coord.epoch_peers(epoch) else {
+        let Some(curr) = EpochPeers::of(coord, epoch) else {
             error!(%epoch, "no stake table available");
             return Ok(());
         };
 
         // Validators leaving are retained as peers for one additional epoch.
-        let prev_infos = if *epoch > 0 {
-            coord.epoch_peers(epoch - 1).unwrap_or_else(|| {
+        let prev = if *epoch > 0 {
+            EpochPeers::of(coord, epoch - 1).unwrap_or_else(|| {
                 info!(%epoch, "previous epoch's stake table unavailable");
-                HashMap::new()
+                EpochPeers::default()
             })
         } else {
-            HashMap::new()
+            EpochPeers::default()
         };
 
         // Validators joining in the next epoch are connected to early.
-        let next_infos = coord.epoch_peers(epoch + 1).unwrap_or_else(|| {
+        let next = EpochPeers::of(coord, epoch + 1).unwrap_or_else(|| {
             info!(%epoch, "next epoch's stake table not available");
-            HashMap::new()
+            EpochPeers::default()
         });
+        let bls_entries = EpochPeers::bls_entries_of([&prev, &curr, &next]);
+        let (prev_infos, curr_infos, next_infos) = (prev.infos, curr.infos, next.infos);
 
         // Since connection information may be updated, we need to merge them,
         // preferring the newest epoch's data, i.e. `next(curr(prev))`.
@@ -374,6 +443,7 @@ impl<T: NodeType> Cliquenet<T> {
                     dropped.push(old.x25519_key);
                 }
             }
+            shared.bls_entries = bls_entries;
             shared.unused_x25519_keys(dropped)
         };
 
@@ -440,7 +510,7 @@ impl<T: NodeType> Sender<T> {
     /// A request names its own key, and a reply names the responder's key, which a node behind
     /// the responder may not know yet. So external and proposal fetch messages are accepted from
     /// any known source, and carry every key the peer map binds to it. Every other message must
-    /// name a key bound to its source.
+    /// name a key bound to its source, and a BLS entry only one it is granted.
     fn authenticate(
         &self,
         src: x25519::PublicKey,
@@ -456,9 +526,8 @@ impl<T: NodeType> Sender<T> {
                 source_keys,
             });
         }
-        let key = self
-            .shared
-            .read()
+        let shared = self.shared.read();
+        let key = shared
             .peers
             .get(&message.sender)
             .map(|info| info.x25519_key)
@@ -466,6 +535,10 @@ impl<T: NodeType> Sender<T> {
         if Some(src) != key {
             return Err(NetworkError::InvalidSender { msg: key, src });
         }
+        if shared.bls_entries.contains(&message.sender) && !is_granted_to_bls_entry(&message) {
+            return Err(NetworkError::BlsEntry { src });
+        }
+        drop(shared);
         Ok(Inbound::named(message))
     }
 
@@ -552,6 +625,18 @@ impl<T: NodeType> Sender<T> {
     }
 }
 
+/// Whether a BLS entry may name `message`: a payload fetch, or a timeout vote, which a node
+/// behind the switch gets catchup evidence for. A BLS entry is no consensus key.
+fn is_granted_to_bls_entry<T: NodeType>(message: &Message<T, Unchecked>) -> bool {
+    matches!(
+        message.message_type,
+        MessageType::PayloadFetch(_)
+            | MessageType::Consensus(
+                ConsensusMessage::TimeoutVote(_) | ConsensusMessage::TimeoutVote3(_)
+            )
+    )
+}
+
 /// Whether `message` is accepted on its transport source alone: requests and replies of
 /// request-response (external messages) and of proposal fetching.
 fn is_bound_to_source<T: NodeType>(message: &Message<T, Unchecked>) -> bool {
@@ -574,6 +659,9 @@ pub enum NetworkError {
         msg: Option<x25519::PublicKey>,
         src: x25519::PublicKey,
     },
+
+    #[error("message from {src} names a BLS entry, which names only requests and timeout votes")]
+    BlsEntry { src: x25519::PublicKey },
 }
 
 impl NetworkError {

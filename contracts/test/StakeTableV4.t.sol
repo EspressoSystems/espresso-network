@@ -29,7 +29,7 @@ import {
 ///
 /// All keys are built before `vm.expectRevert` / `vm.expectEmit`: `genClientWallet` is an
 /// external call and would take the expectation.
-contract StakeTableV4Test is Test {
+abstract contract StakeTableV4TestBase is Test {
     StakeTableUpgradeV2Test public stakeTableUpgradeTest;
     StakeTableV3 public proxyV3;
     StakeTableV4 public proxyV4;
@@ -44,6 +44,8 @@ contract StakeTableV4Test is Test {
 
     uint256 public constant DELEGATE_AMOUNT = 2 ether;
     uint256 internal constant SLH_DSA_SIG_LENGTH = 17088;
+    uint256 internal constant ED448_KEY_LENGTH = 57;
+    uint256 internal constant ED448_SIG_LENGTH = 114;
     uint256 internal constant MAX_FUZZ_LENGTH = 20_000;
 
     struct RegV3 {
@@ -66,6 +68,8 @@ contract StakeTableV4Test is Test {
         string p2pAddr;
         bytes32 slhDsaVK;
         bytes slhDsaSig;
+        bytes ed448VK;
+        bytes ed448Sig;
     }
 
     /// @dev The arguments of `updateConsensusKeysV4`.
@@ -74,6 +78,8 @@ contract StakeTableV4Test is Test {
         bytes schnorrSig;
         bytes32 slhDsaVK;
         bytes slhDsaSig;
+        bytes ed448VK;
+        bytes ed448Sig;
     }
 
     function setUp() public {
@@ -125,6 +131,214 @@ contract StakeTableV4Test is Test {
         vm.stopPrank();
     }
 
+    // ========== helpers ==========
+
+    function defaultRegV3(address validator, string memory seed) internal returns (RegV3 memory r) {
+        (r.blsVK, r.schnorrVK, r.blsSig) = stakeTableUpgradeTest.genClientWallet(validator, seed);
+        r.schnorrSig = schnorrSig();
+        r.commission = 500;
+        r.metadataUri = "meta";
+        r.x25519Key = canonicalX25519Key(keccak256(bytes(seed)));
+        r.p2pAddr = "host:8080";
+    }
+
+    function defaultRegV4(address validator, string memory seed) internal returns (RegV4 memory r) {
+        (, r.schnorrVK,) = stakeTableUpgradeTest.genClientWallet(validator, seed);
+        r.schnorrSig = schnorrSig();
+        r.commission = 750;
+        r.metadataUri = "meta-v4";
+        r.x25519Key = canonicalX25519Key(keccak256(bytes(seed)));
+        r.p2pAddr = "host:9090";
+        r.slhDsaVK = slhDsaKey(seed);
+        r.slhDsaSig = slhDsaSig(0x5a);
+        r.ed448VK = ed448KeyFor(r.slhDsaVK);
+        r.ed448Sig = ed448Sig();
+    }
+
+    function registerV4(address validator, RegV4 memory r) internal {
+        vm.prank(validator);
+        proxyV4.registerValidatorV4(
+            r.schnorrVK,
+            r.schnorrSig,
+            r.commission,
+            r.metadataUri,
+            r.x25519Key,
+            r.p2pAddr,
+            r.slhDsaVK,
+            r.slhDsaSig,
+            r.ed448VK,
+            r.ed448Sig
+        );
+    }
+
+    function expectValidatorRegisteredV4(address validator, RegV4 memory r) internal {
+        vm.expectEmit();
+        emit StakeTableV4.ValidatorRegisteredV4(
+            validator,
+            r.schnorrVK,
+            r.commission,
+            r.schnorrSig,
+            r.metadataUri,
+            r.x25519Key,
+            r.p2pAddr,
+            r.slhDsaVK,
+            r.slhDsaSig,
+            r.ed448VK,
+            r.ed448Sig
+        );
+    }
+
+    /// @dev Also sets the Ed448 key `ed448KeyFor(vk)`, with `ed448Sig()`.
+    function updateSlhDsaKeyAs(address validator, bytes32 vk, bytes memory sig) internal {
+        vm.prank(validator);
+        proxyV4.updateSlhDsaKey(vk, sig, ed448KeyFor(vk), ed448Sig());
+    }
+
+    /// @dev New keys for `updateConsensusKeysV4`: the Schnorr key from `seed`, and an SLH-DSA key
+    /// and an Ed448 key that no `defaultRegV4` uses.
+    function newKeysV4(string memory seed) internal returns (KeysV4 memory k) {
+        k.schnorrVK = newSchnorrKey(seed);
+        k.schnorrSig = schnorrSig();
+        k.slhDsaVK = slhDsaKey(string.concat("keys-v4-", seed));
+        k.slhDsaSig = slhDsaSig(0x4b);
+        k.ed448VK = ed448KeyFor(k.slhDsaVK);
+        k.ed448Sig = ed448Sig();
+    }
+
+    function updateConsensusKeysV4As(address validator, KeysV4 memory k) internal {
+        vm.prank(validator);
+        proxyV4.updateConsensusKeysV4(
+            k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig, k.ed448VK, k.ed448Sig
+        );
+    }
+
+    function expectConsensusKeysV4Updated(address validator, KeysV4 memory k) internal {
+        vm.expectEmit();
+        emit StakeTableV4.ConsensusKeysUpdatedV4(
+            validator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig, k.ed448VK, k.ed448Sig
+        );
+    }
+
+    function fundAndDelegate(address del, address val, uint256 amount) internal {
+        vm.prank(tokenGrantRecipient);
+        token.transfer(del, amount);
+        vm.startPrank(del);
+        token.approve(address(proxyV3), amount);
+        proxyV3.delegate(val, amount);
+        vm.stopPrank();
+    }
+
+    function pause() internal {
+        vm.prank(pauser);
+        proxyV4.pause();
+    }
+
+    function unpause() internal {
+        vm.prank(pauser);
+        proxyV4.unpause();
+    }
+
+    function newSchnorrKey(string memory seed) internal returns (EdOnBN254.EdOnBN254Point memory) {
+        (, EdOnBN254.EdOnBN254Point memory vk,) =
+            stakeTableUpgradeTest.genClientWallet(address(this), seed);
+        return vk;
+    }
+
+    /// @dev Schnorr keys with x == 0: the zero point, the identity and the order-2 point.
+    function zeroSchnorrKeys() internal pure returns (EdOnBN254.EdOnBN254Point[] memory keys) {
+        keys = new EdOnBN254.EdOnBN254Point[](3);
+        keys[0] = EdOnBN254.EdOnBN254Point(0, 0);
+        keys[1] = EdOnBN254.EdOnBN254Point(0, 1);
+        keys[2] = EdOnBN254.EdOnBN254Point(0, EdOnBN254.P_MOD - 1);
+    }
+
+    /// @dev Schnorr keys with a coordinate outside [0, P_MOD).
+    function outOfRangeSchnorrKeys()
+        internal
+        pure
+        returns (EdOnBN254.EdOnBN254Point[] memory keys)
+    {
+        keys = new EdOnBN254.EdOnBN254Point[](2);
+        keys[0] = EdOnBN254.EdOnBN254Point(EdOnBN254.P_MOD, 1);
+        keys[1] = EdOnBN254.EdOnBN254Point(1, EdOnBN254.P_MOD);
+    }
+
+    /// @dev 64 bytes. The contract checks only the length; nodes check the signature.
+    function schnorrSig() internal pure returns (bytes memory) {
+        return filledBytes(64, 0x5c);
+    }
+
+    /// @dev An SLH-DSA key derived from `seed`.
+    function slhDsaKey(string memory seed) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("slh-dsa", seed));
+    }
+
+    /// @dev Signature bytes of the right length, every byte `fill`. Not a valid SLH-DSA
+    /// signature: the contract does not check it.
+    function slhDsaSig(bytes1 fill) internal pure returns (bytes memory) {
+        return filledBytes(SLH_DSA_SIG_LENGTH, fill);
+    }
+
+    /// @dev A canonical Ed448 key encoding derived from an SLH-DSA key, so that each SLH-DSA key a
+    /// test uses comes with its own Ed448 key. Bytes 0 to 55 (y, little-endian) are hash bytes with
+    /// byte 55 below 0xff, so y < p; byte 56 (the sign of x) is 0. Not a curve point: the contract
+    /// does not check that.
+    function ed448KeyFor(bytes32 slhDsaVK) internal pure returns (bytes memory key) {
+        bytes memory raw = abi.encodePacked(
+            keccak256(abi.encodePacked("ed448-low", slhDsaVK)),
+            keccak256(abi.encodePacked("ed448-high", slhDsaVK))
+        );
+        key = new bytes(ED448_KEY_LENGTH);
+        for (uint256 i = 0; i < ED448_KEY_LENGTH - 1; i++) {
+            key[i] = raw[i];
+        }
+        if (key[55] == 0xff) {
+            key[55] = 0xfe;
+        }
+    }
+
+    /// @dev Signature bytes of the right length. Not a valid Ed448 signature: the contract checks
+    /// only the length.
+    function ed448Sig() internal pure returns (bytes memory) {
+        return filledBytes(ED448_SIG_LENGTH, 0xed);
+    }
+
+    /// @dev Map `seed` to a length in [0, MAX_FUZZ_LENGTH] other than `valid`.
+    function wrongLength(uint256 seed, uint256 valid) internal pure returns (uint256 length) {
+        length = bound(seed, 0, MAX_FUZZ_LENGTH - 1);
+        if (length >= valid) length++;
+    }
+
+    function filledBytes(uint256 length, bytes1 fill) internal pure returns (bytes memory b) {
+        b = new bytes(length);
+        for (uint256 i = 0; i < length; i++) {
+            b[i] = fill;
+        }
+    }
+
+    function addressTopic(address account) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(account)));
+    }
+
+    /// @dev Map a seed to a canonical x25519 key: little-endian value in [1, CURVE25519_P - 1].
+    function canonicalX25519Key(bytes32 seed) internal pure returns (bytes32) {
+        uint256 v = uint256(seed) % (((uint256(1) << 255) - 19) - 1) + 1;
+        uint256 be = 0;
+        for (uint256 i = 0; i < 32; i++) {
+            be |= uint256(uint8(v >> (8 * i))) << (8 * (31 - i));
+        }
+        return bytes32(be);
+    }
+
+    /// @dev Build a bytes32 x25519 key from its little-endian layout: LE byte 0 (least
+    /// significant) is `lsb`, LE bytes 1..30 are 0xff, LE byte 31 (holds the top bit) is `msb`.
+    function leBoundaryKey(uint8 lsb, uint8 msb) internal pure returns (bytes32) {
+        uint256 be = (uint256(lsb) << 248) | (((uint256(1) << 240) - 1) << 8) | uint256(msb);
+        return bytes32(be);
+    }
+}
+
+contract StakeTableV4Test is StakeTableV4TestBase {
     // ========== upgrade ==========
 
     function test_UpgradeV3ToV4_PreservesState() public {
@@ -542,7 +756,7 @@ contract StakeTableV4Test is Test {
         bytes memory sig = slhDsaSig(0xff);
 
         vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig, ed448KeyFor(key), ed448Sig());
         updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
@@ -553,7 +767,7 @@ contract StakeTableV4Test is Test {
         bytes32 key = slhDsaKey("rotated");
         bytes memory sig = slhDsaSig(0x02);
         vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(validator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(validator, key, sig, ed448KeyFor(key), ed448Sig());
         updateSlhDsaKeyAs(validator, key, sig);
     }
 
@@ -569,9 +783,16 @@ contract StakeTableV4Test is Test {
         assertEq(logs[0].emitter, address(proxyV4));
         assertEq(logs[0].topics[0], StakeTableV4.SlhDsaKeyUpdated.selector);
         assertEq(logs[0].topics[1], addressTopic(legacyValidator));
-        (bytes32 loggedKey, bytes memory loggedSig) = abi.decode(logs[0].data, (bytes32, bytes));
+        (
+            bytes32 loggedKey,
+            bytes memory loggedSig,
+            bytes memory loggedEd448VK,
+            bytes memory loggedEd448Sig
+        ) = abi.decode(logs[0].data, (bytes32, bytes, bytes, bytes));
         assertEq(loggedKey, key);
         assertEq(loggedSig, sig);
+        assertEq(loggedEd448VK, ed448KeyFor(key));
+        assertEq(loggedEd448Sig, ed448Sig());
     }
 
     function test_UpdateSlhDsaKey_KeepsValidatorState() public {
@@ -671,7 +892,7 @@ contract StakeTableV4Test is Test {
         // The pause is the only reason for the revert: the same call works after unpause.
         unpause();
         vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig);
+        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, key, sig, ed448KeyFor(key), ed448Sig());
         updateSlhDsaKeyAs(legacyValidator, key, sig);
     }
 
@@ -708,13 +929,19 @@ contract StakeTableV4Test is Test {
             EdOnBN254.EdOnBN254Point memory loggedSchnorrVK,
             bytes memory loggedSchnorrSig,
             bytes32 loggedSlhDsaVK,
-            bytes memory loggedSlhDsaSig
-        ) = abi.decode(logs[0].data, (EdOnBN254.EdOnBN254Point, bytes, bytes32, bytes));
+            bytes memory loggedSlhDsaSig,
+            bytes memory loggedEd448VK,
+            bytes memory loggedEd448Sig
+        ) = abi.decode(
+            logs[0].data, (EdOnBN254.EdOnBN254Point, bytes, bytes32, bytes, bytes, bytes)
+        );
         assertEq(loggedSchnorrVK.x, k.schnorrVK.x);
         assertEq(loggedSchnorrVK.y, k.schnorrVK.y);
         assertEq(loggedSchnorrSig, k.schnorrSig);
         assertEq(loggedSlhDsaVK, k.slhDsaVK);
         assertEq(loggedSlhDsaSig, k.slhDsaSig);
+        assertEq(loggedEd448VK, k.ed448VK);
+        assertEq(loggedEd448Sig, k.ed448Sig);
     }
 
     function test_UpdateConsensusKeysV4_KeepsValidatorState() public {
@@ -905,7 +1132,13 @@ contract StakeTableV4Test is Test {
         k.slhDsaVK = slhDsaKey("fresh");
         vm.expectEmit();
         emit StakeTableV4.ConsensusKeysUpdatedV4(
-            legacyValidator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig
+            legacyValidator,
+            k.schnorrVK,
+            k.schnorrSig,
+            k.slhDsaVK,
+            k.slhDsaSig,
+            k.ed448VK,
+            k.ed448Sig
         );
         updateConsensusKeysV4As(legacyValidator, k);
     }
@@ -920,7 +1153,9 @@ contract StakeTableV4Test is Test {
         assertFalse(proxyV4.slhDsaKeys(k.slhDsaVK));
 
         vm.expectEmit();
-        emit StakeTableV4.SlhDsaKeyUpdated(legacyValidator, k.slhDsaVK, k.slhDsaSig);
+        emit StakeTableV4.SlhDsaKeyUpdated(
+            legacyValidator, k.slhDsaVK, k.slhDsaSig, ed448KeyFor(k.slhDsaVK), ed448Sig()
+        );
         updateSlhDsaKeyAs(legacyValidator, k.slhDsaVK, k.slhDsaSig);
     }
 
@@ -1086,176 +1321,5 @@ contract StakeTableV4Test is Test {
         proxyV4.updateNetworkConfig(key, "newhost:7070");
 
         assertTrue(proxyV4.x25519Keys(key));
-    }
-
-    // ========== helpers ==========
-
-    function defaultRegV3(address validator, string memory seed) internal returns (RegV3 memory r) {
-        (r.blsVK, r.schnorrVK, r.blsSig) = stakeTableUpgradeTest.genClientWallet(validator, seed);
-        r.schnorrSig = schnorrSig();
-        r.commission = 500;
-        r.metadataUri = "meta";
-        r.x25519Key = canonicalX25519Key(keccak256(bytes(seed)));
-        r.p2pAddr = "host:8080";
-    }
-
-    function defaultRegV4(address validator, string memory seed) internal returns (RegV4 memory r) {
-        (, r.schnorrVK,) = stakeTableUpgradeTest.genClientWallet(validator, seed);
-        r.schnorrSig = schnorrSig();
-        r.commission = 750;
-        r.metadataUri = "meta-v4";
-        r.x25519Key = canonicalX25519Key(keccak256(bytes(seed)));
-        r.p2pAddr = "host:9090";
-        r.slhDsaVK = slhDsaKey(seed);
-        r.slhDsaSig = slhDsaSig(0x5a);
-    }
-
-    function registerV4(address validator, RegV4 memory r) internal {
-        vm.prank(validator);
-        proxyV4.registerValidatorV4(
-            r.schnorrVK,
-            r.schnorrSig,
-            r.commission,
-            r.metadataUri,
-            r.x25519Key,
-            r.p2pAddr,
-            r.slhDsaVK,
-            r.slhDsaSig
-        );
-    }
-
-    function expectValidatorRegisteredV4(address validator, RegV4 memory r) internal {
-        vm.expectEmit();
-        emit StakeTableV4.ValidatorRegisteredV4(
-            validator,
-            r.schnorrVK,
-            r.commission,
-            r.schnorrSig,
-            r.metadataUri,
-            r.x25519Key,
-            r.p2pAddr,
-            r.slhDsaVK,
-            r.slhDsaSig
-        );
-    }
-
-    function updateSlhDsaKeyAs(address validator, bytes32 vk, bytes memory sig) internal {
-        vm.prank(validator);
-        proxyV4.updateSlhDsaKey(vk, sig);
-    }
-
-    /// @dev New keys for `updateConsensusKeysV4`: the Schnorr key from `seed`, and an SLH-DSA key
-    /// that no `defaultRegV4` uses.
-    function newKeysV4(string memory seed) internal returns (KeysV4 memory k) {
-        k.schnorrVK = newSchnorrKey(seed);
-        k.schnorrSig = schnorrSig();
-        k.slhDsaVK = slhDsaKey(string.concat("keys-v4-", seed));
-        k.slhDsaSig = slhDsaSig(0x4b);
-    }
-
-    function updateConsensusKeysV4As(address validator, KeysV4 memory k) internal {
-        vm.prank(validator);
-        proxyV4.updateConsensusKeysV4(k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig);
-    }
-
-    function expectConsensusKeysV4Updated(address validator, KeysV4 memory k) internal {
-        vm.expectEmit();
-        emit StakeTableV4.ConsensusKeysUpdatedV4(
-            validator, k.schnorrVK, k.schnorrSig, k.slhDsaVK, k.slhDsaSig
-        );
-    }
-
-    function fundAndDelegate(address del, address val, uint256 amount) internal {
-        vm.prank(tokenGrantRecipient);
-        token.transfer(del, amount);
-        vm.startPrank(del);
-        token.approve(address(proxyV3), amount);
-        proxyV3.delegate(val, amount);
-        vm.stopPrank();
-    }
-
-    function pause() internal {
-        vm.prank(pauser);
-        proxyV4.pause();
-    }
-
-    function unpause() internal {
-        vm.prank(pauser);
-        proxyV4.unpause();
-    }
-
-    function newSchnorrKey(string memory seed) internal returns (EdOnBN254.EdOnBN254Point memory) {
-        (, EdOnBN254.EdOnBN254Point memory vk,) =
-            stakeTableUpgradeTest.genClientWallet(address(this), seed);
-        return vk;
-    }
-
-    /// @dev Schnorr keys with x == 0: the zero point, the identity and the order-2 point.
-    function zeroSchnorrKeys() internal pure returns (EdOnBN254.EdOnBN254Point[] memory keys) {
-        keys = new EdOnBN254.EdOnBN254Point[](3);
-        keys[0] = EdOnBN254.EdOnBN254Point(0, 0);
-        keys[1] = EdOnBN254.EdOnBN254Point(0, 1);
-        keys[2] = EdOnBN254.EdOnBN254Point(0, EdOnBN254.P_MOD - 1);
-    }
-
-    /// @dev Schnorr keys with a coordinate outside [0, P_MOD).
-    function outOfRangeSchnorrKeys()
-        internal
-        pure
-        returns (EdOnBN254.EdOnBN254Point[] memory keys)
-    {
-        keys = new EdOnBN254.EdOnBN254Point[](2);
-        keys[0] = EdOnBN254.EdOnBN254Point(EdOnBN254.P_MOD, 1);
-        keys[1] = EdOnBN254.EdOnBN254Point(1, EdOnBN254.P_MOD);
-    }
-
-    /// @dev 64 bytes. The contract checks only the length; nodes check the signature.
-    function schnorrSig() internal pure returns (bytes memory) {
-        return filledBytes(64, 0x5c);
-    }
-
-    /// @dev An SLH-DSA key derived from `seed`.
-    function slhDsaKey(string memory seed) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked("slh-dsa", seed));
-    }
-
-    /// @dev Signature bytes of the right length, every byte `fill`. Not a valid SLH-DSA
-    /// signature: the contract does not check it.
-    function slhDsaSig(bytes1 fill) internal pure returns (bytes memory) {
-        return filledBytes(SLH_DSA_SIG_LENGTH, fill);
-    }
-
-    /// @dev Map `seed` to a length in [0, MAX_FUZZ_LENGTH] other than `valid`.
-    function wrongLength(uint256 seed, uint256 valid) internal pure returns (uint256 length) {
-        length = bound(seed, 0, MAX_FUZZ_LENGTH - 1);
-        if (length >= valid) length++;
-    }
-
-    function filledBytes(uint256 length, bytes1 fill) internal pure returns (bytes memory b) {
-        b = new bytes(length);
-        for (uint256 i = 0; i < length; i++) {
-            b[i] = fill;
-        }
-    }
-
-    function addressTopic(address account) internal pure returns (bytes32) {
-        return bytes32(uint256(uint160(account)));
-    }
-
-    /// @dev Map a seed to a canonical x25519 key: little-endian value in [1, CURVE25519_P - 1].
-    function canonicalX25519Key(bytes32 seed) internal pure returns (bytes32) {
-        uint256 v = uint256(seed) % (((uint256(1) << 255) - 19) - 1) + 1;
-        uint256 be = 0;
-        for (uint256 i = 0; i < 32; i++) {
-            be |= uint256(uint8(v >> (8 * i))) << (8 * (31 - i));
-        }
-        return bytes32(be);
-    }
-
-    /// @dev Build a bytes32 x25519 key from its little-endian layout: LE byte 0 (least
-    /// significant) is `lsb`, LE bytes 1..30 are 0xff, LE byte 31 (holds the top bit) is `msb`.
-    function leBoundaryKey(uint8 lsb, uint8 msb) internal pure returns (bytes32) {
-        uint256 be = (uint256(lsb) << 248) | (((uint256(1) << 240) - 1) << 8) | uint256(msb);
-        return bytes32(be);
     }
 }

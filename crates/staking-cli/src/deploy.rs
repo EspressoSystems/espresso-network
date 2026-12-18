@@ -14,7 +14,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
     sol_types::SolValue as _,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use espresso_contract_deployer::{
     Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, build_provider, build_signer,
     builder::DeployerArgsBuilder, network_config::light_client_genesis_from_stake_table,
@@ -29,12 +29,17 @@ use espresso_types::{
 use hotshot_contract_adapter::{
     sol_types::{
         EspToken::{self, EspTokenInstance},
-        LightClientV3Mock, StakeTableV3,
+        LightClientV3Mock, StakeTableV3, StakeTableV4,
     },
     stake_table::StakeTableContractVersion,
 };
 use hotshot_state_prover::v3::mock_ledger::STAKE_TABLE_CAPACITY_FOR_TEST;
-use hotshot_types::{light_client::StateKeyPair, x25519};
+use hotshot_types::{
+    ed448::Ed448PrivKey,
+    light_client::StateKeyPair,
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
+    x25519,
+};
 use jf_merkle_tree_compat::{MerkleCommitment, MerkleTreeScheme, UniversalMerkleTreeScheme};
 use rand::{CryptoRng, Rng as _, RngCore, SeedableRng as _, rngs::StdRng};
 use test_server::serve_on_random_port;
@@ -42,8 +47,13 @@ use url::Url;
 use warp::{Filter, http::StatusCode};
 
 use crate::{
-    BLSKeyPair, DEV_MNEMONIC, demo::StakingKeySet, parse::Commission, receipt::ReceiptExt as _,
-    registration::fetch_commission, signature::NodeSignatures, transaction::Transaction,
+    BLSKeyPair, DEV_MNEMONIC,
+    demo::StakingKeySet,
+    parse::Commission,
+    receipt::ReceiptExt as _,
+    registration::fetch_commission,
+    signature::{NodeSignatures, PqProofs},
+    transaction::Transaction,
 };
 
 #[derive(Debug, Clone)]
@@ -117,19 +127,23 @@ where
         StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(&mut contracts).await?,
         StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(&mut contracts).await?,
         StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(&mut contracts).await?,
+        StakeTableContractVersion::V4 => args.deploy_to_stake_table_v3(&mut contracts).await?,
     };
 
     let stake_table = contracts
         .address(Contract::StakeTableProxy)
         .ok_or_else(|| anyhow::anyhow!("StakeTableProxy not deployed"))?;
+    if matches!(stake_table_contract_version, StakeTableContractVersion::V4) {
+        upgrade_stake_table_to_v4(&provider, stake_table).await?;
+    }
     let token = contracts
         .address(Contract::EspTokenProxy)
         .ok_or_else(|| anyhow::anyhow!("EspTokenProxy not deployed"))?;
     let reward_claim = match stake_table_contract_version {
         StakeTableContractVersion::V1 => None,
-        StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => {
-            contracts.address(Contract::RewardClaimProxy)
-        },
+        StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3
+        | StakeTableContractVersion::V4 => contracts.address(Contract::RewardClaimProxy),
     };
 
     Ok(DeployedContracts {
@@ -137,6 +151,31 @@ where
         stake_table,
         reward_claim,
     })
+}
+
+/// Upgrade a V3 stake table proxy to `StakeTableV4`.
+///
+/// The deployer has no V4 step yet, so the tests upgrade the proxy themselves.
+pub async fn upgrade_stake_table_to_v4(
+    provider: &impl Provider,
+    stake_table: Address,
+) -> Result<()> {
+    let v4 = StakeTableV4::deploy_builder(provider)
+        .deploy()
+        .await
+        .context("deploying StakeTableV4")?;
+    let init = StakeTableV4::new(Address::ZERO, provider)
+        .initializeV4()
+        .calldata()
+        .to_owned();
+    let receipt = StakeTableV4::new(stake_table, provider)
+        .upgradeToAndCall(v4, init)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+    anyhow::ensure!(receipt.status(), "upgrading the stake table to V4 failed");
+    Ok(())
 }
 
 pub async fn deploy_contracts_for_testing(
@@ -198,6 +237,10 @@ pub struct TestSystem {
     pub bls_key_pair: BLSKeyPair,
     pub state_key_pair: StateKeyPair,
     pub x25519_keypair: x25519::Keypair,
+    /// Registered by [`Self::register_validator`] on StakeTable V4.
+    pub slh_dsa_key: SlhDsaPrivKey,
+    /// Registered by [`Self::register_validator`] on StakeTable V4, with `slh_dsa_key`.
+    pub ed448_key: Ed448PrivKey,
     pub commission: Commission,
     pub approval_amount: U256,
     pub version: StakeTableContractVersion,
@@ -220,6 +263,27 @@ impl TestSystem {
         }
     }
 
+    /// An SLH-DSA key drawn from `rng`, so that a seeded RNG gives the same key on every run.
+    fn gen_slh_dsa_key(rng: &mut impl RngCore) -> Result<SlhDsaPrivKey> {
+        let mut seed = vec![0u8; <ConsensusParameterSet as ParameterSet>::SEED_LEN];
+        rng.fill_bytes(&mut seed);
+        Ok(SlhDsaPrivKey::from_seed(&seed)?)
+    }
+
+    /// An Ed448 key drawn from `rng`, so that a seeded RNG gives the same key on every run.
+    fn gen_ed448_key(rng: &mut impl RngCore) -> Result<Ed448PrivKey> {
+        let mut secret = [0u8; Ed448PrivKey::LEN];
+        rng.fill_bytes(&mut secret);
+        Ok(Ed448PrivKey::try_from(&secret[..])?)
+    }
+
+    /// Upgrade this system's stake table to V4, as a running network does.
+    pub async fn upgrade_to_v4(&mut self) -> Result<()> {
+        upgrade_stake_table_to_v4(&self.provider, self.stake_table).await?;
+        self.version = StakeTableContractVersion::V4;
+        Ok(())
+    }
+
     pub async fn register_validator(&self) -> Result<()> {
         let payload = NodeSignatures::create(
             self.deployer_address,
@@ -227,26 +291,40 @@ impl TestSystem {
             &self.state_key_pair.clone(),
         );
         let metadata_uri = "https://example.com/metadata".parse()?;
-        let (x25519_key, p2p_addr) = match self.version {
-            StakeTableContractVersion::V3 => (
-                Some(self.x25519_keypair.public_key()),
-                Some("127.0.0.1:8080".parse().unwrap()),
-            ),
-            _ => (None, None),
+        let p2p_addr = "127.0.0.1:8080".parse().unwrap();
+        let tx = match self.version {
+            StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => {
+                Transaction::RegisterValidator {
+                    stake_table: self.stake_table,
+                    commission: self.commission,
+                    metadata_uri,
+                    payload,
+                    version: self.version,
+                    x25519_key: None,
+                    p2p_addr: None,
+                }
+            },
+            StakeTableContractVersion::V3 => Transaction::RegisterValidator {
+                stake_table: self.stake_table,
+                commission: self.commission,
+                metadata_uri,
+                payload,
+                version: self.version,
+                x25519_key: Some(self.x25519_keypair.public_key()),
+                p2p_addr: Some(p2p_addr),
+            },
+            StakeTableContractVersion::V4 => Transaction::RegisterValidatorV4 {
+                stake_table: self.stake_table,
+                commission: self.commission,
+                metadata_uri,
+                schnorr_vk: payload.schnorr_vk,
+                schnorr_signature: payload.schnorr_signature,
+                x25519_key: self.x25519_keypair.public_key(),
+                p2p_addr,
+                pq: PqProofs::create(self.deployer_address, &self.slh_dsa_key, &self.ed448_key)?,
+            },
         };
-        Transaction::RegisterValidator {
-            stake_table: self.stake_table,
-            commission: self.commission,
-            metadata_uri,
-            payload,
-            version: self.version,
-            x25519_key,
-            p2p_addr,
-        }
-        .send(&self.provider)
-        .await?
-        .assert_success()
-        .await?;
+        tx.send(&self.provider).await?.assert_success().await?;
         Ok(())
     }
 
@@ -496,6 +574,8 @@ impl TestSystem {
 
         let mut rng = StdRng::from_seed([42u8; 32]);
         let keys = Self::gen_keys(&mut rng);
+        let slh_dsa_key = Self::gen_slh_dsa_key(&mut rng)?;
+        let ed448_key = Self::gen_ed448_key(&mut rng)?;
 
         Ok(Self {
             provider,
@@ -510,6 +590,8 @@ impl TestSystem {
             bls_key_pair: keys.bls,
             state_key_pair: keys.state,
             x25519_keypair: keys.x25519,
+            slh_dsa_key,
+            ed448_key,
             commission: Commission::try_from("12.34")?,
             approval_amount,
             version: stake_table_contract_version,
@@ -552,6 +634,8 @@ impl TestSystem {
 
         let mut rng = StdRng::from_seed([42u8; 32]);
         let keys = Self::gen_keys(&mut rng);
+        let slh_dsa_key = Self::gen_slh_dsa_key(&mut rng)?;
+        let ed448_key = Self::gen_ed448_key(&mut rng)?;
 
         Ok(Self {
             provider,
@@ -566,6 +650,8 @@ impl TestSystem {
             bls_key_pair: keys.bls,
             state_key_pair: keys.state,
             x25519_keypair: keys.x25519,
+            slh_dsa_key,
+            ed448_key,
             commission: Commission::try_from("12.34")?,
             approval_amount,
             version: StakeTableContractVersion::V3,

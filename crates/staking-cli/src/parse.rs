@@ -1,5 +1,6 @@
-use std::{fmt::Display, str::FromStr as _};
+use std::{ffi::OsStr, fmt::Display, marker::PhantomData, str::FromStr as _};
 
+use clap::{builder::TypedValueParser, error::ErrorKind};
 use derive_more::{Add, From};
 use hotshot_types::{
     light_client::StateSignKey,
@@ -30,6 +31,62 @@ pub fn parse_x25519_key(s: &str) -> Result<x25519::PublicKey, String> {
 
 pub fn parse_x25519_priv_key(s: &str) -> Result<x25519::SecretKey, Tb64Error> {
     TaggedBase64::parse(s)?.try_into()
+}
+
+/// Parses a secret key flag without quoting a rejected value: clap's own error for a value parser
+/// repeats the value, and this one is a secret.
+pub struct SecretKeyParser<K> {
+    what: &'static str,
+    _key: PhantomData<fn() -> K>,
+}
+
+impl<K> SecretKeyParser<K> {
+    /// `what` names the key in an error when clap gives no argument name.
+    pub const fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            _key: PhantomData,
+        }
+    }
+}
+
+impl<K> Clone for SecretKeyParser<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for SecretKeyParser<K> {}
+
+impl<K> TypedValueParser for SecretKeyParser<K>
+where
+    K: for<'a> TryFrom<&'a TaggedBase64> + Clone + Send + Sync + 'static,
+    for<'a> <K as TryFrom<&'a TaggedBase64>>::Error: Display,
+{
+    type Value = K;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<K, clap::Error> {
+        let parsed = value
+            .to_str()
+            .ok_or_else(|| "not UTF-8".to_string())
+            .and_then(|s| {
+                let tb64 = TaggedBase64::parse(s).map_err(|e| e.to_string())?;
+                K::try_from(&tb64).map_err(|e| e.to_string())
+            });
+        parsed.map_err(|reason| {
+            let arg = arg.map_or_else(|| self.what.to_string(), |a| a.to_string());
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value for '{arg}': {reason}\n"),
+            )
+            .with_cmd(cmd)
+        })
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Add)]

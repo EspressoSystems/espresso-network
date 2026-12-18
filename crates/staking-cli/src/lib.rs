@@ -16,13 +16,18 @@ pub(crate) use hotshot_types::{
     x25519,
 };
 pub(crate) use jf_signature::bls_over_bn254::KeyPair as BLSKeyPair;
-use keys::EspressoKeyArgs;
+use keys::{EspressoKeyArgs, PqKeyArgs};
 use metadata::MetadataUriArgs;
 use output::OutputFormat;
 use serde::{Deserialize, Serialize};
 use signature::OutputArgs;
 use thiserror::Error;
 use url::Url;
+
+// `stake-table` replays the events of the stake table contract, and those of StakeTableV4 carry
+// SLH-DSA proofs. Without the `openssl` feature of hotshot-types it checks them with `fips205`,
+// where the nodes use OpenSSL (doc/cargo-features.md).
+const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 pub(crate) mod claim;
 mod cli;
@@ -60,7 +65,7 @@ pub use parse::Commission;
 // Used by sequencer tests.
 pub use registration::{fetch_commission, update_commission, update_network_config};
 // Used by staking-cli integration tests.
-pub use signature::NodeSignatures;
+pub use signature::{NodeSignatures, SlhDsaProof};
 // Used by staking-cli integration tests.
 pub use transaction::Transaction;
 // Used by staking-cli integration tests.
@@ -430,11 +435,25 @@ pub(crate) enum Commands {
         /// Do not check if the address is reachable.
         #[clap(long)]
         skip_reachability_check: bool,
+
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
     },
     /// Update a validators Espresso consensus signing keys.
     UpdateConsensusKeys {
         #[clap(flatten)]
         signature_args: signature::NodeSignatureArgs,
+
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
+    },
+    /// Set or replace a validator's SLH-DSA key and Ed448 key. Needs a V4 stake table.
+    UpdateSlhDsaKey {
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
+
+        #[clap(flatten)]
+        espresso_key_args: EspressoKeyArgs,
     },
     /// Deregister a validator.
     DeregisterValidator {},

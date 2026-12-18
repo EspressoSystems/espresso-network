@@ -767,9 +767,13 @@ impl<T: NodeType> Consensus<T> {
     /// The scheme is the one this node's signer signs its own votes of
     /// `epoch` with, so the two cannot disagree. The signer reads the epoch's
     /// stake table from memory, where the check of the certificate found it.
-    /// Should it be gone since, the scheme reads as BLS and the certificate is
-    /// relayed, as every certificate was before: a relay too many costs
-    /// bandwidth, and one too few leaves a peer that missed the votes waiting.
+    /// Should it be gone since, the signer's scheme for an epoch not in memory
+    /// applies: SLH-DSA from the membership's first SLH-DSA epoch on, so the
+    /// certificate is withheld, as one of a loaded SLH-DSA epoch is. Below that
+    /// epoch, or with no SLH-DSA epoch known, it reads as BLS and the
+    /// certificate is relayed, as every certificate was before: a relay too
+    /// many costs bandwidth, and one too few leaves a peer that missed the
+    /// votes waiting.
     fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
         #[cfg(test)]
         if self.unrelayed_from.is_some_and(|first| epoch >= first) {

@@ -32,6 +32,32 @@
   },
   {
     "type": "function",
+    "name": "ED448_KEY_LENGTH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "ED448_SIG_LENGTH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "MAX_COMMISSION_BPS",
     "inputs": [],
     "outputs": [
@@ -305,6 +331,25 @@
     "inputs": [],
     "outputs": [],
     "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "ed448Keys",
+    "inputs": [
+      {
+        "name": "ed448Key",
+        "type": "bytes",
+        "internalType": "bytes"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "used",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -937,6 +982,16 @@
         "name": "slhDsaSig",
         "type": "bytes",
         "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
+        "type": "bytes",
+        "internalType": "bytes"
       }
     ],
     "outputs": [],
@@ -1352,6 +1407,16 @@
         "name": "slhDsaSig",
         "type": "bytes",
         "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
+        "type": "bytes",
+        "internalType": "bytes"
       }
     ],
     "outputs": [],
@@ -1425,6 +1490,16 @@
       },
       {
         "name": "slhDsaSig",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
         "type": "bytes",
         "internalType": "bytes"
       }
@@ -1769,6 +1844,18 @@
         "type": "bytes",
         "indexed": false,
         "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
       }
     ],
     "anonymous": false
@@ -2026,6 +2113,18 @@
       },
       {
         "name": "slhDsaSig",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
         "type": "bytes",
         "indexed": false,
         "internalType": "bytes"
@@ -2514,6 +2613,18 @@
         "type": "bytes",
         "indexed": false,
         "internalType": "bytes"
+      },
+      {
+        "name": "ed448VK",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
+      },
+      {
+        "name": "ed448Sig",
+        "type": "bytes",
+        "indexed": false,
+        "internalType": "bytes"
       }
     ],
     "anonymous": false
@@ -2688,6 +2799,11 @@
   },
   {
     "type": "error",
+    "name": "Ed448KeyAlreadyUsed",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "EnforcedPause",
     "inputs": []
   },
@@ -2741,6 +2857,16 @@
   {
     "type": "error",
     "name": "InvalidCommission",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidEd448Key",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidEd448Sig",
     "inputs": []
   },
   {

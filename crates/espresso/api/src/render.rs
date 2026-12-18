@@ -6,7 +6,7 @@ use ark_serialize::CanonicalSerialize;
 use espresso_types::{
     AccountQueryData, BuilderSignature, FeeAccount, FeeAccountProof, FeeInfo, FeeMerkleProof,
     Header, L1BlockInfo, NamespaceProofQueryData, NsProof, Payload, PubKey, SeqTypes, Transaction,
-    TxProof,
+    TxProof, ValidatorAccounts,
     config::PublicNetworkConfig,
     v0_3::{
         self, AvidMIncorrectEncodingNsProof, AvidMNsProof, RegisteredValidator,
@@ -18,7 +18,10 @@ use espresso_types::{
     v0_6::AvidmGf2NsProof,
 };
 use hotshot_contract_adapter::{
-    sol_types::{EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol},
+    sol_types::{
+        EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol,
+        stake_table_v4::EdOnBN254::EdOnBN254Point as EdOnBN254PointV4,
+    },
     stake_table::SlhDsaKeyBytes,
 };
 use hotshot_query_service_types::{
@@ -347,10 +350,13 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
     fn from(peer: PeerConfig<SeqTypes>) -> Self {
         proto::PeerConfig {
             stake_table_entry: Some(proto::StakeTableEntry {
-                stake_key: Some(proto::BlsPublicKey {
-                    key: peer.stake_table_entry.stake_key.to_string(),
-                }),
+                #[expect(
+                    deprecated,
+                    reason = "v2 serves `stake_key` until clients have moved to `consensus_key`"
+                )]
+                stake_key: bls_public_key(&peer.stake_table_entry.stake_key),
                 stake_amount: format!("{:#x}", peer.stake_table_entry.stake_amount),
+                consensus_key: Some(peer.stake_table_entry.stake_key.into()),
             }),
             state_ver_key: Some(proto::SchnorrPublicKey {
                 key: peer.state_ver_key.to_string(),
@@ -359,15 +365,43 @@ impl From<PeerConfig<SeqTypes>> for proto::PeerConfig {
                 p2p_addr: info.p2p_addr.unbracketed_string(),
                 x25519_key: info.x25519_key.to_string(),
             }),
+            account: None,
         }
     }
 }
 
-impl From<StakeTableWithEpochNumber<SeqTypes>> for proto::StakeTableResponse {
-    fn from(table: StakeTableWithEpochNumber<SeqTypes>) -> Self {
+impl From<PubKey> for proto::ConsensusPublicKey {
+    fn from(key: PubKey) -> Self {
+        Self {
+            key: key.to_string(),
+        }
+    }
+}
+
+/// The key as the deprecated BLS-typed fields name it, which only a BLS key can be.
+fn bls_public_key(key: &PubKey) -> Option<proto::BlsPublicKey> {
+    match key {
+        PubKey::Bls(_) => Some(proto::BlsPublicKey {
+            key: key.to_string(),
+        }),
+        PubKey::SlhDsa(_) => None,
+    }
+}
+
+impl From<(StakeTableWithEpochNumber<SeqTypes>, &ValidatorAccounts)> for proto::StakeTableResponse {
+    fn from((table, accounts): (StakeTableWithEpochNumber<SeqTypes>, &ValidatorAccounts)) -> Self {
         Self {
             epoch: table.epoch.map(|epoch| *epoch),
-            stake_table: table.stake_table.into_iter().map(Into::into).collect(),
+            stake_table: table
+                .stake_table
+                .into_iter()
+                .map(|peer| proto::PeerConfig {
+                    account: accounts
+                        .get(&peer.stake_table_entry.stake_key)
+                        .map(|account| format!("{account:#x}")),
+                    ..peer.into()
+                })
+                .collect(),
         }
     }
 }
@@ -407,20 +441,23 @@ impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
     }
 }
 
-impl From<HashMap<PubKey, f64>> for proto::ParticipationResponse {
-    fn from(fractions: HashMap<PubKey, f64>) -> Self {
-        let mut entries: Vec<(String, f64)> = fractions
-            .into_iter()
-            .map(|(key, participation)| (key.to_string(), participation))
-            .collect();
+impl From<(HashMap<PubKey, f64>, &ValidatorAccounts)> for proto::ParticipationResponse {
+    fn from((fractions, accounts): (HashMap<PubKey, f64>, &ValidatorAccounts)) -> Self {
+        let mut fractions: Vec<(PubKey, f64)> = fractions.into_iter().collect();
         // v1 serves a map, so the order is undefined.
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        fractions.sort_by_cached_key(|(key, _)| key.to_string());
         proto::ParticipationResponse {
-            participation: entries
+            participation: fractions
                 .into_iter()
                 .map(|(key, participation)| proto::ParticipationEntry {
-                    key: Some(proto::BlsPublicKey { key }),
+                    #[expect(
+                        deprecated,
+                        reason = "v2 serves `key` until clients have moved to `consensus_key`"
+                    )]
+                    key: bls_public_key(&key),
                     participation,
+                    consensus_key: Some(key.into()),
+                    account: accounts.get(&key).map(|account| format!("{account:#x}")),
                 })
                 .collect(),
         }
@@ -1338,6 +1375,39 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 validator: format!("{:#x}", event.validator),
                 p2p_addr: event.p2pAddr.clone(),
             }),
+            StakeTableEvent::RegisterV4(event) => Event::RegisterV4(proto::ValidatorRegisteredV4 {
+                account: format!("{:#x}", event.account),
+                schnorr_vk: Some((&event.schnorrVK).into()),
+                commission: u32::from(event.commission),
+                schnorr_sig: event.schnorrSig.to_vec(),
+                metadata_uri: event.metadataUri.clone(),
+                x25519_key: event.x25519Key.to_vec(),
+                p2p_addr: event.p2pAddr.clone(),
+                slh_dsa_vk: event.slhDsaVK.to_vec(),
+                slh_dsa_sig: event.slhDsaSig.to_vec(),
+                ed448_vk: event.ed448VK.to_vec(),
+                ed448_sig: event.ed448Sig.to_vec(),
+            }),
+            StakeTableEvent::SlhDsaKeyUpdate(event) => {
+                Event::SlhDsaKeyUpdate(proto::SlhDsaKeyUpdated {
+                    validator: format!("{:#x}", event.validator),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                    ed448_vk: event.ed448VK.to_vec(),
+                    ed448_sig: event.ed448Sig.to_vec(),
+                })
+            },
+            StakeTableEvent::KeyUpdateV4(event) => {
+                Event::KeyUpdateV4(proto::ConsensusKeysUpdatedV4 {
+                    account: format!("{:#x}", event.account),
+                    schnorr_vk: Some((&event.schnorrVK).into()),
+                    schnorr_sig: event.schnorrSig.to_vec(),
+                    slh_dsa_vk: event.slhDsaVK.to_vec(),
+                    slh_dsa_sig: event.slhDsaSig.to_vec(),
+                    ed448_vk: event.ed448VK.to_vec(),
+                    ed448_sig: event.ed448Sig.to_vec(),
+                })
+            },
         };
         proto::StakeTableEvent { event: Some(arm) }
     }
@@ -1369,6 +1439,13 @@ impl From<&EdOnBN254PointSol> for proto::EdOnBn254Point {
             x: format!("{:#x}", point.x),
             y: format!("{:#x}", point.y),
         }
+    }
+}
+
+// The StakeTableV4 bindings have their own type for the same Solidity struct.
+impl From<&EdOnBN254PointV4> for proto::EdOnBn254Point {
+    fn from(point: &EdOnBN254PointV4) -> Self {
+        (&EdOnBN254PointSol::from(point.clone())).into()
     }
 }
 

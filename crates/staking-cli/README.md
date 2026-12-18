@@ -101,6 +101,7 @@ Commands:
   account                 Print the signer account address
   register-validator      Register to become a validator
   update-consensus-keys   Update a validators Espresso consensus signing keys
+  update-slh-dsa-key      Set or replace a validator's SLH-DSA key and Ed448 key. Needs a V4 stake table
   deregister-validator    Deregister a validator
   update-commission       Update validator commission rate
   update-metadata-uri     Update validator metadata URL
@@ -581,38 +582,45 @@ networking key. There are two ways to supply them:
 
 1. **Individually**: `--consensus-private-key`, `--state-private-key` and `--x25519-key`, or a pre-signed payload (see
    [Exporting Node Signatures](#exporting-node-signatures)).
-2. **From the node key mnemonic**: `--espresso-mnemonic`, optionally with `--espresso-key-index` (default `0`). All
-   three keys are derived with the same derivation `espresso-node` performs at startup, so a single mnemonic configures
-   both the node and its on-chain registration.
+2. **From the node key mnemonic**: `--espresso-mnemonic`, optionally with `--espresso-key-index` (default `0`). All keys
+   are derived with the same derivation `espresso-node` performs at startup, so a single mnemonic configures both the
+   node and its on-chain registration.
+
+On a V4 stake table, `register-validator`, `update-consensus-keys` and `update-slh-dsa-key` also need the node's two
+post-quantum keys: its SLH-DSA key and its Ed448 key. The mnemonic derives both, as `espresso-node` does; without a
+mnemonic, pass `--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`) and `--ed448-private-key` (env `ED448_PRIVATE_KEY`),
+each of which needs the other. A pre-signed payload does not supply them, so the mnemonic or the keys must be on the
+host that sends the transaction.
 
 **The Espresso mnemonic is not the Ethereum wallet mnemonic.** They are independent and both may be given:
 
-|               | Ethereum wallet                    | Espresso node keys                       |
-| ------------- | ---------------------------------- | ---------------------------------------- |
-| Derives       | the L1 account that signs and pays | the BLS, Schnorr state and x25519 keys   |
-| Flag          | `--mnemonic`                       | `--espresso-mnemonic`                    |
-| Env var       | `MNEMONIC`                         | `ESPRESSO_NODE_KEY_MNEMONIC`             |
-| Index flag    | `--account-index`                  | `--espresso-key-index`                   |
-| Index env var | `ACCOUNT_INDEX`                    | `ESPRESSO_NODE_KEY_INDEX`                |
-| Position      | before the command                 | after the command                        |
-| Config file   | written by `init`                  | never read from or written to the config |
+|               | Ethereum wallet                    | Espresso node keys                               |
+| ------------- | ---------------------------------- | ------------------------------------------------ |
+| Derives       | the L1 account that signs and pays | the BLS, Schnorr, x25519, SLH-DSA and Ed448 keys |
+| Flag          | `--mnemonic`                       | `--espresso-mnemonic`                            |
+| Env var       | `MNEMONIC`                         | `ESPRESSO_NODE_KEY_MNEMONIC`                     |
+| Index flag    | `--account-index`                  | `--espresso-key-index`                           |
+| Index env var | `ACCOUNT_INDEX`                    | `ESPRESSO_NODE_KEY_INDEX`                        |
+| Position      | before the command                 | after the command                                |
+| Config file   | written by `init`                  | never read from or written to the config         |
 
 The Espresso mnemonic is accepted only as a flag or an environment variable. `init` rejects it, so it never reaches the
 config file.
 
-It is accepted by `register-validator`, `update-consensus-keys`, `update-x25519-key`, `update-network-config` and
-`export-node-signatures`. On V1 and V2 stake tables only the BLS and Schnorr keys are used, because those contracts do
-not record an x25519 key.
+It is accepted by `register-validator`, `update-consensus-keys`, `update-slh-dsa-key`, `update-x25519-key`,
+`update-network-config` and `export-node-signatures`. On V1 and V2 stake tables only the BLS and Schnorr keys are used,
+because those contracts do not record an x25519 key. The SLH-DSA and Ed448 keys are used only on V4 stake tables.
 
-Passing it together with a key it derives (`--consensus-private-key`, `--state-private-key`, `--node-signatures` or
-`--x25519-key`) is an error, not a precedence rule, so a stale key cannot silently replace a derived one. The check
-counts environment variables as well as flags, so the error can name a flag you did not type. `--espresso-key-index`
-needs a mnemonic, the same combination `espresso-node` requires.
+Passing it together with a key it derives (`--consensus-private-key`, `--state-private-key`, `--node-signatures`,
+`--x25519-key`, `--slh-dsa-private-key` or `--ed448-private-key`) is an error, not a precedence rule, so a stale key
+cannot silently replace a derived one. The check counts environment variables as well as flags, so the error can name a
+flag you did not type. `--espresso-key-index` needs a mnemonic, the same combination `espresso-node` requires.
 
 Only the mnemonic is supported, not the node's other key sources. `espresso-node` resolves `ESPRESSO_NODE_KEY_FILE` and
 the individual `ESPRESSO_NODE_PRIVATE_*` variables ahead of its mnemonic, so a host that sets one of them runs a key
 this CLI would not derive; setting one alongside `--espresso-mnemonic` is therefore an error. Pass those keys with
-`--consensus-private-key`, `--state-private-key` and `--x25519-key` instead.
+`--consensus-private-key`, `--state-private-key`, `--x25519-key`, `--slh-dsa-private-key` and `--ed448-private-key`
+instead.
 
 The environment variable names are the ones `espresso-node` itself reads, so on a host that already has the node
 mnemonic in its environment no extra flags are needed:
@@ -625,10 +633,13 @@ staking-cli register-validator --commission 4.99 \
     --p2p-addr validator.example.com:9000
 ```
 
+On a V4 stake table the mnemonic also supplies the SLH-DSA and Ed448 keys, so the same command works there.
+
 **Security:** the mnemonic is the validator's consensus identity, and it derives every keyset index, not just the one in
 use. Prefer the environment variable over the command line, where it is visible in the process list and the shell
 history. To keep Espresso and Ethereum keys on separate hosts, pre-sign instead (see
-[Exporting Node Signatures](#exporting-node-signatures)).
+[Exporting Node Signatures](#exporting-node-signatures)). On a V4 stake table this works only in part: the SLH-DSA and
+Ed448 keys, or the mnemonic, must still be on the host that sends the transaction.
 
 ### Registering a validator
 
@@ -696,13 +707,22 @@ staking-cli register-validator \
     --p2p-addr validator.example.com:9000
 ```
 
-The `--x25519-key` and `--p2p-addr` arguments configure cliquenet peer discovery and are **required** on V3 stake
+On a V4 stake table, registration also needs the node's SLH-DSA key and Ed448 key: from `--espresso-mnemonic`, or else
+`--slh-dsa-private-key` (env `SLH_DSA_PRIVATE_KEY`, the tagged base64 key the node reads from
+`ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`) and `--ed448-private-key` (env `ED448_PRIVATE_KEY`, the key the node reads from
+`ESPRESSO_NODE_PRIVATE_ED448_KEY`). The CLI signs your Ethereum address with each, the proofs of possession nodes check.
+V4 registers no BLS key: such a validator takes part in consensus only from the switch to the post-quantum keys. The CLI
+still needs the BLS key (directly, from the mnemonic or in a pre-signed payload): it checks the metadata URI against it,
+but does not send it. Older stake tables refuse `--slh-dsa-private-key` and `--ed448-private-key`.
+
+The `--x25519-key` and `--p2p-addr` arguments configure cliquenet peer discovery and are **required** on V3 and V4 stake
 tables, unless `--espresso-mnemonic` supplies the x25519 key, in which case `--x25519-key` must be omitted. See
 [Configuring networking](#configuring-networking-x25519-key-and-p2p-address) for how to generate the x25519 key and the
 accepted address format.
 
 To avoid keys on the command line, use env vars (`CONSENSUS_PRIVATE_KEY`, `STATE_PRIVATE_KEY`, `X25519_KEY`, `P2P_ADDR`,
-or `ESPRESSO_NODE_KEY_MNEMONIC`) or pre-signed signatures (see [Exporting Node Signatures](#exporting-node-signatures)):
+`SLH_DSA_PRIVATE_KEY`, `ED448_PRIVATE_KEY`, or `ESPRESSO_NODE_KEY_MNEMONIC`) or pre-signed signatures (see
+[Exporting Node Signatures](#exporting-node-signatures)):
 
 ```bash
 staking-cli register-validator --node-signatures signatures.json --commission 4.99 \
@@ -713,7 +733,7 @@ staking-cli register-validator --node-signatures signatures.json --commission 4.
 Notes:
 
 - Each Ethereum account needs gas funds (~300k gas for registration)
-- Each BLS key can only be registered once
+- Each BLS key (V1 to V3), each SLH-DSA key and each Ed448 key (V4) can only be registered once
 - Each Ethereum account can only register one validator
 - Commission can be updated later via `update-commission` (subject to rate limits)
 - Metadata URL can be updated anytime via `update-metadata-uri`
@@ -814,6 +834,38 @@ staking-cli deregister-validator
     staking-cli update-consensus-keys --node-signatures signatures.toml --format toml
     ```
 
+    On a V4 stake table, add `--slh-dsa-private-key` and `--ed448-private-key` (env `SLH_DSA_PRIVATE_KEY` and
+    `ED448_PRIVATE_KEY`), unless `--espresso-mnemonic` supplies them: V4 rotates the state key, the SLH-DSA key and the
+    Ed448 key together, and keeps the registered BLS key. The command refuses a BLS key other than the registered one,
+    because the node must keep signing with it until the network switches to SLH-DSA. So on V4 pass the registered key
+    with `--consensus-private-key` and the new one with `--state-private-key`. For a validator with a registered BLS
+    key, `--espresso-mnemonic` cannot rotate keys on V4: one key index derives both keys, and the contract refuses a
+    state key that is already registered. A validator registered on V4 has no BLS key: the command warns and sends no
+    BLS key.
+
+### Setting your SLH-DSA and Ed448 keys (StakeTable V4)
+
+Once the stake table contract is on V4, every validator registers the SLH-DSA key and the Ed448 key its node signs with,
+in one call. The keys must be on chain two to three epochs before the network switches to the post-quantum keys, or the
+validator cannot vote after the switch.
+
+```bash
+staking-cli update-slh-dsa-key --slh-dsa-private-key SLH_DSA_SHA2_128F_SIGNING_KEY~... \
+    --ed448-private-key ED448_SIGNING_KEY~...
+```
+
+The keys are the tagged base64 private keys the node reads from `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY` and
+`ESPRESSO_NODE_PRIVATE_ED448_KEY`; they can also come from the `SLH_DSA_PRIVATE_KEY` and `ED448_PRIVATE_KEY` environment
+variables. A node that derives its keys from a mnemonic derives both keys too; then pass the same mnemonic and index
+instead:
+
+```bash
+staking-cli update-slh-dsa-key --espresso-mnemonic MNEMONIC --espresso-key-index 0
+```
+
+Each SLH-DSA key and each Ed448 key can be registered once: to replace a key, register a new pair. The CLI signs your
+Ethereum address with both keys; with `--export-calldata` it signs `--sender-address`.
+
 ### Configuring networking (x25519 key and p2p address)
 
 Validators connect over cliquenet, a fully-connected, x25519-encrypted mesh that replaces the CDN and libp2p networking.
@@ -874,6 +926,11 @@ when the name only resolves once the node is deployed.
 
 To avoid mixing Espresso and Ethereum keys on a single host we can pre-sign the validator address for registration and
 key updates. The exported payload can later be used to build the Ethereum transaction on another host.
+
+The payload holds the BLS and Schnorr proofs only. On a V4 stake table, `register-validator` and `update-consensus-keys`
+also need the SLH-DSA and Ed448 keys (`--slh-dsa-private-key` and `--ed448-private-key`, or `--espresso-mnemonic`), so
+they must be on the host that sends the transaction. Pre-signing keeps all Espresso keys off that host only on V1 to V3
+stake tables.
 
 ```bash
 staking-cli export-node-signatures --address 0x12...34 \

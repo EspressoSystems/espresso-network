@@ -7,12 +7,14 @@ use alloy::{
     network::{Ethereum, EthereumWallet, NetworkWallet},
     primitives::Address,
 };
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use clap::Args;
-use hotshot_contract_adapter::stake_table;
+use hotshot_contract_adapter::stake_table::{self, SlhDsaKeyBytes};
 use hotshot_types::{
+    ed448::{Ed448PrivKey, Ed448PubKey, Ed448Signature},
     light_client::{StateKeyPair, StateSignature, StateVerKey},
     signature_key::BLSPubKey,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
 };
 use jf_signature::bls_over_bn254;
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,95 @@ pub struct NodeSignatures {
     pub schnorr_vk: StateVerKey,
     /// Schnorr signature over the address
     pub schnorr_signature: StateSignature,
+}
+
+// Signing needs `openssl`, which verification no longer does: without this, a build that dropped
+// the feature from `[dependencies]` would fail only when a command signs.
+const _: () = assert!(
+    hotshot_types::slh_dsa::SUPPORTED,
+    "staking-cli signs with SLH-DSA: enable the `openssl` feature of hotshot-types"
+);
+
+/// An SLH-DSA key and its signature over a validator's Ethereum address: the proof of possession
+/// that `StakeTableV4` stores and nodes check.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlhDsaProof {
+    /// SLH-DSA public key
+    pub slh_dsa_vk: SlhDsaPubKey,
+    /// SLH-DSA signature over the address
+    pub slh_dsa_signature: SlhDsaSignature,
+}
+
+impl SlhDsaProof {
+    /// Sign `address` with `key`.
+    pub fn create(address: Address, key: &SlhDsaPrivKey) -> anyhow::Result<Self> {
+        Ok(Self {
+            slh_dsa_vk: key.public_key(),
+            slh_dsa_signature: stake_table::sign_address_slh_dsa(key, address)?,
+        })
+    }
+
+    /// Check that the signature signs `address` with the key, as nodes check it.
+    pub fn verify(&self, address: Address) -> anyhow::Result<()> {
+        stake_table::authenticate_slh_dsa_sig(
+            &self.key_bytes()?,
+            address,
+            self.slh_dsa_signature.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// The key in the form `StakeTableV4` stores it.
+    pub fn key_bytes(&self) -> anyhow::Result<SlhDsaKeyBytes> {
+        let bytes: [u8; 32] = self
+            .slh_dsa_vk
+            .as_bytes()
+            .try_into()
+            .context("StakeTableV4 stores an SLH-DSA key of 32 bytes")?;
+        Ok(bytes.into())
+    }
+}
+
+/// An Ed448 key and its signature over a validator's Ethereum address: the second proof of
+/// possession that `StakeTableV4` stores and nodes check.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ed448Proof {
+    /// Ed448 public key
+    pub ed448_vk: Ed448PubKey,
+    /// Ed448 signature over the address
+    pub ed448_signature: Ed448Signature,
+}
+
+impl Ed448Proof {
+    /// Sign `address` with `key`.
+    pub fn create(address: Address, key: &Ed448PrivKey) -> anyhow::Result<Self> {
+        Ok(Self {
+            ed448_vk: key.public_key(),
+            ed448_signature: stake_table::sign_address_ed448(key, address)?,
+        })
+    }
+}
+
+/// Both post-quantum proofs of one `StakeTableV4` call, over one address. `StakeTableV4` sets the
+/// SLH-DSA key and the Ed448 key only together.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqProofs {
+    pub slh_dsa: SlhDsaProof,
+    pub ed448: Ed448Proof,
+}
+
+impl PqProofs {
+    /// Sign `address` with both keys.
+    pub fn create(
+        address: Address,
+        slh_dsa: &SlhDsaPrivKey,
+        ed448: &Ed448PrivKey,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            slh_dsa: SlhDsaProof::create(address, slh_dsa)?,
+            ed448: Ed448Proof::create(address, ed448)?,
+        })
+    }
 }
 
 /// Represents either keys for signing or a pre-prepared node signature source
