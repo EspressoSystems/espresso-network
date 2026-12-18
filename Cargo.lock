@@ -4042,6 +4042,7 @@ dependencies = [
  "derivative",
  "espresso-utils",
  "flate2",
+ "hotshot-types",
  "jf-signature",
  "opentelemetry",
  "opentelemetry-appender-tracing",

@@ -9,6 +9,7 @@ use espresso_telemetry::{
     TelemetryHandle, TelemetryOptions, UnauthenticatedToken, init,
     remote_write::{TimeSeries, WriteRequest},
 };
+use hotshot_types::slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey};
 use jf_signature::{
     SignatureScheme,
     bls_over_bn254::{BLSOverBN254CurveSignatureScheme, SignKey},
@@ -231,6 +232,58 @@ async fn telemetry_jwt_mint_ok() {
     let authed = token.verify(60).expect("token verifies");
     assert_eq!(authed.node_name(), Some("node-42"));
     assert_eq!(authed.company_name(), Some("acme"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telemetry_ships_an_slh_dsa_token_with_both_signals() {
+    let port = reserve_port();
+    let captured = start_mock_otlp(port).await;
+    let endpoint: Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+
+    let registry = Arc::new(prometheus::Registry::new());
+    let counter =
+        Counter::with_opts(Opts::new("slh_dsa_token_test_total", "test counter")).unwrap();
+    registry.register(Box::new(counter)).unwrap();
+
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let opts = telemetry_opts(1);
+    let (handle, _warnings) =
+        init(&opts, &key, None, None, &endpoint, Some(registry)).expect("init succeeds");
+    let handle = handle.expect("telemetry enabled returns handle");
+
+    let subscriber = build_subscriber(std::io::sink, handle.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("hello from an SLH-DSA node");
+    });
+    let metrics = wait_for_path(&captured, "/api/v1/write", 1, Duration::from_secs(8)).await;
+    handle.shutdown();
+    let logs = wait_for_path(&captured, "/v1/logs", 1, Duration::from_secs(5)).await;
+
+    assert!(!metrics.is_empty(), "no metrics push arrived");
+    assert!(!logs.is_empty(), "no log export arrived");
+    // The tag, its separator and twelve characters of the key.
+    let slug_len = SlhDsaPubKey::TAG.len() + 13;
+    let instance = format!("unk-unk-{}", &key.public_key().to_string()[..slug_len]).to_lowercase();
+    for (path, headers, _) in metrics.iter().chain(&logs) {
+        let jwt = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_else(|| panic!("{path} carries no bearer token"));
+        let authed = UnauthenticatedToken::parse(jwt)
+            .expect("parseable JWT")
+            .verify(60)
+            .expect("token verifies");
+        assert_eq!(authed.pubkey_str(), key.public_key().to_string(), "{path}");
+    }
+
+    let write = decode_remote_write(&metrics[0].2);
+    assert!(write.timeseries.iter().all(|series| {
+        series
+            .labels
+            .iter()
+            .any(|label| label.name == "instance" && label.value == instance)
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread")]

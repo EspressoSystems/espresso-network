@@ -13,6 +13,7 @@ base64 = { workspace = true }
 clap = { workspace = true }
 derivative = { workspace = true }
 espresso-utils = { workspace = true }
+hotshot-types = { workspace = true, features = ["openssl"] }
 jf-signature = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-appender-tracing = { workspace = true }
