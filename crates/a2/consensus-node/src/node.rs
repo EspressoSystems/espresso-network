@@ -227,7 +227,8 @@ pub async fn run_with(
     let (payloads, acks) = PayloadQueue::with_capacity(max_unacked_payloads);
     let writer = Writer::new(consensus_store.clone(), &loaded, payloads.clone(), acks)
         .with_decide_log_heights(decide_log_heights)
-        .with_decided_state(Arc::new(EspressoState));
+        .with_decided_state(Arc::new(EspressoState))
+        .with_metrics(&*metrics);
     let initializer = initializer(state, upgrade, &loaded, &membership_store).await?;
     let upgrade_lock = restored_upgrade_lock(upgrade, &initializer);
     let version = running_version(&upgrade_lock);

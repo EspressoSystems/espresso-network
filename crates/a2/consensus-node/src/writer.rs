@@ -14,11 +14,13 @@ use std::{
     collections::{BTreeMap, VecDeque},
     mem,
     sync::Arc,
+    time::Instant,
 };
 
 use bytes::Bytes;
 use consensus_api::discovery::SignedServiceRecord;
 use consensus_store::{Batch, Store};
+use hotshot_metrics::{Histogram, Metrics, NoMetrics};
 use hotshot_new_protocol::{
     helpers::proposal_commitment,
     message::Proposal,
@@ -139,6 +141,31 @@ pub struct Writer<T: NodeType, S> {
 
     /// What of the decided leaves' states their decide log entries carry, if anything.
     decided_state: Option<Arc<dyn DecidedState<T>>>,
+
+    /// When each payload the queue holds was offered. Like the queue, it holds a payload until
+    /// a store acknowledges it.
+    offered: BTreeMap<Acked, Instant>,
+
+    metrics: PayloadMetrics,
+}
+
+/// How long votes wait for stored payloads.
+struct PayloadMetrics {
+    /// From offering a payload until a store acknowledges it.
+    acked: Box<dyn Histogram>,
+
+    /// From offering a payload until its acknowledgement is durable, which a vote waits for.
+    durable: Box<dyn Histogram>,
+}
+
+impl PayloadMetrics {
+    fn new(metrics: &dyn Metrics) -> Self {
+        let seconds = || Some("seconds".to_string());
+        Self {
+            acked: metrics.create_histogram("payload_ack_duration".into(), seconds()),
+            durable: metrics.create_histogram("payload_durable_duration".into(), seconds()),
+        }
+    }
 }
 
 impl<T: NodeType, S: Store> Writer<T, S> {
@@ -168,7 +195,16 @@ impl<T: NodeType, S: Store> Writer<T, S> {
             acks,
             foreign,
             decided_state: None,
+            offered: BTreeMap::new(),
+            metrics: PayloadMetrics::new(&NoMetrics),
         }
+    }
+
+    /// Records in `metrics` how long votes wait for stored payloads. Without it nothing is
+    /// recorded.
+    pub fn with_metrics(mut self, metrics: &dyn Metrics) -> Self {
+        self.metrics = PayloadMetrics::new(metrics);
+        self
     }
 
     /// Sets how many heights the decide log holds at most.
@@ -278,6 +314,11 @@ impl<T: NodeType, S: Store> Writer<T, S> {
 
     /// Persists that a store acknowledged the payload `acked`, and reports it once durable.
     fn payload_acked(&mut self, (view, commitment): Acked) {
+        if let Some(offered) = self.offered.get(&(view, commitment)) {
+            self.metrics
+                .acked
+                .add_point(offered.elapsed().as_secs_f64());
+        }
         let written = store::put_payload_ack(&mut self.pending.batch, view, &commitment);
         self.queued(written, StorageOutput::Payload(view, commitment));
     }
@@ -359,6 +400,9 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
             warn!(%view, "payload with a VID commitment before V2; not offered to the stores");
             return;
         };
+        self.offered
+            .entry((view, commitment))
+            .or_insert_with(Instant::now);
         self.payloads.offer(Offer {
             view,
             commitment,
@@ -494,6 +538,13 @@ impl<T: NodeType, S: Store> ConsensusStorage<T> for Writer<T, S> {
                 return Err(err);
             }
             if let Some(output) = self.durable.pop_front() {
+                if let StorageOutput::Payload(view, commitment) = &output
+                    && let Some(offered) = self.offered.remove(&(*view, *commitment))
+                {
+                    self.metrics
+                        .durable
+                        .add_point(offered.elapsed().as_secs_f64());
+                }
                 return Ok(output);
             }
             self.start();

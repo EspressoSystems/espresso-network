@@ -18,6 +18,7 @@ use hotshot_example_types::{
     node_types::TestTypes,
     state_types::TestStateDelta,
 };
+use hotshot_metrics::prometheus::PrometheusMetrics;
 use hotshot_new_protocol::{
     message::Proposal,
     state::StateEntry,
@@ -919,6 +920,49 @@ async fn persists_payload_acknowledgements() {
     writer.gc(view + 1);
     settle(&mut writer).await;
     assert!(store.load().unwrap().stored_payloads.is_empty());
+}
+
+/// Each payload counts once when a store acknowledges it and once when the acknowledgement is
+/// durable, also when it was offered twice, and then is forgotten.
+#[tokio::test]
+async fn times_the_wait_for_stored_payloads() {
+    let (_, store) = writer();
+    let metrics = PrometheusMetrics::default();
+    let (writer, queue) = with_queue(&store, PayloadQueue::new());
+    let mut writer = writer.with_metrics(&metrics);
+    let view = ViewNumber::new(3);
+    for _ in 0..2 {
+        writer.append_da(
+            view,
+            EpochNumber::new(1),
+            TestBlockPayload::genesis(),
+            TestMetadata {
+                num_transactions: 0,
+            },
+            VidCommitment::V2(commitment(3)),
+        );
+    }
+    assert_eq!(count(&metrics, "payload_durable_duration"), 0);
+
+    queue.ack((view, commitment(3)));
+    assert_eq!(
+        durable(&mut writer, 1).await,
+        [StorageOutput::Payload(view, commitment(3))]
+    );
+    assert_eq!(count(&metrics, "payload_ack_duration"), 1);
+    assert_eq!(count(&metrics, "payload_durable_duration"), 1);
+    assert!(writer.offered.is_empty());
+}
+
+/// How many points the histogram `name` of `metrics` holds.
+fn count(metrics: &PrometheusMetrics, name: &str) -> u64 {
+    let text = metrics.export().unwrap();
+    let prefix = format!("{name}_count ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+        .parse()
+        .unwrap()
 }
 
 /// A store's acknowledgement of decide log entries deletes them in the writer's next batch, and
