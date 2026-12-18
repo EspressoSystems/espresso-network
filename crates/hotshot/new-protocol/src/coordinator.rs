@@ -1999,6 +1999,9 @@ where
             return;
         }
         let missing_epoch = match certificate {
+            FetchedCertificate::Certificate1(cert1) => {
+                self.cert_verifiers.cert1.verify(sender, cert1)
+            },
             FetchedCertificate::Certificate2(cert2) => {
                 self.cert_verifiers.cert2.verify(sender, cert2)
             },
@@ -2815,6 +2818,7 @@ fn wants_certificate<T: NodeType>(
     epoch: EpochNumber,
 ) -> bool {
     match kind {
+        CertificateKind::Certificate1 => consensus.wants_cert1(view, epoch),
         CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
     }
 }
@@ -2834,6 +2838,7 @@ fn wanted_for_fetch<T: NodeType>(
     }
     let key = ViewEpoch(view, epoch);
     let verifying = match kind {
+        CertificateKind::Certificate1 => verifiers.cert1.is_pending(key),
         CertificateKind::Certificate2 => verifiers.cert2.is_pending(key),
     };
     if verifying {
