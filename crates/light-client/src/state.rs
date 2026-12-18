@@ -1641,11 +1641,7 @@ mod test {
         let genesis = client.genesis().await;
         let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
         let height = root_block_in_epoch(*epoch, 10);
-        let lc = LightClient::from_genesis(
-            SqlStorage::default().await.unwrap(),
-            client.clone(),
-            genesis,
-        );
+        let (lc, metrics) = metered(SqlStorage::default().await.unwrap(), &client, genesis);
 
         assert!(lc.fetch_certificate2(height).await.unwrap().is_some());
         // Honest cert2s on both sides of an epoch boundary still verify.
@@ -1659,7 +1655,14 @@ mod test {
             .sign_cert2_with_epoch(height as usize, epoch - 1)
             .await;
         let err = lc.fetch_certificate2(height).await.unwrap_err();
-        assert!(format!("{err:#}").contains("epoch"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("does not match the epoch"),
+            "{err:#}"
+        );
+        assert_eq!(
+            metrics.get_counter("verification_failures").unwrap().get(),
+            1
+        );
     }
 
     /// Fetching a cert2 for a block before `NEW_PROTOCOL_VERSION` fails, even though the quorum
