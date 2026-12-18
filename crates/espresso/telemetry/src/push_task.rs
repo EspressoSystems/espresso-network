@@ -10,13 +10,15 @@ use std::{
 use prometheus::Registry;
 use reqwest::{
     Client, StatusCode,
-    header::{AUTHORIZATION, CONTENT_TYPE},
+    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use tokio::{sync::oneshot, time::MissedTickBehavior};
 use url::Url;
 
 use crate::{
-    build_write_request, encode_to_snappy,
+    build_write_request,
+    credentials::Credentials,
+    encode_to_snappy,
     rate_limit::log_rate_limit_once,
     remote_write::{Label, WriteRequest},
 };
@@ -43,7 +45,7 @@ fn apply_external_labels(request: &mut WriteRequest, external: &[Label]) {
 pub(crate) async fn run(
     registry: Arc<Registry>,
     endpoint: Url,
-    jwt: String,
+    credentials: Credentials,
     interval: Duration,
     external_labels: Vec<Label>,
     rate_limit_warned: Arc<AtomicBool>,
@@ -71,10 +73,10 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                push_once(&client, &url, &jwt, &registry, &external_labels, &rate_limit_warned, &telemetry_log_filter).await;
+                push_once(&client, &url, &credentials, &registry, &external_labels, &rate_limit_warned, &telemetry_log_filter).await;
             }
             _ = &mut shutdown => {
-                push_once(&client, &url, &jwt, &registry, &external_labels, &rate_limit_warned, &telemetry_log_filter).await;
+                push_once(&client, &url, &credentials, &registry, &external_labels, &rate_limit_warned, &telemetry_log_filter).await;
                 break;
             }
         }
@@ -84,7 +86,7 @@ pub(crate) async fn run(
 async fn push_once(
     client: &Client,
     url: &str,
-    jwt: &str,
+    credentials: &Credentials,
     registry: &Registry,
     external_labels: &[Label],
     rate_limit_warned: &AtomicBool,
@@ -107,14 +109,21 @@ async fn push_once(
         },
     };
 
-    let resp = client
-        .post(url)
-        .header(AUTHORIZATION, format!("Bearer {jwt}"))
-        .header(CONTENT_TYPE, "application/x-protobuf")
-        .header("Content-Encoding", "snappy")
-        .body(body)
-        .send()
-        .await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf"),
+    );
+    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("snappy"));
+    let body = match credentials.attach(&mut headers, body.into()) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "telemetry: skipping metrics push: token is not a header value");
+            return;
+        },
+    };
+
+    let resp = client.post(url).headers(headers).body(body).send().await;
 
     match resp {
         Ok(r) if r.status().is_success() => {},

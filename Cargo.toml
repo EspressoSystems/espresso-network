@@ -266,6 +266,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
 opentelemetry = "0.32"
 opentelemetry-appender-tracing = "0.32"
+opentelemetry-http = "0.32"
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "http-proto",
     "reqwest-blocking-client",

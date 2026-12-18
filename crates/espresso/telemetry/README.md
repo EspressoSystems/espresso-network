@@ -26,6 +26,10 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
 
 - One base endpoint (`--telemetry-endpoint`), one JWT minted at startup, on `Authorization: Bearer <jwt>` for both
   signals.
+- A JWT over 8 KB is sent in the body instead: the request has no `Authorization` header, the body starts with the JWT,
+  and `X-Espresso-Token-Length` gives its length in bytes. `Content-Type` and `Content-Encoding` describe the payload
+  after it. A token signed with SLH-DSA is about 23 KB, and the load balancer in front of the auth proxy refuses a
+  header over 16 KB. `split_token_from_body` is the reader's side.
 - Logs: bounded mpsc inside the OTel layer (`try_send`; drop on full). Export retries 4× with exponential backoff (250ms
   / 1s / 4s) on transport errors and 5xx; 4xx and `AlreadyShutdown` are not retried. Survives ~1-5s proxy/aggregator
   restarts without loss.
@@ -50,8 +54,6 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
 
 - Token rotation. JWT TTL is 6 months and is **not refreshed mid-process** — restart-driven. Tighter window: lower the
   proxy's `--token-max-age` and accept the rotation cost.
-- Carrying an SLH-DSA token. Its signature makes it about 23 KB, and it is one `Authorization` header. The load balancer
-  in front of the auth proxy refuses a header over 16 KB, so the node does not sign with that key yet.
 - Disk buffering. Sustained outages drop events at the batch cadence.
 - Tracing spans, profiling, events. Logs and metrics only.
 - Non-Espresso sinks. The endpoint is the espresso auth proxy.
