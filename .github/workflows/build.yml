@@ -292,6 +292,7 @@ jobs:
           - state-relay-server
           - store-service
           - submit-transactions
+          - validator-node
 
     steps:
       - name: Checkout Repository
@@ -424,6 +425,7 @@ jobs:
           - state-relay-server
           - store-service
           - submit-transactions
+          - validator-node
 
     steps:
       - name: Checkout Repository
@@ -525,6 +527,7 @@ jobs:
           - state-relay-server
           - store-service
           - submit-transactions
+          - validator-node
 
     steps:
       - name: Checkout Repository
