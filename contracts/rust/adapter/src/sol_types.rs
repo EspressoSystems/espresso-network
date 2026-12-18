@@ -195,6 +195,18 @@ impl From<G1PointSol> for stake_table_v3::BN254::G1Point {
     }
 }
 
+impl From<stake_table_v4::EdOnBN254::EdOnBN254Point> for EdOnBN254PointSol {
+    fn from(v: stake_table_v4::EdOnBN254::EdOnBN254Point) -> Self {
+        Self { x: v.x, y: v.y }
+    }
+}
+
+impl From<EdOnBN254PointSol> for stake_table_v4::EdOnBN254::EdOnBN254Point {
+    fn from(v: EdOnBN254PointSol) -> Self {
+        Self { x: v.x, y: v.y }
+    }
+}
+
 // Transmute conversion functions for LightClientV3
 impl From<LightClientV3::finalizedStateReturn> for LightClientStateSol {
     fn from(v: LightClientV3::finalizedStateReturn) -> Self {

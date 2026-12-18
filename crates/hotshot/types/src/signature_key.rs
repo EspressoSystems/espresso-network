@@ -78,15 +78,49 @@ impl SignatureKey for BLSPubKey {
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         match signature {
             // This is the validation for QC partial signature before append().
-            ConsensusSignature::Bls(signature) => {
-                BLSOverBN254CurveSignatureScheme::verify(&(), self, data, signature).is_ok()
-            },
-            ConsensusSignature::SlhDsa(_) => false,
+            ConsensusSignature::Bls(signature) => verify_bls(self, data, signature),
+            ConsensusSignature::SlhDsa(_)
+            | ConsensusSignature::Dual(..)
+            | ConsensusSignature::Placeholder => false,
         }
     }
 
     fn scheme(&self) -> SchemeId {
         SchemeId::Bls
+    }
+
+    fn placeholder_signature() -> Self::PureAssembledSignatureType {
+        ConsensusSignature::Placeholder
+    }
+
+    fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool {
+        matches!(signature, ConsensusSignature::Placeholder)
+    }
+
+    /// A BLS key has no SLH-DSA form, so it has no dual form either.
+    fn sign_dual(
+        _private_key: &Self::PrivateKey,
+        _data: &[u8],
+    ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
+        Err(not_bls("a dual signature"))
+    }
+
+    fn validate_dual(
+        &self,
+        _registered: &Self,
+        _signature: &Self::PureAssembledSignatureType,
+        _data: &[u8],
+    ) -> bool {
+        false
+    }
+
+    fn check_dual(
+        _real_qc_pp: &Self::QcParams<'_>,
+        _registered: &[Option<Self>],
+        _data: &[u8],
+        _qc: &Self::QcType,
+    ) -> Result<(), SignatureError> {
+        Err(not_bls("a dual certificate"))
     }
 
     fn sign(
@@ -95,13 +129,7 @@ impl SignatureKey for BLSPubKey {
         scheme: SchemeId,
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
         match scheme {
-            SchemeId::Bls => BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
-                &(),
-                sk.bls(),
-                data,
-                &mut rand::thread_rng(),
-            )
-            .map(ConsensusSignature::Bls),
+            SchemeId::Bls => sign_bls(sk.bls(), data).map(ConsensusSignature::Bls),
             SchemeId::SlhDsa => Err(SignatureError::ParameterError(
                 "a BLS key signs only with its BLS secret".to_string(),
             )),
@@ -166,9 +194,7 @@ impl SignatureKey for BLSPubKey {
         data: &[u8],
         qc: &Self::QcType,
     ) -> Result<(), SignatureError> {
-        let msg = GenericArray::from_slice(data);
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, &bls_pair(qc)?)
-            .map(|_| ())
+        check_bls(real_qc_pp, data, &bls_pair(qc)?)
     }
 
     fn signers(
@@ -190,25 +216,16 @@ impl SignatureKey for BLSPubKey {
         real_qc_pp: &Self::QcParams<'_>,
         signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
     ) -> Result<Self::QcType, SignatureError> {
-        let total_nodes = real_qc_pp.stake_entries.len();
-        let mut signers = bitvec![0; total_nodes];
-        for &index in signatures.keys() {
-            if index >= total_nodes {
-                return Err(SignatureError::ParameterError(format!(
-                    "signer index {index} is outside the stake table of {total_nodes} entries"
-                )));
-            }
-            signers.set(index, true);
-        }
-        let sigs = signatures
-            .values()
-            .map(|signature| match signature {
-                ConsensusSignature::Bls(signature) => Ok(signature.clone()),
+        let signatures = signatures
+            .iter()
+            .map(|(&index, signature)| match signature {
+                ConsensusSignature::Bls(signature) => Ok((index, signature.clone())),
                 ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
+                ConsensusSignature::Dual(..) => Err(not_bls("a dual signature")),
+                ConsensusSignature::Placeholder => Err(not_bls("a placeholder")),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
-            .map(ConsensusQc::from)
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        assemble_bls(real_qc_pp, &signatures).map(ConsensusQc::from)
     }
 
     fn genesis_proposer_pk() -> Self {
@@ -221,11 +238,61 @@ impl SignatureKey for BLSPubKey {
     }
 }
 
+/// `private_key`'s BLS signature over `data`.
+pub(crate) fn sign_bls(
+    private_key: &BLSPrivKey,
+    data: &[u8],
+) -> Result<BLSSignature, SignatureError> {
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::sign(
+        &(),
+        private_key,
+        data,
+        &mut rand::thread_rng(),
+    )
+}
+
+/// Checks the BLS certificate `qc`, an aggregate signature and its signer bits, against the stake
+/// table and threshold of `real_qc_pp`.
+pub(crate) fn check_bls(
+    real_qc_pp: &QcParams<'_, BLSPubKey, ()>,
+    data: &[u8],
+    qc: &(BLSSignature, BitVec),
+) -> Result<(), SignatureError> {
+    let msg = GenericArray::from_slice(data);
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::check(real_qc_pp, msg, qc).map(|_| ())
+}
+
+/// The BLS certificate of `signatures`, keyed by stake table index: their aggregate and the
+/// signer bits.
+pub(crate) fn assemble_bls(
+    real_qc_pp: &QcParams<'_, BLSPubKey, ()>,
+    signatures: &BTreeMap<usize, BLSSignature>,
+) -> Result<(BLSSignature, BitVec), SignatureError> {
+    let total_nodes = real_qc_pp.stake_entries.len();
+    let mut signers = bitvec![0; total_nodes];
+    for &index in signatures.keys() {
+        if index >= total_nodes {
+            return Err(SignatureError::ParameterError(format!(
+                "signer index {index} is outside the stake table of {total_nodes} entries"
+            )));
+        }
+        signers.set(index, true);
+    }
+    let sigs: Vec<_> = signatures.values().cloned().collect();
+    BitVectorQc::<BLSOverBN254CurveSignatureScheme>::assemble(real_qc_pp, &signers, &sigs)
+}
+
+/// Whether `signature` is `key`'s BLS signature over `data`.
+pub(crate) fn verify_bls(key: &BLSPubKey, data: &[u8], signature: &BLSSignature) -> bool {
+    BLSOverBN254CurveSignatureScheme::verify(&(), key, data, signature).is_ok()
+}
+
 /// The bare pair a BLS certificate is, which the BLS quorum certificate scheme checks.
 fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> {
     match qc {
         ConsensusQc::Bls(signature, signers) => Ok((signature.clone(), signers.clone())),
         ConsensusQc::SlhDsa(_) => Err(not_bls("an SLH-DSA certificate")),
+        ConsensusQc::Dual(..) => Err(not_bls("a dual certificate")),
     }
 }
 

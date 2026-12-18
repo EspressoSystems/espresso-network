@@ -1459,7 +1459,7 @@ theorem votes2 (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ at0 4 10
         · subst hu
           rw [show at0 4 10 0 + 1 = 5 by simp [at0]]
           have := eAt_first (k := k) (n := 5) (by omega)
-          have : 6 ≤ ecAt k := by unfold ecAt; split <;> omega
+          have : 6 ≤ ecAt k := by unfold ecAt; lia
           omega
         · rw [show at0 4 10 u + 1 = 8 * u + 5 + 6 by omega]
           have := eAt_later (k := k) u 5 (by omega) (by omega)
@@ -1494,7 +1494,7 @@ theorem votes2 (k : PubKey) (u : Nat) (hl : lag k u = 0) : ∃ j, j ≤ at0 4 10
     rw [cert_view]
     show bv x < bv u
     have := at0_facts (c2At k) 11 x
-    have : 5 ≤ c2At k := by unfold c2At; split <;> omega
+    have : 5 ≤ c2At k := by unfold c2At; lia
     have := bv_facts x; have := bv_facts u
     omega
 
@@ -1976,7 +1976,7 @@ theorem sync : Synchrony (net hv) 36 4 33 where
     exact by_same hv 13 (fun m hm => recv_first 13 (by omega) hm) (Or.inl hu)
   timeoutCatchUp k hk v hrep :=
     (Kit.catchUp_vacuous (N := net hv) (tm := tm) (fun _ _ => rfl) (fun _ _ _ => rfl) tm_succ 12
-      (fun m vote hout _ => by rcases (sent_timeout hout).1 with rfl | rfl | rfl <;> omega) hrep).elim
+      (fun m vote hout _ => by lia [(sent_timeout hout).1]) hrep).elim
   timeoutLockSpread tc k hk n hin k' hk' hm _ := by
     simp only [net_time hv]
     obtain ⟨rfl, hu⟩ := received_tc hin

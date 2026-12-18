@@ -58,7 +58,7 @@ theorem delegated_nonneg {h : History} (hv : Valid h) (d a : Address) : 0 ≤ de
   | @snoc h c _ hc ih =>
     rw [delegated_append]
     cases c with
-    | delegate d' a' n => simp only [Change.flow]; split <;> omega
+    | delegate d' a' n => simp only [Change.flow]; lia
     | undelegate d' a' n =>
       simp only [Change.flow]
       split
@@ -168,7 +168,7 @@ theorem stake_bounded {h : History} (hv : Valid h) (a : Address) :
         split
         · rename_i heq; subst heq; exact hc.2.2
         · omega
-      | undelegate d' a' n => simp only [Change.inflow]; split <;> omega
+      | undelegate d' a' n => simp only [Change.inflow]; lia
       | _ => simp [Change.inflow]; exact ih
 
 /-! ## Accounts and keys -/

@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 
 use alloy::primitives::{Address, U256};
 use espresso_api::proto;
-use espresso_types::v0_3::{AuthenticatedValidator, RegisteredValidator};
+use espresso_types::{
+    PubKey,
+    v0_3::{AuthenticatedValidator, RegisteredValidator},
+};
 use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 use hotshot_types::{
     addr::NetAddr,
@@ -81,8 +84,13 @@ fn v2_key_is_tagged_base64_and_absent_without_one() {
 
     assert_eq!(without_key.get("slhDsaKey"), None);
     let key = with_key.as_object_mut().unwrap().remove("slhDsaKey");
-    let tagged = SlhDsaPubKey::try_from(&KEY[..]).unwrap().to_string();
+    let slh_dsa_key = SlhDsaPubKey::try_from(&KEY[..]).unwrap();
+    let tagged = slh_dsa_key.to_string();
     assert_eq!(key, Some(json!({ "key": tagged })));
+    // A stake table that names the validator by this key writes the same string, so a client can
+    // match the two.
+    let consensus_key = proto::ConsensusPublicKey::from(PubKey::from(slh_dsa_key));
+    assert_eq!(consensus_key.key, tagged);
     // Registering a key changes no other field.
     assert_eq!(with_key, without_key);
 }
