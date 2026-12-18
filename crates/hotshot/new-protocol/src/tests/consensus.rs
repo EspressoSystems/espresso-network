@@ -4802,3 +4802,44 @@ async fn test_block_request_queued_stamped_for_every_request() {
         requests
     );
 }
+
+/// Two valid votes for an epoch root can certify it in different views. A
+/// delayed first pair must not displace the state certificate of the later QC.
+#[tokio::test]
+async fn state_certs_of_the_same_epoch_are_kept_by_view() {
+    let root = TestData::epoch_root().await;
+    let epoch = root.epoch_number;
+    let old_state = root.state_cert.clone().unwrap();
+    let new_view = root.view_number + 1;
+    let membership = mock_membership().membership_for_epoch(epoch).unwrap();
+    let (_, key) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+    let newer = build_cert1(
+        root.cert1.data.leaf_commit,
+        epoch,
+        5,
+        &membership,
+        new_view,
+        &key,
+    );
+    let new_state = build_state_cert_for_test(
+        &root.proposal.data.block_header,
+        new_view,
+        epoch,
+        &old_state.next_stake_table_state,
+        old_state.signatures.len() as u64,
+    );
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .apply(ConsensusInput::EpochRootCertificates {
+            cert1: ValidCert::new(newer.clone(), epoch),
+            state_cert: new_state.clone(),
+        })
+        .await;
+    harness.apply(root.cert1_input()).await;
+
+    assert_eq!(harness.consensus.state_cert_of(&newer), Some(&new_state));
+    assert_eq!(
+        harness.consensus.state_cert_of(&root.cert1),
+        Some(&old_state)
+    );
+}

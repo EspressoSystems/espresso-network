@@ -139,6 +139,6 @@ impl<T: NodeType> Consensus<T> {
 
     /// The epochs this node holds a light-client state certificate for.
     pub(crate) fn state_cert_epochs(&self) -> BTreeSet<EpochNumber> {
-        self.state_certs.keys().copied().collect()
+        self.state_certs.keys().map(|key| key.1).collect()
     }
 }
