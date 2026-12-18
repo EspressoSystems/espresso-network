@@ -441,14 +441,18 @@ async fn false_hint_costs_one_request() {
     assert_eq!(seen.served, 0);
 }
 
-/// Runs a network past the end of `WITHHELD_EPOCH` with `blind_node`
-/// receiving no vote2 of the epoch's last block.
-///
-/// The node cannot form that block's `Certificate2`, which the first block of
-/// the next epoch carries. The nodes that decide the last block broadcast the
-/// certificate in the `EpochChange`, which is not withheld.
-async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
-    /// The last block of `WITHHELD_EPOCH`, and the view it is proposed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundarySource {
+    EpochChange,
+    Fetch,
+}
+
+/// Node 1 leads the first view after the switch epoch (view 31).
+const OPENING_LEADER: usize = 1;
+
+/// Isolate the two ways to obtain the boundary certificate before the next
+/// proposal. Either one can mask a regression in the other.
+async fn cross_the_boundary_without_its_vote2s(blind_node: usize, source: BoundarySource) {
     const LAST_VIEW: u64 = WITHHELD_EPOCH.u64() * EPOCH_HEIGHT;
 
     let seen = Arc::<Mutex<Seen>>::default();
@@ -456,16 +460,28 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
     let blind = {
         let missed = missed.clone();
         move |node, message: &WireMessage| {
-            let blind = node == blind_node
-                && matches!(
-                    &message.message_type,
-                    MessageType::Consensus(ConsensusMessage::Vote2(vote))
-                        if *vote.view_number() == LAST_VIEW
-                );
-            if blind {
-                missed.fetch_add(1, Ordering::Relaxed);
+            if node != blind_node {
+                return false;
             }
-            blind
+            match &message.message_type {
+                MessageType::Consensus(ConsensusMessage::Vote2(vote))
+                    if *vote.view_number() == LAST_VIEW =>
+                {
+                    missed.fetch_add(1, Ordering::Relaxed);
+                    true
+                },
+                MessageType::CertificateFetch(CertificateFetchMessage::Hint(id))
+                    if id.kind == CertificateKind::Certificate2 && *id.view == LAST_VIEW =>
+                {
+                    source == BoundarySource::EpochChange
+                },
+                MessageType::Consensus(ConsensusMessage::EpochChange(change))
+                    if *change.cert2.view_number() == LAST_VIEW =>
+                {
+                    source == BoundarySource::Fetch
+                },
+                _ => false,
+            }
         }
     };
 
@@ -480,7 +496,13 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert_relayed_until_the_withheld_epoch(&seen.lock().unwrap());
+    let seen = seen.lock().unwrap();
+    assert_relayed_until_the_withheld_epoch(&seen);
+    let blind_key = slh_dsa_key(blind_node);
+    let requested = seen.requested.iter().any(|(peer, id)| {
+        *peer == blind_key && id.kind == CertificateKind::Certificate2 && *id.view == LAST_VIEW
+    });
+    assert_eq!(requested, source == BoundarySource::Fetch);
     assert!(
         missed.load(Ordering::Relaxed) > 0,
         "node {blind_node} was sent no vote2 of view {LAST_VIEW} to miss"
@@ -493,15 +515,17 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
 async fn node_without_the_last_vote2s_crosses_the_epoch_boundary() {
     /// Leads neither the last view of `WITHHELD_EPOCH` nor the one after.
     const FOLLOWER: usize = 4;
-    cross_the_boundary_without_its_vote2s(FOLLOWER).await;
+    cross_the_boundary_without_its_vote2s(FOLLOWER, BoundarySource::EpochChange).await;
 }
 
-/// The leader of the next epoch's first view proposes only with the last
-/// block's `Certificate2`. With no vote2 of that block, the `EpochChange` is
-/// its one source of the certificate.
+/// The opening leader needs the boundary certificate to propose, so it
+/// cannot learn it from the first proposal of the next epoch.
 #[tokio::test(flavor = "multi_thread")]
 async fn leader_without_the_last_vote2s_opens_the_next_epoch() {
-    /// Leads view 31, the first of the epoch after `WITHHELD_EPOCH`.
-    const OPENING_LEADER: usize = 1;
-    cross_the_boundary_without_its_vote2s(OPENING_LEADER).await;
+    cross_the_boundary_without_its_vote2s(OPENING_LEADER, BoundarySource::EpochChange).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_leader_fetches_the_boundary_certificate_without_epoch_change() {
+    cross_the_boundary_without_its_vote2s(OPENING_LEADER, BoundarySource::Fetch).await;
 }
