@@ -18,9 +18,8 @@ pub const FETCH_GRACE: Duration = Duration::from_millis(150);
 
 /// How long an asked peer has to deliver the certificate before the node
 /// asks others as well. It covers the way there and back and the
-/// verification of the certificate. A peer that sent nothing by then is no
-/// longer listened to; one whose answer is still being verified is. An
-/// answer that comes later is still taken.
+/// verification of the certificate. A peer that sent nothing by then is
+/// silenced, but its first answer is still taken while the fetch lasts.
 ///
 /// A starting value, to be tuned from benchmarks.
 pub const FETCH_RETRY: Duration = Duration::from_secs(2);
@@ -28,14 +27,13 @@ pub const FETCH_RETRY: Duration = Duration::from_secs(2);
 /// The most peers a node asks for one certificate at a time.
 pub const MAX_ASKED: usize = 3;
 
-/// How long a node ignores the hints of a peer that did not deliver.
+/// How long a node stops asking a peer that did not deliver.
 ///
-/// The silence starts only when one of the peer's deadlines passes. Until
-/// then the peer is asked once for each certificate it announced, and a peer
-/// that announces falsely can announce each kind at every view and epoch the
-/// node admits. It can do so again once its silence ends. The silence is
-/// short enough that a peer whose answer was lost is heard again: there may
-/// be few peers that hold a certificate.
+/// Before a peer misses a deadline or sends a rejected answer it can draw
+/// one request per kind, view and epoch the node admits. A holder announces
+/// only once, so the node keeps unasked hints through the silence. After it
+/// ends the node asks that peer at most once per [`FETCH_RETRY`] while its
+/// backlog lasts, giving it time to answer before asking for more.
 pub const SILENCE: Duration = Duration::from_secs(60);
 
 /// The requesting half of certificate fetching.
@@ -48,21 +46,24 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// A hint is a claim nobody checked, so each costs at most a request: one
 /// announcer is asked first, [`MAX_ASKED`] at a time once one did not
 /// deliver, and a peer that sent nothing by its deadline, or whose answer the
-/// verifier rejected, is not listened to for [`SILENCE`]. That does not bound
+/// verifier rejected, is not asked for [`SILENCE`]. That does not bound
 /// how many requests a peer that announces falsely draws before one of its
-/// deadlines passes: see [`SILENCE`].
+/// deadlines passes. See [`SILENCE`].
 pub struct CertificateFetcher<T: NodeType> {
+    /// The newest view whose fetches have been dropped. Repeated hints
+    /// must not bring them back between view changes.
+    floor: ViewNumber,
     /// The announced certificates this node does not hold.
     fetches: HashMap<FetchKey, Fetch<T>>,
-    /// The peers that were asked for a certificate and did not deliver it,
-    /// and until when their hints are ignored. Only a peer that was asked is
-    /// here, so there are no more entries than peers.
+    /// When each peer that failed to deliver may next be asked. Peers
+    /// clearing a backlog stay here so other announcers take priority.
     silenced: HashMap<T::SignatureKey, Instant>,
 }
 
 impl<T: NodeType> Default for CertificateFetcher<T> {
     fn default() -> Self {
         Self {
+            floor: ViewNumber::genesis(),
             fetches: HashMap::new(),
             silenced: HashMap::new(),
         }
@@ -74,7 +75,7 @@ impl<T: NodeType> CertificateFetcher<T> {
     /// node wants. Only the first hint of a peer for a kind of certificate at
     /// a view and epoch counts.
     pub fn hint(&mut self, id: CertificateId<T>, announcer: T::SignatureKey, now: Instant) {
-        if self.is_silenced(&announcer, now) {
+        if id.view <= self.floor {
             return;
         }
         let fetch = self
@@ -108,13 +109,10 @@ impl<T: NodeType> CertificateFetcher<T> {
         wanted: impl Fn(CertificateKind, ViewNumber, EpochNumber) -> Wanted,
     ) -> Vec<(T::SignatureKey, CertificateId<T>)> {
         self.settle(now, wanted);
-        let requests = self
-            .fetches
+        self.fetches
             .values_mut()
-            .flat_map(|fetch| fetch.ask(now))
-            .collect();
-        self.fetches.retain(|_, fetch| !fetch.is_idle());
-        requests
+            .flat_map(|fetch| fetch.ask(now, &mut self.silenced))
+            .collect()
     }
 
     /// Whether `sender` was asked for the certificate `id` and this is its
@@ -131,19 +129,22 @@ impl<T: NodeType> CertificateFetcher<T> {
             .is_some_and(|asked| asked.answer.take())
     }
 
-    /// Drop the fetches at or below `floor`, the decide floor, where consensus
-    /// takes no certificate any more.
+    /// Drop the fetches at or below `floor`. During a stall the local
+    /// view can move this floor ahead of the decide floor.
     pub fn gc(&mut self, floor: ViewNumber) {
+        if floor <= self.floor {
+            return;
+        }
+        self.floor = floor;
         self.fetches.retain(|key, _| key.view > floor);
     }
 
-    fn is_silenced(&self, peer: &T::SignatureKey, now: Instant) -> bool {
-        self.silenced.get(peer).is_some_and(|until| now < *until)
-    }
-
-    /// When a grace period ends or the deadline of an asked peer passes.
+    /// When a peer can be asked or a request deadline passes.
     fn next_due(&self) -> Option<Instant> {
-        self.fetches.values().filter_map(Fetch::next_event).min()
+        self.fetches
+            .values()
+            .filter_map(|fetch| fetch.next_event(&self.silenced))
+            .min()
     }
 
     /// End the fetches of the certificates the node no longer wants, silence
@@ -162,7 +163,6 @@ impl<T: NodeType> CertificateFetcher<T> {
         now: Instant,
         wanted: impl Fn(CertificateKind, ViewNumber, EpochNumber) -> Wanted,
     ) {
-        self.silenced.retain(|_, until| now < *until);
         let until = now + SILENCE;
         let silenced = &mut self.silenced;
         self.fetches.retain(|key, fetch| {
@@ -173,10 +173,13 @@ impl<T: NodeType> CertificateFetcher<T> {
             }
             wanted != Wanted::No
         });
-        let silenced = &self.silenced;
-        for fetch in self.fetches.values_mut() {
-            fetch.waiting.retain(|peer, _| !silenced.contains_key(peer));
-        }
+        silenced.retain(|peer, until| {
+            now < *until
+                || self
+                    .fetches
+                    .values()
+                    .any(|fetch| fetch.waiting.contains_key(peer))
+        });
     }
 }
 
@@ -306,21 +309,16 @@ impl<T: NodeType> Fetch<T> {
         }
     }
 
-    /// Ask as many waiting announcers as there is room for, once the grace
-    /// period is over. They are drawn at random: the order of arrival is one
-    /// a peer that announces early, and falsely, would control.
-    fn ask(&mut self, now: Instant) -> Vec<(T::SignatureKey, CertificateId<T>)> {
-        if now < self.ask_at {
+    fn ask(
+        &mut self,
+        now: Instant,
+        silenced: &mut HashMap<T::SignatureKey, Instant>,
+    ) -> Vec<(T::SignatureKey, CertificateId<T>)> {
+        if now < self.ask_at || self.waiting.is_empty() {
             return Vec::new();
         }
-        let room = self.width.saturating_sub(self.waited_for());
-        let chosen = self
-            .waiting
-            .keys()
-            .cloned()
-            .choose_multiple(&mut rand::thread_rng(), room);
         let mut requests = Vec::new();
-        for peer in chosen {
+        for peer in self.choose(now, silenced) {
             let Some(id) = self.waiting.remove(&peer) else {
                 continue;
             };
@@ -332,6 +330,39 @@ impl<T: NodeType> Fetch<T> {
             requests.push((peer, id));
         }
         requests
+    }
+
+    /// Draw at random so announcing first gives no advantage. Only turn to
+    /// a returning peer when no other announcer is available or being waited
+    /// for, and pace its requests across all fetches.
+    fn choose(
+        &self,
+        now: Instant,
+        silenced: &mut HashMap<T::SignatureKey, Instant>,
+    ) -> Vec<T::SignatureKey> {
+        let waited_for = self.waited_for();
+        if waited_for >= self.width {
+            return Vec::new();
+        }
+        let mut rng = rand::thread_rng();
+        let mut chosen = self
+            .waiting
+            .keys()
+            .filter(|peer| !silenced.contains_key(*peer))
+            .cloned()
+            .choose_multiple(&mut rng, self.width - waited_for);
+        if waited_for == 0
+            && chosen.is_empty()
+            && let Some(peer) = self
+                .waiting
+                .keys()
+                .filter(|peer| silenced.get(*peer).is_some_and(|until| *until <= now))
+                .choose(&mut rng)
+        {
+            silenced.insert(peer.clone(), now + FETCH_RETRY);
+            chosen.push(peer.clone());
+        }
+        chosen
     }
 
     /// Settle the answers of the asked peers at `now`, and return the peers
@@ -367,17 +398,21 @@ impl<T: NodeType> Fetch<T> {
     /// When this fetch next needs [`CertificateFetcher::requests`] to run. A
     /// peer whose deadline passed has none: it stays on record only for its
     /// answer.
-    fn next_event(&self) -> Option<Instant> {
-        let has_room = !self.waiting.is_empty() && self.waited_for() < self.width;
-        self.deadlines()
-            .chain(has_room.then_some(self.ask_at))
-            .min()
-    }
-
-    /// Nobody was asked and nobody is left to ask: every announcer was
-    /// silenced before its turn came.
-    fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.asked.is_empty()
+    fn next_event(&self, silenced: &HashMap<T::SignatureKey, Instant>) -> Option<Instant> {
+        let deadline = self.deadlines().min();
+        if self.waiting.is_empty() || self.waited_for() >= self.width {
+            return deadline;
+        }
+        if self.waiting.keys().any(|peer| !silenced.contains_key(peer)) {
+            return Some(deadline.map_or(self.ask_at, |at| at.min(self.ask_at)));
+        }
+        deadline.or_else(|| {
+            self.waiting
+                .keys()
+                .filter_map(|peer| silenced.get(peer))
+                .min()
+                .map(|until| self.ask_at.max(*until))
+        })
     }
 }
 
@@ -541,30 +576,60 @@ mod tests {
         assert!(!fetcher.response(&id(3, 1), &answered), "a second answer");
     }
 
-    /// A silenced peer's hints are ignored for `SILENCE`, for every
-    /// certificate whatever its epoch, and count again after it.
+    /// A holder announces once. Hints from before and during its silence
+    /// must survive, but the backlog must not all go out at once.
     #[tokio::test]
-    async fn a_silenced_peer_is_ignored_until_its_silence_ends() {
+    async fn deferred_hints_are_paced_when_silence_ends() {
         let start = Instant::now();
         let mut fetcher = hinted(id(3, 1), 1, start);
         fetcher.requests(start + FETCH_GRACE, always);
-        fetcher.hint(id(4, 1), key(0), start);
         let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.hint(id(4, 1), key(0), retry);
         assert!(fetcher.requests(retry, always).is_empty());
-        assert!(!fetching(&fetcher, id(4, 1)), "the pending hint is dropped");
 
-        fetcher.hint(id(5, 1), key(0), retry);
-        fetcher.hint(id(12, 2), key(0), retry + SILENCE - FETCH_GRACE);
-        assert!(
-            !fetching(&fetcher, id(5, 1)) && !fetching(&fetcher, id(12, 2)),
-            "a later hint is ignored"
-        );
+        fetcher.hint(id(12, 2), key(0), retry);
+        let heard = retry + SILENCE;
+        assert_eq!(fetcher.next_due(), Some(heard));
+        assert!(fetcher.requests(heard - FETCH_GRACE, always).is_empty());
+
+        let mut requests = fetcher.requests(heard, always);
+        assert_eq!(requests.len(), 1);
+        assert!(fetcher.requests(heard, always).is_empty());
+        assert_eq!(fetcher.next_due(), Some(heard + FETCH_RETRY));
+
+        let delivered = requests[0].1;
+        assert!(fetcher.response(&delivered, &key(0)));
+        requests.extend(fetcher.requests(heard + FETCH_RETRY, |_, view, _| {
+            if view == delivered.view {
+                Wanted::No
+            } else {
+                Wanted::Yes
+            }
+        }));
+        requests.sort_by_key(|(_, id)| id.view);
+        assert_eq!(requests, [(key(0), id(4, 1)), (key(0), id(12, 2))]);
+    }
+
+    /// After a failed request the fetch has room for several peers. Even
+    /// then, a returning peer waits for the healthy peer's answer.
+    #[tokio::test]
+    async fn a_returning_announcer_waits_for_a_healthy_one() {
+        let start = Instant::now();
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(start + FETCH_GRACE, always);
+        fetcher.requests(retry, always);
 
         let heard = retry + SILENCE;
-        fetcher.hint(id(13, 2), key(0), heard);
-        let requests = fetcher.requests(heard + FETCH_GRACE, always);
-        assert_eq!(requests, [(key(0), id(13, 2))]);
-        assert!(fetcher.silenced.is_empty(), "a silence that ended is kept");
+        fetcher.hint(id(4, 1), key(1), heard - FETCH_RETRY - FETCH_GRACE);
+        fetcher.requests(heard - FETCH_RETRY, always);
+        fetcher.hint(id(4, 1), key(0), heard - FETCH_GRACE);
+        fetcher.hint(id(4, 1), key(2), heard - FETCH_GRACE);
+
+        assert_eq!(fetcher.requests(heard, always), [(key(2), id(4, 1))]);
+        let deadline = heard + FETCH_RETRY;
+        assert_eq!(fetcher.next_due(), Some(deadline));
+        assert_eq!(fetcher.requests(deadline, always), [(key(0), id(4, 1))]);
     }
 
     /// Only the first hint of a peer for a kind of certificate at a view and
@@ -684,6 +749,34 @@ mod tests {
         fetcher.gc(ViewNumber::new(4));
         assert!(fetcher.fetches.is_empty());
         assert_eq!(fetcher.silenced.len(), 1);
+    }
+
+    /// A timeout can move the fetch floor past the decide floor. An older
+    /// decision and repeated hints must not reopen discarded fetches.
+    #[tokio::test]
+    async fn a_stall_bounds_fetches_but_keeps_recent_late_answers() {
+        let start = Instant::now();
+        let mut fetcher = Fetcher::default();
+        let peer = key(0);
+        for view in 1..=50 {
+            fetcher.hint(id(view, 1), peer, start);
+        }
+        let asked = start + FETCH_GRACE;
+        assert_eq!(fetcher.requests(asked, always).len(), 50);
+        let late = asked + FETCH_RETRY;
+        fetcher.requests(late, always);
+
+        fetcher.gc(ViewNumber::new(30));
+        fetcher.gc(ViewNumber::new(1));
+        for view in 1..=30 {
+            fetcher.hint(id(view, 1), peer, late);
+        }
+
+        assert_eq!(fetcher.fetches.len(), 20);
+        assert_eq!(fetcher.next_due(), None);
+        assert!(!fetcher.response(&id(30, 1), &peer));
+        assert!(fetcher.response(&id(31, 1), &peer));
+        assert!(!fetcher.response(&id(31, 1), &peer));
     }
 
     /// A request is due at the end of the grace period, then at the deadline

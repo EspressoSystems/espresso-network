@@ -22,11 +22,11 @@ use tokio::time::timeout;
 use super::common::{
     assertions::{any, is_cert2},
     harness::TestHarness,
-    utils::TestData,
+    utils::{TestData, build_timeout_cert, timeout_cert_input},
 };
 use crate::{
     cert_fetch::{FETCH_GRACE, FETCH_RETRY},
-    consensus::ConsensusInput,
+    consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
         Message, MessageType, Validated,
         certificate::{CertificateFetchMessage, FetchedCertificate},
@@ -64,6 +64,43 @@ async fn a_late_answer_reaches_consensus() {
     )
     .await
     .expect("the late answer reaches consensus");
+}
+
+/// A timeout certificate advances the local view without advancing the
+/// decide floor. Only the request within the vote2 tally window survives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_retires_only_fetches_outside_the_window() {
+    let views = TestData::new(2).await.views;
+    let old = FetchedCertificate::Certificate2(views[0].cert2.clone());
+    let recent = FetchedCertificate::Certificate2(views[1].cert2.clone());
+    let mut harness = TestHarness::new(0).await;
+    for id in [old.id(), recent.id()] {
+        harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    }
+    harness.process_for(2 * FETCH_GRACE).await;
+
+    let epoch = old.id().epoch;
+    let membership = harness.membership().membership_for_epoch(epoch).unwrap();
+    let tc = build_timeout_cert(
+        old.id().view + DECIDE_BUFFER,
+        epoch,
+        &membership,
+        &views[0].leader_private_key,
+    );
+    harness.apply_and_process(timeout_cert_input(tc));
+    assert_eq!(harness.current_view(), recent.id().view + DECIDE_BUFFER);
+
+    harness.message(from_peer(CertificateFetchMessage::Response(old)));
+    harness.message(from_peer(CertificateFetchMessage::Response(recent)));
+    let inputs = harness.process_for(Duration::from_secs(1)).await;
+    let delivered: Vec<_> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            ConsensusInput::Certificate2(cert) => Some(cert.view_number()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [views[1].view_number]);
 }
 
 /// A peer whose answer waits for the stake table of its epoch is not
