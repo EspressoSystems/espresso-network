@@ -38,7 +38,8 @@ use crate::{
 pub enum SchemeId {
     /// BLS over BN254.
     Bls,
-    /// SLH-DSA (FIPS 205).
+    /// SLH-DSA (FIPS 205) and Ed448 (RFC 8032) together: a signature holds only if both of its
+    /// halves verify.
     SlhDsa,
 }
 
@@ -176,8 +177,8 @@ pub trait SignatureKey:
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
     /// Whether `signature` is a dual signature over `data` whose BLS half verifies under `self`,
-    /// a BLS key, and whose SLH-DSA half verifies under `registered`, the SLH-DSA key registered
-    /// for the same validator.
+    /// a BLS key, and whose SLH-DSA half verifies under the SLH-DSA half of `registered`, the
+    /// post-quantum key registered for the same validator.
     ///
     /// [`SignatureKey::validate`] accepts no dual signature, so this is the only way one counts.
     fn validate_dual(
@@ -189,7 +190,7 @@ pub trait SignatureKey:
 
     /// Check a dual certificate over `data`: its BLS aggregate and the stake of its signers
     /// against `real_qc_pp`, a BLS stake table, and the SLH-DSA signature of each signer against
-    /// the key `registered` holds at the signer's index.
+    /// the SLH-DSA half of the key `registered` holds at the signer's index.
     ///
     /// `registered` has one entry per stake table entry, `None` where a validator registered no
     /// SLH-DSA key. [`SignatureKey::check`] accepts no dual certificate.

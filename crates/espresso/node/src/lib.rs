@@ -497,8 +497,8 @@ fn local_validator_config(
     }
 }
 
-/// The node's own key among the keys of `scheme`: its SLH-DSA key in an SLH-DSA stake table when it
-/// holds an SLH-DSA secret, and its BLS key otherwise.
+/// The node's own key among the keys of `scheme`: its post-quantum key (SLH-DSA and Ed448) in a
+/// post-quantum stake table when it holds both secrets, and its BLS key otherwise.
 pub(crate) fn own_consensus_key(
     validator_config: &ValidatorConfig<SeqTypes>,
     scheme: SchemeId,

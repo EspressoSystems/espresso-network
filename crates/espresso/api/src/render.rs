@@ -430,8 +430,8 @@ impl From<HashMap<PubKey, f64>> for proto::ParticipationResponse {
     }
 }
 
-/// The key in the tagged form of [`SlhDsaPubKey`], which an SLH-DSA consensus key also takes, so
-/// a client can compare the two.
+/// The key in the tagged form of [`SlhDsaPubKey`]. A post-quantum consensus key pairs it with the
+/// validator's Ed448 key, under a tag of its own.
 impl From<SlhDsaKeyBytes> for proto::SlhDsaPublicKey {
     fn from(key: SlhDsaKeyBytes) -> Self {
         proto::SlhDsaPublicKey {

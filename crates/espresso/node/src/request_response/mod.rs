@@ -117,8 +117,9 @@ impl<P: SequencerPersistence> RequestResponseProtocol<P> {
     }
 }
 
-/// This node's key for a request of `scheme`: its SLH-DSA key when the scheme is SLH-DSA and
-/// `private_key` holds an SLH-DSA secret, and its BLS key `public_key` otherwise.
+/// This node's key for a request of `scheme`: its post-quantum key (SLH-DSA and Ed448) when the
+/// scheme is the post-quantum one and `private_key` holds both secrets, and its BLS key
+/// `public_key` otherwise.
 pub(crate) fn request_key(
     public_key: &PubKey,
     private_key: &ConsensusPrivKey,
