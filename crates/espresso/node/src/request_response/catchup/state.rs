@@ -729,4 +729,61 @@ mod tests {
             },
         }
     }
+
+    /// A request that never answers gives an error once the wait is over, not earlier.
+    #[tokio::test(start_paused = true)]
+    async fn answer_within_gives_up_after_the_wait() {
+        let start = tokio::time::Instant::now();
+
+        let result = answer_within(
+            Some(Duration::from_secs(1)),
+            std::future::pending::<Result<u8, std::io::Error>>(),
+        )
+        .await;
+
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("no answer within"), "{err}");
+    }
+
+    /// A request that answers before the wait is over gives its answer.
+    #[tokio::test(start_paused = true)]
+    async fn answer_within_returns_an_answer_in_time() {
+        let request = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<_, std::io::Error>(7u8)
+        };
+
+        let answer = answer_within(Some(Duration::from_secs(10)), request).await;
+
+        assert_eq!(answer.unwrap(), 7);
+    }
+
+    /// Without a wait, a request gives its answer however long it takes; an hour is longer than
+    /// any wait in these tests.
+    #[tokio::test(start_paused = true)]
+    async fn answer_within_without_a_wait_waits_for_a_slow_answer() {
+        let request = async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok::<_, std::io::Error>(7u8)
+        };
+
+        let answer = answer_within(None, request).await;
+
+        assert_eq!(answer.unwrap(), 7);
+    }
+
+    /// The error of a request that fails is passed on, with or without a wait.
+    #[rstest]
+    #[case::with_wait(Some(Duration::from_secs(10)))]
+    #[case::without_wait(None)]
+    #[tokio::test(start_paused = true)]
+    async fn answer_within_passes_on_the_request_error(#[case] wait: Option<Duration>) {
+        let request = async { Err::<u8, _>(std::io::Error::other("peer refused")) };
+
+        let err = answer_within(wait, request).await.unwrap_err();
+
+        assert!(err.downcast_ref::<std::io::Error>().is_some(), "{err:#}");
+        assert!(format!("{err:#}").contains("peer refused"), "{err:#}");
+    }
 }
