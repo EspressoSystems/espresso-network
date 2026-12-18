@@ -2268,10 +2268,10 @@ mod test {
         );
     }
 
-    /// The node's SLH-DSA secret: carried by its validator config, and its key in a stake table of
-    /// SLH-DSA keys.
+    /// The node's SLH-DSA secret: carried by its validator config, and, with its Ed448 secret, its
+    /// key in a post-quantum stake table.
     mod slh_dsa_key {
-        use hotshot_types::consensus_signature::ConsensusPrivKey;
+        use hotshot_types::{consensus_signature::ConsensusPrivKey, hybrid::HybridPubKey};
 
         use super::*;
 
@@ -2279,11 +2279,12 @@ mod test {
         fn local_validator_config_holds_the_slh_dsa_secret() {
             let keys = test_keys();
             let secret = slh_dsa_secret();
+            let ed448 = ed448_secret();
 
             let config = local_validator_config(
                 keys.staking.clone(),
                 Some(secret.clone()),
-                None,
+                Some(ed448.clone()),
                 keys.state.clone(),
                 &keys.x25519,
                 None,
@@ -2293,7 +2294,7 @@ mod test {
             assert_eq!(config.private_key.slh_dsa(), Some(&secret));
             assert_eq!(
                 PubKey::from_private_for(&config.private_key, SchemeId::SlhDsa),
-                Some(PubKey::SlhDsa(secret.public_key()))
+                Some(post_quantum_key(&secret, &ed448))
             );
             assert_eq!(config.public_key, bls_key(&keys));
         }
@@ -2320,18 +2321,19 @@ mod test {
         fn own_key_in_an_slh_dsa_table_is_the_slh_dsa_key_of_the_secret() {
             let keys = test_keys();
             let secret = slh_dsa_secret();
-            let config = config_with(&keys, Some(secret.clone()));
+            let ed448 = ed448_secret();
+            let config = config_with(&keys, Some(secret.clone()), Some(ed448.clone()));
 
             assert_eq!(
                 own_consensus_key(&config, SchemeId::SlhDsa),
-                PubKey::SlhDsa(secret.public_key())
+                post_quantum_key(&secret, &ed448)
             );
         }
 
         #[test]
         fn own_key_in_an_slh_dsa_table_without_secret_is_the_bls_key() {
             let keys = test_keys();
-            let config = config_with(&keys, None);
+            let config = config_with(&keys, None, None);
 
             assert_eq!(own_consensus_key(&config, SchemeId::SlhDsa), bls_key(&keys));
         }
@@ -2339,8 +2341,8 @@ mod test {
         #[test]
         fn own_key_in_a_bls_table_is_the_bls_key() {
             let keys = test_keys();
-            let with_secret = config_with(&keys, Some(slh_dsa_secret()));
-            let without_secret = config_with(&keys, None);
+            let with_secret = config_with(&keys, Some(slh_dsa_secret()), Some(ed448_secret()));
+            let without_secret = config_with(&keys, None, None);
 
             assert_eq!(
                 own_consensus_key(&with_secret, SchemeId::Bls),
@@ -2354,9 +2356,13 @@ mod test {
             );
         }
 
-        /// The validator config of `keys`, whose private key holds `slh_dsa` beside the BLS
-        /// secret.
-        fn config_with(keys: &KeySet, slh_dsa: Option<SlhDsaPrivKey>) -> ValidatorConfig<SeqTypes> {
+        /// The validator config of `keys`, whose private key holds `slh_dsa` and `ed448` beside the
+        /// BLS secret.
+        fn config_with(
+            keys: &KeySet,
+            slh_dsa: Option<SlhDsaPrivKey>,
+            ed448: Option<Ed448PrivKey>,
+        ) -> ValidatorConfig<SeqTypes> {
             let config = local_validator_config(
                 keys.staking.clone(),
                 None,
@@ -2367,7 +2373,7 @@ mod test {
                 false,
             );
             ValidatorConfig {
-                private_key: ConsensusPrivKey::new(keys.staking.clone(), slh_dsa),
+                private_key: ConsensusPrivKey::new(keys.staking.clone(), slh_dsa).with_ed448(ed448),
                 ..config
             }
         }
@@ -2376,8 +2382,17 @@ mod test {
             PubKey::Bls(BLSPubKey::from(&keys.staking))
         }
 
+        /// The post-quantum key of the SLH-DSA secret `slh_dsa` and the Ed448 secret `ed448`.
+        fn post_quantum_key(slh_dsa: &SlhDsaPrivKey, ed448: &Ed448PrivKey) -> PubKey {
+            PubKey::SlhDsa(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()))
+        }
+
         fn slh_dsa_secret() -> SlhDsaPrivKey {
             SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+
+        fn ed448_secret() -> Ed448PrivKey {
+            Ed448PrivKey::try_from(&[5; Ed448PrivKey::LEN][..]).unwrap()
         }
     }
 

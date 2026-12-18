@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use hotshot_types::{
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusPrivKey, ConsensusSignature},
+    ed448::Ed448PrivKey,
     signature_key::BLSPubKey,
     slh_dsa::SlhDsaPrivKey,
     traits::signature_key::{SchemeId, SignatureKey},
@@ -281,7 +282,7 @@ async fn a_placeholder_request_named_by_a_bls_key_is_not_answered() {
 /// Content whose own validation fails.
 const INVALID_CONTENT: &str = "invalid content";
 
-/// A node's keys of both forms, and its private key, which holds both secrets.
+/// A node's keys of both forms, and its private key, which holds the secrets of both.
 struct Participant {
     bls: Key,
     slh_dsa: Key,
@@ -292,7 +293,10 @@ struct Participant {
 fn participant(i: u8) -> Participant {
     let (_, bls_only) = BLSPubKey::generated_from_seed_indexed([4; 32], u64::from(i));
     let slh_dsa = SlhDsaPrivKey::from_seed(&[i + 1; 48]).expect("a seed of the right length");
-    let private_key = ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa));
+    let ed448 = Ed448PrivKey::try_from([i + 1; Ed448PrivKey::LEN].as_slice())
+        .expect("57 bytes are an Ed448 secret");
+    let private_key =
+        ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448));
     Participant {
         bls: Key::from_private_for(&private_key, SchemeId::Bls).unwrap(),
         slh_dsa: Key::from_private_for(&private_key, SchemeId::SlhDsa).unwrap(),

@@ -1121,8 +1121,10 @@ impl Drop for TaskList {
 mod tests {
     use alloy::primitives::{Address, U256};
     use espresso_types::v0_3::{AuthenticatedValidator, RegisteredValidator};
-    use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+    use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
     use hotshot_types::{
+        ed448::Ed448PubKey,
+        hybrid::HybridPubKey,
         light_client::StateVerKey,
         signature_key::BLSPubKey,
         slh_dsa::SlhDsaPubKey,
@@ -1258,8 +1260,9 @@ mod tests {
         assert_eq!(startup_selection_versions(running, upgraded_from), expected);
     }
 
-    /// A selection below 0.8 names a validator by its BLS key, one at 0.8 or above by its SLH-DSA
-    /// key, each with the validator's x25519 key and address.
+    /// A selection below 0.8 names a validator by its BLS key, one at 0.8 or above by its
+    /// post-quantum key (its SLH-DSA and Ed448 keys), each with the validator's x25519 key and
+    /// address.
     #[rstest]
     #[case::new_protocol(version(0, 6), false)]
     #[case::below_signing(version(0, 7), false)]
@@ -1282,8 +1285,9 @@ mod tests {
     }
 
     /// In the two epochs after the upgrade to 0.8, startup lists the BLS-only validator of the 0.7
-    /// selection by its BLS key, the SLH-DSA-only validator of the 0.8 selection by its SLH-DSA
-    /// key, and the validator with both keys by both, with the same x25519 key and address.
+    /// selection by its BLS key, the post-quantum-only validator of the 0.8 selection by its
+    /// post-quantum key, and the validator with both by both, with the same x25519 key and
+    /// address.
     #[test]
     fn startup_validators_list_both_names_after_the_upgrade_to_signing() {
         let (new, old) = window_selections();
@@ -1389,13 +1393,14 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Keys {
         Bls,
+        /// The post-quantum pair: an SLH-DSA key and an Ed448 key.
         SlhDsa,
         Both,
     }
 
     /// The 0.8 and 0.7 selections of the window after the upgrade to 0.8: validator 1 has only a
-    /// BLS key and is in the 0.7 one, validator 3 has only an SLH-DSA key and is in the 0.8 one,
-    /// and validator 2 has both keys and is in both.
+    /// BLS key and is in the 0.7 one, validator 3 has only a post-quantum key and is in the 0.8
+    /// one, and validator 2 has both and is in both.
     fn window_selections() -> (AuthenticatedValidatorMap, AuthenticatedValidatorMap) {
         let new = selection([validator(2, Keys::Both), validator(3, Keys::SlhDsa)]);
         let old = selection([validator(1, Keys::Bls), validator(2, Keys::Both)]);
@@ -1425,7 +1430,7 @@ mod tests {
             x25519_key: x25519_key_of(seed),
             p2p_addr: addr_of(seed),
             slh_dsa_key: has_slh_dsa.then(|| SlhDsaKeyBytes::from(slh_dsa_bytes_of(seed))),
-            ed448_key: None,
+            ed448_key: has_slh_dsa.then(|| Ed448KeyBytes::from(ed448_bytes_of(seed))),
         })
         .unwrap()
     }
@@ -1439,8 +1444,13 @@ mod tests {
     }
 
     fn slh_dsa_entry(seed: u8) -> Entry {
-        let key = SlhDsaPubKey::try_from(slh_dsa_bytes_of(seed).as_slice()).unwrap();
-        (PubKey::SlhDsa(key), x25519_key_of(seed), addr_of(seed))
+        let slh_dsa = SlhDsaPubKey::try_from(slh_dsa_bytes_of(seed).as_slice()).unwrap();
+        let ed448 = Ed448PubKey::try_from(ed448_bytes_of(seed).as_slice()).unwrap();
+        (
+            PubKey::SlhDsa(HybridPubKey::new(slh_dsa, ed448)),
+            x25519_key_of(seed),
+            addr_of(seed),
+        )
     }
 
     fn bls_key_of(seed: u8) -> BLSPubKey {
@@ -1449,6 +1459,10 @@ mod tests {
 
     fn slh_dsa_bytes_of(seed: u8) -> [u8; 32] {
         [seed; 32]
+    }
+
+    fn ed448_bytes_of(seed: u8) -> [u8; Ed448PubKey::LEN] {
+        [seed; Ed448PubKey::LEN]
     }
 
     fn x25519_key_of(seed: u8) -> Option<x25519::PublicKey> {

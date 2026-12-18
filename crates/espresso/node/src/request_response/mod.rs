@@ -129,17 +129,22 @@ pub(crate) fn request_key(
 
 #[cfg(test)]
 mod tests {
-    use hotshot_types::{slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey};
+    use hotshot_types::{
+        ed448::Ed448PrivKey, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+    };
 
     use super::*;
 
-    /// This node's BLS key, and a private key that holds an SLH-DSA secret beside the BLS one.
+    /// This node's BLS key, and a private key that holds an SLH-DSA and an Ed448 secret beside the
+    /// BLS one.
     fn dual_keys() -> (PubKey, ConsensusPrivKey) {
         let (public_key, bls_only) = PubKey::generated_from_seed_indexed([0; 32], 1);
         let slh_dsa = SlhDsaPrivKey::from_seed(&[5; 48]).expect("a seed of the right length");
+        let ed448 = Ed448PrivKey::try_from(&[5; Ed448PrivKey::LEN][..])
+            .expect("a secret of the right length");
         (
             public_key,
-            ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)),
+            ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448)),
         )
     }
 

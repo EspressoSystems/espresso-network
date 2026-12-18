@@ -136,7 +136,8 @@ mod tests {
     use espresso_types::{EpochCommittees, v0_3::Fetcher};
     use hotshot_example_types::storage_types::TestStorage;
     use hotshot_types::{
-        PeerConfig, ValidatorConfig, slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
+        PeerConfig, ValidatorConfig, ed448::Ed448PrivKey, hybrid::HybridPubKey,
+        slh_dsa::SlhDsaPrivKey, traits::signature_key::SignatureKey,
     };
 
     use super::*;
@@ -166,16 +167,20 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    /// The SLH-DSA key of the participant with index `i`.
+    /// The post-quantum key (SLH-DSA and Ed448) of the participant with index `i`.
     fn slh_dsa_key(i: u8) -> PubKey {
-        PubKey::SlhDsa(
+        PubKey::SlhDsa(HybridPubKey::new(
             SlhDsaPrivKey::from_seed(&[i + 1; 48])
                 .expect("a seed of the right length")
                 .public_key(),
-        )
+            Ed448PrivKey::try_from(&[i + 1; Ed448PrivKey::LEN][..])
+                .expect("a secret of the right length")
+                .public_key(),
+        ))
     }
 
-    /// A node names its requests by its BLS key or by its SLH-DSA key, so neither is a responder.
+    /// A node names its requests by its BLS key or by its post-quantum key, so neither is a
+    /// responder.
     #[test]
     fn responders_leave_out_every_own_key() {
         let own = [key(0), slh_dsa_key(0)];
@@ -203,8 +208,8 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    /// A membership whose genesis stake table names its validators by their SLH-DSA keys, holding
-    /// the stake tables for `FIRST_EPOCH` and the epoch after it.
+    /// A membership whose genesis stake table names its validators by their post-quantum keys,
+    /// holding the stake tables for `FIRST_EPOCH` and the epoch after it.
     fn slh_dsa_memberships() -> EpochMembershipCoordinator<SeqTypes> {
         let peers: Vec<PeerConfig<SeqTypes>> = (0..STAKERS)
             .map(|i| {
