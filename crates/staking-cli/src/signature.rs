@@ -11,6 +11,7 @@ use anyhow::{Context as _, bail};
 use clap::Args;
 use hotshot_contract_adapter::stake_table::{self, SlhDsaKeyBytes};
 use hotshot_types::{
+    ed448::{Ed448PrivKey, Ed448PubKey, Ed448Signature},
     light_client::{StateKeyPair, StateSignature, StateVerKey},
     signature_key::BLSPubKey,
     slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
@@ -81,6 +82,48 @@ impl SlhDsaProof {
             .try_into()
             .context("StakeTableV4 stores an SLH-DSA key of 32 bytes")?;
         Ok(bytes.into())
+    }
+}
+
+/// An Ed448 key and its signature over a validator's Ethereum address: the second proof of
+/// possession that `StakeTableV4` stores and nodes check.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ed448Proof {
+    /// Ed448 public key
+    pub ed448_vk: Ed448PubKey,
+    /// Ed448 signature over the address
+    pub ed448_signature: Ed448Signature,
+}
+
+impl Ed448Proof {
+    /// Sign `address` with `key`.
+    pub fn create(address: Address, key: &Ed448PrivKey) -> anyhow::Result<Self> {
+        Ok(Self {
+            ed448_vk: key.public_key(),
+            ed448_signature: stake_table::sign_address_ed448(key, address)?,
+        })
+    }
+}
+
+/// Both post-quantum proofs of one `StakeTableV4` call, over one address. `StakeTableV4` sets the
+/// SLH-DSA key and the Ed448 key only together.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqProofs {
+    pub slh_dsa: SlhDsaProof,
+    pub ed448: Ed448Proof,
+}
+
+impl PqProofs {
+    /// Sign `address` with both keys.
+    pub fn create(
+        address: Address,
+        slh_dsa: &SlhDsaPrivKey,
+        ed448: &Ed448PrivKey,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            slh_dsa: SlhDsaProof::create(address, slh_dsa)?,
+            ed448: Ed448Proof::create(address, ed448)?,
+        })
     }
 }
 

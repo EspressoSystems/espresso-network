@@ -13,11 +13,10 @@ pub(crate) use hotshot_types::{
     addr::NetAddr,
     light_client::StateSignKey,
     signature_key::{BLSPrivKey, BLSPubKey},
-    slh_dsa::SlhDsaPrivKey,
     x25519,
 };
 pub(crate) use jf_signature::bls_over_bn254::KeyPair as BLSKeyPair;
-use keys::EspressoKeyArgs;
+use keys::{EspressoKeyArgs, PqKeyArgs};
 use metadata::MetadataUriArgs;
 use output::OutputFormat;
 use serde::{Deserialize, Serialize};
@@ -437,29 +436,21 @@ pub(crate) enum Commands {
         #[clap(long)]
         skip_reachability_check: bool,
 
-        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        /// Required for V4 stake tables unless derived from `--espresso-mnemonic`, with which it
-        /// conflicts; rejected by older ones.
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic")]
-        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
     },
     /// Update a validators Espresso consensus signing keys.
     UpdateConsensusKeys {
         #[clap(flatten)]
         signature_args: signature::NodeSignatureArgs,
 
-        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        /// Required for V4 stake tables unless derived from `--espresso-mnemonic`, with which it
-        /// conflicts; rejected by older ones.
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic")]
-        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
     },
-    /// Set or replace a validator's SLH-DSA key. Needs a V4 stake table.
+    /// Set or replace a validator's SLH-DSA key and Ed448 key. Needs a V4 stake table.
     UpdateSlhDsaKey {
-        /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        /// Required unless derived from `--espresso-mnemonic`, with which it conflicts.
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
-        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+        #[clap(flatten)]
+        pq_keys: PqKeyArgs,
 
         #[clap(flatten)]
         espresso_key_args: EspressoKeyArgs,

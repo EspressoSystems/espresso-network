@@ -1722,7 +1722,7 @@ impl Fetcher {
     }
 
     /// Whether `contract` is a StakeTableV4 or later at the L1 block `block`. Those emit the
-    /// events that [`Self::EVENT_SET_VERSION`] 2 added.
+    /// events that [`Self::EVENT_SET_VERSION`] 2 added and 3 changed.
     #[cfg(feature = "node")]
     async fn emits_v4_events(l1_client: &L1Client, contract: Address, block: u64) -> bool {
         const V4: u8 = 4;
@@ -1916,12 +1916,13 @@ impl Fetcher {
     }
 
     /// The version of the set of events that [`Self::events_filter`] asks for: 1 for the events
-    /// up to StakeTableV3, 2 with the three that StakeTableV4 added.
+    /// up to StakeTableV3, 2 with the three that StakeTableV4 added, 3 since those three carry an
+    /// Ed448 key and proof, which changed their signatures.
     ///
     /// A store records the event set its scan covered. Raise this with every signature added to
     /// the filter: a store scanned for an older set lacks the new events below its cursor, and
     /// `rescan_skipped_events` has to learn where they can first appear.
-    pub const EVENT_SET_VERSION: u32 = 2;
+    pub const EVENT_SET_VERSION: u32 = 3;
 
     /// The filter matching every stake table event the fetcher understands.
     #[cfg(feature = "node")]

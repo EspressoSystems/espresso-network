@@ -4,9 +4,12 @@ use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use espresso_keyset::KeySet;
-use hotshot_types::{light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519};
+use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+use hotshot_types::{
+    ed448::Ed448PrivKey, light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519,
+};
 
-use crate::{BLSKeyPair, BLSPrivKey, StateSignKey};
+use crate::{BLSKeyPair, BLSPrivKey, StateSignKey, parse};
 
 /// The Espresso node key mnemonic, an alternative to passing the validator's keys individually.
 ///
@@ -29,6 +32,61 @@ pub struct EspressoKeyArgs {
     /// Keyset index to derive from `--espresso-mnemonic`. Defaults to 0.
     #[clap(long, env = "ESPRESSO_NODE_KEY_INDEX", requires = "espresso_mnemonic")]
     pub espresso_key_index: Option<u64>,
+}
+
+/// The post-quantum keys of a `StakeTableV4` call. `StakeTableV4` takes both or neither, and
+/// older contracts take neither.
+#[derive(Args, Clone, Default)]
+pub struct PqKeyArgs {
+    /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`). V4
+    /// stake tables need it with `--ed448-private-key`, unless both come from
+    /// `--espresso-mnemonic`, with which it conflicts; older ones reject it.
+    #[clap(long, value_parser = parse::SecretKeyParser::<SlhDsaPrivKey>::new("the SLH-DSA private key"), env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic", requires = "ed448_private_key")]
+    pub slh_dsa_private_key: Option<SlhDsaPrivKey>,
+
+    /// Ed448 private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_ED448_KEY`). V4 stake
+    /// tables need it with `--slh-dsa-private-key`, unless both come from `--espresso-mnemonic`,
+    /// with which it conflicts; older ones reject it.
+    #[clap(long, value_parser = parse::SecretKeyParser::<Ed448PrivKey>::new("the Ed448 private key"), env = "ED448_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic", requires = "slh_dsa_private_key")]
+    pub ed448_private_key: Option<Ed448PrivKey>,
+}
+
+impl PqKeyArgs {
+    /// Both post-quantum keys for a call to the stake table of `version`: on V4 from the mnemonic
+    /// when one is given, otherwise from the flags; `None` before V4. Fails when V4 lacks a key,
+    /// and when an older contract is given one, which it would drop without a word.
+    pub fn resolve(
+        &self,
+        version: StakeTableContractVersion,
+        espresso_key_args: &EspressoKeyArgs,
+    ) -> Result<Option<(SlhDsaPrivKey, Ed448PrivKey)>> {
+        let flags_given = self.slh_dsa_private_key.is_some() || self.ed448_private_key.is_some();
+        match version {
+            StakeTableContractVersion::V4 => {
+                let slh_dsa =
+                    espresso_key_args.resolve_slh_dsa_key(self.slh_dsa_private_key.clone())?;
+                let ed448 = espresso_key_args.resolve_ed448_key(self.ed448_private_key.clone())?;
+                match (slh_dsa, ed448) {
+                    (Some(slh_dsa), Some(ed448)) => Ok(Some((slh_dsa, ed448))),
+                    _ => bail!(
+                        "StakeTable V4 requires --slh-dsa-private-key and --ed448-private-key, or \
+                         --espresso-mnemonic"
+                    ),
+                }
+            },
+            StakeTableContractVersion::V1
+            | StakeTableContractVersion::V2
+            | StakeTableContractVersion::V3 => {
+                if flags_given {
+                    bail!(
+                        "--slh-dsa-private-key and --ed448-private-key need StakeTable V4; the \
+                         deployed contract is {version:?}"
+                    );
+                }
+                Ok(None)
+            },
+        }
+    }
 }
 
 impl EspressoKeyArgs {
@@ -61,6 +119,18 @@ impl EspressoKeyArgs {
         }
     }
 
+    /// The Ed448 private key, from the mnemonic if one was given, otherwise the individual key.
+    /// `None` when neither is available.
+    pub fn resolve_ed448_key(
+        &self,
+        ed448_private_key: Option<Ed448PrivKey>,
+    ) -> Result<Option<Ed448PrivKey>> {
+        match self.key_set()? {
+            Some(keys) => Ok(keys.ed448),
+            None => Ok(ed448_private_key),
+        }
+    }
+
     /// The SLH-DSA private key, from the mnemonic if one was given, otherwise the individual key.
     /// `None` when neither is available.
     pub fn resolve_slh_dsa_key(
@@ -83,7 +153,7 @@ impl EspressoKeyArgs {
                 "{var} is set alongside --espresso-mnemonic. espresso-node gives it precedence \
                  over the mnemonic, so the key registered here would not be the one the node \
                  holds. Pass that key with --consensus-private-key, --state-private-key, \
-                 --x25519-key or --slh-dsa-private-key, or unset {var}."
+                 --x25519-key, --slh-dsa-private-key or --ed448-private-key, or unset {var}."
             );
         }
         // The phrase must not reach the error, which is printed to stderr and ends up in shell
@@ -100,16 +170,32 @@ impl EspressoKeyArgs {
 /// The environment variables `espresso-node` resolves ahead of its mnemonic. staking-cli reads
 /// only the mnemonic, so a node configured with both would run a key the CLI never derives.
 fn node_key_override() -> Option<&'static str> {
-    const OVERRIDES: [&str; 5] = [
+    const OVERRIDES: [&str; 6] = [
         "ESPRESSO_NODE_PRIVATE_STAKING_KEY",
         "ESPRESSO_NODE_PRIVATE_STATE_KEY",
         "ESPRESSO_NODE_PRIVATE_X25519_KEY",
         "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
+        "ESPRESSO_NODE_PRIVATE_ED448_KEY",
         "ESPRESSO_NODE_KEY_FILE",
     ];
     OVERRIDES
         .into_iter()
         .find(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()))
+}
+
+impl fmt::Debug for PqKeyArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqKeyArgs")
+            .field(
+                "slh_dsa_private_key",
+                &self.slh_dsa_private_key.as_ref().map(|_| "***"),
+            )
+            .field(
+                "ed448_private_key",
+                &self.ed448_private_key.as_ref().map(|_| "***"),
+            )
+            .finish()
+    }
 }
 
 impl fmt::Debug for EspressoKeyArgs {

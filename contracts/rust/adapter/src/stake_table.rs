@@ -8,6 +8,7 @@ use ark_ed_on_bn254::EdwardsConfig;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hotshot_types::{
     consensus_signature::ConsensusSignature,
+    ed448::{self, Ed448PrivKey, Ed448Signature},
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
     slh_dsa::{
@@ -193,6 +194,18 @@ pub fn sign_address_slh_dsa(
     address: Address,
 ) -> Result<SlhDsaSignature, slh_dsa::Error> {
     slh_dsa_key.sign(&address.abi_encode())
+}
+
+/// Sign an Ethereum address with an Ed448 key: the second proof of possession `StakeTableV4`
+/// takes, beside the SLH-DSA one.
+///
+/// Fails with [`ed448::Error::Unsupported`] in a build without the `openssl` feature of
+/// `hotshot-types`.
+pub fn sign_address_ed448(
+    ed448_key: &Ed448PrivKey,
+    address: Address,
+) -> Result<Ed448Signature, ed448::Error> {
+    ed448_key.sign(&address.abi_encode())
 }
 
 /// Authenticate a Schnorr signature over an Ethereum address

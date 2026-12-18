@@ -201,7 +201,8 @@ message ValidatorRegisteredV3 {
   string p2p_addr = 9;
 }
 
-// A registration through StakeTableV4: an SLH-DSA key and its proof of possession, and no BLS key
+// A registration through StakeTableV4: an SLH-DSA key, an Ed448 key, their proofs of possession,
+// and no BLS key
 message ValidatorRegisteredV4 {
   // `0x`-prefixed hex
   string account = 1;
@@ -228,6 +229,13 @@ message ValidatorRegisteredV4 {
   // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON. The contract
   // checks only its length, so whoever replays the event verifies it
   bytes slh_dsa_sig = 9;
+
+  // The 57 Ed448 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes ed448_vk = 10;
+
+  // The Ed448 proof of possession the contract event carries, 114 bytes, base64 in JSON. The
+  // contract checks only its length, so whoever replays the event verifies it
+  bytes ed448_sig = 11;
 }
 
 message ValidatorExit {
@@ -304,7 +312,7 @@ message ConsensusKeysUpdatedV2 {
   bytes schnorr_sig = 5;
 }
 
-// A rotation of the Schnorr key and the SLH-DSA key in one call, through StakeTableV4
+// A rotation of the Schnorr key and both post-quantum keys in one call, through StakeTableV4
 message ConsensusKeysUpdatedV4 {
   // `0x`-prefixed hex
   string account = 1;
@@ -319,9 +327,16 @@ message ConsensusKeysUpdatedV4 {
 
   // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON
   bytes slh_dsa_sig = 5;
+
+  // The 57 Ed448 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes ed448_vk = 6;
+
+  // The Ed448 proof of possession the contract event carries, 114 bytes, base64 in JSON. The
+  // contract checks only its length, so whoever replays the event verifies it
+  bytes ed448_sig = 7;
 }
 
-// A validator set or replaced its SLH-DSA key
+// A validator set or replaced its SLH-DSA key and its Ed448 key
 message SlhDsaKeyUpdated {
   // `0x`-prefixed hex
   string validator = 1;
@@ -331,6 +346,13 @@ message SlhDsaKeyUpdated {
 
   // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON
   bytes slh_dsa_sig = 3;
+
+  // The 57 Ed448 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes ed448_vk = 4;
+
+  // The Ed448 proof of possession the contract event carries, 114 bytes, base64 in JSON. The
+  // contract checks only its length, so whoever replays the event verifies it
+  bytes ed448_sig = 5;
 }
 
 message CommissionUpdated {

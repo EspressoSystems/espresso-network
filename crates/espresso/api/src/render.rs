@@ -1385,12 +1385,16 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                 p2p_addr: event.p2pAddr.clone(),
                 slh_dsa_vk: event.slhDsaVK.to_vec(),
                 slh_dsa_sig: event.slhDsaSig.to_vec(),
+                ed448_vk: event.ed448VK.to_vec(),
+                ed448_sig: event.ed448Sig.to_vec(),
             }),
             StakeTableEvent::SlhDsaKeyUpdate(event) => {
                 Event::SlhDsaKeyUpdate(proto::SlhDsaKeyUpdated {
                     validator: format!("{:#x}", event.validator),
                     slh_dsa_vk: event.slhDsaVK.to_vec(),
                     slh_dsa_sig: event.slhDsaSig.to_vec(),
+                    ed448_vk: event.ed448VK.to_vec(),
+                    ed448_sig: event.ed448Sig.to_vec(),
                 })
             },
             StakeTableEvent::KeyUpdateV4(event) => {
@@ -1400,6 +1404,8 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
                     schnorr_sig: event.schnorrSig.to_vec(),
                     slh_dsa_vk: event.slhDsaVK.to_vec(),
                     slh_dsa_sig: event.slhDsaSig.to_vec(),
+                    ed448_vk: event.ed448VK.to_vec(),
+                    ed448_sig: event.ed448Sig.to_vec(),
                 })
             },
         };

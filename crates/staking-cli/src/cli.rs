@@ -5,7 +5,7 @@ use alloy::{
     self,
     eips::BlockId,
     network::{Ethereum, EthereumWallet, NetworkWallet},
-    primitives::{Address, FixedBytes, U256},
+    primitives::{Address, Bytes, FixedBytes, U256},
     providers::{Provider, ProviderBuilder},
     rpc::types::Log,
     sol_types::SolEventInterface,
@@ -24,9 +24,7 @@ use hotshot_contract_adapter::{
     stake_table::SlhDsaKeyBytes,
 };
 use hotshot_types::{
-    light_client::StateVerKey,
-    signature_key::BLSPubKey,
-    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
+    ed448::Ed448PubKey, light_client::StateVerKey, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
 };
 
 #[cfg(feature = "testing")]
@@ -43,14 +41,13 @@ use crate::{
         StakeTableContractVersion, display_stake_table, fetch_stake_table_version,
         fetch_token_address, stake_table_info,
     },
-    keys::EspressoKeyArgs,
     metadata::{MetadataUri, fetch_metadata, validate_metadata_uri},
     output::{
         CalldataInfo, OutputFormat, format_esp, output_calldata, output_error, output_success,
         output_warn,
     },
     p2p_addr::check_if_reachable,
-    signature::{NodeSignatureDestination, NodeSignatureInput, NodeSignatures, SlhDsaProof},
+    signature::{NodeSignatureDestination, NodeSignatureInput, NodeSignatures, PqProofs},
     transaction::Transaction,
 };
 
@@ -161,25 +158,29 @@ fn display_v4_event(event: &StakeTableV4Events) {
     match event {
         StakeTableV4Events::ValidatorRegisteredV4(e) => output_success(format!(
             "event: ValidatorRegisteredV4 {{ account: {}, schnorrVK: {}, commission: {}, \
-             metadataUri: {}, x25519Key: {}, p2pAddr: {}, slhDsaVK: {} }}",
+             metadataUri: {}, x25519Key: {}, p2pAddr: {}, slhDsaVK: {}, ed448VK: {} }}",
             e.account,
             display_schnorr_vk(e.schnorrVK.clone().into()),
             e.commission,
             e.metadataUri,
             e.x25519Key,
             e.p2pAddr,
-            display_slh_dsa_vk(e.slhDsaVK)
+            display_slh_dsa_vk(e.slhDsaVK),
+            display_ed448_vk(&e.ed448VK)
         )),
         StakeTableV4Events::ConsensusKeysUpdatedV4(e) => output_success(format!(
-            "event: ConsensusKeysUpdatedV4 {{ account: {}, schnorrVK: {}, slhDsaVK: {} }}",
+            "event: ConsensusKeysUpdatedV4 {{ account: {}, schnorrVK: {}, slhDsaVK: {}, ed448VK: \
+             {} }}",
             e.account,
             display_schnorr_vk(e.schnorrVK.clone().into()),
-            display_slh_dsa_vk(e.slhDsaVK)
+            display_slh_dsa_vk(e.slhDsaVK),
+            display_ed448_vk(&e.ed448VK)
         )),
         StakeTableV4Events::SlhDsaKeyUpdated(e) => output_success(format!(
-            "event: SlhDsaKeyUpdated {{ validator: {}, slhDsaVK: {} }}",
+            "event: SlhDsaKeyUpdated {{ validator: {}, slhDsaVK: {}, ed448VK: {} }}",
             e.validator,
-            display_slh_dsa_vk(e.slhDsaVK)
+            display_slh_dsa_vk(e.slhDsaVK),
+            display_ed448_vk(&e.ed448VK)
         )),
         _ => {},
     }
@@ -187,6 +188,14 @@ fn display_v4_event(event: &StakeTableV4Events) {
 
 fn display_slh_dsa_vk(vk: FixedBytes<32>) -> String {
     SlhDsaPubKey::from(SlhDsaKeyBytes::from(vk.0)).to_string()
+}
+
+/// The contract checks only the encoding of the key, so a key of the wrong length shows as
+/// invalid.
+fn display_ed448_vk(vk: &Bytes) -> String {
+    Ed448PubKey::try_from(vk.as_ref())
+        .map(|k| k.to_string())
+        .unwrap_or_else(|_| "<invalid>".to_string())
 }
 
 // Events containing custom structs do not get the Debug derive, due to a bug in
@@ -280,39 +289,6 @@ fn decode_and_display_logs(logs: &[Log]) {
         {
             output_success(format!("event: {e:?}"));
         }
-    }
-}
-
-/// A V4 stake table requires an SLH-DSA key, and older ones would drop it without a word.
-fn check_slh_dsa_key(version: StakeTableContractVersion, has_key: bool) -> Result<()> {
-    match version {
-        StakeTableContractVersion::V4 => {
-            anyhow::ensure!(has_key, "StakeTable V4 requires --slh-dsa-private-key")
-        },
-        StakeTableContractVersion::V1
-        | StakeTableContractVersion::V2
-        | StakeTableContractVersion::V3 => anyhow::ensure!(
-            !has_key,
-            "--slh-dsa-private-key needs StakeTable V4; the deployed contract is {version:?}"
-        ),
-    }
-    Ok(())
-}
-
-/// The SLH-DSA key for the deployed stake table: on V4 the mnemonic's when one is given, and on
-/// older ones only a key passed explicitly, which `check_slh_dsa_key` then refuses.
-fn slh_dsa_key_for(
-    version: StakeTableContractVersion,
-    espresso_key_args: &EspressoKeyArgs,
-    slh_dsa_private_key: &Option<SlhDsaPrivKey>,
-) -> Result<Option<SlhDsaPrivKey>> {
-    match version {
-        StakeTableContractVersion::V4 => {
-            espresso_key_args.resolve_slh_dsa_key(slh_dsa_private_key.clone())
-        },
-        StakeTableContractVersion::V1
-        | StakeTableContractVersion::V2
-        | StakeTableContractVersion::V3 => Ok(slh_dsa_private_key.clone()),
     }
 }
 
@@ -854,15 +830,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             x25519_key,
             p2p_addr,
             skip_reachability_check,
-            slh_dsa_private_key,
+            pq_keys,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
-            let slh_dsa_private_key = slh_dsa_key_for(
-                version,
-                &signature_args.espresso_key_args,
-                slh_dsa_private_key,
-            )?;
-            check_slh_dsa_key(version, slh_dsa_private_key.is_some())?;
+            let pq_keys = pq_keys.resolve(version, &signature_args.espresso_key_args)?;
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
@@ -897,7 +868,7 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
-            if slh_dsa_private_key.is_some() {
+            if pq_keys.is_some() {
                 check_export_payload(&payload, config.export_calldata, config.sender_address)?;
             }
             let metadata_uri: MetadataUri = metadata_uri_args.clone().try_into()?;
@@ -917,13 +888,12 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 check_if_reachable(addr).await;
             }
 
-            // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
-            match &slh_dsa_private_key {
-                Some(key) => Transaction::RegisterValidatorV4 {
+            match &pq_keys {
+                Some((slh_dsa, ed448)) => Transaction::RegisterValidatorV4 {
                     stake_table: stake_table_addr,
                     commission: *commission,
                     metadata_uri,
-                    slh_dsa: SlhDsaProof::create(payload.address, key)?,
+                    pq: PqProofs::create(payload.address, slh_dsa, ed448)?,
                     schnorr_vk: payload.schnorr_vk,
                     schnorr_signature: payload.schnorr_signature,
                     x25519_key: x25519_key.context("checked above")?,
@@ -942,15 +912,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
         },
         Commands::UpdateConsensusKeys {
             signature_args,
-            slh_dsa_private_key,
+            pq_keys,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
-            let slh_dsa_private_key = slh_dsa_key_for(
-                version,
-                &signature_args.espresso_key_args,
-                slh_dsa_private_key,
-            )?;
-            check_slh_dsa_key(version, slh_dsa_private_key.is_some())?;
+            let pq_keys = pq_keys.resolve(version, &signature_args.espresso_key_args)?;
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
@@ -968,15 +933,14 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
-            // `check_slh_dsa_key` leaves a key exactly when the stake table is V4.
-            match &slh_dsa_private_key {
-                Some(key) => {
+            match &pq_keys {
+                Some((slh_dsa, ed448)) => {
                     check_export_payload(&payload, config.export_calldata, config.sender_address)?;
                     ensure_registered_bls_key(&readonly_provider, stake_table_addr, &payload)
                         .await?;
                     Transaction::UpdateConsensusKeysV4 {
                         stake_table: stake_table_addr,
-                        slh_dsa: SlhDsaProof::create(payload.address, key)?,
+                        pq: PqProofs::create(payload.address, slh_dsa, ed448)?,
                         schnorr_vk: payload.schnorr_vk,
                         schnorr_signature: payload.schnorr_signature,
                     }
@@ -989,7 +953,7 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             }
         },
         Commands::UpdateSlhDsaKey {
-            slh_dsa_private_key,
+            pq_keys,
             espresso_key_args,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
@@ -998,9 +962,9 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                     "update-slh-dsa-key needs StakeTable V4; the deployed contract is {version:?}"
                 );
             }
-            let slh_dsa_private_key = espresso_key_args
-                .resolve_slh_dsa_key(slh_dsa_private_key.clone())?
-                .context("update-slh-dsa-key needs --slh-dsa-private-key or --espresso-mnemonic")?;
+            let (slh_dsa, ed448) = pq_keys
+                .resolve(version, espresso_key_args)?
+                .context("a V4 stake table takes both post-quantum keys")?;
             let validator = if config.export_calldata {
                 config.sender_address.context(
                     "update-slh-dsa-key with --export-calldata requires --sender-address, the \
@@ -1013,7 +977,7 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             };
             Transaction::UpdateSlhDsaKey {
                 stake_table: stake_table_addr,
-                slh_dsa: SlhDsaProof::create(validator, &slh_dsa_private_key)?,
+                pq: PqProofs::create(validator, &slh_dsa, &ed448)?,
             }
         },
         Commands::DeregisterValidator {} => Transaction::DeregisterValidator {

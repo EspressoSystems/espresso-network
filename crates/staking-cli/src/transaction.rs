@@ -44,7 +44,7 @@ use crate::{
     metadata::MetadataUri,
     output::format_esp,
     parse::Commission,
-    signature::{NodeSignatures, SlhDsaProof},
+    signature::{Ed448Proof, NodeSignatures, PqProofs, SlhDsaProof},
 };
 
 #[derive(Clone)]
@@ -102,19 +102,20 @@ pub enum Transaction {
         schnorr_signature: StateSignature,
         x25519_key: x25519::PublicKey,
         p2p_addr: NetAddr,
-        slh_dsa: SlhDsaProof,
+        pq: PqProofs,
     },
-    /// Rotate the Schnorr key and the SLH-DSA key on StakeTable V4, which keeps the BLS key.
+    /// Rotate the Schnorr key and both post-quantum keys on StakeTable V4, which keeps the BLS
+    /// key.
     UpdateConsensusKeysV4 {
         stake_table: Address,
         schnorr_vk: StateVerKey,
         schnorr_signature: StateSignature,
-        slh_dsa: SlhDsaProof,
+        pq: PqProofs,
     },
-    /// Set or replace the SLH-DSA key on StakeTable V4.
+    /// Set or replace the SLH-DSA key and the Ed448 key on StakeTable V4.
     UpdateSlhDsaKey {
         stake_table: Address,
-        slh_dsa: SlhDsaProof,
+        pq: PqProofs,
     },
     DeregisterValidator {
         stake_table: Address,
@@ -360,7 +361,7 @@ impl Transaction {
                 schnorr_signature,
                 x25519_key,
                 p2p_addr,
-                slh_dsa,
+                pq,
             } => (
                 stake_table,
                 registerValidatorV4Call {
@@ -370,8 +371,10 @@ impl Transaction {
                     metadataUri: metadata_uri.to_string(),
                     x25519Key: FixedBytes(x25519_key.as_bytes()),
                     p2pAddr: p2p_addr.to_string(),
-                    slhDsaVK: slh_dsa_vk_word(&slh_dsa)?,
-                    slhDsaSig: slh_dsa_sig_bytes(&slh_dsa),
+                    slhDsaVK: slh_dsa_vk_word(&pq.slh_dsa)?,
+                    slhDsaSig: slh_dsa_sig_bytes(&pq.slh_dsa),
+                    ed448VK: ed448_vk_bytes(&pq.ed448),
+                    ed448Sig: ed448_sig_bytes(&pq.ed448),
                 }
                 .abi_encode()
                 .into(),
@@ -381,36 +384,46 @@ impl Transaction {
                 stake_table,
                 schnorr_vk,
                 schnorr_signature,
-                slh_dsa,
+                pq,
             } => (
                 stake_table,
                 updateConsensusKeysV4Call {
                     schnorrVK: EdOnBN254PointSol::from(schnorr_vk).into(),
                     schnorrSig: StateSignatureSol::from(schnorr_signature).into(),
-                    slhDsaVK: slh_dsa_vk_word(&slh_dsa)?,
-                    slhDsaSig: slh_dsa_sig_bytes(&slh_dsa),
+                    slhDsaVK: slh_dsa_vk_word(&pq.slh_dsa)?,
+                    slhDsaSig: slh_dsa_sig_bytes(&pq.slh_dsa),
+                    ed448VK: ed448_vk_bytes(&pq.ed448),
+                    ed448Sig: ed448_sig_bytes(&pq.ed448),
                 }
                 .abi_encode()
                 .into(),
                 None,
             ),
-            Self::UpdateSlhDsaKey {
-                stake_table,
-                slh_dsa,
-            } => {
-                let slh_dsa_vk = slh_dsa_vk_word(&slh_dsa)?;
-                let slh_dsa_sig = slh_dsa_sig_bytes(&slh_dsa);
+            Self::UpdateSlhDsaKey { stake_table, pq } => {
+                let slh_dsa_vk = slh_dsa_vk_word(&pq.slh_dsa)?;
+                let slh_dsa_sig = slh_dsa_sig_bytes(&pq.slh_dsa);
+                let ed448_vk = ed448_vk_bytes(&pq.ed448);
+                let ed448_sig = ed448_sig_bytes(&pq.ed448);
                 (
                     stake_table,
                     updateSlhDsaKeyCall {
                         slhDsaVK: slh_dsa_vk,
                         slhDsaSig: slh_dsa_sig.clone(),
+                        ed448VK: ed448_vk.clone(),
+                        ed448Sig: ed448_sig.clone(),
                     }
                     .abi_encode()
                     .into(),
                     Some(FunctionInfo {
-                        signature: "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig)".to_string(),
-                        args: vec![slh_dsa_vk.to_string(), slh_dsa_sig.to_string()],
+                        signature: "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig, bytes \
+                                    ed448VK, bytes ed448Sig)"
+                            .to_string(),
+                        args: vec![
+                            slh_dsa_vk.to_string(),
+                            slh_dsa_sig.to_string(),
+                            ed448_vk.to_string(),
+                            ed448_sig.to_string(),
+                        ],
                     }),
                 )
             },
@@ -560,21 +573,18 @@ impl Transaction {
             Self::UpdateConsensusKeys { payload, .. } => {
                 format!("Update consensus keys for {}", payload.address)
             },
-            Self::RegisterValidatorV4 {
-                commission,
-                slh_dsa,
-                ..
-            } => format!(
-                "Register validator with {} commission and SLH-DSA key {}",
-                commission, slh_dsa.slh_dsa_vk
+            Self::RegisterValidatorV4 { commission, pq, .. } => format!(
+                "Register validator with {} commission, SLH-DSA key {} and Ed448 key {}",
+                commission, pq.slh_dsa.slh_dsa_vk, pq.ed448.ed448_vk
             ),
-            Self::UpdateConsensusKeysV4 { slh_dsa, .. } => format!(
-                "Update the Schnorr key and set SLH-DSA key {}",
-                slh_dsa.slh_dsa_vk
+            Self::UpdateConsensusKeysV4 { pq, .. } => format!(
+                "Update the Schnorr key and set SLH-DSA key {} and Ed448 key {}",
+                pq.slh_dsa.slh_dsa_vk, pq.ed448.ed448_vk
             ),
-            Self::UpdateSlhDsaKey { slh_dsa, .. } => {
-                format!("Set SLH-DSA key to {}", slh_dsa.slh_dsa_vk)
-            },
+            Self::UpdateSlhDsaKey { pq, .. } => format!(
+                "Set SLH-DSA key to {} and Ed448 key to {}",
+                pq.slh_dsa.slh_dsa_vk, pq.ed448.ed448_vk
+            ),
             Self::DeregisterValidator { .. } => "Deregister validator".to_string(),
             Self::UpdateCommission { new_commission, .. } => {
                 format!("Update commission to {}", new_commission)
@@ -689,6 +699,14 @@ fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
 
 fn slh_dsa_sig_bytes(slh_dsa: &SlhDsaProof) -> Bytes {
     Bytes::copy_from_slice(slh_dsa.slh_dsa_signature.as_bytes())
+}
+
+fn ed448_vk_bytes(ed448: &Ed448Proof) -> Bytes {
+    Bytes::copy_from_slice(ed448.ed448_vk.as_bytes())
+}
+
+fn ed448_sig_bytes(ed448: &Ed448Proof) -> Bytes {
+    Bytes::copy_from_slice(ed448.ed448_signature.as_bytes())
 }
 
 #[cfg(test)]
