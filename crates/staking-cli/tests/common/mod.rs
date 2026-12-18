@@ -51,7 +51,8 @@ impl<'a> TestCommand<'a> {
         self
     }
 
-    /// Add consensus keys (BLS, Schnorr) and V3 network args (x25519, p2p) when applicable.
+    /// Add consensus keys (BLS, Schnorr), the V3 and V4 network args (x25519, p2p), and the V4
+    /// SLH-DSA key, as the deployed version needs them.
     pub fn with_keys(mut self) -> Self {
         self.cmd
             .arg("--consensus-private-key")
@@ -66,15 +67,26 @@ impl<'a> TestCommand<'a> {
                     .state_private_key_str()
                     .expect("state_private_key_str"),
             );
-        if matches!(self.system.version, StakeTableContractVersion::V3) {
-            self.cmd
-                .arg("--x25519-key")
-                .arg(self.system.x25519_public_key_str())
-                .arg("--p2p-addr")
-                .arg("127.0.0.1:8080")
-                .arg("--skip-reachability-check");
+        match self.system.version {
+            StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => {},
+            StakeTableContractVersion::V3 => self.add_network_args(),
+            StakeTableContractVersion::V4 => {
+                self.add_network_args();
+                self.cmd
+                    .arg("--slh-dsa-private-key")
+                    .arg(self.system.slh_dsa_private_key_str());
+            },
         }
         self
+    }
+
+    fn add_network_args(&mut self) {
+        self.cmd
+            .arg("--x25519-key")
+            .arg(self.system.x25519_public_key_str())
+            .arg("--p2p-addr")
+            .arg("127.0.0.1:8080")
+            .arg("--skip-reachability-check");
     }
 
     pub fn env(
@@ -131,6 +143,10 @@ pub trait TestSystemExt {
 
     #[allow(dead_code)]
     fn x25519_public_key_str(&self) -> String;
+
+    /// The system's SLH-DSA key, in the form `--slh-dsa-private-key` takes.
+    #[allow(dead_code)]
+    fn slh_dsa_private_key_str(&self) -> String;
 
     // Used in cli.rs parametrized tests, not all test binaries
     #[allow(dead_code)]
@@ -229,6 +245,10 @@ impl TestSystemExt for TestSystem {
 
     fn x25519_public_key_str(&self) -> String {
         self.x25519_keypair.public_key().to_string()
+    }
+
+    fn slh_dsa_private_key_str(&self) -> String {
+        self.slh_dsa_key.to_tagged_base64().to_string()
     }
 
     async fn setup_metadata_cmd(
