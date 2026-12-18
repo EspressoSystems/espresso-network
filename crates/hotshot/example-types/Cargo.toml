@@ -8,7 +8,7 @@ license = "MIT"
 
 [features]
 default = []
-# SLH-DSA test keys (the `dual_key` module), through the `openssl` feature of
+# SLH-DSA and Ed448 test keys (the `dual_key` module), through the `openssl` feature of
 # hotshot-types. Test builds turn it on; a binary that reaches this crate
 # through a `testing` feature does not.
 openssl = ["hotshot-types/openssl"]
