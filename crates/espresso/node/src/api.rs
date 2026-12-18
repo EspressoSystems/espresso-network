@@ -1825,24 +1825,28 @@ pub mod test_helpers {
 
     use alloy::{
         network::EthereumWallet,
-        primitives::{Address, U256, utils::parse_ether},
+        primitives::{Address, FixedBytes, U256, utils::parse_ether},
         providers::{Provider, ProviderBuilder, ext::AnvilApi},
         signers::local::PrivateKeySigner,
     };
     use committable::{Commitment, Committable};
     use espresso_contract_deployer::{
-        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, builder::DeployerArgsBuilder,
-        network_config::light_client_genesis_from_stake_table,
+        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, StakeTableUpgrade,
+        builder::DeployerArgsBuilder, network_config::light_client_genesis_from_stake_table,
+        upgrade_stake_table,
     };
     use espresso_types::{
         NamespaceId, TEST_UPGRADE, ValidatedState,
         v0::traits::{NullEventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup},
     };
     use futures::{
-        future::{FutureExt, join_all},
+        future::{FutureExt, join_all, try_join_all},
         stream::{Stream, StreamExt},
     };
-    use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_contract_adapter::{
+        sol_types::StakeTableV4,
+        stake_table::{StakeTableContractVersion, sign_address_slh_dsa},
+    };
     use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
@@ -2571,6 +2575,57 @@ pub mod test_helpers {
                 "deregistration of validator {i} ({address}) reverted"
             );
         }
+        Ok(())
+    }
+
+    /// Upgrades the stake table proxy recorded in `contracts` to StakeTableV4, as its owner.
+    pub async fn upgrade_stake_table_to_v4<const NUM_NODES: usize>(
+        cfg: &TestConfig<NUM_NODES>,
+        contracts: &mut Contracts,
+    ) -> anyhow::Result<()> {
+        let owner = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(cfg.signer()))
+            .connect_http(cfg.l1_url());
+        upgrade_stake_table(owner, contracts, StakeTableUpgrade::V4).await?;
+        Ok(())
+    }
+
+    /// Registers, on a stake table upgraded to StakeTableV4, the keys the validators at
+    /// `indices` need beside their BLS keys for the upgrade to `SLH_DSA_VERSION`: each node's
+    /// SLH-DSA key, sent from its validator's own account.
+    ///
+    /// Which keys those are and how the contract takes them is still changing, so only this
+    /// function knows it and callers name nodes.
+    pub async fn register_signing_keys<const NUM_NODES: usize>(
+        cfg: &TestConfig<NUM_NODES>,
+        stake_table: Address,
+        indices: &[usize],
+    ) -> anyhow::Result<()> {
+        let providers = cfg.validator_providers();
+        try_join_all(indices.iter().map(|&i| {
+            let (account, provider) = &providers[i];
+            async move {
+                let key = cfg
+                    .slh_dsa_key(i)
+                    .with_context(|| format!("node {i} holds no SLH-DSA secret"))?;
+                let proof = sign_address_slh_dsa(key, *account)?;
+                let receipt = StakeTableV4::new(stake_table, provider)
+                    .updateSlhDsaKey(
+                        FixedBytes::from_slice(key.public_key().as_bytes()),
+                        proof.as_bytes().to_vec().into(),
+                    )
+                    .send()
+                    .await?
+                    .get_receipt()
+                    .await?;
+                anyhow::ensure!(
+                    receipt.status(),
+                    "SLH-DSA key registration of validator {i} ({account}) reverted"
+                );
+                anyhow::Ok(())
+            }
+        }))
+        .await?;
         Ok(())
     }
 
@@ -5964,6 +6019,403 @@ mod test {
         }
 
         Ok(())
+    }
+
+    /// Run a network from 0.7 across the upgrade to the signing version (0.8) and the switch
+    /// of consensus signatures from BLS to SLH-DSA, driven by L1: while the network runs, the
+    /// stake table contract is upgraded to V4 and every validator registers an SLH-DSA key.
+    #[apply(sql_data_sources)]
+    async fn test_signing_upgrade_with_slh_dsa_keys_from_l1<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
+        signing_upgrade::run::<D>(None).await
+    }
+
+    /// As above, but one validator never registers an SLH-DSA key. The others hold the upgrade
+    /// threshold, so the network still upgrades, and goes on without that validator once
+    /// committees hold SLH-DSA keys.
+    #[apply(sql_data_sources)]
+    async fn test_signing_upgrade_drops_validator_without_slh_dsa_key<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) -> anyhow::Result<()> {
+        signing_upgrade::run::<D>(Some(4)).await
+    }
+
+    /// A network that upgrades to the signing version with SLH-DSA keys registered on L1.
+    mod signing_upgrade {
+        use espresso_types::{UpgradeMode, UpgradeType, ViewBasedUpgrade};
+        use futures::stream::BoxStream;
+        use hotshot_types::{
+            PeerConfig,
+            consensus_signature::ConsensusQc,
+            stake_table::upgrade_threshold,
+            traits::signature_key::{SchemeId, SignatureKey},
+            utils::is_epoch_root,
+        };
+        use test_helpers::{register_signing_keys, upgrade_stake_table_to_v4};
+        use versions::SLH_DSA_VERSION;
+
+        use super::*;
+
+        const NUM_NODES: usize = 5;
+        const EPOCH_HEIGHT: u64 = 10;
+        const UPGRADE: Upgrade = Upgrade::new(LARGE_BLOCK_VERSION, SLH_DSA_VERSION);
+        /// Genesis seeds the committees of epochs 1 and 2, which keep no validator records. From
+        /// this epoch on a committee is selected from the contract's events and keeps them.
+        const FIRST_EPOCH_WITH_RECORDS: u64 = 3;
+        /// For each stretch of the chain the test waits for. All of them take about a minute.
+        const TIMEOUT: Duration = Duration::from_secs(240);
+
+        /// Every node but `without_key` registers its SLH-DSA key on L1.
+        ///
+        /// The upgrade window is open from the first view, as on a network whose validators are
+        /// still registering. A vote for this upgrade counts only when the voter's SLH-DSA key
+        /// is on its validator record in the vote's epoch, and a registration reaches a record
+        /// through the epoch root two epochs earlier, so the upgrade passes only after the
+        /// registrations.
+        pub(super) async fn run<D: TestableSqlDataSource>(
+            without_key: Option<usize>,
+        ) -> anyhow::Result<()> {
+            let registering: Vec<usize> = (0..NUM_NODES)
+                .filter(|node| Some(*node) != without_key)
+                .collect();
+            let registering = registering.as_slice();
+            let mut network = Network::<D>::start(without_key).await?;
+
+            let last_without_keys = FIRST_EPOCH_WITH_RECORDS * EPOCH_HEIGHT;
+            network
+                .first_decided(
+                    "the end of the first epoch with validator records",
+                    |leaf| leaf.height() == last_without_keys,
+                )
+                .await;
+            network.assert_no_upgrade_without_keys().await;
+            network.assert_stake_can_upgrade(registering).await;
+
+            network.register_keys_on_l1(registering).await?;
+
+            let upgraded = network
+                .first_decided("a header of the signing version", is_signing_version)
+                .await;
+            network.assert_upgraded_on_dual_votes(registering).await;
+            let root = network
+                .first_decided("an epoch root of the signing version", |leaf| {
+                    is_signing_version(leaf) && is_epoch_root(leaf.height(), EPOCH_HEIGHT)
+                })
+                .await;
+            let signing_epoch = epoch_of(&root) + 2;
+            network
+                .first_decided("the epoch after the first SLH-DSA epoch", |leaf| {
+                    epoch_of(leaf) > signing_epoch
+                })
+                .await;
+
+            network.assert_versions_change_at(upgraded.height());
+            network
+                .assert_committee_keys_change_at(signing_epoch, registering)
+                .await;
+            network.assert_certificates_change_at(signing_epoch).await;
+            Ok(())
+        }
+
+        struct Network<D: TestableSqlDataSource> {
+            network: TestNetwork<D::Options, NUM_NODES>,
+            client: Client<ClientErr, SequencerApiVersion>,
+            leaves: BoxStream<'static, Result<LeafQueryData<SeqTypes>, ClientErr>>,
+            /// Every leaf read from `leaves`, indexed by height.
+            decided: Vec<LeafQueryData<SeqTypes>>,
+            _storage: Vec<D::Storage>,
+        }
+
+        impl<D: TestableSqlDataSource> Network<D> {
+            /// A 0.7 network on a StakeTableV3 where every node holds an SLH-DSA secret, with
+            /// the upgrade to the signing version open for proposals. `least_staked`, if any,
+            /// is the node with the least stake.
+            async fn start(least_staked: Option<usize>) -> anyhow::Result<Self> {
+                let signing_upgrade = espresso_types::Upgrade {
+                    mode: UpgradeMode::View(ViewBasedUpgrade {
+                        start_voting_view: None,
+                        stop_voting_view: None,
+                        start_proposing_view: 0,
+                        stop_proposing_view: u64::MAX,
+                    }),
+                    upgrade_type: UpgradeType::SlhDsa {},
+                };
+                let network_config = TestConfigBuilder::<NUM_NODES>::default()
+                    .epoch_height(EPOCH_HEIGHT)
+                    .epoch_start_block(0)
+                    .slh_dsa_keys()
+                    .upgrades(SLH_DSA_VERSION, [(SLH_DSA_VERSION, signing_upgrade)].into())
+                    .build();
+
+                let api_port = reserve_tcp_port().expect("No ports free for query service");
+                let (storage, persistence) = node_storage::<D, NUM_NODES>().await;
+                let config = TestNetworkConfigBuilder::<NUM_NODES, _, _>::with_num_nodes()
+                    .api_config(D::options(&storage[0], Options::with_port(api_port)))
+                    .persistences(persistence)
+                    .network_config(network_config)
+                    .pos_hook_with_registered(
+                        DelegationConfig::VariableAmounts,
+                        StakeTableContractVersion::V3,
+                        UPGRADE,
+                        &Self::by_ascending_stake(least_staked),
+                    )
+                    .await?
+                    .build();
+                let network = TestNetwork::new(config, UPGRADE).await;
+
+                let client: Client<ClientErr, SequencerApiVersion> =
+                    Client::new(format!("http://localhost:{api_port}").parse()?);
+                client.connect(Some(Duration::from_secs(30))).await;
+                let leaves = client
+                    .socket("availability/stream/leaves/0")
+                    .subscribe::<LeafQueryData<SeqTypes>>()
+                    .await?
+                    .boxed();
+                Ok(Self {
+                    network,
+                    client,
+                    leaves,
+                    decided: Vec::new(),
+                    _storage: storage,
+                })
+            }
+
+            /// The nodes in the order of their registration, which `VariableAmounts` delegates
+            /// 100, 200, .. 500 ESP to: the first holds a fifteenth of the stake, less than the
+            /// tenth an upgrade can pass without.
+            fn by_ascending_stake(least_staked: Option<usize>) -> Vec<usize> {
+                let others = (0..NUM_NODES).filter(|node| Some(*node) != least_staked);
+                least_staked.into_iter().chain(others).collect()
+            }
+
+            /// The first decided leaf that satisfies `found`, reading on until there is one.
+            async fn first_decided(
+                &mut self,
+                what: &str,
+                found: impl Fn(&LeafQueryData<SeqTypes>) -> bool,
+            ) -> LeafQueryData<SeqTypes> {
+                if let Some(leaf) = self.decided.iter().find(|leaf| found(leaf)) {
+                    return leaf.clone();
+                }
+                let read_on = async {
+                    loop {
+                        let leaf = self.leaves.next().await.unwrap().unwrap();
+                        tracing::info!(
+                            height = leaf.height(),
+                            view = ?leaf.leaf().view_number(),
+                            version = %leaf.header().version(),
+                            "waiting for {what}"
+                        );
+                        assert_eq!(leaf.height(), self.decided.len() as u64);
+                        self.decided.push(leaf.clone());
+                        if found(&leaf) {
+                            break leaf;
+                        }
+                    }
+                };
+                timeout(TIMEOUT, read_on)
+                    .await
+                    .unwrap_or_else(|_| panic!("the network did not decide {what}"))
+            }
+
+            /// Upgrades the stake table contract to V4 and registers the SLH-DSA keys of the
+            /// nodes at `registering` on it.
+            async fn register_keys_on_l1(&mut self, registering: &[usize]) -> anyhow::Result<()> {
+                let contracts = self.network.contracts.as_mut().expect("deployed contracts");
+                upgrade_stake_table_to_v4(&self.network.cfg, contracts).await?;
+                let stake_table = contracts.address(Contract::StakeTableProxy).unwrap();
+                register_signing_keys(&self.network.cfg, stake_table, registering).await
+            }
+
+            /// With validator records but no SLH-DSA key on them, no node decided the upgrade
+            /// although its window has been open since the first view.
+            async fn assert_no_upgrade_without_keys(&self) {
+                let validators = self.validators(FIRST_EPOCH_WITH_RECORDS).await;
+                assert_eq!(validators.len(), NUM_NODES);
+                for (account, validator) in &validators {
+                    assert_eq!(validator.slh_dsa_key, None, "validator {account}");
+                }
+                for node in self.nodes() {
+                    assert!(node.upgrade_lock().decided_upgrade_cert().is_none());
+                }
+            }
+
+            /// The validators of the nodes at `registering` hold the stake an upgrade needs.
+            async fn assert_stake_can_upgrade(&self, registering: &[usize]) {
+                let validators = self.validators(FIRST_EPOCH_WITH_RECORDS).await;
+                let registering = self.registered_keys(registering);
+                let total: U256 = validators.values().map(|validator| validator.stake).sum();
+                let able: U256 = validators
+                    .iter()
+                    .filter(|(account, _)| registering.contains_key(*account))
+                    .map(|(_, validator)| validator.stake)
+                    .sum();
+                assert!(able >= upgrade_threshold(total), "{able} of {total}");
+            }
+
+            /// Headers are of 0.7 below `upgrade_height` and of the signing version from it on.
+            fn assert_versions_change_at(&self, upgrade_height: u64) {
+                for leaf in &self.decided[1..] {
+                    let expected = if leaf.height() < upgrade_height {
+                        UPGRADE.base
+                    } else {
+                        UPGRADE.target
+                    };
+                    assert_eq!(leaf.header().version(), expected, "block {}", leaf.height());
+                }
+            }
+
+            /// Every node decided the upgrade on a certificate of votes signed with both keys,
+            /// and each of its signers has its node's SLH-DSA key on its validator record in the
+            /// epoch of the votes. A node outside `registering` is not a signer.
+            async fn assert_upgraded_on_dual_votes(&self, registering: &[usize]) {
+                let carrier = self
+                    .decided
+                    .iter()
+                    .find(|leaf| leaf.leaf().upgrade_certificate().is_some())
+                    .expect("a decided leaf carries the upgrade certificate");
+                let certificate = carrier.leaf().upgrade_certificate().unwrap();
+                assert_eq!(certificate.data.old_version, UPGRADE.base);
+                assert_eq!(certificate.data.new_version, UPGRADE.target);
+                let Some(ConsensusQc::Dual(..)) = &certificate.signatures else {
+                    panic!("the upgrade certificate is not dual: {certificate:?}");
+                };
+                for (i, node) in self.nodes().enumerate() {
+                    let decided = node.upgrade_lock().decided_upgrade_cert();
+                    assert_eq!(decided.as_ref(), Some(certificate), "node {i}");
+                }
+
+                // An upgrade certificate is carried in the epoch of its votes.
+                let epoch = epoch_of(carrier);
+                let stake_table = self.stake_table(epoch).await;
+                let validators = self.validators(epoch).await;
+                let signers = certificate.signatures.as_ref().unwrap().signer_bits();
+                assert_eq!(signers.len(), stake_table.len());
+                let registered = self.registered_keys(registering);
+                for signer in signers.iter_ones() {
+                    let key = stake_table[signer].stake_table_entry.stake_key;
+                    let (account, validator) = validators
+                        .iter()
+                        .find(|(_, validator)| validator.consensus_key(SchemeId::Bls) == Some(key))
+                        .expect("a signer is a validator");
+                    let on_record = validator.consensus_key(SchemeId::SlhDsa);
+                    assert!(on_record.is_some(), "signer {account} has no SLH-DSA key");
+                    assert_eq!(on_record, registered.get(account).copied(), "{account}");
+                }
+                tracing::info!(
+                    epoch,
+                    signers = signers.count_ones(),
+                    "upgraded on dual votes"
+                );
+            }
+
+            /// The committee before `signing_epoch` is named by BLS keys. That of
+            /// `signing_epoch`, the first selected at a root of the signing version, is the
+            /// nodes at `registering`, named by the SLH-DSA keys they registered on L1.
+            async fn assert_committee_keys_change_at(
+                &self,
+                signing_epoch: u64,
+                registering: &[usize],
+            ) {
+                let before = self.stake_table(signing_epoch - 1).await;
+                assert_eq!(before.len(), NUM_NODES);
+                for member in &before {
+                    assert_eq!(member.stake_table_entry.stake_key.scheme(), SchemeId::Bls);
+                }
+
+                let members: HashSet<PubKey> = self
+                    .stake_table(signing_epoch)
+                    .await
+                    .iter()
+                    .map(|member| member.stake_table_entry.stake_key)
+                    .collect();
+                let registered: HashSet<PubKey> =
+                    self.registered_keys(registering).into_values().collect();
+                assert_eq!(members, registered);
+                assert!(members.iter().all(|key| key.scheme() == SchemeId::SlhDsa));
+            }
+
+            /// A block's certificates are of the scheme of its epoch: BLS below `signing_epoch`
+            /// and SLH-DSA from it on.
+            async fn assert_certificates_change_at(&self, signing_epoch: u64) {
+                for leaf in &self.decided[1..] {
+                    let expected = if epoch_of(leaf) < signing_epoch {
+                        SchemeId::Bls
+                    } else {
+                        SchemeId::SlhDsa
+                    };
+                    let height = leaf.height();
+                    assert_eq!(scheme_of(&leaf.qc().signatures), expected, "block {height}");
+                }
+                for (epoch, expected) in [
+                    (signing_epoch - 1, SchemeId::Bls),
+                    (signing_epoch, SchemeId::SlhDsa),
+                ] {
+                    let height = epoch * EPOCH_HEIGHT;
+                    let cert2 = self
+                        .client
+                        .get::<Certificate2<SeqTypes>>(&format!("availability/cert2/{height}"))
+                        .send()
+                        .await
+                        .expect("the cert2 of a decided block");
+                    assert_eq!(scheme_of(&cert2.signatures), expected, "block {height}");
+                }
+            }
+
+            /// The SLH-DSA key of each node at `nodes`, by the account of its validator.
+            fn registered_keys(&self, nodes: &[usize]) -> HashMap<Address, PubKey> {
+                let cfg = &self.network.cfg;
+                let accounts = cfg.staking_priv_keys();
+                nodes
+                    .iter()
+                    .map(|&i| {
+                        let secret = cfg.slh_dsa_key(i).expect("node holds an SLH-DSA secret");
+                        let account = accounts[i].signer.address();
+                        (account, PubKey::SlhDsa(secret.public_key()))
+                    })
+                    .collect()
+            }
+
+            async fn validators(&self, epoch: u64) -> AuthenticatedValidatorMap {
+                self.client
+                    .get(&format!("node/validators/{epoch}"))
+                    .send()
+                    .await
+                    .expect("the validators of a decided epoch")
+            }
+
+            async fn stake_table(&self, epoch: u64) -> Vec<PeerConfig<SeqTypes>> {
+                self.client
+                    .get(&format!("node/stake-table/{epoch}"))
+                    .send()
+                    .await
+                    .expect("the stake table of a decided epoch")
+            }
+
+            fn nodes(
+                &self,
+            ) -> impl Iterator<Item = &SequencerContext<<D::Options as PersistenceOptions>::Persistence>>
+            {
+                (0..NUM_NODES).map(|i| self.network.node(i))
+            }
+        }
+
+        fn is_signing_version(leaf: &LeafQueryData<SeqTypes>) -> bool {
+            leaf.header().version() >= SLH_DSA_VERSION
+        }
+
+        fn epoch_of(leaf: &LeafQueryData<SeqTypes>) -> u64 {
+            epoch_from_block_number(leaf.height(), EPOCH_HEIGHT)
+        }
+
+        fn scheme_of(signatures: &Option<ConsensusQc>) -> SchemeId {
+            match signatures {
+                Some(ConsensusQc::Bls(..)) => SchemeId::Bls,
+                Some(ConsensusQc::SlhDsa(_)) => SchemeId::SlhDsa,
+                other => panic!("neither a BLS nor an SLH-DSA certificate: {other:?}"),
+            }
+        }
     }
 
     /// Full-application epoch-boundary committee change: a validator sends a
