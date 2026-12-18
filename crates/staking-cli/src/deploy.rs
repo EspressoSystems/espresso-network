@@ -35,6 +35,7 @@ use hotshot_contract_adapter::{
 };
 use hotshot_state_prover::v3::mock_ledger::STAKE_TABLE_CAPACITY_FOR_TEST;
 use hotshot_types::{
+    ed448::Ed448PrivKey,
     light_client::StateKeyPair,
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     x25519,
@@ -51,7 +52,7 @@ use crate::{
     parse::Commission,
     receipt::ReceiptExt as _,
     registration::fetch_commission,
-    signature::{NodeSignatures, SlhDsaProof},
+    signature::{NodeSignatures, PqProofs},
     transaction::Transaction,
 };
 
@@ -238,6 +239,8 @@ pub struct TestSystem {
     pub x25519_keypair: x25519::Keypair,
     /// Registered by [`Self::register_validator`] on StakeTable V4.
     pub slh_dsa_key: SlhDsaPrivKey,
+    /// Registered by [`Self::register_validator`] on StakeTable V4, with `slh_dsa_key`.
+    pub ed448_key: Ed448PrivKey,
     pub commission: Commission,
     pub approval_amount: U256,
     pub version: StakeTableContractVersion,
@@ -265,6 +268,13 @@ impl TestSystem {
         let mut seed = vec![0u8; <ConsensusParameterSet as ParameterSet>::SEED_LEN];
         rng.fill_bytes(&mut seed);
         Ok(SlhDsaPrivKey::from_seed(&seed)?)
+    }
+
+    /// An Ed448 key drawn from `rng`, so that a seeded RNG gives the same key on every run.
+    fn gen_ed448_key(rng: &mut impl RngCore) -> Result<Ed448PrivKey> {
+        let mut secret = [0u8; Ed448PrivKey::LEN];
+        rng.fill_bytes(&mut secret);
+        Ok(Ed448PrivKey::try_from(&secret[..])?)
     }
 
     /// Upgrade this system's stake table to V4, as a running network does.
@@ -311,7 +321,7 @@ impl TestSystem {
                 schnorr_signature: payload.schnorr_signature,
                 x25519_key: self.x25519_keypair.public_key(),
                 p2p_addr,
-                slh_dsa: SlhDsaProof::create(self.deployer_address, &self.slh_dsa_key)?,
+                pq: PqProofs::create(self.deployer_address, &self.slh_dsa_key, &self.ed448_key)?,
             },
         };
         tx.send(&self.provider).await?.assert_success().await?;
@@ -565,6 +575,7 @@ impl TestSystem {
         let mut rng = StdRng::from_seed([42u8; 32]);
         let keys = Self::gen_keys(&mut rng);
         let slh_dsa_key = Self::gen_slh_dsa_key(&mut rng)?;
+        let ed448_key = Self::gen_ed448_key(&mut rng)?;
 
         Ok(Self {
             provider,
@@ -580,6 +591,7 @@ impl TestSystem {
             state_key_pair: keys.state,
             x25519_keypair: keys.x25519,
             slh_dsa_key,
+            ed448_key,
             commission: Commission::try_from("12.34")?,
             approval_amount,
             version: stake_table_contract_version,
@@ -623,6 +635,7 @@ impl TestSystem {
         let mut rng = StdRng::from_seed([42u8; 32]);
         let keys = Self::gen_keys(&mut rng);
         let slh_dsa_key = Self::gen_slh_dsa_key(&mut rng)?;
+        let ed448_key = Self::gen_ed448_key(&mut rng)?;
 
         Ok(Self {
             provider,
@@ -638,6 +651,7 @@ impl TestSystem {
             state_key_pair: keys.state,
             x25519_keypair: keys.x25519,
             slh_dsa_key,
+            ed448_key,
             commission: Commission::try_from("12.34")?,
             approval_amount,
             version: StakeTableContractVersion::V3,

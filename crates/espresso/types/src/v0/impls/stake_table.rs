@@ -2620,11 +2620,13 @@ pub mod testing {
     use hotshot_contract_adapter::{
         sol_types::{EdOnBN254PointSol, G1PointSol, G2PointSol},
         stake_table::{
-            StateSignatureSol, sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+            StateSignatureSol, sign_address_bls, sign_address_ed448, sign_address_schnorr,
+            sign_address_slh_dsa,
         },
     };
     use hotshot_types::{
-        light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+        ed448::Ed448PrivKey, light_client::StateKeyPair, signature_key::BLSKeyPair,
+        slh_dsa::SlhDsaPrivKey,
     };
     use rand::{CryptoRng, Rng as _, RngCore};
 
@@ -2717,13 +2719,15 @@ pub mod testing {
         }
     }
 
-    /// The registration of `validator` through StakeTableV4, with `slh_dsa_key` and its proof.
+    /// The registration of `validator` through StakeTableV4, with `slh_dsa_key`, a fresh Ed448
+    /// key, and their proofs.
     ///
     /// Signing a proof needs the `openssl` feature of hotshot-types.
     pub fn register_v4(
         validator: &TestValidator,
         slh_dsa_key: &SlhDsaPrivKey,
     ) -> ValidatorRegisteredV4 {
+        let (ed448_vk, ed448_sig) = ed448_proof(validator.account);
         ValidatorRegisteredV4 {
             account: validator.account,
             schnorrVK: validator.schnorr_vk.into(),
@@ -2734,28 +2738,37 @@ pub mod testing {
             p2pAddr: validator.p2p_addr.clone(),
             slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(slh_dsa_key, validator.account),
+            ed448VK: ed448_vk,
+            ed448Sig: ed448_sig,
         }
     }
 
+    /// An update to `slh_dsa_key` and a fresh Ed448 key, with their proofs.
     pub fn slh_dsa_key_update(validator: Address, slh_dsa_key: &SlhDsaPrivKey) -> SlhDsaKeyUpdated {
+        let (ed448_vk, ed448_sig) = ed448_proof(validator);
         SlhDsaKeyUpdated {
             validator,
             slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(slh_dsa_key, validator),
+            ed448VK: ed448_vk,
+            ed448Sig: ed448_sig,
         }
     }
 
-    /// A rotation to the Schnorr key of `validator` and to `slh_dsa_key`.
+    /// A rotation to the Schnorr key of `validator`, to `slh_dsa_key` and to a fresh Ed448 key.
     pub fn key_update_v4(
         validator: &TestValidator,
         slh_dsa_key: &SlhDsaPrivKey,
     ) -> ConsensusKeysUpdatedV4 {
+        let (ed448_vk, ed448_sig) = ed448_proof(validator.account);
         ConsensusKeysUpdatedV4 {
             account: validator.account,
             schnorrVK: validator.schnorr_vk.into(),
             schnorrSig: validator.schnorr_sig.clone(),
             slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(slh_dsa_key, validator.account),
+            ed448VK: ed448_vk,
+            ed448Sig: ed448_sig,
         }
     }
 
@@ -2768,6 +2781,22 @@ pub mod testing {
     pub fn slh_dsa_proof(key: &SlhDsaPrivKey, account: Address) -> Bytes {
         let signature = sign_address_slh_dsa(key, account).unwrap();
         signature.as_bytes().to_vec().into()
+    }
+
+    /// A fresh Ed448 key and its proof of possession by `account`: the public key, then the
+    /// signature.
+    ///
+    /// The key comes from random secret bytes, not `Ed448PrivKey::generate`, which exists only
+    /// with the `openssl` feature of hotshot-types: this module also builds without it.
+    pub fn ed448_proof(account: Address) -> (Bytes, Bytes) {
+        let mut secret = [0u8; Ed448PrivKey::LEN];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let key = Ed448PrivKey::try_from(&secret[..]).unwrap();
+        let signature = sign_address_ed448(&key, account).unwrap();
+        (
+            key.public_key().as_bytes().to_vec().into(),
+            signature.as_bytes().to_vec().into(),
+        )
     }
 
     impl From<&TestValidator> for ValidatorRegistered {
@@ -6399,7 +6428,7 @@ mod fetch_v4_tests {
     /// `rescan_skipped_events` which contract emits the new events, then update this list.
     #[test]
     fn test_event_set_version_pins_the_filter() {
-        const EVENT_SET_2: [&str; 16] = [
+        const EVENT_SET_3: [&str; 16] = [
             "ValidatorRegistered(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
              uint16)",
             "ValidatorRegisteredV2(address,(uint256,uint256,uint256,uint256),(uint256,uint256),\
@@ -6418,16 +6447,16 @@ mod fetch_v4_tests {
             "X25519KeyUpdated(address,bytes32)",
             "P2pAddrUpdated(address,string)",
             "ValidatorRegisteredV4(address,(uint256,uint256),uint16,bytes,string,bytes32,string,\
-             bytes32,bytes)",
-            "SlhDsaKeyUpdated(address,bytes32,bytes)",
-            "ConsensusKeysUpdatedV4(address,(uint256,uint256),bytes,bytes32,bytes)",
+             bytes32,bytes,bytes,bytes)",
+            "SlhDsaKeyUpdated(address,bytes32,bytes,bytes,bytes)",
+            "ConsensusKeysUpdatedV4(address,(uint256,uint256),bytes,bytes32,bytes,bytes,bytes)",
         ];
-        let pinned: HashSet<_> = EVENT_SET_2.iter().map(keccak256).collect();
+        let pinned: HashSet<_> = EVENT_SET_3.iter().map(keccak256).collect();
 
         let filter = Fetcher::events_filter(Address::ZERO, 0, 1);
         let asked: HashSet<_> = filter.topics[0].iter().copied().collect();
 
-        assert_eq!((Fetcher::EVENT_SET_VERSION, asked), (2, pinned));
+        assert_eq!((Fetcher::EVENT_SET_VERSION, asked), (3, pinned));
     }
 
     /// The fetch decodes every event but the three new ones with the V3 bindings, also when

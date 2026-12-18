@@ -97,6 +97,8 @@ fn authenticate_v4_events(
         p2pAddr: "127.0.0.1:9000".to_string(),
         slhDsaVK: key,
         slhDsaSig: sig.clone(),
+        ed448VK: Bytes::new(),
+        ed448Sig: Bytes::new(),
     };
     let key_update = ConsensusKeysUpdatedV4 {
         account,
@@ -104,11 +106,15 @@ fn authenticate_v4_events(
         schnorrSig: schnorr_sig,
         slhDsaVK: key,
         slhDsaSig: sig.clone(),
+        ed448VK: Bytes::new(),
+        ed448Sig: Bytes::new(),
     };
     let slh_dsa_key_update = SlhDsaKeyUpdated {
         validator: account,
         slhDsaVK: key,
         slhDsaSig: sig,
+        ed448VK: Bytes::new(),
+        ed448Sig: Bytes::new(),
     };
     [
         (

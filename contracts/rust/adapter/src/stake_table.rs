@@ -733,6 +733,8 @@ mod test {
             p2pAddr: "127.0.0.1:8080".to_string(),
             slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+            ed448VK: Bytes::new(),
+            ed448Sig: Bytes::new(),
         };
         let schnorr = valid_event.authenticate_schnorr().expect("valid proof");
         let slh_dsa = valid_event.authenticate_slh_dsa().expect("valid proof");
@@ -772,6 +774,8 @@ mod test {
             validator: address,
             slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+            ed448VK: Bytes::new(),
+            ed448Sig: Bytes::new(),
         };
         assert_eq!(
             valid_event.authenticate().expect("valid proof"),
@@ -809,6 +813,8 @@ mod test {
                 .into(),
             slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+            ed448VK: Bytes::new(),
+            ed448Sig: Bytes::new(),
         };
         let (schnorr, slh_dsa) = valid_event.authenticate().expect("valid proofs");
         assert_eq!(schnorr, schnorr_key_pair.ver_key());

@@ -87,10 +87,11 @@ mod test {
             StakeTableV4::{self, StakeTableV4Errors},
         },
         stake_table::{
-            StateSignatureSol, sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+            StateSignatureSol, sign_address_bls, sign_address_ed448, sign_address_schnorr,
+            sign_address_slh_dsa,
         },
     };
-    use hotshot_types::{addr::NetAddr, slh_dsa::SlhDsaPrivKey, x25519};
+    use hotshot_types::{addr::NetAddr, ed448::Ed448PrivKey, slh_dsa::SlhDsaPrivKey, x25519};
     use rand::{SeedableRng as _, rngs::StdRng};
     use rstest::rstest;
 
@@ -99,7 +100,7 @@ mod test {
         deploy::TestSystem,
         metadata::MetadataUri,
         receipt::ReceiptExt as _,
-        signature::{NodeSignatures, SlhDsaProof},
+        signature::{NodeSignatures, PqProofs},
         transaction::Transaction,
     };
 
@@ -147,7 +148,7 @@ mod test {
                 schnorr_signature: payload.schnorr_signature,
                 x25519_key: x25519_key.unwrap(),
                 p2p_addr: p2p_addr.unwrap(),
-                slh_dsa: SlhDsaProof::create(validator_address, &system.slh_dsa_key)?,
+                pq: PqProofs::create(validator_address, &system.slh_dsa_key, &system.ed448_key)?,
             },
         };
         let receipt = tx.send(&system.provider).await?.assert_success().await?;
@@ -455,8 +456,14 @@ mod test {
         let stake_table = StakeTableV4::new(system.stake_table, &system.provider);
 
         let first_key = SlhDsaPrivKey::generate()?;
+        let (ed448_vk, ed448_sig) = ed448_key_and_proof(validator);
         stake_table
-            .updateSlhDsaKey(slh_dsa_vk(&first_key), slh_dsa_proof(&first_key, validator))
+            .updateSlhDsaKey(
+                slh_dsa_vk(&first_key),
+                slh_dsa_proof(&first_key, validator),
+                ed448_vk,
+                ed448_sig,
+            )
             .send()
             .await
             .maybe_decode_revert::<StakeTableV4Errors>()?
@@ -465,8 +472,14 @@ mod test {
 
         let unproven_key = SlhDsaPrivKey::generate()?;
         let proof_for_another_account = slh_dsa_proof(&unproven_key, Address::random());
+        let (ed448_vk, ed448_sig) = ed448_key_and_proof(validator);
         stake_table
-            .updateSlhDsaKey(slh_dsa_vk(&unproven_key), proof_for_another_account)
+            .updateSlhDsaKey(
+                slh_dsa_vk(&unproven_key),
+                proof_for_another_account,
+                ed448_vk,
+                ed448_sig,
+            )
             .send()
             .await
             .maybe_decode_revert::<StakeTableV4Errors>()?
@@ -479,12 +492,15 @@ mod test {
         let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([2u8; 32]));
         let rotated_key = SlhDsaPrivKey::generate()?;
         let schnorr_sig = sign_address_schnorr(&new_keys.state, validator);
+        let (ed448_vk, ed448_sig) = ed448_key_and_proof(validator);
         let receipt = stake_table
             .updateConsensusKeysV4(
                 EdOnBN254PointSol::from(new_keys.state.ver_key()).into(),
                 StateSignatureSol::from(schnorr_sig).into(),
                 slh_dsa_vk(&rotated_key),
                 slh_dsa_proof(&rotated_key, validator),
+                ed448_vk,
+                ed448_sig,
             )
             .send()
             .await
@@ -542,6 +558,7 @@ mod test {
         let validator = provider.default_signer_address();
         let keys = TestSystem::gen_keys(&mut StdRng::from_seed([1u8; 32]));
         let schnorr_sig = sign_address_schnorr(&keys.state, validator);
+        let (ed448_vk, ed448_sig) = ed448_key_and_proof(validator);
         StakeTableV4::new(system.stake_table, provider)
             .registerValidatorV4(
                 EdOnBN254PointSol::from(keys.state.ver_key()).into(),
@@ -552,6 +569,8 @@ mod test {
                 keys.p2p_addr.to_string(),
                 slh_dsa_vk(slh_dsa_key),
                 slh_dsa_proof(slh_dsa_key, validator),
+                ed448_vk,
+                ed448_sig,
             )
             .send()
             .await
@@ -594,6 +613,17 @@ mod test {
     fn slh_dsa_proof(key: &SlhDsaPrivKey, account: Address) -> Bytes {
         let signature = sign_address_slh_dsa(key, account).unwrap();
         signature.as_bytes().to_vec().into()
+    }
+
+    /// A fresh Ed448 key and its proof of possession by `account`: the public key, then the
+    /// signature. StakeTableV4 takes an Ed448 key with each SLH-DSA key, and each key only once.
+    fn ed448_key_and_proof(account: Address) -> (Bytes, Bytes) {
+        let key = Ed448PrivKey::generate().unwrap();
+        let signature = sign_address_ed448(&key, account).unwrap();
+        (
+            Bytes::copy_from_slice(key.public_key().as_bytes()),
+            Bytes::copy_from_slice(signature.as_bytes()),
+        )
     }
 
     #[tokio::test]

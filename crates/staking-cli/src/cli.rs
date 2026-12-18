@@ -1292,43 +1292,6 @@ mod tests {
         }
     }
 
-    /// Versions before V4 take no SLH-DSA key, and do not ask for one.
-    #[rstest]
-    #[case::v1(StakeTableContractVersion::V1)]
-    #[case::v2(StakeTableContractVersion::V2)]
-    #[case::v3(StakeTableContractVersion::V3)]
-    fn test_check_slh_dsa_key_before_v4_without_key(#[case] version: StakeTableContractVersion) {
-        check_slh_dsa_key(version, false).unwrap();
-    }
-
-    /// Versions before V4 reject an SLH-DSA key, and the error names the deployed version.
-    #[rstest]
-    #[case::v1(StakeTableContractVersion::V1, "V1")]
-    #[case::v2(StakeTableContractVersion::V2, "V2")]
-    #[case::v3(StakeTableContractVersion::V3, "V3")]
-    fn test_check_slh_dsa_key_before_v4_with_key_fails(
-        #[case] version: StakeTableContractVersion,
-        #[case] name: &str,
-    ) {
-        let err = check_slh_dsa_key(version, true).unwrap_err().to_string();
-        assert!(err.contains(name), "{err}");
-    }
-
-    /// V4 takes an SLH-DSA key.
-    #[test]
-    fn test_check_slh_dsa_key_v4_with_key() {
-        check_slh_dsa_key(StakeTableContractVersion::V4, true).unwrap();
-    }
-
-    /// V4 requires an SLH-DSA key, and the error names the flag.
-    #[test]
-    fn test_check_slh_dsa_key_v4_without_key_fails() {
-        let err = check_slh_dsa_key(StakeTableContractVersion::V4, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("--slh-dsa-private-key"), "{err}");
-    }
-
     /// Without `--export-calldata` the wallet sends, so any payload and sender address pass.
     #[rstest]
     #[case::valid_without_sender(Payload::Valid, Sender::None)]

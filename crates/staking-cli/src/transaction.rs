@@ -749,7 +749,7 @@ mod tests {
             ),
             ("updateP2pAddr(string p2pAddr)", updateP2pAddrCall::SELECTOR),
             (
-                "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig)",
+                "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig, bytes ed448VK, bytes ed448Sig)",
                 updateSlhDsaKeyCall::SELECTOR,
             ),
         ];

@@ -588,16 +588,20 @@ fn json_of_the_v4_events_is_pinned() {
                 p2pAddr: "localhost:8080".to_string(),
                 slhDsaVK: FixedBytes([0x33; 32]),
                 slhDsaSig: Bytes::from_static(&[0xcc, 0xdd]),
+                ed448VK: Bytes::from_static(&[0x44, 0x55]),
+                ed448Sig: Bytes::from_static(&[0xee, 0xff]),
             }),
-            r#"{"RegisterV4":{"account":"0x1111111111111111111111111111111111111111","schnorrVK":{"x":"0x1","y":"0x2"},"commission":250,"schnorrSig":"0xaabb","metadataUri":"https://example.com","x25519Key":"0x2222222222222222222222222222222222222222222222222222222222222222","p2pAddr":"localhost:8080","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd"}}"#,
+            r#"{"RegisterV4":{"account":"0x1111111111111111111111111111111111111111","schnorrVK":{"x":"0x1","y":"0x2"},"commission":250,"schnorrSig":"0xaabb","metadataUri":"https://example.com","x25519Key":"0x2222222222222222222222222222222222222222222222222222222222222222","p2pAddr":"localhost:8080","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd","ed448VK":"0x4455","ed448Sig":"0xeeff"}}"#,
         ),
         (
             StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
                 validator: account,
                 slhDsaVK: FixedBytes([0x33; 32]),
                 slhDsaSig: Bytes::from_static(&[0xcc, 0xdd]),
+                ed448VK: Bytes::from_static(&[0x44, 0x55]),
+                ed448Sig: Bytes::from_static(&[0xee, 0xff]),
             }),
-            r#"{"SlhDsaKeyUpdate":{"validator":"0x1111111111111111111111111111111111111111","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd"}}"#,
+            r#"{"SlhDsaKeyUpdate":{"validator":"0x1111111111111111111111111111111111111111","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd","ed448VK":"0x4455","ed448Sig":"0xeeff"}}"#,
         ),
         (
             StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
@@ -606,8 +610,10 @@ fn json_of_the_v4_events_is_pinned() {
                 schnorrSig: Bytes::from_static(&[0xaa, 0xbb]),
                 slhDsaVK: FixedBytes([0x33; 32]),
                 slhDsaSig: Bytes::from_static(&[0xcc, 0xdd]),
+                ed448VK: Bytes::from_static(&[0x44, 0x55]),
+                ed448Sig: Bytes::from_static(&[0xee, 0xff]),
             }),
-            r#"{"KeyUpdateV4":{"account":"0x1111111111111111111111111111111111111111","schnorrVK":{"x":"0x1","y":"0x2"},"schnorrSig":"0xaabb","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd"}}"#,
+            r#"{"KeyUpdateV4":{"account":"0x1111111111111111111111111111111111111111","schnorrVK":{"x":"0x1","y":"0x2"},"schnorrSig":"0xaabb","slhDsaVK":"0x3333333333333333333333333333333333333333333333333333333333333333","slhDsaSig":"0xccdd","ed448VK":"0x4455","ed448Sig":"0xeeff"}}"#,
         ),
     ];
     for (event, json) in events {

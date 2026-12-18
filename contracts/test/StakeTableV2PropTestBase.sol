@@ -154,6 +154,17 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     uint256 internal slhDsaKeyCounter;
     uint256 internal schnorrKeyCounter;
 
+    // Ghost state for Ed448 keys, from a pool of their own, so that a call can reuse only the Ed448
+    // key.
+    uint256 public constant ED448_KEY_POOL_SIZE = 32;
+    uint256 internal constant ED448_KEY_LENGTH = 57;
+    uint256 internal constant ED448_SIG_LENGTH = 114;
+    mapping(bytes ed448Key => bool accepted) internal acceptedEd448Keys;
+    bytes[] internal acceptedEd448KeyList;
+    // Successful calls with an Ed448 key the contract had accepted before. Must stay zero.
+    uint256 internal ed448KeyReusesAccepted;
+    uint256 internal ed448KeyCounter;
+
     // For current validator and actor modifiers
     address internal validator;
     address internal actor;
@@ -650,6 +661,14 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         return slhDsaKeyReusesAccepted;
     }
 
+    function getNumAcceptedEd448Keys() external view returns (uint256) {
+        return acceptedEd448KeyList.length;
+    }
+
+    function getNumEd448KeyReusesAccepted() external view returns (uint256) {
+        return ed448KeyReusesAccepted;
+    }
+
     function getTotalSuccesses() external view returns (uint256) {
         uint256 total = 0;
         // Ok functions
@@ -790,35 +809,58 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
         address val = createActor(seed);
         EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey();
         bytes32 slhDsaVK = newSlhDsaKey();
+        bytes memory ed448VK = newEd448Key();
         bytes32 x25519Key = newCanonicalX25519Key();
 
         ivm.prank(val);
         stakeTable.registerValidatorV4(
-            schnorrVK, schnorrSig64(), 1000, "", x25519Key, "10.0.0.1:8080", slhDsaVK, slhDsaSig()
+            schnorrVK,
+            schnorrSig64(),
+            1000,
+            "",
+            x25519Key,
+            "10.0.0.1:8080",
+            slhDsaVK,
+            slhDsaSig(),
+            ed448VK,
+            ed448Sig()
         );
         trackRegisterValidator(val);
         usedX25519Keys[x25519Key] = true;
         trackAcceptedSlhDsaKey(slhDsaVK, false);
+        trackAcceptedEd448Key(ed448VK, false);
         stats.ok.createValidator.ok++;
 
         return val;
     }
 
-    function registerValidatorV4Any(uint256 actorIndex, uint256 slhDsaSeed)
+    function registerValidatorV4Any(uint256 actorIndex, uint256 slhDsaSeed, uint256 ed448Seed)
         public
         useActor(actorIndex)
     {
         EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey();
         bytes32 slhDsaVK = pooledSlhDsaKey(slhDsaSeed);
+        bytes memory ed448VK = pooledEd448Key(ed448Seed);
         bytes32 x25519Key = newCanonicalX25519Key();
         bool usedBefore = acceptedSlhDsaKeys[slhDsaVK];
+        bool ed448UsedBefore = acceptedEd448Keys[ed448VK];
 
         try stakeTable.registerValidatorV4(
-            schnorrVK, schnorrSig64(), 1000, "", x25519Key, "10.0.0.1:8080", slhDsaVK, slhDsaSig()
+            schnorrVK,
+            schnorrSig64(),
+            1000,
+            "",
+            x25519Key,
+            "10.0.0.1:8080",
+            slhDsaVK,
+            slhDsaSig(),
+            ed448VK,
+            ed448Sig()
         ) {
             trackRegisterValidator(actor);
             usedX25519Keys[x25519Key] = true;
             trackAcceptedSlhDsaKey(slhDsaVK, usedBefore);
+            trackAcceptedEd448Key(ed448VK, ed448UsedBefore);
             stats.any.registerValidatorV4.ok++;
         } catch {
             stats.any.registerValidatorV4.reverts++;
@@ -827,24 +869,29 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
 
     function updateSlhDsaKeyOk(uint256 valIndex) public withActiveValidator(valIndex) {
         bytes32 slhDsaVK = newSlhDsaKey();
+        bytes memory ed448VK = newEd448Key();
 
         ivm.prank(validator);
-        stakeTable.updateSlhDsaKey(slhDsaVK, slhDsaSig());
+        stakeTable.updateSlhDsaKey(slhDsaVK, slhDsaSig(), ed448VK, ed448Sig());
         trackAcceptedSlhDsaKey(slhDsaVK, false);
+        trackAcceptedEd448Key(ed448VK, false);
         stats.ok.updateSlhDsaKey.ok++;
     }
 
     /// @dev Any validator, active or exited, with a key from the pool.
-    function updateSlhDsaKeyAny(uint256 valIndex, uint256 slhDsaSeed)
+    function updateSlhDsaKeyAny(uint256 valIndex, uint256 slhDsaSeed, uint256 ed448Seed)
         public
         withValidator(valIndex)
     {
         bytes32 slhDsaVK = pooledSlhDsaKey(slhDsaSeed);
+        bytes memory ed448VK = pooledEd448Key(ed448Seed);
         bool usedBefore = acceptedSlhDsaKeys[slhDsaVK];
+        bool ed448UsedBefore = acceptedEd448Keys[ed448VK];
 
         ivm.prank(validator);
-        try stakeTable.updateSlhDsaKey(slhDsaVK, slhDsaSig()) {
+        try stakeTable.updateSlhDsaKey(slhDsaVK, slhDsaSig(), ed448VK, ed448Sig()) {
             trackAcceptedSlhDsaKey(slhDsaVK, usedBefore);
+            trackAcceptedEd448Key(ed448VK, ed448UsedBefore);
             stats.any.updateSlhDsaKey.ok++;
         } catch {
             stats.any.updateSlhDsaKey.reverts++;
@@ -854,25 +901,36 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     function updateConsensusKeysV4Ok(uint256 valIndex) public withActiveValidator(valIndex) {
         EdOnBN254.EdOnBN254Point memory schnorrVK = newSchnorrKey();
         bytes32 slhDsaVK = newSlhDsaKey();
+        bytes memory ed448VK = newEd448Key();
 
         ivm.prank(validator);
-        stakeTable.updateConsensusKeysV4(schnorrVK, schnorrSig64(), slhDsaVK, slhDsaSig());
+        stakeTable.updateConsensusKeysV4(
+            schnorrVK, schnorrSig64(), slhDsaVK, slhDsaSig(), ed448VK, ed448Sig()
+        );
         trackAcceptedSlhDsaKey(slhDsaVK, false);
+        trackAcceptedEd448Key(ed448VK, false);
         stats.ok.updateConsensusKeysV4.ok++;
     }
 
     /// @dev Any validator, active or exited, with both keys from the pools.
-    function updateConsensusKeysV4Any(uint256 valIndex, uint256 schnorrSeed, uint256 slhDsaSeed)
-        public
-        withValidator(valIndex)
-    {
+    function updateConsensusKeysV4Any(
+        uint256 valIndex,
+        uint256 schnorrSeed,
+        uint256 slhDsaSeed,
+        uint256 ed448Seed
+    ) public withValidator(valIndex) {
         EdOnBN254.EdOnBN254Point memory schnorrVK = pooledSchnorrKey(schnorrSeed);
         bytes32 slhDsaVK = pooledSlhDsaKey(slhDsaSeed);
+        bytes memory ed448VK = pooledEd448Key(ed448Seed);
         bool usedBefore = acceptedSlhDsaKeys[slhDsaVK];
+        bool ed448UsedBefore = acceptedEd448Keys[ed448VK];
 
         ivm.prank(validator);
-        try stakeTable.updateConsensusKeysV4(schnorrVK, schnorrSig64(), slhDsaVK, slhDsaSig()) {
+        try stakeTable.updateConsensusKeysV4(
+            schnorrVK, schnorrSig64(), slhDsaVK, slhDsaSig(), ed448VK, ed448Sig()
+        ) {
             trackAcceptedSlhDsaKey(slhDsaVK, usedBefore);
+            trackAcceptedEd448Key(ed448VK, ed448UsedBefore);
             stats.any.updateConsensusKeysV4.ok++;
         } catch {
             stats.any.updateConsensusKeysV4.reverts++;
@@ -902,6 +960,44 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
     /// @dev Right length, not a valid signature: the contract checks only the length.
     function slhDsaSig() internal pure returns (bytes memory) {
         return new bytes(SLH_DSA_SIG_LENGTH);
+    }
+
+    /// @dev Record an Ed448 key the contract accepted. `usedBefore` means the contract had
+    /// already accepted the key, which must never happen.
+    function trackAcceptedEd448Key(bytes memory ed448Key, bool usedBefore) internal {
+        if (usedBefore) {
+            ed448KeyReusesAccepted++;
+            return;
+        }
+        acceptedEd448Keys[ed448Key] = true;
+        acceptedEd448KeyList.push(ed448Key);
+    }
+
+    function newEd448Key() internal returns (bytes memory) {
+        ed448KeyCounter++;
+        return canonicalEd448Key(keccak256(abi.encode("ed448-new", ed448KeyCounter)));
+    }
+
+    function pooledEd448Key(uint256 seed) internal pure returns (bytes memory) {
+        return canonicalEd448Key(keccak256(abi.encode("ed448-pool", seed % ED448_KEY_POOL_SIZE)));
+    }
+
+    /// @dev A canonical encoding of an Ed448 key: y below p, because its top byte (55) is below
+    /// 0xff, and a clear sign byte (56). Not a point check: the contract does not check that.
+    function canonicalEd448Key(bytes32 seed) internal pure returns (bytes memory key) {
+        bytes memory raw = abi.encodePacked(seed, keccak256(abi.encode(seed)));
+        key = new bytes(ED448_KEY_LENGTH);
+        for (uint256 i = 0; i < ED448_KEY_LENGTH - 1; i++) {
+            key[i] = raw[i];
+        }
+        if (key[55] == 0xff) {
+            key[55] = 0xfe;
+        }
+    }
+
+    /// @dev Right length, not a valid signature: the contract checks only the length.
+    function ed448Sig() internal pure returns (bytes memory) {
+        return new bytes(ED448_SIG_LENGTH);
     }
 
     function newSchnorrKey() internal returns (EdOnBN254.EdOnBN254Point memory) {
@@ -1048,6 +1144,15 @@ contract StakeTableV2PropTestBase is FunctionCallTracking {
 
             require(
                 validatorDelegatedAmount == sumOfDelegations, "Validator delegatedAmount mismatch"
+            );
+        }
+    }
+
+    /// @dev Assert that the contract marks every Ed448 key it accepted as used
+    function assertAcceptedEd448KeysMarkedUsed() public view {
+        for (uint256 i = 0; i < acceptedEd448KeyList.length; i++) {
+            require(
+                stakeTable.ed448Keys(acceptedEd448KeyList[i]), "Accepted Ed448 key not marked used"
             );
         }
     }

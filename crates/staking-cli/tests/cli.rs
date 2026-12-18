@@ -21,6 +21,7 @@ use hotshot_contract_adapter::{
 };
 use hotshot_types::{
     addr::NetAddr,
+    ed448::Ed448PrivKey,
     light_client::StateKeyPair,
     signature_key::BLSPubKey,
     slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
@@ -637,10 +638,16 @@ async fn test_cli_update_consensus_keys(#[case] version: StakeTableContractVersi
             vec![],
             "ConsensusKeysUpdated",
         ),
-        // V4 cannot change the BLS key, and rotates the SLH-DSA key with the Schnorr key.
+        // V4 cannot change the BLS key, and rotates the SLH-DSA and Ed448 keys with the Schnorr
+        // key.
         StakeTableContractVersion::V4 => (
             system.bls_private_key_str()?,
-            vec!["--slh-dsa-private-key".to_string(), new_slh_dsa_key_str()?],
+            vec![
+                "--slh-dsa-private-key".to_string(),
+                new_slh_dsa_key_str()?,
+                "--ed448-private-key".to_string(),
+                new_ed448_key_str()?,
+            ],
             "ConsensusKeysUpdatedV4",
         ),
     };
@@ -661,6 +668,11 @@ async fn test_cli_update_consensus_keys(#[case] version: StakeTableContractVersi
 /// A new SLH-DSA key, in the form `--slh-dsa-private-key` takes.
 fn new_slh_dsa_key_str() -> Result<String> {
     Ok(SlhDsaPrivKey::generate()?.to_tagged_base64().to_string())
+}
+
+/// A new Ed448 key, in the form `--ed448-private-key` takes.
+fn new_ed448_key_str() -> Result<String> {
+    Ok(Ed448PrivKey::generate()?.to_tagged_base64().to_string())
 }
 
 #[test_log::test(tokio::test)]
@@ -1923,9 +1935,12 @@ async fn test_cli_all_operations_manual_inspect(
         StakeTableContractVersion::V1
         | StakeTableContractVersion::V2
         | StakeTableContractVersion::V3 => vec![],
-        StakeTableContractVersion::V4 => {
-            vec!["--slh-dsa-private-key".to_string(), new_slh_dsa_key_str()?]
-        },
+        StakeTableContractVersion::V4 => vec![
+            "--slh-dsa-private-key".to_string(),
+            new_slh_dsa_key_str()?,
+            "--ed448-private-key".to_string(),
+            new_ed448_key_str()?,
+        ],
     };
     let output = system
         .cmd(Signer::Mnemonic)

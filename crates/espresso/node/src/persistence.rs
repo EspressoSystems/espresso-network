@@ -3093,7 +3093,12 @@ mod tests {
         let key_update = slh_dsa_key_update(validator, &SlhDsaPrivKey::generate()?);
         let validator = planned_txns.provider(validator).unwrap();
         let key_updated = StakeTableV4::new(st_addr, validator)
-            .updateSlhDsaKey(key_update.slhDsaVK, key_update.slhDsaSig)
+            .updateSlhDsaKey(
+                key_update.slhDsaVK,
+                key_update.slhDsaSig,
+                key_update.ed448VK,
+                key_update.ed448Sig,
+            )
             .send()
             .await?
             .get_receipt()

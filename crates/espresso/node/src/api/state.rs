@@ -6673,6 +6673,9 @@ mod tests {
         let delegator = Address::repeat_byte(7);
         // The length the contract requires. Nothing here verifies it.
         let slh_dsa_sig = alloy::primitives::Bytes::from(vec![0xab; 17_088]);
+        // Non-zero, so a v2 message that drops them fails the comparison.
+        let ed448_vk = alloy::primitives::Bytes::from(vec![0x44; 57]);
+        let ed448_sig = alloy::primitives::Bytes::from(vec![0xcd; 114]);
         let events = [
             StakeTableEvent::Register((&validator).into()),
             StakeTableEvent::RegisterV2((&validator).into()),
@@ -6719,11 +6722,15 @@ mod tests {
                 p2pAddr: "10.0.0.1:9000".to_string(),
                 slhDsaVK: [5; 32].into(),
                 slhDsaSig: slh_dsa_sig.clone(),
+                ed448VK: ed448_vk.clone(),
+                ed448Sig: ed448_sig.clone(),
             }),
             StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
                 validator: validator.account,
                 slhDsaVK: [5; 32].into(),
                 slhDsaSig: slh_dsa_sig.clone(),
+                ed448VK: ed448_vk.clone(),
+                ed448Sig: ed448_sig.clone(),
             }),
             StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
                 account: validator.account,
@@ -6731,6 +6738,8 @@ mod tests {
                 schnorrSig: validator.schnorr_sig.clone(),
                 slhDsaVK: [5; 32].into(),
                 slhDsaSig: slh_dsa_sig,
+                ed448VK: ed448_vk,
+                ed448Sig: ed448_sig,
             }),
         ];
         for event in &events {

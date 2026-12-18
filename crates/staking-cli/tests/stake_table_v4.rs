@@ -19,9 +19,12 @@ use hotshot_contract_adapter::{
     sol_types::{EdOnBN254PointSol, StakeTableV3, StakeTableV4},
     stake_table::{
         SlhDsaKeyBytes, StakeTableContractVersion, StateSignatureSol, authenticate_slh_dsa_sig,
+        sign_address_ed448,
     },
 };
-use hotshot_types::{light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519};
+use hotshot_types::{
+    ed448::Ed448PrivKey, light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519,
+};
 use predicates::{prelude::PredicateBooleanExt as _, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use staking_cli::{
@@ -105,6 +108,8 @@ async fn test_update_slh_dsa_key_after_upgrade_to_v4() -> Result<()> {
     update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("SlhDsaKeyUpdated"));
@@ -130,6 +135,7 @@ async fn test_update_slh_dsa_key_from_env() -> Result<()> {
 
     update_slh_dsa_key_cmd(&system)
         .env("SLH_DSA_PRIVATE_KEY", &key_arg)
+        .env("ED448_PRIVATE_KEY", ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("SlhDsaKeyUpdated"));
@@ -153,7 +159,9 @@ async fn test_update_slh_dsa_key_on_v3_fails() -> Result<()> {
 
     let cmd = update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "V4");
     Ok(())
@@ -164,10 +172,13 @@ async fn test_update_slh_dsa_key_on_v3_fails() -> Result<()> {
 async fn test_update_slh_dsa_key_same_key_twice_fails() -> Result<()> {
     let system = registered_validator_upgraded_to_v4().await?;
     let (_, key_arg) = slh_dsa_key();
+    // A new Ed448 key each time, so that only the SLH-DSA key is used twice.
     let update = || {
         update_slh_dsa_key_cmd(&system)
             .arg("--slh-dsa-private-key")
             .arg(&key_arg)
+            .arg("--ed448-private-key")
+            .arg(ed448_key_arg())
     };
 
     update().assert().success();
@@ -184,7 +195,9 @@ async fn test_update_slh_dsa_key_unregistered_validator_fails() -> Result<()> {
 
     let cmd = update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "ValidatorInactive");
     Ok(())
@@ -197,7 +210,9 @@ async fn test_update_slh_dsa_key_malformed_key_fails() -> Result<()> {
 
     let cmd = update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
-        .arg("not-a-key");
+        .arg("not-a-key")
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "--slh-dsa-private-key");
     Ok(())
@@ -210,7 +225,9 @@ async fn test_update_slh_dsa_key_bls_key_fails() -> Result<()> {
 
     let cmd = update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
-        .arg(system.bls_private_key_str()?);
+        .arg(system.bls_private_key_str()?)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "--slh-dsa-private-key");
     Ok(())
@@ -237,6 +254,8 @@ async fn test_update_slh_dsa_key_export_calldata_signs_sender_address() -> Resul
         .arg("update-slh-dsa-key")
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -266,6 +285,8 @@ async fn test_register_validator_v4() -> Result<()> {
     register_validator_v4_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("ValidatorRegisteredV4"));
@@ -319,7 +340,9 @@ async fn test_register_validator_v3_with_slh_dsa_key_fails() -> Result<()> {
         .arg(METADATA_URI)
         .arg("--skip-metadata-validation")
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "V4");
     let registered = StakeTableV3::new(system.stake_table, &system.provider)
@@ -344,6 +367,8 @@ async fn test_update_consensus_keys_v4() -> Result<()> {
     update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("ConsensusKeysUpdatedV4"));
@@ -385,7 +410,9 @@ async fn test_update_consensus_keys_v3_with_slh_dsa_key_fails() -> Result<()> {
 
     let cmd = update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "V4");
     let updated = StakeTableV3::new(system.stake_table, &system.provider)
@@ -406,7 +433,9 @@ async fn test_update_consensus_keys_v4_new_bls_key_fails() -> Result<()> {
 
     let cmd = update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "cannot change the BLS key");
     let updated = StakeTableV4::new(system.stake_table, &system.provider)
@@ -427,6 +456,8 @@ async fn test_update_consensus_keys_v4_registered_without_bls_key_warns() -> Res
     register_validator_v4_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&first_key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
     let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([44u8; 32]));
@@ -435,6 +466,8 @@ async fn test_update_consensus_keys_v4_registered_without_bls_key_warns() -> Res
     update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("ConsensusKeysUpdatedV4"))
@@ -461,7 +494,9 @@ async fn test_update_slh_dsa_key_corrupted_key_from_env_not_echoed() -> Result<(
     let (_, key_arg) = slh_dsa_key();
     let corrupted = corrupt_middle_char(&key_arg);
 
-    let cmd = update_slh_dsa_key_cmd(&system).env("SLH_DSA_PRIVATE_KEY", &corrupted);
+    let cmd = update_slh_dsa_key_cmd(&system)
+        .env("SLH_DSA_PRIVATE_KEY", &corrupted)
+        .env("ED448_PRIVATE_KEY", ed448_key_arg());
 
     assert_fails_without_echo(cmd, &corrupted);
     Ok(())
@@ -475,7 +510,9 @@ async fn test_update_slh_dsa_key_bls_key_not_echoed() -> Result<()> {
 
     let cmd = update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
-        .arg(&bls_key);
+        .arg(&bls_key)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_without_echo(cmd, &bls_key);
     Ok(())
@@ -489,6 +526,8 @@ async fn test_stake_table_entry_register_validator_v4() -> Result<()> {
     register_validator_v4_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
 
@@ -529,6 +568,8 @@ async fn test_stake_table_entry_update_slh_dsa_key() -> Result<()> {
     update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
 
@@ -561,6 +602,8 @@ async fn test_stake_table_entry_update_consensus_keys_v4() -> Result<()> {
     update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&first_key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
     let new_keys = StakingKeySet {
@@ -571,6 +614,8 @@ async fn test_stake_table_entry_update_consensus_keys_v4() -> Result<()> {
     update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
 
@@ -613,6 +658,15 @@ fn slh_dsa_key() -> (SlhDsaPrivKey, String) {
     let key = SlhDsaPrivKey::generate().expect("generate an SLH-DSA key");
     let arg = key.to_tagged_base64().to_string();
     (key, arg)
+}
+
+/// A new Ed448 key, in the form `--ed448-private-key` takes. StakeTableV4 takes an Ed448 key with
+/// every SLH-DSA key, and each Ed448 key only once.
+fn ed448_key_arg() -> String {
+    Ed448PrivKey::generate()
+        .expect("generate an Ed448 key")
+        .to_tagged_base64()
+        .to_string()
 }
 
 /// The public key of `key` as the stake table stores it.
@@ -752,6 +806,8 @@ async fn test_register_validator_v4_export_calldata_signs_sender_address() -> Re
         .arg(system.state_private_key_str()?)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -778,6 +834,8 @@ async fn test_update_consensus_keys_v4_export_calldata_signs_sender_address() ->
         .arg(new_keys.state.sign_key().to_tagged_base64()?.to_string())
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -807,7 +865,9 @@ async fn test_register_validator_v4_export_calldata_node_signatures_for_other_ad
     cmd.arg("--node-signatures")
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_export_fails_on_sender_address(&mut cmd, signed);
     Ok(())
@@ -830,7 +890,9 @@ async fn test_update_consensus_keys_v4_export_calldata_node_signatures_for_other
         .arg("--node-signatures")
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_export_fails_on_sender_address(&mut cmd, signed);
     Ok(())
@@ -852,6 +914,8 @@ async fn test_register_validator_v4_export_calldata_node_signatures_for_sender_a
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -868,6 +932,7 @@ async fn test_stake_table_entry_register_validator_v4_bad_slh_dsa_proof() -> Res
     let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
     let (key, _) = slh_dsa_key();
     let (schnorr_vk, schnorr_sig) = schnorr_proof(&system, &system.state_key_pair);
+    let (ed448_vk, ed448_sig) = ed448_proof(system.deployer_address);
     let receipt = StakeTableV4::new(system.stake_table, &system.provider)
         .registerValidatorV4(
             schnorr_vk.into(),
@@ -878,6 +943,8 @@ async fn test_stake_table_entry_register_validator_v4_bad_slh_dsa_proof() -> Res
             P2P_ADDR.to_string(),
             slh_dsa_vk_word(&key),
             bad_slh_dsa_sig(),
+            ed448_vk,
+            ed448_sig,
         )
         .send()
         .await?
@@ -909,8 +976,14 @@ async fn test_stake_table_entry_register_validator_v4_bad_slh_dsa_proof() -> Res
 async fn test_stake_table_entry_update_slh_dsa_key_bad_proof() -> Result<()> {
     let system = registered_validator_upgraded_to_v4().await?;
     let (key, _) = slh_dsa_key();
+    let (ed448_vk, ed448_sig) = ed448_proof(system.deployer_address);
     let receipt = StakeTableV4::new(system.stake_table, &system.provider)
-        .updateSlhDsaKey(slh_dsa_vk_word(&key), bad_slh_dsa_sig())
+        .updateSlhDsaKey(
+            slh_dsa_vk_word(&key),
+            bad_slh_dsa_sig(),
+            ed448_vk,
+            ed448_sig,
+        )
         .send()
         .await?
         .get_receipt()
@@ -928,6 +1001,8 @@ async fn test_stake_table_entry_update_slh_dsa_key_bad_proof() -> Result<()> {
     update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&other_key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
     let validator = stake_table_entry_validator(&system)?;
@@ -946,11 +1021,14 @@ async fn test_stake_table_entry_update_consensus_keys_v4_bad_slh_dsa_proof() -> 
     update_slh_dsa_key_cmd(&system)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success();
     let new_keys = TestSystem::gen_keys(&mut StdRng::from_seed([43u8; 32]));
     let (schnorr_vk, schnorr_sig) = schnorr_proof(&system, &new_keys.state);
     let (other_key, _) = slh_dsa_key();
+    let (ed448_vk, ed448_sig) = ed448_proof(system.deployer_address);
     let provider = wallet_provider(&system);
     let receipt = StakeTableV4::new(system.stake_table, &provider)
         .updateConsensusKeysV4(
@@ -958,6 +1036,8 @@ async fn test_stake_table_entry_update_consensus_keys_v4_bad_slh_dsa_proof() -> 
             schnorr_sig,
             slh_dsa_vk_word(&other_key),
             bad_slh_dsa_sig(),
+            ed448_vk,
+            ed448_sig,
         )
         .send()
         .await?
@@ -1055,6 +1135,8 @@ fn registered_event(
         p2pAddr: call.p2pAddr.clone(),
         slhDsaVK: call.slhDsaVK,
         slhDsaSig: call.slhDsaSig.clone(),
+        ed448VK: call.ed448VK.clone(),
+        ed448Sig: call.ed448Sig.clone(),
     }
 }
 
@@ -1069,6 +1151,8 @@ fn keys_updated_event(
         schnorrSig: call.schnorrSig.clone(),
         slhDsaVK: call.slhDsaVK,
         slhDsaSig: call.slhDsaSig.clone(),
+        ed448VK: call.ed448VK.clone(),
+        ed448Sig: call.ed448Sig.clone(),
     }
 }
 
@@ -1125,6 +1209,16 @@ fn slh_dsa_vk_word(key: &SlhDsaPrivKey) -> FixedBytes<32> {
 /// An SLH-DSA signature of the length StakeTableV4 requires, made by no key.
 fn bad_slh_dsa_sig() -> Bytes {
     Bytes::from(vec![1u8; 17_088])
+}
+
+/// A new Ed448 key and its signature over `account`, in the form StakeTableV4 takes.
+fn ed448_proof(account: Address) -> (Bytes, Bytes) {
+    let key = Ed448PrivKey::generate().expect("generate an Ed448 key");
+    let signature = sign_address_ed448(&key, account).expect("sign the address with Ed448");
+    (
+        Bytes::copy_from_slice(key.public_key().as_bytes()),
+        Bytes::copy_from_slice(signature.as_bytes()),
+    )
 }
 
 /// A provider with the system's wallet that reads the nonce from the chain: `system.provider`
@@ -1230,6 +1324,8 @@ async fn test_register_validator_v4_node_signatures_from_wallet() -> Result<()> 
         .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("ValidatorRegisteredV4"));
@@ -1265,6 +1361,8 @@ async fn test_update_consensus_keys_v4_node_signatures_from_wallet() -> Result<(
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .stdout(str::contains("ConsensusKeysUpdatedV4"));
@@ -1306,6 +1404,8 @@ async fn test_update_consensus_keys_v4_export_calldata_node_signatures_for_sende
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -1334,7 +1434,9 @@ async fn test_update_consensus_keys_v4_export_calldata_new_bls_key_fails() -> Re
         .arg("--state-private-key")
         .arg(new_keys.state.sign_key().to_tagged_base64()?.to_string())
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_command_fails_with(&mut cmd, "cannot change the BLS key");
     Ok(())
@@ -1354,7 +1456,9 @@ async fn test_register_validator_v4_export_calldata_direct_keys_without_sender_a
         .arg("--state-private-key")
         .arg(system.state_private_key_str()?)
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_command_fails_with(&mut cmd, "address is required");
     Ok(())
@@ -1376,6 +1480,8 @@ async fn test_register_validator_v4_export_calldata_node_signatures_without_send
         .arg(&node_signatures)
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -1396,6 +1502,8 @@ async fn test_update_slh_dsa_key_export_calldata_simulated() -> Result<()> {
         .arg("update-slh-dsa-key")
         .arg("--slh-dsa-private-key")
         .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg())
         .assert()
         .success()
         .get_output()
@@ -1416,7 +1524,9 @@ async fn test_update_slh_dsa_key_export_calldata_simulated_not_a_validator_fails
     let mut cmd = simulated_export_json_cmd(&system, Address::random());
     cmd.arg("update-slh-dsa-key")
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_command_fails_with(&mut cmd, "ValidatorInactive");
     Ok(())
@@ -1540,7 +1650,9 @@ async fn test_register_validator_v4_slh_dsa_key_of_another_validator_fails() -> 
         .arg(other.x25519.public_key().to_string())
         .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
         .arg("--slh-dsa-private-key")
-        .arg(system.slh_dsa_private_key_str());
+        .arg(system.slh_dsa_private_key_str())
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_command_fails_with(&mut cmd, "SlhDsaKeyAlreadyUsed");
     only_registered_v4_event(&system).await?;
@@ -1557,7 +1669,9 @@ async fn test_update_consensus_keys_v4_not_a_validator_fails() -> Result<()> {
 
     let cmd = update_consensus_keys_cmd(&system, &new_keys)?
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
 
     assert_fails_with(cmd, "ValidatorInactive");
     Ok(())
@@ -1590,7 +1704,9 @@ async fn test_register_validator_v4_without_network_config_fails(
         .arg(system.state_private_key_str()?)
         .args(["--commission", "12.34", "--no-metadata-uri"])
         .arg("--slh-dsa-private-key")
-        .arg(&key_arg);
+        .arg(&key_arg)
+        .arg("--ed448-private-key")
+        .arg(ed448_key_arg());
     cmd = match left_out {
         NetworkArg::X25519Key => cmd.args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"]),
         NetworkArg::P2pAddr => cmd.arg("--x25519-key").arg(system.x25519_public_key_str()),

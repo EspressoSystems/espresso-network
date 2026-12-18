@@ -52,7 +52,7 @@ impl<'a> TestCommand<'a> {
     }
 
     /// Add consensus keys (BLS, Schnorr), the V3 and V4 network args (x25519, p2p), and the V4
-    /// SLH-DSA key, as the deployed version needs them.
+    /// SLH-DSA and Ed448 keys, as the deployed version needs them.
     pub fn with_keys(mut self) -> Self {
         self.cmd
             .arg("--consensus-private-key")
@@ -74,7 +74,9 @@ impl<'a> TestCommand<'a> {
                 self.add_network_args();
                 self.cmd
                     .arg("--slh-dsa-private-key")
-                    .arg(self.system.slh_dsa_private_key_str());
+                    .arg(self.system.slh_dsa_private_key_str())
+                    .arg("--ed448-private-key")
+                    .arg(self.system.ed448_private_key_str());
             },
         }
         self
@@ -147,6 +149,10 @@ pub trait TestSystemExt {
     /// The system's SLH-DSA key, in the form `--slh-dsa-private-key` takes.
     #[allow(dead_code)]
     fn slh_dsa_private_key_str(&self) -> String;
+
+    /// The system's Ed448 key, in the form `--ed448-private-key` takes.
+    #[allow(dead_code)]
+    fn ed448_private_key_str(&self) -> String;
 
     // Used in cli.rs parametrized tests, not all test binaries
     #[allow(dead_code)]
@@ -249,6 +255,10 @@ impl TestSystemExt for TestSystem {
 
     fn slh_dsa_private_key_str(&self) -> String {
         self.slh_dsa_key.to_tagged_base64().to_string()
+    }
+
+    fn ed448_private_key_str(&self) -> String {
+        self.ed448_key.to_tagged_base64().to_string()
     }
 
     async fn setup_metadata_cmd(
