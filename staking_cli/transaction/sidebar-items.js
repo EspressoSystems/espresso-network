@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Transaction"]};
+window.SIDEBAR_ITEMS = {"enum":["Transaction"],"fn":["slh_dsa_sig_bytes","slh_dsa_vk_word"]};
