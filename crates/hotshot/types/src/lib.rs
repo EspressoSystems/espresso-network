@@ -33,6 +33,7 @@ pub mod constants;
 pub mod data;
 /// Holds the types and functions for DRB computation.
 pub mod drb;
+pub mod ed448;
 pub mod epoch;
 /// Epoch Membership wrappers
 pub mod epoch_membership;
@@ -40,6 +41,7 @@ pub mod error;
 pub mod event;
 /// Holds the configuration file specification for a HotShot node.
 pub mod hotshot_config_file;
+pub mod hybrid;
 pub mod initializer;
 pub mod light_client;
 pub mod message;
@@ -55,6 +57,7 @@ pub mod simple_certificate;
 pub mod simple_vote;
 pub mod slh_dsa;
 pub mod stake_table;
+mod tagged_bytes;
 pub mod traits;
 
 pub mod storage_metrics;
