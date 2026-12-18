@@ -28,6 +28,7 @@ use hotshot_types::{
 };
 use serde::{Deserialize, Serialize};
 use vbs::version::{StaticVersionType, Version};
+use versions::NEW_PROTOCOL_VERSION;
 
 use crate::{
     client::Client,
@@ -366,8 +367,8 @@ where
     ///
     /// Returns `Ok(None)` if the server reports that no cert2 exists at this height.
     ///
-    /// Verification checks the block number, the epoch of that height and the quorum's
-    /// signature. It does not compare `cert2.data.leaf_commit` with the leaf at this height, so
+    /// Verification checks the block number, that the block is at least `NEW_PROTOCOL_VERSION`,
+    /// the epoch of that height and the quorum's signature. It does not compare `cert2.data.leaf_commit` with the leaf at this height, so
     /// it relies on that epoch's quorum never certifying two leaves at one height.
     pub async fn fetch_certificate2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
         let Some(cert2) = self.server.cert2(height).await? else {
@@ -404,6 +405,13 @@ where
                 "cert2 block number {} does not match requested height {}",
                 cert2.data.block_number,
                 header.height(),
+            )));
+        }
+        if header.version() < NEW_PROTOCOL_VERSION {
+            return Err(self.verification_failure(anyhow!(
+                "cert2 for block {} at version {}, before the new protocol",
+                header.height(),
+                header.version(),
             )));
         }
         // `cert2.data.epoch` is chosen by the server. Derive the epoch from the verified height
@@ -1646,6 +1654,32 @@ mod test {
             .await;
         let err = lc.fetch_certificate2(height).await.unwrap_err();
         assert!(format!("{err:#}").contains("epoch"), "{err:#}");
+    }
+
+    /// Fetching a cert2 for a block before `NEW_PROTOCOL_VERSION` fails, even though the quorum
+    /// of the block's epoch validly signed it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_certificate2_before_new_protocol_rejected() {
+        let client = TestClient::with_epoch_height(10);
+        client.register_network_info().await;
+        let genesis = client.genesis().await;
+        let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
+        let height = root_block_in_epoch(*epoch, 10);
+        client.set_upgrade(height + 50, NEW_PROTOCOL_VERSION).await;
+        client.serve_cert2s().await;
+        client.sign_cert2_for_leaf(height as usize).await;
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            genesis,
+        );
+
+        let err = lc.fetch_certificate2(height).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("before the new protocol"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

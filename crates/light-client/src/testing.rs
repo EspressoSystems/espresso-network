@@ -1037,6 +1037,21 @@ impl TestClient {
         let cert2 = inner.sign_cert2(data, cert2.view_number);
         inner.cert2s.insert(height, cert2);
     }
+
+    /// Add a `Certificate2` finalizing the leaf at `height`, signed by its epoch's quorum, even
+    /// where the leaf's version is below `NEW_PROTOCOL_VERSION` and no honest node signs one.
+    pub async fn sign_cert2_for_leaf(&self, height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        let leaf = inner.leaves[height].leaf().clone();
+        let data = Vote2Data {
+            leaf_commit: leaf.commit(),
+            epoch: EpochNumber::new(epoch_from_block_number(height as u64, self.epoch_height)),
+            block_number: height as u64,
+        };
+        let cert2 = inner.sign_cert2(data, leaf.view_number());
+        inner.cert2s.insert(height, cert2);
+    }
 }
 
 impl Client for TestClient {
