@@ -1825,24 +1825,28 @@ pub mod test_helpers {
 
     use alloy::{
         network::EthereumWallet,
-        primitives::{Address, U256, utils::parse_ether},
+        primitives::{Address, FixedBytes, U256, utils::parse_ether},
         providers::{Provider, ProviderBuilder, ext::AnvilApi},
         signers::local::PrivateKeySigner,
     };
     use committable::{Commitment, Committable};
     use espresso_contract_deployer::{
-        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, builder::DeployerArgsBuilder,
-        network_config::light_client_genesis_from_stake_table,
+        Contract, Contracts, DEFAULT_EXIT_ESCROW_PERIOD_SECONDS, StakeTableUpgrade,
+        builder::DeployerArgsBuilder, network_config::light_client_genesis_from_stake_table,
+        upgrade_stake_table,
     };
     use espresso_types::{
         NamespaceId, TEST_UPGRADE, ValidatedState,
         v0::traits::{NullEventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup},
     };
     use futures::{
-        future::{FutureExt, join_all},
+        future::{FutureExt, join_all, try_join_all},
         stream::{Stream, StreamExt},
     };
-    use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
+    use hotshot_contract_adapter::{
+        sol_types::StakeTableV4,
+        stake_table::{StakeTableContractVersion, sign_address_slh_dsa},
+    };
     use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
@@ -2571,6 +2575,57 @@ pub mod test_helpers {
                 "deregistration of validator {i} ({address}) reverted"
             );
         }
+        Ok(())
+    }
+
+    /// Upgrades the stake table proxy recorded in `contracts` to StakeTableV4, as its owner.
+    pub async fn upgrade_stake_table_to_v4<const NUM_NODES: usize>(
+        cfg: &TestConfig<NUM_NODES>,
+        contracts: &mut Contracts,
+    ) -> anyhow::Result<()> {
+        let owner = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(cfg.signer()))
+            .connect_http(cfg.l1_url());
+        upgrade_stake_table(owner, contracts, StakeTableUpgrade::V4).await?;
+        Ok(())
+    }
+
+    /// Registers, on a stake table upgraded to StakeTableV4, the keys the validators at
+    /// `indices` need beside their BLS keys for the upgrade to `SLH_DSA_VERSION`: each node's
+    /// SLH-DSA key, sent from its validator's own account.
+    ///
+    /// Which keys those are and how the contract takes them is still changing, so only this
+    /// function knows it and callers name nodes.
+    pub async fn register_signing_keys<const NUM_NODES: usize>(
+        cfg: &TestConfig<NUM_NODES>,
+        stake_table: Address,
+        indices: &[usize],
+    ) -> anyhow::Result<()> {
+        let providers = cfg.validator_providers();
+        try_join_all(indices.iter().map(|&i| {
+            let (account, provider) = &providers[i];
+            async move {
+                let key = cfg
+                    .slh_dsa_key(i)
+                    .with_context(|| format!("node {i} holds no SLH-DSA secret"))?;
+                let proof = sign_address_slh_dsa(key, *account)?;
+                let receipt = StakeTableV4::new(stake_table, provider)
+                    .updateSlhDsaKey(
+                        FixedBytes::from_slice(key.public_key().as_bytes()),
+                        proof.as_bytes().to_vec().into(),
+                    )
+                    .send()
+                    .await?
+                    .get_receipt()
+                    .await?;
+                anyhow::ensure!(
+                    receipt.status(),
+                    "SLH-DSA key registration of validator {i} ({account}) reverted"
+                );
+                anyhow::Ok(())
+            }
+        }))
+        .await?;
         Ok(())
     }
 

@@ -887,6 +887,7 @@ pub mod testing {
         event::LeafInfo,
         light_client::StateKeyPair,
         new_protocol::CoordinatorEvent,
+        slh_dsa::{ConsensusParameterSet, ParameterSet},
         traits::{
             BlockPayload, EncodeBytes, block_contents::BlockHeader,
             signature_key::BuilderSignatureKey,
@@ -1150,6 +1151,17 @@ pub mod testing {
             self
         }
 
+        /// Gives every node an SLH-DSA secret beside its BLS secret. A node needs one to vote
+        /// for the upgrade to `SLH_DSA_VERSION` and to sign once committees hold SLH-DSA keys.
+        pub fn slh_dsa_keys(mut self) -> Self {
+            for (i, key) in self.priv_keys.iter_mut().enumerate() {
+                let seed = [i as u8 + 1; ConsensusParameterSet::SEED_LEN];
+                let secret = SlhDsaPrivKey::from_seed(&seed).expect("seed of the key's length");
+                *key = ConsensusPrivKey::new(key.bls().clone(), Some(secret));
+            }
+            self
+        }
+
         pub fn epoch_height(mut self, epoch_height: u64) -> Self {
             self.config.epoch_height = epoch_height;
             self
@@ -1384,6 +1396,11 @@ pub mod testing {
         /// per node index.
         pub fn staking_key_sets(&self, indices: &[usize]) -> Vec<StakingKeySet> {
             select_staking_key_sets(self.staking_priv_keys(), indices)
+        }
+
+        /// Node `i`'s SLH-DSA secret, if [`TestConfigBuilder::slh_dsa_keys`] gave it one.
+        pub fn slh_dsa_key(&self, i: usize) -> Option<&SlhDsaPrivKey> {
+            self.priv_keys[i].slh_dsa()
         }
 
         /// The cliquenet coordinator address assigned to node `i`.
