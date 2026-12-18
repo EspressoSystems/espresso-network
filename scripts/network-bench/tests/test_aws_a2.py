@@ -25,15 +25,14 @@ DOTENV = {
 BUCKET = {"name": "espresso-bench-abc", "region": "eu-west-1", "vpc_endpoint": "vpce-1"}
 
 
-def a2_cfg(nodes: int = 3, **kw: Any) -> Any:
-    return awsb.RunConfig(tag="x", nodes=nodes, query_nodes=nodes, a2=True, **kw)
-
-
-def a2_hosts(nodes: int = 3) -> dict[str, Any]:
-    hosts = {"ctl": host_info("ctl", "ctl", 1)}
-    for i in range(nodes):
-        hosts[f"node{i}"] = host_info(f"node{i}", "a2", i + 2)
-    return hosts
+def a2_cfg(nodes: int = 3, mode: str = "distributed", **kw: Any) -> Any:
+    load = kw.pop("load", netbench.BenchConfig())
+    load = netbench.BenchConfig(
+        **{**vars(load), "submit_nodes": min(nodes, load.submit_nodes)}
+    )
+    return awsb.RunConfig(
+        tag="x", nodes=nodes, query_nodes=nodes, a2=mode, load=load, **kw
+    )
 
 
 def parse_env(text: str) -> dict[str, str]:
@@ -48,14 +47,17 @@ def a2_images() -> dict[str, Any]:
             "revision": None,
             "platforms": ["linux/amd64"],
         }
-        for name in awsb.A2_BINARIES
+        for names in awsb.A2_MODE_BINARIES.values()
+        for name in names
     }
 
 
-def test_every_a2_node_runs_postgres_and_serves_the_api():
-    hosts = awsb.plan_hosts(a2_cfg(nodes=4))
-    assert [h["role"] for h in hosts] == ["ctl", "a2", "a2", "a2", "a2"]
-    assert all(awsb.has_postgres(h["role"]) for h in hosts[1:])
+def planned_hosts(cfg: Any) -> dict[str, Any]:
+    """The hosts `plan_hosts` gives `cfg`, at addresses in plan order from 10.0.0.1."""
+    return {
+        h["name"]: host_info(h["name"], h["role"], i + 1)
+        for i, h in enumerate(awsb.plan_hosts(cfg))
+    }
 
 
 @pytest.mark.parametrize(
@@ -74,62 +76,220 @@ def test_a2_refuses_what_it_does_not_run(change: dict[str, Any], flag: str):
         awsb.check_a2(cfg)
 
 
-def test_the_a2_start_script_creates_postgres_then_the_services_from_their_images():
-    script = awsb.render_a2_start_sh(a2_images(), 32768)
-    names = [
-        line.split("--name ")[1].split()[0]
-        for line in script.splitlines()
-        if "--name " in line
-    ]
-    assert names == ["postgres", "store-service", "consensus-node", "api-service"]
-    for name in awsb.A2_BINARIES:
-        assert f"ghcr.io/x/{name}:t@sha256:{name}" in script
-    assert "--entrypoint" not in script
-    assert script.count("--env-file /opt/bench/a2.env") == 3
-    assert "-v /data/a2:/data/a2" in script
-
-
 def test_an_a2_run_resolves_the_service_images_of_its_tag():
     refs = awsb.image_refs(a2_cfg())
     for name in awsb.A2_BINARIES:
         assert refs[name] == f"{awsb.GHCR_ORG}/{name}:x"
     assert "consensus-node" not in awsb.image_refs(awsb.RunConfig(tag="x"))
+    validator = awsb.image_refs(a2_cfg(mode="validator"))
+    assert validator["validator-node"] == f"{awsb.GHCR_ORG}/validator-node:x"
+    assert "consensus-node" not in validator
 
 
-def test_a2_env_gives_each_node_its_demo_keys_bucket_prefix_and_bootstrap():
-    hosts = a2_hosts()
-    node0 = parse_env(
-        awsb.render_a2_env(hosts["node0"], hosts, awsb.pg_endpoint(), BUCKET, DOTENV)
+def test_a_validator_fleet_runs_one_validator_node_host_per_node():
+    hosts = awsb.plan_hosts(a2_cfg(nodes=2, mode="validator"))
+    assert [(h["name"], h["role"]) for h in hosts[1:]] == [
+        ("node0", "a2-validator"),
+        ("node1", "a2-validator"),
+    ]
+    assert hosts[1]["root_mbps"] == awsb.A2_ROOT_MBPS
+    assert hosts[1]["root_iops"] >= 4 * awsb.A2_ROOT_MBPS
+    assert hosts[0]["instance_type"] == awsb.CTL_TYPE, "the config sets the ctl type"
+
+
+def test_a_distributed_fleet_gives_each_node_its_own_hosts():
+    cfg = a2_cfg(nodes=2, mode="distributed")
+    hosts = awsb.plan_hosts(cfg)
+    names = [h["name"] for h in hosts]
+    assert names == [
+        "ctl",
+        "node0",
+        "node0-store0",
+        "node0-store1",
+        "node0-store2",
+        "node0-api",
+        "node0-db",
+        "node1",
+        "node1-store0",
+        "node1-store1",
+        "node1-store2",
+        "node1-api",
+        "node1-db",
+    ]
+    by_name = {h["name"]: h for h in hosts}
+    assert by_name["node1"]["role"] == "a2-consensus"
+    assert by_name["node1-store2"]["instance_type"] == awsb.A2_STORE_TYPE
+    assert by_name["node1-store2"]["root_mbps"] == awsb.A2_ROOT_MBPS
+    assert by_name["node1-db"]["instance_type"] == awsb.A2_DB_TYPE
+    assert awsb.has_postgres("a2-db")
+    assert not any(awsb.has_postgres(h["role"]) for h in hosts if h["role"] != "a2-db")
+    assert awsb.plan_peers(hosts).keys() == {"node0", "node1"}
+    info = planned_hosts(cfg)
+    assert awsb._node_names(info) == ["node0", "node1"]
+    assert awsb._server_names(info)[:6] == [
+        "node0",
+        "node0-api",
+        "node0-db",
+        "node0-store0",
+        "node0-store1",
+        "node0-store2",
+    ]
+    assert awsb._postgres_names(info) == ["node0-db", "node1-db"]
+
+
+def test_an_a2_host_keeps_only_the_payloads_of_its_retention():
+    load = netbench.BenchConfig(steps=(100.0, 300.0), step_s=60)
+    small = awsb.a2_root_gb(a2_cfg(mode="validator", load=load))
+    assert small == awsb.NODE_ROOT_GB_MIN, "the ramp is less than the retention keeps"
+    long = netbench.BenchConfig(steps=(100.0, 300.0), step_s=3600)
+    kept_gb = 300 * awsb.A2_RETENTION_S / 1000
+    assert awsb.a2_root_gb(a2_cfg(mode="validator", load=long)) == (
+        awsb.RESERVED_GB + awsb.VALIDATOR_DISK_FACTOR * kept_gb
     )
-    node2 = parse_env(
-        awsb.render_a2_env(hosts["node2"], hosts, awsb.pg_endpoint(), BUCKET, DOTENV)
-    )
-    assert node2["ESPRESSO_NODE_PRIVATE_STAKING_KEY"] == "staking-2"
-    assert node2["ESPRESSO_NODE_PRIVATE_X25519_KEY"] == "x25519-2"
-    assert node2["ESPRESSO_CONSENSUS_BIND_ADDRESS"] == "10.0.0.4:9000"
-    assert node2["ESPRESSO_CONSENSUS_L1_PROVIDER"] == "http://10.0.0.1:8545"
+    assert awsb.a2_root_gb(a2_cfg(mode="validator", root_gb="70")) == 70
+
+
+def test_a_validator_node_keeps_its_store_on_its_root_volume():
+    hosts = planned_hosts(a2_cfg(nodes=2, mode="validator"))
+    node1 = awsb.render_a2_role_env(hosts["node1"], hosts, BUCKET, DOTENV)
+    assert node1["ESPRESSO_NODE_PRIVATE_STAKING_KEY"] == "staking-1"
+    assert node1["ESPRESSO_VALIDATOR_NODE_DATABASE"] == "sqlite:///data/a2/store.db"
+    assert node1["ESPRESSO_VALIDATOR_NODE_PAYLOAD_STORE"] == "file:///data/a2/payloads"
+    assert node1["ESPRESSO_VALIDATOR_NODE_UPLOAD_BEFORE_ACK"] == "true"
+    assert node1["ESPRESSO_VALIDATOR_NODE_RETENTION"] == "10m"
+    assert node1["ESPRESSO_VALIDATOR_NODE_BIND_ADDRESS"] == "10.0.0.3:9000"
+    assert node1["ESPRESSO_VALIDATOR_NODE_PUBLIC_API_URL"] == "http://10.0.0.3:8080"
+    assert node1["ESPRESSO_VALIDATOR_NODE_BOOTSTRAP"] == "http://10.0.0.2:8080"
+    assert not any("PAYLOAD_URL" in key for key in node1)
+    node0 = awsb.render_a2_role_env(hosts["node0"], hosts, BUCKET, DOTENV)
+    assert "ESPRESSO_VALIDATOR_NODE_BOOTSTRAP" not in node0
+    script = awsb.render_a2_start_sh("a2-validator", a2_images(), 32768)
+    assert "--name validator-node" in script
+    assert "postgres" not in script
+    assert "mkdir -p /data/a2/payloads" in script
+
+
+def test_a_distributed_node_wires_its_hosts_to_each_other():
+    hosts = planned_hosts(a2_cfg(nodes=2, mode="distributed"))
+    ip = {name: info["private_ip"] for name, info in hosts.items()}
+
+    def env(name: str) -> dict[str, str]:
+        return awsb.render_a2_role_env(hosts[name], hosts, BUCKET, DOTENV)
+
+    consensus = env("node1")
+    assert consensus["ESPRESSO_NODE_PRIVATE_X25519_KEY"] == "x25519-1"
+    assert consensus["ESPRESSO_CONSENSUS_API_ADDRESS"] == f"{ip['node1']}:9978"
+    assert consensus["ESPRESSO_CONSENSUS_L1_PROVIDER"] == f"http://{ip['ctl']}:8545"
     assert (
-        node2["ESPRESSO_STORE_SERVICE_PAYLOAD_STORE"] == "s3://espresso-bench-abc/node2"
+        consensus["ESPRESSO_CONSENSUS_PUBLIC_API_URL"]
+        == f"http://{ip['node1-api']}:8080"
     )
+    store = env("node1-store2")
+    assert store["ESPRESSO_STORE_SERVICE_DATABASE"].startswith(
+        f"postgres://root:password@{ip['node1-db']}:"
+    )
+    assert store["ESPRESSO_STORE_SERVICE_CONSENSUS_API"] == f"{ip['node1']}:9978"
     assert (
-        node2["ESPRESSO_STORE_SERVICE_PAYLOAD_URL"]
+        store["ESPRESSO_STORE_SERVICE_PAYLOAD_STORE"] == "s3://espresso-bench-abc/node1"
+    )
+    assert store["ESPRESSO_STORE_SERVICE_ADDRESS"] == "0.0.0.0:8070"
+    assert store["ESPRESSO_STORE_SERVICE_RETENTION"] == "10m"
+    assert (
+        store["ESPRESSO_STORE_SERVICE_PAYLOAD_URL"]
         == "https://espresso-bench-abc.s3.eu-west-1.amazonaws.com"
     )
-    assert node2["ESPRESSO_STORE_SERVICE_DATABASE"].startswith(
-        "postgres://root:password@"
+    assert store["aws_region"] == "eu-west-1"
+    assert not any(key.startswith("ESPRESSO_NODE_PRIVATE") for key in store)
+    api = env("node1-api")
+    assert api["ESPRESSO_API_SERVICE_STORE"] == ",".join(
+        f"http://{ip[f'node1-store{j}']}:8070" for j in range(3)
     )
-    assert node2["ESPRESSO_API_SERVICE_BOOTSTRAP"] == "http://10.0.0.2:8080"
-    # The store service takes the consensus node's address, the API service its URL.
-    assert node2["ESPRESSO_CONSENSUS_API_ADDRESS"] == "127.0.0.1:9978"
-    assert node2["ESPRESSO_STORE_SERVICE_CONSENSUS_API"] == "127.0.0.1:9978"
-    assert node2["ESPRESSO_STORE_SERVICE_OPS_ADDRESS"] == "0.0.0.0:9091"
-    assert node2["ESPRESSO_API_SERVICE_CONSENSUS_API"] == "http://127.0.0.1:9978"
-    assert node2["aws_region"] == "eu-west-1"
-    assert "ESPRESSO_API_SERVICE_BOOTSTRAP" not in node0
+    assert api["ESPRESSO_API_SERVICE_CONSENSUS_API"] == f"http://{ip['node1']}:9978"
+    assert api["ESPRESSO_API_SERVICE_BOOTSTRAP"] == f"http://{ip['node0-api']}:8080"
+    assert "ESPRESSO_API_SERVICE_BOOTSTRAP" not in env("node0-api")
+    with pytest.raises(ValueError, match="a2-db"):
+        env("node1-db")
+
+
+def test_each_distributed_host_creates_only_its_own_containers():
+    def created(role: str) -> list[str]:
+        script = awsb.render_a2_start_sh(role, a2_images(), 32768)
+        return [
+            line.split("--name ")[1].split()[0]
+            for line in script.splitlines()
+            if "--name " in line
+        ]
+
+    assert created("a2-consensus") == ["consensus-node"]
+    assert created("a2-store") == ["store-service"]
+    assert created("a2-api") == ["api-service"]
+    assert created("a2-db") == ["postgres"]
+    store = awsb.render_a2_start_sh("a2-store", a2_images(), 32768)
+    assert "ghcr.io/x/store-service:t@sha256:store-service" in store
+    assert "--env-file /opt/bench/a2.env" in store
+    assert "-v /data/a2:/data/a2" in store
+    assert "--entrypoint" not in store
+
+
+def test_a_distributed_node_starts_its_stores_then_consensus_then_its_api():
+    store = awsb.start_command("a2-store")
+    assert store.startswith("sudo docker start store-service && ")
+    assert "/dev/tcp/127.0.0.1/8070" in store
+    assert awsb.start_command("a2-consensus") == "sudo docker start consensus-node"
+    assert awsb.start_command("a2-api") == "sudo docker start api-service"
+    assert awsb.start_command("a2-validator") == "sudo docker start validator-node"
+    assert awsb.consensus_container("a2-validator") == "validator-node"
+    assert awsb.consensus_container("a2-consensus") == "consensus-node"
+    assert awsb.FREEZE_CONTAINERS["a2-db"] == (), "Postgres stays up for the collection"
+
+
+def test_a_distributed_fleet_reads_from_the_api_hosts_and_scrapes_every_store():
+    hosts = planned_hosts(a2_cfg(nodes=2, mode="distributed"))
+    ip = {name: info["private_ip"] for name, info in hosts.items()}
+    topo = awsb.a2_topology(hosts)
+    assert topo["nodes"] == {
+        "node0": f"http://{ip['node0-api']}:8080",
+        "node1": f"http://{ip['node1-api']}:8080",
+    }
+    assert netbench.metrics_urls(topo)["node1"] == f"http://{ip['node1']}:9090/metrics"
+    stores = topo.get("store_metrics", {})
+    assert len(stores) == 6
+    assert stores["node1-store2"] == f"http://{ip['node1-store2']}:9091/metrics"
+
+
+def test_a_validator_node_serves_the_store_metrics_with_the_others():
+    topo = awsb.a2_topology(planned_hosts(a2_cfg(nodes=2, mode="validator")))
+    assert topo.get("store_metrics") == netbench.metrics_urls(topo)
+
+
+def test_a_distributed_fleet_renders_each_hosts_files(tmp_path: Path):
+    cfg = a2_cfg(nodes=2, mode="distributed")
+    hosts = planned_hosts(cfg)
+    specs = awsb.plan_hosts(cfg)
+    (tmp_path / "genesis.toml").write_bytes(
+        (awsb.SCRIPT_DIR / "genesis.toml").read_bytes()
+    )
+    manifest = {
+        "hosts": specs,
+        "images": a2_images(),
+        "memory_mib": {h["instance_type"]: 16384 for h in specs},
+        "payload_bucket": BUCKET,
+    }
+    awsb.render_host_files(tmp_path, cfg, manifest, hosts)
+    rendered = {
+        name: sorted(p.name for p in (tmp_path / "hosts" / name).iterdir())
+        for name in hosts
+    }
+    assert rendered["node1-db"] == ["pg.json", "start.sh"]
+    assert rendered["node1-store0"] == ["a2.env", "start.sh"]
+    assert rendered["node1"] == ["a2.env", "start.sh"]
+    genesis = (tmp_path / "genesis.toml").read_text()
+    assert genesis.count("[[stake_table.genesis]]") == 2
+    assert f'p2p_addr = "{hosts["node1"]["private_ip"]}:9000"' in genesis
 
 
 def test_a2_genesis_lists_one_demo_node_per_node_at_its_address():
-    hosts = a2_hosts(nodes=3)
+    hosts = planned_hosts(a2_cfg(nodes=3, mode="validator"))
     template = (awsb.SCRIPT_DIR / "genesis.toml").read_bytes()
     genesis = awsb.render_a2_genesis(template, hosts).decode()
     assert genesis.count("[[stake_table.genesis]]") == 3
@@ -143,22 +303,12 @@ def test_a2_genesis_lists_one_demo_node_per_node_at_its_address():
     assert again == genesis, "rendering again replaces the nodes"
 
 
-def test_a2_topology_scrapes_the_consensus_and_store_metrics():
-    topo = awsb.a2_topology(a2_hosts(nodes=2))
-    assert topo["api"] == "a2"
-    assert netbench.query_nodes(topo) == ["node0", "node1"]
-    assert netbench.metrics_urls(topo) == {
-        "node0": "http://10.0.0.2:9090/metrics",
-        "node1": "http://10.0.0.3:9090/metrics",
-    }
-    assert topo.get("store_metrics") == {
-        "node0": "http://10.0.0.2:9091/metrics",
-        "node1": "http://10.0.0.3:9091/metrics",
-    }
-
-
 def test_a2_staking_uses_the_demo_keys_not_the_mnemonic():
-    env = parse_env(awsb.render_a2_stake_env(a2_hosts(nodes=2), DOTENV))
+    env = parse_env(
+        awsb.render_a2_stake_env(
+            planned_hosts(a2_cfg(nodes=2, mode="validator")), DOTENV
+        )
+    )
     assert "ESPRESSO_NODE_KEY_MNEMONIC" not in env
     assert env["ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_1"] == "staking-1"
     assert "ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_2" not in env
@@ -179,15 +329,23 @@ def test_an_a2_node_is_dead_when_any_of_its_containers_is():
     assert awsb.node_status(running) == ("running", 0)
     assert awsb.node_status(exited) == ("exited", 101)
     assert awsb.node_status(completed(stdout="running 0\n")) == ("running", 0)
-    command = awsb.node_status_command("a2")
+    command = awsb.status_command(("store-service", "consensus-node", "api-service"))
     assert command.endswith("store-service consensus-node api-service")
-    assert awsb.node_status_command("query") == awsb.NODE_STATUS_COMMAND
+    assert awsb.status_command(awsb.node_containers("a2-store")).endswith(
+        " store-service"
+    )
+    assert (
+        awsb.status_command(awsb.node_containers("query")) == awsb.NODE_STATUS_COMMAND
+    )
+    assert awsb.checked_containers("a2-db") == ("postgres",)
+    assert awsb.checked_containers("a2-store") == ("store-service",)
 
 
-def test_resetting_an_a2_node_wipes_its_data_and_postgres():
-    script = awsb.reset_script("a2")
-    assert "find /data/pg -mindepth 1 -delete" in script
-    assert "find /data/a2 -mindepth 1 -delete" in script
+def test_resetting_an_a2_host_wipes_its_data_and_postgres():
+    assert "find /data/pg -mindepth 1 -delete" in awsb.reset_script("a2-db")
+    store = awsb.reset_script("a2-store")
+    assert "find /data/a2 -mindepth 1 -delete" in store
+    assert "/data/pg" not in store
 
 
 def test_the_sweep_empties_and_deletes_the_bucket_and_the_endpoint():
@@ -209,7 +367,13 @@ def test_the_tfvars_carry_the_a2_role(tmp_path: Path):
     tfvars = awsb.render_tfvars(
         cfg, tmp_path, "f", "me", hosts, "ssh", "1.2.3.4/32", "", "rev", "az", "ami"
     )
-    assert {h["role"] for h in tfvars["hosts"].values()} == {"ctl", "a2"}
+    assert {h["role"] for h in tfvars["hosts"].values()} == {
+        "ctl",
+        "a2-consensus",
+        "a2-store",
+        "a2-api",
+        "a2-db",
+    }
 
 
 class Pool:
@@ -310,7 +474,7 @@ def test_netbench_submits_to_the_a2_route():
 
 
 def test_netbench_refuses_light_client_readers_on_the_a2_api(tmp_path: Path):
-    topo = awsb.a2_topology(a2_hosts(nodes=1))
+    topo = awsb.a2_topology(planned_hosts(a2_cfg(nodes=2, mode="validator")))
     with pytest.raises(ValueError, match="light-client"):
         netbench.drive_load(
             netbench.BenchConfig(clients=1), topo, tmp_path, lambda: True, FakeClock()
@@ -345,15 +509,6 @@ def test_a_run_without_a_stake_table_reports_none(tmp_path: Path):
 def test_the_stake_table_of_either_api_reads_as_its_amounts(tmp_path: Path, table):
     netbench.write_json(tmp_path / "stake-table.json", table)
     assert netbench.stake_amounts(tmp_path / "stake-table.json") == ["0x1", "0x1"]
-
-
-def test_the_api_instance_starts_once_the_storage_instance_listens():
-    command = awsb.start_command("a2")
-    store, wait, api = command.split(" && ")
-    assert store == "sudo docker start store-service consensus-node"
-    assert "/dev/tcp/127.0.0.1/8070" in wait
-    assert api == "sudo docker start api-service"
-    assert awsb.start_command("query") == "sudo docker start espresso-node"
 
 
 def endpoints_reply(endpoints: list) -> Any:
@@ -396,3 +551,36 @@ def test_preflight_refuses_the_s3_endpoint_of_another_fleet():
 def test_the_hosts_role_is_its_fleets(role: str, fleet: str):
     arn = f"arn:aws:iam::1:role/espresso-bench/eu-west-1/{role}"
     assert awsb.role_fleet(arn) == fleet
+
+
+@pytest.mark.parametrize(
+    ("mode", "engine", "host", "tuned"),
+    [
+        ("validator", "sqlite", "node0", False),
+        ("distributed", "postgres", "node0-db", True),
+    ],
+)
+def test_the_report_finds_the_database_of_each_layout(mode, engine, host, tuned):
+    hosts = awsb.plan_hosts(a2_cfg(nodes=2, mode=mode))
+    manifest: Any = {
+        "hosts": hosts,
+        "query_db": "colocated",
+        "query_engine": "postgres",
+        "images": {"postgres": {"ref": "postgres:18"}},
+        "memory_mib": {h["instance_type"]: 16384 for h in hosts},
+    }
+    meta = awsb.query_db_meta(manifest, {})
+    assert meta["engine"].split()[0] == engine
+    spec = next(h for h in hosts if h["name"] == host)
+    assert meta["store"]["gb"] == spec["root_gb"]
+    assert meta["store"]["iops"] == spec["root_iops"]
+    assert bool(meta["tuning"]) == tuned
+
+
+def test_only_an_a2_fleet_scans_with_more_processes_on_a_larger_ctl(monkeypatch):
+    monkeypatch.setattr(awsb.os, "cpu_count", lambda: 32)
+    a2 = awsb.a2_topology(planned_hosts(a2_cfg(nodes=2, mode="validator")))
+    assert awsb.scan_processes(a2) == 16
+    assert awsb.scan_processes({**a2, "api": "v1"}) == netbench.SCAN_PROCESSES
+    monkeypatch.setattr(awsb.os, "cpu_count", lambda: 8)
+    assert awsb.scan_processes(a2) == netbench.SCAN_PROCESSES

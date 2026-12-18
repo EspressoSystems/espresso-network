@@ -655,7 +655,10 @@ Where:
 | `--nodes`                             | 5                              | provision    | validator count, `node0` included                                                             |
 | `--query-nodes`                       | 1                              | provision    | query service nodes, the first `K` of `--nodes`; above 1 needs `--query-db colocated`         |
 | `--node-type`                         | `c8g.4xlarge`                  | provision    | node instance type                                                                            |
-| `--ctl-type`                          | `c8g.2xlarge`                  | provision    | `ctl` instance type (`c8g.4xlarge` with `--prover`)                                           |
+| `--ctl-type`                          | `c8g.2xlarge`                  | provision    | `ctl` instance type (`c8g.4xlarge` with `--prover`, `c8gn.2xlarge` with `--a2`)               |
+| `--a2`                                | off                            | provision    | a2 layout: `validator` or `distributed`; see [a2](#a2)                                        |
+| `--store-type`                        | `c8gn.xlarge`                  | provision    | store host instance type of `--a2 distributed`                                                |
+| `--store-hosts`                       | 3                              | provision    | store hosts per node of `--a2 distributed`                                                    |
 | `--root-gb`                           | `auto`                         | provision    | root volume GB; `auto` sizes from the ramp, or from `--offered-gb` with `--search`            |
 | `--pg-iops`, `--pg-mbps`              | 12000, 500                     | provision    | node0 root volume and `volume` store                                                          |
 | `--region`                            | eu-west-1                      | provision    | AWS region                                                                                    |
@@ -1074,20 +1077,35 @@ runs/01-run/             one measurement
 
 ### a2
 
-`--a2` runs the a2 architecture of `crates/a2` instead of espresso-node, as `crates/a2/scripts/local-network` does on
-one machine. It is a fleet flag: `up --a2` provisions an a2 fleet, and its runs stay a2.
+`--a2 LAYOUT` runs the a2 architecture of `crates/a2` instead of espresso-node. It is a fleet flag: `up --a2 LAYOUT`
+provisions an a2 fleet, and its runs keep its layout.
 
 ```
-just bench aws run --a2 --tag bench-x --steps 20,40,80 --max-usd 30
+just bench aws run --a2 distributed --tag bench-x --steps 20,40,80 --max-usd 30
 ```
 
-- Each node runs a consensus node, a storage instance and an API instance, from the `consensus-node`, `store-service`
-  and `api-service` images CI pushes for `--tag`, and Postgres in a container on the root volume. CI builds them for
-  `main`, `release-*` and `bench-*` branches; to measure a change, push it as a `bench-*` branch and pass its name.
-- Payloads live in an S3 bucket per fleet, one prefix per node, written with the hosts' instance profile. API instances
-  fetch large payloads by URL through the fleet's S3 gateway endpoint, which the bucket policy allows reads through.
-  Every fleet creates the bucket, the endpoint and the instance profile (`terraform/payloads.tf`); one without `--a2`
-  leaves the bucket empty. A route table takes one S3 endpoint, so preflight refuses a default VPC that has one already,
+| Layout        | Hosts of node `node{i}`                                                    | Runs                                                       |
+|---------------|----------------------------------------------------------------------------|------------------------------------------------------------|
+| `validator`   | `node{i}`                                                                  | `validator-node`: consensus, store and API in one process  |
+| `distributed` | `node{i}`, `node{i}-store{0..}`, `node{i}-api`, `node{i}-db`               | consensus node; store services; API service; Postgres      |
+
+- `validator`: the node keeps its store in SQLite and its payloads as files on its root volume, gp3 at 1000 MB/s, and
+  readers fetch payloads from its API.
+- `distributed`: `--store-hosts` (3) store services of `--store-type` (`c8gn.xlarge`) share the node's payloads, its
+  Postgres on a `c8g.2xlarge` and its prefix of the bucket. Each stages its share on its root volume, gp3 at
+  1000 MB/s. The API service spreads its requests over them. The consensus node serves its API on its private
+  address to the node's other hosts. The store hosts start first, each once it listens, then the consensus nodes,
+  timed together, then the API hosts. Latency shaping delays only traffic between the consensus hosts.
+- `validator` and `distributed` keep 10 minutes of heights and payloads (`--retention 10m`), and size the disks
+  that keep payloads for that, or for the whole ramp if less.
+- ctl defaults to `c8gn.2xlarge`, for the payload downloads of the scans, and runs one scan process per 2 vCPUs.
+- Each image comes from CI for `--tag`: `validator-node`, or `consensus-node`, `store-service` and `api-service`. CI
+  builds them for `main`, `release-*` and `bench-*` branches; to measure a change, push it as a `bench-*` branch and
+  pass its name.
+- With `distributed`, payloads live in an S3 bucket per fleet, one prefix per node, written with the hosts' instance
+  profile. Readers fetch large payloads by URL through the fleet's S3 gateway endpoint, which the bucket policy allows
+  reads through. Every fleet creates the bucket, the endpoint and the instance profile (`terraform/payloads.tf`); one
+  without `--a2 distributed` leaves the bucket empty. A route table takes one S3 endpoint, so preflight refuses a default VPC that has one already,
   and one fleet runs per region at a time; `plan` is refused while one is up. Objects expire after a day; `down`,
   `destroy` and the orphan sweep empty and delete the bucket.
 - ctl runs anvil and `deploy` from the `--tag` images, and `stake-for-demo` with `--epoch-height`. There is no
@@ -1096,7 +1114,8 @@ just bench aws run --a2 --tag bench-x --steps 20,40,80 --max-usd 30
 - netbench talks the a2 API: submits to `/v2/submit/transaction`, reads heights from `/v2/status/block-height` and
   each payload's hash and size from `/v2/availability/payload` and its bytes from `/v2/availability/payload-data/{hash}`,
   following the redirect to the bucket for a payload over 1 MiB, reads the stake table from `/v2/node/stake-table`, and
-  scrapes the consensus nodes' Prometheus metrics, process metrics included, on port 9090.
+  scrapes the consensus nodes' Prometheus metrics, process metrics included, on port 9090, and the store services'
+  `store_` metrics into `store-metrics.jsonl`: on port 9091, or with `validator` from the node's port 9090.
 - Refused with `--a2`: `--chaos`, `--prover`, `--allocator`, `--leader-trace`, `--slow-nodes`, `--prune`, `--clients`,
   `--query-engine sqlite` and any `--query-db` but `colocated`.
 

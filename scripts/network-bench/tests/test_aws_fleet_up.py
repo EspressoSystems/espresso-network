@@ -351,7 +351,7 @@ def test_run_on_a_fleet_takes_query_nodes_from_the_manifest(harness, runner):
 
 def test_a_run_on_an_a2_fleet_has_no_clients_unless_asked(harness, runner):
     manifest = harness.fleet()
-    manifest["config"]["a2"] = True
+    manifest["config"]["a2"] = "validator"
     assert awsb.fleet_run_config(harness.run_args(), manifest).load.clients == 0
     with pytest.raises(awsb.Refused, match="--clients"):
         awsb.fleet_run_config(harness.run_args("--clients", "1"), manifest)

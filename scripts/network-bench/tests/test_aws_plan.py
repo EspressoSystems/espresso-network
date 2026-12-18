@@ -1452,11 +1452,34 @@ def test_clients_flag_defaults_to_a_sequencer_and_a_follower_per_namespace():
 
 
 def test_an_a2_run_has_no_clients_unless_asked():
-    cfg = node_env_config("--a2")
+    cfg = node_env_config("--a2", "validator")
     assert cfg.load.clients == 0
     awsb.check_a2(cfg)
     with pytest.raises(awsb.Refused, match="--clients"):
-        awsb.check_a2(node_env_config("--a2", "--clients", "1"))
+        awsb.check_a2(node_env_config("--a2", "validator", "--clients", "1"))
+
+
+def test_an_a2_run_takes_a_layout_and_a_larger_ctl_unless_told():
+    cfg = node_env_config("--a2", "distributed")
+    assert cfg.a2 == "distributed"
+    assert cfg.ctl_type == awsb.A2_CTL_TYPE
+    assert (cfg.store_type, cfg.store_hosts) == (
+        awsb.A2_STORE_TYPE,
+        awsb.A2_STORE_HOSTS,
+    )
+    told = node_env_config(
+        "--a2", "validator", "--ctl-type", "c8g.xlarge", "--store-hosts", "2"
+    )
+    assert (told.ctl_type, told.store_hosts) == ("c8g.xlarge", 2)
+    assert node_env_config().a2 is None
+    with pytest.raises(SystemExit):
+        node_env_config("--a2", "other")
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_an_a2_flag_of_an_older_manifest_loads_as_no_layout(saved):
+    config = {**awsb.config_to_json(small_cfg()), "a2": saved}
+    assert awsb.config_from_manifest(config).a2 is None
 
 
 @pytest.mark.parametrize(("role", "serves"), [("query", True), ("validator", False)])

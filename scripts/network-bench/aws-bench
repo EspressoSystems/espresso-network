@@ -281,7 +281,11 @@ ROLE_IMAGES: dict[str, tuple[str, ...]] = {
     ),
     "validator": ("espresso-node",),
     "query": ("espresso-node", "postgres"),
-    "a2": ("consensus-node", "store-service", "api-service", "postgres"),
+    "a2-validator": ("validator-node",),
+    "a2-consensus": ("consensus-node",),
+    "a2-store": ("store-service",),
+    "a2-api": ("api-service",),
+    "a2-db": ("postgres",),
 }
 
 # crates/staking-cli/src/lib.rs:101 DEMO_VALIDATOR_START_INDEX; same derivation stake-for-demo
@@ -370,25 +374,59 @@ SHIPPED_HOST_FILES = (
     "a2.env",
 )
 
-# `--a2`: every node runs the a2 architecture instead of espresso-node: a consensus node, a
-# storage instance on a Postgres container of its own and an API instance, the deployment of
-# `crates/a2/scripts/local-network` with one storage and one API instance, each from the image
-# of the same name that CI pushes for `--tag`. Payloads live in the fleet's S3 bucket, one
-# prefix per node, and API instances fetch large ones by URL through the VPC's S3 endpoint.
+# `--a2`: every node runs the a2 architecture instead of espresso-node, from the images of the
+# same name that CI pushes for `--tag`, in one of two layouts:
+# - `validator`: one host per node runs `validator-node`, consensus, store and API in one
+#   process, on SQLite and payload files on its root volume, which readers fetch from its API.
+# - `distributed`: each node is a deployment of hosts: the consensus node on the host named as the
+#   node, `--store-hosts` store services that share its payloads, an API service that spreads its
+#   requests over them, and the Postgres they share, each on a host of its own named after the
+#   node. Payloads live in the fleet's S3 bucket, one prefix per node, and the API services fetch
+#   large ones by URL through the VPC's S3 endpoint.
+A2Mode = Literal["validator", "distributed"]
 A2_BINARIES = ("consensus-node", "store-service", "api-service")
-# In start order; see `start_command`.
-A2_CONTAINERS = ("store-service", "consensus-node", "api-service")
+A2_MODE_BINARIES: dict[A2Mode, tuple[str, ...]] = {
+    "validator": ("validator-node",),
+    "distributed": A2_BINARIES,
+}
 A2_DATA_DIR = "/data/a2"
 A2_CONSENSUS_API_PORT = 9978
 A2_STORE_PORT = 8070
 A2_METRICS_PORT = 9090
-# Where the storage instance serves its metrics, the payload uploads' among them.
+# Where a store service serves its metrics, the payload uploads' among them.
 A2_STORE_METRICS_PORT = 9091
-# How long the storage instance may take to listen after it starts.
+# How long a store service may take to listen after it starts.
 A2_STORE_READY_S = 120
 # The genesis nodes of the demo chain, whose keys `.env` holds and `stake-for-demo` stakes.
 A2_DEMO_GENESIS = REPO_ROOT / "data" / "genesis" / "demo-ff.toml"
 A2_MAX_NODES = 5
+# The containers each a2 role runs, in start order; the Postgres of `a2-db` starts with the
+# support services.
+A2_ROLE_CONTAINERS: dict[str, tuple[str, ...]] = {
+    "a2-validator": ("validator-node",),
+    "a2-consensus": ("consensus-node",),
+    "a2-store": ("store-service",),
+    "a2-api": ("api-service",),
+    "a2-db": (),
+}
+# How long the stores of `validator` and `distributed` keep heights and payloads, so their disks
+# need not hold a whole run.
+A2_RETENTION = "10m"
+A2_RETENTION_S = 600
+# A validator-node's store, on its root volume.
+A2_SQLITE_URL = f"sqlite://{A2_DATA_DIR}/store.db"
+A2_PAYLOAD_DIR = f"{A2_DATA_DIR}/payloads"
+# ctl of an a2 fleet: it downloads every payload it scans, at the rate the network decides them.
+A2_CTL_TYPE = "c8gn.2xlarge"
+A2_STORE_TYPE = "c8gn.xlarge"
+A2_STORE_HOSTS = 3
+A2_DB_TYPE = "c8g.2xlarge"
+# gp3's highest throughput, which needs 4 IOPS per MB/s: a validator-node writes every payload to
+# its root volume, and a store service stages its share there.
+A2_ROOT_MBPS = 1000
+A2_ROOT_IOPS = 4000
+# The hosts named as the nodes, `node{i}`; the other hosts of an a2 node are named after it.
+NODE_NAME = re.compile(r"node\d+")
 
 # `--clients` when not given: a stack chain's sequencer and follower each read their namespace.
 # An a2 fleet runs none, since its API service does not serve the light-client module.
@@ -814,12 +852,22 @@ Arch = Literal["amd64", "arm64"]
 EC2_ARCHS: dict[str, Arch] = {"x86_64": "amd64", "arm64": "arm64"}
 
 
-HostRole = Literal["ctl", "query", "validator", "a2"]
+HostRole = Literal[
+    "ctl",
+    "query",
+    "validator",
+    "a2-validator",
+    "a2-consensus",
+    "a2-store",
+    "a2-api",
+    "a2-db",
+]
 
 
 def has_postgres(role: str) -> bool:
-    """Whether the hosts of `role` run a Postgres container: the query hosts and the a2 nodes."""
-    return role in ("query", "a2")
+    """Whether the hosts of `role` run a Postgres container: the query hosts and the database
+    hosts of `--a2 distributed`."""
+    return role in ("query", "a2-db")
 
 
 class HostSpec(TypedDict):
@@ -1127,8 +1175,11 @@ class RunConfig:
     # a slower group on the same network.
     slow_nodes: int = 0
     slow_cores: int | None = None
-    # The a2 architecture instead of espresso-node; see `A2_BINARIES`.
-    a2: bool = False
+    # The a2 architecture instead of espresso-node, in this layout; see `A2Mode`.
+    a2: A2Mode | None = None
+    # The store hosts of each node of `--a2 distributed`.
+    store_type: str = A2_STORE_TYPE
+    store_hosts: int = A2_STORE_HOSTS
 
 
 # Callers need the return code and stderr, unlike scripts/release's Runner, to report a
@@ -1341,7 +1392,9 @@ def check_fleet_disks(manifest: FleetManifest, cfg: RunConfig) -> None:
     if cfg.search is None:
         return
     for host in manifest["hosts"]:
-        if host["role"] == "ctl":
+        # The hosts of `--a2 validator` and `distributed` keep only the payloads of their
+        # retention; `a2_root_gb` sizes them.
+        if host["role"] == "ctl" or host["role"].startswith("a2-"):
             continue
         need = node_root_gb(cfg, has_postgres(host["role"]))
         if host["root_gb"] < need:
@@ -1434,6 +1487,8 @@ def check_a2(cfg: RunConfig) -> None:
         raise Refused(
             f"--a2 runs at most {A2_MAX_NODES} nodes, the demo genesis nodes: {cfg.nodes}"
         )
+    if cfg.a2 == "distributed" and cfg.store_hosts < 1:
+        raise Refused(f"--store-hosts must be at least 1: {cfg.store_hosts}")
     refused = {
         "--chaos": cfg.chaos is not None,
         "--prover": cfg.prover,
@@ -1485,8 +1540,11 @@ def plan_hosts(cfg: RunConfig) -> list[HostSpec]:
         }
     ]
     for i in range(cfg.nodes):
+        if cfg.a2:
+            hosts += plan_a2_hosts(cfg, f"node{i}")
+            continue
         query = i < cfg.query_nodes
-        role: HostRole = "a2" if cfg.a2 else "query" if query else "validator"
+        role: HostRole = "query" if query else "validator"
         hosts.append(
             {
                 "name": f"node{i}",
@@ -1498,6 +1556,89 @@ def plan_hosts(cfg: RunConfig) -> list[HostSpec]:
             }
         )
     return hosts
+
+
+def plan_a2_hosts(cfg: RunConfig, node: str) -> list[HostSpec]:
+    """The hosts of the a2 node `node`: with `validator` the node's own; with `distributed` its
+    consensus host, named as the node, and its store, API and database hosts, named after it."""
+
+    def spec(
+        name: str, role: HostRole, kind: str, gb: int, iops: int, mbps: int
+    ) -> HostSpec:
+        return {
+            "name": name,
+            "role": role,
+            "instance_type": kind,
+            "root_gb": gb,
+            "root_iops": iops,
+            "root_mbps": mbps,
+        }
+
+    payloads_gb = a2_root_gb(cfg)
+    if cfg.a2 == "validator":
+        return [
+            spec(
+                node,
+                "a2-validator",
+                cfg.node_type,
+                payloads_gb,
+                A2_ROOT_IOPS,
+                A2_ROOT_MBPS,
+            )
+        ]
+    stores = [
+        spec(
+            f"{node}-store{j}",
+            "a2-store",
+            cfg.store_type,
+            payloads_gb,
+            A2_ROOT_IOPS,
+            A2_ROOT_MBPS,
+        )
+        for j in range(cfg.store_hosts)
+    ]
+    return [
+        spec(
+            node,
+            "a2-consensus",
+            cfg.node_type,
+            node_root_gb(cfg, False),
+            VALIDATOR_ROOT_IOPS,
+            VALIDATOR_ROOT_MBPS,
+        ),
+        *stores,
+        spec(
+            f"{node}-api",
+            "a2-api",
+            cfg.node_type,
+            NODE_ROOT_GB_MIN,
+            GP3_BASELINE_IOPS,
+            GP3_BASELINE_MBPS,
+        ),
+        spec(
+            f"{node}-db",
+            "a2-db",
+            A2_DB_TYPE,
+            NODE_ROOT_GB_MIN,
+            cfg.pg_iops,
+            cfg.pg_mbps,
+        ),
+    ]
+
+
+def a2_root_gb(cfg: RunConfig) -> int:
+    """`--root-gb` if given, else the root disk of a host that keeps an a2 node's payloads:
+    those of the last `A2_RETENTION_S` at the highest step's rate, or of the whole ramp if
+    fewer, twice over as `node_root_gb` sizes a validator's."""
+    if cfg.root_gb != "auto" or cfg.search:
+        return node_root_gb(cfg, False)
+    ramp_gb = sum(cfg.load.steps) * cfg.load.step_s / 1000
+    kept_gb = max(cfg.load.steps) * A2_RETENTION_S / 1000
+    payload_gb = min(ramp_gb, kept_gb)
+    return max(
+        NODE_ROOT_GB_MIN,
+        math.ceil(RESERVED_GB + VALIDATOR_DISK_FACTOR * payload_gb),
+    )
 
 
 def peers(i: int, n: int, k: int = 1) -> list[int]:
@@ -1519,7 +1660,7 @@ def peers(i: int, n: int, k: int = 1) -> list[int]:
 
 
 def plan_peers(hosts: list[HostSpec]) -> dict[str, list[str]]:
-    nodes = [h["name"] for h in hosts if h["role"] != "ctl"]
+    nodes = [h["name"] for h in hosts if NODE_NAME.fullmatch(h["name"])]
     k = sum(h["role"] == "query" for h in hosts)
     return {
         nodes[i]: [nodes[j] for j in peers(i, len(nodes), k)] for i in range(len(nodes))
@@ -2134,7 +2275,9 @@ def image_refs(cfg: RunConfig, postgres_tag: str | None = None) -> dict[str, str
     same one."""
     images = {c: f"{GHCR_ORG}/{c}:{cfg.tag}" for c in IMAGE_COMPONENTS}
     if cfg.a2:
-        images |= {name: f"{GHCR_ORG}/{name}:{cfg.tag}" for name in A2_BINARIES}
+        images |= {
+            name: f"{GHCR_ORG}/{name}:{cfg.tag}" for name in A2_MODE_BINARIES[cfg.a2]
+        }
     if cfg.allocator is not None:
         images["espresso-node"] = f"{ALLOC_REPOSITORY}:{cfg.tag}-{cfg.allocator}"
     images.update(SUPPORT_IMAGES)
@@ -2580,14 +2723,29 @@ def _query_names(hosts: dict[str, HostInfo]) -> list[str]:
 
 
 def _postgres_names(hosts: dict[str, HostInfo]) -> list[str]:
-    return [name for name in _node_names(hosts) if has_postgres(hosts[name]["role"])]
+    return [name for name in _server_names(hosts) if has_postgres(hosts[name]["role"])]
 
 
 def _node_names(hosts: dict[str, HostInfo]) -> list[str]:
+    """The hosts named as the nodes, one per node, in node order: espresso-node's, or the a2
+    node's consensus."""
     return sorted(
-        (name for name in hosts if name != "ctl"),
+        (name for name in hosts if NODE_NAME.fullmatch(name)),
         key=lambda name: int(name.removeprefix("node")),
     )
+
+
+def _server_names(hosts: dict[str, HostInfo]) -> list[str]:
+    """Every host but ctl, by node: an a2 node's own host first, then those named after it."""
+    return sorted(
+        (name for name in hosts if name != "ctl"),
+        key=lambda name: (int(name.partition("-")[0].removeprefix("node")), name),
+    )
+
+
+def _node_of(name: str) -> str:
+    """The node a host belongs to: itself, or the node an a2 node's other host is named after."""
+    return name.partition("-")[0]
 
 
 def _node_url(info: HostInfo) -> str:
@@ -2971,16 +3129,21 @@ def render_start_sh(
     return script
 
 
-def render_a2_start_sh(images: dict[str, ImageInfo], memory_mib: int) -> str:
-    """The containers of an a2 node: Postgres, then the three services, each from its image
-    with the node's `a2.env`."""
+def render_a2_start_sh(role: str, images: dict[str, ImageInfo], memory_mib: int) -> str:
+    """The containers of an a2 host of `role`: Postgres if it has one, then its services, each
+    from its image with the host's `a2.env`."""
     script = (
         "#!/usr/bin/env bash\nset -eEu -o pipefail\n\n"
         f"echo '{{}}' > {BENCH_DIR}/containers.json\n\n"
-        + _docker_create("postgres", postgres_argv(images, memory_mib))
-        + f"mkdir -p {A2_DATA_DIR}\n\n"
     )
-    for name in A2_CONTAINERS:
+    if has_postgres(role):
+        script += _docker_create("postgres", postgres_argv(images, memory_mib))
+    if not A2_ROLE_CONTAINERS[role]:
+        return script
+    script += f"mkdir -p {A2_DATA_DIR}\n\n"
+    if role == "a2-validator":
+        script += f"mkdir -p {A2_PAYLOAD_DIR}\n\n"
+    for name in A2_ROLE_CONTAINERS[role]:
         image = images[name]
         argv = [
             "--env-file",
@@ -2995,61 +3158,106 @@ def render_a2_start_sh(images: dict[str, ImageInfo], memory_mib: int) -> str:
     return script
 
 
-def render_a2_env(
+def render_a2_role_env(
     host: HostInfo,
     hosts: dict[str, HostInfo],
-    pg: PgEndpoint,
     bucket: PayloadBucket,
     dotenv: dict[str, str],
-) -> str:
-    """The environment of the a2 containers of `host`, each of which reads its own variables:
-    the keys of the demo node of the same index, the L1 on ctl, the node's database and its
-    prefix of the payload bucket. Every API instance but node0's finds the others through
-    node0's."""
-    index = _node_names(hosts).index(host["name"])
+) -> dict[str, str]:
+    """The environment of the a2 container of `host` in `--a2 validator` or `distributed`: a
+    validator-node or consensus node gets the keys of the demo node of the same index and the L1
+    on ctl; a store service the deployment's database and prefix of the payload bucket. Every API
+    but node0's finds the others through node0's."""
+    node = _node_of(host["name"])
     l1 = f"http://{hosts['ctl']['private_ip']}:{dotenv['ESPRESSO_L1_PORT']}"
     genesis = f"{BENCH_DIR}/genesis.toml"
-    api_url = _node_url(host)
-    consensus_api = f"127.0.0.1:{A2_CONSENSUS_API_PORT}"
-    database = (
-        f"postgres://{pg['user']}:{pg['password']}@{pg['host']}:{pg['port']}/"
-        f"{pg['database']}"
-    )
-    env = {
-        **{
-            f"ESPRESSO_NODE_PRIVATE_{kind}_KEY": dotenv[
-                f"ESPRESSO_DEMO_NODE_{kind}_PRIVATE_KEY_{index}"
-            ]
-            for kind in ("STAKING", "STATE", "X25519")
-        },
-        "ESPRESSO_CONSENSUS_GENESIS_FILE": genesis,
-        "ESPRESSO_CONSENSUS_L1_PROVIDER": l1,
-        "ESPRESSO_CONSENSUS_STORE_PATH": f"{A2_DATA_DIR}/consensus",
-        "ESPRESSO_CONSENSUS_BIND_ADDRESS": f"{host['private_ip']}:{CLIQUENET_PORT}",
-        "ESPRESSO_CONSENSUS_API_ADDRESS": consensus_api,
-        "ESPRESSO_CONSENSUS_PUBLIC_API_URL": api_url,
-        "ESPRESSO_CONSENSUS_METRICS_ADDRESS": f"0.0.0.0:{A2_METRICS_PORT}",
-        "ESPRESSO_STORE_SERVICE_ADDRESS": f"127.0.0.1:{A2_STORE_PORT}",
-        "ESPRESSO_STORE_SERVICE_DATABASE": database,
-        "ESPRESSO_STORE_SERVICE_CONSENSUS_API": consensus_api,
-        "ESPRESSO_STORE_SERVICE_PAYLOAD_STORE": f"s3://{bucket['name']}/{host['name']}",
-        "ESPRESSO_STORE_SERVICE_PAYLOAD_DIR": f"{A2_DATA_DIR}/staging",
-        "ESPRESSO_STORE_SERVICE_PAYLOAD_URL": bucket_url(bucket),
-        "ESPRESSO_STORE_SERVICE_OPS_ADDRESS": f"0.0.0.0:{A2_STORE_METRICS_PORT}",
-        "ESPRESSO_API_SERVICE_PORT": str(NODE_API_PORT),
-        "ESPRESSO_API_SERVICE_STORE": f"http://127.0.0.1:{A2_STORE_PORT}",
-        "ESPRESSO_API_SERVICE_CONSENSUS_API": f"http://{consensus_api}",
-        "ESPRESSO_API_SERVICE_GENESIS_FILE": genesis,
-        "ESPRESSO_API_SERVICE_L1_PROVIDER": l1,
-        "ESPRESSO_API_SERVICE_PUBLIC_URL": api_url,
-        # The object store reads its options by these lowercase names; credentials come from
-        # the instance profile.
-        "aws_region": bucket["region"],
-        "RUST_LOG": "info",
+    role = host["role"]
+    if role == "a2-validator":
+        env = {
+            **_a2_keys(hosts, node, dotenv),
+            "ESPRESSO_VALIDATOR_NODE_GENESIS_FILE": genesis,
+            "ESPRESSO_VALIDATOR_NODE_L1_PROVIDER": l1,
+            "ESPRESSO_VALIDATOR_NODE_CONSENSUS_STORE_PATH": f"{A2_DATA_DIR}/consensus",
+            "ESPRESSO_VALIDATOR_NODE_BIND_ADDRESS": f"{host['private_ip']}:{CLIQUENET_PORT}",
+            "ESPRESSO_VALIDATOR_NODE_PUBLIC_API_URL": _node_url(host),
+            "ESPRESSO_VALIDATOR_NODE_METRICS_ADDRESS": f"0.0.0.0:{A2_METRICS_PORT}",
+            "ESPRESSO_VALIDATOR_NODE_DATABASE": A2_SQLITE_URL,
+            # Written to the root volume, durable once written: nothing to stage.
+            "ESPRESSO_VALIDATOR_NODE_PAYLOAD_STORE": f"file://{A2_PAYLOAD_DIR}",
+            "ESPRESSO_VALIDATOR_NODE_UPLOAD_BEFORE_ACK": "true",
+            "ESPRESSO_VALIDATOR_NODE_RETENTION": A2_RETENTION,
+            "ESPRESSO_VALIDATOR_NODE_API_PORT": str(NODE_API_PORT),
+        }
+        if node != "node0":
+            env["ESPRESSO_VALIDATOR_NODE_BOOTSTRAP"] = _node_url(hosts["node0"])
+    elif role == "a2-consensus":
+        api = _node_url(hosts[f"{node}-api"])
+        env = {
+            **_a2_keys(hosts, node, dotenv),
+            "ESPRESSO_CONSENSUS_GENESIS_FILE": genesis,
+            "ESPRESSO_CONSENSUS_L1_PROVIDER": l1,
+            "ESPRESSO_CONSENSUS_STORE_PATH": f"{A2_DATA_DIR}/consensus",
+            "ESPRESSO_CONSENSUS_BIND_ADDRESS": f"{host['private_ip']}:{CLIQUENET_PORT}",
+            # On the private address: the store and API hosts of the node read it.
+            "ESPRESSO_CONSENSUS_API_ADDRESS": _a2_consensus_api(hosts, node),
+            "ESPRESSO_CONSENSUS_PUBLIC_API_URL": api,
+            "ESPRESSO_CONSENSUS_METRICS_ADDRESS": f"0.0.0.0:{A2_METRICS_PORT}",
+        }
+    elif role == "a2-store":
+        pg = {**pg_endpoint(), "host": hosts[f"{node}-db"]["private_ip"]}
+        env = {
+            "ESPRESSO_STORE_SERVICE_ADDRESS": f"0.0.0.0:{A2_STORE_PORT}",
+            "ESPRESSO_STORE_SERVICE_DATABASE": (
+                f"postgres://{pg['user']}:{pg['password']}@{pg['host']}:{pg['port']}/"
+                f"{pg['database']}"
+            ),
+            "ESPRESSO_STORE_SERVICE_CONSENSUS_API": _a2_consensus_api(hosts, node),
+            # Shared by the node's store services, as they share its database.
+            "ESPRESSO_STORE_SERVICE_PAYLOAD_STORE": f"s3://{bucket['name']}/{node}",
+            "ESPRESSO_STORE_SERVICE_PAYLOAD_DIR": f"{A2_DATA_DIR}/staging",
+            "ESPRESSO_STORE_SERVICE_PAYLOAD_URL": bucket_url(bucket),
+            "ESPRESSO_STORE_SERVICE_OPS_ADDRESS": f"0.0.0.0:{A2_STORE_METRICS_PORT}",
+            "ESPRESSO_STORE_SERVICE_RETENTION": A2_RETENTION,
+            # The object store reads its options by these lowercase names; credentials come
+            # from the instance profile.
+            "aws_region": bucket["region"],
+        }
+    elif role == "a2-api":
+        stores = [
+            f"http://{hosts[name]['private_ip']}:{A2_STORE_PORT}"
+            for name in _server_names(hosts)
+            if _node_of(name) == node and hosts[name]["role"] == "a2-store"
+        ]
+        env = {
+            "ESPRESSO_API_SERVICE_PORT": str(NODE_API_PORT),
+            "ESPRESSO_API_SERVICE_STORE": ",".join(stores),
+            "ESPRESSO_API_SERVICE_CONSENSUS_API": f"http://{_a2_consensus_api(hosts, node)}",
+            "ESPRESSO_API_SERVICE_GENESIS_FILE": genesis,
+            "ESPRESSO_API_SERVICE_PUBLIC_URL": _node_url(host),
+        }
+        if node != "node0":
+            env["ESPRESSO_API_SERVICE_BOOTSTRAP"] = _node_url(hosts["node0-api"])
+    else:
+        raise ValueError(f"no a2 environment for role {role}")
+    return {**env, "RUST_LOG": "info"}
+
+
+def _a2_keys(
+    hosts: dict[str, HostInfo], node: str, dotenv: dict[str, str]
+) -> dict[str, str]:
+    """The keys of the demo node of the same index as `node`."""
+    index = _node_names(hosts).index(node)
+    return {
+        f"ESPRESSO_NODE_PRIVATE_{kind}_KEY": dotenv[
+            f"ESPRESSO_DEMO_NODE_{kind}_PRIVATE_KEY_{index}"
+        ]
+        for kind in ("STAKING", "STATE", "X25519")
     }
-    if index > 0:
-        env["ESPRESSO_API_SERVICE_BOOTSTRAP"] = _node_url(hosts["node0"])
-    return "".join(f"{key}={value}\n" for key, value in env.items())
+
+
+def _a2_consensus_api(hosts: dict[str, HostInfo], node: str) -> str:
+    """Where the consensus node of `--a2 distributed` node `node` serves its API."""
+    return f"{hosts[node]['private_ip']}:{A2_CONSENSUS_API_PORT}"
 
 
 def bucket_url(bucket: PayloadBucket) -> str:
@@ -3321,8 +3529,21 @@ def add_run_flags(parser: argparse.ArgumentParser, tag_required: bool = True) ->
     parser.add_argument("--nodes", type=int, default=defaults.nodes)
     parser.add_argument(
         "--a2",
-        action="store_true",
-        help=f"run the a2 architecture from the --tag images, at most {A2_MAX_NODES} nodes",
+        choices=get_args(A2Mode),
+        help=f"run the a2 architecture from the --tag images, at most {A2_MAX_NODES} nodes: "
+        "validator, one validator-node host per node; distributed, per node a consensus, an API, "
+        f"a Postgres and --store-hosts store hosts. ctl defaults to {A2_CTL_TYPE}",
+    )
+    parser.add_argument(
+        "--store-type",
+        default=defaults.store_type,
+        help="instance type of the store hosts of --a2 distributed",
+    )
+    parser.add_argument(
+        "--store-hosts",
+        type=positive_int,
+        default=defaults.store_hosts,
+        help="store hosts per node of --a2 distributed",
     )
     parser.add_argument("--query-nodes", type=int, default=defaults.query_nodes)
     parser.add_argument("--node-type", default=defaults.node_type)
@@ -3773,6 +3994,8 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
     # The prover needs a larger ctl than the chaos shape's.
     if args.prover and "--ctl-type" not in given_flags(args.argv):
         ctl_type = PROVER_CTL_TYPE
+    elif args.a2 and "--ctl-type" not in given_flags(args.argv):
+        ctl_type = A2_CTL_TYPE
     else:
         ctl_type = chaos_default(args, "--ctl-type", CHAOS_CTL_TYPE)
     epoch_height = args.epoch_height
@@ -3783,6 +4006,8 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         allocator=args.allocator,
         nodes=nodes,
         a2=args.a2,
+        store_type=args.store_type,
+        store_hosts=args.store_hosts,
         # Every a2 node serves the API.
         query_nodes=nodes if args.a2 else chaos_default(args, "--query-nodes", nodes),
         node_type=chaos_default(args, "--node-type", CHAOS_NODE_TYPE),
@@ -3863,7 +4088,7 @@ def load_from_args(
         warmup_s=prune_warmup_s(args.warmup_s, args.prune),
         keep_going=args.keep_going,
         heartbeat_tx_s=args.heartbeat_tx_s,
-        clients=clients_of(args, args.a2),
+        clients=clients_of(args, args.a2 is not None),
     )
 
 
@@ -4125,9 +4350,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "agent-host", help="every host: sample /proc and cgroups"
     )
     agent_host_p.add_argument("out", type=Path)
-    agent_host_p.add_argument(
-        "--role", required=True, choices=("ctl", "query", "validator", "a2")
-    )
+    agent_host_p.add_argument("--role", required=True, choices=get_args(HostRole))
     agent_host_p.add_argument(
         "--pg", type=Path, help="pg.json; sample Postgres when given"
     )
@@ -4649,11 +4872,13 @@ def measure_run(run: Run) -> None:
             run.cfg.query_engine,
             _postgres_names(remote.hosts),
             staking(run.cfg),
-            a2=run.cfg.a2,
+            a2=run.cfg.a2 is not None,
         )
         enter_phase(fleet, run.manifest_path, "nodes", "synchronized docker start")
+        start_role(remote, "a2-store")
         at = fleet_time(remote) + DOCKER_START_LEAD_S
         spread = start_nodes(remote, node_hosts(remote.hosts), at)
+        start_role(remote, "a2-api")
         update_manifest(run.manifest_path, "measuring", start_spread_s=spread)
         log.info("measuring: nodes started within %.2f s of each other", spread)
         if run.cfg.prover:
@@ -5290,7 +5515,7 @@ def fleet_run_config(args: argparse.Namespace, saved: FleetManifest) -> RunConfi
     load = dataclasses.replace(
         cli.load,
         submit_nodes=submit_nodes(args, base.nodes),
-        clients=clients_of(args, base.a2),
+        clients=clients_of(args, base.a2 is not None),
     )
     cfg = dataclasses.replace(
         base,
@@ -5704,7 +5929,7 @@ def reset_script(role: str, pg_store: str = "") -> str:
     )
     if has_postgres(role):
         script += pg_store + "find /data/pg -mindepth 1 -delete\n"
-    if role == "a2":
+    if role in A2_ROLE_CONTAINERS:
         script += f"mkdir -p {A2_DATA_DIR}\nfind {A2_DATA_DIR} -mindepth 1 -delete\n"
     return script
 
@@ -5804,15 +6029,24 @@ def log_preflight(cfg: RunConfig, pre: Preflight, hosts: list[HostSpec]) -> None
     images = ", ".join(f"{n}@{i['digest'][:15]}" for n, i in pre["images"].items())
     log.info("images %s: %s", image_label(cfg), images)
     types = {h["role"]: h["instance_type"] for h in hosts}
-    log.info(
-        "hosts: ctl %s; %d x %s (%d query, %d validator-only, %s)",
-        types["ctl"],
-        len(hosts) - 1,
-        types["a2" if cfg.a2 else "query"],
-        cfg.query_nodes,
-        cfg.nodes - cfg.query_nodes,
-        cfg.query_engine,
-    )
+    if cfg.a2:
+        counts = Counter((h["role"], h["instance_type"]) for h in hosts[1:])
+        log.info(
+            "hosts: ctl %s; a2 %s: %s",
+            types["ctl"],
+            cfg.a2,
+            ", ".join(f"{n} x {kind} {role}" for (role, kind), n in counts.items()),
+        )
+    else:
+        log.info(
+            "hosts: ctl %s; %d x %s (%d query, %d validator-only, %s)",
+            types["ctl"],
+            len(hosts) - 1,
+            types["query"],
+            cfg.query_nodes,
+            cfg.nodes - cfg.query_nodes,
+            cfg.query_engine,
+        )
     if "rds" in cfg.db_modes:
         log.info(
             "query db rds: %s postgres %s gp3 %d GB %d IOPS %d MB/s",
@@ -5943,7 +6177,9 @@ def latency_shaping(cfg: RunConfig, node_count: int) -> latency.Shaping:
 
 
 def latency_meta(cfg: RunConfig, hosts: list[HostSpec]) -> nb.LatencyMeta:
-    shaping = latency_shaping(cfg, sum(host["role"] != "ctl" for host in hosts))
+    shaping = latency_shaping(
+        cfg, sum(NODE_NAME.fullmatch(host["name"]) is not None for host in hosts)
+    )
     meta = cast(nb.LatencyMeta, shaping.meta())
     log.info(
         "latency %s: %s; intra %g ms %s; tcp %s; mtu %d; netem %s",
@@ -6327,12 +6563,15 @@ def render_a2_host_files(
             if staking(cfg):
                 (host_dir / "stake.env").write_text(render_a2_stake_env(hosts, env))
         else:
-            start = render_a2_start_sh(manifest["images"], memory_mib)
-            pg = pg_endpoint()
-            (host_dir / "a2.env").write_text(
-                render_a2_env(hosts[spec["name"]], hosts, pg, bucket, env)
-            )
-            write_private_json(host_dir / "pg.json", pg)
+            role = spec["role"]
+            start = render_a2_start_sh(role, manifest["images"], memory_mib)
+            if A2_ROLE_CONTAINERS[role]:
+                values = render_a2_role_env(hosts[spec["name"]], hosts, bucket, env)
+                (host_dir / "a2.env").write_text(
+                    "".join(f"{key}={value}\n" for key, value in values.items())
+                )
+            if has_postgres(role):
+                write_private_json(host_dir / "pg.json", pg_endpoint())
         (host_dir / "start.sh").write_text(start)
     write_topology(run_dir, cfg, a2_topology(hosts))
 
@@ -6351,22 +6590,30 @@ def write_topology(run_dir: Path, cfg: RunConfig, topo: nb.Topology) -> None:
 
 
 def a2_topology(hosts: dict[str, HostInfo]) -> nb.Topology:
-    """Every a2 node votes and serves the API; its consensus node serves the metrics, and its
-    storage instance those of the store."""
+    """Every a2 node votes and serves the API, from its own host or, with `distributed`, its
+    API host. Its consensus serves the metrics, and its store services those of the store: a
+    validator-node serves both, the store hosts of a `distributed` node their own."""
     names = _node_names(hosts)
+
+    def metrics(name: str, port: int) -> str:
+        return f"http://{hosts[name]['private_ip']}:{port}/metrics"
+
+    api = {name: f"{name}-api" if f"{name}-api" in hosts else name for name in names}
+    if hosts[names[0]]["role"] == "a2-validator":
+        store_metrics = {name: metrics(name, A2_METRICS_PORT) for name in names}
+    else:
+        store_metrics = {
+            name: metrics(name, A2_STORE_METRICS_PORT)
+            for name in _server_names(hosts)
+            if hosts[name]["role"] == "a2-store"
+        }
     return {
-        "nodes": {name: _node_url(hosts[name]) for name in names},
+        "nodes": {name: _node_url(hosts[api[name]]) for name in names},
         "roles": {name: "validator, query, a2" for name in names},
         "query_node": "node0",
         "api": "a2",
-        "metrics": {
-            name: f"http://{hosts[name]['private_ip']}:{A2_METRICS_PORT}/metrics"
-            for name in names
-        },
-        "store_metrics": {
-            name: f"http://{hosts[name]['private_ip']}:{A2_STORE_METRICS_PORT}/metrics"
-            for name in names
-        },
+        "metrics": {name: metrics(name, A2_METRICS_PORT) for name in names},
+        "store_metrics": store_metrics,
     }
 
 
@@ -6410,9 +6657,9 @@ def wait_ssh(remote: Remote, host: str, interrupts: Interrupts) -> None:
 
 
 def install_xanmod(fleet: FleetState, remote: Remote) -> None:
-    """XanMod carries BBR v3 as `tcp_bbr`. Node hosts only; the ctl host keeps its kernel."""
-    names = _node_names(remote.hosts)
-    log.info("kernel: XanMod on %d node hosts", len(names))
+    """XanMod carries BBR v3 as `tcp_bbr`. Every host but ctl, which keeps its kernel."""
+    names = _server_names(remote.hosts)
+    log.info("kernel: XanMod on %d hosts", len(names))
     script = XANMOD_SCRIPT.format(key=(SCRIPT_DIR / "aws" / XANMOD_KEY).read_text())
 
     def install(host: str) -> None:
@@ -6856,26 +7103,33 @@ def fleet_time(remote: Remote) -> float:
 
 
 def node_containers(role: str) -> tuple[str, ...]:
-    """The containers that make up a node of `role`, in start order, the consensus node's
-    first among those it is timed by."""
-    return A2_CONTAINERS if role == "a2" else ("espresso-node",)
+    """The containers a host of `role` runs, in start order."""
+    return A2_ROLE_CONTAINERS.get(role, ("espresso-node",))
 
 
 def start_command(role: str) -> str:
-    """Starts the containers of a node of `role`. An a2 API instance exits when it cannot
-    connect to its storage instance, which listens only once its database is set up."""
-    if role != "a2":
-        return "sudo docker start espresso-node"
-    listening = f"(exec 3<>/dev/tcp/127.0.0.1/{A2_STORE_PORT}) 2>/dev/null"
-    return (
-        "sudo docker start store-service consensus-node && "
-        f"timeout {A2_STORE_READY_S} bash -c 'until {listening}; do sleep 0.2; done' && "
-        "sudo docker start api-service"
+    """Starts the containers of a host of `role`. An a2 API service exits when it cannot
+    connect to a store service, which listens only once its database is set up, so a store
+    host's start returns once it listens."""
+    listening = (
+        f"timeout {A2_STORE_READY_S} bash -c "
+        f"'until (exec 3<>/dev/tcp/127.0.0.1/{A2_STORE_PORT}) 2>/dev/null; do sleep 0.2; done'"
     )
+    if role == "a2-store":
+        return f"sudo docker start store-service && {listening}"
+    return f"sudo docker start {' '.join(node_containers(role))}"
 
 
 def consensus_container(role: str) -> str:
-    return "consensus-node" if role == "a2" else "espresso-node"
+    """The container `start_nodes` times a host of `role` by."""
+    return node_containers(role)[0]
+
+
+def start_role(remote: Remote, role: HostRole) -> None:
+    """`start_command` on every host of `role`: the a2 hosts that start before the nodes, which
+    `start_nodes` times, or after them."""
+    names = [name for name, host in remote.hosts.items() if host["role"] == role]
+    remote.parallel(lambda name: remote.ssh(name, start_command(role)), names)
 
 
 def start_nodes(remote: Remote, hosts: list[HostInfo], at: float) -> float:
@@ -7062,15 +7316,21 @@ NODE_STATUS_COMMAND = (
 )
 
 
-def node_status_command(role: str) -> str:
-    if role != "a2":
+def checked_containers(role: str) -> tuple[str, ...]:
+    """The containers `check_nodes` checks on a host of `role`: those it starts, or the Postgres
+    of an a2 database host, which starts with the support services."""
+    return ("postgres",) if role == "a2-db" else node_containers(role)
+
+
+def status_command(containers: tuple[str, ...]) -> str:
+    if containers == ("espresso-node",):
         return NODE_STATUS_COMMAND
-    containers = " ".join(node_containers(role))
-    return f"sudo docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {containers}"
+    names = " ".join(containers)
+    return f"sudo docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {names}"
 
 
 def node_status(result: subprocess.CompletedProcess[str]) -> tuple[str, int] | None:
-    """`(status, exit code)` of a node's containers from `node_status_command`: of the first
+    """`(status, exit code)` of a host's containers from `status_command`: of the first
     that is not running, else of the first; None when ssh failed, which the next check
     retries."""
     if result.returncode == SSH_FAILED_RC:
@@ -7334,23 +7594,21 @@ class ChaosRunner:
 
 
 def check_nodes(remote: Remote, expected_down: frozenset[str] = frozenset()) -> None:
-    """Raises when a node's container is not running, with the log tail of the first such
-    node. A node in `expected_down` is down on purpose and is not inspected."""
-    names = [
-        info["name"]
-        for info in node_hosts(remote.hosts)
-        if info["name"] not in expected_down
-    ]
+    """Raises when a container of a host but ctl is not running, with the log tail of the first
+    such host. A node in `expected_down` is down on purpose and is not inspected. An a2 database
+    host has its Postgres checked."""
+    names = [name for name in _server_names(remote.hosts) if name not in expected_down]
+    checked = {name: checked_containers(remote.hosts[name]["role"]) for name in names}
 
     def status(name: str) -> tuple[str, int] | None:
-        command = node_status_command(remote.hosts[name]["role"])
+        command = status_command(checked[name])
         return node_status(remote.ssh(name, command, check=False))
 
     dead = dead_nodes(remote.parallel(status, names))
     if not dead:
         return
     first, *others = dead
-    containers = node_containers(remote.hosts[first]["role"])
+    containers = checked[first]
     command = "; ".join(
         f"echo '== {c}'; sudo docker logs --tail 20 {c} 2>&1" for c in containers
     )
@@ -7359,7 +7617,7 @@ def check_nodes(remote: Remote, expected_down: frozenset[str] = frozenset()) -> 
     logs = remote.ssh(first, command, check=False)
     tail = logs.stdout if logs.returncode == 0 else logs.stderr
     also = "".join(f" (also {name} exit {dead[name]})" for name in others)
-    what = "a2" if len(containers) > 1 else containers[0]
+    what = ", ".join(containers)
     raise RemoteError(f"{first} {what} exited {dead[first]}{also}: {tail.strip()}")
 
 
@@ -7432,7 +7690,11 @@ FREEZE_CONTAINERS = {
     "ctl": ("anvil", "orchestrator", "state-relay-server", "state-prover"),
     "query": ("espresso-node",),
     "validator": ("espresso-node",),
-    "a2": ("api-service", "consensus-node", "store-service"),
+    "a2-validator": ("validator-node",),
+    "a2-consensus": ("consensus-node",),
+    "a2-store": ("store-service",),
+    "a2-api": ("api-service",),
+    "a2-db": (),
 }
 
 
@@ -7457,6 +7719,8 @@ def freeze(remote: Remote, lc_address: str | None = None) -> None:
 
     def stop(host: str) -> None:
         role = remote.hosts[host]["role"]
+        if not FREEZE_CONTAINERS[role] and role != "ctl":
+            return
         command = freeze_command(FREEZE_CONTAINERS[role])
         if role == "ctl":
             # Before the containers: a running prover.sh would start the prover again, and
@@ -8176,6 +8440,10 @@ def config_from_manifest(saved: dict[str, Any]) -> RunConfig:
     if "node_env" in saved:
         fields["node_env"] = tuple(saved["node_env"])
     fields.pop("staking", None)  # derived from epoch_height
+    # Dirs from before `--a2` took a layout ran a layout that no longer runs; they are only
+    # rendered, which reads no layout.
+    if isinstance(fields.get("a2"), bool):
+        fields["a2"] = None
     fields.setdefault("region", LEGACY_REGION)
     fields.setdefault("consensus_storage", LEGACY_CONSENSUS_STORAGE)
     fields["search"] = search_config(saved.get("search"))
@@ -8777,7 +9045,7 @@ def reproduce_section(manifest: Manifest) -> str:
     lines += [
         f"# {name} {image['revision'] or '-'} {image['digest']}"
         for name, image in manifest["images"].items()
-        if name in A2_BINARIES
+        if any(name in binaries for binaries in A2_MODE_BINARIES.values())
     ]
     return "\n".join(["", "", "### Reproduce", "", "```", *lines, "```", ""])
 
@@ -9247,10 +9515,11 @@ def query_db_meta(manifest: Manifest, evidence: Evidence) -> nb.QueryDbMeta:
     load; no backend counts as off."""
     mode = manifest["query_db"]
     tls = "ssl_backends" in evidence and pg_tls(evidence["ssl_backends"]) is True
+    postgres = manifest["query_engine"] != "sqlite" and _db_host(manifest) is not None
     tuning = (
-        {}
-        if manifest["query_engine"] == "sqlite"
-        else {key: conf for key, (conf, _) in run_pg_tuning(manifest).items()}
+        {key: conf for key, (conf, _) in run_pg_tuning(manifest).items()}
+        if postgres
+        else {}
     )
     engine, store = db_store(manifest)
     meta: nb.QueryDbMeta = {
@@ -9269,14 +9538,20 @@ def postgres_tag(manifest: Manifest) -> str:
     return manifest["images"]["postgres"]["ref"].rpartition(":")[2]
 
 
-def node0_root_store(manifest: Manifest) -> dict[str, Any]:
-    node0 = next(h for h in manifest["hosts"] if h["name"] == "node0")
+def root_store(manifest: Manifest, name: str) -> dict[str, Any]:
+    host = next(h for h in manifest["hosts"] if h["name"] == name)
     return {
         "type": "root",
-        "gb": node0["root_gb"],
-        "iops": node0["root_iops"],
-        "mbps": node0["root_mbps"],
+        "gb": host["root_gb"],
+        "iops": host["root_iops"],
+        "mbps": host["root_mbps"],
     }
+
+
+def _db_host(manifest: Manifest) -> str | None:
+    """The host of node0's database: node0, or with `--a2 distributed` its database host; None
+    with `--a2 validator`, whose nodes keep their stores in SQLite."""
+    return next((h["name"] for h in manifest["hosts"] if has_postgres(h["role"])), None)
 
 
 def volume_store(manifest: Manifest) -> dict[str, Any]:
@@ -9290,17 +9565,18 @@ def volume_store(manifest: Manifest) -> dict[str, Any]:
 def db_store(manifest: Manifest) -> tuple[str, dict[str, Any]]:
     """The engine and backing store of node0's query database."""
     mode = manifest["query_db"]
-    if manifest["query_engine"] == "sqlite":
+    db_host = _db_host(manifest)
+    if manifest["query_engine"] == "sqlite" or db_host is None:
         match mode:
             case "tmpfs":
                 return "sqlite", {"type": "tmpfs", "gb": SQLITE_TMPFS_GB}
             case "volume":
                 return "sqlite", volume_store(manifest)
             case _:
-                return "sqlite", node0_root_store(manifest)
+                return "sqlite", root_store(manifest, "node0")
     match mode:
         case "colocated":
-            return f"postgres {postgres_tag(manifest)}", node0_root_store(manifest)
+            return f"postgres {postgres_tag(manifest)}", root_store(manifest, db_host)
         case "volume":
             return f"postgres {postgres_tag(manifest)}", volume_store(manifest)
         case "rds":
@@ -9428,7 +9704,7 @@ def node_logs(
     """`node_log_lines` of each of `names` whose log was collected."""
     lines: list[str] = []
     for name in names:
-        for container in ("espresso-node", *A2_BINARIES):
+        for container in ("espresso-node", "validator-node", *A2_BINARIES):
             path = run_dir / "hosts" / name / f"{container}.log.gz"
             if not path.exists():
                 continue
@@ -10393,7 +10669,7 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
             lambda: True,
             system.clock,
             system.http_pool,
-            nb.SCAN_PROCESSES,
+            scan_processes(topo),
             search,
         )
         reporter.set_phase("done", "load finished")
@@ -10415,6 +10691,14 @@ def cmd_agent_drive(args: argparse.Namespace, system: System) -> int:
         stop.set()
         for sampler in samplers:
             sampler.join()
+
+
+def scan_processes(topo: nb.Topology) -> int:
+    """The scan processes on ctl: for an a2 fleet one per 2 vCPUs, as on the c8g.2xlarge
+    SCAN_PROCESSES was set for, so a larger ctl scans more; SCAN_PROCESSES otherwise."""
+    if nb.topology_api(topo) is not nb.A2:
+        return nb.SCAN_PROCESSES
+    return max(nb.SCAN_PROCESSES, (os.cpu_count() or 0) // 2)
 
 
 def diskstats(text: str) -> dict[str, dict[str, int]]:
