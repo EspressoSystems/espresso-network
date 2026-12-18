@@ -20,7 +20,7 @@ use hotshot_types::{
     simple_certificate::LightClientStateUpdateCertificateV2,
 };
 use jf_merkle_tree_compat::{ForgetableMerkleTreeScheme, MerkleTreeScheme};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use versions::NEW_PROTOCOL_VERSION;
 
 use crate::{
@@ -269,8 +269,21 @@ impl<P: SequencerPersistence> StateCatchup for RequestResponseProtocol<P> {
         coordinator: EpochMembershipCoordinator<SeqTypes>,
         height: u64,
     ) -> anyhow::Result<Leaf2> {
-        // Like the other `fetch_*` methods, wait for each answer without a limit.
-        self.fetch_leaf_waiting(coordinator, height, None).await
+        // The first chain and its cert2 wait without a limit, but each part waits at most three
+        // batch intervals (see `fetch_leaf_waiting`), so an attempt can fail. Like the trait's
+        // default, retry until a leaf verifies; each attempt starts again from a new first chain.
+        loop {
+            match self
+                .fetch_leaf_waiting(coordinator.clone(), height, None)
+                .await
+            {
+                Ok(leaf) => return Ok(leaf),
+                Err(err) => {
+                    tracing::warn!(height, "fetching the leaf failed, will retry: {err:#}");
+                    sleep(self.config.request_batch_interval).await;
+                },
+            }
+        }
     }
 
     async fn fetch_chain_config(
