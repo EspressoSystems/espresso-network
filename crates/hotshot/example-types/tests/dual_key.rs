@@ -497,6 +497,113 @@ fn quorum_signatures_assemble_into_a_bls_certificate_in_a_bls_epoch() {
     assert_eq!(signers, keys(&forms(&quorum, SchemeId::Bls)));
 }
 
+/// An SLH-DSA key that two BLS keys registered names neither of them, also
+/// where it has stake: the reverse lookup has no single answer. The forward
+/// lookups of both BLS keys still give the key.
+#[test]
+fn slh_dsa_key_registered_for_two_bls_keys_has_no_registered_bls_key() {
+    let (quorum, da) = members();
+    let membership = registered_membership(&quorum, &da, SWITCH_EPOCH);
+    let shared = slh_dsa_key(&quorum[0]);
+    let first_bls = form_key(&quorum[0], SchemeId::Bls);
+    let second_bls = form_key(&quorum[1], SchemeId::Bls);
+
+    membership.register_slh_dsa_key(second_bls, shared);
+
+    let bls_epoch = snapshot(&membership, FIRST_EPOCH);
+    assert_eq!(bls_epoch.registered_slh_dsa_key(&first_bls), Some(shared));
+    assert_eq!(bls_epoch.registered_slh_dsa_key(&second_bls), Some(shared));
+    let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
+    assert!(slh_dsa_epoch.has_stake(&shared), "the shared key has stake");
+    assert_eq!(slh_dsa_epoch.registered_bls_key(&shared), None);
+}
+
+/// Registering the pair a BLS key already holds again is no conflict. Both
+/// lookups still give that pair.
+#[test]
+fn registering_the_same_pair_again_keeps_it() {
+    let (quorum, da) = members();
+    let membership = registered_membership(&quorum, &da, SWITCH_EPOCH);
+    let bls = form_key(&quorum[0], SchemeId::Bls);
+    let slh_dsa = slh_dsa_key(&quorum[0]);
+
+    membership.register_slh_dsa_key(bls, slh_dsa);
+
+    let bls_epoch = snapshot(&membership, FIRST_EPOCH);
+    assert_eq!(bls_epoch.registered_slh_dsa_key(&bls), Some(slh_dsa));
+    let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
+    assert_eq!(slh_dsa_epoch.registered_bls_key(&slh_dsa), Some(bls));
+}
+
+/// A new SLH-DSA key for a BLS key replaces the old one. The old key no longer
+/// names the BLS key, and the new key names it in a stake table that holds it.
+#[test]
+fn registering_a_new_slh_dsa_key_replaces_the_old_one() {
+    let (quorum, da) = members();
+    let membership = registered_membership(&quorum, &da, SWITCH_EPOCH);
+    let bls = form_key(&quorum[0], SchemeId::Bls);
+    let old = slh_dsa_key(&quorum[0]);
+    let new = slh_dsa_key(&outsider());
+
+    membership.register_slh_dsa_key(bls, new);
+    let mut committee = forms(&quorum, SchemeId::SlhDsa);
+    committee[0].stake_table_entry.stake_key = new;
+    membership.add_quorum_committee(LAST_EPOCH, committee);
+
+    let bls_epoch = snapshot(&membership, FIRST_EPOCH);
+    assert_eq!(bls_epoch.registered_slh_dsa_key(&bls), Some(new));
+    let old_key_epoch = snapshot(&membership, SWITCH_EPOCH);
+    assert!(old_key_epoch.has_stake(&old), "the old key has stake");
+    assert_eq!(old_key_epoch.registered_bls_key(&old), None);
+    let new_key_epoch = snapshot(&membership, LAST_EPOCH);
+    assert!(new_key_epoch.has_stake(&new), "the new key has stake");
+    assert_eq!(new_key_epoch.registered_bls_key(&new), Some(bls));
+}
+
+/// Once a BLS key has moved to a new SLH-DSA key, another BLS key may register
+/// the old one. The old key then names that other BLS key.
+#[test]
+fn slh_dsa_key_given_up_may_be_registered_by_another_bls_key() {
+    let (quorum, da) = members();
+    let membership = registered_membership(&quorum, &da, SWITCH_EPOCH);
+    let old = slh_dsa_key(&quorum[0]);
+    let other_bls = form_key(&quorum[1], SchemeId::Bls);
+
+    membership.register_slh_dsa_key(
+        form_key(&quorum[0], SchemeId::Bls),
+        slh_dsa_key(&outsider()),
+    );
+    membership.register_slh_dsa_key(other_bls, old);
+
+    let bls_epoch = snapshot(&membership, FIRST_EPOCH);
+    assert_eq!(bls_epoch.registered_slh_dsa_key(&other_bls), Some(old));
+    let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
+    assert_eq!(slh_dsa_epoch.registered_bls_key(&old), Some(other_bls));
+}
+
+/// When one of two BLS keys that share an SLH-DSA key moves to another key,
+/// the shared key names the BLS key that still holds it again.
+#[test]
+fn shared_slh_dsa_key_names_the_remaining_bls_key_once_the_other_moves() {
+    let (quorum, da) = members();
+    let membership = registered_membership(&quorum, &da, SWITCH_EPOCH);
+    let shared = slh_dsa_key(&quorum[0]);
+    let remaining_bls = form_key(&quorum[1], SchemeId::Bls);
+
+    membership.register_slh_dsa_key(remaining_bls, shared);
+    membership.register_slh_dsa_key(
+        form_key(&quorum[0], SchemeId::Bls),
+        slh_dsa_key(&outsider()),
+    );
+
+    let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
+    assert!(slh_dsa_epoch.has_stake(&shared), "the shared key has stake");
+    assert_eq!(
+        slh_dsa_epoch.registered_bls_key(&shared),
+        Some(remaining_bls)
+    );
+}
+
 /// Four quorum validators of [`SEED`] with [`STAKES`], and the DA members among
 /// them, at [`DA_INDICES`].
 fn members() -> (Vec<Validator>, Vec<Validator>) {
@@ -677,4 +784,10 @@ fn with_connect_info(mut validator: Validator) -> Validator {
     validator.p2p_addr = Some(NetAddr::Inet(Ipv4Addr::LOCALHOST.into(), 9000));
     assert!(validator.public_config().connect_info.is_some());
     validator
+}
+
+/// A validator of another seed than the quorum's, whose SLH-DSA key no member
+/// registered.
+fn outsider() -> Validator {
+    dual_key_validator([8; 32], 0, U256::ONE, false)
 }

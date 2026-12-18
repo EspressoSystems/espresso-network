@@ -7,6 +7,7 @@ use std::{
 };
 
 use alloy::signers::local::coins_bip39::Mnemonic;
+use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use derive_more::Display;
 use espresso_node::keyset::{KeySet, KeySetOptions};
@@ -27,6 +28,8 @@ enum Scheme {
     Schnorr,
     #[display("x25519")]
     X25519,
+    #[display("slh-dsa")]
+    SlhDsa,
 }
 
 impl Scheme {
@@ -36,6 +39,7 @@ impl Scheme {
                 Self::Bls.r#gen(keys, output)?;
                 Self::Schnorr.r#gen(keys, output)?;
                 Self::X25519.r#gen(keys, output)?;
+                Self::SlhDsa.r#gen(keys, output)?;
             },
             Self::Bls => {
                 let priv_key = &keys.staking;
@@ -64,6 +68,20 @@ impl Scheme {
                 writeln!(output, "ESPRESSO_NODE_PRIVATE_X25519_KEY={sk}")?;
                 tracing::info!(pub_key = %pk, "generated x25519 key");
             },
+            Self::SlhDsa => {
+                let key = keys
+                    .slh_dsa
+                    .as_ref()
+                    .context("the key set holds no SLH-DSA key")?;
+                let pub_key = key.public_key();
+                writeln!(output, "ESPRESSO_NODE_PUBLIC_SLH_DSA_KEY={pub_key}")?;
+                writeln!(
+                    output,
+                    "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY={}",
+                    key.to_tagged_base64()
+                )?;
+                tracing::info!(%pub_key, "generated SLH-DSA key");
+            },
         }
         Ok(())
     }
@@ -84,9 +102,9 @@ struct Options {
     /// Signature scheme to generate.
     ///
     /// Sequencer nodes require both a BLS key (called the staking key) and a Schnorr key (called
-    /// the state key). By default, this program generates these keys in pairs, to make it easy to
-    /// configure sequencer nodes, but this option can be specified to generate keys for only one of
-    /// the signature schemes.
+    /// the state key), and use an x25519 key and an SLH-DSA key. By default, this program
+    /// generates all of them, to make it easy to configure sequencer nodes, but this option can be
+    /// specified to generate keys for only one of the signature schemes.
     #[clap(long, default_value = "all")]
     scheme: Scheme,
 

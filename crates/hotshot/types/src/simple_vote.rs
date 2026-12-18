@@ -311,6 +311,13 @@ impl UpgradeProposalData2 {
         }
     }
 
+    /// Whether the upgrade crosses the signing version, below it before and at or above it after,
+    /// so that its votes and its certificate need both a BLS and an SLH-DSA signature.
+    pub fn crosses_signing_version(&self) -> bool {
+        self.old_version < versions::SLH_DSA_VERSION
+            && versions::SLH_DSA_VERSION <= self.new_version
+    }
+
     /// Inverse of [`Self::strip_epoch`].
     pub fn restore_epoch(data: UpgradeProposalData, epoch: EpochNumber) -> Self {
         Self {
@@ -451,15 +458,47 @@ impl<TYPES: NodeType, DATA: Voteable<TYPES> + 'static> SimpleVote<TYPES, DATA> {
     {
         let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
 
-        let epoch = data.epoch();
+        let epoch_signer = signer.for_epoch(data.epoch());
         let signature = (
-            signer.id(epoch).clone(),
-            signer
-                .sign(epoch, commit.as_ref())
+            epoch_signer.id().clone(),
+            epoch_signer
+                .sign(commit.as_ref())
                 .wrap()
                 .context(error!("Failed to sign vote"))?,
         );
 
+        Ok(Self {
+            signature,
+            data,
+            view_number: view,
+        })
+    }
+}
+
+impl<TYPES: NodeType> UpgradeVote2<TYPES> {
+    /// Creates `signer`'s vote for an upgrade. A vote for an upgrade that crosses the signing
+    /// version is signed with both the BLS and the SLH-DSA key and names the BLS key; any other
+    /// vote is a [`SimpleVote::create_signed_vote`].
+    ///
+    /// # Errors
+    /// If the signer cannot sign the vote: for a crossing upgrade, see [`Signer::sign_dual`].
+    pub fn create_upgrade_vote(
+        data: UpgradeProposalData2,
+        view: ViewNumber,
+        signer: &Signer<TYPES>,
+        upgrade_lock: &UpgradeLock<TYPES>,
+    ) -> Result<Self> {
+        if !data.crosses_signing_version() {
+            return Self::create_signed_vote(data, view, signer, upgrade_lock);
+        }
+        let commit = VersionedVoteData::new(data.clone(), view, upgrade_lock)?.commit();
+        let signature = (
+            signer.id(Some(data.epoch)).clone(),
+            signer
+                .sign_dual(data.epoch, commit.as_ref())
+                .wrap()
+                .context(error!("Failed to sign vote with both keys"))?,
+        );
         Ok(Self {
             signature,
             data,

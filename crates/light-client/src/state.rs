@@ -2465,6 +2465,7 @@ mod test {
             used_bls,
             used_schnorr,
             used_x25519,
+            Default::default(),
         );
 
         let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
@@ -3149,6 +3150,7 @@ mod test {
             validators.into_iter().map(|v| (v.account, v)).collect();
         StakeTableState::new(
             validators,
+            HashSet::new(),
             HashSet::new(),
             HashSet::new(),
             HashSet::new(),
