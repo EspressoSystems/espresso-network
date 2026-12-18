@@ -8,6 +8,7 @@ use ark_ed_on_bn254::EdwardsConfig;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hotshot_types::{
     consensus_signature::ConsensusSignature,
+    ed448::Ed448PubKey,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
     slh_dsa::{
@@ -93,6 +94,17 @@ impl From<[u8; 57]> for Ed448KeyBytes {
         Self(FixedBytes(bytes))
     }
 }
+
+/// The key as consensus names a validator by it, beside its SLH-DSA key.
+impl From<Ed448KeyBytes> for Ed448PubKey {
+    fn from(key: Ed448KeyBytes) -> Self {
+        Ed448PubKey::try_from(key.as_slice()).expect("57 bytes are an Ed448 public key")
+    }
+}
+
+// An Ed448 key of another length fails the build here rather than panicking in the `expect`
+// above.
+const _: () = assert!(Ed448PubKey::LEN == 57, "an Ed448 public key is 57 bytes");
 
 impl From<Ed448KeyBytes> for [u8; 57] {
     fn from(key: Ed448KeyBytes) -> Self {
