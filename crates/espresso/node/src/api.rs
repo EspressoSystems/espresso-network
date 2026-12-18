@@ -6507,14 +6507,15 @@ mod test {
         follower_client: &Client<ClientErr, SequencerApiVersion>,
         current_epoch: u64,
     ) -> anyhow::Result<()> {
+        // The follower loads an epoch's membership on first use and answers 500 until that
+        // catchup lands, so on a slow runner its first answer for an older epoch can be an error.
+        let deadline = Instant::now() + FOLLOW_TIMEOUT;
         for epoch in 1..=current_epoch {
-            for path in [
+            let mut paths = vec![
                 format!("node/stake-table/{epoch}"),
                 format!("node/validators/{epoch}"),
                 format!("node/block-reward/epoch/{epoch}"),
-            ] {
-                assert_same_response(api_client, follower_client, &path).await?;
-            }
+            ];
             let state_cert = format!("availability/state-cert-v2/{epoch}");
             if api_client
                 .get::<serde_json::Value>(&state_cert)
@@ -6522,7 +6523,16 @@ mod test {
                 .await
                 .is_ok()
             {
-                assert_same_response(api_client, follower_client, &state_cert).await?;
+                paths.push(state_cert);
+            }
+            for path in paths {
+                while let Err(err) = assert_same_response(api_client, follower_client, &path).await
+                {
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
             }
         }
         Ok(())
