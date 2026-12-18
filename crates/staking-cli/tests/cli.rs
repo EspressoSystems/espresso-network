@@ -4171,6 +4171,35 @@ fn test_cli_espresso_key_index_requires_mnemonic(#[case] from_env: bool) {
         .stderr(str::contains("--espresso-mnemonic <ESPRESSO_MNEMONIC>"));
 }
 
+/// `SLH_DSA_PRIVATE_KEY` in the environment conflicts with `--espresso-mnemonic` as the flag does,
+/// so a stale key there cannot replace the mnemonic's. The error does not echo the key.
+#[rstest::rstest]
+#[case::register_validator(&["register-validator", "--commission", "12.34"])]
+#[case::update_consensus_keys(&["update-consensus-keys"])]
+#[case::update_slh_dsa_key(&["update-slh-dsa-key"])]
+#[test_log::test]
+fn test_cli_espresso_mnemonic_conflicts_with_slh_dsa_key_env(
+    #[case] command: &[&str],
+) -> Result<()> {
+    let key = new_slh_dsa_key_str()?;
+    let (_, secret) = key.split_once('~').context("a tagged base64 key")?;
+
+    base_cmd()
+        .env("SLH_DSA_PRIVATE_KEY", &key)
+        .args(command)
+        .args(["--espresso-mnemonic", DEV_MNEMONIC])
+        .assert()
+        .failure()
+        .stderr(
+            str::contains("cannot be used with")
+                .and(str::contains("--espresso-mnemonic"))
+                .and(str::contains("--slh-dsa-private-key"))
+                .and(str::contains(secret).not()),
+        );
+
+    Ok(())
+}
+
 /// A mistyped phrase must not be echoed: stderr reaches shell history, CI logs and journals.
 #[test_log::test(tokio::test)]
 async fn test_cli_invalid_espresso_mnemonic_is_not_echoed() -> Result<()> {
