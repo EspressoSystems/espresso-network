@@ -1176,12 +1176,11 @@ async fn test_delegate_v4_below_minimum_fails(#[case] mode: DelegateMode) -> Res
 
 const ESPRESSO_KEY_INDEX: u64 = 7;
 
-/// `register-validator` on V4 takes the Schnorr and x25519 keys from `--espresso-mnemonic`, and the
-/// SLH-DSA key from `--slh-dsa-private-key`.
+/// `register-validator` on V4 takes the Schnorr, x25519 and SLH-DSA keys from
+/// `--espresso-mnemonic`.
 #[test_log::test(tokio::test)]
 async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
     let system = TestSystem::deploy_version(StakeTableContractVersion::V4).await?;
-    let (key, key_arg) = slh_dsa_key();
 
     system
         .cmd(Signer::Mnemonic)
@@ -1189,14 +1188,15 @@ async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
         .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
         .args(["--commission", "12.34", "--no-metadata-uri"])
         .args(["--p2p-addr", P2P_ADDR, "--skip-reachability-check"])
-        .arg("--slh-dsa-private-key")
-        .arg(&key_arg)
         .assert()
         .success()
         .stdout(str::contains("ValidatorRegisteredV4"));
 
     let keys = KeySet::from_mnemonic(DEV_MNEMONIC.parse()?, Some(ESPRESSO_KEY_INDEX))?;
     let x25519_key: x25519::PublicKey = keys.x25519.into();
+    let slh_dsa = keys
+        .slh_dsa
+        .context("the mnemonic derives an SLH-DSA key")?;
     let event = only_registered_v4_event(&system).await?;
     assert_eq!(event.account, system.deployer_address);
     assert_eq!(
@@ -1205,7 +1205,7 @@ async fn test_register_validator_v4_with_espresso_mnemonic() -> Result<()> {
     );
     assert_eq!(event.x25519Key.0, x25519_key.as_bytes());
     assert_eq!(event.p2pAddr, P2P_ADDR);
-    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&key));
+    assert_eq!(event.authenticate_slh_dsa()?, key_bytes(&slh_dsa));
     Ok(())
 }
 
