@@ -68,6 +68,7 @@ use hotshot_types::{
     addr::NetAddr,
     consensus_signature::ConsensusPrivKey,
     data::ViewNumber,
+    ed448::Ed448PrivKey,
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
@@ -119,6 +120,9 @@ pub struct NetworkParams {
     pub x25519_secret_key: x25519::SecretKey,
     /// SLH-DSA secret key, the post-quantum consensus key, if one is configured.
     pub private_slh_dsa_key: Option<SlhDsaPrivKey>,
+    /// Ed448 secret key, the classical half of the post-quantum consensus key, if one is
+    /// configured.
+    pub private_ed448_key: Option<Ed448PrivKey>,
 }
 
 pub struct L1Params {
@@ -310,6 +314,7 @@ where
     let validator_config = local_validator_config(
         network_params.private_staking_key,
         network_params.private_slh_dsa_key,
+        network_params.private_ed448_key,
         network_params.private_state_key,
         &network_params.x25519_secret_key,
         network_params.cliquenet_advertise_addr,
@@ -473,6 +478,7 @@ where
 fn local_validator_config(
     staking_key: BLSPrivKey,
     slh_dsa_key: Option<SlhDsaPrivKey>,
+    ed448_key: Option<Ed448PrivKey>,
     state_key: StateSignKey,
     x25519_key: &x25519::SecretKey,
     advertise_addr: Option<NetAddr>,
@@ -481,7 +487,7 @@ fn local_validator_config(
     let state_key_pair = StateKeyPair::from_sign_key(state_key);
     ValidatorConfig {
         public_key: PubKey::from(BLSPubKey::from(&staking_key)),
-        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key),
+        private_key: ConsensusPrivKey::new(staking_key, slh_dsa_key).with_ed448(ed448_key),
         stake_value: U256::ONE,
         state_public_key: state_key_pair.ver_key(),
         state_private_key: state_key_pair.sign_key(),
@@ -2005,6 +2011,7 @@ mod test {
         let with_addr = local_validator_config(
             keys.staking.clone(),
             None,
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -2018,8 +2025,15 @@ mod test {
             })
         );
 
-        let without_addr =
-            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
+        let without_addr = local_validator_config(
+            keys.staking,
+            None,
+            None,
+            keys.state,
+            &keys.x25519,
+            None,
+            false,
+        );
         assert_eq!(
             without_addr
                 .x25519_keypair
@@ -2037,6 +2051,7 @@ mod test {
         let config = local_validator_config(
             keys.staking.clone(),
             None,
+            None,
             keys.state.clone(),
             &keys.x25519,
             Some(advertise.clone()),
@@ -2052,8 +2067,15 @@ mod test {
             Some(advertise)
         );
 
-        let unconfigured =
-            local_validator_config(keys.staking, None, keys.state, &keys.x25519, None, false);
+        let unconfigured = local_validator_config(
+            keys.staking,
+            None,
+            None,
+            keys.state,
+            &keys.x25519,
+            None,
+            false,
+        );
         assert!(orchestrator_registration(&unconfigured).is_err());
     }
 
@@ -2261,6 +2283,7 @@ mod test {
             let config = local_validator_config(
                 keys.staking.clone(),
                 Some(secret.clone()),
+                None,
                 keys.state.clone(),
                 &keys.x25519,
                 None,
@@ -2281,6 +2304,7 @@ mod test {
 
             let config = local_validator_config(
                 keys.staking.clone(),
+                None,
                 None,
                 keys.state.clone(),
                 &keys.x25519,
@@ -2336,6 +2360,7 @@ mod test {
             let config = local_validator_config(
                 keys.staking.clone(),
                 None,
+                None,
                 keys.state.clone(),
                 &keys.x25519,
                 None,
@@ -2349,6 +2374,106 @@ mod test {
 
         fn bls_key(keys: &KeySet) -> PubKey {
             PubKey::Bls(BLSPubKey::from(&keys.staking))
+        }
+
+        fn slh_dsa_secret() -> SlhDsaPrivKey {
+            SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+    }
+
+    /// The node's Ed448 secret: carried by its validator config beside its BLS and SLH-DSA
+    /// secrets, while the config's public key stays the BLS key.
+    mod ed448_key {
+        use super::*;
+
+        #[test]
+        fn local_validator_config_holds_the_ed448_secret() {
+            let keys = test_keys();
+            let secret = ed448_secret();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                Some(secret.clone()),
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                Some(&secret),
+                "the config does not hold the Ed448 secret"
+            );
+            assert_eq!(
+                config.public_key,
+                bls_key(&keys),
+                "the config's public key is not the BLS key"
+            );
+        }
+
+        #[test]
+        fn local_validator_config_without_ed448_secret_holds_none() {
+            let keys = test_keys();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                None,
+                None,
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                None,
+                "the config holds an Ed448 secret it was not given"
+            );
+        }
+
+        #[test]
+        fn local_validator_config_holds_the_ed448_and_slh_dsa_secrets_together() {
+            let keys = test_keys();
+            let ed448 = ed448_secret();
+            let slh_dsa = slh_dsa_secret();
+
+            let config = local_validator_config(
+                keys.staking.clone(),
+                Some(slh_dsa.clone()),
+                Some(ed448.clone()),
+                keys.state.clone(),
+                &keys.x25519,
+                None,
+                false,
+            );
+
+            assert_eq!(
+                config.private_key.ed448(),
+                Some(&ed448),
+                "the config does not hold the Ed448 secret"
+            );
+            assert_eq!(
+                config.private_key.slh_dsa(),
+                Some(&slh_dsa),
+                "the config does not hold the SLH-DSA secret"
+            );
+            assert_eq!(
+                config.public_key,
+                bls_key(&keys),
+                "the config's public key is not the BLS key"
+            );
+        }
+
+        fn bls_key(keys: &KeySet) -> PubKey {
+            PubKey::Bls(BLSPubKey::from(&keys.staking))
+        }
+
+        /// The Ed448 secret of 57 bytes 5. Any 57 bytes are an Ed448 secret.
+        fn ed448_secret() -> Ed448PrivKey {
+            Ed448PrivKey::try_from(&[5; Ed448PrivKey::LEN][..]).unwrap()
         }
 
         fn slh_dsa_secret() -> SlhDsaPrivKey {

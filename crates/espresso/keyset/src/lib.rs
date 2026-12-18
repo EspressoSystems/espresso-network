@@ -5,6 +5,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use derivative::Derivative;
 use hotshot_types::{
+    ed448::Ed448PrivKey,
     light_client::{StateKeyPair, StateSignKey},
     signature_key::{BLSPrivKey, BLSPubKey},
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
@@ -13,6 +14,7 @@ use hotshot_types::{
 };
 use tagged_base64::TaggedBase64;
 use versions::{SLH_DSA_VERSION, Version};
+use zeroize::Zeroizing;
 
 /// Keys can be specified in one of three ways:
 /// * A mnemonic phrase
@@ -45,6 +47,7 @@ pub struct KeySetOptions {
     /// * ESPRESSO_NODE_PRIVATE_STATE_KEY
     /// * ESPRESSO_NODE_PRIVATE_X25519_KEY (optional)
     /// * ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY (optional)
+    /// * ESPRESSO_NODE_PRIVATE_ED448_KEY (optional)
     ///
     /// Appropriate key files can be generated with the `keygen` utility program.
     #[clap(
@@ -98,6 +101,17 @@ pub struct KeySetOptions {
     )]
     #[derivative(Debug = "ignore")]
     pub private_slh_dsa_key: Option<TaggedBase64>,
+
+    /// Private Ed448 key, the classical half of the post-quantum consensus key.
+    ///
+    /// This can be used as an alternative to MNEMONIC or KEY_FILE.
+    #[clap(
+        long,
+        env = "ESPRESSO_NODE_PRIVATE_ED448_KEY",
+        conflicts_with = "KEY_FILE"
+    )]
+    #[derivative(Debug = "ignore")]
+    pub private_ed448_key: Option<TaggedBase64>,
 }
 
 #[derive(Clone, Derivative)]
@@ -112,6 +126,9 @@ pub struct KeySet {
     /// The SLH-DSA secret, if one was configured or derived.
     #[derivative(Debug = "ignore")]
     pub slh_dsa: Option<SlhDsaPrivKey>,
+    /// The Ed448 secret, if one was configured or derived.
+    #[derivative(Debug = "ignore")]
+    pub ed448: Option<Ed448PrivKey>,
 }
 
 /// Whether a node built with `max_supported` as its highest protocol version must have an SLH-DSA
@@ -142,6 +159,27 @@ impl KeySet {
         Ok(())
     }
 
+    /// Checks that a node built with `max_supported` as its highest protocol version may start
+    /// with this key set: without an Ed448 secret it warns, and from the release that needs the
+    /// SLH-DSA secret it fails, since the two secrets sign together.
+    pub fn check_ed448_secret(&self, max_supported: Version) -> anyhow::Result<()> {
+        if self.ed448.is_some() {
+            return Ok(());
+        }
+        if slh_dsa_secret_required(max_supported) {
+            bail!(
+                "no Ed448 key provided: set ESPRESSO_NODE_PRIVATE_ED448_KEY, add it to the key \
+                 file, or use a mnemonic"
+            );
+        }
+        tracing::warn!(
+            "No Ed448 key is configured. No action is needed yet: a later release, which runs \
+             protocol {SLH_DSA_VERSION}, will need one (ESPRESSO_NODE_PRIVATE_ED448_KEY, the key \
+             file entry, or a mnemonic)."
+        );
+        Ok(())
+    }
+
     /// Derive a keyset from a mnemonic, at `index` or 0.
     pub fn from_mnemonic(mnemonic: Mnemonic<English>, index: Option<u64>) -> anyhow::Result<Self> {
         Self::try_from(KeySetOptions {
@@ -152,6 +190,7 @@ impl KeySet {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         })
     }
 }
@@ -182,6 +221,12 @@ impl TryFrom<KeySetOptions> for KeySet {
             .map(SlhDsaPrivKey::try_from)
             .transpose()
             .context("parsing private SLH-DSA key")?;
+        let mut ed448 = opt
+            .private_ed448_key
+            .as_ref()
+            .map(Ed448PrivKey::try_from)
+            .transpose()
+            .context("parsing private Ed448 key")?;
 
         // If provided, a mnemonic or key file can be used to fill in missing keys.
         if let Some(mnemonic) = opt.mnemonic {
@@ -214,6 +259,9 @@ impl TryFrom<KeySetOptions> for KeySet {
             }
             if slh_dsa.is_none() {
                 slh_dsa = Some(slh_dsa_key_from_mnemonic(&entropy[..], index)?);
+            }
+            if ed448.is_none() {
+                ed448 = Some(ed448_key_from_mnemonic(&entropy[..], index)?);
             }
         } else if let Some(path) = &opt.key_file {
             let vars = dotenvy::from_path_iter(path)
@@ -251,6 +299,14 @@ impl TryFrom<KeySetOptions> for KeySet {
                         .context("key file has malformed ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY")?,
                 );
             }
+            if ed448.is_none()
+                && let Some(raw) = lookup_key_file_var(&vars, "ESPRESSO_NODE_PRIVATE_ED448_KEY")
+            {
+                ed448 = Some(
+                    parse_ed448_key(raw)
+                        .context("key file has malformed ESPRESSO_NODE_PRIVATE_ED448_KEY")?,
+                );
+            }
         }
 
         let (Some(staking), Some(state)) = (staking, state) else {
@@ -279,6 +335,7 @@ impl TryFrom<KeySetOptions> for KeySet {
             state,
             x25519,
             slh_dsa,
+            ed448,
         })
     }
 }
@@ -312,6 +369,25 @@ fn slh_dsa_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<SlhDs
 
 fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
     Ok(SlhDsaPrivKey::try_from(&TaggedBase64::parse(raw)?)?)
+}
+
+/// The Ed448 secret that a mnemonic's `entropy` gives at `index`: the 57 bytes that RFC 8032 calls
+/// the private key.
+///
+/// Registered public keys come from this derivation, so it must never change.
+fn ed448_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<Ed448PrivKey> {
+    let seed = Zeroizing::new(blake3::derive_key("espresso ed448 key", entropy));
+    let mut secret = Zeroizing::new([0; Ed448PrivKey::LEN]);
+    blake3::Hasher::new()
+        .update(&*seed)
+        .update(&index.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut *secret);
+    Ed448PrivKey::try_from(&secret[..]).context("generating Ed448 key from mnemonic")
+}
+
+fn parse_ed448_key(raw: &str) -> anyhow::Result<Ed448PrivKey> {
+    Ok(Ed448PrivKey::try_from(&TaggedBase64::parse(raw)?)?)
 }
 
 /// Look up a key file variable by new name, falling back to the deprecated
@@ -407,6 +483,7 @@ mod tests {
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         KeySet::try_from(opts).unwrap();
     }
@@ -422,6 +499,7 @@ mod tests {
             private_state_key: Some(state_tb64(&keys)),
             private_x25519_key: Some(x25519_tb64(&keys)),
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.x25519, keys.x25519);
@@ -442,6 +520,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         KeySet::try_from(opts).unwrap();
     }
@@ -462,6 +541,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.x25519, keys.x25519);
@@ -483,6 +563,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         assert!(
             KeySet::try_from(opts)
@@ -514,6 +595,7 @@ mod tests {
             private_state_key: None,
             private_x25519_key: None,
             private_slh_dsa_key: None,
+            private_ed448_key: None,
         };
         let result = KeySet::try_from(opts).unwrap();
         assert_eq!(result.staking, keys.staking);
