@@ -273,6 +273,11 @@ impl Transaction {
                     .into(),
                     None,
                 ),
+                // `registerValidatorV3` reverts on V4, and `registerValidatorV4` needs an SLH-DSA
+                // key that this command does not take yet.
+                StakeTableContractVersion::V4 => {
+                    bail!("registering a validator on StakeTable V4 is not supported yet")
+                },
             },
             Self::UpdateConsensusKeys {
                 stake_table,
@@ -302,6 +307,11 @@ impl Transaction {
                     .into(),
                     None,
                 ),
+                // `updateConsensusKeysV2` reverts on V4, and `updateConsensusKeysV4` needs an
+                // SLH-DSA key that this command does not take yet.
+                StakeTableContractVersion::V4 => {
+                    bail!("updating consensus keys on StakeTable V4 is not supported yet")
+                },
             },
             Self::DeregisterValidator { stake_table } => (
                 stake_table,

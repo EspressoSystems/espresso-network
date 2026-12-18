@@ -105,7 +105,7 @@ async fn a_replayed_request_does_not_use_up_the_named_keys_allowance() {
 #[tokio::test]
 async fn a_request_naming_one_of_the_sources_keys_is_answered_to_that_key() {
     let [old, new] = [1, 2].map(key_pair);
-    let mut node = Node::new(config(10, 1), Vec::new(), Gate::Open);
+    let mut node = Node::new(config(10, 2), Vec::new(), Gate::Open);
     let from_old = signed(&old, "from the old key");
     let from_new = signed(&new, "from the new key");
 
@@ -170,6 +170,132 @@ async fn a_response_reaches_the_waiting_request_whatever_its_source_keys() {
         .expect("the request task should not panic")
         .expect("the request should be answered");
     assert_eq!(received, answer);
+}
+
+/// A source that holds two keys has one allowance for both. While a request
+/// named by one key is in progress, a request named by the other key from the
+/// same source gets no response and does not reach the data source.
+///
+/// Each source may have one request in progress at a time, and the data
+/// source holds each request until the test lets it go. A marker request from
+/// another source shows that the node has handled the second request.
+#[tokio::test]
+async fn a_request_naming_the_sources_other_key_shares_its_allowance() {
+    let [first, second, other] = [1, 2, 3].map(key_pair);
+    let mut node = Node::new(config(10, 1), Vec::new(), Gate::Closed);
+    let source_keys = vec![first.0, second.0];
+    let held = signed(&first, "held");
+    let blocked = signed(&second, "blocked");
+    let marker = signed(&other, "marker");
+
+    node.deliver(Message::Request(held.clone()), source_keys.clone())
+        .await;
+    assert_eq!(
+        node.next_asked().await,
+        held.request,
+        "setup: the data source holds the request named by the first key"
+    );
+    node.deliver(Message::Request(blocked), source_keys).await;
+    node.deliver(Message::Request(marker.clone()), vec![other.0])
+        .await;
+
+    assert_eq!(
+        node.next_asked().await,
+        marker.request,
+        "the data source is asked about the request named by the source's second key"
+    );
+    node.open_gate();
+    let mut answers = BTreeSet::new();
+    for _ in 0..2 {
+        let (recipient, response) = node.next_response().await;
+        answers.insert((recipient, response.response));
+    }
+    assert_eq!(
+        answers,
+        BTreeSet::from([
+            (first.0, answer_to(&held.request)),
+            (other.0, answer_to(&marker.request)),
+        ])
+    );
+    assert!(
+        node.asked.try_recv().is_err(),
+        "the data source is asked about another request"
+    );
+    assert!(
+        node.sent.try_recv().is_err(),
+        "the node sends more than the answers to the held request and the marker"
+    );
+}
+
+/// A source's allowance comes back when its request ends. After the request
+/// named by the source's first key is answered, a request named by its second
+/// key is served.
+#[tokio::test]
+async fn the_sources_allowance_comes_back_when_its_request_ends() {
+    let [first, second] = [1, 2].map(key_pair);
+    let mut node = Node::new(config(10, 1), Vec::new(), Gate::Closed);
+    let source_keys = vec![first.0, second.0];
+    let earlier = signed(&first, "earlier");
+    let later = signed(&second, "later");
+
+    node.deliver(Message::Request(earlier.clone()), source_keys.clone())
+        .await;
+    assert_eq!(
+        node.next_asked().await,
+        earlier.request,
+        "setup: the data source holds the request named by the first key"
+    );
+    node.open_gate();
+    let (recipient, response) = node.next_response().await;
+    assert_eq!(
+        (recipient, response.response),
+        (first.0, answer_to(&earlier.request)),
+        "setup: the request named by the first key is answered"
+    );
+
+    node.deliver(Message::Request(later.clone()), source_keys)
+        .await;
+    assert_eq!(node.next_asked().await, later.request);
+    let (recipient, response) = node.next_response().await;
+    assert_eq!(
+        (recipient, response.response),
+        (second.0, answer_to(&later.request))
+    );
+}
+
+/// Each source has an allowance of its own. A request held for one source
+/// does not stop the request of another source, which holds another key.
+#[tokio::test]
+async fn a_held_request_does_not_use_up_another_sources_allowance() {
+    let [one, two] = [1, 2].map(key_pair);
+    let mut node = Node::new(config(10, 1), Vec::new(), Gate::Closed);
+    let from_one = signed(&one, "from source one");
+    let from_two = signed(&two, "from source two");
+
+    node.deliver(Message::Request(from_one.clone()), vec![one.0])
+        .await;
+    assert_eq!(
+        node.next_asked().await,
+        from_one.request,
+        "setup: the data source holds the request of the first source"
+    );
+    node.deliver(Message::Request(from_two.clone()), vec![two.0])
+        .await;
+    assert_eq!(node.next_asked().await, from_two.request);
+
+    node.open_gate();
+    let mut answers = BTreeSet::new();
+    for _ in 0..2 {
+        let (recipient, response) = node.next_response().await;
+        answers.insert((recipient, response.response));
+    }
+    assert_eq!(
+        answers,
+        BTreeSet::from([
+            (one.0, answer_to(&from_one.request)),
+            (two.0, answer_to(&from_two.request)),
+        ])
+    );
 }
 
 // Helpers.
