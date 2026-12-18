@@ -1957,6 +1957,26 @@ async fn test_certificates_before_the_withheld_epoch_are_relayed() {
     );
 }
 
+/// A node wants a Cert2 until it holds it or has decided its view, and never
+/// one at or below the decide floor.
+#[tokio::test]
+async fn test_cert2_is_wanted_until_held_or_decided() {
+    let wants = |harness: &ConsensusHarness, view| {
+        harness
+            .consensus
+            .wants_cert2(ViewNumber::new(view), EpochNumber::genesis())
+    };
+    let mut harness = ConsensusHarness::new(0).await;
+    assert!(wants(&harness, 1) && wants(&harness, 2));
+    assert!(!wants(&harness, 0), "the genesis view is the decide floor");
+
+    lock_twice_and_obtain_cert2(&mut harness).await;
+
+    assert!(!wants(&harness, 2), "the node holds the Cert2 of view 2");
+    assert!(!wants(&harness, 1), "view 1 is decided");
+    assert!(wants(&harness, 3));
+}
+
 /// A withheld Cert2 that arrives for a view already decided is not announced,
 /// as a relayed one is not relayed: no peer can still need it to decide.
 #[tokio::test]
