@@ -1503,5 +1503,64 @@
       ]
     },
     "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Hint": {
+          "epoch": 1,
+          "kind": "Certificate2",
+          "leaf_commit": "COMMIT~C16WN3ZnAjtbeqU2_7OYdb2vsV45zJZCv32CpeEtrLpa",
+          "view": 0
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Request": {
+          "epoch": 1,
+          "kind": "Certificate2",
+          "leaf_commit": "COMMIT~C16WN3ZnAjtbeqU2_7OYdb2vsV45zJZCv32CpeEtrLpa",
+          "view": 0
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Response": {
+          "Certificate2": {
+            "_pd": null,
+            "data": {
+              "block_number": 0,
+              "epoch": 1,
+              "leaf_commit": "COMMIT~C16WN3ZnAjtbeqU2_7OYdb2vsV45zJZCv32CpeEtrLpa"
+            },
+            "signatures": [
+              "BLS_SIG~--AkS4DUdeM5Y0SrXYknwnT6O_-3GIXzraByWr6XKAANq8bHYZU926PF1Kg0Xd8v3IdgkPvE80A3G46cyNDjEs8",
+              {
+                "bits": 1,
+                "data": [
+                  1
+                ],
+                "head": {
+                  "index": 0,
+                  "width": 64
+                },
+                "order": "bitvec::order::Lsb0"
+              }
+            ],
+            "view_number": 0,
+            "vote_commitment": "COMMIT~eA4GNnwEAQ0GZ4ZY61UAV1Sf2rBkaUcv4FLbI1fUxenY"
+          }
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
   }
 ]

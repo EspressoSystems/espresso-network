@@ -1907,6 +1907,11 @@ where
                 }
                 None
             },
+            MessageType::CertificateFetch(message) => {
+                let view = message.view_number();
+                debug!(%node, %sender, %view, "ignoring certificate fetch message");
+                None
+            },
             MessageType::External(data) => {
                 debug!(
                     %node,
