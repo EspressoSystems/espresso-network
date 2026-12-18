@@ -9,6 +9,8 @@ the generic BFT consensus library it is built on, `contracts/` the Solidity L1 s
   endpoint
 - `doc/agents/refinery-migrations.md` - before writing a SQL migration that touches existing rows
 - `doc/agents/solidity.md` - before touching `contracts/`
+- `doc/agents/release-notes.md` - before changing an API, a serialized type, the dev node or a contract ABI: whether the
+  PR needs an operator or integrator note
 - `API.md` - the v1 and v2 APIs, and how to add a v2 endpoint
 - `doc/agents/architecture.md` - transaction and block flow, L1 reads, stake table, consensus upgrades
 - `doc/agents/protocol-versions.md` - what each version changed, and what a network runs

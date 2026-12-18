@@ -652,14 +652,14 @@ impl<T: NodeType> ProposalFetchRequest<T> {
         signer: &Signer<T>,
         epoch: EpochNumber,
     ) -> Result<Self, SignError<T>> {
-        let epoch = Some(epoch);
+        let epoch_signer = signer.for_epoch(Some(epoch));
         let payload: ProposalRequestPayload<T> = ProposalRequestPayload {
             view_number,
-            key: signer.id(epoch).clone(),
+            key: epoch_signer.id().clone(),
         };
         let signature = match payload.key.scheme() {
             SchemeId::SlhDsa => T::SignatureKey::placeholder_signature(),
-            SchemeId::Bls => signer.sign(epoch, payload.commit().as_ref())?,
+            SchemeId::Bls => epoch_signer.sign(payload.commit().as_ref())?,
         };
         Ok(Self { payload, signature })
     }
