@@ -378,7 +378,7 @@ pub struct Consensus<T: NodeType> {
     signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
-    state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
+    state_certs: BTreeMap<ViewEpoch, LightClientStateUpdateCertificateV2<T>>,
     node_id: KeyPrefix,
     upgrade_lock: UpgradeLock<T>,
 
@@ -874,7 +874,7 @@ impl<T: NodeType> Consensus<T> {
     /// proposing on an epoch-root parent QC right after a restart does not
     /// stall on a missing state_cert.
     pub fn seed_state_cert(&mut self, state_cert: LightClientStateUpdateCertificateV2<T>) {
-        self.state_certs.insert(state_cert.epoch, state_cert);
+        self.insert_state_cert(state_cert);
     }
 
     #[cfg(test)]
@@ -882,7 +882,15 @@ impl<T: NodeType> Consensus<T> {
         &self,
         epoch: EpochNumber,
     ) -> Option<&LightClientStateUpdateCertificateV2<T>> {
-        self.state_certs.get(&epoch)
+        self.state_certs
+            .values()
+            .rev()
+            .find(|cert| cert.epoch == epoch)
+    }
+
+    fn insert_state_cert(&mut self, state_cert: LightClientStateUpdateCertificateV2<T>) {
+        let key = ViewEpoch(state_cert.view_number(), state_cert.epoch);
+        self.state_certs.insert(key, state_cert);
     }
 
     /// The proposal with the highest view below `view`, if any.
@@ -922,7 +930,9 @@ impl<T: NodeType> Consensus<T> {
         &self,
         cert1: &Certificate1<T>,
     ) -> Option<&LightClientStateUpdateCertificateV2<T>> {
-        let state_cert = self.state_certs.get(&cert1.data.epoch?)?;
+        let state_cert = self
+            .state_certs
+            .get(&ViewEpoch(cert1.view_number(), cert1.data.epoch?))?;
         check_qc_state_cert_correspondence(cert1, state_cert, self.epoch_length)
             .then_some(state_cert)
     }
@@ -1089,10 +1099,8 @@ impl<T: NodeType> Consensus<T> {
                     epoch = %state_cert.epoch,
                     "apply: epoch root certificates"
                 );
-                // Store state_cert first so the subsequent Cert1 handler / leader
-                // proposer has it on hand. Atomicity invariant: this pair always
-                // arrives together; Consensus never sees the Cert1 alone.
-                self.state_certs.insert(state_cert.epoch, state_cert);
+                // Store the matching state certificate before handling the QC.
+                self.insert_state_cert(state_cert);
                 self.handle_certificate1(cert1, outbox)
             },
             ConsensusInput::TimeoutCertificate(certificate) => {
@@ -1541,7 +1549,7 @@ impl<T: NodeType> Consensus<T> {
                     .retain(|_, (lock, _)| lock.view >= keep_from);
                 let epoch = EpochNumber::new(self.current_epoch.saturating_sub(1));
                 self.drb_results = self.drb_results.split_off(&epoch);
-                self.state_certs = self.state_certs.split_off(&epoch);
+                self.state_certs.retain(|key, _| key.1 >= epoch);
             },
             GcScope::Timeout(view) => {
                 if self.keeps_payload_on_timeout(view) {
@@ -1769,8 +1777,7 @@ impl<T: NodeType> Consensus<T> {
         self.request_parent_proposal_if_missing(&proposal, outbox);
 
         if let Some(state_cert) = validated_state_cert(&proposal, self.epoch_length) {
-            self.state_certs
-                .insert(state_cert.epoch, state_cert.clone());
+            self.insert_state_cert(state_cert.clone());
         }
 
         // Request the DRB if we don't have it yet.  A mismatching DRB is
@@ -3139,26 +3146,12 @@ impl<T: NodeType> Consensus<T> {
             None
         };
         // If the parent QC is for an epoch-root block, attach the state_cert.
-        // By the atomicity invariant (enforced by `EpochRootTally`),
-        // if we hold the epoch-root Cert1 then `state_certs` also holds the
-        // matching cert.
         let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
         let state_cert = if self.epoch_length.position(parent_block_number).is_root() {
-            let Some(parent_epoch) = parent_cert.data.epoch() else {
-                warn!("epoch-root parent QC has no epoch; cannot propose");
+            let Some(sc) = self.state_cert_of(&parent_cert).cloned() else {
+                warn!(%view, "epoch-root parent QC without matching state_cert; skipping propose");
                 return;
             };
-            let Some(sc) = self.state_certs.get(&parent_epoch).cloned() else {
-                warn!(
-                    %view,
-                    "epoch-root parent QC without state_cert — atomicity invariant broken; skipping propose"
-                );
-                return;
-            };
-            if !check_qc_state_cert_correspondence(&parent_cert, &sc, self.epoch_length) {
-                warn!(%view, "state_cert does not correspond to parent QC; skipping propose");
-                return;
-            }
             Some(sc)
         } else {
             None
@@ -4573,13 +4566,10 @@ impl<T: NodeType> Consensus<T> {
 
         let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
         if self.epoch_length.position(parent_block_number).is_root() {
-            match parent_cert.data.epoch() {
-                None => missing.push("parent_cert_epoch"),
-                Some(parent_epoch) => {
-                    if !self.state_certs.contains_key(&parent_epoch) {
-                        missing.push("state_cert");
-                    }
-                },
+            if parent_cert.data.epoch().is_none() {
+                missing.push("parent_cert_epoch");
+            } else if self.state_cert_of(parent_cert).is_none() {
+                missing.push("state_cert");
             }
         }
 
