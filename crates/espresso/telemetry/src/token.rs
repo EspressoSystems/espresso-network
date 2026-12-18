@@ -60,6 +60,17 @@ pub enum SigningKey<'a> {
     },
 }
 
+impl<'a> SigningKey<'a> {
+    /// The key a node signs its token with: both keys once it holds an SLH-DSA secret, and its
+    /// BLS key until then.
+    pub fn for_node(bls: &'a SignKey, slh_dsa: Option<&'a SlhDsaPrivKey>) -> Self {
+        match slh_dsa {
+            Some(slh_dsa) => Self::Both { bls, slh_dsa },
+            None => Self::Bls(bls),
+        }
+    }
+}
+
 impl<'a> From<&'a SignKey> for SigningKey<'a> {
     fn from(key: &'a SignKey) -> Self {
         Self::Bls(key)
@@ -103,6 +114,12 @@ pub struct UnauthenticatedToken {
 impl UnauthenticatedToken {
     pub fn pubkey_str(&self) -> &str {
         &self.payload.sub
+    }
+
+    /// The key an instance id is built from: the BLS key for as long as the token is signed with
+    /// it, so the id of a node does not change when it loads an SLH-DSA secret.
+    pub(crate) fn instance_key(&self) -> &str {
+        self.payload.bls_key.as_deref().unwrap_or(&self.payload.sub)
     }
 
     pub fn iat(&self) -> u64 {
@@ -715,6 +732,27 @@ mod tests {
         assert_eq!(authed.bls_key(), Some(bls_pubkey_str(&bls).as_str()));
         assert_eq!(authed.node_name(), Some("node-01"));
         assert_eq!(authed.company_name(), Some("acme"));
+    }
+
+    #[test]
+    fn a_node_signs_with_every_key_it_holds() {
+        let (bls, slh_dsa) = (gen_signing_key(), gen_slh_dsa_key());
+
+        let token = UnauthenticatedToken::generate(SigningKey::for_node(&bls, None)).unwrap();
+        assert_eq!(token.instance_key(), bls_pubkey_str(&bls));
+        let authed = token.verify(60).unwrap();
+        assert_eq!(authed.bls_key(), Some(bls_pubkey_str(&bls).as_str()));
+        assert_eq!(authed.slh_dsa_key(), None);
+
+        let token =
+            UnauthenticatedToken::generate(SigningKey::for_node(&bls, Some(&slh_dsa))).unwrap();
+        assert_eq!(token.instance_key(), bls_pubkey_str(&bls));
+        let authed = token.verify(60).unwrap();
+        assert_eq!(authed.bls_key(), Some(bls_pubkey_str(&bls).as_str()));
+        assert_eq!(
+            authed.slh_dsa_key(),
+            Some(slh_dsa.public_key().to_string().as_str())
+        );
     }
 
     #[test]

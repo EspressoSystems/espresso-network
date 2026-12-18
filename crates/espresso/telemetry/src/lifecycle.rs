@@ -394,7 +394,7 @@ pub fn init<'a>(
     let telemetry_log_filter: Arc<String> = Arc::new(opts.log_filter.clone());
     let rate_limit_warned: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
-    let instance = instance_id(company_name, node_name, token.pubkey_str());
+    let instance = instance_id(company_name, node_name, token.instance_key());
 
     let logger_provider = if logs_on {
         Some(build_logger_provider(

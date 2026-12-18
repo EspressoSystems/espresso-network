@@ -6,7 +6,7 @@ use std::{
 
 use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse};
 use espresso_telemetry::{
-    TOKEN_LENGTH_HEADER, TelemetryHandle, TelemetryOptions, UnauthenticatedToken, init,
+    SigningKey, TOKEN_LENGTH_HEADER, TelemetryHandle, TelemetryOptions, UnauthenticatedToken, init,
     remote_write::{TimeSeries, WriteRequest},
     split_token_from_body,
 };
@@ -298,6 +298,61 @@ async fn telemetry_ships_an_slh_dsa_token_in_the_body_of_both_signals() {
             .iter()
             .any(|label| label.name == "instance" && label.value == instance)
     }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_with_both_keys_keeps_its_bls_instance_id() {
+    let port = reserve_port();
+    let captured = start_mock_otlp(port).await;
+    let endpoint: Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+
+    let registry = Arc::new(prometheus::Registry::new());
+    let counter = Counter::with_opts(Opts::new("both_keys_test_total", "test counter")).unwrap();
+    registry.register(Box::new(counter)).unwrap();
+
+    let (bls, slh_dsa) = (make_staking_key(), SlhDsaPrivKey::generate().unwrap());
+    let bls_key = UnauthenticatedToken::generate(&bls)
+        .unwrap()
+        .pubkey_str()
+        .to_owned();
+    let opts = TelemetryOptions {
+        logs_enable: false,
+        ..telemetry_opts(1)
+    };
+    let key = SigningKey::for_node(&bls, Some(&slh_dsa));
+    let (handle, _warnings) =
+        init(&opts, key, None, None, &endpoint, Some(registry)).expect("init succeeds");
+    let handle = handle.expect("telemetry enabled returns handle");
+
+    let metrics = wait_for_path(&captured, "/api/v1/write", 1, Duration::from_secs(8)).await;
+    handle.shutdown();
+    let (_, headers, body) = metrics.first().expect("a metrics push arrived");
+
+    let length = headers[TOKEN_LENGTH_HEADER].to_str().unwrap();
+    let (jwt, payload) = split_token_from_body(length, body).expect("token at the front");
+    let authed = UnauthenticatedToken::parse(jwt)
+        .expect("parseable JWT")
+        .verify(60)
+        .expect("token verifies");
+    assert_eq!(authed.bls_key(), Some(bls_key.as_str()));
+    assert_eq!(
+        authed.slh_dsa_key(),
+        Some(slh_dsa.public_key().to_string().as_str())
+    );
+
+    // What the node's id was before it held an SLH-DSA secret.
+    let instance = format!("unk-unk-{}", &bls_key[..24]).to_lowercase();
+    assert!(
+        decode_remote_write(payload)
+            .timeseries
+            .iter()
+            .all(|series| {
+                series
+                    .labels
+                    .iter()
+                    .any(|label| label.name == "instance" && label.value == instance)
+            })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
