@@ -54,6 +54,7 @@ pub use crate::bindings::{
         self, BN254::G2Point as G2PointSol, EdOnBN254::EdOnBN254Point as EdOnBN254PointSol,
         StakeTableV3,
     },
+    stake_table_v4::{self, StakeTableV4},
 };
 
 // For types that we need to interact with some functions but their bindings are not generated
@@ -190,6 +191,18 @@ impl From<stake_table_v3::BN254::G1Point> for G1PointSol {
 
 impl From<G1PointSol> for stake_table_v3::BN254::G1Point {
     fn from(v: G1PointSol) -> Self {
+        Self { x: v.x, y: v.y }
+    }
+}
+
+impl From<stake_table_v4::EdOnBN254::EdOnBN254Point> for EdOnBN254PointSol {
+    fn from(v: stake_table_v4::EdOnBN254::EdOnBN254Point) -> Self {
+        Self { x: v.x, y: v.y }
+    }
+}
+
+impl From<EdOnBN254PointSol> for stake_table_v4::EdOnBN254::EdOnBN254Point {
+    fn from(v: EdOnBN254PointSol) -> Self {
         Self { x: v.x, y: v.y }
     }
 }

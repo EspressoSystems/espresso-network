@@ -24,11 +24,14 @@ use hotshot_contract_adapter::sol_types::{
 use serde::Deserialize;
 use url::Url;
 
-use crate::proposals::{
-    deployment_info::{deployment_info, member_addresses, member_name},
-    proposal_toml::ProposalToml,
-    safe_hash::{SafeTxHashes, safe_tx_hashes},
-    write::{ISafe, default_rpc_url},
+use crate::{
+    StakeTableUpgrade,
+    proposals::{
+        deployment_info::{deployment_info, member_addresses, member_name},
+        proposal_toml::ProposalToml,
+        safe_hash::{SafeTxHashes, safe_tx_hashes},
+        write::{ISafe, default_rpc_url},
+    },
 };
 
 // ── JSON deserialization ─────────────────────────────────────────────────────
@@ -266,6 +269,8 @@ pub enum ContractKindArg {
     StakeTableV2,
     #[clap(name = "stake-table-v3")]
     StakeTableV3,
+    #[clap(name = "stake-table-v4")]
+    StakeTableV4,
     #[clap(name = "esp-token-v2")]
     EspTokenV2,
     #[clap(name = "fee-contract")]
@@ -280,6 +285,7 @@ impl ContractKindArg {
         match self {
             Self::StakeTableV2 => "stake-table-v2",
             Self::StakeTableV3 => "stake-table-v3",
+            Self::StakeTableV4 => "stake-table-v4",
             Self::EspTokenV2 => "esp-token-v2",
             Self::FeeContract => "fee-contract",
             Self::RewardClaim => "reward-claim",
@@ -333,18 +339,8 @@ pub fn contract_kind(arg: ContractKindArg) -> ContractKind {
             expected_prev_major: Some(1),
             self_windows: 3,
         },
-        ContractKindArg::StakeTableV3 => ContractKind {
-            name: "StakeTableV3",
-            deployed_bytecode: &StakeTableV3::DEPLOYED_BYTECODE,
-            expected_init: Some(ExpectedInit {
-                selector: StakeTableV3::initializeV3Call::SELECTOR,
-                target_major: 3,
-            }),
-            owner_accessor: OwnerAccessor::Owner,
-            timelock_kind: TimelockKind::Ops,
-            expected_prev_major: Some(2),
-            self_windows: 3,
-        },
+        ContractKindArg::StakeTableV3 => stake_table_kind(StakeTableUpgrade::V3),
+        ContractKindArg::StakeTableV4 => stake_table_kind(StakeTableUpgrade::V4),
         ContractKindArg::EspTokenV2 => ContractKind {
             name: "EspTokenV2",
             deployed_bytecode: &EspTokenV2::DEPLOYED_BYTECODE,
@@ -375,6 +371,22 @@ pub fn contract_kind(arg: ContractKindArg) -> ContractKind {
             expected_prev_major: None,
             self_windows: 3,
         },
+    }
+}
+
+/// The kind of a stake table upgrade: the same for every version, with the values of `upgrade`.
+fn stake_table_kind(upgrade: StakeTableUpgrade) -> ContractKind {
+    ContractKind {
+        name: upgrade.name(),
+        deployed_bytecode: upgrade.deployed_bytecode(),
+        expected_init: Some(ExpectedInit {
+            selector: upgrade.initialize_selector(),
+            target_major: upgrade.target_major(),
+        }),
+        owner_accessor: OwnerAccessor::Owner,
+        timelock_kind: TimelockKind::Ops,
+        expected_prev_major: Some(upgrade.min_previous_major()),
+        self_windows: 3,
     }
 }
 
@@ -793,6 +805,35 @@ pub fn delay_row(delay: U256, min_delay: U256) -> CheckRow {
     }
 }
 
+/// The proxy must be at a major version the upgrade applies to: from the kind's previous major up
+/// to its target, which a re-verify after the upgrade finds. A newer proxy would be downgraded.
+/// Kinds without a target major (patch upgrades) have no upper bound.
+pub fn version_prereq_row(kind: &ContractKind, proxy_major: Result<u8>) -> CheckRow {
+    let major = match proxy_major {
+        Err(e) => return fail("version-prereq", e.to_string()),
+        Ok(major) => major,
+    };
+    let Some(required) = kind.expected_prev_major else {
+        return pass("version-prereq", "no prereq (RewardClaim)");
+    };
+    if major < required {
+        return fail(
+            "version-prereq",
+            format!("proxy_major={major} < required={required}; upgrade path invalid"),
+        );
+    }
+    match kind.expected_init.as_ref().map(|init| init.target_major) {
+        Some(target) if major > target => fail(
+            "version-prereq",
+            format!("proxy_major={major} > target={target}; the upgrade would downgrade the proxy"),
+        ),
+        _ => pass(
+            "version-prereq",
+            format!("proxy_major={major} >= required={required}"),
+        ),
+    }
+}
+
 /// Row asserting a decoded field equals the proposal.toml value.
 fn toml_field_row<T: PartialEq + fmt::Display>(name: &str, decoded: T, recorded: T) -> CheckRow {
     if decoded == recorded {
@@ -1116,7 +1157,7 @@ fn deployment_info_rows(
     };
 
     let expected_proxy = match kind.name {
-        "StakeTableV2" | "StakeTableV3" => info.stake_table,
+        "StakeTableV2" | "StakeTableV3" | "StakeTableV4" => info.stake_table,
         "EspTokenV2" => info.esp_token,
         "FeeContract" => info.fee_contract,
         "RewardClaim" => info.reward_claim,
@@ -1502,21 +1543,7 @@ async fn governance_checks(
         Ok(min_delay) => rows.push(delay_row(upgrade.delay, min_delay)),
     }
 
-    match (proxy_major, kind.expected_prev_major) {
-        (Err(e), _) => rows.push(fail("version-prereq", e.to_string())),
-        (Ok(_), None) => rows.push(pass("version-prereq", "no prereq (RewardClaim)")),
-        (Ok(major), Some(expected_prev)) => rows.push(if major >= expected_prev {
-            pass(
-                "version-prereq",
-                format!("proxy_major={major} >= required={expected_prev}"),
-            )
-        } else {
-            fail(
-                "version-prereq",
-                format!("proxy_major={major} < required={expected_prev}; upgrade path invalid"),
-            )
-        }),
-    }
+    rows.push(version_prereq_row(kind, proxy_major));
 
     rows
 }
@@ -1558,6 +1585,8 @@ mod tests {
         primitives::{Address, B256, Bytes, U256},
         sol_types::SolCall,
     };
+    use hotshot_contract_adapter::sol_types::StakeTableV4;
+    use rstest::rstest;
 
     use super::*;
     use crate::proposals::proposal_toml::{PhaseToml, ProposalToml};
@@ -2022,6 +2051,7 @@ mod tests {
         for arg in [
             ContractKindArg::StakeTableV2,
             ContractKindArg::StakeTableV3,
+            ContractKindArg::StakeTableV4,
             ContractKindArg::EspTokenV2,
             ContractKindArg::FeeContract,
             ContractKindArg::RewardClaim,
@@ -2213,6 +2243,94 @@ mod tests {
         assert!(!delay_row(U256::from(60u64), U256::from(300u64)).pass);
         assert!(delay_row(U256::from(300u64), U256::from(300u64)).pass);
         assert!(delay_row(U256::from(400u64), U256::from(300u64)).pass);
+    }
+
+    // ── version-prereq row ────────────────────────────────────────────────
+
+    /// A proxy already past the proposal's target major would be downgraded; must FAIL.
+    #[rstest]
+    #[case::stake_table_v2_at_3(ContractKindArg::StakeTableV2, 3)]
+    #[case::stake_table_v3_at_4(ContractKindArg::StakeTableV3, 4)]
+    #[case::stake_table_v4_at_5(ContractKindArg::StakeTableV4, 5)]
+    #[case::esp_token_v2_at_3(ContractKindArg::EspTokenV2, 3)]
+    fn test_version_prereq_row_rejects_downgrade(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
+        assert!(row.detail.contains("downgrade"), "{}", row.detail);
+    }
+
+    /// A proxy from the previous major up to and including the target major passes
+    /// (the target is a re-verify after the upgrade ran).
+    #[rstest]
+    #[case::stake_table_v2_at_1(ContractKindArg::StakeTableV2, 1)]
+    #[case::stake_table_v2_at_2(ContractKindArg::StakeTableV2, 2)]
+    #[case::stake_table_v3_at_2(ContractKindArg::StakeTableV3, 2)]
+    #[case::stake_table_v3_at_3(ContractKindArg::StakeTableV3, 3)]
+    #[case::stake_table_v4_at_3(ContractKindArg::StakeTableV4, 3)]
+    #[case::stake_table_v4_at_4(ContractKindArg::StakeTableV4, 4)]
+    #[case::esp_token_v2_at_1(ContractKindArg::EspTokenV2, 1)]
+    #[case::esp_token_v2_at_2(ContractKindArg::EspTokenV2, 2)]
+    fn test_version_prereq_row_allows_previous_to_target(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// A proxy below the proposal's previous major skips an upgrade; must FAIL.
+    #[rstest]
+    #[case::stake_table_v3_at_1(ContractKindArg::StakeTableV3, 1)]
+    #[case::stake_table_v4_at_2(ContractKindArg::StakeTableV4, 2)]
+    fn test_version_prereq_row_rejects_too_old_proxy(
+        #[case] arg: ContractKindArg,
+        #[case] proxy_major: u8,
+    ) {
+        let row = version_prereq_row(&contract_kind(arg), Ok(proxy_major));
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
+    }
+
+    /// A FeeContract patch upgrade has no target major, so any major from 1 up passes.
+    #[rstest]
+    #[case::at_1(1)]
+    #[case::at_2(2)]
+    fn test_version_prereq_row_fee_contract_has_no_upper_bound(#[case] proxy_major: u8) {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::FeeContract),
+            Ok(proxy_major),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// RewardClaim has no version prerequisite, so any major passes.
+    #[rstest]
+    #[case::at_0(0)]
+    #[case::at_5(5)]
+    fn test_version_prereq_row_reward_claim_has_no_prereq(#[case] proxy_major: u8) {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::RewardClaim),
+            Ok(proxy_major),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// A failed version query must FAIL the row.
+    #[test]
+    fn test_version_prereq_row_query_error_fails() {
+        let row = version_prereq_row(
+            &contract_kind(ContractKindArg::StakeTableV4),
+            Err(anyhow!("getVersion() reverted")),
+        );
+        assert_eq!(row.name, "version-prereq");
+        assert!(!row.pass, "{}", row.detail);
     }
 
     // ── TEST:verify-safe-tx-hash-ok ────────────────────────────────────────
@@ -2536,5 +2654,156 @@ mod tests {
         ];
         cbor.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
         cbor
+    }
+
+    // ── StakeTable V3 and V4 ──────────────────────────────────────────────
+
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, "stake-table-v3")]
+    #[case::v4(ContractKindArg::StakeTableV4, "stake-table-v4")]
+    fn test_verify_contract_kind_arg_stake_table(#[case] arg: ContractKindArg, #[case] kind: &str) {
+        assert_eq!(arg.as_str(), kind);
+        assert_eq!(ContractKindArg::from_str(kind, false).unwrap(), arg);
+        assert_eq!(ContractKindArg::from_str(arg.as_str(), true).unwrap(), arg);
+    }
+
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        "StakeTableV3",
+        &StakeTableV3::DEPLOYED_BYTECODE[..],
+        StakeTableV3::initializeV3Call::SELECTOR,
+        3,
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        "StakeTableV4",
+        &StakeTableV4::DEPLOYED_BYTECODE[..],
+        StakeTableV4::initializeV4Call::SELECTOR,
+        4,
+        3
+    )]
+    fn test_verify_contract_kind_stake_table(
+        #[case] arg: ContractKindArg,
+        #[case] name: &str,
+        #[case] deployed_bytecode: &[u8],
+        #[case] selector: [u8; 4],
+        #[case] target_major: u8,
+        #[case] previous_major: u8,
+    ) {
+        let k = contract_kind(arg);
+        assert_eq!(k.name, name);
+        assert!(
+            k.deployed_bytecode == deployed_bytecode,
+            "deployed_bytecode is not the {name} binding's DEPLOYED_BYTECODE"
+        );
+        assert_eq!(
+            k.expected_init,
+            Some(ExpectedInit {
+                selector,
+                target_major,
+            })
+        );
+        assert_eq!(k.owner_accessor, OwnerAccessor::Owner);
+        assert_eq!(k.timelock_kind, TimelockKind::Ops);
+        assert_eq!(k.expected_prev_major, Some(previous_major));
+    }
+
+    /// An upgrade proposal from the previous major that calls the target's
+    /// reinitializer passes.
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        StakeTableV3::initializeV3Call {}.abi_encode().into(),
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        StakeTableV4::initializeV4Call {}.abi_encode().into(),
+        3
+    )]
+    fn test_verify_stake_table_initializer_at_previous_major_ok(
+        #[case] arg: ContractKindArg,
+        #[case] init_data: Bytes,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &init_data, Some(previous_major));
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// An upgrade proposal from the previous major with empty init data would skip the
+    /// reinitializer; must FAIL.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, 2)]
+    #[case::v4(ContractKindArg::StakeTableV4, 3)]
+    fn test_verify_stake_table_empty_init_at_previous_major_fails(
+        #[case] arg: ContractKindArg,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &Bytes::new(), Some(previous_major));
+        assert!(!row.pass, "{}", row.detail);
+        assert!(row.detail.contains("would never run"), "{}", row.detail);
+    }
+
+    /// Empty init data is fine once the proxy is already at the target major.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, 3)]
+    #[case::v4(ContractKindArg::StakeTableV4, 4)]
+    fn test_verify_stake_table_empty_init_at_target_major_ok(
+        #[case] arg: ContractKindArg,
+        #[case] target_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &Bytes::new(), Some(target_major));
+        assert!(row.pass, "{}", row.detail);
+    }
+
+    /// An upgrade proposal that calls the previous version's reinitializer must FAIL.
+    #[rstest]
+    #[case::v3(
+        ContractKindArg::StakeTableV3,
+        StakeTableV2::initializeV2Call {
+            pauser: Address::ZERO,
+            admin: Address::ZERO,
+            initialActiveStake: U256::ZERO,
+            initialCommissions: vec![],
+        }
+        .abi_encode()
+        .into(),
+        2
+    )]
+    #[case::v4(
+        ContractKindArg::StakeTableV4,
+        StakeTableV3::initializeV3Call {}.abi_encode().into(),
+        3
+    )]
+    fn test_verify_stake_table_previous_initializer_fails(
+        #[case] arg: ContractKindArg,
+        #[case] init_data: Bytes,
+        #[case] previous_major: u8,
+    ) {
+        let kind = contract_kind(arg);
+        let row = check_init_selector(&kind, &init_data, Some(previous_major));
+        assert!(!row.pass, "{}", row.detail);
+    }
+
+    /// V3 and V4 proposals target the same stake table proxy and OpsTimelock.
+    #[rstest]
+    #[case::v3(ContractKindArg::StakeTableV3, "stake-table-v3")]
+    #[case::v4(ContractKindArg::StakeTableV4, "stake-table-v4")]
+    fn test_verify_deployment_info_rows_stake_table(
+        #[case] arg: ContractKindArg,
+        #[case] kind_str: &str,
+    ) {
+        let mut toml = fixture_toml();
+        toml.contract = kind_str.to_owned();
+        let upgrade = decode_proposal(load_fixture_proposal()).unwrap();
+        let kind = contract_kind(arg);
+        let rows = deployment_info_rows(&toml, &upgrade, &kind);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|row| row.pass), "{rows:?}");
     }
 }

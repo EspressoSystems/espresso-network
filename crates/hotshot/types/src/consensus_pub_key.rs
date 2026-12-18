@@ -4,7 +4,7 @@
 //! as its signature key without changing a stored or sent byte.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
     str::FromStr,
@@ -23,7 +23,7 @@ use crate::{
     },
     light_client::{CircuitField, ToFieldsLightClientCompat},
     qc::QcParams,
-    signature_key::{BLSPubKey, verify_bls},
+    signature_key::{BLSPubKey, assemble_bls, check_bls, sign_bls, verify_bls},
     slh_dsa::{
         CertificateError, CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey,
         SlhDsaQc, SlhDsaSignature,
@@ -76,13 +76,8 @@ impl SignatureKey for ConsensusPubKey {
         private_key: &Self::PrivateKey,
         data: &[u8],
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
-        let ConsensusSignature::SlhDsa(slh_dsa) = Self::sign(private_key, data, SchemeId::SlhDsa)?
-        else {
-            unreachable!("an SLH-DSA secret makes SLH-DSA signatures");
-        };
-        let ConsensusSignature::Bls(bls) = Self::sign(private_key, data, SchemeId::Bls)? else {
-            unreachable!("a BLS secret makes BLS signatures");
-        };
+        let slh_dsa = sign_slh_dsa(private_key, data)?;
+        let bls = sign_bls(private_key.bls(), data)?;
         Ok(ConsensusSignature::Dual(bls, slh_dsa))
     }
 
@@ -122,18 +117,26 @@ impl SignatureKey for ConsensusPubKey {
                 entries.len()
             )));
         }
-        BLSPubKey::check(
+        check_bls(
             &BLSPubKey::public_parameter(&bls_entries(entries)?, real_qc_pp.threshold),
             data,
-            &ConsensusQc::Bls(aggregate.clone(), certificate.signers().to_bitvec()),
+            &(aggregate.clone(), certificate.signers().to_bitvec()),
         )?;
+        // Every voter signs the same data, so a signer whose record names another signer's key
+        // could count with a copy of that signer's SLH-DSA signature.
+        let mut used = BTreeSet::new();
         let signers = certificate.signers().iter_ones();
         for (entry, signature) in signers.zip(certificate.signatures()) {
-            let Some(Self::SlhDsa(key)) = registered[entry] else {
+            let Some(Some(Self::SlhDsa(key))) = registered.get(entry) else {
                 return Err(SignatureError::ParameterError(format!(
                     "stake table entry {entry} signed without a registered SLH-DSA key"
                 )));
             };
+            if !used.insert(key) {
+                return Err(SignatureError::ParameterError(format!(
+                    "stake table entry {entry} signed with the SLH-DSA key of another signer"
+                )));
+            }
             key.verify(data, signature).map_err(|err| {
                 SignatureError::VerificationError(format!(
                     "the SLH-DSA signature of stake table entry {entry} does not verify: {err}"
@@ -157,17 +160,7 @@ impl SignatureKey for ConsensusPubKey {
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
         match scheme {
             SchemeId::Bls => BLSPubKey::sign(private_key, data, SchemeId::Bls),
-            SchemeId::SlhDsa => {
-                let secret = private_key.slh_dsa().ok_or_else(|| {
-                    SignatureError::ParameterError(
-                        "the private key holds no SLH-DSA secret".to_string(),
-                    )
-                })?;
-                secret
-                    .sign(data)
-                    .map(ConsensusSignature::SlhDsa)
-                    .map_err(|err| SignatureError::ParameterError(err.to_string()))
-            },
+            SchemeId::SlhDsa => sign_slh_dsa(private_key, data).map(ConsensusSignature::SlhDsa),
         }
     }
 
@@ -528,16 +521,27 @@ fn assemble_dual(
                 "a dual certificate needs dual signatures only".to_string(),
             ));
         };
-        bls.insert(index, ConsensusSignature::Bls(bls_half.clone()));
+        bls.insert(index, bls_half.clone());
         slh_dsa.push(slh_dsa_half.clone());
     }
     let entries = bls_entries(real_qc_pp.stake_entries)?;
     let params = BLSPubKey::public_parameter(&entries, real_qc_pp.threshold);
-    let ConsensusQc::Bls(aggregate, signers) = BLSPubKey::assemble(&params, &bls)? else {
-        unreachable!("a BLS key assembles BLS certificates");
-    };
+    let (aggregate, signers) = assemble_bls(&params, &bls)?;
     let certificate = SlhDsaQc::new(signers, slh_dsa).map_err(certificate_error)?;
     Ok(ConsensusQc::Dual(aggregate, certificate))
+}
+
+/// `private_key`'s SLH-DSA signature over `data`.
+fn sign_slh_dsa(
+    private_key: &ConsensusPrivKey,
+    data: &[u8],
+) -> Result<SlhDsaSignature, SignatureError> {
+    let secret = private_key.slh_dsa().ok_or_else(|| {
+        SignatureError::ParameterError("the private key holds no SLH-DSA secret".to_string())
+    })?;
+    secret
+        .sign(data)
+        .map_err(|err| SignatureError::ParameterError(err.to_string()))
 }
 
 fn certificate_error(error: CertificateError) -> SignatureError {

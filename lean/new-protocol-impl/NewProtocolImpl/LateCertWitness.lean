@@ -2291,7 +2291,7 @@ theorem sync : Synchrony (net hv) 33 4 33 where
     · exact by_same hv 14 (fun m hm => recv_T3 hm) (Or.inl h14)
   timeoutCatchUp k hk v hrep :=
     (Kit.catchUp_vacuous (N := net hv) (tm := tm) (fun _ _ => rfl) (fun _ _ _ => rfl) tm_succ 13
-      (fun m vote hout _ => by rcases sent_timeout hout with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> omega) hrep).elim
+      (fun m vote hout _ => by lia [sent_timeout hout]) hrep).elim
   timeoutLockSpread tc k hk n hin k' hk' hm _ := by
     simp only [net_time hv]
     rcases received_tc hin with ⟨rfl, -⟩ | ⟨rfl, h14⟩

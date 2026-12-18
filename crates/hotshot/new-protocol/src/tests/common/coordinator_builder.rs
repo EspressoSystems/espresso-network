@@ -77,6 +77,7 @@ pub async fn build_test_coordinator<T: RunnerTypes>(
     epoch_height: u64,
     view_timeout: Duration,
     upgrade: UpgradeSetup<T>,
+    withhold_certificates_from: Option<EpochNumber>,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
 ) -> Coordinator<T, TestStorage<T>> {
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
@@ -118,6 +119,9 @@ pub async fn build_test_coordinator<T: RunnerTypes>(
         initial_leaf,
         epoch_length(epoch_height),
     );
+    if let Some(epoch) = withhold_certificates_from {
+        consensus.withhold_certificates_from(epoch);
+    }
 
     let vid_disperser = VidDisperser::new(
         membership.clone(),

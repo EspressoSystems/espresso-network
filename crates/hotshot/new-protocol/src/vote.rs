@@ -19,7 +19,7 @@ use std::{
     panic::resume_unwind,
 };
 
-pub(crate) use accumulate::{Cert, CheckedAccumulator};
+pub(crate) use accumulate::{Cert, CheckedAccumulator, vote_commitment};
 use alloy::primitives::U256;
 use committable::Committable;
 use hotshot_contract_adapter::light_client::derive_signed_state_digest;
@@ -50,7 +50,7 @@ use tokio_util::task::JoinMap;
 use tracing::{error, info, warn};
 
 use crate::{
-    cert_verifier::{ValidCert, verify_signatures, verify_timeout3},
+    cert_verifier::{ValidCert, verify_signatures, verify_timeout3, verify_upgrade_certificate},
     message::{Certificate1, TimeoutBallot, Vote1},
 };
 
@@ -179,11 +179,14 @@ where
 /// A vote for an upgrade that crosses the signing version counts only with
 /// both its signatures, the SLH-DSA one by the key registered for the voter.
 /// Both are checked when the vote arrives, and the dual certificate is
-/// assembled from checked votes only. Other votes are counted as a
-/// [`SimpleTally`] counts them.
+/// assembled from checked votes only. A registered key counts for the first
+/// voter it is checked for only. Other votes are counted as a [`SimpleTally`]
+/// counts them.
 pub struct UpgradeTally<T: NodeType> {
     plain: SimpleTally<T, UpgradeVote2<T>, UpgradeThreshold>,
     dual: VoteAccumulator<T, UpgradeVote2<T>, UpgradeCertificate2<T>>,
+    /// The voter each registered SLH-DSA key counts for.
+    dual_voters: HashMap<T::SignatureKey, T::SignatureKey>,
     membership: EpochMembership<T>,
     upgrade_lock: UpgradeLock<T>,
 }
@@ -196,6 +199,7 @@ impl<T: NodeType> Tally<T> for UpgradeTally<T> {
         Self {
             plain: SimpleTally::new(m.clone(), l.clone()),
             dual: VoteAccumulator::new(l.clone()),
+            dual_voters: HashMap::new(),
             membership: m,
             upgrade_lock: l,
         }
@@ -213,11 +217,16 @@ impl<T: NodeType> Tally<T> for UpgradeTally<T> {
         if !vote.date().crosses_signing_version() {
             return self.plain.add(vote);
         }
-        if !self.is_valid_dual_vote(&vote) {
+        let registered = self.registered_key_of_valid_dual_vote(&vote)?;
+        if !self.counts_for(registered, vote.signing_key()) {
+            warn!(view = %vote.view_number(), signer = %vote.signing_key(), "upgrade vote with the registered SLH-DSA key of another voter");
             return None;
         }
         match self.dual.accumulate(&vote, self.membership.clone())? {
             Ok(cert) => {
+                debug_assert!(
+                    verify_upgrade_certificate(&cert, &self.membership, &self.upgrade_lock).is_ok()
+                );
                 info!(view = %cert.view_number(), "dual upgrade certificate formed");
                 let epoch = cert.data.epoch;
                 Some(ValidCert::new(cert, epoch))
@@ -231,30 +240,31 @@ impl<T: NodeType> Tally<T> for UpgradeTally<T> {
 }
 
 impl<T: NodeType> UpgradeTally<T> {
-    /// Whether both signatures of `vote` verify, the SLH-DSA one under the key
-    /// registered for its signer.
-    fn is_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> bool {
-        let commit = match VersionedVoteData::new(
-            vote.date().clone(),
-            vote.view_number(),
-            &self.upgrade_lock,
-        ) {
-            Ok(data) => data.commit(),
-            Err(err) => {
-                warn!(%err, "failed to generate versioned vote data");
-                return false;
-            },
-        };
+    /// The SLH-DSA key registered for the signer of `vote`, when both
+    /// signatures of `vote` verify, the SLH-DSA one under that key.
+    fn registered_key_of_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> Option<T::SignatureKey> {
+        let commit = vote_commitment(vote, &self.upgrade_lock)?;
         let signer = vote.signing_key();
         let Some(registered) = self.membership.registered_slh_dsa_key(&signer) else {
             warn!(view = %vote.view_number(), %signer, "upgrade vote from a voter without a registered SLH-DSA key");
-            return false;
+            return None;
         };
-        let valid = signer.validate_dual(&registered, &vote.signature(), commit.as_ref());
-        if !valid {
+        if !signer.validate_dual(&registered, &vote.signature(), commit.as_ref()) {
             warn!(view = %vote.view_number(), %signer, "upgrade vote without both valid signatures");
+            return None;
         }
-        valid
+        Some(registered)
+    }
+
+    /// Whether `registered` counts for `signer`: every voter signs the same
+    /// data, so a voter whose record names another voter's key could count
+    /// with a copy of that voter's SLH-DSA signature.
+    fn counts_for(&mut self, registered: T::SignatureKey, signer: T::SignatureKey) -> bool {
+        let counted = self
+            .dual_voters
+            .entry(registered)
+            .or_insert_with(|| signer.clone());
+        *counted == signer
     }
 }
 

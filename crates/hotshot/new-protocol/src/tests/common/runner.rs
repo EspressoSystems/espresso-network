@@ -224,10 +224,20 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// Extra setup of every node's membership, after the node type built it.
     membership_hook: Option<MembershipHook<T>>,
 
+    /// The first epoch whose certificates no node relays. Every epoch's are
+    /// relayed by default.
+    withhold_certificates_from: Option<EpochNumber>,
+
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
     #[builder(skip)]
     node_locks: Vec<Option<UpgradeLock<T>>>,
+
+    /// The views each node timed out in, exposed so tests can assert that a
+    /// node kept up: a run passes with one node behind, as long as a quorum
+    /// decides every view.
+    #[builder(skip)]
+    node_timeouts: Vec<BTreeSet<ViewNumber>>,
 }
 
 #[derive(Debug)]
@@ -382,12 +392,24 @@ impl<T: RunnerTypes> NetworkRunner<T> {
         result
     }
 
+    /// Whether a node change moves a node to another address.
+    fn moves_a_node(&self) -> bool {
+        self.node_changes
+            .iter()
+            .flat_map(|(_, changes)| changes)
+            .any(|change| matches!(change.action, NodeAction::RestartAt(_)))
+    }
+
     pub fn node_storages(&self) -> &[TestStorage<T>] {
         &self.node_storages
     }
 
     pub fn decided_transactions(&self) -> &BTreeMap<ViewNumber, Vec<Commitment<TestTransaction>>> {
         &self.decided_transactions
+    }
+
+    pub fn node_timeouts(&self) -> &[BTreeSet<ViewNumber>] {
+        &self.node_timeouts
     }
 
     pub fn node_locks(&self) -> &[Option<UpgradeLock<T>>] {
@@ -465,6 +487,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             "stake table schedules are incompatible with blocked_pairs: scheduled connect infos \
              are applied at epoch changes and would heal the partition"
         );
+        assert!(
+            self.key_switch_epoch.is_none_or(|epoch| epoch >= 3),
+            "key_switch_epoch must be 3 or later: epochs 1 and 2 run on the stake tables set at \
+             genesis"
+        );
 
         self.node_storages = (0..self.num_nodes)
             .map(|_| TestStorage::default())
@@ -495,11 +522,17 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                 (keypair, keys, addr)
             })
             .collect::<Vec<_>>();
+        let dual_key = parties.iter().any(|(_, keys, _)| keys.all_keys.len() > 1);
         assert!(
-            self.blocked_pairs.is_empty()
-                || parties.iter().all(|(_, keys, _)| keys.all_keys.len() == 1),
+            !dual_key || self.blocked_pairs.is_empty(),
             "a dual-key network is incompatible with blocked_pairs: every validator's connect \
              info carries its real address, so the first epoch change would heal the partition"
+        );
+        assert!(
+            !dual_key || !self.moves_a_node(),
+            "a dual-key network is incompatible with NodeAction::RestartAt: every validator's \
+             connect info keeps its first address, so a moved node is unreachable under its \
+             SLH-DSA key"
         );
         let connect_infos: Vec<PeerConnectInfo> = parties
             .iter()
@@ -557,6 +590,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                     lock: upgrade_lock,
                     config: self.upgrade_config.clone(),
                 },
+                self.withhold_certificates_from,
                 external_tx,
             )
             .await;
@@ -697,6 +731,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                         lock: upgrade_lock,
                                         config: self.upgrade_config.clone(),
                                     },
+                                    self.withhold_certificates_from,
                                     external_tx,
                                 )
                                 .await;
@@ -778,9 +813,10 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             }
         }
 
+        self.node_timeouts = node_timeouts;
         Self::verify_correctness(
             &node_commits,
-            &node_timeouts,
+            &self.node_timeouts,
             &all_expected_failures,
             &self.tolerated_failed_views,
             self.target_decisions,

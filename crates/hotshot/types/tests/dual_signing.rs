@@ -376,6 +376,54 @@ fn check_dual_rejects_a_signer_registered_with_another_key() {
     assert!(result.is_err(), "{result:?}");
 }
 
+/// The second signer's record names the first signer's SLH-DSA key, and its vote copies the first
+/// signer's SLH-DSA half. Each signature verifies, but one SLH-DSA key must not count twice.
+#[test]
+fn check_dual_rejects_two_signers_with_the_same_registered_key() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let params = params(&entries, THRESHOLD);
+    let [first, second] = SIGNERS.map(|index| &validators[index]);
+    let (first_bls, shared) = halves(first, MESSAGE);
+    let signatures = BTreeMap::from([
+        (SIGNERS[0], Sig::Dual(first_bls, shared.clone())),
+        (SIGNERS[1], Sig::Dual(halves(second, MESSAGE).0, shared)),
+    ]);
+    let mut registered = registered_keys(&validators);
+    registered[SIGNERS[1]] = Some(slh_dsa_form(first));
+    for (&index, signature) in &signatures {
+        let key = registered[index].as_ref().unwrap();
+        let valid = bls_form(&validators[index]).validate_dual(key, signature, MESSAGE);
+        assert!(valid, "signer {index}");
+    }
+    let qc = ConsensusPubKey::assemble(&params, &signatures).unwrap();
+
+    let result = ConsensusPubKey::check_dual(&params, &registered, MESSAGE, &qc);
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Every non-signer is registered with the first signer's key, so non-signers share it with a
+/// signer and with each other. Only signers count.
+#[test]
+fn check_dual_accepts_non_signers_sharing_a_signers_registered_key() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let mut registered = registered_keys(&validators);
+    for (index, key) in registered.iter_mut().enumerate() {
+        if !SIGNERS.contains(&index) {
+            *key = Some(slh_dsa_form(&validators[SIGNERS[0]]));
+        }
+    }
+
+    ConsensusPubKey::check_dual(
+        &params(&entries, THRESHOLD),
+        &registered,
+        MESSAGE,
+        &dual_certificate(&validators),
+    )
+    .unwrap();
+}
+
 #[test]
 fn check_dual_rejects_registered_keys_of_another_length() {
     let validators = validators();
@@ -390,6 +438,51 @@ fn check_dual_rejects_registered_keys_of_another_length() {
         let result = ConsensusPubKey::check_dual(&params, registered, MESSAGE, &qc);
         assert!(result.is_err(), "{} keys: {result:?}", registered.len());
     }
+}
+
+/// The certificate is assembled over the table and the outsider after it, and the outsider signs:
+/// it has a bit past the end of the table.
+#[test]
+fn check_dual_rejects_more_signer_bits_than_entries() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let registered = registered_keys(&validators);
+    let outsider = validator(OUTSIDER);
+    let longer = bls_table_and_outsider(&validators);
+    let longer_params = params(&longer, THRESHOLD);
+    let mut longer_registered = registered.clone();
+    longer_registered.push(Some(slh_dsa_form(&outsider)));
+    let mut signatures = dual_signatures(&validators, &SIGNERS);
+    signatures.insert(entries.len(), dual_signature(&outsider));
+    let qc = ConsensusPubKey::assemble(&longer_params, &signatures).unwrap();
+    ConsensusPubKey::check_dual(&longer_params, &longer_registered, MESSAGE, &qc).unwrap();
+    assert!(qc.signer_bits()[entries.len()]);
+
+    let result =
+        ConsensusPubKey::check_dual(&params(&entries, THRESHOLD), &registered, MESSAGE, &qc);
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// The certificate is assembled over the table without its last entry, which does not sign.
+#[test]
+fn check_dual_rejects_fewer_signer_bits_than_entries() {
+    let validators = validators();
+    let entries = bls_table(&validators);
+    let shorter = &validators[..validators.len() - 1];
+    let shorter_entries = bls_table(shorter);
+    let shorter_params = params(&shorter_entries, THRESHOLD);
+    let qc =
+        ConsensusPubKey::assemble(&shorter_params, &dual_signatures(shorter, &SIGNERS)).unwrap();
+    ConsensusPubKey::check_dual(&shorter_params, &registered_keys(shorter), MESSAGE, &qc).unwrap();
+    assert_eq!(qc.signer_bits().len(), entries.len() - 1);
+
+    let result = ConsensusPubKey::check_dual(
+        &params(&entries, THRESHOLD),
+        &registered_keys(&validators),
+        MESSAGE,
+        &qc,
+    );
+    assert!(result.is_err(), "{result:?}");
 }
 
 /// A plain certificate of either scheme by the same signers.
@@ -600,6 +693,16 @@ fn bits_of(signers: &[usize]) -> BitVec {
 
 fn bls_table(validators: &[ConsensusPrivKey]) -> Vec<Entry> {
     table(validators, bls_form)
+}
+
+/// The BLS table of `validators` with one entry more after it: the outsider's, with a stake of one.
+fn bls_table_and_outsider(validators: &[ConsensusPrivKey]) -> Vec<Entry> {
+    let mut entries = bls_table(validators);
+    entries.push(StakeTableEntry {
+        stake_key: bls_form(&validator(OUTSIDER)),
+        stake_amount: U256::from(1),
+    });
+    entries
 }
 
 fn slh_dsa_table(validators: &[ConsensusPrivKey]) -> Vec<Entry> {

@@ -181,34 +181,24 @@ fn key_file_with_a_bls_key_in_the_slh_dsa_entry_fails() {
 }
 
 #[test]
-fn signing_release_rejects_key_file_without_slh_dsa_entry() {
+fn key_file_without_slh_dsa_entry_has_no_slh_dsa_secret() {
     let base = base_keys();
     let file = key_file(&base, None);
 
-    let result = KeySet::try_from(key_file_options(file.path().to_path_buf()));
+    let keys = KeySet::try_from(key_file_options(file.path().to_path_buf())).unwrap();
 
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("no SLH-DSA key provided")
-    );
+    assert!(keys.slh_dsa.is_none());
 }
 
 // e. No SLH-DSA key anywhere.
 
 #[test]
-fn signing_release_rejects_explicit_keys_without_slh_dsa_key() {
+fn explicit_keys_without_slh_dsa_key_have_no_slh_dsa_secret() {
     let base = base_keys();
 
-    let result = KeySet::try_from(explicit_options(&base));
+    let keys = KeySet::try_from(explicit_options(&base)).unwrap();
 
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("no SLH-DSA key provided")
-    );
+    assert!(keys.slh_dsa.is_none());
 }
 
 // f. When the SLH-DSA secret is required.
@@ -269,6 +259,55 @@ fn mnemonic_derivation_gives_pinned_slh_dsa_keys() {
         let public_key = derived_slh_dsa(PHRASE, Some(index)).public_key();
         assert_eq!(public_key.to_string(), expected, "index {index}");
     }
+}
+
+// h. The SLH-DSA check at node start-up.
+
+#[test]
+fn key_set_with_an_slh_dsa_secret_passes_the_start_up_check_at_every_version() {
+    let keys = KeySet::from_mnemonic(mnemonic(PHRASE), None).unwrap();
+
+    for max_supported in [version(0, 7), SLH_DSA_VERSION, version(0, 9)] {
+        keys.check_slh_dsa_secret(max_supported)
+            .unwrap_or_else(|err| panic!("check failed at {max_supported}: {err:#}"));
+    }
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_passes_the_start_up_check_before_the_signing_version() {
+    let keys = KeySet::try_from(explicit_options(&base_keys())).unwrap();
+
+    keys.check_slh_dsa_secret(version(0, 7))
+        .unwrap_or_else(|err| panic!("check failed before the signing version: {err:#}"));
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_fails_the_start_up_check_at_the_signing_version() {
+    assert_start_up_check_fails_without_slh_dsa_secret(SLH_DSA_VERSION);
+}
+
+#[test]
+fn key_set_without_an_slh_dsa_secret_fails_the_start_up_check_after_the_signing_version() {
+    assert_start_up_check_fails_without_slh_dsa_secret(version(0, 9));
+}
+
+/// A key set of explicit staking and state keys only fails the start-up check at `max_supported`,
+/// with an error that names SLH-DSA.
+fn assert_start_up_check_fails_without_slh_dsa_secret(max_supported: versions::Version) {
+    let keys = KeySet::try_from(explicit_options(&base_keys())).unwrap();
+    assert!(
+        keys.slh_dsa.is_none(),
+        "the key set holds an SLH-DSA secret"
+    );
+
+    let err = keys
+        .check_slh_dsa_secret(max_supported)
+        .expect_err("a key set without an SLH-DSA secret passed the check");
+
+    assert!(
+        err.to_string().contains("SLH-DSA"),
+        "the error does not name SLH-DSA: {err:#}"
+    );
 }
 
 fn mnemonic(phrase: &str) -> Mnemonic<English> {

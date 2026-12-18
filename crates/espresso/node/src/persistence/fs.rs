@@ -16,10 +16,10 @@ use clap::Parser;
 use espresso_types::{
     AuthenticatedValidatorMap, Header, Leaf2, NetworkConfig, Payload, RegisteredValidatorMap,
     SeqTypes, StakeTableHash,
-    traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
+    traits::{EventsPersistenceRead, EventsScan, MembershipPersistence, StakeTuple},
     v0::traits::{EventConsumer, PersistenceOptions, SequencerPersistence, StateCertPersistence},
     v0_3::{
-        AuthenticatedValidator, EventKey, IndexedStake, RegisteredValidator, RewardAmount,
+        AuthenticatedValidator, EventKey, Fetcher, IndexedStake, RegisteredValidator, RewardAmount,
         StakeTableEvent,
     },
 };
@@ -69,20 +69,6 @@ fn deserialize_stake_table(bytes: &[u8]) -> anyhow::Result<(StakeTuple, bool)> {
     // Try current format (both keys as Option<KEY>, with slh_dsa_key, and the scheme).
     if let Ok(stake) = bincode::deserialize::<StakeTuple>(bytes) {
         return Ok((stake, false));
-    }
-
-    // Pre-scheme: the current validators without the scheme, which is BLS for every table
-    // stored before it was kept.
-    type PreSchemeTuple = (
-        AuthenticatedValidatorMap,
-        Option<RewardAmount>,
-        Option<StakeTableHash>,
-    );
-    if let Ok(pre_scheme) = bincode::deserialize::<PreSchemeTuple>(bytes) {
-        return Ok((
-            (pre_scheme.0, pre_scheme.1, pre_scheme.2, SchemeId::Bls),
-            true,
-        ));
     }
 
     // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
@@ -1798,7 +1784,7 @@ impl MembershipPersistence for Persistence {
         let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
 
         // check if the last l1 events is higher than the incoming one
-        if last_l1_finalized_path.exists() {
+        let event_set = if last_l1_finalized_path.exists() {
             let bytes = fs::read(&last_l1_finalized_path).with_context(|| {
                 format!("Failed to read file at path: {last_l1_finalized_path:?}")
             })?;
@@ -1814,34 +1800,18 @@ impl MembershipPersistence for Persistence {
                 tracing::debug!(?persisted_l1_block, ?to_l1_block, "stored l1 is greater");
                 return Ok(());
             }
-        }
+            // The blocks from here on are searched for the events this release asks for, which
+            // are fewer than those of a later release that recorded its event set.
+            read_event_set(&events_dir, persisted_l1_block)?.min(Fetcher::EVENT_SET_VERSION)
+        } else {
+            // A new scan covers the events this release asks for.
+            Fetcher::EVENT_SET_VERSION
+        };
 
-        // stores each event in a separate file
-        // this can cause performance issue when, for example, reading all the files
-        // However, the plan is to remove file system completely in future
-        for (event_key, event) in events {
-            let (block_number, event_index) = event_key;
-            // file name is like block_index.json
-            let filename = format!("{block_number}_{event_index}");
-            let file_path = events_dir.join(filename).with_extension("json");
-
-            if file_path.exists() {
-                continue;
-            }
-
-            inner
-                .replace(
-                    &file_path,
-                    |_| Ok(true),
-                    |file| {
-                        let writer = BufWriter::new(file);
-
-                        serde_json::to_writer_pretty(writer, &event)?;
-                        Ok(())
-                    },
-                )
-                .context("Failed to write event to file")?;
-        }
+        write_events(&mut inner, &events_dir, events)?;
+        // Before the cursor: a cursor past the block of the event set is the scan of a release
+        // that wrote none.
+        write_event_set(&mut inner, &events_dir, event_set, to_l1_block)?;
 
         // update the l1 block for which we have processed events
         inner.replace(
@@ -1965,6 +1935,38 @@ impl MembershipPersistence for Persistence {
         }
     }
 
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        let inner = self.inner.read().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
+        if !last_l1_finalized_path.exists() {
+            return Ok(None);
+        }
+        let last_l1_block = u64::from_le_bytes(read_bytes(&last_l1_finalized_path)?);
+
+        Ok(Some(EventsScan {
+            last_l1_block,
+            event_set: read_event_set(&events_dir, last_l1_block)?,
+        }))
+    }
+
+    async fn store_rescanned_events(
+        &self,
+        event_set: u32,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.write().await;
+        let events_dir = inner.stake_table_dir_path().join("events");
+        let last_l1_finalized_path = events_dir.join("last_l1_finalized").with_extension("bin");
+        let last_l1_block = u64::from_le_bytes(
+            read_bytes(&last_l1_finalized_path).context("no scan of stake table events")?,
+        );
+
+        // The event set last: it is never recorded without the events.
+        write_events(&mut inner, &events_dir, events)?;
+        write_event_set(&mut inner, &events_dir, event_set, last_l1_block)
+    }
+
     async fn delete_stake_tables(&self) -> anyhow::Result<()> {
         let inner = self.inner.write().await;
         let events_dir = inner.stake_table_dir_path().join("events");
@@ -2054,6 +2056,91 @@ impl MembershipPersistence for Persistence {
 
         Ok(values[start..end].to_vec())
     }
+}
+
+/// Write each stake table event to its own file, keeping the files that exist.
+fn write_events(
+    inner: &mut Inner,
+    events_dir: &Path,
+    events: Vec<(EventKey, StakeTableEvent)>,
+) -> anyhow::Result<()> {
+    // stores each event in a separate file
+    // this can cause performance issue when, for example, reading all the files
+    // However, the plan is to remove file system completely in future
+    for (event_key, event) in events {
+        let (block_number, event_index) = event_key;
+        // file name is like block_index.json
+        let filename = format!("{block_number}_{event_index}");
+        let file_path = events_dir.join(filename).with_extension("json");
+
+        if file_path.exists() {
+            continue;
+        }
+
+        inner
+            .replace(
+                &file_path,
+                |_| Ok(true),
+                |file| {
+                    let writer = BufWriter::new(file);
+
+                    serde_json::to_writer_pretty(writer, &event)?;
+                    Ok(())
+                },
+            )
+            .context("Failed to write event to file")?;
+    }
+    Ok(())
+}
+
+/// The file that holds the event set which the stored scan of stake table events covers.
+fn event_set_path(events_dir: &Path) -> PathBuf {
+    events_dir.join("event_set_version").with_extension("bin")
+}
+
+/// Record that the scan covers `event_set` up to the L1 block `scanned_to`.
+fn write_event_set(
+    inner: &mut Inner,
+    events_dir: &Path,
+    event_set: u32,
+    scanned_to: u64,
+) -> anyhow::Result<()> {
+    let mut bytes = event_set.to_le_bytes().to_vec();
+    bytes.extend(scanned_to.to_le_bytes());
+    inner
+        .replace(
+            &event_set_path(events_dir),
+            |_| Ok(true),
+            |mut file| Ok(file.write_all(&bytes)?),
+        )
+        .context("Failed to write the event set version")
+}
+
+/// The event set that the scan with the cursor at `last_l1_block` covers.
+///
+/// A release that knows no event set moves the cursor and leaves this file, or wrote none. So a
+/// cursor past the block in the file, or one with no file, is of a scan that covers only the
+/// first event set.
+fn read_event_set(events_dir: &Path, last_l1_block: u64) -> anyhow::Result<u32> {
+    let path = event_set_path(events_dir);
+    if !path.exists() {
+        return Ok(1);
+    }
+    let bytes: [u8; 12] = read_bytes(&path)?;
+    let (event_set, scanned_to) = bytes.split_at(4);
+    if last_l1_block > u64::from_le_bytes(scanned_to.try_into()?) {
+        return Ok(1);
+    }
+    Ok(u32::from_le_bytes(event_set.try_into()?))
+}
+
+/// The first `N` bytes of the file at `path`.
+fn read_bytes<const N: usize>(path: &Path) -> anyhow::Result<[u8; N]> {
+    let mut buf = [0; N];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .with_context(|| format!("Failed to read {N} bytes from file at path: {path:?}"))?;
+    Ok(buf)
 }
 
 /// Get all paths under `dir` whose name is of the form <view number>.txt.
@@ -2426,6 +2513,73 @@ mod test {
         }
     }
 
+    /// A cursor with no event set file is of a release that knew the first event set.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_stored_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        storage.store_events(7, vec![]).await.unwrap();
+        let events_dir = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("events");
+        fs::remove_file(event_set_path(&events_dir)).unwrap();
+
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            Some(EventsScan {
+                last_l1_block: 7,
+                event_set: 1
+            })
+        );
+    }
+
+    /// A release that knows no event set moves the cursor and leaves the event set file. The
+    /// blocks it scanned must be scanned again.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_continued_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+        let scan = |last_l1_block, event_set| {
+            Some(EventsScan {
+                last_l1_block,
+                event_set,
+            })
+        };
+
+        storage.store_events(7, vec![]).await.unwrap();
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            scan(7, Fetcher::EVENT_SET_VERSION)
+        );
+
+        let events_dir = storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join("events");
+        fs::write(events_dir.join("last_l1_finalized.bin"), 9u64.to_le_bytes()).unwrap();
+        assert_eq!(storage.load_events_scan().await.unwrap(), scan(9, 1));
+
+        storage.store_events(10, vec![]).await.unwrap();
+        assert_eq!(storage.load_events_scan().await.unwrap(), scan(10, 1));
+
+        storage
+            .store_rescanned_events(Fetcher::EVENT_SET_VERSION, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            scan(10, Fetcher::EVENT_SET_VERSION)
+        );
+    }
+
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_store_all_validators_authenticated_and_unauthenticated() {
         use std::collections::HashMap;
@@ -2715,28 +2869,6 @@ mod test {
         );
     }
 
-    /// A stake file stored before stake tables had a scheme loads as BLS.
-    #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_load_stake_file_without_scheme_as_bls() {
-        use crate::persistence::tests::validators_with_both_keys;
-
-        let tmp = Persistence::tmp_storage().await;
-        let storage = Persistence::options(&tmp).create().await.unwrap();
-        let stake = authenticated_map(validators_with_both_keys());
-        let reward = Some(RewardAmount(alloy::primitives::U256::from(21_000)));
-        let hash = Some(espresso_types::StakeTableState::default().commit());
-        write_stake_file_without_scheme(&storage, 3, &stake, reward, hash).await;
-
-        assert_eq!(
-            storage.load_stake(EpochNumber::new(3)).await.unwrap(),
-            Some((stake.clone(), reward, hash, SchemeId::Bls))
-        );
-        assert_eq!(
-            storage.load_latest_stake(10).await.unwrap().unwrap(),
-            vec![(EpochNumber::new(3), (stake, reward), hash, SchemeId::Bls)]
-        );
-    }
-
     /// A stake file stored before stake tables had a scheme and one stored with the SLH-DSA
     /// scheme load side by side, each with its own scheme.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -2745,10 +2877,11 @@ mod test {
 
         let tmp = Persistence::tmp_storage().await;
         let storage = Persistence::options(&tmp).create().await.unwrap();
+        let old = authenticated_map(slh_dsa_test_validators());
         let stake = authenticated_map(validators_with_both_keys());
         let reward = Some(RewardAmount(alloy::primitives::U256::from(22_000)));
         let hash = Some(espresso_types::StakeTableState::default().commit());
-        write_stake_file_without_scheme(&storage, 3, &stake, reward, hash).await;
+        write_stake_file_without_scheme(&storage, 3, &old, reward, hash).await;
         storage
             .store_stake(
                 EpochNumber::new(4),
@@ -2766,18 +2899,13 @@ mod test {
         );
         assert_eq!(
             storage.load_stake(EpochNumber::new(3)).await.unwrap(),
-            Some((stake.clone(), reward, hash, SchemeId::Bls))
+            Some((old.clone(), reward, hash, SchemeId::Bls))
         );
         assert_eq!(
             storage.load_latest_stake(10).await.unwrap().unwrap(),
             vec![
-                (
-                    EpochNumber::new(4),
-                    (stake.clone(), reward),
-                    hash,
-                    SchemeId::SlhDsa
-                ),
-                (EpochNumber::new(3), (stake, reward), hash, SchemeId::Bls),
+                (EpochNumber::new(4), (stake, reward), hash, SchemeId::SlhDsa),
+                (EpochNumber::new(3), (old, reward), hash, SchemeId::Bls),
             ]
         );
     }
@@ -2790,10 +2918,11 @@ mod test {
 
         let tmp = Persistence::tmp_storage().await;
         let storage = Persistence::options(&tmp).create().await.unwrap();
+        let old = authenticated_map(slh_dsa_test_validators());
         let stake = authenticated_map(validators_with_both_keys());
         let reward = Some(RewardAmount(alloy::primitives::U256::from(23_000)));
         let hash = Some(espresso_types::StakeTableState::default().commit());
-        write_stake_file_without_scheme(&storage, 3, &stake, reward, hash).await;
+        write_stake_file_without_scheme(&storage, 3, &old, reward, hash).await;
 
         storage
             .store_stake(
@@ -2811,11 +2940,9 @@ mod test {
         );
     }
 
-    /// A stake file stored with a scheme still reads in the format without it, so a binary
-    /// from before the scheme, which reads the validators, the reward and the hash, can run on
-    /// it after a rollback: the scheme is the last element, and bincode ignores trailing bytes.
+    /// A stake file whose scheme this binary does not know fails to load, under any scheme.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn test_stake_file_with_scheme_reads_in_the_format_without_scheme() {
+    async fn test_load_stake_file_with_an_unknown_scheme_fails() {
         use crate::persistence::tests::validators_with_both_keys;
 
         let tmp = Persistence::tmp_storage().await;
@@ -2824,13 +2951,7 @@ mod test {
         let reward = Some(RewardAmount(alloy::primitives::U256::from(24_000)));
         let hash = Some(espresso_types::StakeTableState::default().commit());
         storage
-            .store_stake(
-                EpochNumber::new(5),
-                stake.clone(),
-                reward,
-                hash,
-                SchemeId::SlhDsa,
-            )
+            .store_stake(EpochNumber::new(5), stake, reward, hash, SchemeId::SlhDsa)
             .await
             .unwrap();
 
@@ -2840,16 +2961,85 @@ mod test {
             .await
             .stake_table_dir_path()
             .join("5.txt");
-        let read_without_scheme: (
-            AuthenticatedValidatorMap,
-            Option<RewardAmount>,
-            Option<StakeTableHash>,
-        ) = bincode::deserialize(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(read_without_scheme, (stake, reward, hash));
+        let mut bytes = fs::read(&path).unwrap();
+        let scheme_start = bytes.len() - 4;
+        assert_eq!(
+            bytes[scheme_start..],
+            bincode::serialize(&SchemeId::SlhDsa).unwrap()
+        );
+        bytes[scheme_start..].copy_from_slice(&7u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = storage
+            .load_stake(EpochNumber::new(5))
+            .await
+            .map(|stake| stake.map(|(.., scheme)| scheme));
+        assert!(
+            loaded.is_err(),
+            "a stake file with an unknown scheme loaded: {loaded:?}"
+        );
     }
 
-    /// Writes `stake` for `epoch` as `store_stake` did before stake tables had a scheme: the
-    /// bincode of the validators, the reward and the hash.
+    /// A one-validator stake table stored before the SLH-DSA key. With one validator, the new
+    /// layout's extra field lines up with the reward and hash tags, so only the end of the input
+    /// stops it; every reward and hash combination must still fall back to the old layout.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+
+        let [validator, _] = slh_dsa_test_validators();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let path = storage.inner.read().await.stake_table_dir_path();
+        fs::create_dir_all(&path).unwrap();
+        let cases = [
+            (None, None),
+            (None, Some(hash)),
+            (Some(reward), None),
+            (Some(reward), Some(hash)),
+        ];
+        for (epoch, (reward, hash)) in (3u64..).zip(cases) {
+            let stored: (
+                indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
+                Option<RewardAmount>,
+                Option<StakeTableHash>,
+            ) = (
+                [(
+                    validator.account,
+                    ValidatorWithoutSlhDsaKey::from(&validator),
+                )]
+                .into_iter()
+                .collect(),
+                reward,
+                hash,
+            );
+            fs::write(
+                path.join(format!("{epoch}.txt")),
+                bincode::serialize(&stored).unwrap(),
+            )
+            .unwrap();
+
+            let loaded = storage
+                .load_stake(EpochNumber::new(epoch))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                loaded,
+                (
+                    authenticated_map([validator.clone()]),
+                    reward,
+                    hash,
+                    SchemeId::Bls
+                ),
+                "reward {reward:?}, hash {hash:?}"
+            );
+        }
+    }
+
+    /// Writes `stake` for `epoch` as a release from before the SLH-DSA key stored it: the
+    /// validators without `slh_dsa_key`, the reward and the hash, and no scheme.
     async fn write_stake_file_without_scheme(
         storage: &Persistence,
         epoch: u64,
@@ -2858,10 +3048,17 @@ mod test {
         hash: Option<StakeTableHash>,
     ) {
         let stored: (
-            AuthenticatedValidatorMap,
+            indexmap::IndexMap<Address, ValidatorWithoutSlhDsaKey>,
             Option<RewardAmount>,
             Option<StakeTableHash>,
-        ) = (stake.clone(), reward, hash);
+        ) = (
+            stake
+                .values()
+                .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(&**v)))
+                .collect(),
+            reward,
+            hash,
+        );
         let path = storage.inner.read().await.stake_table_dir_path();
         fs::create_dir_all(&path).unwrap();
         fs::write(

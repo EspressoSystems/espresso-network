@@ -960,6 +960,9 @@ pub mod testing {
             StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(contracts).await,
             StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(contracts).await,
             StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(contracts).await,
+            StakeTableContractVersion::V4 => Err(anyhow::anyhow!(
+                "deploying StakeTableV4 is not supported yet"
+            )),
         }
     }
 
@@ -1835,6 +1838,129 @@ pub mod testing {
             last_seen = Some((leaf.height(), epoch));
         }
         panic!("event stream ended before target epoch {target_epoch}, last decide: {last_seen:?}");
+    }
+
+    // Only this crate's tests sign VID shares directly. `cfg(test)` keeps the
+    // helper out of the `testing` feature, which other crates and the dev node
+    // turn on.
+    #[cfg(test)]
+    pub use vid_signing::bls_signed_vid_share;
+
+    #[cfg(test)]
+    mod vid_signing {
+        use std::marker::PhantomData;
+
+        use espresso_types::{PubKey, SeqTypes};
+        use hotshot_types::{
+            consensus_signature::ConsensusPrivKey,
+            data::VidDisperseShare,
+            message::Proposal,
+            simple_vote::HasEpoch,
+            traits::signature_key::{SchemeId, SignatureKey},
+            vote::HasViewNumber,
+        };
+        use serde::de::DeserializeOwned;
+
+        /// Sign a VID share with BLS over its payload commitment, as a node does
+        /// in an epoch whose stake table holds BLS keys.
+        ///
+        /// Nodes sign shares through a `Signer`, which picks the scheme of the
+        /// share's epoch. This helper is for tests that store shares directly.
+        pub fn bls_signed_vid_share<S>(
+            share: S,
+            private_key: &ConsensusPrivKey,
+        ) -> Proposal<SeqTypes, S>
+        where
+            S: Clone
+                + Into<VidDisperseShare<SeqTypes>>
+                + HasViewNumber
+                + HasEpoch
+                + DeserializeOwned,
+        {
+            let signed: VidDisperseShare<SeqTypes> = share.clone().into();
+            let signature =
+                PubKey::sign(private_key, signed.payload_commitment_ref(), SchemeId::Bls)
+                    .expect("BLS signing succeeds");
+            Proposal {
+                data: share,
+                signature,
+                _pd: PhantomData,
+            }
+        }
+
+        mod tests {
+            use std::iter;
+
+            use hotshot_types::{
+                data::{
+                    EpochNumber, ViewNumber,
+                    vid_disperse::{AvidMDisperseShare, AvidmGf2DisperseShare},
+                },
+                vid::{
+                    avidm::{AvidMScheme, init_avidm_param},
+                    avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
+                },
+            };
+
+            use super::*;
+
+            const PAYLOAD: [u8; 64] = [7; 64];
+            const WEIGHTS: [u32; 2] = [1; 2];
+
+            #[test]
+            fn signs_the_payload_commitment_of_an_avidm_share() {
+                let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+                let param = init_avidm_param(WEIGHTS.len()).unwrap();
+                let (payload_commitment, shares) = AvidMScheme::ns_disperse(
+                    &param,
+                    &WEIGHTS,
+                    &PAYLOAD,
+                    iter::once(0..PAYLOAD.len()),
+                )
+                .unwrap();
+                let share = AvidMDisperseShare::<SeqTypes> {
+                    view_number: ViewNumber::new(1),
+                    payload_commitment,
+                    share: shares[0].clone(),
+                    recipient_key: pubkey,
+                    epoch: None,
+                    target_epoch: None,
+                    common: param,
+                };
+
+                let proposal = bls_signed_vid_share(share.clone(), &privkey);
+
+                assert_eq!(proposal.data, share);
+                assert!(pubkey.validate(&proposal.signature, share.payload_commitment.as_ref()));
+            }
+
+            #[test]
+            fn signs_the_payload_commitment_of_an_avidm_gf2_share() {
+                let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+                let param = init_avidm_gf2_param(WEIGHTS.len()).unwrap();
+                let (payload_commitment, common, shares) = AvidmGf2Scheme::ns_disperse(
+                    &param,
+                    &WEIGHTS,
+                    &PAYLOAD,
+                    iter::once(0..PAYLOAD.len()),
+                )
+                .unwrap();
+                let share = AvidmGf2DisperseShare::<SeqTypes> {
+                    view_number: ViewNumber::new(1),
+                    payload_commitment,
+                    share: shares[0].clone(),
+                    recipient_key: pubkey,
+                    epoch: Some(EpochNumber::new(1)),
+                    target_epoch: Some(EpochNumber::new(1)),
+                    common,
+                };
+
+                let proposal = bls_signed_vid_share(share.clone(), &privkey);
+
+                assert_eq!(proposal.data, share);
+                assert!(pubkey.validate(&proposal.signature, share.payload_commitment.as_ref()));
+            }
+        }
     }
 }
 
