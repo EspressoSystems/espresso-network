@@ -1,9 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     ops::Range,
+    sync::Arc,
+    time::Instant,
 };
 
 use committable::Commitment;
+use hotshot_metrics::Histogram;
 use hotshot_types::{
     data::{
         EpochNumber, VidCommitment2, VidDisperseShare2, ViewNumber,
@@ -87,6 +90,10 @@ pub struct VidReconstructor<T: NodeType> {
     tasks: JoinSet<ReconstructResult<T>>,
     calculations: BTreeMap<ViewNumber, AbortHandle>,
     tracer: Option<crate::leader_trace::LeaderTracerHandle>,
+    /// How long each decoding attempt takes.
+    reconstruct_duration: Option<Arc<dyn Histogram>>,
+    /// How long after its view was pinned each payload is reconstructed.
+    payload_duration: Option<Arc<dyn Histogram>>,
 }
 
 pub(crate) struct VidShareAccumulator<T: NodeType> {
@@ -114,6 +121,8 @@ pub(crate) struct VidShareAccumulator<T: NodeType> {
     /// matching the commitment: the disperser is provably faulty and further
     /// attempts are pointless.
     exhausted: bool,
+    /// When the view was pinned to `payload_commitment`.
+    pinned_at: Instant,
 }
 
 impl<T: NodeType> VidReconstructor<T> {
@@ -125,7 +134,21 @@ impl<T: NodeType> VidReconstructor<T> {
             tasks: JoinSet::new(),
             calculations: BTreeMap::new(),
             tracer: None,
+            reconstruct_duration: None,
+            payload_duration: None,
         }
+    }
+
+    /// Records in `reconstruct` how long each decoding attempt takes, and in `payload` how long
+    /// after its view was pinned each payload is reconstructed.
+    pub fn with_metrics(
+        mut self,
+        reconstruct: Option<Arc<dyn Histogram>>,
+        payload: Option<Arc<dyn Histogram>>,
+    ) -> Self {
+        self.reconstruct_duration = reconstruct;
+        self.payload_duration = payload;
+        self
     }
 
     pub fn set_tracer(&mut self, tracer: Option<crate::leader_trace::LeaderTracerHandle>) {
@@ -252,7 +275,11 @@ impl<T: NodeType> VidReconstructor<T> {
                         continue;
                     }
                     self.calculations.remove(&out.view);
-                    self.accumulators.remove(&out.view);
+                    if let Some(accumulator) = self.accumulators.remove(&out.view)
+                        && let Some(histogram) = &self.payload_duration
+                    {
+                        histogram.add_point(accumulator.pinned_at.elapsed().as_secs_f64());
+                    }
                     self.reconstructed.insert(out.view);
                     return Some(Ok(out));
                 },
@@ -328,7 +355,9 @@ impl<T: NodeType> VidReconstructor<T> {
             crate::leader_trace::LeaderEvent::ThresholdShareReachedVMinus1
         );
         let tracer = self.tracer.clone();
+        let duration = self.reconstruct_duration.clone();
         let task = self.tasks.spawn_blocking(move || {
+            let started = Instant::now();
             crate::trace_leader_event!(
                 tracer,
                 view,
@@ -343,6 +372,9 @@ impl<T: NodeType> VidReconstructor<T> {
                 metadata,
                 tracer.clone(),
             );
+            if let Some(duration) = duration {
+                duration.add_point(started.elapsed().as_secs_f64());
+            }
             if result.is_ok() {
                 crate::trace_leader_event!(
                     tracer,
@@ -400,6 +432,7 @@ impl<T: NodeType> VidShareAccumulator<T> {
             shares: BTreeMap::new(),
             seen_keys: HashSet::new(),
             exhausted: false,
+            pinned_at: Instant::now(),
         }
     }
 

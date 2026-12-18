@@ -566,6 +566,12 @@ pub struct ConsensusMetricsValue {
     /// The time a leader took to disperse a block: signing and sending the shares, plus
     /// erasure-coding the payload when the block builder had not
     pub vid_disperse_duration: Box<dyn Histogram>,
+    /// The time a node took to decode a block's payload from VID shares and check it against
+    /// the payload commitment
+    pub vid_reconstruct_duration: Box<dyn Histogram>,
+    /// The time from a proposal pinning a view until the node reconstructed the block's payload
+    /// from VID shares, gathering the shares included
+    pub proposal_to_payload_duration: Box<dyn Histogram>,
 }
 
 impl ConsensusMetricsValue {
@@ -616,6 +622,14 @@ impl ConsensusMetricsValue {
             ),
             vid_disperse_duration: metrics.create_histogram(
                 String::from("vid_disperse_duration"),
+                Some("seconds".to_string()),
+            ),
+            vid_reconstruct_duration: metrics.create_histogram(
+                String::from("vid_reconstruct_duration"),
+                Some("seconds".to_string()),
+            ),
+            proposal_to_payload_duration: metrics.create_histogram(
+                String::from("proposal_to_payload_duration"),
                 Some("seconds".to_string()),
             ),
         }

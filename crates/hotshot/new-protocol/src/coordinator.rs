@@ -374,7 +374,14 @@ where
                 .map(|m| m.consensus.vid_disperse_duration.clone().into()),
         );
         vid_disperser.set_tracer(leader_tracer.clone());
-        let mut vid_reconstructor = VidReconstructor::new();
+        let mut vid_reconstructor = VidReconstructor::new().with_metrics(
+            coordinator_metrics
+                .as_ref()
+                .map(|m| m.consensus.vid_reconstruct_duration.clone().into()),
+            coordinator_metrics
+                .as_ref()
+                .map(|m| m.consensus.proposal_to_payload_duration.clone().into()),
+        );
         vid_reconstructor.set_tracer(leader_tracer.clone());
 
         let lock = upgrade_lock.clone();

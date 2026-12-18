@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hotshot_example_types::{block_types::TestTransaction, node_types::TestTypes};
+use hotshot_metrics::Histogram;
 use hotshot_types::{
     data::{VidCommitment2, VidDisperseShare2, ViewNumber, ns_table::parse_ns_table},
     signature_key::BLSPubKey,
@@ -282,6 +283,39 @@ async fn test_no_duplicate_reconstruction_after_threshold() {
         "the reconstructor spawned multiple tasks for the same view",
     )
     .await;
+}
+
+/// A reconstruction counts once in each histogram: its decoding attempt, and the time since
+/// the proposal pinned its view.
+#[tokio::test]
+async fn test_reconstruction_is_timed() {
+    let test_data = TestData::new(1).await;
+    let view = &test_data.views[0];
+    let attempts = Points::default();
+    let payloads = Points::default();
+    let mut reconstructor = VidReconstructor::<TestTypes>::new().with_metrics(
+        Some(Arc::new(attempts.clone())),
+        Some(Arc::new(payloads.clone())),
+    );
+
+    handle_proposal(&mut reconstructor, view);
+    for i in 0..view.vid_shares.len() as u64 {
+        feed(&mut reconstructor, honest_share(view, i));
+    }
+    expect_reconstruction(&mut reconstructor, view).await;
+
+    assert_eq!(attempts.0.lock().unwrap().len(), 1);
+    assert_eq!(payloads.0.lock().unwrap().len(), 1);
+}
+
+/// The points a histogram was given.
+#[derive(Clone, Debug, Default)]
+struct Points(Arc<Mutex<Vec<f64>>>);
+
+impl Histogram for Points {
+    fn add_point(&self, point: f64) {
+        self.0.lock().unwrap().push(point);
+    }
 }
 
 /// `retire_view` should suppress reconstruction for the retired view
