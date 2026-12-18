@@ -1648,6 +1648,12 @@ mod test {
         );
 
         assert!(lc.fetch_certificate2(height).await.unwrap().is_some());
+        // Honest cert2s on both sides of an epoch boundary still verify.
+        let last = *epoch * 10;
+        assert_eq!(epoch_from_block_number(last, 10), *epoch);
+        assert_eq!(epoch_from_block_number(last + 1, 10), *epoch + 1);
+        assert!(lc.fetch_certificate2(last).await.unwrap().is_some());
+        assert!(lc.fetch_certificate2(last + 1).await.unwrap().is_some());
 
         client
             .sign_cert2_with_epoch(height as usize, epoch - 1)
