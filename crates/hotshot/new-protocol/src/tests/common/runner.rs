@@ -230,10 +230,6 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// Extra setup of every node's membership, after the node type built it.
     membership_hook: Option<MembershipHook<T>>,
 
-    /// The first epoch whose certificates no node relays. Every epoch's are
-    /// relayed by default.
-    withhold_certificates_from: Option<EpochNumber>,
-
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
     #[builder(skip)]
@@ -595,7 +591,6 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                     lock: upgrade_lock,
                     config: self.upgrade_config.clone(),
                 },
-                self.withhold_certificates_from,
                 external_tx,
             )
             .await;
@@ -742,7 +737,6 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                         lock: upgrade_lock,
                                         config: self.upgrade_config.clone(),
                                     },
-                                    self.withhold_certificates_from,
                                     external_tx,
                                 )
                                 .await;
