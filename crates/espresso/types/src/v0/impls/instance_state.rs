@@ -508,13 +508,8 @@ impl NodeState {
 /// NewType to hold upgrades and some convenience behavior.
 pub struct UpgradeMap(pub BTreeMap<Version, Upgrade>);
 impl UpgradeMap {
-    pub fn chain_config(&self, version: Version) -> ChainConfig {
-        self.0
-            .get(&version)
-            .unwrap()
-            .upgrade_type
-            .chain_config()
-            .unwrap()
+    pub fn chain_config(&self, version: Version) -> Option<ChainConfig> {
+        self.0.get(&version)?.upgrade_type.chain_config()
     }
 }
 
