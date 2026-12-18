@@ -3610,6 +3610,7 @@ mod test {
     };
     use async_lock::Mutex;
     use committable::{Commitment, Committable};
+    use espresso_api::v1::node::StakeTablePeer;
     use espresso_contract_deployer::{
         Contract, Contracts, builder::DeployerArgsBuilder,
         network_config::light_client_genesis_from_stake_table,
@@ -9376,6 +9377,27 @@ mod test {
         for peer in &v2_configured.stake_table {
             assert_eq!(peer.account, None);
         }
+        // v1 names the same accounts, beside the fields a peer always had.
+        let v1_table: Vec<StakeTablePeer> = client
+            .get(&format!("node/stake-table/{epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v1 stake table");
+        assert_eq!(v1_table.len(), account_of.len());
+        for peer in &v1_table {
+            let key = peer.peer.stake_table_entry.stake_key.to_string();
+            let account = peer.account.map(|account| format!("{account:#x}"));
+            assert_eq!(account.as_deref(), Some(account_of[key.as_str()]));
+        }
+        let v1_configured: Vec<StakeTablePeer> = client
+            .get("node/stake-table/1")
+            .send()
+            .await
+            .expect("failed to get the v1 stake table of the first epoch");
+        assert!(!v1_configured.is_empty());
+        for peer in &v1_configured {
+            assert_eq!(peer.account, None);
+        }
 
         let v1_page: serde_json::Value = client
             .get(&format!("node/all-validators/{epoch}/0/1000"))
@@ -9465,7 +9487,7 @@ mod test {
         let v1_proposals = v1_proposals.as_object().unwrap();
         assert_eq!(v2_proposals.participation.len(), v1_proposals.len());
         for entry in &v2_proposals.participation {
-            let key = &entry.key.as_ref().unwrap().key;
+            let key = &entry.consensus_key.as_ref().unwrap().key;
             assert_eq!(entry.participation, v1_proposals[key].as_f64().unwrap());
             assert_eq!(entry.account.as_deref(), Some(account_of[key.as_str()]));
         }
@@ -10049,8 +10071,10 @@ mod test {
             for (v1_peer, v2_peer) in v1_peers.iter().zip(&v2_table.stake_table) {
                 let v1_entry = &v1_peer["stake_table_entry"];
                 let v2_entry = v2_peer.stake_table_entry.as_ref().unwrap();
+                #[expect(deprecated, reason = "a BLS epoch still serves the BLS-typed key")]
+                let stake_key = &v2_entry.stake_key;
                 assert_eq!(
-                    v2_entry.stake_key.as_ref().unwrap().key,
+                    stake_key.as_ref().unwrap().key,
                     v1_entry["stake_key"].as_str().unwrap()
                 );
                 assert_eq!(
@@ -10065,6 +10089,7 @@ mod test {
                     v2_peer.state_ver_key.as_ref().unwrap().key,
                     v1_peer["state_ver_key"].as_str().unwrap()
                 );
+                assert_eq!(v2_peer.account.as_deref(), v1_peer["account"].as_str());
                 match (&v2_peer.connect_info, v1_peer["connect_info"].as_object()) {
                     (Some(v2_info), Some(v1_info)) => {
                         assert_eq!(v2_info.p2p_addr, v1_info["p2p_addr"].as_str().unwrap());
@@ -10283,7 +10308,12 @@ mod test {
                 let v2_map: std::collections::BTreeMap<String, f64> = v2
                     .participation
                     .iter()
-                    .map(|entry| (entry.key.as_ref().unwrap().key.clone(), entry.participation))
+                    .map(|entry| {
+                        (
+                            entry.consensus_key.as_ref().unwrap().key.clone(),
+                            entry.participation,
+                        )
+                    })
                     .collect();
                 if v1 == v2_map {
                     break (v1, v2);
@@ -10296,7 +10326,7 @@ mod test {
         let keys: Vec<_> = v2_votes
             .participation
             .iter()
-            .map(|entry| &entry.key.as_ref().unwrap().key)
+            .map(|entry| &entry.consensus_key.as_ref().unwrap().key)
             .collect();
         assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "{keys:?}");
 
@@ -11343,7 +11373,7 @@ mod test {
         let v2_peer = &v2_hotshot.known_nodes_with_stake[0];
         let v2_entry = v2_peer.stake_table_entry.as_ref().unwrap();
         assert_eq!(
-            v2_entry.stake_key.as_ref().unwrap().key,
+            v2_entry.consensus_key.as_ref().unwrap().key,
             v1_peer.stake_table_entry.stake_key.to_string()
         );
         assert_eq!(
