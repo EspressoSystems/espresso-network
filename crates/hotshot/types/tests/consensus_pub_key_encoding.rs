@@ -1,6 +1,7 @@
-//! `ConsensusPubKey` is a BLS key or an SLH-DSA key. Its BLS form encodes to exactly the bytes a
-//! bare `BLSPubKey` encodes to, so a node type can bind it as its signature key without changing a
-//! stored or sent byte. Its SLH-DSA form encodes under the SLH-DSA key tag.
+//! `ConsensusPubKey` is a BLS key or a post-quantum key, the pair of an SLH-DSA and an Ed448 key.
+//! Its BLS form encodes to exactly the bytes a bare `BLSPubKey` encodes to, so a node type can bind
+//! it as its signature key without changing a stored or sent byte. Its SLH-DSA form, the pair,
+//! encodes under the hybrid key tag.
 
 use std::{collections::HashSet, fmt::Debug, str::FromStr};
 
@@ -8,9 +9,13 @@ use bincode::Options;
 use hotshot_types::{
     consensus_pub_key::ConsensusPubKey,
     consensus_signature::{ConsensusDecodeError, ConsensusPrivKey},
+    ed448::Ed448PrivKey,
+    hybrid::{HybridPubKey, HybridSignature},
     light_client::ToFieldsLightClientCompat,
     signature_key::BLSPubKey,
-    slh_dsa::{PublicKey, Sha2_128s, Shake128f, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature},
+    slh_dsa::{
+        ParameterSet, PublicKey, Sha2_128s, Shake128f, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature,
+    },
     traits::signature_key::SignatureKey,
     utils::{bincode_opts, mnemonic},
 };
@@ -19,6 +24,10 @@ use tagged_base64::TaggedBase64;
 
 /// The length of an SLH-DSA public key of the consensus parameter set.
 const SLH_DSA_KEY_LEN: usize = 32;
+
+/// The length of a hybrid key: an SLH-DSA key of the consensus parameter set, then an Ed448 key of
+/// 57 bytes.
+const HYBRID_KEY_LEN: usize = 89;
 
 /// Strings that are not a `TaggedBase64` value: no delimiter, no value, a tag with spaces, a value
 /// that is not base64.
@@ -172,8 +181,8 @@ fn slh_dsa_form_tagged_base64_is_its_tag_and_raw_bytes() {
         let key = ConsensusPubKey::SlhDsa(bare);
 
         let tagged = TaggedBase64::from(&key);
-        assert_eq!(tagged.tag(), SlhDsaPubKey::TAG, "{bare}");
-        assert_eq!(tagged.value(), bare.as_bytes(), "{bare}");
+        assert_eq!(tagged.tag(), HybridPubKey::TAG, "{bare}");
+        assert_eq!(tagged.value(), bare.to_bytes(), "{bare}");
         assert_eq!(TaggedBase64::from(key), tagged, "{bare}: by value");
     }
 }
@@ -183,7 +192,7 @@ fn slh_dsa_form_display_is_its_tagged_base64() {
     for bare in slh_dsa_keys() {
         let key = ConsensusPubKey::SlhDsa(bare);
 
-        let expected = TaggedBase64::new(SlhDsaPubKey::TAG, bare.as_bytes()).unwrap();
+        let expected = TaggedBase64::new(HybridPubKey::TAG, &bare.to_bytes()).unwrap();
         assert_eq!(key.to_string(), expected.to_string());
     }
 }
@@ -206,7 +215,7 @@ fn slh_dsa_form_encodes_as_the_bare_slh_dsa_key() {
     }
 }
 
-/// A binary that knows only BLS keys rejects an SLH-DSA key, and does not read it as a BLS key.
+/// A binary that knows only BLS keys rejects a hybrid key, and does not read it as a BLS key.
 #[test]
 fn slh_dsa_form_does_not_decode_as_a_bare_bls_key() {
     for bare in slh_dsa_keys() {
@@ -252,8 +261,8 @@ fn slh_dsa_form_to_bytes_is_its_raw_bytes() {
         let key = ConsensusPubKey::SlhDsa(bare);
 
         let bytes = SignatureKey::to_bytes(&key);
-        assert_eq!(bytes, bare.as_bytes(), "{bare}");
-        assert_eq!(bytes.len(), SLH_DSA_KEY_LEN, "{bare}");
+        assert_eq!(bytes, bare.to_bytes(), "{bare}");
+        assert_eq!(bytes.len(), HYBRID_KEY_LEN, "{bare}");
     }
 }
 
@@ -294,14 +303,19 @@ fn slh_dsa_form_round_trips_through_bytes() {
 }
 
 /// The bytes of a valid key under the tag of another kind of value, or of another SLH-DSA
-/// parameter set, whose keys have the same length.
+/// parameter set, whose keys have the same length. A bare SLH-DSA key is another kind of value.
 #[test]
 fn value_under_another_tag_is_an_unknown_tag() {
     let bls = TaggedBase64::from(&bls_keys()[0]).value();
-    let slh_dsa = slh_dsa_keys()[0].as_bytes().to_vec();
+    let pair = slh_dsa_keys()[0].to_bytes().to_vec();
+    let slh_dsa = slh_dsa_keys()[0].slh_dsa().as_bytes().to_vec();
     let others = [
         ("BLS_SIG", &bls),
         ("BLS_SIGNING_KEY", &bls),
+        (HybridSignature::TAG, &pair),
+        (Sha2_128s::HYBRID_PUBLIC_KEY_TAG, &pair),
+        (Shake128f::HYBRID_PUBLIC_KEY_TAG, &pair),
+        (SlhDsaPubKey::TAG, &slh_dsa),
         (SlhDsaSignature::TAG, &slh_dsa),
         (SlhDsaPrivKey::TAG, &slh_dsa),
         (PublicKey::<Sha2_128s>::TAG, &slh_dsa),
@@ -326,11 +340,18 @@ fn value_under_another_tag_is_an_unknown_tag() {
 }
 
 /// Values under the BLS key tag that no BLS key decodes from: too short, the length of an SLH-DSA
-/// key, and the compressed bytes `to_bytes` gives, where the tagged form holds more.
+/// key, the length of a hybrid key, and the compressed bytes `to_bytes` gives, where the tagged
+/// form holds more.
 #[test]
 fn bls_key_tag_with_bytes_that_are_not_a_bls_key_is_malformed() {
     let compressed = SignatureKey::to_bytes(&bls_keys()[0]);
-    let values: [&[u8]; 4] = [&[], &[7; 3], &[7; SLH_DSA_KEY_LEN], &compressed];
+    let values: [&[u8]; 5] = [
+        &[],
+        &[7; 3],
+        &[7; SLH_DSA_KEY_LEN],
+        &[7; HYBRID_KEY_LEN],
+        &compressed,
+    ];
 
     let values = values.map(|bytes| TaggedBase64::new("BLS_VER_KEY", bytes).unwrap());
     for tagged in &values {
@@ -343,14 +364,22 @@ fn bls_key_tag_with_bytes_that_are_not_a_bls_key_is_malformed() {
     }
 }
 
-/// Any 32 bytes are an SLH-DSA key, so only a wrong length is malformed. 64 bytes is the length
-/// of a compressed BLS key.
+/// Any 89 bytes are a hybrid key, so only a wrong length is malformed. 32 bytes is the length of
+/// a bare SLH-DSA key, and 64 bytes the length of a compressed BLS key.
 #[test]
 fn slh_dsa_key_tag_with_a_wrong_length_is_malformed() {
-    let values: [&[u8]; 4] = [&[], &[7; 31], &[7; 33], &[7; 64]];
+    let values: [&[u8]; 7] = [
+        &[],
+        &[7; 31],
+        &[7; SLH_DSA_KEY_LEN],
+        &[7; 33],
+        &[7; 64],
+        &[7; 88],
+        &[7; 90],
+    ];
 
     for bytes in values {
-        let tagged = TaggedBase64::new(SlhDsaPubKey::TAG, bytes).unwrap();
+        let tagged = TaggedBase64::new(HybridPubKey::TAG, bytes).unwrap();
 
         assert_malformed(&tagged);
     }
@@ -385,14 +414,14 @@ fn string_that_is_not_tagged_base64_is_not_tagged() {
 fn from_bytes_of_an_slh_dsa_key_length_is_the_slh_dsa_form() {
     let keys = slh_dsa_keys();
     let values = [
-        keys[0].as_bytes().to_vec(),
-        keys[1].as_bytes().to_vec(),
-        vec![0; SLH_DSA_KEY_LEN],
-        vec![0xff; SLH_DSA_KEY_LEN],
+        keys[0].to_bytes().to_vec(),
+        keys[1].to_bytes().to_vec(),
+        vec![0; HYBRID_KEY_LEN],
+        vec![0xff; HYBRID_KEY_LEN],
     ];
 
     for bytes in values {
-        let expected = SlhDsaPubKey::try_from(bytes.as_slice()).unwrap();
+        let expected = HybridPubKey::try_from(bytes.as_slice()).unwrap();
 
         assert_eq!(
             <ConsensusPubKey as SignatureKey>::from_bytes(&bytes).unwrap(),
@@ -402,17 +431,20 @@ fn from_bytes_of_an_slh_dsa_key_length_is_the_slh_dsa_form() {
     }
 }
 
-/// Every length but an SLH-DSA key's decodes as the bare BLS key does today, also where that
-/// fails or ignores trailing bytes.
+/// Every length but a hybrid key's decodes as the bare BLS key does today, also where that fails
+/// or ignores trailing bytes. That includes the length of a bare SLH-DSA key.
 #[test]
 fn from_bytes_of_other_lengths_is_what_the_bare_bls_key_decodes_to() {
     let compressed = SignatureKey::to_bytes(&bls_keys()[0]);
     let mut trailing = compressed.clone();
     trailing.push(7);
-    let values: [&[u8]; 9] = [
+    let values: [&[u8]; 12] = [
         &[],
         &[7; 31],
+        &[7; SLH_DSA_KEY_LEN],
         &[7; 33],
+        &[7; 88],
+        &[7; 90],
         &compressed[..63],
         &compressed,
         &trailing,
@@ -475,7 +507,7 @@ fn slh_dsa_form_fields_are_the_bare_keys() {
 fn bls_and_slh_dsa_forms_of_one_validator_are_not_equal() {
     for private_key in validators() {
         let bls = ConsensusPubKey::from(BLSPubKey::from(private_key.bls()));
-        let slh_dsa = ConsensusPubKey::from(private_key.slh_dsa().unwrap().public_key());
+        let slh_dsa = ConsensusPubKey::from(private_key.hybrid().unwrap().public_key());
 
         assert_ne!(bls, slh_dsa);
     }
@@ -508,7 +540,7 @@ fn bls_forms_order_as_the_bare_keys() {
 fn hash_set_holds_both_forms_of_one_validator_as_two_keys() {
     let private_key = validators().swap_remove(0);
     let bls = ConsensusPubKey::from(BLSPubKey::from(private_key.bls()));
-    let slh_dsa = ConsensusPubKey::from(private_key.slh_dsa().unwrap().public_key());
+    let slh_dsa = ConsensusPubKey::from(private_key.hybrid().unwrap().public_key());
 
     let keys = HashSet::from([bls, slh_dsa]);
     assert_eq!(keys.len(), 2);
@@ -606,22 +638,34 @@ fn bls_keys() -> Vec<BLSPubKey> {
         .collect()
 }
 
-fn slh_dsa_keys() -> Vec<SlhDsaPubKey> {
+/// Hybrid keys: the pairs of a seeded SLH-DSA key and a seeded Ed448 key.
+fn slh_dsa_keys() -> Vec<HybridPubKey> {
     (1..=3)
-        .map(|index| slh_dsa_secret(index).public_key())
+        .map(|index| {
+            HybridPubKey::new(
+                slh_dsa_secret(index).public_key(),
+                ed448_secret(index).public_key(),
+            )
+        })
         .collect()
 }
 
-/// Private keys that hold a seeded BLS secret and a seeded SLH-DSA secret.
+/// Private keys that hold a seeded BLS secret, a seeded SLH-DSA secret and a seeded Ed448 secret.
 fn validators() -> Vec<ConsensusPrivKey> {
     (1..=3)
         .map(|index| {
             let (_, bls_only) = BLSPubKey::generated_from_seed_indexed([0; 32], u64::from(index));
             ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa_secret(index)))
+                .with_ed448(Some(ed448_secret(index)))
         })
         .collect()
 }
 
 fn slh_dsa_secret(index: u8) -> SlhDsaPrivKey {
     SlhDsaPrivKey::from_seed(&[index; 48]).unwrap()
+}
+
+/// Any 57 bytes are an Ed448 secret.
+fn ed448_secret(index: u8) -> Ed448PrivKey {
+    Ed448PrivKey::try_from(&[index; Ed448PrivKey::LEN][..]).unwrap()
 }

@@ -15,6 +15,8 @@ use hotshot_types::{
         ConsensusDecodeError, ConsensusPrivKey, ConsensusQc, ConsensusSignature,
     },
     data::{EpochNumber, ViewNumber},
+    ed448::Ed448PrivKey,
+    hybrid::{HybridQc, HybridQcParams},
     signature_key::{BLSPubKey, BLSSignature},
     simple_vote::UpgradeProposalData2,
     slh_dsa::{
@@ -201,12 +203,17 @@ fn dual_certificate_signer_bits_are_the_shared_bits() {
 }
 
 /// The bytes of the BLS certificate of the same aggregate and bits, then the label and digest of
-/// the SLH-DSA signatures. They differ from both single-scheme certificates' bytes.
+/// the SLH-DSA signatures. They differ from both single-scheme certificates' bytes, and from the
+/// bare SLH-DSA certificate's.
 #[test]
 fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest() {
-    let (aggregate, certificate) = certificate_halves(&validators());
+    let validators = validators();
+    let (aggregate, certificate) = certificate_halves(&validators);
     let bls = Qc::Bls(aggregate.clone(), certificate.signers().to_bitvec());
-    let slh_dsa = Qc::SlhDsa(certificate.clone());
+    let hybrid = hybrid_certificate(&validators);
+    assert_eq!(hybrid.signers(), certificate.signers());
+    let slh_dsa = Qc::SlhDsa(hybrid);
+    let bare_slh_dsa = certificate.commitment_bytes();
     let mut digest = Sha256::new();
     for signature in certificate.signatures() {
         digest.update(signature.as_bytes());
@@ -219,6 +226,7 @@ fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest()
     assert_eq!(bytes, expected);
     assert_ne!(bytes, bls.commitment_bytes());
     assert_ne!(bytes, slh_dsa.commitment_bytes());
+    assert_ne!(bytes, bare_slh_dsa);
 }
 
 /// A binary of the 0.7 release reads a vote's signature as a bare BLS signature. It must fail,
@@ -391,6 +399,29 @@ fn certificate_halves(validators: &[ConsensusPrivKey]) -> (BLSSignature, SlhDsaQ
     (aggregate, certificate)
 }
 
+/// The hybrid certificate of `MESSAGE` by the `SIGNERS`, assembled by the bare hybrid type over
+/// the table of `STAKES`.
+fn hybrid_certificate(validators: &[ConsensusPrivKey]) -> HybridQc {
+    let entries = table(validators, |validator| {
+        validator.hybrid().unwrap().public_key()
+    });
+    let signatures = SIGNERS
+        .iter()
+        .map(|&index| {
+            let signature = validators[index].hybrid().unwrap().sign(MESSAGE).unwrap();
+            (index, signature)
+        })
+        .collect();
+    HybridQc::assemble(
+        &HybridQcParams {
+            entries: &entries,
+            threshold: U256::from(THRESHOLD),
+        },
+        &signatures,
+    )
+    .unwrap()
+}
+
 fn table<K>(
     validators: &[ConsensusPrivKey],
     key: impl Fn(&ConsensusPrivKey) -> K,
@@ -431,9 +462,11 @@ fn validators() -> Vec<ConsensusPrivKey> {
     (0..STAKES.len()).map(validator).collect()
 }
 
-/// A private key with the BLS secret of `generated_from_seed_indexed` and a seeded SLH-DSA secret.
+/// A private key with the BLS secret of `generated_from_seed_indexed`, a seeded SLH-DSA secret and
+/// a seeded Ed448 secret.
 fn validator(index: usize) -> ConsensusPrivKey {
     let (_, bls_only) = BLSPubKey::generated_from_seed_indexed([0; 32], index as u64);
     let slh_dsa = SlhDsaPrivKey::from_seed(&[index as u8 + 1; 48]).unwrap();
-    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa))
+    let ed448 = Ed448PrivKey::try_from(&[index as u8 + 1; Ed448PrivKey::LEN][..]).unwrap();
+    ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448))
 }

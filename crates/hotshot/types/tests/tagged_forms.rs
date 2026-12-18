@@ -1,5 +1,6 @@
-//! The `TaggedBase64` forms of SLH-DSA keys, signatures and certificates, and of the dual and
-//! placeholder consensus signatures and the dual certificate.
+//! The `TaggedBase64` forms of SLH-DSA keys, signatures and certificates, of the hybrid SLH-DSA
+//! and Ed448 key, signature and certificate of consensus, and of the dual and placeholder
+//! consensus signatures and the dual certificate.
 //!
 //! Each form is a wire format: a tag that names the kind of value and its parameter set, the raw
 //! bytes under it, and serde through the `TaggedBase64`, its string in JSON and its canonical
@@ -17,12 +18,14 @@ use hotshot_types::{
     consensus_signature::{
         ConsensusDecodeError, ConsensusQc, ConsensusSignature, PLACEHOLDER_SIGNATURE_TAG,
     },
+    ed448::Ed448Signature,
+    hybrid::{HybridPubKey, HybridQc, HybridQcParams, HybridSignature},
     signature_key::BLSSignature,
     slh_dsa::{
         Certificate, CertificateError, CertificateParams, ConsensusParameterSet, Error,
         ParameterSet, PublicKey, SecretKey, Sha2_128f, Sha2_128s, Sha2_192f, Sha2_192s, Sha2_256f,
         Sha2_256s, Shake128f, Shake128s, Shake192f, Shake192s, Shake256f, Shake256s, Signature,
-        SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature,
+        SlhDsaPrivKey,
     },
     stake_table::StakeTableEntry,
     utils::bincode_opts,
@@ -41,27 +44,40 @@ const ROOT: [u8; 16] = [
     0xa3, 0x35, 0x6a, 0x12, 0x83, 0xac, 0x92, 0xdc, 0xae, 0x6a, 0x36, 0x96, 0x0a, 0xce, 0x26, 0x00,
 ];
 
+/// The public key of RFC 8032 section 7.4, "Blank" (Ed448), the Ed448 half of the pinned hybrid
+/// key.
+const ED448_PUBLIC_KEY: &str = concat!(
+    "5fd7449b59b461fd2ce787ec616ad46a",
+    "1da1342485a70e1f8a0ea75d80e96778",
+    "edf124769b46c7061bd6783df1e50f6c",
+    "d1fa1abeafe8256180"
+);
+
 /// The BLS signature pinned in `data/v7/consensus_signature.json`.
 const BLS_SIGNATURE: &str = "BLS_SIG~vteRkvrXB2xOkgI_rM5n4A6LXA10PxMzFnw8L74C5gwEpujEy_Es6py2bOh8xnVidMWntApsnNjJ0WoiNhFCq1E";
 
+/// The hybrid key of the pinned SLH-DSA key and an Ed448 key: the SLH-DSA key's bytes, then the
+/// Ed448 key's.
 #[test]
 fn consensus_public_key_forms_are_pinned() {
-    const STRING: &str = "SLH_DSA_SHA2_128F_VER_KEY~ISIjJCUmJygpKissLS4vMKM1ahKDrJLcrmo2lgrOJgCS";
+    const STRING: &str = "SLH_DSA_SHA2_128F_ED448_VER_KEY~ISIjJCUmJygpKissLS4vMKM1ahKDrJLcrmo2lgrOJgBf10SbWbRh_Sznh-xhatRqHaE0JIWnDh-KDqddgOlneO3xJHabRscGG9Z4PfHlD2zR-hq-r-glYYCy";
     // The length of the canonical bytes; the tag and the value, each after its length; the
-    // checksum.
+    // checksum. The value is the SLH-DSA key, then the Ed448 key.
     const BINCODE: &str = concat!(
-        "4a00000000000000",
-        "1900000000000000",
-        "534c485f4453415f534841325f313238465f5645525f4b4559",
-        "2000000000000000",
+        "8900000000000000",
+        "1f00000000000000",
+        "534c485f4453415f534841325f313238465f45443434385f5645525f4b4559",
+        "5900000000000000",
         "2122232425262728292a2b2c2d2e2f30a3356a1283ac92dcae6a36960ace2600",
-        "92",
+        "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778",
+        "edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+        "b2",
     );
-    let key = SlhDsaPubKey::try_from(public_key_bytes().as_slice()).unwrap();
+    let key = HybridPubKey::try_from(hybrid_public_key_bytes().as_slice()).unwrap();
 
     let tagged = TaggedBase64::from(&key);
-    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_VER_KEY");
-    assert_eq!(tagged.value(), public_key_bytes());
+    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_ED448_VER_KEY");
+    assert_eq!(tagged.value(), hybrid_public_key_bytes());
     assert_eq!(tagged.to_string(), STRING);
     assert_eq!(TaggedBase64::from(key), tagged);
     assert_eq!(key.to_string(), STRING);
@@ -77,11 +93,11 @@ fn consensus_public_key_forms_are_pinned() {
     );
 
     let parsed = TaggedBase64::parse(STRING).unwrap();
-    assert_eq!(SlhDsaPubKey::try_from(&parsed).unwrap(), key);
+    assert_eq!(HybridPubKey::try_from(&parsed).unwrap(), key);
     let json = format!("\"{STRING}\"");
-    assert_eq!(serde_json::from_str::<SlhDsaPubKey>(&json).unwrap(), key);
+    assert_eq!(serde_json::from_str::<HybridPubKey>(&json).unwrap(), key);
     let bytes = hex::decode(BINCODE).unwrap();
-    assert_eq!(bincode::deserialize::<SlhDsaPubKey>(&bytes).unwrap(), key);
+    assert_eq!(bincode::deserialize::<HybridPubKey>(&bytes).unwrap(), key);
 }
 
 /// The value is the key as FIPS 205 encodes it: the seed, then the root.
@@ -100,64 +116,66 @@ fn consensus_secret_key_tagged_base64_is_pinned() {
     assert_eq!(SlhDsaPrivKey::try_from(&parsed).unwrap(), key);
 }
 
+/// The value is the SLH-DSA signature's bytes, then the Ed448 signature's.
 #[test]
 fn consensus_signature_forms_are_pinned() {
-    const JSON_HEAD: &str = "\"SLH_DSA_SHA2_128F_SIG~AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGx";
-    const JSON_SHA256: &str = "0faf1dd60f9833ae44c463099cfeabef375a52590e537f0efa4882251491c6a1";
+    const JSON_HEAD: &str = "\"SLH_DSA_SHA2_128F_ED448_SIG~AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGx";
+    const JSON_SHA256: &str = "32ead29a3fc0bfd1b1699645098eec4315f4cc5a144b6c78a338a73c9ef498a5";
     // The length of the canonical bytes, the tag after its length, the value's length and its
     // first four bytes.
     const BINCODE_HEAD: &str = concat!(
-        "e642000000000000",
-        "1500000000000000",
-        "534c485f4453415f534841325f313238465f534947",
-        "c042000000000000",
+        "5e43000000000000",
+        "1b00000000000000",
+        "534c485f4453415f534841325f313238465f45443434385f534947",
+        "3243000000000000",
         "00010203",
     );
-    const BINCODE_SHA256: &str = "86e0f43541a6dd5f53ee998a08cef9ba33c6b767b6a577d3234b4e0af67c989d";
-    let bytes = pattern(ConsensusParameterSet::SIGNATURE_LEN);
-    let signature = SlhDsaSignature::try_from(bytes.as_slice()).unwrap();
+    const BINCODE_SHA256: &str = "39d330a1e8bef1c2e269e8e0bce84974b1893f0aa58493bab2b10d551f393976";
+    let bytes = pattern(ConsensusParameterSet::SIGNATURE_LEN + Ed448Signature::LEN);
+    let signature = HybridSignature::try_from(bytes.as_slice()).unwrap();
 
     let tagged = TaggedBase64::from(&signature);
-    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_SIG");
+    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_ED448_SIG");
     assert_eq!(tagged.value(), bytes);
     assert_eq!(TaggedBase64::from(signature.clone()), tagged);
 
     let json = serde_json::to_string(&signature).unwrap();
     assert!(json.starts_with(JSON_HEAD), "{}", &json[..80]);
-    assert_eq!(json.len(), 22810);
+    assert_eq!(json.len(), 22968);
     assert_eq!(sha256(json.as_bytes()), JSON_SHA256);
     let bincode = bincode::serialize(&signature).unwrap();
-    assert_eq!(hex::encode(&bincode[..49]), BINCODE_HEAD);
-    assert_eq!(bincode.len(), 17134);
+    assert_eq!(hex::encode(&bincode[..55]), BINCODE_HEAD);
+    assert_eq!(bincode.len(), 17254);
     assert_eq!(sha256(&bincode), BINCODE_SHA256);
     assert_eq!(bincode_opts().serialize(&signature).unwrap(), bincode);
 
     assert_eq!(
-        serde_json::from_str::<SlhDsaSignature>(&json).unwrap(),
+        serde_json::from_str::<HybridSignature>(&json).unwrap(),
         signature
     );
     assert_eq!(
-        bincode::deserialize::<SlhDsaSignature>(&bincode).unwrap(),
+        bincode::deserialize::<HybridSignature>(&bincode).unwrap(),
         signature
     );
 }
 
-/// The value is the signatures joined end to end; the signer bits follow it.
+/// The value is the hybrid signatures joined end to end, each its SLH-DSA half and then its Ed448
+/// half; the signer bits follow it.
 #[test]
 fn consensus_certificate_pair_is_pinned() {
-    const BINCODE_SHA256: &str = "0aeba3085cbb14f5ce7b282cbc363498e9f919701f5f33f24ac43a44f905ffe4";
-    let certificate: SlhDsaQc = filler_certificate();
+    const BINCODE_SHA256: &str = "082212ff14ad4570616ec197476c3b8c1b25c7ff251de18071b90609bf087c22";
+    let certificate = filler_hybrid_certificate();
 
     let (tagged, signers) = <(TaggedBase64, BitVec)>::from(&certificate);
-    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_QC");
-    assert_eq!(tagged.value(), filler_signatures::<ConsensusParameterSet>());
+    assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_ED448_QC");
+    assert_eq!(tagged.value(), filler_hybrid_signatures());
     assert_eq!(signers.as_bitslice(), bits![0, 1, 1, 0]);
 
     let bincode = bincode::serialize(&certificate).unwrap();
-    assert_eq!(bincode.len(), 34274);
+    assert_eq!(bincode.len(), 34508);
     assert_eq!(sha256(&bincode), BINCODE_SHA256);
     assert_eq!(
-        bincode::deserialize::<SlhDsaQc>(&bincode).unwrap(),
+        bincode::deserialize::<HybridQc>(&bincode).unwrap(),
         certificate
     );
 }
@@ -609,6 +627,42 @@ fn filler_signatures<P: ParameterSet>() -> Vec<u8> {
     [vec![1; P::SIGNATURE_LEN], vec![2; P::SIGNATURE_LEN]].concat()
 }
 
+/// The hybrid certificate of signers 1 and 2 of a stake table of four, whose signatures are
+/// [`filler_hybrid_signature`]s 1 and 2.
+fn filler_hybrid_certificate() -> HybridQc {
+    let entries: Vec<_> = (0..4)
+        .map(|fill| StakeTableEntry {
+            stake_key: HybridPubKey::try_from(vec![fill; HybridPubKey::LEN].as_slice()).unwrap(),
+            stake_amount: U256::from(1),
+        })
+        .collect();
+    let signatures = BTreeMap::from([1, 2].map(|fill| {
+        let bytes = filler_hybrid_signature(fill);
+        let signature = HybridSignature::try_from(bytes.as_slice()).unwrap();
+        (usize::from(fill), signature)
+    }));
+    let params = HybridQcParams {
+        entries: &entries,
+        threshold: U256::from(2),
+    };
+    HybridQc::assemble(&params, &signatures).unwrap()
+}
+
+/// The signatures of [`filler_hybrid_certificate`], joined end to end.
+fn filler_hybrid_signatures() -> Vec<u8> {
+    [filler_hybrid_signature(1), filler_hybrid_signature(2)].concat()
+}
+
+/// A hybrid signature whose SLH-DSA half is the filler byte `fill` and whose Ed448 half is the
+/// byte `fill + 2`, so the two halves differ.
+fn filler_hybrid_signature(fill: u8) -> Vec<u8> {
+    [
+        vec![fill; ConsensusParameterSet::SIGNATURE_LEN],
+        vec![fill + 2; Ed448Signature::LEN],
+    ]
+    .concat()
+}
+
 /// The signer bits of [`filler_certificate`].
 fn signers() -> BitVec {
     bitvec![0, 1, 1, 0]
@@ -627,6 +681,11 @@ fn seed() -> Vec<u8> {
 /// `PK.seed`, the last third of the seed, then `PK.root`.
 fn public_key_bytes() -> Vec<u8> {
     [&seed()[32..], &ROOT].concat()
+}
+
+/// The pinned SLH-DSA key's bytes, then the Ed448 key's.
+fn hybrid_public_key_bytes() -> Vec<u8> {
+    [public_key_bytes(), hex::decode(ED448_PUBLIC_KEY).unwrap()].concat()
 }
 
 fn bls_signature() -> BLSSignature {
