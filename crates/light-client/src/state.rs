@@ -364,11 +364,11 @@ where
 
     /// Fetch and verify the [`Certificate2`] at the given block height.
     ///
-    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height
+    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height.
     ///
     /// Verification checks the block number, the epoch of that height and the quorum's
-    /// signature, but not which leaf the cert2 finalizes. A caller relying on it must check that
-    /// `cert2.data.leaf_commit` is the commitment of a leaf it trusts at this height.
+    /// signature. It does not compare `cert2.data.leaf_commit` with the leaf at this height, so
+    /// it relies on that epoch's quorum never certifying two leaves at one height.
     pub async fn fetch_certificate2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
         let Some(cert2) = self.server.cert2(height).await? else {
             return Ok(None);
@@ -383,7 +383,7 @@ where
     /// [`fetch_certificate2`](Self::fetch_certificate2) for a caller that already holds the
     /// verified header of the block, which saves fetching it again.
     ///
-    /// As there, the caller must check `cert2.data.leaf_commit` against the leaf it trusts.
+    /// As there, `cert2.data.leaf_commit` is not compared with the leaf at this height.
     pub async fn fetch_certificate2_for_header(
         &self,
         header: &Header,
