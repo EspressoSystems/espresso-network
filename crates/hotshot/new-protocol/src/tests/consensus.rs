@@ -1934,6 +1934,47 @@ async fn test_withheld_certificates_are_not_relayed() {
     );
 }
 
+/// A root QC carried by catch-up is enough to lock and decide. A peer
+/// asking for it also needs the state certificate to propose on the root.
+#[tokio::test]
+async fn a_locked_root_is_announced_once_the_pair_is_complete() {
+    let root = TestData::epoch_root().await;
+    let id = CertificateId::of_certificate1(&root.cert1);
+    let mut harness = ConsensusHarness::new(0).await;
+    harness.consensus.withhold_certificates_from(id.epoch);
+    harness.seed_proposals([root.proposal.data.clone()]);
+    harness.apply(root.block_reconstructed_input()).await;
+    harness
+        .apply(ConsensusInput::AdvanceView(ValidCert::new(
+            root.cert1.clone(),
+            id.epoch,
+        )))
+        .await;
+    assert_eq!(
+        harness.consensus.lock_view(),
+        Some(LockView::of(&root.cert1))
+    );
+    let hints = |harness: &ConsensusHarness| {
+        count_matching(
+            harness.outputs(),
+            |out| matches!(out, ConsensusOutput::SendCertificateHint(hint) if *hint == id),
+        )
+    };
+    assert_eq!(hints(&harness), 0, "a bare QC cannot be served");
+
+    harness.apply(root.cert2_input()).await;
+    assert!(any(harness.outputs(), |out| decides_view(
+        out,
+        id.view.u64()
+    )));
+    assert!(harness.consensus.wants_cert1(id.view, id.epoch));
+
+    harness.apply(root.cert1_input()).await;
+    harness.apply(root.cert1_input()).await;
+    assert_eq!(hints(&harness), 1);
+    assert!(!harness.consensus.wants_cert1(id.view, id.epoch));
+}
+
 /// Withholding starts at an epoch: the certificates of an earlier one are
 /// relayed as they are without it.
 #[tokio::test]
