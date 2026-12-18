@@ -127,7 +127,8 @@ impl SignatureKey for ConsensusPubKey {
         // Every voter signs the same data, so a signer whose record names another signer's
         // SLH-DSA key could count with a copy of that signer's SLH-DSA signature. The vote has no
         // Ed448 signature, so records are told apart by their SLH-DSA halves. The stake table
-        // already refuses a reused SLH-DSA key; this check does not rely on it.
+        // refuses a reused SLH-DSA key, and the leader's tally, which tells voters apart by the
+        // whole registered key, relies on that rule; this check does not.
         let mut used = BTreeSet::new();
         let signers = certificate.signers().iter_ones();
         for (entry, signature) in signers.zip(certificate.signatures()) {
