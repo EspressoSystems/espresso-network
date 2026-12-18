@@ -4,7 +4,12 @@
 //! Store services are the only processes that reach the store's database and its object store. Any
 //! number of them can share one database and one object store.
 
-use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::{Context, anyhow};
 use bytesize::ByteSize;
@@ -58,6 +63,11 @@ struct Options {
     /// take, which a host whose link consensus shares may want to keep low.
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_UPLOAD_STREAMS", default_value_t = DEFAULT_UPLOAD_STREAMS)]
     upload_streams: NonZeroU32,
+
+    /// How many threads hash payloads before the service reports them durable; rayon's global
+    /// threads, one per core, if unset.
+    #[arg(long, env = "ESPRESSO_STORE_SERVICE_SCAN_THREADS")]
+    scan_threads: Option<NonZeroUsize>,
 
     /// Where payloads from the decide log wait, durable, until they are uploaded.
     ///
@@ -128,6 +138,11 @@ async fn main() -> anyhow::Result<()> {
     let objects = Objects::from_url(&options.payload_store, options.payload_url.clone())?
         .with_upload_streams(options.upload_streams);
     let mut payloads = PayloadStore::postgres(pool.clone(), chain, objects).await?;
+    if let Some(threads) = options.scan_threads {
+        payloads = payloads
+            .with_scan_threads(threads.get())
+            .context("starting the payload scan threads")?;
+    }
     let registry = PrometheusMetrics::default();
     let metrics = registry.subgroup("store".into());
     // The service runs as long as all of its tasks do.

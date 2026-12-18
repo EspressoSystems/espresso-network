@@ -181,6 +181,13 @@ struct StoreOptions {
     #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_UPLOAD_STREAMS", default_value_t = DEFAULT_UPLOAD_STREAMS)]
     upload_streams: NonZeroU32,
 
+    /// How many threads hash payloads before the store reports them durable; half the cores if
+    /// unset.
+    ///
+    /// Consensus waits for the hashing before it votes, and shares the cores with it.
+    #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_SCAN_THREADS")]
+    scan_threads: Option<NonZeroUsize>,
+
     /// Where payloads wait, durable, until they are uploaded.
     ///
     /// It must outlive restarts of the node: a payload staged here is reported durable to
@@ -335,7 +342,14 @@ async fn main() -> anyhow::Result<()> {
             },
             scheme => bail!("a database URL of scheme {scheme}, neither postgres nor sqlite"),
         };
-        let mut payloads = payloads.with_recent_payloads(store.recent_payloads.as_u64());
+        let scan_threads = store.scan_threads.map_or_else(
+            || std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2)),
+            NonZeroUsize::get,
+        );
+        let mut payloads = payloads
+            .with_recent_payloads(store.recent_payloads.as_u64())
+            .with_scan_threads(scan_threads)
+            .context("starting the payload scan threads")?;
         let mut uploader = None;
         if let Some(dir) = store.payload_dir {
             let (staged, staged_uploader) =

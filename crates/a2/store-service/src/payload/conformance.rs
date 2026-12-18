@@ -46,6 +46,8 @@ where
     uploads_staged_payloads_also_after_a_restart(store(fresh().await)).await;
     uploads_staged_payloads_at_once_and_times_them(store(fresh().await)).await;
     serves_recent_payloads_from_memory(store(fresh().await)).await;
+    scans_and_stages_large_payloads_as_they_come(store(fresh().await)).await;
+    stops_writing_a_payload_longer_than_its_size(store(fresh().await)).await;
     prunes_only_payloads_no_block_has(store(fresh().await)).await;
 }
 
@@ -57,6 +59,7 @@ fn store(records: impl Records) -> PayloadStore {
         records: Arc::new(records),
         staging: None,
         recent: None,
+        scans: None,
     }
 }
 
@@ -319,6 +322,86 @@ async fn prunes_only_payloads_no_block_has(store: PayloadStore) {
     assert!(store.read(&unused, None).await.unwrap().is_none());
     // The payload of the block is in use again, so it is not looked at again soon.
     assert_eq!(store.prune(SystemTime::now()).await.unwrap(), 0);
+}
+
+/// A payload of many chunks, staged and scanned on threads of the store's own, is staged whole and
+/// indexed as a scan that reads it at once indexes it.
+async fn scans_and_stages_large_payloads_as_they_come(store: PayloadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store.with_scan_threads(2).unwrap();
+    let (store, _uploader) = store.staged(dir.path().into()).await.unwrap();
+    let (payload, ns_table) = large_payload_with_transactions();
+    let commitment = commitment(13);
+    let size = payload.len() as u64;
+    let chunks: Vec<_> = (0..payload.len())
+        .step_by(store_api::wire::CHUNK_SIZE)
+        .map(|start| {
+            let end = (start + store_api::wire::CHUNK_SIZE).min(payload.len());
+            Ok(payload.slice(start..end))
+        })
+        .collect();
+    assert!(chunks.len() > 2, "the payload comes in many chunks");
+    let chunks = futures::stream::iter(chunks);
+    store
+        .hold(&commitment, &ns_table, size, chunks)
+        .await
+        .unwrap();
+
+    let staged: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(staged, [payload.to_vec()]);
+    let mut scan = Scan::new(&ns_table, size).unwrap();
+    scan.payload.update(&payload).unwrap();
+    scan.blake3.update(&payload);
+    let (info, index) = scan.finish().unwrap();
+    let record = store.records.record(&commitment).await.unwrap().unwrap();
+    assert_eq!(record.info, Some(info));
+    assert_eq!(record.index, Some(index.clone()));
+    assert!(index.refused.is_none());
+    assert_eq!(index.transactions.len(), 2000);
+}
+
+/// A payload that goes on past its size stops being written once its scan finds it too long,
+/// rather than at its end, and is not kept.
+async fn stops_writing_a_payload_longer_than_its_size(store: PayloadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _uploader) = store.staged(dir.path().into()).await.unwrap();
+    let commitment = commitment(14);
+    let chunk = Bytes::from(vec![7; 256 << 10]);
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = taken.clone();
+    let chunks = futures::stream::iter((0..1000).map(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(chunk.clone())
+    }));
+    let size = 2 * (256 << 10);
+    let held = store
+        .hold(&commitment, &empty_ns_table(), size, chunks)
+        .await;
+    assert!(held.is_err());
+    let taken = taken.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(taken < 100, "it took {taken} chunks");
+    assert_eq!(
+        store.status(&commitment).await.unwrap(),
+        PayloadStatus::default()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// A payload of 2000 transactions of 8 KiB each, more than the bytes staged before their writeback
+/// starts, and its namespace table.
+fn large_payload_with_transactions() -> (Bytes, NsTable) {
+    let transactions: Vec<_> = (0..2000u32)
+        .map(|n| Transaction::new(NamespaceId::from(n % 4), vec![n as u8; 8 << 10]))
+        .collect();
+    let config = espresso_types::v0_3::ChainConfig {
+        max_block_size: (64u64 << 20).into(),
+        ..Default::default()
+    };
+    let (payload, ns_table) = Payload::from_transactions_sync(&transactions, config).unwrap();
+    (Bytes::copy_from_slice(payload.raw_payload()), ns_table)
 }
 
 /// Holds `payload` as ingest does, in chunks of a few bytes.

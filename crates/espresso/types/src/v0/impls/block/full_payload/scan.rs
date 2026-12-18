@@ -5,6 +5,7 @@ use std::ops::Range;
 use committable::{Commitment, RawCommitmentBuilder};
 use thiserror::Error;
 
+use super::{MIN_PARALLEL_BYTES, MIN_PARALLEL_TRANSACTIONS};
 use crate::{
     NUM_TXS_BYTE_LEN, NamespaceId, NsPayloadByteLen, NsTable, NsTableValidationError, NumTxs,
     NumTxsUnchecked, PayloadByteLen, TX_OFFSET_BYTE_LEN, Transaction, TxPayloadRange,
@@ -342,7 +343,9 @@ impl Namespace {
 
 /// The transactions of a namespace whose table is read, hashed as their bytes arrive.
 ///
-/// Transactions can overlap, so each is hashed on its own while its bytes pass.
+/// Transactions can overlap, so each is hashed on its own while its bytes pass. Those whose bytes
+/// all come in one piece are hashed in parallel; those whose bytes span pieces are hashed as each
+/// piece passes.
 struct Transactions {
     id: NamespaceId,
 
@@ -416,11 +419,17 @@ impl Transactions {
     /// part of.
     fn update(&mut self, position: usize, bytes: &[u8]) {
         let end = position + bytes.len();
+        // A transaction not begun starts at or after `position`, so it lies within `bytes` if it
+        // ends there.
+        let mut within = Vec::new();
         while let Some(&next) = self.unread.last()
             && self.ranges[next].start < end
         {
             self.unread.pop();
-            self.reading.push((next, Some(self.builder(next))));
+            match self.ranges[next].end <= end {
+                true => within.push(next),
+                false => self.reading.push((next, Some(self.builder(next)))),
+            }
         }
         let ranges = &self.ranges;
         let commitments = &mut self.commitments;
@@ -441,6 +450,32 @@ impl Transactions {
             *builder = Some(hashed);
             true
         });
+        for (at, commitment) in self.commit_within(position, bytes, &within) {
+            self.commitments[at] = Some(commitment);
+        }
+    }
+
+    /// The commitment of each transaction at the positions `within`, whose bytes all lie in
+    /// `bytes`, which are at `position` of the namespace.
+    ///
+    /// Many transactions, or many bytes, are hashed in parallel.
+    fn commit_within(
+        &self,
+        position: usize,
+        bytes: &[u8],
+        within: &[usize],
+    ) -> Vec<(usize, Commitment<Transaction>)> {
+        use p3_maybe_rayon::prelude::*;
+
+        let commit = |&at: &usize| {
+            let range = &self.ranges[at];
+            let tx = &bytes[range.start - position..range.end - position];
+            (at, absorb(self.builder(at), tx).finalize())
+        };
+        if within.len() < MIN_PARALLEL_TRANSACTIONS && bytes.len() < MIN_PARALLEL_BYTES {
+            return within.iter().map(commit).collect();
+        }
+        within.par_iter().map(commit).collect()
     }
 
     /// The commitment of a transaction at `position`, with none of its bytes hashed yet.
@@ -557,6 +592,12 @@ mod tests {
             spanned,
         } = expected(bytes, ns_table);
         let scanned = scan(bytes, ns_table, rng);
+        // At once, every transaction is hashed apart from the others, in parallel if many.
+        let mut whole = PayloadScan::new(ns_table, bytes.len());
+        whole.update(bytes).unwrap();
+        let whole = whole.finish().unwrap();
+        assert_eq!(whole.num_transactions, scanned.num_transactions);
+        assert_eq!(whole.index, scanned.index);
         assert_eq!(scanned.num_transactions, num_transactions);
         match ns_table.validate(&PayloadByteLen(bytes.len())) {
             Err(err) => assert_eq!(scanned.index, Err(IndexRefusal::NamespaceTable(err))),
@@ -605,7 +646,7 @@ mod tests {
     fn a_built_payload_scans_as_it_reads() {
         let mut rng = ChaCha20Rng::seed_from_u64(1);
         for _ in 0..50 {
-            let transactions: Vec<_> = (0..rng.gen_range(0..20))
+            let transactions: Vec<_> = (0..rng.gen_range(0..120))
                 .map(|_| {
                     let namespace = NamespaceId(rng.gen_range(0..4));
                     let len = rng.gen_range(0..300);

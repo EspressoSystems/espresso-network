@@ -2088,6 +2088,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.0",
+ "rayon-core",
 ]
 
 [[package]]
@@ -10190,9 +10191,11 @@ dependencies = [
  "humantime",
  "jf-advz",
  "jf-merkle-tree-compat",
+ "libc",
  "membership",
  "object_store",
  "prost",
+ "rayon",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

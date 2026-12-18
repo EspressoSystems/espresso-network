@@ -31,6 +31,7 @@ use store_api::{
     IndexRefusal, Lookup, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Totals,
     wire::{CHUNK_SIZE, chunks},
 };
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use self::{
     objects::ObjectWriter,
@@ -59,6 +60,13 @@ mod staging;
 /// How many payloads [`PayloadStore::prune`] asks the records for at a time.
 const EXPIRE_PAGE: usize = 256;
 
+/// The size of a chunk from which the store hashes it on several threads; below it, handing it
+/// over costs more than it saves, BLAKE3's parallel hashing included.
+const PARALLEL_SCAN_BYTES: usize = 128 << 10;
+
+/// How many chunks of a payload wait for its scan, past which writing it waits for the scan.
+const SCAN_QUEUE: usize = 16;
+
 /// The payloads of the chain in an object store, with what the store records of them.
 ///
 /// Clones share them.
@@ -69,6 +77,9 @@ pub struct PayloadStore {
     records: Arc<dyn Records>,
     staging: Option<Staging>,
     recent: Option<Arc<RecentPayloads>>,
+
+    /// The threads that scan payloads, if not rayon's global ones.
+    scans: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl std::fmt::Debug for PayloadStore {
@@ -86,6 +97,7 @@ impl PayloadStore {
             records: Arc::new(mem::Mem::default()),
             staging: None,
             recent: None,
+            scans: None,
         }
     }
 
@@ -105,6 +117,7 @@ impl PayloadStore {
             records: Arc::new(postgres::Postgres::new(pool).await?),
             staging: None,
             recent: None,
+            scans: None,
         })
     }
 
@@ -125,6 +138,7 @@ impl PayloadStore {
             records: Arc::new(sqlite::Sqlite::new(pool).await?),
             staging: None,
             recent: None,
+            scans: None,
         })
     }
 
@@ -150,6 +164,21 @@ impl PayloadStore {
     pub fn with_recent_payloads(mut self, bytes: u64) -> Self {
         self.recent = Some(Arc::new(RecentPayloads::new(bytes)));
         self
+    }
+
+    /// The store, scanning payloads on `threads` threads of its own, rather than on rayon's global
+    /// ones.
+    ///
+    /// The scan of a payload hashes its bytes on several threads at once, and a consensus node
+    /// waits for it before it votes. Threads of its own keep it from taking every core from
+    /// consensus in the same process.
+    pub fn with_scan_threads(mut self, threads: usize) -> anyhow::Result<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|n| format!("payload-scan-{n}"))
+            .build()?;
+        self.scans = Some(Arc::new(pool));
+        Ok(self)
     }
 
     /// How many bytes the store has staged, as it changes, if it stages.
@@ -354,7 +383,8 @@ impl PayloadStore {
             // A write that stopped before it filled the heights left them waiting.
             return self.fill(commitment).await;
         }
-        let mut scan = Scan::new(ns_table, size)?;
+        // Before the writer, which an error here would leave without an abort.
+        let scan = Scan::new(ns_table, size)?;
         let mut kept = self
             .recent
             .as_ref()
@@ -365,15 +395,16 @@ impl PayloadStore {
             Some(staging) => Writer::Staged(staging.writer(commitment).await?),
             None => Writer::Object(self.objects.writer(commitment, size).await?),
         };
+        let mut scanner = Scanner::new(scan, self.scans.clone());
         let written = async {
             while let Some(chunk) = chunks.try_next().await? {
-                scan.update(&chunk)?;
                 if let Some(kept) = &mut kept {
                     kept.push(chunk.clone());
                 }
+                scanner.update(chunk.clone()).await?;
                 writer.write(chunk).await?;
             }
-            scan.finish()
+            scanner.finish().await
         };
         let (info, index) = match written.await {
             Ok(read) => read,
@@ -438,7 +469,7 @@ enum Writer {
 impl Writer {
     async fn write(&mut self, bytes: Bytes) -> anyhow::Result<()> {
         match self {
-            Self::Staged(writer) => writer.write(&bytes).await,
+            Self::Staged(writer) => writer.write(bytes).await,
             Self::Object(writer) => writer.write(bytes).await,
         }
     }
@@ -455,6 +486,68 @@ impl Writer {
         match self {
             Self::Staged(writer) => writer.abort().await,
             Self::Object(writer) => writer.abort().await,
+        }
+    }
+}
+
+/// Where [`PayloadStore::keep`] scans a payload while it writes it.
+enum Scanner {
+    /// A small payload, scanned as its chunks come.
+    Inline(Box<Scan>),
+
+    /// A larger payload, scanned by a job of its own on a blocking thread, which runs each chunk
+    /// through the store's scan threads while the chunk is written.
+    Job {
+        chunks: mpsc::Sender<Bytes>,
+        scanned: JoinHandle<anyhow::Result<(PayloadInfo, PayloadIndex)>>,
+    },
+}
+
+impl Scanner {
+    /// A scanner for `scan`, which runs on `scans` if given, else on rayon's global threads.
+    fn new(scan: Scan, scans: Option<Arc<rayon::ThreadPool>>) -> Self {
+        if scan.size < PARALLEL_SCAN_BYTES as u64 {
+            return Self::Inline(Box::new(scan));
+        }
+        let (chunks, mut received) = mpsc::channel::<Bytes>(SCAN_QUEUE);
+        let scanned = tokio::task::spawn_blocking(move || {
+            let mut scan = scan;
+            while let Some(chunk) = received.blocking_recv() {
+                match &scans {
+                    Some(scans) => scans.install(|| scan.update(&chunk))?,
+                    None => scan.update(&chunk)?,
+                }
+            }
+            scan.finish()
+        });
+        Self::Job { chunks, scanned }
+    }
+
+    /// Scans the next `chunk` of the payload, or hands it to the job.
+    async fn update(&mut self, chunk: Bytes) -> anyhow::Result<()> {
+        match self {
+            Self::Inline(scan) => scan.update(&chunk),
+            Self::Job { chunks, scanned } => {
+                if chunks.send(chunk).await.is_ok() {
+                    return Ok(());
+                }
+                // The job stops early only on an error, which then stops the write too.
+                match scanned.await? {
+                    Err(err) => Err(err),
+                    Ok(_) => Err(anyhow::anyhow!("the scan ended before the payload")),
+                }
+            },
+        }
+    }
+
+    /// The payload's info and index, once every chunk is scanned.
+    async fn finish(self) -> anyhow::Result<(PayloadInfo, PayloadIndex)> {
+        match self {
+            Self::Inline(scan) => scan.finish(),
+            Self::Job { chunks, scanned } => {
+                drop(chunks);
+                scanned.await?
+            },
         }
     }
 }
@@ -476,11 +569,18 @@ impl Scan {
         })
     }
 
-    /// Reads the next `bytes` of the payload.
+    /// Reads the next `bytes` of the payload, hashing them on several threads unless they are few.
     fn update(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.payload.update(bytes)?;
-        self.blake3.update(bytes);
-        Ok(())
+        let Self {
+            blake3, payload, ..
+        } = self;
+        if bytes.len() < PARALLEL_SCAN_BYTES {
+            payload.update(bytes)?;
+            blake3.update(bytes);
+            return Ok(());
+        }
+        let (scanned, _) = rayon::join(|| payload.update(bytes), || blake3.update_rayon(bytes));
+        Ok(scanned?)
     }
 
     /// The payload's info and index, once the whole payload is read.

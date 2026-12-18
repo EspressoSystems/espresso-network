@@ -6,6 +6,7 @@
 //! staged copies. A restarted uploader uploads what is still staged.
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,20 +16,26 @@ use std::{
 };
 
 use anyhow::Context;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, stream};
 use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::data::VidCommitment;
 use store_api::wire::CHUNK_SIZE;
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     sync::{mpsc, watch},
     time::{Instant, sleep},
 };
 
 use super::{PayloadStore, records::PayloadRecord};
 use crate::with_causes;
+
+/// How many bytes a staged writer writes before it starts writing them to disk.
+///
+/// The writes go to the page cache; starting their writeback as the payload comes leaves less for
+/// the sync that makes it durable.
+const WRITEBACK_BYTES: u64 = 8 << 20;
 
 /// How long the uploader waits after a failed upload at first.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -109,13 +116,14 @@ impl Staging {
         let write = self.writes.fetch_add(1, Ordering::Relaxed);
         let name = format!("{commitment}.{write}");
         let partial = self.dir.join(format!(".{name}"));
-        let file = fs::File::create(&partial).await?;
+        let file = Arc::new(fs::File::create(&partial).await?.into_std().await);
         Ok(StagedWriter {
             dir: self.dir.clone(),
             name,
             partial,
             file,
             written: 0,
+            written_back: 0,
             staged: self.staged.clone(),
         })
     }
@@ -144,10 +152,13 @@ pub(crate) struct StagedWriter {
     dir: PathBuf,
     name: String,
     partial: PathBuf,
-    file: fs::File,
+    file: Arc<std::fs::File>,
 
     /// How many bytes it wrote.
     written: u64,
+
+    /// How many of the bytes written it started writing to disk.
+    written_back: u64,
 
     /// The bytes staged, which the payload adds to once staged.
     staged: Arc<watch::Sender<u64>>,
@@ -155,9 +166,30 @@ pub(crate) struct StagedWriter {
 
 impl StagedWriter {
     /// Writes the next `bytes` of the payload.
-    pub(crate) async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.file.write_all(bytes).await?;
-        self.written += bytes.len() as u64;
+    ///
+    /// It writes them in pieces, each in a blocking job of its own, as a file of the runtime would.
+    /// Once a piece brings the bytes not yet written back to [`WRITEBACK_BYTES`], the same job
+    /// starts their writeback to disk, so that it overlaps the writes that follow, also when the
+    /// whole payload comes at once.
+    pub(crate) async fn write(&mut self, mut bytes: Bytes) -> anyhow::Result<()> {
+        while !bytes.is_empty() {
+            let piece = bytes.split_to(bytes.len().min(WRITEBACK_BYTES as usize));
+            let from = self.written_back;
+            self.written += piece.len() as u64;
+            let back = (self.written - from >= WRITEBACK_BYTES).then_some(self.written - from);
+            let file = self.file.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                (&*file).write_all(&piece)?;
+                if let Some(len) = back {
+                    write_back(&file, from, len);
+                }
+                std::io::Result::Ok(())
+            });
+            written.await??;
+            if back.is_some() {
+                self.written_back = self.written;
+            }
+        }
         Ok(())
     }
 
@@ -167,7 +199,8 @@ impl StagedWriter {
     ///
     /// A writer that fails removes what it wrote.
     pub(crate) async fn finish(self) -> anyhow::Result<String> {
-        if let Err(err) = self.file.sync_all().await {
+        let file = self.file.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || file.sync_all()).await? {
             remove(&self.partial).await;
             return Err(err.into());
         }
@@ -190,6 +223,28 @@ impl StagedWriter {
         drop(self.file);
         remove(&self.partial).await;
     }
+}
+
+/// Starts writing the `len` bytes of `file` from `from` to disk, without waiting for them.
+///
+/// It is a hint: a write that fails is reported by the sync that makes the file durable.
+fn write_back(file: &std::fs::File, from: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the descriptor belongs to `file`, which is open during the call.
+        unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                from as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, from, len);
 }
 
 /// How many bytes are staged, as it changes.
