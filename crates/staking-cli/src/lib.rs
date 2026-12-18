@@ -438,8 +438,9 @@ pub(crate) enum Commands {
         skip_reachability_check: bool,
 
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        /// Required for V4 stake tables, rejected by older ones.
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        /// Required for V4 stake tables unless derived from `--espresso-mnemonic`, with which it
+        /// conflicts; rejected by older ones.
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic")]
         slh_dsa_private_key: Option<SlhDsaPrivKey>,
     },
     /// Update a validators Espresso consensus signing keys.
@@ -448,15 +449,20 @@ pub(crate) enum Commands {
         signature_args: signature::NodeSignatureArgs,
 
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        /// Required for V4 stake tables, rejected by older ones.
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
+        /// Required for V4 stake tables unless derived from `--espresso-mnemonic`, with which it
+        /// conflicts; rejected by older ones.
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic")]
         slh_dsa_private_key: Option<SlhDsaPrivKey>,
     },
     /// Set or replace a validator's SLH-DSA key. Needs a V4 stake table.
     UpdateSlhDsaKey {
         /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`).
-        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true)]
-        slh_dsa_private_key: SlhDsaPrivKey,
+        /// Required unless derived from `--espresso-mnemonic`, with which it conflicts.
+        #[clap(long, value_parser = parse::SlhDsaPrivKeyParser, env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
+        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+
+        #[clap(flatten)]
+        espresso_key_args: EspressoKeyArgs,
     },
     /// Deregister a validator.
     DeregisterValidator {},

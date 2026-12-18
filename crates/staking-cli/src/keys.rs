@@ -4,16 +4,16 @@ use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use espresso_keyset::KeySet;
-use hotshot_types::{light_client::StateKeyPair, x25519};
+use hotshot_types::{light_client::StateKeyPair, slh_dsa::SlhDsaPrivKey, x25519};
 
 use crate::{BLSKeyPair, BLSPrivKey, StateSignKey};
 
 /// The Espresso node key mnemonic, an alternative to passing the validator's keys individually.
 ///
 /// Distinct from the Ethereum wallet mnemonic `--mnemonic`, which derives the L1 account that
-/// signs and pays for transactions. This mnemonic derives the validator's BLS, Schnorr state and
-/// x25519 keys, with the same derivation `espresso-node` performs at startup, so a single mnemonic
-/// configures both the node and its on-chain registration.
+/// signs and pays for transactions. This mnemonic derives the validator's BLS, Schnorr state, x25519
+/// and SLH-DSA keys, with the same derivation `espresso-node` performs at startup, so a single
+/// mnemonic configures both the node and its on-chain registration.
 ///
 /// Only accepted as a flag or environment variable. Unlike the Ethereum wallet, it is never read
 /// from or written to the config file.
@@ -61,6 +61,18 @@ impl EspressoKeyArgs {
         }
     }
 
+    /// The SLH-DSA private key, from the mnemonic if one was given, otherwise the individual key.
+    /// `None` when neither is available.
+    pub fn resolve_slh_dsa_key(
+        &self,
+        slh_dsa_private_key: Option<SlhDsaPrivKey>,
+    ) -> Result<Option<SlhDsaPrivKey>> {
+        match self.key_set()? {
+            Some(keys) => Ok(keys.slh_dsa),
+            None => Ok(slh_dsa_private_key),
+        }
+    }
+
     /// The keys the mnemonic derives, or `None` if no mnemonic was given.
     fn key_set(&self) -> Result<Option<KeySet>> {
         let Some(phrase) = &self.espresso_mnemonic else {
@@ -70,8 +82,8 @@ impl EspressoKeyArgs {
             bail!(
                 "{var} is set alongside --espresso-mnemonic. espresso-node gives it precedence \
                  over the mnemonic, so the key registered here would not be the one the node \
-                 holds. Pass that key with --consensus-private-key, --state-private-key or \
-                 --x25519-key, or unset {var}."
+                 holds. Pass that key with --consensus-private-key, --state-private-key, \
+                 --x25519-key or --slh-dsa-private-key, or unset {var}."
             );
         }
         // The phrase must not reach the error, which is printed to stderr and ends up in shell
@@ -88,10 +100,11 @@ impl EspressoKeyArgs {
 /// The environment variables `espresso-node` resolves ahead of its mnemonic. staking-cli reads
 /// only the mnemonic, so a node configured with both would run a key the CLI never derives.
 fn node_key_override() -> Option<&'static str> {
-    const OVERRIDES: [&str; 4] = [
+    const OVERRIDES: [&str; 5] = [
         "ESPRESSO_NODE_PRIVATE_STAKING_KEY",
         "ESPRESSO_NODE_PRIVATE_STATE_KEY",
         "ESPRESSO_NODE_PRIVATE_X25519_KEY",
+        "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
         "ESPRESSO_NODE_KEY_FILE",
     ];
     OVERRIDES
