@@ -46,6 +46,7 @@ use versions::Version;
 
 use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
+    cert_serve::CertificateServer,
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
     consensus::{Consensus, ConsensusInput, ConsensusOutput, DECIDE_BUFFER, GC_MARGIN_VIEWS},
@@ -61,7 +62,9 @@ use crate::{
     message::{
         self, BlockMessage, CatchupEvidence, Certificate1, Certificate2, ConsensusMessage, Message,
         MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
-        TransactionMessage, Validated, Vote2, payload::PayloadFetchMessage,
+        TransactionMessage, Validated, Vote2,
+        certificate::{CertificateFetchMessage, CertificateId},
+        payload::PayloadFetchMessage,
     },
     network::{Cliquenet, Inbound},
     outbox::Outbox,
@@ -153,6 +156,8 @@ pub struct Coordinator<T: NodeType, S> {
     fetcher: Fetcher<T>,
     #[builder(default = Server::new(consensus.signer().clone()))]
     server: Server<T>,
+    #[builder(default)]
+    cert_server: CertificateServer<T>,
     #[builder(skip)]
     da_payloads: BTreeMap<(ViewNumber, VidCommitment2), PendingDa<T>>,
     /// Dispersals the block builder computed, until consensus asks to disperse their block.
@@ -1231,6 +1236,14 @@ where
                     "broadcast certificate2",
                 )?
             },
+            ConsensusOutput::SendCertificateHint(id) => {
+                debug!(%node, view = %id.view, epoch = %id.epoch, "send certificate hint");
+                self.broadcast_in(
+                    self.slot_for(id.view),
+                    MessageType::CertificateFetch(CertificateFetchMessage::Hint(id)),
+                    "broadcast certificate hint",
+                )?
+            },
             ConsensusOutput::ProposalValidated { proposal, sender } => {
                 debug!(
                     %node,
@@ -1907,6 +1920,10 @@ where
                 }
                 None
             },
+            MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
+                self.on_certificate_request(&message.sender, id);
+                None
+            },
             MessageType::CertificateFetch(message) => {
                 let view = message.view_number();
                 debug!(%node, %sender, %view, "ignoring certificate fetch message");
@@ -1922,6 +1939,30 @@ where
                 let _ = self.external_tx.send(OpaqueMessage { source_keys, data });
                 None
             },
+        }
+    }
+
+    /// Send `requester` the certificate it asks for, if this node holds it.
+    fn on_certificate_request(&mut self, requester: &T::SignatureKey, id: CertificateId<T>) {
+        let node = self.node_id;
+        let peer = KeyPrefix::from(requester);
+        let (view, epoch) = (id.view, id.epoch);
+        debug!(%node, %peer, %view, %epoch, "recv certificate request");
+        if !self.admits_certificate(&id) {
+            warn!(%node, %peer, %view, %epoch, "certificate request is out of range");
+            return;
+        }
+        let Some(certificate) = self.cert_server.response(&id, requester, &self.consensus) else {
+            debug!(%node, %peer, %view, %epoch, "no certificate to answer the request with");
+            return;
+        };
+        if let Err(err) = self.unicast_in(
+            self.slot_for(view),
+            requester,
+            MessageType::CertificateFetch(CertificateFetchMessage::Response(certificate)),
+            "certificate response",
+        ) {
+            warn!(%node, %peer, %view, %err, "failed to send certificate response");
         }
     }
 
@@ -2387,6 +2428,7 @@ where
                 self.epoch_manager.gc(epoch);
                 self.epoch_root_collector.gc(view);
                 self.cert_verifiers.gc(decide_floor, epoch);
+                self.cert_server.gc(decide_floor);
                 self.pending_proposal_fetches.gc(view);
                 self.requested_missing_proposals
                     .retain(|key, _| key.view > view);
@@ -2466,6 +2508,13 @@ where
     fn is_epoch_too_far_behind(&self, epoch: EpochNumber) -> bool {
         let current = self.consensus.current_epoch();
         epoch.u64() < current.saturating_sub(EPOCH_CHANGE_LOOKBEHIND)
+    }
+
+    /// Whether a certificate fetch message naming `id` is worth acting on: its
+    /// view is not too far ahead and its epoch is close enough to the node's own.
+    fn admits_certificate(&self, id: &CertificateId<T>) -> bool {
+        !self.is_view_too_far_ahead(id.view)
+            && is_epoch_admissible(id.epoch, self.consensus.current_epoch())
     }
 
     /// Is `epoch` close enough to the node's own to buffer a fragment naming it?

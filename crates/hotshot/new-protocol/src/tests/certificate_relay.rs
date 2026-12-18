@@ -4,9 +4,10 @@
 //! relay only repeats it. These tests withhold the relay from some epoch on
 //! and check what is left to a node that misses a view's votes: its
 //! `Certificate1` arrives in the next proposal, and a block whose
-//! `Certificate2` the node never forms is decided with a later one. The last
-//! block of an epoch is the exception: its `Certificate2` opens the next
-//! epoch, and reaches such a node in the `EpochChange` broadcast.
+//! `Certificate2` the node never forms is decided with a later one. In place
+//! of a withheld `Certificate2`, a node broadcasts a hint that it holds it.
+//! The last block of an epoch is the exception: its `Certificate2` opens the
+//! next epoch, and reaches such a node in the `EpochChange` broadcast.
 //!
 //! A run passes when every node decides the target and a quorum decides each
 //! view, which one node that fell behind does not prevent. Each test therefore
@@ -27,7 +28,7 @@ use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{data::EpochNumber, vote::HasViewNumber};
 
 use crate::{
-    message::{ConsensusMessage, MessageType, Unchecked},
+    message::{ConsensusMessage, MessageType, Unchecked, certificate::CertificateFetchMessage},
     tests::common::runner::{DropInbound, TestRunner},
 };
 
@@ -39,25 +40,36 @@ const BLIND_NODE: usize = 4;
 /// Views whose votes `BLIND_NODE` does not receive.
 const BLIND_VIEWS: std::ops::RangeInclusive<u64> = 5..=7;
 
-/// The epochs of the relayed certificates that reached any node.
-type RelayedEpochs = Arc<Mutex<BTreeSet<EpochNumber>>>;
+/// What reached any node, by epoch.
+#[derive(Default)]
+struct Seen {
+    /// The epochs of the relayed certificates.
+    relayed: BTreeSet<EpochNumber>,
+    /// The epochs of the certificate hints.
+    hinted: BTreeSet<EpochNumber>,
+}
 
-/// Records the epoch of every relayed certificate a node receives, and drops
-/// the messages `blind` names.
-fn recording_relays(
-    relayed: RelayedEpochs,
+/// Records the epoch of every relayed certificate and of every hint a node
+/// receives, and drops the messages `blind` names.
+fn recording(
+    seen: Arc<Mutex<Seen>>,
     blind: impl Fn(usize, &ConsensusMessage<TestTypes, Unchecked>) -> bool + Send + Sync + 'static,
 ) -> DropInbound {
     Arc::new(move |node, message| {
-        let MessageType::Consensus(message) = &message.message_type else {
-            return false;
+        let message = match &message.message_type {
+            MessageType::Consensus(message) => message,
+            MessageType::CertificateFetch(CertificateFetchMessage::Hint(id)) => {
+                seen.lock().unwrap().hinted.insert(id.epoch);
+                return false;
+            },
+            _ => return false,
         };
         let epoch = match message {
             ConsensusMessage::Certificate1(cert, _) => cert.data.epoch,
             ConsensusMessage::Certificate2(cert, _) => Some(cert.data.epoch),
             _ => None,
         };
-        relayed.lock().unwrap().extend(epoch);
+        seen.lock().unwrap().relayed.extend(epoch);
         blind(node, message)
     })
 }
@@ -69,10 +81,11 @@ fn assert_no_timeouts(runner: &TestRunner) {
 }
 
 /// Certificates are relayed up to the first withheld epoch and not from it on,
-/// and the epochs without a relay decide as the one with it does.
+/// and the epochs without a relay decide as the one with it does. Hints take
+/// the place of the relayed `Certificate2`: an epoch that relays sends none.
 #[tokio::test(flavor = "multi_thread")]
 async fn certificates_are_relayed_until_the_withheld_epoch() {
-    let relayed = RelayedEpochs::default();
+    let seen = Arc::<Mutex<Seen>>::default();
 
     let mut runner = TestRunner::builder()
         .num_nodes(NUM_NODES)
@@ -80,14 +93,17 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
         .target_decisions(25)
         .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::new(2))
-        .drop_inbound(recording_relays(relayed.clone(), |_, _| false))
+        .drop_inbound(recording(seen.clone(), |_, _| false))
         .build();
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.relayed, BTreeSet::from([EpochNumber::new(1)]));
     assert_eq!(
-        *relayed.lock().unwrap(),
-        BTreeSet::from([EpochNumber::new(1)])
+        seen.hinted.first(),
+        Some(&EpochNumber::new(2)),
+        "hints start with the first withheld epoch"
     );
 }
 
@@ -95,7 +111,7 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
 /// takes the certificate from the next proposal, in time to vote there.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_without_vote1s_follows_by_the_next_proposal() {
-    let relayed = RelayedEpochs::default();
+    let seen = Arc::<Mutex<Seen>>::default();
     let blind = |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
         node == BLIND_NODE
             && matches!(
@@ -109,19 +125,19 @@ async fn node_without_vote1s_follows_by_the_next_proposal() {
         .target_decisions(12)
         .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::genesis())
-        .drop_inbound(recording_relays(relayed.clone(), blind))
+        .drop_inbound(recording(seen.clone(), blind))
         .build();
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert!(relayed.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().relayed.is_empty());
 }
 
 /// A node that receives no vote2 of a view cannot form its `Certificate2`. It
 /// decides the block with the first later one whose `Certificate2` it forms.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_without_vote2s_decides_with_a_later_block() {
-    let relayed = RelayedEpochs::default();
+    let seen = Arc::<Mutex<Seen>>::default();
     let blind = |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
         node == BLIND_NODE
             && matches!(
@@ -135,12 +151,12 @@ async fn node_without_vote2s_decides_with_a_later_block() {
         .target_decisions(12)
         .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::genesis())
-        .drop_inbound(recording_relays(relayed.clone(), blind))
+        .drop_inbound(recording(seen.clone(), blind))
         .build();
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert!(relayed.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().relayed.is_empty());
 }
 
 /// Runs a network past the first epoch boundary with `blind_node` receiving
@@ -153,7 +169,7 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
     /// The last block of the first epoch, and the view it is proposed in.
     const EPOCH_HEIGHT: u64 = 10;
 
-    let relayed = RelayedEpochs::default();
+    let seen = Arc::<Mutex<Seen>>::default();
     let missed = Arc::new(AtomicUsize::new(0));
     let blind = {
         let missed = missed.clone();
@@ -176,12 +192,12 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
         .target_decisions(15)
         .view_timeout(VIEW_TIMEOUT)
         .withhold_certificates_from(EpochNumber::genesis())
-        .drop_inbound(recording_relays(relayed.clone(), blind))
+        .drop_inbound(recording(seen.clone(), blind))
         .build();
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert!(relayed.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().relayed.is_empty());
     assert!(
         missed.load(Ordering::Relaxed) > 0,
         "node {blind_node} was sent no vote2 of view {EPOCH_HEIGHT} to miss"
