@@ -20,12 +20,13 @@ use hotshot_types::{
 use tokio::time::timeout;
 
 use super::common::{
-    assertions::{any, is_cert2},
+    assertions::{any, is_cert2, is_epoch_root_certificates},
     harness::TestHarness,
     utils::{TestData, build_timeout_cert, timeout_cert_input},
 };
 use crate::{
     cert_fetch::{FETCH_GRACE, FETCH_RETRY},
+    cert_verifier::ValidCert,
     consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
         Message, MessageType, Validated,
@@ -64,6 +65,40 @@ async fn a_late_answer_reaches_consensus() {
     )
     .await
     .expect("the late answer reaches consensus");
+}
+
+/// Catch-up can bring the root QC during the grace period. The node must
+/// still ask the announcer for the pair to propose on the root.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advance_during_grace_keeps_the_root_fetch_alive() {
+    let root = TestData::epoch_root().await;
+    let answer = FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+        cert1: root.cert1.clone(),
+        state_cert: root.state_cert.unwrap(),
+    }));
+    let id = answer.id();
+    let mut harness = TestHarness::new(0).await;
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.apply_and_process(ConsensusInput::AdvanceView(ValidCert::new(
+        root.cert1, id.epoch,
+    )));
+    assert!(
+        harness
+            .coordinator()
+            .consensus()
+            .cert1_in(id.view, id.epoch)
+            .is_some()
+    );
+
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(CertificateFetchMessage::Response(answer)));
+    timeout(
+        Duration::from_secs(10),
+        harness.process_until(|inputs| any(inputs, is_epoch_root_certificates)),
+    )
+    .await
+    .expect("the pair reaches consensus");
 }
 
 /// A timeout certificate advances the local view without advancing the

@@ -47,7 +47,7 @@ use crate::{
     block::BlockAndHeaderRequest,
     cert_verifier::ValidCert,
     coordinator::{GcScope, VID_RECONSTRUCT_GC_MARGIN},
-    helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
+    helpers::{ViewEpoch, certifies_epoch_root, proposal_commitment, validated_state_cert},
     logging::KeyPrefix,
     message::{
         CatchupEvidence, Certificate1, Certificate2, EpochChangeMessage, Proposal,
@@ -743,8 +743,12 @@ impl<T: NodeType> Consensus<T> {
                 outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
             },
             CertificateRelay::Withheld => {
-                let id = CertificateId::of_certificate1(cert1);
-                outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+                if !certifies_epoch_root(cert1, self.epoch_length)
+                    || self.state_cert_of(cert1).is_some()
+                {
+                    let id = CertificateId::of_certificate1(cert1);
+                    outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+                }
             },
         }
     }
@@ -947,8 +951,8 @@ impl<T: NodeType> Consensus<T> {
     }
 
     /// Whether the `Certificate1` at `view` of `epoch` would still serve this
-    /// node: it does not hold it, and the view is neither decided nor past
-    /// deciding.
+    /// node. An epoch-root QC remains incomplete until its state certificate
+    /// arrives, including when the root was decided before the pair arrived.
     ///
     /// At or below the decide floor a `Certificate1` is dropped unread. One
     /// the node holds it has acted on, and acts on again when the proposal or
@@ -962,7 +966,16 @@ impl<T: NodeType> Consensus<T> {
     /// decided it with a re-vote's certificates instead. It is not fetched
     /// either: the epoch change and that first block both carry it.
     pub(crate) fn wants_cert1(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
-        !self.decided_or_past(view) && !self.certs1.contains_key(&ViewEpoch(view, epoch))
+        if view <= self.decide_floor() {
+            return false;
+        }
+        match self.cert1_in(view, epoch) {
+            Some(cert1) => {
+                certifies_epoch_root(cert1, self.epoch_length)
+                    && self.state_cert_of(cert1).is_none()
+            },
+            None => !self.decided_views.contains(&view),
+        }
     }
 
     /// Whether the `Certificate2` at `view` of `epoch` would still serve this
@@ -1099,8 +1112,20 @@ impl<T: NodeType> Consensus<T> {
                     epoch = %state_cert.epoch,
                     "apply: epoch root certificates"
                 );
-                // Store the matching state certificate before handling the QC.
+                // A bare root QC may have arrived in catch-up. Announce it
+                // once the matching state certificate makes it servable.
+                let announce = self.state_cert_of(&cert1).is_none()
+                    && self
+                        .certs1
+                        .contains_key(&ViewEpoch(cert1.view_number(), cert1.epoch()))
+                    && self.locked_cert.as_ref().is_some_and(|locked| {
+                        locked.view_number() == cert1.view_number()
+                            && locked.data.leaf_commit == cert1.data.leaf_commit
+                    });
                 self.insert_state_cert(state_cert);
+                if announce {
+                    self.relay_cert1(&cert1, outbox);
+                }
                 self.handle_certificate1(cert1, outbox)
             },
             ConsensusInput::TimeoutCertificate(certificate) => {
