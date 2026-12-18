@@ -2485,7 +2485,9 @@ where
                 self.timeout3_collector.gc(view);
                 self.timeout_one_honest3_collector.gc(view);
                 self.vote1_collector.gc(view);
-                self.vote2_collector.gc(self.vote2_tally_floor(current));
+                let floor = self.certificate_floor(current);
+                self.vote2_collector.gc(floor + 1);
+                self.cert_fetcher.gc(floor);
                 self.upgrade_vote_collector.gc(view);
                 self.upgrade_protocol.gc(view);
             },
@@ -2537,21 +2539,16 @@ where
         Ok(())
     }
 
-    /// The earliest view whose vote2s are still tallied once the node is in
-    /// `current`.
+    /// The latest view whose vote2 tallies and certificate fetches we drop.
     ///
-    /// A `Certificate2` decides its block at any view later than the decide
-    /// floor, and a node that gets no relay of it has only its own tally to
-    /// form it from. The tally therefore outlives the view changes that end
-    /// the other collectors: a vote2 can arrive, or its signature check
-    /// finish, after the node has moved on.
-    ///
-    /// The floor stands still while nothing decides, so the tallies never
-    /// reach further back than [`DECIDE_BUFFER`] views, which bounds what a
-    /// stall retains.
-    fn vote2_tally_floor(&self, current: ViewNumber) -> ViewNumber {
-        let decidable = self.consensus.decide_floor() + 1;
-        decidable.max(current.saturating_sub(DECIDE_BUFFER).into())
+    /// A late certificate can still help decide a block above the decide
+    /// floor. When timeouts advance the view without a decision, keep only
+    /// the last `DECIDE_BUFFER` views behind ours so that neither tallies
+    /// nor records of peers asked for a certificate grow without bound.
+    fn certificate_floor(&self, current: ViewNumber) -> ViewNumber {
+        self.consensus
+            .decide_floor()
+            .max(current.saturating_sub(DECIDE_BUFFER + 1).into())
     }
 
     /// We ignore votes more than `MAX_VIEWS_AHEAD` ahead of ours.
