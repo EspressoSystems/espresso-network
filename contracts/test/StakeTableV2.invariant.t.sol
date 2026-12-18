@@ -126,4 +126,14 @@ contract StakeTableV2InvariantTest is StdInvariant, Test {
             handler.getNumSlhDsaKeyReusesAccepted(), 0, "Contract accepted a reused SLH-DSA key"
         );
     }
+
+    /// @dev Every Ed448 key the contract accepted is marked used in `ed448Keys`
+    function invariant_AcceptedEd448KeysMarkedUsed() public view {
+        handler.assertAcceptedEd448KeysMarkedUsed();
+    }
+
+    /// @dev A call with an Ed448 key the contract accepted before never succeeds
+    function invariant_Ed448KeyReuseNeverAccepted() public view {
+        assertEq(handler.getNumEd448KeyReusesAccepted(), 0, "Contract accepted a reused Ed448 key");
+    }
 }

@@ -270,4 +270,150 @@ mod tests {
         assert!(!debug.contains(DEV_MNEMONIC), "{debug}");
         assert!(debug.contains("***"), "{debug}");
     }
+
+    /// The Ed448 key is the one `espresso-node` derives from the mnemonic at the index, index 0
+    /// without one, also when a key is passed as well.
+    #[test]
+    fn resolves_ed448_key_from_mnemonic_at_index() {
+        let derived = |index| {
+            KeySet::from_mnemonic(DEV_MNEMONIC.parse().unwrap(), Some(index))
+                .unwrap()
+                .ed448
+        };
+        let passed = Ed448PrivKey::generate().unwrap();
+
+        let at_20 = args(Some(20)).resolve_ed448_key(None).unwrap();
+        let without_index = args(None).resolve_ed448_key(None).unwrap();
+        let with_passed = args(Some(20)).resolve_ed448_key(Some(passed)).unwrap();
+
+        assert!(at_20.is_some());
+        assert_eq!(at_20, derived(20));
+        assert_eq!(without_index, derived(0));
+        assert_ne!(without_index, at_20);
+        assert_eq!(with_passed, derived(20));
+    }
+
+    /// Without a mnemonic the given Ed448 key is returned as it is, and none stays none.
+    #[test]
+    fn resolves_given_ed448_key_without_mnemonic() {
+        let key = Ed448PrivKey::generate().unwrap();
+        let empty = EspressoKeyArgs::default();
+
+        assert_eq!(
+            empty.resolve_ed448_key(Some(key.clone())).unwrap(),
+            Some(key)
+        );
+        assert_eq!(empty.resolve_ed448_key(None).unwrap(), None);
+    }
+
+    /// Both post-quantum key flags, with new keys.
+    fn pq_key_flags() -> PqKeyArgs {
+        PqKeyArgs {
+            slh_dsa_private_key: Some(SlhDsaPrivKey::generate().unwrap()),
+            ed448_private_key: Some(Ed448PrivKey::generate().unwrap()),
+        }
+    }
+
+    /// On V4 the two flags give the keys.
+    #[test]
+    fn pq_keys_v4_from_flags() {
+        let flags = pq_key_flags();
+
+        let resolved = flags
+            .resolve(StakeTableContractVersion::V4, &EspressoKeyArgs::default())
+            .unwrap();
+
+        assert_eq!(
+            resolved,
+            Some((
+                flags.slh_dsa_private_key.unwrap(),
+                flags.ed448_private_key.unwrap()
+            ))
+        );
+    }
+
+    /// On V4 the mnemonic gives both keys, the ones `espresso-node` derives at the index.
+    #[test]
+    fn pq_keys_v4_from_mnemonic() {
+        let keys = KeySet::from_mnemonic(DEV_MNEMONIC.parse().unwrap(), Some(20)).unwrap();
+
+        let resolved = PqKeyArgs::default()
+            .resolve(StakeTableContractVersion::V4, &args(Some(20)))
+            .unwrap();
+
+        assert_eq!(resolved, Some((keys.slh_dsa.unwrap(), keys.ed448.unwrap())));
+    }
+
+    /// On V4 without a key the error names each way to give the keys.
+    #[test]
+    fn pq_keys_v4_without_keys_fail() {
+        let err = PqKeyArgs::default()
+            .resolve(StakeTableContractVersion::V4, &EspressoKeyArgs::default())
+            .unwrap_err()
+            .to_string();
+
+        for flag in [
+            "--slh-dsa-private-key",
+            "--ed448-private-key",
+            "--espresso-mnemonic",
+        ] {
+            assert!(err.contains(flag), "no {flag} in: {err}");
+        }
+    }
+
+    /// Before V4 no post-quantum key is sent, also when a mnemonic could derive them.
+    #[rstest::rstest]
+    fn pq_keys_before_v4_without_flags_are_none(
+        #[values(
+            StakeTableContractVersion::V1,
+            StakeTableContractVersion::V2,
+            StakeTableContractVersion::V3
+        )]
+        version: StakeTableContractVersion,
+        #[values(false, true)] with_mnemonic: bool,
+    ) {
+        let espresso_key_args = if with_mnemonic {
+            args(None)
+        } else {
+            EspressoKeyArgs::default()
+        };
+
+        let resolved = PqKeyArgs::default()
+            .resolve(version, &espresso_key_args)
+            .unwrap();
+
+        assert_eq!(resolved, None);
+    }
+
+    /// The post-quantum key flags given to a stake table before V4.
+    #[derive(Clone, Copy, Debug)]
+    enum PqKeyFlags {
+        Both,
+        Ed448Only,
+    }
+
+    /// Before V4 a post-quantum key flag fails, and the error names the deployed version: the
+    /// contract would drop the key without a word.
+    #[rstest::rstest]
+    fn pq_keys_before_v4_with_flags_fail(
+        #[values(
+            StakeTableContractVersion::V1,
+            StakeTableContractVersion::V2,
+            StakeTableContractVersion::V3
+        )]
+        version: StakeTableContractVersion,
+        #[values(PqKeyFlags::Both, PqKeyFlags::Ed448Only)] given: PqKeyFlags,
+    ) {
+        let mut flags = pq_key_flags();
+        if let PqKeyFlags::Ed448Only = given {
+            flags.slh_dsa_private_key = None;
+        }
+
+        let err = flags
+            .resolve(version, &EspressoKeyArgs::default())
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains(&format!("{version:?}")), "{err}");
+    }
 }

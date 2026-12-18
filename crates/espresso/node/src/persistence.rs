@@ -2858,6 +2858,61 @@ mod tests {
         .await
     }
 
+    /// A release of event set 2 asked for the StakeTableV4 events without the Ed448 key and
+    /// signature, so its store lacks those that StakeTableV4 emits with them. The store is scanned
+    /// again once, is no longer recorded as of event set 2, and ends as the store of a node that
+    /// read the event the first time.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_rescan_stake_table_events_of_event_set_2<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let network_config = TestConfigBuilder::<1>::default().build();
+        let (_, priv_keys): (Vec<_>, Vec<_>) = (0..1)
+            .map(|i| <PubKey as SignatureKey>::generated_from_seed_indexed([1; 32], i as u64))
+            .unzip();
+        let state_key_pairs = (0..1)
+            .map(|i| StateKeyPair::generate_from_seed_indexed([2; 32], i as u64))
+            .collect::<Vec<_>>();
+        let validators = staking_priv_keys(&priv_keys, &state_key_pairs, &[], 1);
+        let validator = validators[0].signer.address();
+        let (st_addr, mut planned_txns) = deploy_stake_table_v3(&network_config, validators).await;
+        planned_txns.apply_all().await?;
+        let l1_client = L1ClientOptions {
+            l1_retry_delay: Duration::from_millis(10),
+            ..Default::default()
+        }
+        .connect(vec![network_config.l1_url()])?;
+        let to_block =
+            upgrade_to_v4_and_set_pq_keys(&network_config, &planned_txns, st_addr, validator)
+                .await?;
+
+        let tmp = P::tmp_storage().await;
+        let fresh = P::options(&tmp).create().await?;
+        let fresh_events = fetcher(&fresh, &l1_client, st_addr)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await?;
+        let without_v4: Vec<_> = fresh_events
+            .iter()
+            .filter(|(_, event)| !matches!(event, StakeTableEvent::SlhDsaKeyUpdate(_)))
+            .cloned()
+            .collect();
+        assert_eq!(without_v4.len() + 1, fresh_events.len());
+        let tmp = P::tmp_storage().await;
+        let old = store_of_event_set::<P>(&tmp, to_block, without_v4, 2).await?;
+
+        let events = fetcher(&old, &l1_client, st_addr)
+            .fetch_and_store_stake_table_events(st_addr, to_block)
+            .await?;
+
+        let event_set = old.load_events_scan().await?.map(|scan| scan.event_set);
+        assert!(
+            event_set > Some(2),
+            "the store is still recorded as scanned for event set {event_set:?}"
+        );
+        assert_eq!(events, fresh_events);
+        assert_rescanned_once(&old, &fresh, &l1_client, st_addr, to_block).await
+    }
+
     /// When the owner calls `initializeV4`: with the upgrade, or after the first StakeTableV4
     /// event.
     #[derive(Clone, Copy)]
@@ -3111,6 +3166,68 @@ mod tests {
         let initialized = proxy.initializeV4().send().await?.get_receipt().await?;
         ensure!(initialized.status(), "initializeV4 failed");
         Ok(initialized.block_number.unwrap())
+    }
+
+    /// A store scanned to `to_block` for `event_set`, holding `events`.
+    async fn store_of_event_set<P: TestablePersistence>(
+        tmp: &P::Storage,
+        to_block: u64,
+        events: Vec<(EventKey, StakeTableEvent)>,
+        event_set: u32,
+    ) -> anyhow::Result<P> {
+        let persistence = P::options(tmp).create().await?;
+        persistence.store_events(to_block, events).await?;
+        persistence
+            .store_rescanned_events(event_set, vec![])
+            .await?;
+        Ok(persistence)
+    }
+
+    /// Upgrade the stake table to StakeTableV4 and have `validator` set an SLH-DSA key and an
+    /// Ed448 key. Returns the L1 block of the key update.
+    ///
+    /// The Ed448 proof is signed here, with the key itself: the test is of the fetcher, not of
+    /// the proofs.
+    async fn upgrade_to_v4_and_set_pq_keys<const N: usize>(
+        network_config: &TestConfig<N>,
+        planned_txns: &StakingTransactions<HttpProviderWithWallet>,
+        st_addr: Address,
+        validator: Address,
+    ) -> anyhow::Result<u64> {
+        use alloy::{primitives::FixedBytes, sol_types::SolValue as _};
+        use espresso_types::testing::{slh_dsa_key_bytes, slh_dsa_proof};
+        use hotshot_types::ed448::Ed448PrivKey;
+
+        let owner = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(network_config.signer().clone()))
+            .connect_http(network_config.l1_url());
+        let implementation = StakeTableV4::deploy(&owner).await?;
+        let proxy = StakeTableV4::new(st_addr, &owner);
+        let initialize = proxy.initializeV4().calldata().to_owned();
+        let upgraded = proxy
+            .upgradeToAndCall(*implementation.address(), initialize)
+            .send()
+            .await?
+            .get_receipt()
+            .await?;
+        ensure!(upgraded.status(), "the upgrade to StakeTableV4 failed");
+
+        let slh_dsa = SlhDsaPrivKey::generate()?;
+        let ed448 = Ed448PrivKey::generate()?;
+        let ed448_sig = ed448.sign(&validator.abi_encode())?;
+        let key_updated = StakeTableV4::new(st_addr, planned_txns.provider(validator).unwrap())
+            .updateSlhDsaKey(
+                FixedBytes(slh_dsa_key_bytes(&slh_dsa).into()),
+                slh_dsa_proof(&slh_dsa, validator),
+                ed448.public_key().as_bytes().to_vec().into(),
+                ed448_sig.as_bytes().to_vec().into(),
+            )
+            .send()
+            .await?
+            .get_receipt()
+            .await?;
+        ensure!(key_updated.status(), "setting the post-quantum keys failed");
+        Ok(key_updated.block_number.unwrap())
     }
 
     /// A StakeTableV3 on the L1 of `network_config`, and the transactions that register
