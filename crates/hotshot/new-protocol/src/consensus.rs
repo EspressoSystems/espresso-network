@@ -756,9 +756,6 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate2(cert2.clone()));
             },
-            // TODO: let a node that receives the hint fetch the certificate.
-            // Until then it decides the block only with a later one
-            // (`maybe_decide_at`).
             CertificateRelay::Withheld => {
                 let id = CertificateId::of_certificate2(cert2);
                 outbox.push_back(ConsensusOutput::SendCertificateHint(id));
@@ -918,6 +915,13 @@ impl<T: NodeType> Consensus<T> {
         epoch: EpochNumber,
     ) -> Option<&Certificate2<T>> {
         self.certs2.get(&ViewEpoch(view, epoch))
+    }
+
+    /// Whether the `Certificate2` at `view` of `epoch` would still serve this
+    /// node: it does not hold it, and the view is neither decided nor past
+    /// deciding.
+    pub(crate) fn wants_cert2(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
+        !self.decided_or_past(view) && !self.certs2.contains_key(&ViewEpoch(view, epoch))
     }
 
     /// The highest certificate we hold: the locked QC or the latest timeout
