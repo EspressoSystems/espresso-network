@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 
-use hotshot_types::{data::ViewNumber, traits::node_implementation::NodeType};
+use hotshot_types::{
+    data::ViewNumber,
+    simple_certificate::{Certificate1, Certificate2},
+    traits::node_implementation::NodeType,
+};
 
 use crate::{
     consensus::Consensus,
@@ -39,20 +43,48 @@ impl<T: NodeType> CertificateServer<T> {
         requester: &T::SignatureKey,
         consensus: &Consensus<T>,
     ) -> Option<FetchedCertificate<T>> {
-        let cert2 = consensus
-            .cert2_in(id.view, id.epoch)
-            .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)?;
+        let held = Held::of(id, consensus)?;
         self.served
             .entry(ViewEpoch(id.view, id.epoch))
             .or_default()
             .insert((id.kind, requester.clone()))
-            .then(|| FetchedCertificate::Certificate2(cert2.clone()))
+            .then(|| held.cloned())
     }
 
     /// Forget who was sent the certificates of views before `floor`, the
     /// decide floor, which consensus has dropped.
     pub fn gc(&mut self, floor: ViewNumber) {
         self.served = self.served.split_off(&ViewEpoch::start(floor));
+    }
+}
+
+/// A certificate consensus holds, borrowed: a certificate can be large, and
+/// is copied only to be sent.
+enum Held<'a, T: NodeType> {
+    Certificate1(&'a Certificate1<T>),
+    Certificate2(&'a Certificate2<T>),
+}
+
+impl<'a, T: NodeType> Held<'a, T> {
+    /// The certificate `id` names, if consensus holds it.
+    fn of(id: &CertificateId<T>, consensus: &'a Consensus<T>) -> Option<Self> {
+        match id.kind {
+            CertificateKind::Certificate1 => consensus
+                .cert1_in(id.view, id.epoch)
+                .filter(|cert1| cert1.data.leaf_commit == id.leaf_commit)
+                .map(Self::Certificate1),
+            CertificateKind::Certificate2 => consensus
+                .cert2_in(id.view, id.epoch)
+                .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)
+                .map(Self::Certificate2),
+        }
+    }
+
+    fn cloned(self) -> FetchedCertificate<T> {
+        match self {
+            Self::Certificate1(cert1) => FetchedCertificate::Certificate1(cert1.clone()),
+            Self::Certificate2(cert2) => FetchedCertificate::Certificate2(cert2.clone()),
+        }
     }
 }
 
@@ -67,19 +99,26 @@ mod tests {
     use super::CertificateServer;
     use crate::{
         message::certificate::{CertificateId, FetchedCertificate},
-        tests::common::utils::{ConsensusHarness, TestData},
+        tests::common::utils::{ConsensusHarness, TestData, TestView},
     };
 
     fn key(index: u64) -> BLSPubKey {
         BLSPubKey::generated_from_seed_indexed([0; 32], index).0
     }
 
-    /// A node that holds the `Certificate2` of view 1, and the name of it.
+    /// A node that holds both certificates of view 1, and the name of its
+    /// `Certificate2`.
     async fn holder() -> (ConsensusHarness, CertificateId<TestTypes>) {
+        let (harness, view) = holder_of_view().await;
+        (harness, CertificateId::of_certificate2(&view.cert2))
+    }
+
+    async fn holder_of_view() -> (ConsensusHarness, TestView) {
         let view = TestData::new(1).await.views.swap_remove(0);
         let mut harness = ConsensusHarness::new(0).await;
+        harness.apply(view.cert1_input()).await;
         harness.apply(view.cert2_input()).await;
-        (harness, CertificateId::of_certificate2(&view.cert2))
+        (harness, view)
     }
 
     /// The certificate a request names is what the node answers with.
@@ -94,6 +133,35 @@ mod tests {
             panic!("the node answers with its Certificate2");
         };
         assert_eq!(CertificateId::of_certificate2(&cert2), id);
+    }
+
+    /// A request for the `Certificate1` of a view is answered with it, and
+    /// does not use up the peer's answer for the `Certificate2` of the view.
+    #[tokio::test]
+    async fn each_kind_of_certificate_is_served() {
+        let (harness, view) = holder_of_view().await;
+        let cert1 = CertificateId::of_certificate1(&view.cert1);
+        let cert2 = CertificateId::of_certificate2(&view.cert2);
+        let mut server = CertificateServer::default();
+
+        assert_eq!(
+            server.response(&cert1, &key(1), &harness.consensus),
+            Some(FetchedCertificate::Certificate1(view.cert1.clone()))
+        );
+        assert_eq!(
+            server.response(&cert2, &key(1), &harness.consensus),
+            Some(FetchedCertificate::Certificate2(view.cert2.clone()))
+        );
+        assert!(
+            server
+                .response(&cert1, &key(1), &harness.consensus)
+                .is_none()
+        );
+        assert!(
+            server
+                .response(&cert2, &key(1), &harness.consensus)
+                .is_none()
+        );
     }
 
     /// Each peer is sent a certificate once: asking again buys nothing, and
