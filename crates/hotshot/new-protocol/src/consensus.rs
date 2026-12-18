@@ -52,7 +52,7 @@ use crate::{
     message::{
         CatchupEvidence, Certificate1, Certificate2, EpochChangeMessage, Proposal,
         ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutBallot, TimeoutVote,
-        Validated, Vote1, Vote2,
+        Validated, Vote1, Vote2, certificate::CertificateId,
     },
     outbox::Outbox,
     state::{StateRequest, StateResponse},
@@ -133,6 +133,9 @@ pub enum ConsensusOutput<T: NodeType> {
     /// Broadcast a first-obtained Cert2 so peers that could not assemble it
     /// from votes can still decide. Mirrors `SendCertificate1`.
     SendCertificate2(Certificate2<T>),
+    /// Tell the peers that this node holds a certificate it does not relay,
+    /// so that one that could not assemble it from votes can ask for it.
+    SendCertificateHint(CertificateId<T>),
     SendEpochChange(EpochChangeMessage<T, Validated>),
     RequestVidDisperse {
         view: ViewNumber,
@@ -236,7 +239,8 @@ fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
 pub(crate) enum CertificateRelay {
     /// Broadcast it once, for the peers that missed its votes.
     Broadcast,
-    /// Send nothing: the peers assemble it from the votes they received.
+    /// Do not send it: the peers assemble it from the votes they received. A
+    /// `Certificate2` is announced instead, for the peers that could not.
     Withheld,
 }
 
@@ -752,9 +756,13 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate2(cert2.clone()));
             },
-            // TODO: let a node fetch a `Certificate2` it is missing. Until then
-            // it decides the block only with a later one (`maybe_decide_at`).
-            CertificateRelay::Withheld => {},
+            // TODO: let a node that receives the hint fetch the certificate.
+            // Until then it decides the block only with a later one
+            // (`maybe_decide_at`).
+            CertificateRelay::Withheld => {
+                let id = CertificateId::of_certificate2(cert2);
+                outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+            },
         }
     }
 
@@ -774,6 +782,11 @@ impl<T: NodeType> Consensus<T> {
     /// certificate is relayed, as every certificate was before: a relay too
     /// many costs bandwidth, and one too few leaves a peer that missed the
     /// votes waiting.
+    ///
+    /// An epoch change is exempt, deliberately. Every node that decides the
+    /// last block of an epoch broadcasts its certificates in full, whatever
+    /// their scheme (`maybe_decide_at`): the next committee cannot start
+    /// without them, and they are sent once an epoch rather than every view.
     fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
         #[cfg(test)]
         if self.unrelayed_from.is_some_and(|first| epoch >= first) {
@@ -896,6 +909,15 @@ impl<T: NodeType> Consensus<T> {
             .range(ViewEpoch::at_view(view))
             .next_back()
             .map(|(_, c)| c)
+    }
+
+    /// The `Certificate2` this node holds at `view` of `epoch`.
+    pub(crate) fn cert2_in(
+        &self,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Option<&Certificate2<T>> {
+        self.certs2.get(&ViewEpoch(view, epoch))
     }
 
     /// The highest certificate we hold: the locked QC or the latest timeout
