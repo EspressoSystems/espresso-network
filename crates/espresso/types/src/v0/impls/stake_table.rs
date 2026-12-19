@@ -1115,16 +1115,22 @@ impl StakeTableState {
     }
 }
 
-/// Why a StakeTableV4 key update whose proofs did not verify is skipped.
-///
-/// A failed proof is what the bytes of the event decide, the same on every node, so the event
-/// is skipped. A verifier that could not run says nothing about the proof, so that is fatal:
-/// skipping the event would leave this node with other keys than a node that verified it.
+/// Why a StakeTableV4 key update whose proofs did not verify is skipped, see
+/// [`proof_failure`].
 fn failed_key_update(
     account: Address,
     err: StakeTableSolError,
 ) -> Result<ExpectedStakeTableError, StakeTableError> {
     tracing::warn!(?account, %err, "StakeTableV4 key update not authenticated");
+    proof_failure(err)
+}
+
+/// What a StakeTableV4 proof of possession that did not verify means for its event.
+///
+/// A failed proof is what the bytes of the event decide, the same on every node, so the event
+/// is skipped. A verifier that could not run says nothing about the proof, so that is fatal:
+/// skipping the event would leave this node with other keys than a node that verified it.
+fn proof_failure(err: StakeTableSolError) -> Result<ExpectedStakeTableError, StakeTableError> {
     match err {
         StakeTableSolError::SlhDsaInternal(_) => {
             Err(StakeTableError::SlhDsaProofNotChecked(err.to_string()))
