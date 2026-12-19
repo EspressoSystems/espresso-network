@@ -41,6 +41,7 @@ fn field_names_are_camel_case_and_defaults_are_omitted() {
         x25519_key: None,
         p2p_addr: None,
         slh_dsa_key: None,
+        ed448_key: None,
     };
     assert_eq!(
         serde_json::to_value(response).unwrap(),

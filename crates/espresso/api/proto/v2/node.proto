@@ -321,10 +321,15 @@ message Validator {
   // no network address
   optional string p2p_addr = 9;
 
-  // The SLH-DSA key the validator registered on L1, which names it in the stake table of an epoch
-  // that signs with SLH-DSA. v1 writes the same 32 bytes as 0x-prefixed hex. Absent for a
-  // validator that registered none
+  // The SLH-DSA key the validator registered on L1. With ed448_key it names the validator in the
+  // stake table of a post-quantum epoch, whose consensus_key holds the two keys' bytes in that
+  // order. v1 writes the same 32 bytes as 0x-prefixed hex. Absent for a validator that registered
+  // none
   optional SlhDsaPublicKey slh_dsa_key = 10;
+
+  // The Ed448 key the validator registered on L1, the second half of its post-quantum key. v1
+  // writes the same 57 bytes as 0x-prefixed hex. Absent for a validator that registered none
+  optional Ed448PublicKey ed448_key = 11;
 }
 
 message GetValidatorsRequest {
@@ -349,10 +354,20 @@ message GetAllValidatorsRequest {
 }
 
 message ParticipationEntry {
-  BLSPublicKey key = 1;
+  // Deprecated: read consensus_key. The same key when that is a BLS key, and absent when it is not
+  BLSPublicKey key = 1 [deprecated = true];
 
   // From 0 to 1; see the rpc for what it is a fraction of
   double participation = 2;
+
+  // The key the epoch's stake table names this validator by, of the scheme the epoch signs with.
+  // NodeKeysResponse.consensus_key shares the name but is always the node's own BLS key
+  ConsensusPublicKey consensus_key = 3;
+
+  // The validator's L1 account, 0x-prefixed hex. It stays the same when the validator's consensus
+  // key changes, so follow a validator by it. Absent when this node has no L1 stake table that
+  // names the key
+  optional string account = 4;
 }
 
 message GetProposalParticipationRequest {
@@ -366,7 +381,7 @@ message GetVoteParticipationRequest {
 }
 
 message ParticipationResponse {
-  // Sorted by key; v1 reports a map, which has no order
+  // Sorted by consensus_key; v1 reports a map, which has no order
   repeated ParticipationEntry participation = 1;
 }
 

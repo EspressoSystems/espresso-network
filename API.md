@@ -4,6 +4,12 @@ The v1 API is a set of hand-written Axum routes over traits defined in `crates/e
 
 The node implements the API traits in `crates/espresso/node/src/api/state.rs`.
 
+v1's `node/stake-table/{epoch}` and `node/stake-table/current` give each peer of a stake table selected from L1 an
+`account`, the validator's L1 address as `0x`-prefixed lowercase hex. As on v2, follow a validator by it, since the
+consensus key can change. The field sits beside those of `PeerConfig`, so a client that parses a peer as `PeerConfig`
+reads the response as before, which `crates/espresso/api/tests/v1_stake_table.rs` pins. The DA stake tables, the config
+responses and the participation routes carry no account: match a participation key against the same epoch's stake table.
+
 ## The v2 API
 
 The v2 API is defined entirely in protobuf. Each rpc in `crates/espresso/api/proto/v2/*.proto` is the single definition
@@ -38,13 +44,28 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   exactly one must be given. `/v2/node/block-height` duplicates `/v2/status/block-height` because v1 has both. The
   transaction count and the payload size count from genesis, so only nodes that keep every block have them. A node
   started with `--prune` or `--lightweight` has none: these routes are a 404 on v1 and v2, and so is the explorer
-  summary, which counts transactions from genesis. A validator's SLH-DSA key is TaggedBase64, as the stake table of an
-  epoch that signs with SLH-DSA writes it, where v1 writes the same 32 bytes as `0x` hex.
+  summary, which counts transactions from genesis. A stake table entry and a participation entry name their validator by
+  `consensus_key`, the key the epoch's stake table holds, of either signature scheme, and by `account`, its L1 address.
+  The key changes when a validator rotates it or the network changes scheme and the account does not, so follow a
+  validator by account. A stake table that was configured rather than selected from L1 has no accounts. `stake_key` and
+  `key`, the BLS-typed fields that named the key before, are deprecated in favor of `consensus_key`. They hold the same
+  key when it is a BLS key and are unset when it is not, which is every entry from the first SLH-DSA epoch on: epoch
+  R+2, where R is the epoch of the first 0.8 epoch root, announced once the upgrade is decided. protoJSON omits an unset
+  field, and a gRPC client reading through the unset message gets its default, an empty key string, not an error.
+  Clients must read `consensus_key` before then. `Validator.slh_dsa_key` and `Validator.ed448_key`, the SLH-DSA and
+  Ed448 keys a validator registered, are TaggedBase64, where v1 writes the same 32 and 57 bytes as `0x` hex. The stake
+  table of a post-quantum epoch names the validator by the pair: its `consensus_key` is TaggedBase64 under a tag of its
+  own, `SLH_DSA_SHA2_128F_ED448_VER_KEY`, whose bytes are the SLH-DSA key's, then the Ed448 key's.
+  `NodeKeysResponse.consensus_key`, which `StatusService` serves, shares the name but is BLS-typed and stays the node's
+  own BLS key, whatever scheme the epoch signs with; its `slh_dsa_key` and `ed448_key` are the node's post-quantum pair.
 - `ConfigService` serves v1's config module as typed messages. `hotshot` carries every consensus parameter, including
   the genesis membership and the DA committee overrides. The comment on `HotshotConfigResponse` in `config.proto` says
   what it drops from v1's orchestrator wrapper. `runtime` carries the identity, endpoints, storage settings and enabled
   modules. The genesis and the catchup, proposal-fetcher and L1 tuning stay on v1, and the L1 URLs are reported as a
   count because they can carry credentials. Nodes joining through `--config-peers` still fetch the full config from v1.
+  The peers in `hotshot` are stake table entries and name the key they were configured with, whatever the current epoch
+  signs with: the genesis membership and the DA committee of mainnet and decaf are configured by BLS key, so they keep
+  the deprecated `stake_key` after the switch to SLH-DSA, and a peer configured by SLH-DSA key has only `consensus_key`.
   Like the v1 `config` module it is only mounted when the node enables that module, and a disabled node answers its
   routes with a 404 in the v2 error envelope.
 - `DatabaseService` mirrors v1's table sizes and migration status.
@@ -202,9 +223,11 @@ A service gated on an `OptionalModules` flag, as `ConfigService` is on `config`:
   annotation, so a changed route is not caught by it.
 - A rename is therefore an addition. Add the new name as a new field, or a new rpc, and mark the old one
   `[deprecated = true]` (`option deprecated = true` on an rpc), which the OpenAPI document flags. Serve both until
-  clients have moved: fill in both in responses and accept either in requests. prost marks the old Rust field
-  `#[deprecated]`, so each handler that still touches it needs `#[expect(deprecated, reason = "...")]` to pass
-  `just lint`. Then delete the old field and `reserved` its number and name, so neither is ever reused.
+  clients have moved: fill in both in responses and accept either in requests. The exception is a value the old field's
+  type cannot hold, for which the old field is left unset, as the BLS-typed `stake_key` and `key` are for an SLH-DSA
+  key. prost marks the old Rust field `#[deprecated]`, so each handler that still touches it needs
+  `#[expect(deprecated, reason = "...")]` to pass `just lint`. Then delete the old field and `reserved` its number and
+  name, so neither is ever reused.
 - An rpc is a GET, or a POST when it changes state or its input cannot be flat. A POST binds the whole request message
   as its protoJSON body (`body: "*"`) and refuses a query string with a 400.
 - v2 addresses resources with flat query parameters, not v1-style path parameters: one static route per rpc, with every

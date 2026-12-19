@@ -1,17 +1,22 @@
 //! The SLH-DSA key a validator registered on L1, as the validators responses report it.
 //!
 //! v1 serves the validator record through serde, which writes the 32 bytes L1 stores as `0x` hex.
-//! v2 writes the key in the tagged form a stake table that names validators by SLH-DSA key gives
-//! it. A validator without a key keeps every field it had.
+//! v2 writes the key in its tagged form, whose bytes open the post-quantum key a stake table names
+//! the validator by. A validator without a key keeps every field it had.
 
 use std::collections::BTreeSet;
 
 use alloy::primitives::{Address, U256};
 use espresso_api::proto;
-use espresso_types::v0_3::{AuthenticatedValidator, RegisteredValidator};
+use espresso_types::{
+    PubKey,
+    v0_3::{AuthenticatedValidator, RegisteredValidator},
+};
 use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 use hotshot_types::{
     addr::NetAddr,
+    ed448::Ed448PubKey,
+    hybrid::HybridPubKey,
     light_client::StateVerKey,
     signature_key::BLSPubKey,
     slh_dsa::SlhDsaPubKey,
@@ -20,6 +25,7 @@ use hotshot_types::{
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json};
+use tagged_base64::TaggedBase64;
 
 const KEY: [u8; 32] = [0x5a; 32];
 
@@ -85,8 +91,16 @@ fn v2_key_is_tagged_base64_and_absent_without_one() {
 
     assert_eq!(without_key.get("slhDsaKey"), None);
     let key = with_key.as_object_mut().unwrap().remove("slhDsaKey");
-    let tagged = SlhDsaPubKey::try_from(&KEY[..]).unwrap().to_string();
+    let slh_dsa_key = SlhDsaPubKey::try_from(&KEY[..]).unwrap();
+    let tagged = slh_dsa_key.to_string();
     assert_eq!(key, Some(json!({ "key": tagged })));
+    // A stake table names the validator by the pair of this key and its Ed448 key, whose bytes
+    // start with this key's, so a client can match the two.
+    let ed448_key = Ed448PubKey::try_from(&[0x6b; Ed448PubKey::LEN][..]).unwrap();
+    let consensus_key =
+        proto::ConsensusPublicKey::from(PubKey::from(HybridPubKey::new(slh_dsa_key, ed448_key)));
+    let consensus_key = TaggedBase64::parse(&consensus_key.key).unwrap();
+    assert_eq!(consensus_key.value()[..KEY.len()], KEY);
     // Registering a key changes no other field.
     assert_eq!(with_key, without_key);
 }
