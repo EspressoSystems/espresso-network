@@ -75,6 +75,32 @@ const _: () = assert!(
     "the contract's SLH-DSA keys must have the length of a consensus key"
 );
 
+/// An Ed448 public key as a validator record carries it: the 57 bytes of RFC 8032, not parsed.
+///
+/// Like [`SlhDsaKeyBytes`] it holds no cryptographic code, so zkVM builds do not change. JSON shows
+/// the key as a 0x hex string, like other L1 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Ed448KeyBytes(FixedBytes<57>);
+
+impl Ed448KeyBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<[u8; 57]> for Ed448KeyBytes {
+    fn from(bytes: [u8; 57]) -> Self {
+        Self(FixedBytes(bytes))
+    }
+}
+
+impl From<Ed448KeyBytes> for [u8; 57] {
+    fn from(key: Ed448KeyBytes) -> Self {
+        key.0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
     V1,

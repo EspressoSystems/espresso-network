@@ -878,6 +878,7 @@ fn test_registered_validator_serialization() {
         ),
         p2p_addr: Some(NetAddr::named("localhost", 8080)),
         slh_dsa_key: None,
+        ed448_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);
@@ -913,12 +914,64 @@ fn test_registered_validator_serialization() {
         x25519_key: None,
         p2p_addr: None,
         slh_dsa_key: None,
+        ed448_key: None,
     };
     let mut bytes = vec![];
     validator.encode(&mut bytes);
     settings.bind(|| {
         insta::assert_binary_snapshot!("registered_validator_empty.bin", bytes);
     });
+}
+
+/// A validator with every field set, the SLH-DSA and Ed448 keys too: pins the RLP and the
+/// commitment of a validator with an Ed448 key.
+#[test_log::test]
+fn test_registered_validator_ed448_serialization() {
+    let mut settings = insta::Settings::clone_current();
+    let data_dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("../../../data/insta_snapshots");
+    settings.set_snapshot_path(data_dir);
+
+    let seed = [0; 32];
+    let validator = RegisteredValidator {
+        account: FeeAccount::generated_from_seed_indexed(seed, 0).0.0,
+        stake_table_key: Some(BLSPubKey::generated_from_seed_indexed(seed, 0).0),
+        state_ver_key: Some(StateVerKey::generated_from_seed_indexed(seed, 0).0),
+        stake: U256::MAX,
+        commission: u16::MAX,
+        delegators: [
+            (
+                FeeAccount::generated_from_seed_indexed(seed, 1).0.0,
+                U256::ZERO,
+            ),
+            (
+                FeeAccount::generated_from_seed_indexed(seed, 2).0.0,
+                U256::MAX,
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        authenticated: true,
+        x25519_key: Some(
+            x25519::Keypair::generated_from_seed_indexed(seed, 0)
+                .unwrap()
+                .public_key(),
+        ),
+        p2p_addr: Some(NetAddr::named("localhost", 8080)),
+        slh_dsa_key: Some(SlhDsaKeyBytes::from([0x5a; 32])),
+        ed448_key: Some(hotshot_contract_adapter::stake_table::Ed448KeyBytes::from(
+            [0xa5; 57],
+        )),
+    };
+    let mut bytes = vec![];
+    validator.encode(&mut bytes);
+    settings.bind(|| {
+        insta::assert_binary_snapshot!("registered_validator_ed448.bin", bytes);
+    });
+    assert_eq!(
+        validator.commit().to_string(),
+        "VALIDATOR~TbFheRSoOBrQ3w9xH-KzaPQXLt-my7BD5PCpgRYfnJ7b"
+    );
 }
 
 #[test_log::test]

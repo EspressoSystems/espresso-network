@@ -2960,6 +2960,7 @@ mod test {
                 x25519_key: Some(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
                 p2p_addr: Some("127.0.0.1:9000".parse::<NetAddr>().unwrap()),
                 slh_dsa_key: None,
+                ed448_key: None,
             }
             .try_into()
             .unwrap();
@@ -3130,6 +3131,7 @@ mod test {
                 9000,
             )),
             slh_dsa_key: Some(SlhDsaKeyBytes::from([seed.wrapping_add(50); 32])),
+            ed448_key: None,
         }
     }
 
