@@ -788,6 +788,7 @@ impl Storage for SqlStorage {
                     used_x25519_keys,
                     used_slh_dsa_keys,
                 ),
+                // No used Ed448 keys: `insert_stake_table` refuses a state that has any.
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
             )))
@@ -801,6 +802,12 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
+        // The used Ed448 keys have no table yet, and storing the state without them would change
+        // its hash when it is loaded again.
+        anyhow::ensure!(
+            stake_table.used_ed448_keys().is_empty(),
+            "storing the used Ed448 keys of a stake table is not supported yet"
+        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();

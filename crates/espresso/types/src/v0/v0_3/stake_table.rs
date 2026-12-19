@@ -631,6 +631,8 @@ pub enum ExpectedStakeTableError {
     InvalidSchnorrKey,
     #[error("SLH-DSA key already used: {0}")]
     SlhDsaKeyAlreadyUsed(String),
+    #[error("Ed448 key already used: {0}")]
+    Ed448KeyAlreadyUsed(String),
     /// A proof of possession in a StakeTableV4 key update did not verify.
     #[error("Key update proof invalid: {0}")]
     InvalidKeyUpdateProof(String),
