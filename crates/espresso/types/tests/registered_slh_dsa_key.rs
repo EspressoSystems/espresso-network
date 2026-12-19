@@ -198,6 +198,7 @@ fn validator(seed: u8, stake: u64) -> RegisteredValidator<BLSPubKey> {
             9000,
         )),
         slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(seed))),
+        ed448_key: None,
     }
 }
 

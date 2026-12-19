@@ -8,7 +8,7 @@ use ark_ed_on_bn254::EdwardsConfig;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use hotshot_types::{
     consensus_signature::ConsensusSignature,
-    ed448::{self, Ed448PrivKey, Ed448Signature},
+    ed448::{self, Ed448PrivKey, Ed448PubKey, Ed448Signature},
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
     slh_dsa::{
@@ -74,6 +74,70 @@ const _: () = assert!(
     ConsensusParameterSet::PUBLIC_KEY_LEN == 32,
     "the contract's SLH-DSA keys must have the length of a consensus key"
 );
+
+/// An Ed448 public key as a validator record carries it: the 57 bytes of RFC 8032, not parsed.
+///
+/// Like [`SlhDsaKeyBytes`] it holds no cryptographic code, so zkVM builds do not change. JSON shows
+/// the key as a 0x hex string, like other L1 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Ed448KeyBytes(FixedBytes<57>);
+
+impl Ed448KeyBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<[u8; 57]> for Ed448KeyBytes {
+    fn from(bytes: [u8; 57]) -> Self {
+        Self(FixedBytes(bytes))
+    }
+}
+
+/// The key as consensus names a validator by it, beside its SLH-DSA key.
+impl From<Ed448KeyBytes> for Ed448PubKey {
+    fn from(key: Ed448KeyBytes) -> Self {
+        Ed448PubKey::try_from(key.as_slice()).expect("57 bytes are an Ed448 public key")
+    }
+}
+
+// An Ed448 key of another length fails the build here rather than panicking in the `expect`
+// above.
+const _: () = assert!(Ed448PubKey::LEN == 57, "an Ed448 public key is 57 bytes");
+
+impl From<Ed448KeyBytes> for [u8; 57] {
+    fn from(key: Ed448KeyBytes) -> Self {
+        key.0.0
+    }
+}
+
+/// The Ed448 key of a `StakeTableV4` event, which carries it as `bytes`.
+///
+/// Only the length is checked. Whether the bytes are a point is left to the proof: no signature
+/// verifies under bytes that are no key.
+impl TryFrom<&[u8]> for Ed448KeyBytes {
+    type Error = ed448::Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        <[u8; Ed448PubKey::LEN]>::try_from(bytes)
+            .map(Self::from)
+            .map_err(|_| ed448::Error::PublicKeyLength {
+                expected: Ed448PubKey::LEN,
+                actual: bytes.len(),
+            })
+    }
+}
+
+/// The two post-quantum keys of a validator, which `StakeTableV4` sets together.
+///
+/// Consensus names a validator in a post-quantum epoch by the pair, so neither key is taken
+/// without the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HybridKeyBytes {
+    pub slh_dsa: SlhDsaKeyBytes,
+    pub ed448: Ed448KeyBytes,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum StakeTableContractVersion {
@@ -255,6 +319,30 @@ pub fn authenticate_slh_dsa_sig(
     Ok(())
 }
 
+/// Authenticate an Ed448 signature over an Ethereum address: the Ed448 proof of possession
+/// `StakeTableV4` takes beside the SLH-DSA one.
+///
+/// The message is the one the BLS and SLH-DSA proofs sign, under the empty Ed448 context.
+/// `StakeTableV4` checks only the encoding of the key and the length of the signature, so this is
+/// the only check of the proof.
+///
+/// [`StakeTableSolError::Ed448Internal`] means that the verifier failed before it checked the
+/// signature, for example in a build without the `openssl` feature of `hotshot-types`. It says
+/// nothing about the signature, so a caller must not treat it as a failed proof.
+///
+/// OpenSSL reports some failures inside its verify call as a signature that does not verify, so
+/// those are [`StakeTableSolError::InvalidEd448Signature`] too.
+pub fn authenticate_ed448_sig(
+    ed448_key: &Ed448KeyBytes,
+    address: Address,
+    ed448_sig: &[u8],
+) -> Result<(), StakeTableSolError> {
+    let key = Ed448PubKey::from(*ed448_key);
+    let sig = Ed448Signature::try_from(ed448_sig)?;
+    key.verify(&address.abi_encode(), &sig)?;
+    Ok(())
+}
+
 fn authenticate_stake_table_validator_event(
     account: Address,
     bls_vk: G2PointSol,
@@ -299,6 +387,34 @@ fn authenticate_slh_dsa_event(
     Ok(slh_dsa_key)
 }
 
+/// Verify the Ed448 signature of an event and return the key.
+fn authenticate_ed448_event(
+    account: Address,
+    ed448_vk: &[u8],
+    ed448_sig: &[u8],
+) -> Result<Ed448KeyBytes, StakeTableSolError> {
+    let ed448_key = Ed448KeyBytes::try_from(ed448_vk)?;
+    authenticate_ed448_sig(&ed448_key, account, ed448_sig)?;
+    Ok(ed448_key)
+}
+
+/// Verify both post-quantum signatures of an event and return both keys, or the first failure.
+///
+/// SLH-DSA is checked first. Every node reaches the same verdict in either order; the order
+/// matters only where a verifier cannot run. SLH-DSA verifies in every build, so a build that
+/// cannot verify Ed448 still decides an event whose SLH-DSA proof fails, as every node does.
+fn authenticate_hybrid_event(
+    account: Address,
+    slh_dsa_vk: FixedBytes<32>,
+    slh_dsa_sig: &[u8],
+    ed448_vk: &[u8],
+    ed448_sig: &[u8],
+) -> Result<HybridKeyBytes, StakeTableSolError> {
+    let slh_dsa = authenticate_slh_dsa_event(account, slh_dsa_vk, slh_dsa_sig)?;
+    let ed448 = authenticate_ed448_event(account, ed448_vk, ed448_sig)?;
+    Ok(HybridKeyBytes { slh_dsa, ed448 })
+}
+
 /// Errors encountered when processing stake table events
 #[derive(Debug, thiserror::Error)]
 pub enum StakeTableSolError {
@@ -317,6 +433,25 @@ pub enum StakeTableSolError {
     /// The verifier failed before it reached a verdict. Not a statement about any signature.
     #[error("SLH-DSA verification failed to run: {0}")]
     SlhDsaInternal(#[source] slh_dsa::Error),
+    #[error("Ed448 signature invalid: {0}")]
+    InvalidEd448Signature(#[source] ed448::Error),
+    /// The verifier failed before it reached a verdict. Not a statement about any signature.
+    #[error("Ed448 verification failed to run: {0}")]
+    Ed448Internal(#[source] ed448::Error),
+}
+
+impl From<ed448::Error> for StakeTableSolError {
+    fn from(err: ed448::Error) -> Self {
+        match err {
+            // What the bytes of an event decide, the same on every node.
+            err @ (ed448::Error::InvalidSignature
+            | ed448::Error::PublicKeyLength { .. }
+            | ed448::Error::SignatureLength { .. }) => Self::InvalidEd448Signature(err),
+            // No verdict: a build without OpenSSL, an OpenSSL failure, or a variant added later.
+            // This node alone would drop a key.
+            err => Self::Ed448Internal(err),
+        }
+    }
 }
 
 impl From<slh_dsa::Error> for StakeTableSolError {
@@ -389,12 +524,39 @@ impl StakeTableV4::ValidatorRegisteredV4 {
     pub fn authenticate_slh_dsa(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
         authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)
     }
+
+    /// Verify the SLH-DSA and the Ed448 signatures in the event and return both keys.
+    ///
+    /// The keys are a pair: if either proof fails, neither key is returned. The Schnorr proof is
+    /// checked on its own, by [`Self::authenticate_schnorr`].
+    pub fn authenticate_hybrid(&self) -> Result<HybridKeyBytes, StakeTableSolError> {
+        authenticate_hybrid_event(
+            self.account,
+            self.slhDsaVK,
+            &self.slhDsaSig,
+            &self.ed448VK,
+            &self.ed448Sig,
+        )
+    }
 }
 
 impl StakeTableV4::SlhDsaKeyUpdated {
     /// Verify the SLH-DSA signature in the event and return the key.
     pub fn authenticate(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
         authenticate_slh_dsa_event(self.validator, self.slhDsaVK, &self.slhDsaSig)
+    }
+
+    /// Verify the SLH-DSA and the Ed448 signatures in the event and return both keys.
+    ///
+    /// The keys are a pair: if either proof fails, neither key is returned.
+    pub fn authenticate_hybrid(&self) -> Result<HybridKeyBytes, StakeTableSolError> {
+        authenticate_hybrid_event(
+            self.validator,
+            self.slhDsaVK,
+            &self.slhDsaSig,
+            &self.ed448VK,
+            &self.ed448Sig,
+        )
     }
 }
 
@@ -408,6 +570,24 @@ impl StakeTableV4::ConsensusKeysUpdatedV4 {
         )?;
         let slh_dsa_key = authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)?;
         Ok((schnorr_vk, slh_dsa_key))
+    }
+
+    /// Verify every signature in the event, Schnorr, SLH-DSA and Ed448 in that order, and return
+    /// the keys: all of them or none.
+    pub fn authenticate_hybrid(&self) -> Result<(StateVerKey, HybridKeyBytes), StakeTableSolError> {
+        let schnorr_vk = authenticate_schnorr_event(
+            self.account,
+            self.schnorrVK.clone().into(),
+            &self.schnorrSig,
+        )?;
+        let hybrid_keys = authenticate_hybrid_event(
+            self.account,
+            self.slhDsaVK,
+            &self.slhDsaSig,
+            &self.ed448VK,
+            &self.ed448Sig,
+        )?;
+        Ok((schnorr_vk, hybrid_keys))
     }
 }
 
