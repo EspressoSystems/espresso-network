@@ -1129,10 +1129,14 @@ fn failed_key_update(
         StakeTableSolError::SlhDsaInternal(_) => {
             Err(StakeTableError::SlhDsaProofNotChecked(err.to_string()))
         },
+        StakeTableSolError::Ed448Internal(_) => {
+            Err(StakeTableError::Ed448ProofNotChecked(err.to_string()))
+        },
         StakeTableSolError::InvalidSchnorrKey => Ok(ExpectedStakeTableError::InvalidSchnorrKey),
         StakeTableSolError::SchnorrSigDeserializationError(_)
         | StakeTableSolError::InvalidSchnorrSignature(_)
         | StakeTableSolError::InvalidSlhDsaSignature(_)
+        | StakeTableSolError::InvalidEd448Signature(_)
         | StakeTableSolError::InvalidBlsKey
         | StakeTableSolError::InvalidBlsSignature => Ok(
             ExpectedStakeTableError::InvalidKeyUpdateProof(err.to_string()),

@@ -612,6 +612,9 @@ pub enum StakeTableError {
     /// The verifier could not run, so the proof is neither valid nor invalid.
     #[error("SLH-DSA proof could not be checked: {0}")]
     SlhDsaProofNotChecked(String),
+    /// The verifier could not run, so the proof is neither valid nor invalid.
+    #[error("Ed448 proof could not be checked: {0}")]
+    Ed448ProofNotChecked(String),
     #[error("Stake table event decode error {0}")]
     StakeTableEventDecodeError(#[from] alloy::sol_types::Error),
     #[error("Stake table events sorting error: {0}")]
