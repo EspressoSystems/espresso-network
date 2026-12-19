@@ -31,7 +31,7 @@ use predicates::{prelude::PredicateBooleanExt, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use serde::Deserialize;
 use staking_cli::{
-    DEMO_VALIDATOR_START_INDEX, DEV_MNEMONIC,
+    DEMO_VALIDATOR_START_INDEX, DEV_MNEMONIC, NodeSignatures,
     demo::DelegationConfig,
     deploy::{self, TestSystem},
     fetch_metadata,
@@ -4013,11 +4013,20 @@ async fn test_cli_update_network_config_with_espresso_mnemonic() -> Result<()> {
 }
 
 /// Signatures exported from the mnemonic are the same as those exported from the private keys it
-/// derives.
+/// derives, the post-quantum proofs included. SLH-DSA signs with fresh randomness, so its signature
+/// is verified rather than compared.
 #[test_log::test(tokio::test)]
 async fn test_cli_export_node_signatures_with_espresso_mnemonic() -> Result<()> {
     let address = "0x1234567890123456789012345678901234567890";
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
+    let slh_dsa = keys
+        .slh_dsa
+        .clone()
+        .context("the mnemonic derives an SLH-DSA key")?;
+    let ed448 = keys
+        .ed448
+        .clone()
+        .context("the mnemonic derives an Ed448 key")?;
 
     let from_mnemonic = base_cmd()
         .args(["export-node-signatures", "--address", address])
@@ -4039,10 +4048,29 @@ async fn test_cli_export_node_signatures_with_espresso_mnemonic() -> Result<()> 
                 .to_tagged_base64()?
                 .to_string(),
         ])
+        .args([
+            "--slh-dsa-private-key",
+            &slh_dsa.to_tagged_base64().to_string(),
+        ])
+        .args(["--ed448-private-key", &ed448.to_tagged_base64().to_string()])
         .output()?;
     assert!(from_keys.status.success());
 
-    assert_eq!(from_mnemonic.stdout, from_keys.stdout);
+    let from_mnemonic: NodeSignatures = serde_json::from_slice(&from_mnemonic.stdout)?;
+    let mut from_keys: NodeSignatures = serde_json::from_slice(&from_keys.stdout)?;
+    from_mnemonic.verify_signatures(address.parse()?)?;
+    from_keys.verify_signatures(address.parse()?)?;
+    let mnemonic_proofs = from_mnemonic
+        .pq
+        .as_ref()
+        .context("the mnemonic export has no post-quantum proofs")?;
+    from_keys
+        .pq
+        .as_mut()
+        .context("the export from the keys has no post-quantum proofs")?
+        .slh_dsa
+        .slh_dsa_signature = mnemonic_proofs.slh_dsa.slh_dsa_signature.clone();
+    assert_eq!(from_mnemonic, from_keys);
 
     Ok(())
 }

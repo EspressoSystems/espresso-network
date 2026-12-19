@@ -638,8 +638,8 @@ On a V4 stake table the mnemonic also supplies the SLH-DSA and Ed448 keys, so th
 **Security:** the mnemonic is the validator's consensus identity, and it derives every keyset index, not just the one in
 use. Prefer the environment variable over the command line, where it is visible in the process list and the shell
 history. To keep Espresso and Ethereum keys on separate hosts, pre-sign instead (see
-[Exporting Node Signatures](#exporting-node-signatures)). On a V4 stake table this works only in part: the SLH-DSA and
-Ed448 keys, or the mnemonic, must still be on the host that sends the transaction.
+[Exporting Node Signatures](#exporting-node-signatures)). On a V4 stake table, export with the two post-quantum keys, so
+that they too stay on the node host.
 
 ### Registering a validator
 
@@ -733,7 +733,8 @@ staking-cli register-validator --node-signatures signatures.json --commission 4.
 Notes:
 
 - Each Ethereum account needs gas funds (~300k gas for registration)
-- Each BLS key (V1 to V3), each SLH-DSA key and each Ed448 key (V4) can only be registered once
+- Each BLS key (V1 to V3), each SLH-DSA key and each Ed448 key (V4) can only be registered once. On V4 the CLI checks
+  both post-quantum keys before it sends or exports the call, also with `--skip-simulation`
 - Each Ethereum account can only register one validator
 - Commission can be updated later via `update-commission` (subject to rate limits)
 - Metadata URL can be updated anytime via `update-metadata-uri`
@@ -835,13 +836,13 @@ staking-cli deregister-validator
     ```
 
     On a V4 stake table, add `--slh-dsa-private-key` and `--ed448-private-key` (env `SLH_DSA_PRIVATE_KEY` and
-    `ED448_PRIVATE_KEY`), unless `--espresso-mnemonic` supplies them: V4 rotates the state key, the SLH-DSA key and the
-    Ed448 key together, and keeps the registered BLS key. The command refuses a BLS key other than the registered one,
-    because the node must keep signing with it until the network switches to SLH-DSA. So on V4 pass the registered key
-    with `--consensus-private-key` and the new one with `--state-private-key`. For a validator with a registered BLS
-    key, `--espresso-mnemonic` cannot rotate keys on V4: one key index derives both keys, and the contract refuses a
-    state key that is already registered. A validator registered on V4 has no BLS key: the command warns and sends no
-    BLS key.
+    `ED448_PRIVATE_KEY`), unless `--espresso-mnemonic` supplies them or the `--node-signatures` payload carries their
+    proofs: V4 rotates the state key, the SLH-DSA key and the Ed448 key together, and keeps the registered BLS key. The
+    command refuses a BLS key other than the registered one, because the node must keep signing with it until the
+    network switches to SLH-DSA. So on V4 pass the registered key with `--consensus-private-key` and the new one with
+    `--state-private-key`. For a validator with a registered BLS key, `--espresso-mnemonic` cannot rotate keys on V4:
+    one key index derives both keys, and the contract refuses a state key that is already registered. A validator
+    registered on V4 has no BLS key: the command warns and sends no BLS key.
 
 ### Setting your SLH-DSA and Ed448 keys (StakeTable V4)
 
@@ -927,14 +928,17 @@ when the name only resolves once the node is deployed.
 To avoid mixing Espresso and Ethereum keys on a single host we can pre-sign the validator address for registration and
 key updates. The exported payload can later be used to build the Ethereum transaction on another host.
 
-The payload holds the BLS and Schnorr proofs only. On a V4 stake table, `register-validator` and `update-consensus-keys`
-also need the SLH-DSA and Ed448 keys (`--slh-dsa-private-key` and `--ed448-private-key`, or `--espresso-mnemonic`), so
-they must be on the host that sends the transaction. Pre-signing keeps all Espresso keys off that host only on V1 to V3
-stake tables.
+The payload holds the BLS and Schnorr proofs. Given the node's two post-quantum keys (`--slh-dsa-private-key` and
+`--ed448-private-key`, or `--espresso-mnemonic`, which derives both), it also holds the SLH-DSA and Ed448 proofs that a
+V4 stake table takes. `register-validator` and `update-consensus-keys` on V4 then send those proofs and need no
+post-quantum key on the host that sends the transaction. Passing the key flags as well as such a payload is an error. A
+payload without the proofs still works on V4 together with the key flags. Older stake tables do not send the proofs, and
+warn.
 
 ```bash
 staking-cli export-node-signatures --address 0x12...34 \
-    --consensus-private-key <BLS_KEY> --state-private-key <STATE_KEY>
+    --consensus-private-key <BLS_KEY> --state-private-key <STATE_KEY> \
+    --slh-dsa-private-key <SLH_DSA_KEY> --ed448-private-key <ED448_KEY>
 ```
 
 The keys can also come from the node key mnemonic, which is the usual case on the node host:
@@ -960,6 +964,15 @@ bls_vk = "BLS_VER_KEY~..."
 bls_signature = "BLS_SIG~..."
 schnorr_vk = "SCHNORR_VER_KEY~..."
 schnorr_signature = "SCHNORR_SIG~..."
+
+# Only with the post-quantum keys:
+[pq.slh_dsa]
+slh_dsa_vk = "SLH_DSA_SHA2_128F_VER_KEY~..."
+slh_dsa_signature = "SLH_DSA_SHA2_128F_SIG~..."
+
+[pq.ed448]
+ed448_vk = "ED448_VER_KEY~..."
+ed448_signature = "ED448_SIG~..."
 ```
 
 The exported signatures can then be used in validator operations:
