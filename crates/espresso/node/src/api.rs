@@ -3666,6 +3666,7 @@ mod test {
         addr::NetAddr,
         consensus_signature::ConsensusPrivKey,
         data::EpochNumber,
+        ed448::Ed448PrivKey,
         epoch_membership::EpochMembershipCoordinator,
         event::LeafInfo,
         new_protocol::CoordinatorEvent,
@@ -3817,6 +3818,44 @@ mod test {
         assert_eq!(v1.slh_dsa_key, Some(slh_dsa_key));
         assert_eq!(v1.consensus_key, bls_key);
         assert_eq!(v2["slhDsaKey"]["key"], slh_dsa_key.to_string());
+        assert_eq!(v2["consensusKey"]["key"], bls_key.to_string());
+    }
+
+    /// A node with an Ed448 secret names its Ed448 key in `status/keys`, beside its SLH-DSA key,
+    /// and its BLS key as its consensus key, as before.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn status_keys_name_the_loaded_ed448_key() {
+        let slh_dsa_secret = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap();
+        let slh_dsa_key = slh_dsa_secret.public_key();
+        let ed448_secret = Ed448PrivKey::try_from(&[9; Ed448PrivKey::LEN][..]).unwrap();
+        let ed448_key = ed448_secret.public_key();
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let mut network_config = TestConfigBuilder::default().build();
+        let node = network_config.staking_priv_keys().remove(0);
+        let bls_key = PubKey::from(node.bls.ver_key());
+        network_config.set_consensus_keys(
+            0,
+            ConsensusPrivKey::new(node.bls.sign_key_ref().clone(), Some(slh_dsa_secret))
+                .with_ed448(Some(ed448_secret)),
+            node.state,
+        );
+        let storage = Sqlite::create_storage().await;
+        let config = TestNetworkConfigBuilder::default()
+            .api_config(Sqlite::options(&storage, Options::with_port(port)))
+            .network_config(network_config)
+            .build();
+        let _network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let client: Client<ClientErr, StaticVersion<0, 1>> =
+            Client::new(format!("http://localhost:{port}").parse().unwrap());
+        client.connect(None).await;
+
+        let v1: NodePublicKeys = client.get("status/keys").send().await.unwrap();
+        let v2: serde_json::Value = client.get("v2/status/keys").send().await.unwrap();
+
+        assert_eq!(v1.ed448_key, Some(ed448_key));
+        assert_eq!(v1.slh_dsa_key, Some(slh_dsa_key));
+        assert_eq!(v1.consensus_key, bls_key);
+        assert_eq!(v2["ed448Key"]["key"], ed448_key.to_string());
         assert_eq!(v2["consensusKey"]["key"], bls_key.to_string());
     }
 
