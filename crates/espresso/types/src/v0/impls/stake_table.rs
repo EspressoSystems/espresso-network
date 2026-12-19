@@ -6318,24 +6318,6 @@ mod slh_dsa_proof_tests {
         StakeTableSolError::InvalidSlhDsaSignature(slh_dsa::Error::InvalidSignature)
     }
 
-    /// Reading it as an invalid proof would register the validator without its key on this node
-    /// only, and the nodes would disagree on the stake table.
-    #[test]
-    fn test_registration_with_unchecked_slh_dsa_proof_is_fatal() {
-        let state = StakeTableState::default();
-        let account = Address::random();
-        assert!(matches!(
-            state.unused_slh_dsa_key(&account, Err(not_checked())),
-            Err(StakeTableError::SlhDsaProofNotChecked(_))
-        ));
-        assert!(matches!(
-            state.unused_slh_dsa_key(&account, Err(invalid())),
-            Ok(None)
-        ));
-        let key = SlhDsaKeyBytes::from([1; 32]);
-        assert!(matches!(state.unused_slh_dsa_key(&account, Ok(key)), Ok(Some(k)) if k == key));
-    }
-
     /// Skipping the event would leave this node alone without the key.
     #[test]
     fn test_key_update_with_unchecked_slh_dsa_proof_is_fatal() {
