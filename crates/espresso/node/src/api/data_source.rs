@@ -640,6 +640,7 @@ mod test {
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr),
             slh_dsa_key: Some(SlhDsaPubKey::try_from(&slh_dsa_key[..]).unwrap()),
+            ed448_key: None,
         })
         .unwrap();
 

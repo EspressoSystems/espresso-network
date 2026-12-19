@@ -27,6 +27,7 @@ fn v1_keys_without_an_slh_dsa_key_write_null() {
             "x25519_key": keys.x25519_key.unwrap().to_string(),
             "p2p_addr": "node.example.com:9977",
             "slh_dsa_key": null,
+            "ed448_key": null,
         })
     );
     // A node that predates the key answers without the field, and a client must still read it.
@@ -122,7 +123,7 @@ fn v2_consensus_key_is_unset_for_a_key_that_is_not_bls() {
     assert_eq!(response.consensus_key, None);
 }
 
-/// The keys of a registered node with every optional key but the SLH-DSA key.
+/// The keys of a registered node with every optional key but the SLH-DSA and Ed448 keys.
 fn keys() -> NodePublicKeys {
     NodePublicKeys {
         eth_account: Some(Address::repeat_byte(0xab)),
@@ -135,6 +136,7 @@ fn keys() -> NodePublicKeys {
         ),
         p2p_addr: Some("node.example.com:9977".parse::<NetAddr>().unwrap()),
         slh_dsa_key: None,
+        ed448_key: None,
     }
 }
 
