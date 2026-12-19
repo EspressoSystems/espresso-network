@@ -51,7 +51,7 @@ use hotshot_contract_adapter::{
         },
         StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
     },
-    stake_table::{SlhDsaKeyBytes, StakeTableSolError},
+    stake_table::{Ed448KeyBytes, HybridKeyBytes, SlhDsaKeyBytes, StakeTableSolError},
 };
 #[cfg(feature = "node")]
 use hotshot_types::light_client::LightClientState;
@@ -250,6 +250,9 @@ pub struct StakeTableState {
     /// The SLH-DSA keys that have been on a validator record: those whose proof of possession
     /// verified. The contract also remembers keys with a failed proof, which never get here.
     used_slh_dsa_keys: HashSet<SlhDsaKeyBytes>,
+    /// The Ed448 keys that have been on a validator record. StakeTableV4 sets them with the
+    /// SLH-DSA keys, so a key gets here only when both proofs of its event verified.
+    used_ed448_keys: HashSet<Ed448KeyBytes>,
 }
 
 #[cfg(feature = "rlp")]
@@ -270,6 +273,9 @@ mod stake_table_state_rlp {
         // `None` for the empty set, so a state without SLH-DSA keys keeps the bytes it had before
         // the set existed. Decoding rejects an empty list.
         used_slh_dsa_keys: Option<Vec<FixedBytes<32>>>,
+        // Likewise `None` for the empty set. With Ed448 keys and no SLH-DSA keys, the SLH-DSA
+        // field is the 0x80 placeholder.
+        used_ed448_keys: Option<Vec<FixedBytes<57>>>,
     }
 
     impl TryFrom<&StakeTableState> for StakeTableStateRlp {
@@ -315,6 +321,13 @@ mod stake_table_state_rlp {
                 .collect::<Vec<_>>();
             used_slh_dsa_keys.sort();
 
+            let mut used_ed448_keys = state
+                .used_ed448_keys
+                .iter()
+                .map(|key| FixedBytes::<57>::from(<[u8; 57]>::from(*key)))
+                .collect::<Vec<_>>();
+            used_ed448_keys.sort();
+
             Ok(Self {
                 validators,
                 validator_exits,
@@ -322,6 +335,7 @@ mod stake_table_state_rlp {
                 used_schnorr_keys,
                 used_x25519_keys,
                 used_slh_dsa_keys: (!used_slh_dsa_keys.is_empty()).then_some(used_slh_dsa_keys),
+                used_ed448_keys: (!used_ed448_keys.is_empty()).then_some(used_ed448_keys),
             })
         }
     }
@@ -336,6 +350,13 @@ mod stake_table_state_rlp {
                     .as_ref()
                     .is_none_or(|keys| !keys.is_empty()),
                 "an empty used_slh_dsa_keys must be omitted"
+            );
+            ensure!(
+                state
+                    .used_ed448_keys
+                    .as_ref()
+                    .is_none_or(|keys| !keys.is_empty()),
+                "an empty used_ed448_keys must be omitted"
             );
             Ok(Self {
                 validators: state
@@ -367,6 +388,12 @@ mod stake_table_state_rlp {
                     .unwrap_or_default()
                     .into_iter()
                     .map(|key| SlhDsaKeyBytes::from(key.0))
+                    .collect(),
+                used_ed448_keys: state
+                    .used_ed448_keys
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|key| Ed448KeyBytes::from(key.0))
                     .collect(),
             })
         }
@@ -442,6 +469,14 @@ impl Committable for StakeTableState {
             }
         }
 
+        // And the Ed448 keys, which StakeTableV4 sets together with the SLH-DSA keys.
+        if !self.used_ed448_keys.is_empty() {
+            builder = builder.constant_str("used_ed448_keys");
+            for key in self.used_ed448_keys.iter().sorted() {
+                builder = builder.var_size_bytes(key.as_slice());
+            }
+        }
+
         builder = builder.constant_str("validator_exits");
 
         for key in self.validator_exits.iter().sorted() {
@@ -457,6 +492,7 @@ impl Committable for StakeTableState {
 }
 
 impl StakeTableState {
+    /// A state built here has no used Ed448 keys: [`Self::with_used_ed448_keys`] sets them.
     pub fn new(
         validators: RegisteredValidatorMap,
         validator_exits: HashSet<Address>,
@@ -472,6 +508,7 @@ impl StakeTableState {
             used_schnorr_keys,
             used_x25519_keys,
             used_slh_dsa_keys,
+            used_ed448_keys: HashSet::new(),
         }
     }
 
@@ -497,6 +534,16 @@ impl StakeTableState {
 
     pub fn used_slh_dsa_keys(&self) -> &HashSet<SlhDsaKeyBytes> {
         &self.used_slh_dsa_keys
+    }
+
+    pub fn used_ed448_keys(&self) -> &HashSet<Ed448KeyBytes> {
+        &self.used_ed448_keys
+    }
+
+    /// This state with `keys` as its used Ed448 keys, in place of the ones it had.
+    pub fn with_used_ed448_keys(mut self, keys: HashSet<Ed448KeyBytes>) -> Self {
+        self.used_ed448_keys = keys;
+        self
     }
 
     pub fn validator_exits(&self) -> &HashSet<Address> {
@@ -923,13 +970,14 @@ impl StakeTableState {
         Ok(Ok(()))
     }
 
-    /// Register a validator of StakeTableV4: a Schnorr key and an SLH-DSA key, no BLS key.
+    /// Register a validator of StakeTableV4: a Schnorr key, an SLH-DSA key and an Ed448 key, no
+    /// BLS key.
     ///
-    /// The contract checks neither proof, and a registration cannot be dropped because later
+    /// The contract checks none of the proofs, and a registration cannot be dropped because later
     /// events name the account. So a failed Schnorr proof registers the validator
-    /// unauthenticated, as for `RegisterV3`, and a failed SLH-DSA proof or a used SLH-DSA key
-    /// registers it without an SLH-DSA key. `SlhDsaKeyUpdated` can set another key later: the
-    /// contract has marked this one used.
+    /// unauthenticated, as for `RegisterV3`. The SLH-DSA key and the Ed448 key are a pair: a
+    /// failed proof or a used key of either registers the validator without both.
+    /// `SlhDsaKeyUpdated` can set another pair later: the contract has marked these keys used.
     fn register_v4(&mut self, reg: &ValidatorRegisteredV4) -> Result<(), StakeTableError> {
         let ValidatorRegisteredV4 {
             account,
@@ -948,7 +996,7 @@ impl StakeTableState {
             },
         };
 
-        let slh_dsa_key = self.unused_slh_dsa_key(account, reg.authenticate_slh_dsa())?;
+        let hybrid_keys = self.unused_hybrid_keys(account, reg.authenticate_hybrid())?;
 
         let x25519_key = parse_x25519_key(x25519Key.0)
             .inspect_err(|e| tracing::warn!(%e, ?account, "Invalid x25519 key"))
@@ -965,8 +1013,8 @@ impl StakeTableState {
             authenticated,
             x25519_key,
             p2p_addr,
-            slh_dsa_key,
-            ed448_key: None,
+            slh_dsa_key: hybrid_keys.map(|keys| keys.slh_dsa),
+            ed448_key: hybrid_keys.map(|keys| keys.ed448),
         })
     }
 
@@ -1017,44 +1065,48 @@ impl StakeTableState {
             .extend(validator.state_ver_key.clone());
         self.used_x25519_keys.extend(validator.x25519_key);
         self.used_slh_dsa_keys.extend(validator.slh_dsa_key);
+        self.used_ed448_keys.extend(validator.ed448_key);
         self.validators.insert(account, validator);
         Ok(())
     }
 
-    /// The SLH-DSA key a registration puts on the record: none if its proof is invalid or the
-    /// key is already used.
+    /// The post-quantum keys a registration puts on the record: both, or neither if a proof is
+    /// invalid or a key is already used.
     ///
     /// A verifier that could not run says nothing about the proof, so that is fatal and never
     /// read as an invalid proof.
-    fn unused_slh_dsa_key(
+    fn unused_hybrid_keys(
         &self,
         account: &Address,
-        proof: Result<SlhDsaKeyBytes, StakeTableSolError>,
-    ) -> Result<Option<SlhDsaKeyBytes>, StakeTableError> {
-        match proof {
-            Ok(key) if self.used_slh_dsa_keys.contains(&key) => {
+        proof: Result<HybridKeyBytes, StakeTableSolError>,
+    ) -> Result<Option<HybridKeyBytes>, StakeTableError> {
+        let keys = match proof {
+            Ok(keys) => keys,
+            Err(err) => {
+                let reason = err.to_string();
+                proof_failure(err)?;
                 tracing::warn!(
                     ?account,
-                    "registering validator without SLH-DSA key (key already used)"
+                    %reason,
+                    "registering validator without post-quantum keys"
                 );
-                Ok(None)
+                return Ok(None);
             },
-            Ok(key) => Ok(Some(key)),
-            Err(StakeTableSolError::InvalidSlhDsaSignature(e)) => {
-                tracing::warn!(?account, %e, "registering validator without SLH-DSA key");
-                Ok(None)
-            },
-            Err(e) => Err(StakeTableError::SlhDsaProofNotChecked(e.to_string())),
+        };
+        if let Some(reason) = self.used_hybrid_key(&keys) {
+            tracing::warn!(?account, %reason, "registering validator without post-quantum keys");
+            return Ok(None);
         }
+        Ok(Some(keys))
     }
 
-    /// Set the SLH-DSA key of a validator.
+    /// Set the SLH-DSA key and the Ed448 key of a validator, both or neither.
     ///
-    /// The contract checks only the length of the proof, so any validator can emit an update
-    /// whose proof fails. Such an update, or one with a used key, is skipped and changes nothing.
+    /// The contract checks only the form of the proofs, so any validator can emit an update whose
+    /// proof fails. Such an update, or one with a used key, is skipped and changes nothing.
     fn update_slh_dsa_key(&mut self, update: &SlhDsaKeyUpdated) -> ApplyEventResult<()> {
-        let slh_dsa_key = match update.authenticate() {
-            Ok(key) => key,
+        let keys = match update.authenticate_hybrid() {
+            Ok(keys) => keys,
             Err(err) => return failed_key_update(update.validator, err).map(Err),
         };
         let account = update.validator;
@@ -1063,25 +1115,25 @@ impl StakeTableState {
             return Err(StakeTableError::ValidatorNotFound(account));
         }
 
-        if self.used_slh_dsa_keys.contains(&slh_dsa_key) {
-            return Ok(Err(slh_dsa_key_already_used(&slh_dsa_key)));
+        if let Some(reason) = self.used_hybrid_key(&keys) {
+            return Ok(Err(reason));
         }
 
-        // All checks ok, applying changes. The replaced key stays used, as on L1.
-        self.used_slh_dsa_keys.insert(slh_dsa_key);
+        // All checks ok, applying changes. The replaced keys stay used, as on L1.
+        self.mark_hybrid_keys_used(keys);
         let validator = self
             .validators
             .get_mut(&account)
             .unwrap_or_else(|| panic!("validator {account} must exist after contains_key check"));
-        validator.slh_dsa_key = Some(slh_dsa_key);
+        set_hybrid_keys(validator, keys);
         Ok(Ok(()))
     }
 
-    /// Replace the Schnorr key and the SLH-DSA key of a validator, both or neither.
+    /// Replace the Schnorr key, the SLH-DSA key and the Ed448 key of a validator, all or none.
     ///
     /// A failed proof or a used key skips the event, as for `SlhDsaKeyUpdated`.
     fn update_keys_v4(&mut self, update: &ConsensusKeysUpdatedV4) -> ApplyEventResult<()> {
-        let (state_ver_key, slh_dsa_key) = match update.authenticate() {
+        let (state_ver_key, keys) = match update.authenticate_hybrid() {
             Ok(keys) => keys,
             Err(err) => return failed_key_update(update.account, err).map(Err),
         };
@@ -1091,8 +1143,8 @@ impl StakeTableState {
             return Err(StakeTableError::ValidatorNotFound(account));
         }
 
-        if self.used_slh_dsa_keys.contains(&slh_dsa_key) {
-            return Ok(Err(slh_dsa_key_already_used(&slh_dsa_key)));
+        if let Some(reason) = self.used_hybrid_key(&keys) {
+            return Ok(Err(reason));
         }
 
         if self.used_schnorr_keys.contains(&state_ver_key) {
@@ -1103,28 +1155,56 @@ impl StakeTableState {
 
         // All checks ok, applying changes. The replaced keys stay used, as on L1.
         self.used_schnorr_keys.insert(state_ver_key.clone());
-        self.used_slh_dsa_keys.insert(slh_dsa_key);
+        self.mark_hybrid_keys_used(keys);
         let validator = self
             .validators
             .get_mut(&account)
             .unwrap_or_else(|| panic!("validator {account} must exist after contains_key check"));
         validator.state_ver_key = Some(state_ver_key);
-        validator.slh_dsa_key = Some(slh_dsa_key);
+        set_hybrid_keys(validator, keys);
         validator.authenticated = true;
         Ok(Ok(()))
     }
+
+    /// Why the pair `keys` cannot go on a record: a used SLH-DSA key, checked first, or a used
+    /// Ed448 key.
+    fn used_hybrid_key(&self, keys: &HybridKeyBytes) -> Option<ExpectedStakeTableError> {
+        if self.used_slh_dsa_keys.contains(&keys.slh_dsa) {
+            return Some(slh_dsa_key_already_used(&keys.slh_dsa));
+        }
+        if self.used_ed448_keys.contains(&keys.ed448) {
+            return Some(ed448_key_already_used(&keys.ed448));
+        }
+        None
+    }
+
+    fn mark_hybrid_keys_used(&mut self, keys: HybridKeyBytes) {
+        self.used_slh_dsa_keys.insert(keys.slh_dsa);
+        self.used_ed448_keys.insert(keys.ed448);
+    }
 }
 
-/// Why a StakeTableV4 key update whose proofs did not verify is skipped.
-///
-/// A failed proof is what the bytes of the event decide, the same on every node, so the event
-/// is skipped. A verifier that could not run says nothing about the proof, so that is fatal:
-/// skipping the event would leave this node with other keys than a node that verified it.
+fn set_hybrid_keys(validator: &mut RegisteredValidator<BLSPubKey>, keys: HybridKeyBytes) {
+    validator.slh_dsa_key = Some(keys.slh_dsa);
+    validator.ed448_key = Some(keys.ed448);
+}
+
+/// Why a StakeTableV4 key update whose proofs did not verify is skipped, see
+/// [`proof_failure`].
 fn failed_key_update(
     account: Address,
     err: StakeTableSolError,
 ) -> Result<ExpectedStakeTableError, StakeTableError> {
     tracing::warn!(?account, %err, "StakeTableV4 key update not authenticated");
+    proof_failure(err)
+}
+
+/// What a StakeTableV4 proof of possession that did not verify means for its event.
+///
+/// A failed proof is what the bytes of the event decide, the same on every node, so the event
+/// is skipped. A verifier that could not run says nothing about the proof, so that is fatal:
+/// skipping the event would leave this node with other keys than a node that verified it.
+fn proof_failure(err: StakeTableSolError) -> Result<ExpectedStakeTableError, StakeTableError> {
     match err {
         StakeTableSolError::SlhDsaInternal(_) => {
             Err(StakeTableError::SlhDsaProofNotChecked(err.to_string()))
@@ -1146,6 +1226,10 @@ fn failed_key_update(
 
 fn slh_dsa_key_already_used(key: &SlhDsaKeyBytes) -> ExpectedStakeTableError {
     ExpectedStakeTableError::SlhDsaKeyAlreadyUsed(alloy::hex::encode_prefixed(key.as_slice()))
+}
+
+fn ed448_key_already_used(key: &Ed448KeyBytes) -> ExpectedStakeTableError {
+    ExpectedStakeTableError::Ed448KeyAlreadyUsed(alloy::hex::encode_prefixed(key.as_slice()))
 }
 
 /// Decode a network key from a stake table event.
@@ -6318,24 +6402,6 @@ mod slh_dsa_proof_tests {
         StakeTableSolError::InvalidSlhDsaSignature(slh_dsa::Error::InvalidSignature)
     }
 
-    /// Reading it as an invalid proof would register the validator without its key on this node
-    /// only, and the nodes would disagree on the stake table.
-    #[test]
-    fn test_registration_with_unchecked_slh_dsa_proof_is_fatal() {
-        let state = StakeTableState::default();
-        let account = Address::random();
-        assert!(matches!(
-            state.unused_slh_dsa_key(&account, Err(not_checked())),
-            Err(StakeTableError::SlhDsaProofNotChecked(_))
-        ));
-        assert!(matches!(
-            state.unused_slh_dsa_key(&account, Err(invalid())),
-            Ok(None)
-        ));
-        let key = SlhDsaKeyBytes::from([1; 32]);
-        assert!(matches!(state.unused_slh_dsa_key(&account, Ok(key)), Ok(Some(k)) if k == key));
-    }
-
     /// Skipping the event would leave this node alone without the key.
     #[test]
     fn test_key_update_with_unchecked_slh_dsa_proof_is_fatal() {
@@ -6900,6 +6966,7 @@ mod rlp_tests {
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
             used_slh_dsa_keys: HashSet::new(),
+            used_ed448_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -6913,6 +6980,7 @@ mod rlp_tests {
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
             used_slh_dsa_keys: HashSet::new(),
+            used_ed448_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());
@@ -6934,5 +7002,109 @@ mod rlp_tests {
             state2,
             StakeTableState::decode(&mut bytes1.as_slice()).unwrap()
         );
+    }
+}
+
+/// The post-quantum keys a StakeTableV4 registration puts on the record: both or neither.
+#[cfg(test)]
+mod hybrid_key_tests {
+    use hotshot_types::{ed448, slh_dsa};
+
+    use super::*;
+
+    fn keys(slh_dsa: u8, ed448: u8) -> HybridKeyBytes {
+        HybridKeyBytes {
+            slh_dsa: SlhDsaKeyBytes::from([slh_dsa; 32]),
+            ed448: Ed448KeyBytes::from([ed448; 57]),
+        }
+    }
+
+    /// A state in which the SLH-DSA key `slh_dsa` and the Ed448 key `ed448` are used.
+    fn state_with_used_keys(slh_dsa: u8, ed448: u8) -> StakeTableState {
+        StakeTableState::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            HashSet::from([SlhDsaKeyBytes::from([slh_dsa; 32])]),
+        )
+        .with_used_ed448_keys(HashSet::from([Ed448KeyBytes::from([ed448; 57])]))
+    }
+
+    /// No public path reaches this at registration, because SLH-DSA is checked first. Reading it
+    /// as an invalid proof would register the validator without its keys on this node only, and
+    /// the nodes would disagree on the stake table.
+    #[test]
+    fn test_registration_with_unchecked_ed448_proof_is_fatal() {
+        let result = StakeTableState::default().unused_hybrid_keys(
+            &Address::random(),
+            Err(StakeTableSolError::Ed448Internal(ed448::Error::Unsupported)),
+        );
+        assert!(
+            matches!(result, Err(StakeTableError::Ed448ProofNotChecked(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_registration_with_unchecked_slh_dsa_proof_is_fatal() {
+        let result = StakeTableState::default().unused_hybrid_keys(
+            &Address::random(),
+            Err(StakeTableSolError::SlhDsaInternal(
+                slh_dsa::Error::PublicKeyMismatch,
+            )),
+        );
+        assert!(
+            matches!(result, Err(StakeTableError::SlhDsaProofNotChecked(_))),
+            "{result:?}"
+        );
+    }
+
+    /// What the bytes of the event decide, the same on every node: the validator is registered
+    /// without either key.
+    #[test]
+    fn test_registration_with_invalid_proof_has_no_keys() {
+        let state = StakeTableState::default();
+        let account = Address::random();
+        for proof in [
+            StakeTableSolError::InvalidEd448Signature(ed448::Error::InvalidSignature),
+            StakeTableSolError::InvalidSlhDsaSignature(slh_dsa::Error::InvalidSignature),
+        ] {
+            let case = proof.to_string();
+            let result = state.unused_hybrid_keys(&account, Err(proof));
+            assert!(matches!(result, Ok(None)), "{case}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_registration_with_unused_keys_has_both() {
+        let account = Address::random();
+        let result = StakeTableState::default().unused_hybrid_keys(&account, Ok(keys(1, 1)));
+        assert!(
+            matches!(result, Ok(Some(k)) if k == keys(1, 1)),
+            "{result:?}"
+        );
+
+        let result = state_with_used_keys(2, 2).unused_hybrid_keys(&account, Ok(keys(1, 1)));
+        assert!(
+            matches!(result, Ok(Some(k)) if k == keys(1, 1)),
+            "{result:?}"
+        );
+    }
+
+    /// Either used key drops both: consensus names the validator by the pair.
+    #[test]
+    fn test_registration_with_a_used_key_has_neither() {
+        let state = state_with_used_keys(1, 2);
+        let account = Address::random();
+        for (case, proof) in [
+            ("used SLH-DSA key", keys(1, 3)),
+            ("used Ed448 key", keys(3, 2)),
+            ("both keys used", keys(1, 2)),
+        ] {
+            let result = state.unused_hybrid_keys(&account, Ok(proof));
+            assert!(matches!(result, Ok(None)), "{case}: {result:?}");
+        }
     }
 }

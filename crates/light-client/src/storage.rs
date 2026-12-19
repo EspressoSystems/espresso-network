@@ -788,6 +788,7 @@ impl Storage for SqlStorage {
                     used_x25519_keys,
                     used_slh_dsa_keys,
                 ),
+                // No used Ed448 keys: `insert_stake_table` refuses a state that has any.
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
             )))
@@ -801,6 +802,12 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
+        // The used Ed448 keys have no table yet, and storing the state without them would change
+        // its hash when it is loaded again.
+        anyhow::ensure!(
+            stake_table.used_ed448_keys().is_empty(),
+            "storing the used Ed448 keys of a stake table is not supported yet"
+        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();
@@ -1786,6 +1793,48 @@ mod test {
 
         assert_eq!(loaded.used_slh_dsa_keys(), state.used_slh_dsa_keys());
         assert_eq!(loaded.commit(), state.commit());
+    }
+
+    /// Storage has no place for the used Ed448 keys yet. A state stored without them would load
+    /// with another hash than the one the proposer committed to, so it is refused instead.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_with_ed448_keys_is_not_stored(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+        let without_ed448_keys = random_stake_table();
+        let ed448_key = hotshot_contract_adapter::stake_table::Ed448KeyBytes::from([7; 57]);
+        let state = without_ed448_keys
+            .clone()
+            .with_used_ed448_keys([ed448_key].into_iter().collect());
+
+        let result = db
+            .insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await;
+
+        assert!(
+            result.is_err(),
+            "a state with used Ed448 keys must not be stored"
+        );
+        assert_eq!(db.stake_table_lower_bound(epoch).await.unwrap(), None);
+
+        // Nothing was left for the epoch: a state without Ed448 keys is stored as usual.
+        db.insert_stake_table(
+            epoch,
+            &without_ed448_keys,
+            NEW_PROTOCOL_VERSION,
+            NEW_PROTOCOL_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.stake_table_lower_bound(epoch).await.unwrap().unwrap(),
+            (
+                epoch,
+                without_ed448_keys,
+                NEW_PROTOCOL_VERSION,
+                NEW_PROTOCOL_VERSION
+            )
+        );
     }
 
     /// Make a stake table state with all fields populated.

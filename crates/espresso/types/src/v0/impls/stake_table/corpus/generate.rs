@@ -1016,6 +1016,7 @@ fn outcome(
             ExpectedStakeTableError::InvalidSchnorrKey => "skipped:invalidSchnorrKey",
             // Only StakeTableV4 events give these, and the corpus has none yet.
             ExpectedStakeTableError::SlhDsaKeyAlreadyUsed(_)
+            | ExpectedStakeTableError::Ed448KeyAlreadyUsed(_)
             | ExpectedStakeTableError::InvalidKeyUpdateProof(_) => return None,
         },
         Err(err) => match err {
