@@ -321,10 +321,15 @@ message Validator {
   // no network address
   optional string p2p_addr = 9;
 
-  // The SLH-DSA key the validator registered on L1, which names it in the stake table of an epoch
-  // that signs with SLH-DSA. v1 writes the same 32 bytes as 0x-prefixed hex. Absent for a
-  // validator that registered none
+  // The SLH-DSA key the validator registered on L1. With ed448_key it names the validator in the
+  // stake table of a post-quantum epoch, whose consensus_key holds the two keys' bytes in that
+  // order. v1 writes the same 32 bytes as 0x-prefixed hex. Absent for a validator that registered
+  // none
   optional SlhDsaPublicKey slh_dsa_key = 10;
+
+  // The Ed448 key the validator registered on L1, the second half of its post-quantum key. v1
+  // writes the same 57 bytes as 0x-prefixed hex. Absent for a validator that registered none
+  optional Ed448PublicKey ed448_key = 11;
 }
 
 message GetValidatorsRequest {

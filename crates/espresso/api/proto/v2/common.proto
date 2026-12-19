@@ -15,7 +15,8 @@ message BLSPublicKey {
 // one scheme
 message ConsensusPublicKey {
   // TaggedBase64. The tag names the signature scheme: "BLS_VER_KEY~AAA..." for a BLS key and
-  // "SLH_DSA_SHA2_128F_VER_KEY~AAA..." for an SLH-DSA key
+  // "SLH_DSA_SHA2_128F_ED448_VER_KEY~AAA..." for a post-quantum key, whose bytes are the
+  // validator's SLH-DSA key, then its Ed448 key
   string key = 1;
 }
 
@@ -27,6 +28,11 @@ message SchnorrPublicKey {
 message SlhDsaPublicKey {
   // TaggedBase64, whose tag names the parameter set consensus signs with, e.g.
   // "SLH_DSA_SHA2_128F_VER_KEY~AAA..."
+  string key = 1;
+}
+
+message Ed448PublicKey {
+  // TaggedBase64, e.g. "ED448_VER_KEY~AAA..."
   string key = 1;
 }
 

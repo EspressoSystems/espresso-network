@@ -1172,6 +1172,7 @@ impl NodeKeysDataSource for ApiState {
                 .private_key
                 .slh_dsa()
                 .map(|secret| secret.public_key()),
+            ed448_key: config.private_key.ed448().map(|secret| secret.public_key()),
         })
     }
 }

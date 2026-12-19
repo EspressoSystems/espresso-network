@@ -39,6 +39,7 @@ use hotshot_types::{
     HotShotConfig, PeerConfig,
     consensus_signature::ConsensusQc,
     data::{Leaf2, VidCommon, VidShare, ViewChangeEvidence2},
+    ed448::Ed448PubKey,
     light_client::LCV3StateSignatureRequestBody,
     network::BuilderType,
     signature_key::BLSPubKey,
@@ -342,6 +343,7 @@ impl From<NodePublicKeys> for proto::NodeKeysResponse {
             slh_dsa_key: keys.slh_dsa_key.map(|key| proto::SlhDsaPublicKey {
                 key: key.to_string(),
             }),
+            ed448_key: keys.ed448_key.map(Into::into),
         }
     }
 }
@@ -437,6 +439,7 @@ impl From<RegisteredValidator<BLSPubKey>> for proto::Validator {
                 .as_ref()
                 .map(|addr| addr.unbracketed_string()),
             slh_dsa_key: registered.slh_dsa_key.map(Into::into),
+            ed448_key: registered.ed448_key.map(Ed448PubKey::from).map(Into::into),
         }
     }
 }
@@ -466,6 +469,15 @@ impl From<(HashMap<PubKey, f64>, &ValidatorAccounts)> for proto::ParticipationRe
 
 /// The key in the tagged form of [`SlhDsaPubKey`]. A post-quantum consensus key pairs it with the
 /// validator's Ed448 key, under a tag of its own.
+/// The key in its tagged form, for the node's own key and for the one a validator registered.
+impl From<Ed448PubKey> for proto::Ed448PublicKey {
+    fn from(key: Ed448PubKey) -> Self {
+        proto::Ed448PublicKey {
+            key: key.to_string(),
+        }
+    }
+}
+
 impl From<SlhDsaKeyBytes> for proto::SlhDsaPublicKey {
     fn from(key: SlhDsaKeyBytes) -> Self {
         proto::SlhDsaPublicKey {

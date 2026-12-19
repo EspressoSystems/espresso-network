@@ -52,10 +52,12 @@ descriptor set is exported as `espresso_api::FILE_DESCRIPTOR_SET`).
   key when it is a BLS key and are unset when it is not, which is every entry from the first SLH-DSA epoch on: epoch
   R+2, where R is the epoch of the first 0.8 epoch root, announced once the upgrade is decided. protoJSON omits an unset
   field, and a gRPC client reading through the unset message gets its default, an empty key string, not an error.
-  Clients must read `consensus_key` before then. `Validator.slh_dsa_key`, the SLH-DSA key a validator registered, is
-  TaggedBase64, as `consensus_key` is in the stake table of an epoch that signs with SLH-DSA, where v1 writes the same
-  32 bytes as `0x` hex. `NodeKeysResponse.consensus_key`, which `StatusService` serves, shares the name but is BLS-typed
-  and stays the node's own BLS key, whatever scheme the epoch signs with.
+  Clients must read `consensus_key` before then. `Validator.slh_dsa_key` and `Validator.ed448_key`, the SLH-DSA and
+  Ed448 keys a validator registered, are TaggedBase64, where v1 writes the same 32 and 57 bytes as `0x` hex. The stake
+  table of a post-quantum epoch names the validator by the pair: its `consensus_key` is TaggedBase64 under a tag of its
+  own, `SLH_DSA_SHA2_128F_ED448_VER_KEY`, whose bytes are the SLH-DSA key's, then the Ed448 key's.
+  `NodeKeysResponse.consensus_key`, which `StatusService` serves, shares the name but is BLS-typed and stays the node's
+  own BLS key, whatever scheme the epoch signs with; its `slh_dsa_key` and `ed448_key` are the node's post-quantum pair.
 - `ConfigService` serves v1's config module as typed messages. `hotshot` carries every consensus parameter, including
   the genesis membership and the DA committee overrides. The comment on `HotshotConfigResponse` in `config.proto` says
   what it drops from v1's orchestrator wrapper. `runtime` carries the identity, endpoints, storage settings and enabled

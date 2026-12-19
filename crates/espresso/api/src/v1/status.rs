@@ -6,7 +6,9 @@
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use espresso_types::PubKey;
-use hotshot_types::{addr::NetAddr, light_client::StateVerKey, slh_dsa::SlhDsaPubKey, x25519};
+use hotshot_types::{
+    addr::NetAddr, ed448::Ed448PubKey, light_client::StateVerKey, slh_dsa::SlhDsaPubKey, x25519,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +24,9 @@ pub struct NodePublicKeys {
     /// The node's SLH-DSA key: the SLH-DSA half of the key that names it in post-quantum epochs,
     /// beside its Ed448 key. `None` when the node has loaded no SLH-DSA secret.
     pub slh_dsa_key: Option<SlhDsaPubKey>,
+    /// The node's Ed448 key, the other half of its post-quantum key. `None` when the node has
+    /// loaded no Ed448 secret.
+    pub ed448_key: Option<Ed448PubKey>,
 }
 
 mod x25519_tagged {
