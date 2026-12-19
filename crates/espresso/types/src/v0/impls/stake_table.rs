@@ -6900,6 +6900,7 @@ mod rlp_tests {
             used_schnorr_keys: used_schnorr_keys1,
             used_x25519_keys: used_x25519_keys1,
             used_slh_dsa_keys: HashSet::new(),
+            used_ed448_keys: HashSet::new(),
         };
         let state2 = StakeTableState {
             validators: [
@@ -6913,6 +6914,7 @@ mod rlp_tests {
             used_schnorr_keys: used_schnorr_keys2,
             used_x25519_keys: used_x25519_keys2,
             used_slh_dsa_keys: HashSet::new(),
+            used_ed448_keys: HashSet::new(),
         };
         assert_eq!(state1, state2);
         assert_eq!(state1.commit(), state2.commit());
