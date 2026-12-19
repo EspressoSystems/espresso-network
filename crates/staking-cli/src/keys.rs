@@ -62,17 +62,12 @@ impl PqKeyArgs {
     ) -> Result<Option<(SlhDsaPrivKey, Ed448PrivKey)>> {
         let flags_given = self.slh_dsa_private_key.is_some() || self.ed448_private_key.is_some();
         match version {
-            StakeTableContractVersion::V4 => {
-                let slh_dsa =
-                    espresso_key_args.resolve_slh_dsa_key(self.slh_dsa_private_key.clone())?;
-                let ed448 = espresso_key_args.resolve_ed448_key(self.ed448_private_key.clone())?;
-                match (slh_dsa, ed448) {
-                    (Some(slh_dsa), Some(ed448)) => Ok(Some((slh_dsa, ed448))),
-                    _ => bail!(
-                        "StakeTable V4 requires --slh-dsa-private-key and --ed448-private-key, or \
-                         --espresso-mnemonic"
-                    ),
-                }
+            StakeTableContractVersion::V4 => match self.keys(espresso_key_args)? {
+                Some(keys) => Ok(Some(keys)),
+                None => bail!(
+                    "StakeTable V4 requires --slh-dsa-private-key and --ed448-private-key, or \
+                     --espresso-mnemonic"
+                ),
             },
             StakeTableContractVersion::V1
             | StakeTableContractVersion::V2
@@ -86,6 +81,17 @@ impl PqKeyArgs {
                 Ok(None)
             },
         }
+    }
+
+    /// Both post-quantum keys, from the mnemonic when one is given, otherwise from the flags;
+    /// `None` unless both are at hand. Unlike [`Self::resolve`], it needs no contract version.
+    pub fn keys(
+        &self,
+        espresso_key_args: &EspressoKeyArgs,
+    ) -> Result<Option<(SlhDsaPrivKey, Ed448PrivKey)>> {
+        let slh_dsa = espresso_key_args.resolve_slh_dsa_key(self.slh_dsa_private_key.clone())?;
+        let ed448 = espresso_key_args.resolve_ed448_key(self.ed448_private_key.clone())?;
+        Ok(slh_dsa.zip(ed448))
     }
 }
 

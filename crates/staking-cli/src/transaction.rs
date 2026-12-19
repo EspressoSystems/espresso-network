@@ -693,7 +693,7 @@ impl Transaction {
 }
 
 /// The SLH-DSA key as the `bytes32` StakeTableV4 takes.
-fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
+pub(crate) fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
     Ok(FixedBytes(slh_dsa.key_bytes()?.into()))
 }
 
@@ -701,7 +701,7 @@ fn slh_dsa_sig_bytes(slh_dsa: &SlhDsaProof) -> Bytes {
     Bytes::copy_from_slice(slh_dsa.slh_dsa_signature.as_bytes())
 }
 
-fn ed448_vk_bytes(ed448: &Ed448Proof) -> Bytes {
+pub(crate) fn ed448_vk_bytes(ed448: &Ed448Proof) -> Bytes {
     Bytes::copy_from_slice(ed448.ed448_vk.as_bytes())
 }
 
