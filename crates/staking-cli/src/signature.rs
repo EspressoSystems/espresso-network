@@ -9,7 +9,7 @@ use alloy::{
 };
 use anyhow::{Context as _, bail};
 use clap::Args;
-use hotshot_contract_adapter::stake_table::{self, SlhDsaKeyBytes};
+use hotshot_contract_adapter::stake_table::{self, Ed448KeyBytes, SlhDsaKeyBytes};
 use hotshot_types::{
     ed448::{Ed448PrivKey, Ed448PubKey, Ed448Signature},
     light_client::{StateKeyPair, StateSignature, StateVerKey},
@@ -36,6 +36,10 @@ pub struct NodeSignatures {
     pub schnorr_vk: StateVerKey,
     /// Schnorr signature over the address
     pub schnorr_signature: StateSignature,
+    /// The SLH-DSA and Ed448 proofs over the address, for a `StakeTableV4` call. Absent when the
+    /// payload was made without the post-quantum keys, and in payloads from older CLIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqProofs>,
 }
 
 // Signing needs `openssl`, which verification no longer does: without this, a build that dropped
@@ -103,6 +107,21 @@ impl Ed448Proof {
             ed448_signature: stake_table::sign_address_ed448(key, address)?,
         })
     }
+
+    /// Check that the signature signs `address` with the key, as nodes check it.
+    pub fn verify(&self, address: Address) -> anyhow::Result<()> {
+        stake_table::authenticate_ed448_sig(
+            &self.key_bytes()?,
+            address,
+            self.ed448_signature.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// The key in the form `StakeTableV4` stores it.
+    pub fn key_bytes(&self) -> anyhow::Result<Ed448KeyBytes> {
+        Ok(Ed448KeyBytes::try_from(self.ed448_vk.as_bytes())?)
+    }
 }
 
 /// Both post-quantum proofs of one `StakeTableV4` call, over one address. `StakeTableV4` sets the
@@ -124,6 +143,12 @@ impl PqProofs {
             slh_dsa: SlhDsaProof::create(address, slh_dsa)?,
             ed448: Ed448Proof::create(address, ed448)?,
         })
+    }
+
+    /// Check that both proofs sign `address`: SLH-DSA first, in the order of `StakeTableV4`.
+    pub fn verify(&self, address: Address) -> anyhow::Result<()> {
+        self.slh_dsa.verify(address)?;
+        self.ed448.verify(address)
     }
 }
 
@@ -248,13 +273,28 @@ impl NodeSignatures {
             bls_signature,
             schnorr_vk: schnorr_key_pair.ver_key(),
             schnorr_signature,
+            pq: None,
         }
     }
 
-    /// Verify that the BLS and Schnorr signatures are valid for the given address
+    /// Add the SLH-DSA and Ed448 proofs over the payload's own address, which a `StakeTableV4` call
+    /// sends with it.
+    pub fn sign_pq(self, slh_dsa: &SlhDsaPrivKey, ed448: &Ed448PrivKey) -> anyhow::Result<Self> {
+        let pq = PqProofs::create(self.address, slh_dsa, ed448)?;
+        Ok(Self {
+            pq: Some(pq),
+            ..self
+        })
+    }
+
+    /// Verify that the BLS and Schnorr signatures, and the post-quantum proofs if the payload has
+    /// them, are valid for the given address
     pub fn verify_signatures(&self, address: Address) -> anyhow::Result<()> {
         stake_table::authenticate_bls_sig(&self.bls_vk, address, &self.bls_signature)?;
         stake_table::authenticate_schnorr_sig(&self.schnorr_vk, address, &self.schnorr_signature)?;
+        if let Some(pq) = &self.pq {
+            pq.verify(address)?;
+        }
         Ok(())
     }
 

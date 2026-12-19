@@ -19,7 +19,7 @@ use hotshot_contract_adapter::{
         G2PointSol,
         RewardClaim::RewardClaimEvents,
         StakeTableV3::StakeTableV3Events,
-        StakeTableV4::StakeTableV4Events,
+        StakeTableV4::{self, StakeTableV4Events},
     },
     stake_table::SlhDsaKeyBytes,
 };
@@ -41,6 +41,7 @@ use crate::{
         StakeTableContractVersion, display_stake_table, fetch_stake_table_version,
         fetch_token_address, stake_table_info,
     },
+    keys::{EspressoKeyArgs, PqKeyArgs},
     metadata::{MetadataUri, fetch_metadata, validate_metadata_uri},
     output::{
         CalldataInfo, OutputFormat, format_esp, output_calldata, output_error, output_success,
@@ -48,7 +49,7 @@ use crate::{
     },
     p2p_addr::check_if_reachable,
     signature::{NodeSignatureDestination, NodeSignatureInput, NodeSignatures, PqProofs},
-    transaction::Transaction,
+    transaction::{Transaction, ed448_vk_bytes, slh_dsa_vk_word},
 };
 
 #[derive(Parser)]
@@ -346,6 +347,74 @@ fn check_export_payload(
     payload.verify_signatures(payload.address)
 }
 
+/// The post-quantum proofs a call to the stake table of `version` sends. On V4 those of a
+/// `--node-signatures` payload, or else proofs signed now with the keys given. Before V4 none,
+/// with a warning when the payload carries some; the key flags are refused there before this
+/// runs (`PqKeyArgs::resolve`).
+fn pq_proofs(
+    version: StakeTableContractVersion,
+    payload: &NodeSignatures,
+    pq_keys: &PqKeyArgs,
+    espresso_key_args: &EspressoKeyArgs,
+) -> Result<Option<PqProofs>> {
+    if !matches!(version, StakeTableContractVersion::V4) {
+        if payload.pq.is_some() {
+            output_warn(format!(
+                "The stake table is {version:?}, so the post-quantum proofs of the node \
+                 signatures are not sent."
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(pq) = &payload.pq {
+        if pq_keys.slh_dsa_private_key.is_some() || pq_keys.ed448_private_key.is_some() {
+            anyhow::bail!(
+                "the --node-signatures payload carries post-quantum proofs, and \
+                 --slh-dsa-private-key and --ed448-private-key (or SLH_DSA_PRIVATE_KEY and \
+                 ED448_PRIVATE_KEY) give keys too: pass only one of the two"
+            );
+        }
+        return Ok(Some(pq.clone()));
+    }
+    let Some((slh_dsa, ed448)) = pq_keys.keys(espresso_key_args)? else {
+        anyhow::bail!(
+            "StakeTable V4 needs the post-quantum proofs: a --node-signatures payload that \
+             carries them (export-node-signatures with both post-quantum keys), or \
+             --slh-dsa-private-key and --ed448-private-key, or --espresso-mnemonic"
+        );
+    };
+    Ok(Some(PqProofs::create(payload.address, &slh_dsa, &ed448)?))
+}
+
+/// StakeTable V4 takes each post-quantum key once. Checked before the call is sent or exported,
+/// because with `--export-calldata --skip-simulation` nothing else catches a used key.
+async fn ensure_pq_keys_unused(
+    provider: &impl Provider,
+    stake_table: Address,
+    pq: &PqProofs,
+) -> Result<()> {
+    let contract = StakeTableV4::new(stake_table, provider);
+    if contract
+        .slhDsaKeys(slh_dsa_vk_word(&pq.slh_dsa)?)
+        .call()
+        .await?
+    {
+        anyhow::bail!(
+            "the SLH-DSA key {} is already used (SlhDsaKeyAlreadyUsed): StakeTable V4 takes each \
+             post-quantum key once",
+            pq.slh_dsa.slh_dsa_vk
+        );
+    }
+    if contract.ed448Keys(ed448_vk_bytes(&pq.ed448)).call().await? {
+        anyhow::bail!(
+            "the Ed448 key {} is already used (Ed448KeyAlreadyUsed): StakeTable V4 takes each \
+             post-quantum key once",
+            pq.ed448.ed448_vk
+        );
+    }
+    Ok(())
+}
+
 fn resolve_node_signatures(
     signature_args: &crate::signature::NodeSignatureArgs,
     export_calldata: bool,
@@ -487,13 +556,19 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             consensus_private_key,
             state_private_key,
             espresso_key_args,
+            pq_keys,
             output_args,
         } => {
             let destination = NodeSignatureDestination::try_from(output_args)?;
 
             let (bls_key_pair, state_key_pair) =
                 espresso_key_args.resolve_key_pairs(consensus_private_key, state_private_key)?;
-            let payload = NodeSignatures::create(address, &bls_key_pair, &state_key_pair);
+            let mut payload = NodeSignatures::create(address, &bls_key_pair, &state_key_pair);
+            // No contract version here: the proofs go in whenever both keys are at hand, and
+            // older stake tables ignore them.
+            if let Some((slh_dsa, ed448)) = pq_keys.keys(&espresso_key_args)? {
+                payload = payload.sign_pq(&slh_dsa, &ed448)?;
+            }
 
             payload.handle_output(destination)?;
             return Ok(());
@@ -833,7 +908,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             pq_keys,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
-            let pq_keys = pq_keys.resolve(version, &signature_args.espresso_key_args)?;
+            // Older stake tables refuse the post-quantum key flags before any other check.
+            if !matches!(version, StakeTableContractVersion::V4) {
+                pq_keys.resolve(version, &signature_args.espresso_key_args)?;
+            }
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
@@ -868,8 +946,15 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
-            if pq_keys.is_some() {
+            let pq = pq_proofs(
+                version,
+                &payload,
+                pq_keys,
+                &signature_args.espresso_key_args,
+            )?;
+            if let Some(pq) = &pq {
                 check_export_payload(&payload, config.export_calldata, config.sender_address)?;
+                ensure_pq_keys_unused(&readonly_provider, stake_table_addr, pq).await?;
             }
             let metadata_uri: MetadataUri = metadata_uri_args.clone().try_into()?;
 
@@ -888,12 +973,12 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 check_if_reachable(addr).await;
             }
 
-            match &pq_keys {
-                Some((slh_dsa, ed448)) => Transaction::RegisterValidatorV4 {
+            match pq {
+                Some(pq) => Transaction::RegisterValidatorV4 {
                     stake_table: stake_table_addr,
                     commission: *commission,
                     metadata_uri,
-                    pq: PqProofs::create(payload.address, slh_dsa, ed448)?,
+                    pq,
                     schnorr_vk: payload.schnorr_vk,
                     schnorr_signature: payload.schnorr_signature,
                     x25519_key: x25519_key.context("checked above")?,
@@ -915,7 +1000,10 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             pq_keys,
         } => {
             let version = fetch_stake_table_version(&readonly_provider, stake_table_addr).await?;
-            let pq_keys = pq_keys.resolve(version, &signature_args.espresso_key_args)?;
+            // Older stake tables refuse the post-quantum key flags before any other check.
+            if !matches!(version, StakeTableContractVersion::V4) {
+                pq_keys.resolve(version, &signature_args.espresso_key_args)?;
+            }
             if config.export_calldata && matches!(version, StakeTableContractVersion::V1) {
                 anyhow::bail!(
                     "Calldata export is not supported for V1 stake table contracts. V1 is \
@@ -933,14 +1021,20 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 wallet.as_ref(),
                 config.sender_address,
             )?;
-            match &pq_keys {
-                Some((slh_dsa, ed448)) => {
+            match pq_proofs(
+                version,
+                &payload,
+                pq_keys,
+                &signature_args.espresso_key_args,
+            )? {
+                Some(pq) => {
                     check_export_payload(&payload, config.export_calldata, config.sender_address)?;
                     ensure_registered_bls_key(&readonly_provider, stake_table_addr, &payload)
                         .await?;
+                    ensure_pq_keys_unused(&readonly_provider, stake_table_addr, &pq).await?;
                     Transaction::UpdateConsensusKeysV4 {
                         stake_table: stake_table_addr,
-                        pq: PqProofs::create(payload.address, slh_dsa, ed448)?,
+                        pq,
                         schnorr_vk: payload.schnorr_vk,
                         schnorr_signature: payload.schnorr_signature,
                     }
@@ -975,9 +1069,11 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                     wallet.as_ref().ok_or_else(require_wallet)?,
                 )
             };
+            let pq = PqProofs::create(validator, &slh_dsa, &ed448)?;
+            ensure_pq_keys_unused(&readonly_provider, stake_table_addr, &pq).await?;
             Transaction::UpdateSlhDsaKey {
                 stake_table: stake_table_addr,
-                pq: PqProofs::create(validator, &slh_dsa, &ed448)?,
+                pq,
             }
         },
         Commands::DeregisterValidator {} => Transaction::DeregisterValidator {
