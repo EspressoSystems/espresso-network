@@ -30,8 +30,9 @@ fn v1_keys_without_an_slh_dsa_key_write_null() {
             "ed448_key": null,
         })
     );
-    // A node that predates the key answers without the field, and a client must still read it.
+    // A node that predates the keys answers without the fields, and a client must still read it.
     json.as_object_mut().unwrap().remove("slh_dsa_key");
+    json.as_object_mut().unwrap().remove("ed448_key");
     assert_eq!(
         serde_json::from_value::<NodePublicKeys>(json).unwrap(),
         keys
