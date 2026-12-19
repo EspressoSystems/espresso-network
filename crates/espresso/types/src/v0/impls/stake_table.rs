@@ -6938,3 +6938,107 @@ mod rlp_tests {
         );
     }
 }
+
+/// The post-quantum keys a StakeTableV4 registration puts on the record: both or neither.
+#[cfg(test)]
+mod hybrid_key_tests {
+    use hotshot_types::{ed448, slh_dsa};
+
+    use super::*;
+
+    fn keys(slh_dsa: u8, ed448: u8) -> HybridKeyBytes {
+        HybridKeyBytes {
+            slh_dsa: SlhDsaKeyBytes::from([slh_dsa; 32]),
+            ed448: Ed448KeyBytes::from([ed448; 57]),
+        }
+    }
+
+    /// A state in which the SLH-DSA key `slh_dsa` and the Ed448 key `ed448` are used.
+    fn state_with_used_keys(slh_dsa: u8, ed448: u8) -> StakeTableState {
+        StakeTableState::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            HashSet::from([SlhDsaKeyBytes::from([slh_dsa; 32])]),
+        )
+        .with_used_ed448_keys(HashSet::from([Ed448KeyBytes::from([ed448; 57])]))
+    }
+
+    /// No public path reaches this at registration, because SLH-DSA is checked first. Reading it
+    /// as an invalid proof would register the validator without its keys on this node only, and
+    /// the nodes would disagree on the stake table.
+    #[test]
+    fn test_registration_with_unchecked_ed448_proof_is_fatal() {
+        let result = StakeTableState::default().unused_hybrid_keys(
+            &Address::random(),
+            Err(StakeTableSolError::Ed448Internal(ed448::Error::Unsupported)),
+        );
+        assert!(
+            matches!(result, Err(StakeTableError::Ed448ProofNotChecked(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_registration_with_unchecked_slh_dsa_proof_is_fatal() {
+        let result = StakeTableState::default().unused_hybrid_keys(
+            &Address::random(),
+            Err(StakeTableSolError::SlhDsaInternal(
+                slh_dsa::Error::PublicKeyMismatch,
+            )),
+        );
+        assert!(
+            matches!(result, Err(StakeTableError::SlhDsaProofNotChecked(_))),
+            "{result:?}"
+        );
+    }
+
+    /// What the bytes of the event decide, the same on every node: the validator is registered
+    /// without either key.
+    #[test]
+    fn test_registration_with_invalid_proof_has_no_keys() {
+        let state = StakeTableState::default();
+        let account = Address::random();
+        for proof in [
+            StakeTableSolError::InvalidEd448Signature(ed448::Error::InvalidSignature),
+            StakeTableSolError::InvalidSlhDsaSignature(slh_dsa::Error::InvalidSignature),
+        ] {
+            let case = proof.to_string();
+            let result = state.unused_hybrid_keys(&account, Err(proof));
+            assert!(matches!(result, Ok(None)), "{case}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_registration_with_unused_keys_has_both() {
+        let account = Address::random();
+        let result = StakeTableState::default().unused_hybrid_keys(&account, Ok(keys(1, 1)));
+        assert!(
+            matches!(result, Ok(Some(k)) if k == keys(1, 1)),
+            "{result:?}"
+        );
+
+        let result = state_with_used_keys(2, 2).unused_hybrid_keys(&account, Ok(keys(1, 1)));
+        assert!(
+            matches!(result, Ok(Some(k)) if k == keys(1, 1)),
+            "{result:?}"
+        );
+    }
+
+    /// Either used key drops both: consensus names the validator by the pair.
+    #[test]
+    fn test_registration_with_a_used_key_has_neither() {
+        let state = state_with_used_keys(1, 2);
+        let account = Address::random();
+        for (case, proof) in [
+            ("used SLH-DSA key", keys(1, 3)),
+            ("used Ed448 key", keys(3, 2)),
+            ("both keys used", keys(1, 2)),
+        ] {
+            let result = state.unused_hybrid_keys(&account, Ok(proof));
+            assert!(matches!(result, Ok(None)), "{case}: {result:?}");
+        }
+    }
+}
