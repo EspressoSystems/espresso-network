@@ -6377,6 +6377,44 @@ mod slh_dsa_proof_tests {
     }
 }
 
+#[cfg(test)]
+mod ed448_proof_tests {
+    use hotshot_types::ed448;
+
+    use super::*;
+
+    /// Skipping the event would leave this node alone without the keys, and the nodes would
+    /// disagree on the stake table.
+    #[test]
+    fn test_key_update_with_unchecked_ed448_proof_is_fatal() {
+        let result = failed_key_update(
+            Address::random(),
+            StakeTableSolError::Ed448Internal(ed448::Error::Unsupported),
+        );
+        assert!(
+            matches!(result, Err(StakeTableError::Ed448ProofNotChecked(_))),
+            "{result:?}"
+        );
+    }
+
+    /// An invalid proof is what the bytes of the event decide, the same on every node, so every
+    /// node skips the event.
+    #[test]
+    fn test_key_update_with_invalid_ed448_proof_is_skipped() {
+        let result = failed_key_update(
+            Address::random(),
+            StakeTableSolError::InvalidEd448Signature(ed448::Error::InvalidSignature),
+        );
+        assert!(
+            matches!(
+                result,
+                Ok(ExpectedStakeTableError::InvalidKeyUpdateProof(_))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
 /// StakeTableV4 logs through the fetch path: decoded, validated, sorted and replayed.
 #[cfg(test)]
 mod fetch_v4_tests {
