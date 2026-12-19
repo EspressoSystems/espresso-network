@@ -122,6 +122,29 @@ fn small_order_ed448_key_is_invalid() {
     }
 }
 
+/// The contract takes any canonical encoding, also one that is no point: no `x` goes with
+/// `y` = 2. Such a key is an invalid proof, never a panic in the conversion to an Ed448 key, so
+/// the `expect` in that conversion must stay unreachable.
+#[test]
+fn ed448_key_that_encodes_no_point_is_an_invalid_proof() {
+    let mut no_point = [0u8; Ed448PubKey::LEN];
+    no_point[0] = 2;
+    let signer = Ed448PrivKey::generate().unwrap();
+    let address = Address::random();
+    let proof = sign_address_ed448(&signer, address).unwrap();
+
+    assert_invalid_ed448_signature(
+        "key that encodes no point",
+        authenticate_ed448_sig(&Ed448KeyBytes::from(no_point), address, proof.as_bytes()),
+    );
+
+    let mut fields = Validator::generate().sign(address);
+    fields.ed448_vk = Bytes::copy_from_slice(&no_point);
+    for (event, result) in fields.authenticate_each() {
+        assert_invalid_ed448(event, result);
+    }
+}
+
 /// An event's `ed448VK` is `bytes`: the conversion keeps the 57 bytes as L1 gives them.
 #[test]
 fn ed448_key_bytes_from_a_57_byte_slice_keeps_the_bytes() {
