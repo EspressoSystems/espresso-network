@@ -6,8 +6,8 @@
 use alloy::primitives::U256;
 use espresso_types::{PubKey, SeqTypes};
 use hotshot_types::{
-    PeerConfig, signature_key::BLSPubKey, slh_dsa::SlhDsaPubKey,
-    traits::signature_key::SignatureKey,
+    PeerConfig, ed448::Ed448PubKey, hybrid::HybridPubKey, signature_key::BLSPubKey,
+    slh_dsa::SlhDsaPubKey, traits::signature_key::SignatureKey,
 };
 
 /// A peer that stakes 7 under `key` and has published no network address.
@@ -24,6 +24,11 @@ pub fn bls_key(index: u64) -> PubKey {
         .into()
 }
 
+/// A post-quantum consensus key: an SLH-DSA key and an Ed448 key, both of bytes `byte`.
 pub fn slh_dsa_key(byte: u8) -> PubKey {
-    SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap().into()
+    HybridPubKey::new(
+        SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap(),
+        Ed448PubKey::try_from(&[byte; Ed448PubKey::LEN][..]).unwrap(),
+    )
+    .into()
 }

@@ -54,8 +54,10 @@ mod tests {
         traits::{MembershipPersistence, PersistenceOptions},
         v0_3::{ChainConfig, Fetcher, RegisteredValidator},
     };
-    use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+    use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
     use hotshot_types::{
+        ed448::Ed448PubKey,
+        hybrid::HybridPubKey,
         signature_key::BLSPubKey,
         slh_dsa::SlhDsaPubKey,
         traits::signature_key::{SchemeId, SignatureKey},
@@ -144,12 +146,13 @@ mod tests {
     }
 
     /// Validators as they are at the switch, each with the BLS key it signed with and the SLH-DSA
-    /// key it registered.
+    /// and Ed448 keys it registered.
     fn validators_with_a_key_of_each_scheme() -> AuthenticatedValidatorMap {
         (0..3)
             .map(|index| {
                 let mut validator = RegisteredValidator::mock();
                 validator.slh_dsa_key = Some(SlhDsaKeyBytes::from([index; 32]));
+                validator.ed448_key = Some(Ed448KeyBytes::from([index; Ed448PubKey::LEN]));
                 (validator.account, validator.try_into().unwrap())
             })
             .collect()
@@ -172,7 +175,12 @@ mod tests {
             .into()
     }
 
+    /// A post-quantum consensus key: an SLH-DSA key and an Ed448 key, both of bytes `byte`.
     fn slh_dsa_key(byte: u8) -> PubKey {
-        SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap().into()
+        HybridPubKey::new(
+            SlhDsaPubKey::try_from(&[byte; 32][..]).unwrap(),
+            Ed448PubKey::try_from(&[byte; Ed448PubKey::LEN][..]).unwrap(),
+        )
+        .into()
     }
 }

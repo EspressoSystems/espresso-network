@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use alloy::primitives::Address;
 use espresso_api::{proto, v1::node::StakeTableWithEpochNumber};
 use espresso_types::{PubKey, ValidatorAccounts};
-use hotshot_types::{data::EpochNumber, slh_dsa::SlhDsaPubKey};
+use hotshot_types::{data::EpochNumber, hybrid::HybridPubKey};
 use serde_json::json;
 
 use self::common::{bls_key, peer, slh_dsa_key};
@@ -146,7 +146,7 @@ fn stake_table_entry_names_an_slh_dsa_key_as_the_consensus_key() {
     let consensus_key = entry.consensus_key.unwrap().key;
     assert_eq!(consensus_key, key.to_string());
     assert!(
-        consensus_key.starts_with(&format!("{}~", SlhDsaPubKey::TAG)),
+        consensus_key.starts_with(&format!("{}~", HybridPubKey::TAG)),
         "{consensus_key}"
     );
 }
