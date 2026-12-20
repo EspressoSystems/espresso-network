@@ -46,11 +46,14 @@ pub struct EspressoKeyArgs {
     ///
     /// Conflicts with `--espresso-mnemonic` and with the keys it holds. A file without an x25519
     /// key cannot register or update one: the node then runs with a random key.
+    // clap lets a required arg be missing when it conflicts with a present one, so the index's
+    // `requires = "espresso_mnemonic"` alone would let a key file ignore the index.
     #[clap(
         long,
         value_name = "PATH",
         env = "ESPRESSO_NODE_KEY_FILE",
-        group = "espresso_key_source"
+        group = "espresso_key_source",
+        conflicts_with = "espresso_key_index"
     )]
     pub espresso_key_file: Option<PathBuf>,
 }
