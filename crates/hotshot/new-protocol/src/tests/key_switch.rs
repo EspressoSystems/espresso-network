@@ -16,8 +16,10 @@ use std::{
 use hotshot_example_types::{node_types::TestTypesDualKey, storage_types::TestStorage};
 use hotshot_types::{
     addr::NetAddr,
-    consensus_signature::{ConsensusQc, ConsensusSignature},
+    consensus_pub_key::ConsensusPubKey,
+    consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     data::{EpochNumber, QuorumProposalWrapper, ViewChangeEvidence2, ViewNumber},
+    event::HotShotAction,
     message::Proposal as SignedProposal,
     new_protocol::Proposal as WireProposal,
     simple_certificate::{SimpleCertificate, Threshold, TimeoutCertificate3, TimeoutEvidence},
@@ -29,6 +31,7 @@ use crate::{
     message::{CatchupEvidence, ConsensusMessage, MessageType, ReVoteMessage, TimeoutVoteMessage3},
     tests::common::{
         runner::{DropInbound, NetworkRunner, NodeAction, NodeChange},
+        runner_types::RunnerTypes,
         views,
     },
 };
@@ -112,6 +115,50 @@ async fn timeouts_form_certificates_on_each_side_of_the_switch() {
     let stored = stored_forms(runner.node_storages()).await;
     stored.assert_of_their_epochs();
     stored.assert_seen_in_both_schemes(TIMEOUT_CERTIFICATE);
+}
+
+/// A node whose Ed448 secret is not the one registered for it votes before
+/// the switch, but from the switch on it signs under a key no stake table
+/// holds: it votes for nothing and signs no certificate, the views it leads
+/// time out, and the other four nodes still decide.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_with_another_ed448_secret_neither_votes_nor_leads_after_the_switch() {
+    /// Leads views 4, 9, 14, ...: views 24, 29 and 34 time out, and the 35th
+    /// decision is at view 38.
+    const ODD_NODE: usize = 4;
+    /// No view fails before the switch, so this view is block 21, the first
+    /// of epoch 3. A re-vote of the last BLS block may share it.
+    const FIRST_SLH_DSA_VIEW: u64 = 21;
+    let private_key = with_outsiders_ed448_secret(ODD_NODE);
+    let keys = slh_dsa_keys(ODD_NODE, &private_key);
+    assert_ne!(
+        keys[0], keys[1],
+        "the node's own key must not be its registered one"
+    );
+    let wire = Arc::new(Mutex::new(NodeSignatures::new(ODD_NODE, keys)));
+    let mut runner = DualKeyRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .key_switch_epoch(*SWITCH_EPOCH)
+        .target_decisions(TARGET_DECISIONS)
+        .max_runtime(MAX_RUNTIME)
+        .expected_failed_views(views([24, 29, 34]))
+        .private_key_overrides([(ODD_NODE, private_key)].into())
+        .drop_inbound(signature_tap(Arc::clone(&wire)))
+        .build();
+    runner.run().await.unwrap();
+
+    let mut stored = NodeSignatures::new(ODD_NODE, keys);
+    stored.note_storages(runner.node_storages()).await;
+    stored.assert_signed_before_the_switch_only();
+    assert_acted_up_to(
+        &runner.node_storages()[ODD_NODE],
+        ViewNumber::new(FIRST_SLH_DSA_VIEW),
+    )
+    .await;
+    let wire = wire.lock().unwrap();
+    wire.assert_signed_before_the_switch_only();
+    wire.assert_no_slh_dsa_vote_under_its_keys();
 }
 
 /// A node restarted with its storage after the first SLH-DSA blocks decided
@@ -675,5 +722,305 @@ impl Forms {
                 self.seen
             );
         }
+    }
+}
+
+/// Node `node`'s BLS and SLH-DSA secrets with the Ed448 secret of a validator
+/// outside the network.
+fn with_outsiders_ed448_secret(node: usize) -> ConsensusPrivKey {
+    let outsider = TestTypesDualKey::node_keys(NUM_NODES).private_key;
+    TestTypesDualKey::node_keys(node)
+        .private_key
+        .with_ed448(outsider.ed448().cloned())
+}
+
+/// The SLH-DSA key registered for `node`, and the one `private_key` gives.
+fn slh_dsa_keys(node: usize, private_key: &ConsensusPrivKey) -> [ConsensusPubKey; 2] {
+    let registered = TestTypesDualKey::node_keys(node).private_key;
+    [&registered, private_key].map(|key| {
+        ConsensusPubKey::from_private_for(key, SchemeId::SlhDsa)
+            .expect("a dual-key validator holds an SLH-DSA and an Ed448 secret")
+    })
+}
+
+/// The node of `storage` voted, and recorded no vote, timeout vote or
+/// proposal after `last_view`.
+///
+/// This reads the node's own record: peers drop a message under a key they
+/// do not know before a wire tap sees it.
+async fn assert_acted_up_to(storage: &TestStorage<TestTypesDualKey>, last_view: ViewNumber) {
+    let actions = storage.action_log().await;
+    let late: Vec<_> = actions
+        .iter()
+        .filter(|(view, _)| *view > last_view)
+        .collect();
+    assert!(late.is_empty(), "actions after view {last_view}: {late:?}");
+    assert!(
+        actions
+            .iter()
+            .any(|(_, action)| *action == HotShotAction::Vote),
+        "the node never voted"
+    );
+}
+
+/// A drop predicate that drops nothing, and notes in `signatures` the key of
+/// every vote a node receives, and the signers of every certificate, alone,
+/// in a proposal or in a vote.
+fn signature_tap(signatures: Arc<Mutex<NodeSignatures>>) -> DropInbound<TestTypesDualKey> {
+    Arc::new(move |_node, message| {
+        let MessageType::Consensus(message) = &message.message_type else {
+            return false;
+        };
+        let mut signatures = signatures.lock().unwrap();
+        match message {
+            ConsensusMessage::Vote1(vote) => signatures.note_vote(VOTE1, &vote.vote),
+            ConsensusMessage::Vote2(vote) => signatures.note_vote(VOTE2, vote),
+            ConsensusMessage::TimeoutVote(vote) => {
+                signatures.note_vote(TIMEOUT_VOTE, &vote.vote);
+                if let Some(evidence) = &vote.evidence {
+                    signatures.note_catchup_evidence(evidence);
+                }
+            },
+            ConsensusMessage::TimeoutVote3(vote) => signatures.note_timeout_vote3(vote),
+            ConsensusMessage::Proposal(proposal) => {
+                signatures.note_wire_proposal(&proposal.proposal.data)
+            },
+            ConsensusMessage::TimeoutCertificate(certificate) => {
+                signatures.note_certificate(TIMEOUT_CERTIFICATE, certificate)
+            },
+            ConsensusMessage::TimeoutCertificate3(certificate) => {
+                signatures.note_timeout3(certificate)
+            },
+            ConsensusMessage::Certificate1(certificate, _) => {
+                signatures.note_certificate(CERT1, certificate)
+            },
+            ConsensusMessage::Certificate2(certificate, _) => {
+                signatures.note_certificate(CERT2, certificate)
+            },
+            ConsensusMessage::HighQc(certificate) => {
+                signatures.note_certificate(HIGH_QC, certificate)
+            },
+            ConsensusMessage::EpochChange(change) => {
+                signatures.note_certificate(EPOCH_CHANGE_CERT1, &change.cert1);
+                signatures.note_certificate(EPOCH_CHANGE_CERT2, &change.cert2);
+                signatures.note_wire_proposal(&change.proposal);
+            },
+            ConsensusMessage::ReVote(message) => {
+                signatures.note_certificate(REVOTE_CERT1, &message.revote.cert1);
+                if let Some(certificate) = &message.revote.timeout {
+                    signatures.note_timeout3(certificate);
+                }
+            },
+            _ => {},
+        }
+        false
+    })
+}
+
+/// One node's part in the certificates and votes seen, by the scheme of their
+/// epochs.
+struct NodeSignatures {
+    /// The node's entry in every stake table, which is its index: the runner's
+    /// membership lists the validators in node order before and after the
+    /// switch (`switching_membership`). Leaders rotate over that order, `view
+    /// % NUM_NODES`, so the views the tests expect to fail show it.
+    entry: usize,
+    /// The keys the node may be named by in an SLH-DSA epoch: the one
+    /// registered for it, and the one its private key gives.
+    keys: [ConsensusPubKey; 2],
+    /// Certificates seen, by the scheme of their epoch and whether the node
+    /// signed them.
+    certificates: HashMap<(SchemeId, bool), usize>,
+    slh_dsa_votes: usize,
+    slh_dsa_certificates_it_signed: Vec<String>,
+    slh_dsa_votes_under_its_keys: Vec<String>,
+}
+
+impl NodeSignatures {
+    fn new(node: usize, keys: [ConsensusPubKey; 2]) -> Self {
+        Self {
+            entry: node,
+            keys,
+            certificates: HashMap::new(),
+            slh_dsa_votes: 0,
+            slh_dsa_certificates_it_signed: Vec::new(),
+            slh_dsa_votes_under_its_keys: Vec::new(),
+        }
+    }
+
+    /// The node signed some certificate of a BLS epoch, and none of an
+    /// SLH-DSA epoch, of which some were seen.
+    fn assert_signed_before_the_switch_only(&self) {
+        assert!(
+            self.slh_dsa_certificates_it_signed.is_empty(),
+            "the node signed certificates of SLH-DSA epochs: {:#?}",
+            self.slh_dsa_certificates_it_signed
+        );
+        assert!(
+            self.certificates.contains_key(&(SchemeId::Bls, true)),
+            "the node signed no certificate of a BLS epoch; seen: {:?}",
+            self.certificates
+        );
+        assert!(
+            self.certificates.contains_key(&(SchemeId::SlhDsa, false)),
+            "no certificate of an SLH-DSA epoch was seen; seen: {:?}",
+            self.certificates
+        );
+    }
+
+    /// No vote of an SLH-DSA epoch is under one of the node's keys, and some
+    /// such votes were seen.
+    fn assert_no_slh_dsa_vote_under_its_keys(&self) {
+        assert!(
+            self.slh_dsa_votes_under_its_keys.is_empty(),
+            "votes of SLH-DSA epochs under the node's keys: {:#?}",
+            self.slh_dsa_votes_under_its_keys
+        );
+        assert!(
+            self.slh_dsa_votes > 0,
+            "no vote of an SLH-DSA epoch was seen"
+        );
+    }
+
+    /// Of each stored proposal its `justify_qc`, `next_epoch_justify_qc` and
+    /// timeout certificate, and each stored Cert2.
+    async fn note_storages(&mut self, storages: &[TestStorage<TestTypesDualKey>]) {
+        for storage in storages {
+            for stored in storage.proposals_cloned().await.values() {
+                let proposal = &stored.data.proposal;
+                self.note_certificate(JUSTIFY_QC, &proposal.justify_qc);
+                if let Some(certificate) = &proposal.next_epoch_justify_qc {
+                    self.note_certificate(NEXT_EPOCH_JUSTIFY_QC, certificate);
+                }
+                match &proposal.view_change_evidence {
+                    Some(ViewChangeEvidence2::Timeout(certificate)) => {
+                        self.note_certificate(TIMEOUT_CERTIFICATE, certificate)
+                    },
+                    Some(ViewChangeEvidence2::Timeout3(certificate)) => {
+                        self.note_timeout3(certificate)
+                    },
+                    Some(ViewChangeEvidence2::ViewSync(_)) | None => {},
+                }
+            }
+            for cert2 in storage.cert2s().await {
+                self.note_certificate(CERT2, &cert2);
+            }
+        }
+    }
+
+    fn note_wire_proposal(&mut self, proposal: &WireProposal<TestTypesDualKey>) {
+        self.note_certificate(JUSTIFY_QC, &proposal.justify_qc);
+        if let Some(certificate) = &proposal.next_epoch_justify_qc {
+            self.note_certificate(NEXT_EPOCH_JUSTIFY_QC, certificate);
+        }
+        match &proposal.view_change_evidence {
+            Some(TimeoutEvidence::V2(certificate)) => {
+                self.note_certificate(TIMEOUT_CERTIFICATE, certificate)
+            },
+            Some(TimeoutEvidence::V3(certificate)) => self.note_timeout3(certificate),
+            None => {},
+        }
+    }
+
+    fn note_vote<D>(&mut self, kind: &'static str, vote: &SimpleVote<TestTypesDualKey, D>)
+    where
+        D: Voteable<TestTypesDualKey> + HasEpoch,
+    {
+        self.note_key(kind, vote.view_number, vote.epoch(), &vote.signature.0);
+    }
+
+    fn note_timeout_vote3(&mut self, vote: &TimeoutVoteMessage3<TestTypesDualKey>) {
+        self.note_key(TIMEOUT_VOTE, vote.view, Some(vote.epoch), &vote.signer);
+        if let Some(lock) = &vote.lock {
+            self.note_certificate(TIMEOUT_LOCK, lock);
+        }
+        if let Some(evidence) = &vote.evidence {
+            self.note_catchup_evidence(evidence);
+        }
+    }
+
+    fn note_key(
+        &mut self,
+        kind: &'static str,
+        view: ViewNumber,
+        epoch: Option<EpochNumber>,
+        key: &ConsensusPubKey,
+    ) {
+        if scheme_of(epoch) != SchemeId::SlhDsa {
+            return;
+        }
+        self.slh_dsa_votes += 1;
+        if self.keys.contains(key) {
+            self.slh_dsa_votes_under_its_keys
+                .push(format!("{kind} at view {view} of epoch {epoch:?}"));
+        }
+    }
+
+    fn note_catchup_evidence(&mut self, evidence: &CatchupEvidence<TestTypesDualKey>) {
+        match evidence {
+            CatchupEvidence::Qc(certificate) => {
+                self.note_certificate(CATCHUP_EVIDENCE, certificate)
+            },
+            CatchupEvidence::Tc(certificate) => {
+                self.note_certificate(CATCHUP_EVIDENCE, certificate)
+            },
+            CatchupEvidence::Tc3(certificate) => self.note_timeout3(certificate),
+        }
+    }
+
+    /// Every signer group of a timeout certificate, and the certificate of
+    /// its lock.
+    fn note_timeout3(&mut self, certificate: &TimeoutCertificate3<TestTypesDualKey>) {
+        let groups = std::iter::once(&certificate.latest.signatures)
+            .chain(certificate.earlier.iter().map(|group| &group.signatures));
+        for signatures in groups {
+            self.note_signers(
+                TIMEOUT_CERTIFICATE,
+                certificate.view_number,
+                Some(certificate.epoch),
+                signatures,
+            );
+        }
+        if let Some(lock) = &certificate.latest.lock_cert {
+            self.note_certificate(TIMEOUT_LOCK, lock);
+        }
+    }
+
+    /// The genesis certificate has no signatures, and is skipped.
+    fn note_certificate<D, Q>(
+        &mut self,
+        kind: &'static str,
+        certificate: &SimpleCertificate<TestTypesDualKey, D, Q>,
+    ) where
+        D: Voteable<TestTypesDualKey> + HasEpoch + 'static,
+        Q: Threshold<TestTypesDualKey>,
+    {
+        if let Some(signatures) = &certificate.signatures {
+            self.note_signers(
+                kind,
+                certificate.view_number,
+                certificate.epoch(),
+                signatures,
+            );
+        }
+    }
+
+    fn note_signers(
+        &mut self,
+        kind: &'static str,
+        view: ViewNumber,
+        epoch: Option<EpochNumber>,
+        signatures: &ConsensusQc,
+    ) {
+        let scheme = scheme_of(epoch);
+        let signed = signatures
+            .signer_bits()
+            .get(self.entry)
+            .is_some_and(|bit| *bit);
+        if scheme == SchemeId::SlhDsa && signed {
+            self.slh_dsa_certificates_it_signed
+                .push(format!("{kind} at view {view} of epoch {epoch:?}"));
+        }
+        *self.certificates.entry((scheme, signed)).or_default() += 1;
     }
 }
