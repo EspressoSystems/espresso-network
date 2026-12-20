@@ -25,7 +25,7 @@ use espresso_types::{SeqTypes, StakeTableState};
 #[cfg(feature = "client")]
 use futures::TryStreamExt;
 #[cfg(feature = "client")]
-use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 #[cfg(feature = "client")]
 use hotshot_query_service::data_source::storage::sql::release_only_idle;
 #[cfg(feature = "client")]
@@ -778,6 +778,18 @@ impl Storage for SqlStorage {
             .await
             .context(format!("loading SLH-DSA keys for epoch {epoch}"))?;
 
+            let used_ed448_keys =
+                query_as::<_, (String,)>("SELECT key FROM stake_table_ed448_key WHERE epoch <= $1")
+                    .bind(epoch)
+                    .fetch(tx.as_mut())
+                    .map_err(anyhow::Error::new)
+                    .and_then(|(s,)| async move {
+                        Ok(Ed448KeyBytes::from(hex::decode_to_array::<_, 57>(s)?))
+                    })
+                    .try_collect()
+                    .await
+                    .context(format!("loading Ed448 keys for epoch {epoch}"))?;
+
             Ok(Some((
                 EpochNumber::new(epoch as u64),
                 StakeTableState::new(
@@ -787,8 +799,8 @@ impl Storage for SqlStorage {
                     used_schnorr_keys,
                     used_x25519_keys,
                     used_slh_dsa_keys,
-                ),
-                // No used Ed448 keys: `insert_stake_table` refuses a state that has any.
+                )
+                .with_used_ed448_keys(used_ed448_keys),
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
             )))
@@ -802,12 +814,6 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
-        // The used Ed448 keys have no table yet, and storing the state without them would change
-        // its hash when it is loaded again.
-        anyhow::ensure!(
-            stake_table.used_ed448_keys().is_empty(),
-            "storing the used Ed448 keys of a stake table is not supported yet"
-        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();
@@ -938,6 +944,27 @@ impl Storage for SqlStorage {
                                 .await
                                 .context(format!(
                                     "inserting newly used SLH-DSA keys for epoch {epoch}"
+                                ))?;
+                        }
+
+                        // Insert only newly used Ed448 keys.
+                        if !stake_table.used_ed448_keys().is_empty() {
+                            QueryBuilder::new("INSERT INTO stake_table_ed448_key (epoch, key) ")
+                                .push_values(stake_table.used_ed448_keys(), |mut q, key| {
+                                    q.push_bind(epoch)
+                                        .push_bind(hex::encode_prefixed(key.as_slice()));
+                                })
+                                // If we insert keys out of order, make sure `epoch` reflects the earliest
+                                // time when this key was added to the state.
+                                .push(
+                                    " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch \
+                                     WHERE excluded.epoch < stake_table_ed448_key.epoch",
+                                )
+                                .build()
+                                .execute(tx.as_mut())
+                                .await
+                                .context(format!(
+                                    "inserting newly used Ed448 keys for epoch {epoch}"
                                 ))?;
                         }
 
@@ -1795,46 +1822,104 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
-    /// Storage has no place for the used Ed448 keys yet. A state stored without them would load
-    /// with another hash than the one the proposer committed to, so it is refused instead.
+    /// As for the used SLH-DSA keys: the hash of a state includes its used Ed448 keys, so a
+    /// state loaded without them has another hash than the one the proposer committed to.
     #[test_log::test(rstest_reuse::apply(backends))]
-    async fn test_stake_table_with_ed448_keys_is_not_stored(#[case] backend: Backend) {
+    async fn test_stake_table_ed448_keys_round_trip(#[case] backend: Backend) {
+        use committable::Committable;
+
         let (db, _guard) = backend.open(100).await;
         let epoch = EpochNumber::new(1);
-        let without_ed448_keys = random_stake_table();
-        let ed448_key = hotshot_contract_adapter::stake_table::Ed448KeyBytes::from([7; 57]);
-        let state = without_ed448_keys
-            .clone()
-            .with_used_ed448_keys([ed448_key].into_iter().collect());
-
-        let result = db
-            .insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
-            .await;
-
-        assert!(
-            result.is_err(),
-            "a state with used Ed448 keys must not be stored"
+        let state = random_stake_table().with_used_ed448_keys(
+            [random_ed448_key(), random_ed448_key()]
+                .into_iter()
+                .collect(),
         );
-        assert_eq!(db.stake_table_lower_bound(epoch).await.unwrap(), None);
 
-        // Nothing was left for the epoch: a state without Ed448 keys is stored as usual.
-        db.insert_stake_table(
-            epoch,
-            &without_ed448_keys,
-            NEW_PROTOCOL_VERSION,
-            NEW_PROTOCOL_VERSION,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.stake_table_lower_bound(epoch).await.unwrap().unwrap(),
-            (
-                epoch,
-                without_ed448_keys,
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let (_, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded.used_ed448_keys(), state.used_ed448_keys());
+        assert_eq!(loaded.commit(), state.commit());
+        assert_eq!(loaded, state);
+    }
+
+    /// A restarted node loads its stake tables from the database. The used Ed448 keys must come
+    /// back from there too, or the reloaded state has another hash than before the restart.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_ed448_keys_survive_restart(#[case] backend: Backend) {
+        use committable::Committable;
+
+        let tmp = backend.temp_db().await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table().with_used_ed448_keys(
+            [random_ed448_key(), random_ed448_key()]
+                .into_iter()
+                .collect(),
+        );
+        {
+            let db = tmp.connect(100).await;
+            db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+        }
+
+        let db = tmp.connect(100).await;
+        let (loaded_epoch, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded_epoch, epoch);
+        assert_eq!(loaded.used_ed448_keys(), state.used_ed448_keys());
+        assert_eq!(loaded.commit(), state.commit());
+        assert_eq!(loaded, state);
+    }
+
+    /// A used Ed448 key belongs to the epoch where it is first used and to every later epoch,
+    /// never to an earlier one. Stake tables may arrive out of order, so storing a later epoch
+    /// first must not give its keys to an earlier epoch stored after it, and storing a later
+    /// epoch last must not take a key away from the earlier epochs that already have it.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_ed448_key_keeps_its_first_epoch(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+
+        let key_a = random_ed448_key();
+        let key_b = random_ed448_key();
+        let key_c = random_ed448_key();
+        let without_ed448_keys_1 = random_stake_table();
+        let without_ed448_keys_2 = chain_stake_table(&without_ed448_keys_1);
+        let without_ed448_keys_3 = chain_stake_table(&without_ed448_keys_2);
+        let state1 = without_ed448_keys_1.with_used_ed448_keys([key_a].into_iter().collect());
+        let state2 =
+            without_ed448_keys_2.with_used_ed448_keys([key_a, key_b].into_iter().collect());
+        let state3 =
+            without_ed448_keys_3.with_used_ed448_keys([key_a, key_b, key_c].into_iter().collect());
+
+        for (epoch, state) in [(2, &state2), (1, &state1), (3, &state3)] {
+            db.insert_stake_table(
+                EpochNumber::new(epoch),
+                state,
                 NEW_PROTOCOL_VERSION,
-                NEW_PROTOCOL_VERSION
+                NEW_PROTOCOL_VERSION,
             )
-        );
+            .await
+            .unwrap();
+        }
+
+        for (epoch, state) in [(1, state1), (2, state2), (3, state3)] {
+            let (loaded_epoch, loaded, ..) = db
+                .stake_table_lower_bound(EpochNumber::new(epoch))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded_epoch, EpochNumber::new(epoch));
+            assert_eq!(
+                loaded.used_ed448_keys(),
+                state.used_ed448_keys(),
+                "used Ed448 keys of epoch {epoch}"
+            );
+            assert_eq!(loaded, state, "stake table of epoch {epoch}");
+        }
     }
 
     /// Make a stake table state with all fields populated.
@@ -1917,5 +2002,11 @@ mod test {
                 .cloned()
                 .collect(),
         )
+    }
+
+    /// A random value for a used Ed448 key.
+    fn random_ed448_key() -> hotshot_contract_adapter::stake_table::Ed448KeyBytes {
+        let bytes: [u8; 57] = std::array::from_fn(|_| rand::random());
+        bytes.into()
     }
 }
