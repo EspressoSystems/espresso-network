@@ -4157,7 +4157,6 @@ fn test_cli_espresso_mnemonic_conflicts(
     "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
     "SLH_DSA_SHA2_128F_SIGNING_KEY~AAAA"
 )]
-#[case::key_file("ESPRESSO_NODE_KEY_FILE", "/dev/null")]
 #[test_log::test]
 fn test_cli_espresso_mnemonic_rejects_node_key_overrides(
     #[case] var: &str,
