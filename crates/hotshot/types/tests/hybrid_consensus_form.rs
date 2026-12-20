@@ -1,5 +1,5 @@
-//! The post-quantum form of the consensus types: `ConsensusPubKey::SlhDsa` holds a hybrid
-//! SLH-DSA + Ed448 key, `ConsensusSignature::SlhDsa` a hybrid signature and `ConsensusQc::SlhDsa`
+//! The post-quantum form of the consensus types: `ConsensusPubKey::Hybrid` holds a hybrid
+//! SLH-DSA + Ed448 key, `ConsensusSignature::Hybrid` a hybrid signature and `ConsensusQc::Hybrid`
 //! a hybrid certificate. The tests check that signing in that form needs both secrets of the pair,
 //! what `validate`, `assemble`, `check` and `signers` accept over a table of pairs, the
 //! commitment bytes, the byte, tagged, serde and light client forms, and that bare SLH-DSA values
@@ -46,8 +46,8 @@ const OUTSIDER: usize = 7;
 fn sign_with_slh_dsa_makes_a_hybrid_signature_the_pair_verifies() {
     let own = validator(0);
 
-    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::SlhDsa).unwrap();
-    let Sig::SlhDsa(hybrid) = &signature else {
+    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::Hybrid).unwrap();
+    let Sig::Hybrid(hybrid) = &signature else {
         panic!("not the SLH-DSA form: {signature:?}");
     };
     pair_key(&own).verify(MESSAGE, hybrid).unwrap();
@@ -56,7 +56,7 @@ fn sign_with_slh_dsa_makes_a_hybrid_signature_the_pair_verifies() {
 #[test]
 fn sign_with_slh_dsa_fails_without_both_the_slh_dsa_and_the_ed448_secret() {
     for (case, private_key) in partial_keys(0) {
-        let result = ConsensusPubKey::sign(&private_key, MESSAGE, SchemeId::SlhDsa);
+        let result = ConsensusPubKey::sign(&private_key, MESSAGE, SchemeId::Hybrid);
         assert!(result.is_err(), "{case}: {result:?}");
     }
 }
@@ -68,8 +68,8 @@ fn from_private_for_slh_dsa_is_the_pair_of_the_slh_dsa_and_ed448_secrets() {
     let own = validator(0);
 
     assert_eq!(
-        ConsensusPubKey::from_private_for(&own, SchemeId::SlhDsa),
-        Some(ConsensusPubKey::SlhDsa(HybridPubKey::new(
+        ConsensusPubKey::from_private_for(&own, SchemeId::Hybrid),
+        Some(ConsensusPubKey::Hybrid(HybridPubKey::new(
             own.slh_dsa().unwrap().public_key(),
             own.ed448().unwrap().public_key(),
         )))
@@ -80,7 +80,7 @@ fn from_private_for_slh_dsa_is_the_pair_of_the_slh_dsa_and_ed448_secrets() {
 fn from_private_for_slh_dsa_is_none_without_both_secrets() {
     for (case, private_key) in partial_keys(0) {
         assert_eq!(
-            ConsensusPubKey::from_private_for(&private_key, SchemeId::SlhDsa),
+            ConsensusPubKey::from_private_for(&private_key, SchemeId::Hybrid),
             None,
             "{case}"
         );
@@ -115,7 +115,7 @@ fn hybrid_secret_is_none_without_both_secrets() {
 fn pair_form_accepts_its_own_hybrid_signature() {
     let own = validator(0);
 
-    let signature = Sig::SlhDsa(hybrid_signature(&own, MESSAGE));
+    let signature = Sig::Hybrid(hybrid_signature(&own, MESSAGE));
     assert!(pair_form(&own).validate(&signature, MESSAGE));
 }
 
@@ -123,7 +123,7 @@ fn pair_form_accepts_its_own_hybrid_signature() {
 fn pair_form_accepts_the_signature_of_sign_with_slh_dsa() {
     let own = validator(0);
 
-    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::SlhDsa).unwrap();
+    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::Hybrid).unwrap();
     assert!(pair_form(&own).validate(&signature, MESSAGE));
 }
 
@@ -133,7 +133,7 @@ fn pair_form_rejects_a_signature_of_other_data() {
     let signature = hybrid_signature(&own, OTHER_MESSAGE);
     pair_key(&own).verify(OTHER_MESSAGE, &signature).unwrap();
 
-    assert!(!pair_form(&own).validate(&Sig::SlhDsa(signature), MESSAGE));
+    assert!(!pair_form(&own).validate(&Sig::Hybrid(signature), MESSAGE));
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn pair_form_rejects_another_pairs_signature() {
     let signature = hybrid_signature(&other, MESSAGE);
     pair_key(&other).verify(MESSAGE, &signature).unwrap();
 
-    assert!(!pair_form(&own).validate(&Sig::SlhDsa(signature), MESSAGE));
+    assert!(!pair_form(&own).validate(&Sig::Hybrid(signature), MESSAGE));
 }
 
 /// The SLH-DSA half is the key's own, the Ed448 half another key's signature of the same data.
@@ -156,7 +156,7 @@ fn pair_form_rejects_a_signature_with_another_keys_ed448_half() {
         hybrid_signature(&own, MESSAGE).slh_dsa().clone(),
         other.ed448().clone(),
     );
-    assert!(!pair_form(&own).validate(&Sig::SlhDsa(signature), MESSAGE));
+    assert!(!pair_form(&own).validate(&Sig::Hybrid(signature), MESSAGE));
 }
 
 /// The Ed448 half is the key's own, the SLH-DSA half another key's signature of the same data.
@@ -169,7 +169,7 @@ fn pair_form_rejects_a_signature_with_another_keys_slh_dsa_half() {
         other.slh_dsa().clone(),
         hybrid_signature(&own, MESSAGE).ed448().clone(),
     );
-    assert!(!pair_form(&own).validate(&Sig::SlhDsa(signature), MESSAGE));
+    assert!(!pair_form(&own).validate(&Sig::Hybrid(signature), MESSAGE));
 }
 
 /// Both signatures are by the same validator, and each form accepts the one of its own form.
@@ -177,7 +177,7 @@ fn pair_form_rejects_a_signature_with_another_keys_slh_dsa_half() {
 fn each_form_validates_only_signatures_of_its_own_form() {
     let own = validator(0);
     let bls = bls_signature(&own, MESSAGE);
-    let hybrid = Sig::SlhDsa(hybrid_signature(&own, MESSAGE));
+    let hybrid = Sig::Hybrid(hybrid_signature(&own, MESSAGE));
 
     assert!(bls_form(&own).validate(&bls, MESSAGE), "BLS form, BLS");
     assert!(
@@ -197,9 +197,9 @@ fn each_form_validates_only_signatures_of_its_own_form() {
 fn key_from_private_for_slh_dsa_has_the_slh_dsa_scheme() {
     let own = validator(0);
 
-    let key = ConsensusPubKey::from_private_for(&own, SchemeId::SlhDsa).unwrap();
-    assert_eq!(key.scheme(), SchemeId::SlhDsa);
-    assert_eq!(pair_form(&own).scheme(), SchemeId::SlhDsa);
+    let key = ConsensusPubKey::from_private_for(&own, SchemeId::Hybrid).unwrap();
+    assert_eq!(key.scheme(), SchemeId::Hybrid);
+    assert_eq!(pair_form(&own).scheme(), SchemeId::Hybrid);
 }
 
 // 5. Certificates over a table of pairs.
@@ -224,7 +224,7 @@ fn pair_table_assembles_the_hybrid_certificate() {
         &consensus_signatures(signatures),
     )
     .unwrap();
-    assert_eq!(qc, ConsensusQc::SlhDsa(expected));
+    assert_eq!(qc, ConsensusQc::Hybrid(expected));
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn pair_table_rejects_a_certificate_with_a_bad_slh_dsa_half() {
 #[test]
 fn pair_certificate_commitment_bytes_and_signer_bits_are_the_hybrid_certificates() {
     let certificate = hybrid_certificate(&validators());
-    let qc = ConsensusQc::SlhDsa(certificate.clone());
+    let qc = ConsensusQc::Hybrid(certificate.clone());
 
     assert_eq!(qc.commitment_bytes(), certificate.commitment_bytes());
     assert_eq!(
@@ -325,7 +325,7 @@ fn pair_certificate_commitment_bytes_and_signer_bits_are_the_hybrid_certificates
 fn pair_form_to_bytes_is_the_pairs_bytes() {
     let pair = pair_key(&validator(0));
 
-    let bytes = ConsensusPubKey::SlhDsa(pair).to_bytes();
+    let bytes = ConsensusPubKey::Hybrid(pair).to_bytes();
     assert_eq!(bytes, pair.to_bytes());
     assert_eq!(bytes.len(), 89);
 }
@@ -335,7 +335,7 @@ fn from_bytes_of_the_pairs_bytes_is_the_pair_form() {
     let pair = pair_key(&validator(0));
 
     let key = ConsensusPubKey::from_bytes(&pair.to_bytes()).unwrap();
-    assert_eq!(key, ConsensusPubKey::SlhDsa(pair));
+    assert_eq!(key, ConsensusPubKey::Hybrid(pair));
 }
 
 /// The bytes carry no tag, so `from_bytes` tells the forms apart by length.
@@ -354,7 +354,7 @@ fn bare_slh_dsa_key_bytes_do_not_decode_as_the_slh_dsa_form() {
 
     let result = ConsensusPubKey::from_bytes(bare.as_bytes());
     assert!(
-        !matches!(result, Ok(ConsensusPubKey::SlhDsa(_))),
+        !matches!(result, Ok(ConsensusPubKey::Hybrid(_))),
         "{result:?}"
     );
 }
@@ -365,7 +365,7 @@ fn bare_slh_dsa_key_bytes_do_not_decode_as_the_slh_dsa_form() {
 fn pair_form_tagged_base64_is_the_pairs() {
     let pair = pair_key(&validator(0));
 
-    let tagged = TaggedBase64::from(&ConsensusPubKey::SlhDsa(pair));
+    let tagged = TaggedBase64::from(&ConsensusPubKey::Hybrid(pair));
     assert_eq!(tagged.tag(), HybridPubKey::TAG);
     assert_eq!(tagged, TaggedBase64::from(&pair));
 }
@@ -373,7 +373,7 @@ fn pair_form_tagged_base64_is_the_pairs() {
 #[test]
 fn pair_form_display_and_debug_are_the_pairs_tagged_base64() {
     let pair = pair_key(&validator(0));
-    let key = ConsensusPubKey::SlhDsa(pair);
+    let key = ConsensusPubKey::Hybrid(pair);
     let expected = TaggedBase64::from(&pair).to_string();
 
     assert_eq!(key.to_string(), expected);
@@ -387,11 +387,11 @@ fn pairs_tagged_base64_and_its_string_parse_as_the_pair_form() {
 
     assert_eq!(
         ConsensusPubKey::try_from(&tagged).unwrap(),
-        ConsensusPubKey::SlhDsa(pair)
+        ConsensusPubKey::Hybrid(pair)
     );
     assert_eq!(
         ConsensusPubKey::from_str(&tagged.to_string()).unwrap(),
-        ConsensusPubKey::SlhDsa(pair)
+        ConsensusPubKey::Hybrid(pair)
     );
 }
 
@@ -399,7 +399,7 @@ fn pairs_tagged_base64_and_its_string_parse_as_the_pair_form() {
 fn pair_form_encodes_as_the_bare_pair() {
     let pair = pair_key(&validator(0));
 
-    assert_encodes_like(&ConsensusPubKey::SlhDsa(pair), &pair);
+    assert_encodes_like(&ConsensusPubKey::Hybrid(pair), &pair);
 }
 
 #[test]
@@ -423,7 +423,7 @@ fn bare_slh_dsa_key_does_not_parse_as_a_consensus_key() {
 fn hybrid_signature_form_tagged_base64_is_the_bare_hybrid_signatures() {
     let signature = hybrid_signature(&validator(0), MESSAGE);
 
-    let tagged = TaggedBase64::from(&Sig::SlhDsa(signature.clone()));
+    let tagged = TaggedBase64::from(&Sig::Hybrid(signature.clone()));
     assert_eq!(tagged.tag(), HybridSignature::TAG);
     assert_eq!(tagged, TaggedBase64::from(&signature));
 }
@@ -432,12 +432,12 @@ fn hybrid_signature_form_tagged_base64_is_the_bare_hybrid_signatures() {
 fn hybrid_signature_form_encodes_as_the_bare_hybrid_signature() {
     let signature = hybrid_signature(&validator(0), MESSAGE);
 
-    assert_encodes_like(&Sig::SlhDsa(signature.clone()), &signature);
+    assert_encodes_like(&Sig::Hybrid(signature.clone()), &signature);
 }
 
 #[test]
 fn hybrid_signature_form_round_trips_through_tagged_base64_json_and_bincode() {
-    let signature = Sig::SlhDsa(hybrid_signature(&validator(0), MESSAGE));
+    let signature = Sig::Hybrid(hybrid_signature(&validator(0), MESSAGE));
 
     let tagged = TaggedBase64::from(&signature);
     assert_eq!(Sig::try_from(&tagged).unwrap(), signature);
@@ -457,19 +457,19 @@ fn bare_slh_dsa_signature_does_not_decode_as_a_consensus_signature() {
 fn hybrid_certificate_form_encodes_as_the_bare_hybrid_certificate() {
     let certificate = hybrid_certificate(&validators());
 
-    assert_encodes_like(&ConsensusQc::SlhDsa(certificate.clone()), &certificate);
+    assert_encodes_like(&ConsensusQc::Hybrid(certificate.clone()), &certificate);
 }
 
 #[test]
 fn bare_hybrid_certificate_decodes_as_the_hybrid_certificate_form() {
     let certificate = hybrid_certificate(&validators());
 
-    assert_decodes_as(&certificate, &ConsensusQc::SlhDsa(certificate.clone()));
+    assert_decodes_as(&certificate, &ConsensusQc::Hybrid(certificate.clone()));
 }
 
 #[test]
 fn hybrid_certificate_form_round_trips_through_json_and_bincode() {
-    assert_round_trips(&ConsensusQc::SlhDsa(hybrid_certificate(&validators())));
+    assert_round_trips(&ConsensusQc::Hybrid(hybrid_certificate(&validators())));
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn bare_slh_dsa_certificate_does_not_decode_as_a_consensus_certificate() {
 fn pair_form_fields_are_the_pairs() {
     let pair = pair_key(&validator(0));
 
-    assert_eq!(ConsensusPubKey::SlhDsa(pair).to_fields(), pair.to_fields());
+    assert_eq!(ConsensusPubKey::Hybrid(pair).to_fields(), pair.to_fields());
 }
 
 // 10. The dual vote of the upgrade to the signing version.
@@ -505,7 +505,7 @@ fn validate_dual_rejects_a_registered_pair_with_another_slh_dsa_half() {
     let signature = ConsensusPubKey::sign_dual(&own, MESSAGE).unwrap();
 
     let registered =
-        ConsensusPubKey::SlhDsa(HybridPubKey::new(slh_dsa_key(&other), ed448_key(&own)));
+        ConsensusPubKey::Hybrid(HybridPubKey::new(slh_dsa_key(&other), ed448_key(&own)));
     assert!(!bls_form(&own).validate_dual(&registered, &signature, MESSAGE));
 }
 
@@ -529,7 +529,7 @@ fn check_dual_rejects_a_signer_registered_with_another_slh_dsa_half() {
     let qc = ConsensusPubKey::assemble(&params, &dual_signatures(&validators, &SIGNERS)).unwrap();
     let mut registered = registered_pairs(&validators);
     let signer = &validators[SIGNERS[1]];
-    registered[SIGNERS[1]] = Some(ConsensusPubKey::SlhDsa(HybridPubKey::new(
+    registered[SIGNERS[1]] = Some(ConsensusPubKey::Hybrid(HybridPubKey::new(
         slh_dsa_key(&validator(OUTSIDER)),
         ed448_key(signer),
     )));
@@ -559,7 +559,7 @@ fn check_dual_rejects_two_signers_whose_pairs_share_an_slh_dsa_half() {
         (SIGNERS[1], Sig::Dual(second_bls, copied)),
     ]);
     let mut registered = registered_pairs(&validators);
-    registered[SIGNERS[1]] = Some(ConsensusPubKey::SlhDsa(HybridPubKey::new(
+    registered[SIGNERS[1]] = Some(ConsensusPubKey::Hybrid(HybridPubKey::new(
         slh_dsa_key(first),
         ed448_key(second),
     )));
@@ -690,7 +690,7 @@ fn consensus_signatures(
 ) -> BTreeMap<usize, ConsensusSignature> {
     signatures
         .into_iter()
-        .map(|(index, signature)| (index, Sig::SlhDsa(signature)))
+        .map(|(index, signature)| (index, Sig::Hybrid(signature)))
         .collect()
 }
 
@@ -770,7 +770,7 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
 }
 
 fn pair_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(pair_key(validator))
+    ConsensusPubKey::Hybrid(pair_key(validator))
 }
 
 /// The pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.

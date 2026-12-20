@@ -280,7 +280,7 @@ impl PublicNetworkConfig {
         my_own_validator_config: ValidatorConfig<SeqTypes>,
     ) -> anyhow::Result<NetworkConfig<SeqTypes>> {
         let slh_dsa_key =
-            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::SlhDsa);
+            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::Hybrid);
         let node_index = self
             .config
             .known_nodes_with_stake
@@ -500,7 +500,7 @@ mod tests {
             let peers = vec![
                 slh_dsa_peer(1),
                 slh_dsa_peer(2),
-                peer_named(PubKey::SlhDsa(HybridPubKey::new(
+                peer_named(PubKey::Hybrid(HybridPubKey::new(
                     secret.public_key(),
                     node_ed448_secret().public_key(),
                 ))),
@@ -562,7 +562,7 @@ mod tests {
 
         /// A peer named by a pair of SLH-DSA and Ed448 keys that is not the node's.
         fn slh_dsa_peer(seed: u8) -> PeerConfig<SeqTypes> {
-            peer_named(PubKey::SlhDsa(HybridPubKey::new(
+            peer_named(PubKey::Hybrid(HybridPubKey::new(
                 SlhDsaPubKey::try_from([seed; 32].as_slice()).unwrap(),
                 Ed448PubKey::try_from([seed; Ed448PubKey::LEN].as_slice()).unwrap(),
             )))

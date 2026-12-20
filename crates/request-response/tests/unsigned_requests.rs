@@ -129,7 +129,7 @@ fn validate_from_accepts_a_valid_signature_of_either_key_form_its_source_holds()
     );
     let slh_dsa_signed = signed(&node.slh_dsa, &node.private_key, "wanted", now());
     assert!(
-        matches!(slh_dsa_signed.signature, ConsensusSignature::SlhDsa(_)),
+        matches!(slh_dsa_signed.signature, ConsensusSignature::Hybrid(_)),
         "setup: a request signed with SLH-DSA"
     );
 
@@ -299,7 +299,7 @@ fn participant(i: u8) -> Participant {
         ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448));
     Participant {
         bls: Key::from_private_for(&private_key, SchemeId::Bls).unwrap(),
-        slh_dsa: Key::from_private_for(&private_key, SchemeId::SlhDsa).unwrap(),
+        slh_dsa: Key::from_private_for(&private_key, SchemeId::Hybrid).unwrap(),
         private_key,
     }
 }

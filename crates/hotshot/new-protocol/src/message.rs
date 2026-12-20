@@ -658,7 +658,7 @@ impl<T: NodeType> ProposalFetchRequest<T> {
             key: epoch_signer.id().clone(),
         };
         let signature = match payload.key.scheme() {
-            SchemeId::SlhDsa => T::SignatureKey::placeholder_signature(),
+            SchemeId::Hybrid => T::SignatureKey::placeholder_signature(),
             SchemeId::Bls => epoch_signer.sign(payload.commit().as_ref())?,
         };
         Ok(Self { payload, signature })
@@ -686,7 +686,7 @@ impl<T: NodeType> ProposalFetchRequest<T> {
         let key = &self.payload.key;
         source_keys.contains(key)
             && if T::SignatureKey::is_placeholder(&self.signature) {
-                key.scheme() == SchemeId::SlhDsa
+                key.scheme() == SchemeId::Hybrid
             } else {
                 key.validate(&self.signature, self.payload.commit().as_ref())
             }

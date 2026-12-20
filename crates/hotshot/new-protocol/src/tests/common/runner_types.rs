@@ -127,7 +127,7 @@ impl RunnerTypes for TestTypesDualKey {
     fn node_keys(index: usize) -> NodeKeys<Self> {
         let validator = dual_key_test_validator(index);
         let slh_dsa_key =
-            ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+            ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid)
                 .expect("a dual-key validator holds an SLH-DSA secret");
         NodeKeys {
             genesis_key: validator.public_key,
@@ -223,6 +223,6 @@ fn slh_dsa_key_of(
         .iter()
         .find(|validator| validator.public_key == *bls_key)
         .expect("a node's genesis key is a validator's BLS key");
-    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid)
         .expect("a dual-key validator holds an SLH-DSA secret")
 }

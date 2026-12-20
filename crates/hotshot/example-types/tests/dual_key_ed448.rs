@@ -61,8 +61,8 @@ fn key_of_slh_dsa_scheme_is_the_pair_of_the_slh_dsa_key_and_the_ed448_key() {
         let pair = HybridPubKey::new(slh_dsa_key(&validator), ed448_key(&validator));
 
         assert_eq!(
-            ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa),
-            Some(ConsensusPubKey::SlhDsa(pair)),
+            ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid),
+            Some(ConsensusPubKey::Hybrid(pair)),
             "index {index}"
         );
     }
@@ -73,8 +73,8 @@ fn slh_dsa_peer_config_names_the_validator_by_its_pair() {
     let validator = dual_key_validator(SEED, 1, U256::from(300), true);
     let pair = HybridPubKey::new(slh_dsa_key(&validator), ed448_key(&validator));
 
-    let entry = peer_config(&validator, SchemeId::SlhDsa).stake_table_entry;
-    assert_eq!(entry.stake_key, ConsensusPubKey::SlhDsa(pair));
+    let entry = peer_config(&validator, SchemeId::Hybrid).stake_table_entry;
+    assert_eq!(entry.stake_key, ConsensusPubKey::Hybrid(pair));
     assert_eq!(entry.stake_amount, U256::from(300));
 }
 
@@ -84,8 +84,8 @@ fn slh_dsa_peer_config_names_the_validator_by_its_pair() {
 fn slh_dsa_signature_of_the_validator_validates_under_its_peer_key() {
     let validator = dual_key_validator(SEED, 0, U256::ONE, false);
 
-    let signature = ConsensusPubKey::sign(&validator.private_key, DATA, SchemeId::SlhDsa).unwrap();
-    let key = peer_config(&validator, SchemeId::SlhDsa)
+    let signature = ConsensusPubKey::sign(&validator.private_key, DATA, SchemeId::Hybrid).unwrap();
+    let key = peer_config(&validator, SchemeId::Hybrid)
         .stake_table_entry
         .stake_key;
     assert!(key.validate(&signature, DATA));

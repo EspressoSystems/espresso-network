@@ -581,7 +581,7 @@ impl Node {
             .expect("a dual-key node has a BLS and an SLH-DSA key");
         assert_eq!(bls_key, keys.genesis_key, "setup");
         assert_eq!(bls_key.scheme(), SchemeId::Bls, "setup");
-        assert_eq!(slh_dsa_key.scheme(), SchemeId::SlhDsa, "setup");
+        assert_eq!(slh_dsa_key.scheme(), SchemeId::Hybrid, "setup");
         // The x25519 key the membership gives the node's validator record.
         let keypair = Keypair::derive_from::<ConsensusPubKey>(&keys.private_key)
             .expect("a test key derives an x25519 key");
@@ -610,7 +610,7 @@ impl Node {
     fn key(&self, scheme: SchemeId) -> ConsensusPubKey {
         match scheme {
             SchemeId::Bls => self.bls_key,
-            SchemeId::SlhDsa => self.slh_dsa_key,
+            SchemeId::Hybrid => self.slh_dsa_key,
         }
     }
 
@@ -1424,7 +1424,7 @@ async fn assert_bls_signed_votes_add_no_weight<S, Th>(
         collector.accumulate_vote(vote(node, SchemeId::Bls));
     }
     for node in &nodes[..quorum - 1] {
-        collector.accumulate_vote(vote(node, SchemeId::SlhDsa));
+        collector.accumulate_vote(vote(node, SchemeId::Hybrid));
     }
     let formed = timeout(NO_CERTIFICATE, collector.next())
         .await
@@ -1436,7 +1436,7 @@ async fn assert_bls_signed_votes_add_no_weight<S, Th>(
         quorum - 1
     );
 
-    collector.accumulate_vote(vote(&nodes[quorum - 1], SchemeId::SlhDsa));
+    collector.accumulate_vote(vote(&nodes[quorum - 1], SchemeId::Hybrid));
     let certificate = timeout(CERTIFICATE, collector.next())
         .await
         .unwrap_or_else(|_| {

@@ -73,7 +73,7 @@ fn consensus_scheme_is_slh_dsa_from_slh_dsa_version() {
     for protocol_version in [SLH_DSA_VERSION, version(0, 9)] {
         assert_eq!(
             consensus_scheme(protocol_version),
-            SchemeId::SlhDsa,
+            SchemeId::Hybrid,
             "version {protocol_version}"
         );
     }
@@ -194,8 +194,8 @@ fn consensus_key_of_slh_dsa_scheme_is_the_slh_dsa_key() {
     let slh_dsa_key = v.slh_dsa_key.unwrap();
     let ed448_key = v.ed448_key.unwrap();
 
-    let key = authenticated(v).consensus_key(SchemeId::SlhDsa);
-    let Some(PubKey::SlhDsa(key)) = key else {
+    let key = authenticated(v).consensus_key(SchemeId::Hybrid);
+    let Some(PubKey::Hybrid(key)) = key else {
         panic!("expected an SLH-DSA and Ed448 key pair, got {key:?}");
     };
     assert_eq!(key.slh_dsa().as_bytes(), slh_dsa_key.as_slice());
@@ -206,7 +206,7 @@ fn consensus_key_of_slh_dsa_scheme_is_the_slh_dsa_key() {
 fn consensus_key_is_none_without_key_of_the_scheme() {
     let bls_only = authenticated(without_slh_dsa_key(validator(11, 1000)));
     assert_eq!(
-        bls_only.consensus_key(SchemeId::SlhDsa),
+        bls_only.consensus_key(SchemeId::Hybrid),
         None,
         "BLS key only"
     );
@@ -321,7 +321,7 @@ async fn reloaded_slh_dsa_table_names_members_by_slh_dsa_key() {
     let mut committees = committees_over(StoredStakes::one(
         STORED_EPOCH,
         table.clone(),
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     ));
 
     committees.reload_stake(20).await;
@@ -329,9 +329,9 @@ async fn reloaded_slh_dsa_table_names_members_by_slh_dsa_key() {
 
     assert_eq!(
         entries(&membership),
-        expected_entries(&table, SchemeId::SlhDsa)
+        expected_entries(&table, SchemeId::Hybrid)
     );
-    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+    assert_eq!(membership.signature_scheme(), SchemeId::Hybrid);
 }
 
 #[tokio::test]
@@ -367,16 +367,16 @@ async fn loaded_slh_dsa_table_names_members_by_slh_dsa_key() {
     let committees = committees_over(StoredStakes::one(
         STORED_EPOCH,
         table.clone(),
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     ));
 
     let membership = load_through_coordinator(coordinator_for(committees), STORED_EPOCH).await;
 
     assert_eq!(
         entries(&membership),
-        expected_entries(&table, SchemeId::SlhDsa)
+        expected_entries(&table, SchemeId::Hybrid)
     );
-    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+    assert_eq!(membership.signature_scheme(), SchemeId::Hybrid);
 }
 
 #[tokio::test]
@@ -408,7 +408,7 @@ async fn reloaded_slh_dsa_table_with_member_without_slh_dsa_key_is_not_installed
         without_slh_dsa_key(validator(33, 1000)),
         validator(34, 2000),
     ]);
-    let mut committees = committees_over(StoredStakes::one(STORED_EPOCH, table, SchemeId::SlhDsa));
+    let mut committees = committees_over(StoredStakes::one(STORED_EPOCH, table, SchemeId::Hybrid));
 
     committees.reload_stake(20).await;
 
@@ -427,7 +427,7 @@ async fn loaded_slh_dsa_table_with_member_without_slh_dsa_key_is_not_installed()
         without_slh_dsa_key(validator(36, 1000)),
         validator(37, 2000),
     ]);
-    let committees = committees_over(StoredStakes::one(STORED_EPOCH, table, SchemeId::SlhDsa));
+    let committees = committees_over(StoredStakes::one(STORED_EPOCH, table, SchemeId::Hybrid));
 
     let loaded = committees.load_stake_table(STORED_EPOCH).await;
     assert!(
@@ -453,7 +453,7 @@ async fn reloaded_slh_dsa_table_names_member_without_bls_key_by_slh_dsa_key() {
     let mut committees = committees_over(StoredStakes::one(
         STORED_EPOCH,
         table.clone(),
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     ));
 
     committees.reload_stake(20).await;
@@ -461,9 +461,9 @@ async fn reloaded_slh_dsa_table_names_member_without_bls_key_by_slh_dsa_key() {
 
     assert_eq!(
         entries(&membership),
-        expected_entries(&table, SchemeId::SlhDsa)
+        expected_entries(&table, SchemeId::Hybrid)
     );
-    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+    assert_eq!(membership.signature_scheme(), SchemeId::Hybrid);
 }
 
 /// `add_epoch_root` keeps the scheme of the table held for the epoch: a held SLH-DSA table stays
@@ -477,7 +477,7 @@ async fn added_root_keeps_the_scheme_of_a_held_slh_dsa_table() {
     ]);
     let mut committees = committees_over(stored_with_reward_and_hash(
         [(STORED_EPOCH, table.clone())],
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     ));
 
     committees.reload_stake(20).await;
@@ -487,9 +487,9 @@ async fn added_root_keeps_the_scheme_of_a_held_slh_dsa_table() {
 
     assert_eq!(
         entries(&membership),
-        expected_entries(&table, SchemeId::SlhDsa)
+        expected_entries(&table, SchemeId::Hybrid)
     );
-    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+    assert_eq!(membership.signature_scheme(), SchemeId::Hybrid);
 }
 
 /// `add_epoch_root` stores the table of the epoch below with that table's own scheme, not the
@@ -509,7 +509,7 @@ async fn added_root_stores_the_previous_slh_dsa_table_with_its_scheme() {
     let epoch = STORED_EPOCH + 1;
     let (mut committees, stores) = committees_recording(stored_with_reward_and_hash(
         [(STORED_EPOCH, previous.clone()), (epoch, held)],
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     ));
 
     committees.reload_stake(20).await;
@@ -521,7 +521,7 @@ async fn added_root_stores_the_previous_slh_dsa_table_with_its_scheme() {
         "the table of epoch {STORED_EPOCH} was not stored"
     );
     for (validators, scheme) in stored {
-        assert_eq!(scheme, SchemeId::SlhDsa);
+        assert_eq!(scheme, SchemeId::Hybrid);
         assert_eq!(validators, previous);
     }
 }
@@ -551,7 +551,7 @@ async fn configured_slh_dsa_tables_run_the_first_two_epochs() {
         );
         assert_eq!(
             membership.signature_scheme(),
-            SchemeId::SlhDsa,
+            SchemeId::Hybrid,
             "epoch {epoch}"
         );
     }
@@ -744,10 +744,10 @@ fn expected_entries(table: &AuthenticatedValidatorMap, scheme: SchemeId) -> Vec<
         .map(|v| {
             let key = match scheme {
                 SchemeId::Bls => PubKey::Bls(v.stake_table_key.expect("a BLS key")),
-                SchemeId::SlhDsa => {
+                SchemeId::Hybrid => {
                     let slh_dsa = v.slh_dsa_key.expect("an SLH-DSA key");
                     let ed448 = v.ed448_key.expect("an Ed448 key");
-                    PubKey::SlhDsa(HybridPubKey::new(
+                    PubKey::Hybrid(HybridPubKey::new(
                         SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
                         Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
                     ))
@@ -789,7 +789,7 @@ fn slh_dsa_peers(seed: u8, count: u64) -> Vec<PeerConfig<SeqTypes>> {
             let peer = bls_peer(seed, index);
             let slh_dsa = slh_dsa_bytes(seed, index as u8);
             let ed448 = ed448_bytes(seed, index as u8);
-            let key = PubKey::SlhDsa(HybridPubKey::new(
+            let key = PubKey::Hybrid(HybridPubKey::new(
                 SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
                 Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
             ));

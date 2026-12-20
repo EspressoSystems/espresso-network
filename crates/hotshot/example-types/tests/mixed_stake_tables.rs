@@ -28,10 +28,10 @@ fn stake_table_mixing_schemes_is_rejected() {
     let mixed = vec![
         peer_config(&stake[0], SchemeId::Bls),
         peer_config(&stake[1], SchemeId::Bls),
-        peer_config(&stake[2], SchemeId::SlhDsa),
-        peer_config(&stake[3], SchemeId::SlhDsa),
+        peer_config(&stake[2], SchemeId::Hybrid),
+        peer_config(&stake[3], SchemeId::Hybrid),
     ];
-    for da_scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+    for da_scheme in [SchemeId::Bls, SchemeId::Hybrid] {
         let da = peers(&validators(DA_SEED, 2), da_scheme);
 
         let result = GenesisStakeTables::new(mixed.clone(), da);
@@ -46,12 +46,12 @@ fn stake_table_mixing_schemes_is_rejected() {
 fn da_committee_mixing_schemes_is_rejected() {
     let da = validators(DA_SEED, 4);
     let mixed = vec![
-        peer_config(&da[0], SchemeId::SlhDsa),
+        peer_config(&da[0], SchemeId::Hybrid),
         peer_config(&da[1], SchemeId::Bls),
-        peer_config(&da[2], SchemeId::SlhDsa),
+        peer_config(&da[2], SchemeId::Hybrid),
         peer_config(&da[3], SchemeId::Bls),
     ];
-    for stake_scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+    for stake_scheme in [SchemeId::Bls, SchemeId::Hybrid] {
         let stake = peers(&validators(STAKE_SEED, 4), stake_scheme);
 
         let result = GenesisStakeTables::new(stake, mixed.clone());
@@ -64,7 +64,7 @@ fn da_committee_mixing_schemes_is_rejected() {
 
 #[test]
 fn slh_dsa_stake_table_with_bls_da_committee_is_accepted() {
-    let stake = peers(&validators(STAKE_SEED, 4), SchemeId::SlhDsa);
+    let stake = peers(&validators(STAKE_SEED, 4), SchemeId::Hybrid);
     let da = peers(&validators(DA_SEED, 2), SchemeId::Bls);
 
     let result = GenesisStakeTables::new(stake, da);
@@ -73,7 +73,7 @@ fn slh_dsa_stake_table_with_bls_da_committee_is_accepted() {
 
 #[test]
 fn tables_of_one_scheme_are_accepted() {
-    for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+    for scheme in [SchemeId::Bls, SchemeId::Hybrid] {
         let stake = peers(&validators(STAKE_SEED, 4), scheme);
         let da = peers(&validators(DA_SEED, 2), scheme);
 

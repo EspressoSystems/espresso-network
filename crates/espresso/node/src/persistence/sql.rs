@@ -1887,11 +1887,12 @@ fn deserialize_authenticated_validator_map(
         .collect()
 }
 
-/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table.
+/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table. The hybrid
+/// scheme keeps the value `slh-dsa`, its name when the column was added: stored rows hold it.
 fn scheme_column(scheme: SchemeId) -> &'static str {
     match scheme {
         SchemeId::Bls => "bls",
-        SchemeId::SlhDsa => "slh-dsa",
+        SchemeId::Hybrid => "slh-dsa",
     }
 }
 
@@ -1900,7 +1901,7 @@ fn scheme_column(scheme: SchemeId) -> &'static str {
 fn scheme_from_column(column: Option<&str>) -> anyhow::Result<SchemeId> {
     match column {
         None | Some("bls") => Ok(SchemeId::Bls),
-        Some("slh-dsa") => Ok(SchemeId::SlhDsa),
+        Some("slh-dsa") => Ok(SchemeId::Hybrid),
         Some(other) => bail!("unknown stake table scheme {other:?}"),
     }
 }
@@ -3512,7 +3513,7 @@ mod test {
             .collect();
         let reward = RewardAmount(alloy::primitives::U256::from(23_456));
         let hash = espresso_types::StakeTableState::default().commit();
-        let scheme = SchemeId::SlhDsa;
+        let scheme = SchemeId::Hybrid;
         let epoch = EpochNumber::new(3);
         let mut tx = persistence.db.write().await.unwrap();
         tx.execute(
@@ -3558,5 +3559,101 @@ mod test {
             .values()
             .map(|v| (v.account, v.slh_dsa_key, v.ed448_key))
             .collect()
+    }
+
+    /// `store_stake` writes the scheme to `stake_scheme` as `bls` or `slh-dsa`, and the row loads
+    /// with the scheme it was stored with.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_stake_writes_the_scheme_column_strings() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+        let stake = authenticated_map(validators_with_both_keys());
+        let cases = [
+            (3, SchemeId::Bls, "bls"),
+            (4, post_quantum_scheme(), "slh-dsa"),
+        ];
+        for (epoch, scheme, column) in cases {
+            let epoch = EpochNumber::new(epoch);
+            persistence
+                .store_stake(epoch, stake.clone(), None, None, scheme)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                stake_scheme_column(&persistence, epoch).await.as_deref(),
+                Some(column)
+            );
+            assert_eq!(
+                persistence.load_stake(epoch).await.unwrap(),
+                Some((stake.clone(), None, None, scheme)),
+                "{column}"
+            );
+        }
+    }
+
+    /// A row whose `stake_scheme` is `bls` loads as BLS, and one whose `stake_scheme` is
+    /// `slh-dsa` loads with the scheme of bincode index 1.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_reads_the_scheme_column_strings() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+        let stake = authenticated_map(validators_with_both_keys());
+        let insert =
+            "INSERT INTO epoch_drb_and_root (epoch, stake, stake_scheme) VALUES ($1, $2, $3)";
+        let mut tx = persistence.db.write().await.unwrap();
+        for (epoch, column) in [(3i64, "bls"), (4i64, "slh-dsa")] {
+            tx.execute(
+                query(insert)
+                    .bind(epoch)
+                    .bind(bincode::serialize(&stake).unwrap())
+                    .bind(column),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let schemes = [
+            (EpochNumber::new(4), post_quantum_scheme()),
+            (EpochNumber::new(3), SchemeId::Bls),
+        ];
+        for (epoch, scheme) in schemes {
+            assert_eq!(
+                persistence.load_stake(epoch).await.unwrap(),
+                Some((stake.clone(), None, None, scheme)),
+                "epoch {epoch}"
+            );
+        }
+        let latest: Vec<_> = persistence
+            .load_latest_stake(10)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|(epoch, _, _, scheme)| (epoch, scheme))
+            .collect();
+        assert_eq!(latest, schemes);
+    }
+
+    /// The `stake_scheme` column of the row of `epoch`.
+    async fn stake_scheme_column(persistence: &Persistence, epoch: EpochNumber) -> Option<String> {
+        let mut tx = persistence.db.read().await.unwrap();
+        let (column,) = query_as::<(Option<String>,)>(
+            "SELECT stake_scheme FROM epoch_drb_and_root WHERE epoch = $1",
+        )
+        .bind(epoch.u64() as i64)
+        .fetch_one(tx.as_mut())
+        .await
+        .unwrap();
+        column
+    }
+
+    /// The scheme at bincode index 1, so that no test names its variant.
+    fn post_quantum_scheme() -> SchemeId {
+        bincode::deserialize(&1u32.to_le_bytes()).unwrap()
     }
 }

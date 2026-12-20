@@ -136,7 +136,7 @@ fn sign_or_placeholder_without_an_epoch_is_the_placeholder_under_an_slh_dsa_gene
     let quorum = members();
     let signer = Signer::new(quorum[2].private_key.clone(), slh_dsa_genesis(&quorum));
     assert!(
-        matches!(signer.sign(None, DATA), Ok(ConsensusSignature::SlhDsa(_))),
+        matches!(signer.sign(None, DATA), Ok(ConsensusSignature::Hybrid(_))),
         "setup: the genesis stake table is an SLH-DSA table"
     );
 
@@ -168,12 +168,12 @@ fn switching(quorum: &[Validator]) -> EpochMembershipCoordinator<TestTypesDualKe
 fn slh_dsa_genesis(quorum: &[Validator]) -> EpochMembershipCoordinator<TestTypesDualKey> {
     let peers: Vec<_> = quorum
         .iter()
-        .map(|validator| peer_config(validator, SchemeId::SlhDsa))
+        .map(|validator| peer_config(validator, SchemeId::Hybrid))
         .collect();
     let membership = DualKeyMembership::new(
         peers.clone(),
         peers,
-        form_key(&quorum[0], SchemeId::SlhDsa),
+        form_key(&quorum[0], SchemeId::Hybrid),
         EPOCH_HEIGHT,
         FIRST_EPOCH,
     );

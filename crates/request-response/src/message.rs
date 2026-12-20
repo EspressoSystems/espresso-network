@@ -120,7 +120,7 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
         // Sign the actual request content (+ a namespace) with the private key, in
         // the scheme of the public key that the responder checks it with
         let signature = match public_key.scheme() {
-            SchemeId::SlhDsa => K::placeholder_signature(),
+            SchemeId::Hybrid => K::placeholder_signature(),
             SchemeId::Bls => K::sign(private_key, &content_to_sign, SchemeId::Bls)
                 .with_context(|| "failed to sign message")?,
         };
@@ -171,7 +171,7 @@ impl<R: Request, K: SignatureKey> RequestMessage<R, K> {
         self.ensure_fresh(incoming_request_ttl)?;
         if K::is_placeholder(&self.signature) {
             ensure!(
-                self.public_key.scheme() == SchemeId::SlhDsa,
+                self.public_key.scheme() == SchemeId::Hybrid,
                 "a request named by a BLS key must be signed"
             );
         } else {

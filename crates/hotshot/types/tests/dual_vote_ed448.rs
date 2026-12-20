@@ -113,7 +113,7 @@ fn validate_dual_rejects_a_registered_pair_with_another_ed448_key() {
     let signature = dual_signature(&own);
     assert!(bls_form(&own).validate_dual(&pair_form(&own), &signature, MESSAGE));
 
-    let registered = ConsensusPubKey::SlhDsa(HybridPubKey::new(
+    let registered = ConsensusPubKey::Hybrid(HybridPubKey::new(
         slh_dsa_key(&own),
         ed448_key(&validator(OUTSIDER)),
     ));
@@ -296,7 +296,7 @@ fn check_dual_rejects_a_signer_registered_with_another_ed448_key() {
     let mut registered = registered_keys(&validators);
     ConsensusPubKey::check_dual(&params, &registered, MESSAGE, &qc).unwrap();
 
-    registered[SIGNERS[1]] = Some(ConsensusPubKey::SlhDsa(HybridPubKey::new(
+    registered[SIGNERS[1]] = Some(ConsensusPubKey::Hybrid(HybridPubKey::new(
         slh_dsa_key(&validators[SIGNERS[1]]),
         ed448_key(&validator(OUTSIDER)),
     )));
@@ -580,7 +580,7 @@ fn dual_certificate_commitment_bytes_differ_from_the_bls_and_the_hybrid_certific
     let aggregate = bls_aggregate(&validators, &SIGNERS);
     let certificate = hybrid_certificate(&validators, &honest_signatures(&validators));
     let bls = Qc::Bls(aggregate.clone(), certificate.signers().to_bitvec());
-    let hybrid = Qc::SlhDsa(certificate.clone());
+    let hybrid = Qc::Hybrid(certificate.clone());
 
     let bytes = Qc::Dual(aggregate, certificate).commitment_bytes();
     assert_ne!(bytes, bls.commitment_bytes());
@@ -804,7 +804,7 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
 }
 
 fn pair_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(pair_key(validator))
+    ConsensusPubKey::Hybrid(pair_key(validator))
 }
 
 /// The pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.

@@ -69,7 +69,7 @@ async fn registered_key_of_a_validator_with_an_slh_dsa_key_is_that_key() {
 
     for v in &with_key {
         assert_eq!(
-            snapshot.registered_slh_dsa_key(&bls_key(v)),
+            snapshot.registered_hybrid_key(&bls_key(v)),
             Some(slh_dsa_key(v)),
             "validator {}",
             v.account
@@ -93,10 +93,7 @@ async fn registered_key_of_a_validator_without_an_slh_dsa_key_is_none() {
         "the validator without an SLH-DSA key is a member"
     );
 
-    assert_eq!(
-        snapshot.registered_slh_dsa_key(&bls_key(&without_key)),
-        None
-    );
+    assert_eq!(snapshot.registered_hybrid_key(&bls_key(&without_key)), None);
 }
 
 /// Neither key of a validator outside the committee, nor a genesis member's key.
@@ -115,7 +112,7 @@ async fn registered_key_of_a_key_outside_the_committee_is_none() {
         slh_dsa_key(&outsider),
         genesis_peer(0).stake_table_entry.stake_key,
     ] {
-        assert_eq!(snapshot.registered_slh_dsa_key(&key), None, "{key}");
+        assert_eq!(snapshot.registered_hybrid_key(&key), None, "{key}");
     }
 }
 
@@ -136,7 +133,7 @@ async fn registered_key_in_the_genesis_seeded_epochs_is_none() {
         assert!(!keys.is_empty(), "epoch {epoch} has members");
         for key in keys {
             assert_eq!(
-                snapshot.registered_slh_dsa_key(&key),
+                snapshot.registered_hybrid_key(&key),
                 None,
                 "epoch {epoch}, {key}"
             );
@@ -149,12 +146,12 @@ async fn registered_key_in_the_genesis_seeded_epochs_is_none() {
 #[tokio::test]
 async fn registered_key_of_a_member_of_an_slh_dsa_table_is_its_own_key() {
     let validators = [validator(69, 3000), validator(70, 1000)];
-    let committees = reloaded(stored_table(validators.clone()), SchemeId::SlhDsa).await;
+    let committees = reloaded(stored_table(validators.clone()), SchemeId::Hybrid).await;
     let snapshot = stored_snapshot(&committees);
 
     for v in &validators {
         assert_eq!(
-            snapshot.registered_slh_dsa_key(&slh_dsa_key(v)),
+            snapshot.registered_hybrid_key(&slh_dsa_key(v)),
             Some(slh_dsa_key(v)),
             "validator {}",
             v.account
@@ -233,7 +230,7 @@ fn bls_key(v: &RegisteredValidator<BLSPubKey>) -> PubKey {
 fn slh_dsa_key(v: &RegisteredValidator<BLSPubKey>) -> PubKey {
     let slh_dsa = v.slh_dsa_key.expect("an SLH-DSA key");
     let ed448 = v.ed448_key.expect("an Ed448 key");
-    PubKey::SlhDsa(HybridPubKey::new(
+    PubKey::Hybrid(HybridPubKey::new(
         SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
         Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
     ))
@@ -399,7 +396,7 @@ impl MembershipPersistence for StoredStakes {
 #[tokio::test]
 async fn registered_bls_key_of_a_member_of_an_slh_dsa_table_is_the_bls_key_of_its_record() {
     let validators = [validator(71, 3000), validator(72, 1000)];
-    let committees = reloaded(stored_table(validators.clone()), SchemeId::SlhDsa).await;
+    let committees = reloaded(stored_table(validators.clone()), SchemeId::Hybrid).await;
     let snapshot = stored_snapshot(&committees);
 
     for v in &validators {
@@ -420,7 +417,7 @@ async fn registered_bls_key_of_a_key_outside_an_slh_dsa_table_is_none() {
     let member = validator(73, 3000);
     let committees = reloaded(
         stored_table([member.clone(), validator(74, 1000)]),
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     )
     .await;
     let snapshot = stored_snapshot(&committees);
@@ -513,7 +510,7 @@ async fn registered_bls_key_of_an_slh_dsa_member_without_a_bls_key_is_none() {
     let without_key = without_bls_key(validator(84, 2000));
     let committees = reloaded(
         stored_table([validator(83, 3000), without_key.clone()]),
-        SchemeId::SlhDsa,
+        SchemeId::Hybrid,
     )
     .await;
     let snapshot = stored_snapshot(&committees);

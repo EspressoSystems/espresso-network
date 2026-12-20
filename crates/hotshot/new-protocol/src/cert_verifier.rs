@@ -224,7 +224,7 @@ pub(crate) fn verify_upgrade_certificate<T: NodeType>(
     };
     let registered: Vec<_> = stake_table
         .iter()
-        .map(|entry| membership.registered_slh_dsa_key(&entry.public_key()))
+        .map(|entry| membership.registered_hybrid_key(&entry.public_key()))
         .collect();
     let params = <T::SignatureKey as SignatureKey>::public_parameter(&stake_table, threshold);
     let commit = cert.data_commitment(upgrade_lock)?;

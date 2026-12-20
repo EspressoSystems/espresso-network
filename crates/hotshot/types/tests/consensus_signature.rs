@@ -161,12 +161,12 @@ fn bls_pair_converts_into_the_bls_form() {
 fn slh_dsa_signature_encodes_like_the_bare_signature() {
     let signature = slh_dsa_signature();
 
-    assert_encodes_like(&ConsensusSignature::SlhDsa(signature.clone()), &signature);
+    assert_encodes_like(&ConsensusSignature::Hybrid(signature.clone()), &signature);
 }
 
 #[test]
 fn slh_dsa_signature_round_trips() {
-    let signature = ConsensusSignature::SlhDsa(slh_dsa_signature());
+    let signature = ConsensusSignature::Hybrid(slh_dsa_signature());
 
     assert_round_trips(&signature);
 }
@@ -174,7 +174,7 @@ fn slh_dsa_signature_round_trips() {
 #[test]
 fn slh_dsa_signature_tagged_base64_is_the_bare_signatures() {
     let signature = slh_dsa_signature();
-    let value = ConsensusSignature::SlhDsa(signature.clone());
+    let value = ConsensusSignature::Hybrid(signature.clone());
 
     let tagged = TaggedBase64::from(&value);
     assert_eq!(tagged.tag(), "SLH_DSA_SHA2_128F_ED448_SIG");
@@ -187,12 +187,12 @@ fn slh_dsa_signature_tagged_base64_is_the_bare_signatures() {
 fn slh_dsa_certificate_encodes_like_the_bare_certificate() {
     let certificate = slh_dsa_certificate();
 
-    assert_encodes_like(&ConsensusQc::SlhDsa(certificate.clone()), &certificate);
+    assert_encodes_like(&ConsensusQc::Hybrid(certificate.clone()), &certificate);
 }
 
 #[test]
 fn slh_dsa_certificate_round_trips() {
-    let certificate = ConsensusQc::SlhDsa(slh_dsa_certificate());
+    let certificate = ConsensusQc::Hybrid(slh_dsa_certificate());
 
     assert_round_trips(&certificate);
 }
@@ -200,7 +200,7 @@ fn slh_dsa_certificate_round_trips() {
 #[test]
 fn slh_dsa_certificate_signer_bits_and_commitment_bytes_are_the_certificates() {
     let certificate = slh_dsa_certificate();
-    let qc = ConsensusQc::SlhDsa(certificate.clone());
+    let qc = ConsensusQc::Hybrid(certificate.clone());
 
     assert_eq!(qc.signer_bits(), certificate.signers());
     assert_eq!(qc.commitment_bytes(), certificate.commitment_bytes());
@@ -210,14 +210,14 @@ fn slh_dsa_certificate_signer_bits_and_commitment_bytes_are_the_certificates() {
 /// misread it.
 #[test]
 fn slh_dsa_signature_does_not_decode_as_a_bare_bls_signature() {
-    let signature = ConsensusSignature::SlhDsa(slh_dsa_signature());
+    let signature = ConsensusSignature::Hybrid(slh_dsa_signature());
 
     assert_does_not_decode_as::<BLSSignature, _>(&signature);
 }
 
 #[test]
 fn slh_dsa_certificate_does_not_decode_as_a_bare_bls_pair() {
-    let certificate = ConsensusQc::SlhDsa(slh_dsa_certificate());
+    let certificate = ConsensusQc::Hybrid(slh_dsa_certificate());
 
     assert_does_not_decode_as::<(BLSSignature, BitVec), _>(&certificate);
 }

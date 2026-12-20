@@ -28,7 +28,7 @@ use crate::{
 pub enum ConsensusSignature {
     Bls(BLSSignature),
     /// The post-quantum form: an SLH-DSA and an Ed448 signature of one message.
-    SlhDsa(HybridSignature),
+    Hybrid(HybridSignature),
     /// A BLS and a hybrid signature over the same data, as a vote for an upgrade to the signing
     /// version carries them.
     Dual(BLSSignature, HybridSignature),
@@ -47,7 +47,7 @@ pub enum ConsensusQc {
     /// A BLS aggregate and its signer bits.
     Bls(BLSSignature, BitVec),
     /// The hybrid signatures and their signer bits.
-    SlhDsa(HybridQc),
+    Hybrid(HybridQc),
     /// The BLS aggregate of a BLS stake table's signers, and one hybrid signature for each of
     /// them, under the one bit vector the hybrid certificate holds.
     Dual(BLSSignature, HybridQc),
@@ -82,7 +82,7 @@ impl ConsensusQc {
     pub fn signer_bits(&self) -> &BitSlice {
         match self {
             Self::Bls(_, signers) => signers,
-            Self::SlhDsa(certificate) => certificate.signers(),
+            Self::Hybrid(certificate) => certificate.signers(),
             Self::Dual(_, certificate) => certificate.signers(),
         }
     }
@@ -93,7 +93,7 @@ impl ConsensusQc {
     pub fn commitment_bytes(&self) -> Vec<u8> {
         match self {
             Self::Bls(signature, signers) => bls_commitment_bytes(signature, signers),
-            Self::SlhDsa(certificate) => certificate.commitment_bytes(),
+            Self::Hybrid(certificate) => certificate.commitment_bytes(),
             Self::Dual(aggregate, certificate) => [
                 bls_commitment_bytes(aggregate, certificate.signers()).as_slice(),
                 b"slh-dsa ed448 signatures digest",
@@ -111,7 +111,7 @@ impl ConsensusQc {
             Ok(Self::Bls(signature, signers))
         } else if tag == HybridQc::TAG {
             HybridQc::try_from((tagged, signers))
-                .map(Self::SlhDsa)
+                .map(Self::Hybrid)
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_CERTIFICATE_TAG {
             dual_certificate(tagged.as_ref(), signers).map_err(|err| malformed(tag, err))
@@ -209,7 +209,7 @@ impl From<&ConsensusSignature> for TaggedBase64 {
     fn from(signature: &ConsensusSignature) -> Self {
         match signature {
             ConsensusSignature::Bls(signature) => signature.into(),
-            ConsensusSignature::SlhDsa(signature) => signature.into(),
+            ConsensusSignature::Hybrid(signature) => signature.into(),
             ConsensusSignature::Dual(bls, hybrid) => tagged(
                 ConsensusParameterSet::DUAL_SIGNATURE_TAG,
                 &[bls_bytes(bls), hybrid.to_bytes()].concat(),
@@ -236,7 +236,7 @@ impl TryFrom<&TaggedBase64> for ConsensusSignature {
                 .map_err(|err| malformed(tag, err))
         } else if tag == HybridSignature::TAG {
             HybridSignature::try_from(tagged)
-                .map(Self::SlhDsa)
+                .map(Self::Hybrid)
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_SIGNATURE_TAG {
             dual_signature(tagged.as_ref()).map_err(|err| malformed(tag, err))
@@ -271,7 +271,7 @@ impl Serialize for ConsensusQc {
             Self::Bls(signature, signers) => {
                 (TaggedBase64::from(signature), signers).serialize(serializer)
             },
-            Self::SlhDsa(certificate) => {
+            Self::Hybrid(certificate) => {
                 <(TaggedBase64, BitVec)>::from(certificate).serialize(serializer)
             },
             Self::Dual(aggregate, certificate) => {

@@ -129,7 +129,7 @@ fn signer_id_for_an_epoch_not_in_memory_from_the_first_slh_dsa_epoch_is_the_slh_
             assert_not_in_memory(&coordinator, epoch);
             assert_eq!(
                 *signer.id(Some(epoch)),
-                form_key(validator, SchemeId::SlhDsa),
+                form_key(validator, SchemeId::Hybrid),
                 "validator {index}, epoch {epoch}"
             );
         }
@@ -151,11 +151,11 @@ fn signer_signs_with_slh_dsa_for_an_epoch_not_in_memory_from_the_first_slh_dsa_e
             .unwrap_or_else(|err| panic!("epoch {epoch}: the signer signs: {err}"));
 
         assert!(
-            matches!(signature, ConsensusSignature::SlhDsa(_)),
+            matches!(signature, ConsensusSignature::Hybrid(_)),
             "epoch {epoch}: {signature:?}"
         );
         assert!(
-            form_key(validator, SchemeId::SlhDsa).validate(&signature, DATA),
+            form_key(validator, SchemeId::Hybrid).validate(&signature, DATA),
             "epoch {epoch}: the SLH-DSA key validates"
         );
         assert!(
@@ -235,8 +235,8 @@ fn signer_for_an_epoch_in_memory_keeps_the_scheme_of_its_stake_table() {
     for (epoch, scheme) in [
         (FIRST_EPOCH, SchemeId::Bls),
         (FIRST_EPOCH + 1, SchemeId::Bls),
-        (SWITCH_EPOCH, SchemeId::SlhDsa),
-        (EpochNumber::new(7), SchemeId::SlhDsa),
+        (SWITCH_EPOCH, SchemeId::Hybrid),
+        (EpochNumber::new(7), SchemeId::Hybrid),
     ] {
         assert_eq!(
             *signer.id(Some(epoch)),

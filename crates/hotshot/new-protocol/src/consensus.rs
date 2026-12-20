@@ -246,7 +246,7 @@ impl CertificateRelay {
     pub(crate) fn of(scheme: SchemeId) -> Self {
         match scheme {
             SchemeId::Bls => Self::Broadcast,
-            SchemeId::SlhDsa => Self::Withheld,
+            SchemeId::Hybrid => Self::Withheld,
         }
     }
 }

@@ -110,7 +110,7 @@ fn v2_keys_name_the_slh_dsa_key_as_v1_does() {
 #[test]
 fn v2_consensus_key_is_unset_for_a_key_that_is_not_bls() {
     let keys = NodePublicKeys {
-        consensus_key: PubKey::SlhDsa(HybridPubKey::new(
+        consensus_key: PubKey::Hybrid(HybridPubKey::new(
             slh_dsa_key(),
             Ed448PubKey::try_from(&[8; Ed448PubKey::LEN][..]).unwrap(),
         )),

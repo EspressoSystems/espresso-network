@@ -1120,7 +1120,7 @@ impl NodeKeysDataSource for ApiState {
         let consensus_key = config.public_key;
         let own_keys = [
             consensus_key,
-            crate::own_consensus_key(config, SchemeId::SlhDsa),
+            crate::own_consensus_key(config, SchemeId::Hybrid),
         ];
         let eth_account = ctx
             .consensus()

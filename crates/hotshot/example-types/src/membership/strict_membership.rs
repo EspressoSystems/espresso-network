@@ -138,7 +138,7 @@ where
     ///
     /// Two BLS keys may register one SLH-DSA key, as a record that claims another
     /// validator's key does: `registered_bls_key` then gives no BLS key for it.
-    pub fn register_slh_dsa_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
+    pub fn register_hybrid_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
         let mut inner = self.inner.write();
         Arc::make_mut(&mut inner.registered_keys).register(key, slh_dsa_key);
     }
@@ -234,7 +234,7 @@ where
                     .table
                     .stake_table(**epoch)
                     .first()
-                    .is_some_and(|entry| entry.signature_key.scheme() == SchemeId::SlhDsa)
+                    .is_some_and(|entry| entry.signature_key.scheme() == SchemeId::Hybrid)
             })
             .min()
     }
@@ -500,18 +500,18 @@ where
     }
 
     /// A key of an SLH-DSA table is the validator's registered SLH-DSA key
-    /// itself; a BLS key is looked up among the keys [`StrictMembership::register_slh_dsa_key`]
+    /// itself; a BLS key is looked up among the keys [`StrictMembership::register_hybrid_key`]
     /// recorded.
-    fn registered_slh_dsa_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+    fn registered_hybrid_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
         self.stake(key)?;
-        if key.scheme() == SchemeId::SlhDsa {
+        if key.scheme() == SchemeId::Hybrid {
             return Some(key.clone());
         }
         self.registered_keys.slh_dsa_key(key).cloned()
     }
 
     /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
-    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded.
+    /// among the keys [`StrictMembership::register_hybrid_key`] recorded.
     fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
         self.stake(key)?;
         if key.scheme() == SchemeId::Bls {

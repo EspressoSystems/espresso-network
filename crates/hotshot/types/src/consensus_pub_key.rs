@@ -38,8 +38,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConsensusPubKey {
     Bls(BLSPubKey),
-    /// The post-quantum form. It keeps the scheme's name, and holds an SLH-DSA and an Ed448 key.
-    SlhDsa(HybridPubKey),
+    /// The post-quantum form: an SLH-DSA and an Ed448 key.
+    Hybrid(HybridPubKey),
 }
 
 /// A certificate is checked against a stake table of one form, and the form decides the scheme.
@@ -55,11 +55,11 @@ impl SignatureKey for ConsensusPubKey {
     fn validate(&self, signature: &Self::PureAssembledSignatureType, data: &[u8]) -> bool {
         match (self, signature) {
             (Self::Bls(key), ConsensusSignature::Bls(_)) => key.validate(signature, data),
-            (Self::SlhDsa(key), ConsensusSignature::SlhDsa(signature)) => {
+            (Self::Hybrid(key), ConsensusSignature::Hybrid(signature)) => {
                 key.verify(data, signature).is_ok()
             },
-            (Self::Bls(_), ConsensusSignature::SlhDsa(_))
-            | (Self::SlhDsa(_), ConsensusSignature::Bls(_))
+            (Self::Bls(_), ConsensusSignature::Hybrid(_))
+            | (Self::Hybrid(_), ConsensusSignature::Bls(_))
             | (_, ConsensusSignature::Dual(..) | ConsensusSignature::Placeholder) => false,
         }
     }
@@ -88,7 +88,7 @@ impl SignatureKey for ConsensusPubKey {
         data: &[u8],
     ) -> bool {
         match (self, registered, signature) {
-            (Self::Bls(key), Self::SlhDsa(registered), ConsensusSignature::Dual(bls, hybrid)) => {
+            (Self::Bls(key), Self::Hybrid(registered), ConsensusSignature::Dual(bls, hybrid)) => {
                 verify_bls(key, data, bls) && registered.verify(data, hybrid).is_ok()
             },
             _ => false,
@@ -129,7 +129,7 @@ impl SignatureKey for ConsensusPubKey {
         // the whole registered key, relies on that rule; this check does not.
         let mut used = BTreeSet::new();
         for (entry, slh_dsa, ed448) in certificate.signer_signatures() {
-            let Some(Some(Self::SlhDsa(pair))) = registered.get(entry) else {
+            let Some(Some(Self::Hybrid(pair))) = registered.get(entry) else {
                 return Err(SignatureError::ParameterError(format!(
                     "stake table entry {entry} signed without a registered SLH-DSA key"
                 )));
@@ -151,7 +151,7 @@ impl SignatureKey for ConsensusPubKey {
     fn scheme(&self) -> SchemeId {
         match self {
             Self::Bls(_) => SchemeId::Bls,
-            Self::SlhDsa(_) => SchemeId::SlhDsa,
+            Self::Hybrid(_) => SchemeId::Hybrid,
         }
     }
 
@@ -162,7 +162,7 @@ impl SignatureKey for ConsensusPubKey {
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
         match scheme {
             SchemeId::Bls => BLSPubKey::sign(private_key, data, SchemeId::Bls),
-            SchemeId::SlhDsa => sign_hybrid(private_key, data).map(ConsensusSignature::SlhDsa),
+            SchemeId::Hybrid => sign_hybrid(private_key, data).map(ConsensusSignature::Hybrid),
         }
     }
 
@@ -173,7 +173,7 @@ impl SignatureKey for ConsensusPubKey {
     fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self> {
         match scheme {
             SchemeId::Bls => Some(Self::from_private(private_key)),
-            SchemeId::SlhDsa => Some(Self::SlhDsa(HybridPubKey::new(
+            SchemeId::Hybrid => Some(Self::Hybrid(HybridPubKey::new(
                 private_key.slh_dsa()?.public_key(),
                 private_key.ed448()?.public_key(),
             ))),
@@ -183,7 +183,7 @@ impl SignatureKey for ConsensusPubKey {
     fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::Bls(key) => key.to_bytes(),
-            Self::SlhDsa(key) => key.to_bytes().to_vec(),
+            Self::Hybrid(key) => key.to_bytes().to_vec(),
         }
     }
 
@@ -192,7 +192,7 @@ impl SignatureKey for ConsensusPubKey {
     fn from_bytes(bytes: &[u8]) -> Result<Self, SerializationError> {
         if bytes.len() == HybridPubKey::LEN {
             HybridPubKey::try_from(bytes)
-                .map(Self::SlhDsa)
+                .map(Self::Hybrid)
                 .map_err(|_| SerializationError::InvalidData)
         } else {
             BLSPubKey::from_bytes(bytes).map(Self::Bls)
@@ -240,7 +240,7 @@ impl SignatureKey for ConsensusPubKey {
                 data,
                 qc,
             ),
-            (SchemeId::SlhDsa, ConsensusQc::SlhDsa(certificate)) => {
+            (SchemeId::Hybrid, ConsensusQc::Hybrid(certificate)) => {
                 let entries = hybrid_entries(real_qc_pp.stake_entries)?;
                 let params = HybridQcParams {
                     entries: &entries,
@@ -261,7 +261,7 @@ impl SignatureKey for ConsensusPubKey {
     ) -> Result<Vec<Self>, SignatureError> {
         match (table_scheme(real_qc_pp.stake_entries)?, qc) {
             (SchemeId::Bls, ConsensusQc::Bls(..) | ConsensusQc::Dual(..))
-            | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_)) => {
+            | (SchemeId::Hybrid, ConsensusQc::Hybrid(_)) => {
                 signers_by_bits(real_qc_pp.stake_entries, qc.signer_bits())
             },
             _ => Err(form_mismatch("certificate")),
@@ -291,14 +291,14 @@ impl SignatureKey for ConsensusPubKey {
                 ),
                 signatures,
             ),
-            SchemeId::SlhDsa => {
+            SchemeId::Hybrid => {
                 let entries = hybrid_entries(real_qc_pp.stake_entries)?;
                 let params = HybridQcParams {
                     entries: &entries,
                     threshold: real_qc_pp.threshold,
                 };
                 HybridQc::assemble(&params, &hybrid_signatures(signatures)?)
-                    .map(ConsensusQc::SlhDsa)
+                    .map(ConsensusQc::Hybrid)
                     .map_err(hybrid_qc_error)
             },
         }
@@ -321,7 +321,7 @@ impl From<BLSPubKey> for ConsensusPubKey {
 
 impl From<HybridPubKey> for ConsensusPubKey {
     fn from(key: HybridPubKey) -> Self {
-        Self::SlhDsa(key)
+        Self::Hybrid(key)
     }
 }
 
@@ -329,7 +329,7 @@ impl From<&ConsensusPubKey> for TaggedBase64 {
     fn from(key: &ConsensusPubKey) -> Self {
         match key {
             ConsensusPubKey::Bls(key) => key.into(),
-            ConsensusPubKey::SlhDsa(key) => key.into(),
+            ConsensusPubKey::Hybrid(key) => key.into(),
         }
     }
 }
@@ -351,7 +351,7 @@ impl TryFrom<&TaggedBase64> for ConsensusPubKey {
                 .map_err(|err| malformed(tag, err))
         } else if tag == HybridPubKey::TAG {
             HybridPubKey::try_from(tagged)
-                .map(Self::SlhDsa)
+                .map(Self::Hybrid)
                 .map_err(|err| malformed(tag, err))
         } else {
             Err(ConsensusDecodeError::UnknownTag(tag))
@@ -380,7 +380,7 @@ impl Hash for ConsensusPubKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Self::Bls(key) => key.hash(state),
-            Self::SlhDsa(key) => key.hash(state),
+            Self::Hybrid(key) => key.hash(state),
         }
     }
 }
@@ -414,7 +414,7 @@ impl ToFieldsLightClientCompat for ConsensusPubKey {
     fn to_fields(&self) -> Vec<CircuitField> {
         match self {
             Self::Bls(key) => key.to_fields(),
-            Self::SlhDsa(key) => key.to_fields(),
+            Self::Hybrid(key) => key.to_fields(),
         }
     }
 }
@@ -444,7 +444,7 @@ fn bls_entries(
 ) -> Result<Vec<StakeTableEntry<BLSPubKey>>, SignatureError> {
     bare_entries(entries, |key| match key {
         ConsensusPubKey::Bls(key) => Some(key),
-        ConsensusPubKey::SlhDsa(_) => None,
+        ConsensusPubKey::Hybrid(_) => None,
     })
 }
 
@@ -453,7 +453,7 @@ fn hybrid_entries(
     entries: &[StakeTableEntry<ConsensusPubKey>],
 ) -> Result<Vec<StakeTableEntry<HybridPubKey>>, SignatureError> {
     bare_entries(entries, |key| match key {
-        ConsensusPubKey::SlhDsa(key) => Some(key),
+        ConsensusPubKey::Hybrid(key) => Some(key),
         ConsensusPubKey::Bls(_) => None,
     })
 }
@@ -498,7 +498,7 @@ fn hybrid_signatures(
     signatures
         .iter()
         .map(|(&index, signature)| match signature {
-            ConsensusSignature::SlhDsa(signature) => Ok((index, signature.clone())),
+            ConsensusSignature::Hybrid(signature) => Ok((index, signature.clone())),
             ConsensusSignature::Bls(_)
             | ConsensusSignature::Dual(..)
             | ConsensusSignature::Placeholder => Err(form_mismatch("signature")),

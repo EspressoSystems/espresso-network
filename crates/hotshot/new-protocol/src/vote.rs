@@ -245,7 +245,7 @@ impl<T: NodeType> UpgradeTally<T> {
     fn registered_key_of_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> Option<T::SignatureKey> {
         let commit = vote_commitment(vote, &self.upgrade_lock)?;
         let signer = vote.signing_key();
-        let Some(registered) = self.membership.registered_slh_dsa_key(&signer) else {
+        let Some(registered) = self.membership.registered_hybrid_key(&signer) else {
             warn!(view = %vote.view_number(), %signer, "upgrade vote from a voter without a registered SLH-DSA key");
             return None;
         };

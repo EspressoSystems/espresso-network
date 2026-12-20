@@ -2,7 +2,7 @@
 //! signature scheme to use.
 //!
 //! A `BLSPubKey` signs and has a public key only for `SchemeId::Bls`, as
-//! before. For `SchemeId::SlhDsa` it has neither, even when its private key
+//! before. For `SchemeId::Hybrid` it has neither, even when its private key
 //! holds an SLH-DSA secret.
 
 use hotshot_types::{
@@ -16,7 +16,7 @@ const DATA: &[u8] = &[7; 32];
 const OTHER_DATA: &[u8] = &[8; 32];
 
 /// Every signature scheme.
-const SCHEMES: [SchemeId; 2] = [SchemeId::Bls, SchemeId::SlhDsa];
+const SCHEMES: [SchemeId; 2] = [SchemeId::Bls, SchemeId::Hybrid];
 
 /// The BLS scheme signs the data with the BLS key: the signature verifies
 /// under the public key of the private key, also for empty data.
@@ -94,7 +94,7 @@ fn bls_scheme_gives_the_same_signature_for_the_same_key_and_data() {
 fn slh_dsa_scheme_fails_to_sign_with_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
         for data in [DATA, &[][..]] {
-            let result = BLSPubKey::sign(&private_key, data, SchemeId::SlhDsa);
+            let result = BLSPubKey::sign(&private_key, data, SchemeId::Hybrid);
 
             assert!(
                 result.is_err(),
@@ -124,7 +124,7 @@ fn from_private_for_bls_is_the_public_key_of_the_pair() {
 #[test]
 fn from_private_for_slh_dsa_is_none_for_a_bls_key() {
     for (public_key, private_key) in key_pairs() {
-        let key = BLSPubKey::from_private_for(&private_key, SchemeId::SlhDsa);
+        let key = BLSPubKey::from_private_for(&private_key, SchemeId::Hybrid);
 
         assert_eq!(key, None, "key {public_key}");
     }

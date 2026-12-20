@@ -1861,7 +1861,7 @@ fn test_certificate_relay_follows_the_signature_scheme() {
         CertificateRelay::Broadcast
     );
     assert_eq!(
-        CertificateRelay::of(SchemeId::SlhDsa),
+        CertificateRelay::of(SchemeId::Hybrid),
         CertificateRelay::Withheld
     );
 }

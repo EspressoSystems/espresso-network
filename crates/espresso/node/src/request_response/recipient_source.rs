@@ -169,7 +169,7 @@ mod tests {
 
     /// The post-quantum key (SLH-DSA and Ed448) of the participant with index `i`.
     fn slh_dsa_key(i: u8) -> PubKey {
-        PubKey::SlhDsa(HybridPubKey::new(
+        PubKey::Hybrid(HybridPubKey::new(
             SlhDsaPrivKey::from_seed(&[i + 1; 48])
                 .expect("a seed of the right length")
                 .public_key(),
@@ -265,14 +265,14 @@ mod tests {
         let membership = responder_membership(&memberships, EpochNumber::new(FIRST_EPOCH)).unwrap();
         assert_eq!(
             membership.signature_scheme(),
-            SchemeId::SlhDsa,
+            SchemeId::Hybrid,
             "setup: the stake table is an SLH-DSA table"
         );
 
         for epoch in [EpochNumber::new(FIRST_EPOCH), EpochNumber::genesis()] {
             assert_eq!(
                 request_scheme(&memberships, epoch),
-                SchemeId::SlhDsa,
+                SchemeId::Hybrid,
                 "epoch {epoch}"
             );
         }

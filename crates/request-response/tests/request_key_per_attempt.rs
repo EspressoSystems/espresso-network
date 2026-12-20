@@ -186,7 +186,7 @@ fn participant(i: u8) -> Participant {
         ConsensusPrivKey::new(bls_only.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448));
     Participant {
         bls: Key::from_private_for(&private_key, SchemeId::Bls).unwrap(),
-        slh_dsa: Key::from_private_for(&private_key, SchemeId::SlhDsa).unwrap(),
+        slh_dsa: Key::from_private_for(&private_key, SchemeId::Hybrid).unwrap(),
         private_key,
     }
 }

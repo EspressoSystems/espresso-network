@@ -79,7 +79,7 @@ impl SignatureKey for BLSPubKey {
         match signature {
             // This is the validation for QC partial signature before append().
             ConsensusSignature::Bls(signature) => verify_bls(self, data, signature),
-            ConsensusSignature::SlhDsa(_)
+            ConsensusSignature::Hybrid(_)
             | ConsensusSignature::Dual(..)
             | ConsensusSignature::Placeholder => false,
         }
@@ -97,7 +97,7 @@ impl SignatureKey for BLSPubKey {
         matches!(signature, ConsensusSignature::Placeholder)
     }
 
-    /// A BLS key has no SLH-DSA form, so it has no dual form either.
+    /// A BLS key has no hybrid form, so it has no dual form either.
     fn sign_dual(
         _private_key: &Self::PrivateKey,
         _data: &[u8],
@@ -130,7 +130,7 @@ impl SignatureKey for BLSPubKey {
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
         match scheme {
             SchemeId::Bls => sign_bls(sk.bls(), data).map(ConsensusSignature::Bls),
-            SchemeId::SlhDsa => Err(SignatureError::ParameterError(
+            SchemeId::Hybrid => Err(SignatureError::ParameterError(
                 "a BLS key signs only with its BLS secret".to_string(),
             )),
         }
@@ -143,7 +143,7 @@ impl SignatureKey for BLSPubKey {
     fn from_private_for(private_key: &Self::PrivateKey, scheme: SchemeId) -> Option<Self> {
         match scheme {
             SchemeId::Bls => Some(Self::from_private(private_key)),
-            SchemeId::SlhDsa => None,
+            SchemeId::Hybrid => None,
         }
     }
 
@@ -220,7 +220,7 @@ impl SignatureKey for BLSPubKey {
             .iter()
             .map(|(&index, signature)| match signature {
                 ConsensusSignature::Bls(signature) => Ok((index, signature.clone())),
-                ConsensusSignature::SlhDsa(_) => Err(not_bls("an SLH-DSA signature")),
+                ConsensusSignature::Hybrid(_) => Err(not_bls("a hybrid signature")),
                 ConsensusSignature::Dual(..) => Err(not_bls("a dual signature")),
                 ConsensusSignature::Placeholder => Err(not_bls("a placeholder")),
             })
@@ -291,7 +291,7 @@ pub(crate) fn verify_bls(key: &BLSPubKey, data: &[u8], signature: &BLSSignature)
 fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> {
     match qc {
         ConsensusQc::Bls(signature, signers) => Ok((signature.clone(), signers.clone())),
-        ConsensusQc::SlhDsa(_) => Err(not_bls("an SLH-DSA certificate")),
+        ConsensusQc::Hybrid(_) => Err(not_bls("a hybrid certificate")),
         ConsensusQc::Dual(..) => Err(not_bls("a dual certificate")),
     }
 }
