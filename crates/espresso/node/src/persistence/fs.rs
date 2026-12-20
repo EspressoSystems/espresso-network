@@ -3004,6 +3004,83 @@ mod test {
         );
     }
 
+    /// A stake file ends with the bincode index of its scheme: 0 for BLS, 1 for the post-quantum
+    /// scheme.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_stake_file_ends_with_the_scheme_index() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let stake = authenticated_map(validators_with_both_keys());
+        let cases = [
+            (3, SchemeId::Bls, [0, 0, 0, 0]),
+            (4, post_quantum_scheme(), [1, 0, 0, 0]),
+        ];
+        for (epoch, scheme, index) in cases {
+            storage
+                .store_stake(EpochNumber::new(epoch), stake.clone(), None, None, scheme)
+                .await
+                .unwrap();
+
+            let bytes = fs::read(stake_file_path(&storage, epoch).await).unwrap();
+            assert_eq!(bytes[bytes.len() - 4..], index, "epoch {epoch}");
+            let loaded = storage.load_stake(EpochNumber::new(epoch)).await.unwrap();
+            assert_eq!(loaded, Some((stake.clone(), None, None, scheme)));
+        }
+    }
+
+    /// A stake file whose last 4 bytes are the index 1 loads with the post-quantum scheme, and one
+    /// whose last 4 bytes are the index 0 with BLS.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_stake_file_scheme_index_loads_as_its_scheme() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let storage = Persistence::options(&tmp).create().await.unwrap();
+        let stake = authenticated_map(validators_with_both_keys());
+        storage
+            .store_stake(
+                EpochNumber::new(5),
+                stake.clone(),
+                None,
+                None,
+                SchemeId::Bls,
+            )
+            .await
+            .unwrap();
+        let path = stake_file_path(&storage, 5).await;
+        let mut bytes = fs::read(&path).unwrap();
+        let scheme_start = bytes.len() - 4;
+
+        for (index, scheme) in [
+            ([1, 0, 0, 0], post_quantum_scheme()),
+            ([0, 0, 0, 0], SchemeId::Bls),
+        ] {
+            bytes[scheme_start..].copy_from_slice(&index);
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                storage.load_stake(EpochNumber::new(5)).await.unwrap(),
+                Some((stake.clone(), None, None, scheme)),
+                "index {index:?}"
+            );
+        }
+    }
+
+    async fn stake_file_path(storage: &Persistence, epoch: u64) -> PathBuf {
+        storage
+            .inner
+            .read()
+            .await
+            .stake_table_dir_path()
+            .join(format!("{epoch}.txt"))
+    }
+
+    /// The scheme at bincode index 1, so that no test names its variant.
+    fn post_quantum_scheme() -> SchemeId {
+        bincode::deserialize(&1u32.to_le_bytes()).unwrap()
+    }
+
     /// A one-validator stake table stored before the SLH-DSA key. With one validator, the new
     /// layout's extra field lines up with the reward and hash tags, so only the end of the input
     /// stops it; every reward and hash combination must still fall back to the old layout.
