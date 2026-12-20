@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use alloy::signers::local::coins_bip39::{English, Mnemonic};
 use anyhow::{Context, bail};
@@ -131,6 +134,24 @@ pub struct KeySet {
     pub ed448: Option<Ed448PrivKey>,
 }
 
+/// The keys as configured: what the flags give, a mnemonic derives or a key file holds. Unlike
+/// [`KeySet`], a missing x25519 key stays missing, so a caller that registers keys can refuse to
+/// go on instead of registering a key the node does not keep.
+#[derive(Clone, Derivative)]
+#[derivative(Debug)]
+pub struct ConfiguredKeys {
+    #[derivative(Debug = "ignore")]
+    pub staking: BLSPrivKey,
+    #[derivative(Debug = "ignore")]
+    pub state: StateSignKey,
+    #[derivative(Debug = "ignore")]
+    pub x25519: Option<x25519::SecretKey>,
+    #[derivative(Debug = "ignore")]
+    pub slh_dsa: Option<SlhDsaPrivKey>,
+    #[derivative(Debug = "ignore")]
+    pub ed448: Option<Ed448PrivKey>,
+}
+
 /// Whether a node built with `max_supported` as its highest protocol version must have an SLH-DSA
 /// secret to start.
 pub fn slh_dsa_secret_required(max_supported: Version) -> bool {
@@ -182,6 +203,13 @@ impl KeySet {
 
     /// Derive a keyset from a mnemonic, at `index` or 0.
     pub fn from_mnemonic(mnemonic: Mnemonic<English>, index: Option<u64>) -> anyhow::Result<Self> {
+        ConfiguredKeys::from_mnemonic(mnemonic, index)?.into_key_set_or_random_x25519()
+    }
+}
+
+impl ConfiguredKeys {
+    /// The keys a mnemonic derives at `index` or 0. A mnemonic derives every key.
+    pub fn from_mnemonic(mnemonic: Mnemonic<English>, index: Option<u64>) -> anyhow::Result<Self> {
         Self::try_from(KeySetOptions {
             mnemonic: Some(mnemonic),
             index,
@@ -193,9 +221,60 @@ impl KeySet {
             private_ed448_key: None,
         })
     }
+
+    /// The keys a key file holds, read as `espresso-node` reads it.
+    pub fn from_key_file(path: &Path) -> anyhow::Result<Self> {
+        Self::try_from(KeySetOptions {
+            mnemonic: None,
+            index: None,
+            key_file: Some(path.to_path_buf()),
+            private_staking_key: None,
+            private_state_key: None,
+            private_x25519_key: None,
+            private_slh_dsa_key: None,
+            private_ed448_key: None,
+        })
+    }
+
+    /// The key set a node starts with: a missing x25519 key is replaced by a random one, which
+    /// changes at every start. Only a node may take this step: a key registered on L1 must be one
+    /// the node keeps.
+    pub fn into_key_set_or_random_x25519(self) -> anyhow::Result<KeySet> {
+        // TODO: remove this fallback once the network upgrades to NEW_PROTOCOL_VERSION and x25519
+        // keys become required. For now, generate a random key so existing deployments without an
+        // x25519 key configured can still start.
+        let x25519 = match self.x25519 {
+            Some(key) => key,
+            None => {
+                tracing::warn!(
+                    "No x25519 key provided, generating a random ephemeral key. A persistent key \
+                     (via ESPRESSO_NODE_PRIVATE_X25519_KEY or mnemonic) will be required for the \
+                     Cliquenet protocol upgrade."
+                );
+                x25519::Keypair::generate()
+                    .context("generating random x25519 key")?
+                    .secret_key()
+            },
+        };
+        Ok(KeySet {
+            staking: self.staking,
+            state: self.state,
+            x25519,
+            slh_dsa: self.slh_dsa,
+            ed448: self.ed448,
+        })
+    }
 }
 
 impl TryFrom<KeySetOptions> for KeySet {
+    type Error = anyhow::Error;
+
+    fn try_from(opt: KeySetOptions) -> Result<Self, Self::Error> {
+        ConfiguredKeys::try_from(opt)?.into_key_set_or_random_x25519()
+    }
+}
+
+impl TryFrom<KeySetOptions> for ConfiguredKeys {
     type Error = anyhow::Error;
 
     fn try_from(opt: KeySetOptions) -> Result<Self, Self::Error> {
@@ -280,8 +359,8 @@ impl TryFrom<KeySetOptions> for KeySet {
                     "ESPRESSO_NODE_PRIVATE_STATE_KEY",
                 )?);
             }
-            // Tolerate missing x25519 key (falls through to random generation)
-            // but still fail on malformed.
+            // Tolerate a missing x25519 key (it stays missing; only a node replaces it with a
+            // random one) but still fail on a malformed one.
             if x25519.is_none()
                 && let Some(raw) = lookup_key_file_var(&vars, "ESPRESSO_NODE_PRIVATE_X25519_KEY")
             {
@@ -311,23 +390,6 @@ impl TryFrom<KeySetOptions> for KeySet {
 
         let (Some(staking), Some(state)) = (staking, state) else {
             bail!("neither mnemonic, key file nor full set of private keys was provided")
-        };
-
-        // TODO: remove this fallback once the network upgrades to NEW_PROTOCOL_VERSION and x25519
-        // keys become required. For now, generate a random key so existing deployments without an
-        // x25519 key configured can still start.
-        let x25519 = match x25519 {
-            Some(key) => key,
-            None => {
-                tracing::warn!(
-                    "No x25519 key provided, generating a random ephemeral key. A persistent key \
-                     (via ESPRESSO_NODE_PRIVATE_X25519_KEY or mnemonic) will be required for the \
-                     Cliquenet protocol upgrade."
-                );
-                x25519::Keypair::generate()
-                    .context("generating random x25519 key")?
-                    .secret_key()
-            },
         };
 
         Ok(Self {
