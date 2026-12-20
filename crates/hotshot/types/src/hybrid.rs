@@ -324,6 +324,11 @@ impl HybridQc {
         &self.ed448
     }
 
+    /// SHA-256 of the SLH-DSA halves' digest, then the Ed448 halves joined end to end.
+    pub(crate) fn signatures_digest(&self) -> &[u8; 32] {
+        &self.signatures_digest
+    }
+
     /// Each signer's stake table index and the two halves of its signature, in the order of the
     /// set signer bits.
     pub(crate) fn signer_signatures(
@@ -357,7 +362,7 @@ impl HybridQc {
     }
 
     /// The hybrid signatures joined end to end, as the certificate's tagged value holds them.
-    fn joined_signatures(&self) -> Vec<u8> {
+    pub(crate) fn joined_signatures(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.ed448.len() * HybridSignature::LEN);
         for (_, slh_dsa, ed448) in self.signer_signatures() {
             bytes.extend_from_slice(slh_dsa.as_bytes());
@@ -367,7 +372,10 @@ impl HybridQc {
     }
 
     /// The certificate of `signers` whose hybrid signatures `bytes` holds, joined end to end.
-    fn from_joined_signatures(signers: BitVec, bytes: &[u8]) -> Result<Self, HybridQcError> {
+    pub(crate) fn from_joined_signatures(
+        signers: BitVec,
+        bytes: &[u8],
+    ) -> Result<Self, HybridQcError> {
         // A chunk fails to parse only if it is short, and only the last one of a value whose
         // length is not a multiple of a signature's is short.
         let signatures = bytes

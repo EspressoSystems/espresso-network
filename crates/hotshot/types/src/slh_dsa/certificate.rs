@@ -161,7 +161,7 @@ impl<P: ParameterSet> Certificate<P> {
     }
 
     /// The signatures joined end to end, as the certificate's tagged value holds them.
-    pub(crate) fn joined_signatures(&self) -> Vec<u8> {
+    fn joined_signatures(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.signatures.len() * P::SIGNATURE_LEN);
         for signature in &self.signatures {
             bytes.extend_from_slice(signature.as_bytes());
@@ -175,10 +175,7 @@ impl<P: ParameterSet> Certificate<P> {
     }
 
     /// The certificate of `signers` whose signatures `bytes` holds, joined end to end.
-    pub(crate) fn from_joined_signatures(
-        signers: BitVec,
-        bytes: &[u8],
-    ) -> Result<Self, CertificateError> {
+    fn from_joined_signatures(signers: BitVec, bytes: &[u8]) -> Result<Self, CertificateError> {
         // A chunk fails to parse only if it is short, and only the last one of a value whose
         // length is not a multiple of a signature's is short.
         let signatures = bytes

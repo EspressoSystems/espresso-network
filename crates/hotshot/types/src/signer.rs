@@ -111,11 +111,11 @@ impl<T: NodeType> Signer<T> {
         self.for_epoch(epoch).id()
     }
 
-    /// Signs `data` with both the BLS and the SLH-DSA secret, for a vote of
-    /// `epoch` for an upgrade to the signing version.
+    /// Signs `data` with the BLS, the SLH-DSA and the Ed448 secret, for a vote
+    /// of `epoch` for an upgrade to the signing version.
     ///
     /// It first checks, as [`Signer::check_dual_key`] does, that the node's
-    /// SLH-DSA key is the one registered for it in `epoch`.
+    /// SLH-DSA and Ed448 keys are the pair registered for it in `epoch`.
     ///
     /// # Errors
     /// If that check fails, or the key cannot sign `data`.
@@ -130,9 +130,8 @@ impl<T: NodeType> Signer<T> {
 
     /// Checks that this node can sign with both its keys in `epoch`: its
     /// private key holds an SLH-DSA and an Ed448 secret, and their public keys are
-    /// the pair registered for the node's BLS key in the epoch's stake table. The
-    /// vote signs with the SLH-DSA secret alone, but a node without the registered
-    /// Ed448 secret could not sign after the switch. It reads memory only.
+    /// the pair registered for the node's BLS key in the epoch's stake table. It
+    /// reads memory only.
     ///
     /// # Errors
     /// Names the check that failed.

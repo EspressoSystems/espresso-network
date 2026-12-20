@@ -17,7 +17,7 @@ use crate::{
     ed448::Ed448PrivKey,
     hybrid::{HybridPrivKey, HybridQc, HybridSignature},
     signature_key::{BLSPrivKey, BLSSignature},
-    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     tagged_bytes::tagged,
     traits::signature_key::PrivateSignatureKey,
     utils::bincode_opts,
@@ -29,9 +29,9 @@ pub enum ConsensusSignature {
     Bls(BLSSignature),
     /// The post-quantum form: an SLH-DSA and an Ed448 signature of one message.
     SlhDsa(HybridSignature),
-    /// A BLS and an SLH-DSA signature over the same data, as a vote for an upgrade to the signing
+    /// A BLS and a hybrid signature over the same data, as a vote for an upgrade to the signing
     /// version carries them.
-    Dual(BLSSignature, SlhDsaSignature),
+    Dual(BLSSignature, HybridSignature),
     /// No signature. A request named by an SLH-DSA key, and a record stored in an SLH-DSA epoch,
     /// carry it instead of a signature; no key validates it.
     Placeholder,
@@ -48,9 +48,9 @@ pub enum ConsensusQc {
     Bls(BLSSignature, BitVec),
     /// The hybrid signatures and their signer bits.
     SlhDsa(HybridQc),
-    /// The BLS aggregate of a BLS stake table's signers, and one SLH-DSA signature for each of
-    /// them, under the one bit vector the SLH-DSA certificate holds.
-    Dual(BLSSignature, SlhDsaQc),
+    /// The BLS aggregate of a BLS stake table's signers, and one hybrid signature for each of
+    /// them, under the one bit vector the hybrid certificate holds.
+    Dual(BLSSignature, HybridQc),
 }
 
 /// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret and an Ed448 secret
@@ -96,7 +96,7 @@ impl ConsensusQc {
             Self::SlhDsa(certificate) => certificate.commitment_bytes(),
             Self::Dual(aggregate, certificate) => [
                 bls_commitment_bytes(aggregate, certificate.signers()).as_slice(),
-                b"slh-dsa signatures digest",
+                b"slh-dsa ed448 signatures digest",
                 certificate.signatures_digest(),
             ]
             .concat(),
@@ -210,9 +210,9 @@ impl From<&ConsensusSignature> for TaggedBase64 {
         match signature {
             ConsensusSignature::Bls(signature) => signature.into(),
             ConsensusSignature::SlhDsa(signature) => signature.into(),
-            ConsensusSignature::Dual(bls, slh_dsa) => tagged(
+            ConsensusSignature::Dual(bls, hybrid) => tagged(
                 ConsensusParameterSet::DUAL_SIGNATURE_TAG,
-                &[bls_bytes(bls).as_slice(), slh_dsa.as_bytes()].concat(),
+                &[bls_bytes(bls), hybrid.to_bytes()].concat(),
             ),
             ConsensusSignature::Placeholder => tagged(PLACEHOLDER_SIGNATURE_TAG, &[]),
         }
@@ -312,32 +312,32 @@ fn bls_commitment_bytes(signature: &BLSSignature, signers: &BitSlice) -> Vec<u8>
     bytes
 }
 
-/// The dual signature a tagged value holds: the BLS signature's bytes, then the SLH-DSA
+/// The dual signature a tagged value holds: the BLS signature's bytes, then the hybrid
 /// signature's, whose length is fixed.
 fn dual_signature(value: &[u8]) -> Result<ConsensusSignature, String> {
     let bls_len = value
         .len()
-        .checked_sub(ConsensusParameterSet::SIGNATURE_LEN)
-        .ok_or("shorter than an SLH-DSA signature")?;
-    let (bls, slh_dsa) = value.split_at(bls_len);
-    let slh_dsa = SlhDsaSignature::try_from(slh_dsa).map_err(|err| err.to_string())?;
-    Ok(ConsensusSignature::Dual(bls_signature(bls)?, slh_dsa))
+        .checked_sub(HybridSignature::LEN)
+        .ok_or("shorter than a hybrid signature")?;
+    let (bls, hybrid) = value.split_at(bls_len);
+    let hybrid = HybridSignature::try_from(hybrid).map_err(|err| err.to_string())?;
+    Ok(ConsensusSignature::Dual(bls_signature(bls)?, hybrid))
 }
 
 /// The dual certificate of `signers` a tagged value holds: the BLS aggregate's bytes, then one
-/// SLH-DSA signature for each signer.
+/// hybrid signature for each signer.
 fn dual_certificate(value: &[u8], signers: BitVec) -> Result<ConsensusQc, String> {
-    let slh_dsa_len = signers
+    let hybrid_len = signers
         .count_ones()
-        .checked_mul(ConsensusParameterSet::SIGNATURE_LEN)
+        .checked_mul(HybridSignature::LEN)
         .ok_or("too many signers")?;
     let bls_len = value
         .len()
-        .checked_sub(slh_dsa_len)
-        .ok_or("shorter than the signers' SLH-DSA signatures")?;
+        .checked_sub(hybrid_len)
+        .ok_or("shorter than the signers' hybrid signatures")?;
     let (aggregate, signatures) = value.split_at(bls_len);
     let certificate =
-        SlhDsaQc::from_joined_signatures(signers, signatures).map_err(|err| err.to_string())?;
+        HybridQc::from_joined_signatures(signers, signatures).map_err(|err| err.to_string())?;
     Ok(ConsensusQc::Dual(bls_signature(aggregate)?, certificate))
 }
 

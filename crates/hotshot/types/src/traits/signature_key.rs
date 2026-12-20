@@ -166,19 +166,19 @@ pub trait SignatureKey:
     /// Whether `signature` is the placeholder of [`SignatureKey::placeholder_signature`].
     fn is_placeholder(signature: &Self::PureAssembledSignatureType) -> bool;
 
-    /// Sign `data` with both the BLS and the SLH-DSA secret of `private_key`, as a vote for an
-    /// upgrade to the signing version is signed.
+    /// Sign `data` with the BLS secret and the post-quantum secrets of `private_key`, as a vote for
+    /// an upgrade to the signing version is signed.
     ///
     /// # Errors
-    /// If `private_key` holds no SLH-DSA secret, or the key type has no dual form.
+    /// If `private_key` lacks a post-quantum secret, or the key type has no dual form.
     fn sign_dual(
         private_key: &Self::PrivateKey,
         data: &[u8],
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError>;
 
     /// Whether `signature` is a dual signature over `data` whose BLS half verifies under `self`,
-    /// a BLS key, and whose SLH-DSA half verifies under the SLH-DSA half of `registered`, the
-    /// post-quantum key registered for the same validator.
+    /// a BLS key, and whose post-quantum half verifies under `registered`, the post-quantum key
+    /// registered for the same validator.
     ///
     /// [`SignatureKey::validate`] accepts no dual signature, so this is the only way one counts.
     fn validate_dual(
@@ -189,11 +189,11 @@ pub trait SignatureKey:
     ) -> bool;
 
     /// Check a dual certificate over `data`: its BLS aggregate and the stake of its signers
-    /// against `real_qc_pp`, a BLS stake table, and the SLH-DSA signature of each signer against
-    /// the SLH-DSA half of the key `registered` holds at the signer's index.
+    /// against `real_qc_pp`, a BLS stake table, and the post-quantum signature of each signer
+    /// against the key `registered` holds at the signer's index.
     ///
     /// `registered` has one entry per stake table entry, `None` where a validator registered no
-    /// SLH-DSA key. [`SignatureKey::check`] accepts no dual certificate.
+    /// post-quantum key. [`SignatureKey::check`] accepts no dual certificate.
     ///
     /// # Errors
     /// If `qc` is not a dual certificate, the table is not a BLS table, `registered` does not fit
