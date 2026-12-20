@@ -205,19 +205,19 @@ pub enum NodeSignatureDestination {
 pub struct NodeSignatureArgs {
     /// The consensus signing key. Used to sign a message to prove ownership of the key.
     ///
-    /// Conflicts with `--espresso-mnemonic`.
+    /// Conflicts with `--espresso-mnemonic` and `--espresso-key-file`.
     #[clap(long, value_parser = parse::parse_bls_priv_key, env = "CONSENSUS_PRIVATE_KEY", required_unless_present_any = ["node_signatures", "espresso_key_source"], conflicts_with = "espresso_key_source")]
     pub consensus_private_key: Option<BLSPrivKey>,
 
     /// The state signing key.
     ///
-    /// Conflicts with `--espresso-mnemonic`.
+    /// Conflicts with `--espresso-mnemonic` and `--espresso-key-file`.
     #[clap(long, value_parser = parse::parse_state_priv_key, env = "STATE_PRIVATE_KEY", required_unless_present_any = ["node_signatures", "espresso_key_source"], conflicts_with = "espresso_key_source")]
     pub state_private_key: Option<StateSignKey>,
 
     /// Path to file or "-" for stdin (format auto-detected)
     ///
-    /// Conflicts with `--espresso-mnemonic`.
+    /// Conflicts with `--espresso-mnemonic` and `--espresso-key-file`.
     #[clap(long, required_unless_present_all = ["consensus_private_key", "state_private_key"], required_unless_present_any = ["espresso_key_source"], conflicts_with = "espresso_key_source")]
     pub node_signatures: Option<PathBuf>,
 

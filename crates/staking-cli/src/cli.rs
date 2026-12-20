@@ -131,7 +131,8 @@ async fn resolve_block_number(provider: &impl Provider, block: Option<BlockId>) 
 }
 
 /// clap already requires one of the two, so this only guards non-CLI construction.
-const X25519_KEY_REQUIRED: &str = "--x25519-key or --espresso-mnemonic is required";
+const X25519_KEY_REQUIRED: &str =
+    "--x25519-key, --espresso-mnemonic or --espresso-key-file is required";
 
 fn exit_err(msg: impl AsRef<str>, err: impl core::fmt::Display) -> ! {
     output_error(format!("{}: {err}", msg.as_ref()))
@@ -377,11 +378,12 @@ fn pq_proofs(
         return Ok(Some(pq.clone()));
     }
     let Some((slh_dsa, ed448)) = pq_keys.keys(espresso_key_args)? else {
-        anyhow::bail!(
+        return Err(espresso_key_args.pq_keys_missing(
             "StakeTable V4 needs the post-quantum proofs: a --node-signatures payload that \
              carries them (export-node-signatures with both post-quantum keys), or \
-             --slh-dsa-private-key and --ed448-private-key, or --espresso-mnemonic"
-        );
+             --slh-dsa-private-key and --ed448-private-key, or --espresso-mnemonic or \
+             --espresso-key-file",
+        ));
     };
     Ok(Some(PqProofs::create(payload.address, &slh_dsa, &ed448)?))
 }
@@ -918,8 +920,8 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                      deprecated."
                 );
             }
-            // Only V3 and V4 record an x25519 key, and V1 and V2 reject one, so the mnemonic must
-            // not supply a key the contract cannot store.
+            // Only V3 and V4 record an x25519 key, and V1 and V2 reject one, so the mnemonic or key
+            // file must not supply a key the contract cannot store.
             let records_network_config = match version {
                 StakeTableContractVersion::V1 | StakeTableContractVersion::V2 => false,
                 StakeTableContractVersion::V3 | StakeTableContractVersion::V4 => true,
@@ -933,8 +935,8 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
             };
             if records_network_config && (x25519_key.is_none() || p2p_addr.is_none()) {
                 anyhow::bail!(
-                    "{version:?} stake table requires --p2p-addr and either --x25519-key or \
-                     --espresso-mnemonic for registration"
+                    "{version:?} stake table requires --p2p-addr and either --x25519-key, \
+                     --espresso-mnemonic or --espresso-key-file for registration"
                 );
             }
             if !config.export_calldata {
