@@ -1,6 +1,6 @@
-//! The dual forms of the consensus signature and certificate: a BLS and an SLH-DSA signature over
-//! the same data, as a vote for an upgrade to the signing version carries them, and the
-//! certificate of such votes.
+//! The dual forms of the consensus signature and certificate: a BLS and a hybrid (SLH-DSA and
+//! Ed448) signature over the same data, as a vote for an upgrade to the signing version carries
+//! them, and the certificate of such votes.
 //!
 //! A dual value encodes under its own tags, so a binary of the 0.7 release, which reads a bare
 //! BLS signature and a bare BLS pair, rejects it.
@@ -16,13 +16,10 @@ use hotshot_types::{
     },
     data::{EpochNumber, ViewNumber},
     ed448::Ed448PrivKey,
-    hybrid::{HybridQc, HybridQcParams},
+    hybrid::{HybridQc, HybridQcParams, HybridSignature},
     signature_key::{BLSPubKey, BLSSignature},
     simple_vote::UpgradeProposalData2,
-    slh_dsa::{
-        CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc,
-        SlhDsaSignature,
-    },
+    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
     utils::bincode_opts,
@@ -41,75 +38,76 @@ const STAKES: [u8; 4] = [3, 5, 7, 2];
 /// Members 1 and 2 hold 12 stake, which meets `THRESHOLD`.
 const SIGNERS: [usize; 2] = [1, 2];
 const THRESHOLD: u8 = 12;
-const DUAL_SIGNATURE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_SIG";
-const DUAL_CERTIFICATE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_QC";
+const DUAL_SIGNATURE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_ED448_SIG";
+const DUAL_CERTIFICATE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_ED448_QC";
 
-/// The value is the bytes under the bare BLS signature's own tag, then the SLH-DSA signature.
+/// The value is the bytes under the bare BLS signature's own tag, then the hybrid signature: its
+/// SLH-DSA half, then its Ed448 half.
 #[test]
 fn dual_signature_tagged_base64_is_the_bls_bytes_then_the_slh_dsa_bytes() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
-    let value = Sig::Dual(bls.clone(), slh_dsa.clone());
+    let (bls, hybrid) = signature_halves(&validator(0));
+    let value = Sig::Dual(bls.clone(), hybrid.clone());
 
     let tagged = TaggedBase64::from(&value);
     assert_eq!(tagged.tag(), DUAL_SIGNATURE_TAG);
     assert_eq!(tagged.tag(), ConsensusParameterSet::DUAL_SIGNATURE_TAG);
-    assert_eq!(tagged.value(), dual_signature_bytes(&bls, &slh_dsa));
+    assert_eq!(tagged.value(), dual_signature_bytes(&bls, &hybrid));
     assert_eq!(TaggedBase64::from(value.clone()), tagged);
     assert_eq!(Sig::try_from(&tagged).unwrap(), value);
 }
 
 #[test]
 fn dual_signature_encodes_as_its_tagged_base64() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let (bls, hybrid) = signature_halves(&validator(0));
     let expected =
-        TaggedBase64::new(DUAL_SIGNATURE_TAG, &dual_signature_bytes(&bls, &slh_dsa)).unwrap();
+        TaggedBase64::new(DUAL_SIGNATURE_TAG, &dual_signature_bytes(&bls, &hybrid)).unwrap();
 
-    assert_encodes_like(&Sig::Dual(bls, slh_dsa), &expected);
+    assert_encodes_like(&Sig::Dual(bls, hybrid), &expected);
 }
 
 #[test]
 fn dual_signature_round_trips() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let (bls, hybrid) = signature_halves(&validator(0));
 
-    assert_round_trips(&Sig::Dual(bls, slh_dsa));
+    assert_round_trips(&Sig::Dual(bls, hybrid));
 }
 
 /// The value without its last byte is malformed, while the whole value decodes.
 #[test]
 fn dual_signature_one_byte_short_is_rejected() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
-    let bytes = dual_signature_bytes(&bls, &slh_dsa);
+    let (bls, hybrid) = signature_halves(&validator(0));
+    let bytes = dual_signature_bytes(&bls, &hybrid);
     let whole = TaggedBase64::new(DUAL_SIGNATURE_TAG, &bytes).unwrap();
-    assert_eq!(Sig::try_from(&whole).unwrap(), Sig::Dual(bls, slh_dsa));
+    assert_eq!(Sig::try_from(&whole).unwrap(), Sig::Dual(bls, hybrid));
 
     let tagged = TaggedBase64::new(DUAL_SIGNATURE_TAG, &bytes[..bytes.len() - 1]).unwrap();
     assert_malformed_dual_signature(&tagged);
 }
 
-/// A byte between the BLS and the SLH-DSA half is malformed: a BLS signature decodes from the
+/// A byte between the BLS and the hybrid half is malformed: a BLS signature decodes from the
 /// front of its bytes, so the BLS half must be exactly the BLS signature's bytes.
 #[test]
 fn dual_signature_with_a_byte_between_its_halves_is_rejected() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let (bls, hybrid) = signature_halves(&validator(0));
     let bls_bytes = TaggedBase64::from(&bls).value();
     let tagged = TaggedBase64::new(
         DUAL_SIGNATURE_TAG,
-        &[bls_bytes.as_slice(), &[0], slh_dsa.as_bytes()].concat(),
+        &[bls_bytes.as_slice(), &[0], &hybrid_bytes(&hybrid)].concat(),
     )
     .unwrap();
     assert_malformed_dual_signature(&tagged);
 }
 
-/// Bytes of the BLS signature's length that are no compressed curve point, then a valid SLH-DSA
-/// signature, are malformed, while the valid BLS bytes before the same SLH-DSA signature decode.
+/// Bytes of the BLS signature's length that are no compressed curve point, then a valid hybrid
+/// signature, are malformed, while the valid BLS bytes before the same hybrid signature decode.
 #[test]
 fn dual_signature_with_an_invalid_bls_part_is_rejected() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let (bls, hybrid) = signature_halves(&validator(0));
     let whole =
-        TaggedBase64::new(DUAL_SIGNATURE_TAG, &dual_signature_bytes(&bls, &slh_dsa)).unwrap();
+        TaggedBase64::new(DUAL_SIGNATURE_TAG, &dual_signature_bytes(&bls, &hybrid)).unwrap();
     assert_eq!(
         Sig::try_from(&whole).unwrap(),
-        Sig::Dual(bls.clone(), slh_dsa.clone())
+        Sig::Dual(bls.clone(), hybrid.clone())
     );
     let not_a_point = vec![0xff; TaggedBase64::from(&bls).value().len()];
     let bare = TaggedBase64::new("BLS_SIG", &not_a_point).unwrap();
@@ -120,14 +118,14 @@ fn dual_signature_with_an_invalid_bls_part_is_rejected() {
 
     let tagged = TaggedBase64::new(
         DUAL_SIGNATURE_TAG,
-        &[not_a_point.as_slice(), slh_dsa.as_bytes()].concat(),
+        &[not_a_point.as_slice(), &hybrid_bytes(&hybrid)].concat(),
     )
     .unwrap();
     assert_malformed_dual_signature(&tagged);
 }
 
-/// The first element holds the BLS aggregate's bytes and then the SLH-DSA signatures; the second
-/// is the signer bits.
+/// The first element holds the BLS aggregate's bytes and then the hybrid signatures, each its
+/// SLH-DSA half and then its Ed448 half; the second is the signer bits.
 #[test]
 fn dual_certificate_encodes_as_the_pair_of_its_tagged_base64_and_signer_bits() {
     let (aggregate, certificate) = certificate_halves(&validators());
@@ -154,17 +152,17 @@ fn dual_certificate_round_trips() {
     assert_round_trips(&Qc::Dual(aggregate, certificate));
 }
 
-/// One SLH-DSA signature short, or one too many, for the set bits is malformed, while one for
+/// One hybrid signature short, or one too many, for the set bits is malformed, while one for
 /// each set bit decodes.
 #[test]
 fn dual_certificate_with_a_signature_count_other_than_its_signers_is_rejected() {
     let (aggregate, certificate) = certificate_halves(&validators());
-    let signatures = certificate.signatures();
+    let signatures = hybrid_signatures(&certificate);
     assert_eq!(signatures.len(), SIGNERS.len());
-    let pair_of = |signatures: &[&SlhDsaSignature]| {
+    let pair_of = |signatures: &[&HybridSignature]| {
         let mut bytes = TaggedBase64::from(&aggregate).value();
         for signature in signatures {
-            bytes.extend_from_slice(signature.as_bytes());
+            bytes.extend_from_slice(&hybrid_bytes(signature));
         }
         (
             TaggedBase64::new(DUAL_CERTIFICATE_TAG, &bytes).unwrap(),
@@ -203,8 +201,9 @@ fn dual_certificate_signer_bits_are_the_shared_bits() {
 }
 
 /// The bytes of the BLS certificate of the same aggregate and bits, then the label and digest of
-/// the SLH-DSA signatures. They differ from both single-scheme certificates' bytes, and from the
-/// bare SLH-DSA certificate's.
+/// the hybrid signatures: SHA-256 of the SLH-DSA signatures' digest, then the Ed448 signatures.
+/// They differ from both single-scheme certificates' bytes, and from the bare SLH-DSA
+/// certificate's.
 #[test]
 fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest() {
     let validators = validators();
@@ -213,13 +212,18 @@ fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest()
     let hybrid = hybrid_certificate(&validators);
     assert_eq!(hybrid.signers(), certificate.signers());
     let slh_dsa = Qc::SlhDsa(hybrid);
-    let bare_slh_dsa = certificate.commitment_bytes();
+    let bare_slh_dsa = certificate.slh_dsa().commitment_bytes();
+    let mut slh_dsa_digest = Sha256::new();
+    for signature in certificate.slh_dsa().signatures() {
+        slh_dsa_digest.update(signature.as_bytes());
+    }
     let mut digest = Sha256::new();
-    for signature in certificate.signatures() {
+    digest.update(slh_dsa_digest.finalize());
+    for signature in certificate.ed448_signatures() {
         digest.update(signature.as_bytes());
     }
     let mut expected = bls.commitment_bytes();
-    expected.extend(b"slh-dsa signatures digest");
+    expected.extend(b"slh-dsa ed448 signatures digest");
     expected.extend(digest.finalize());
 
     let bytes = Qc::Dual(aggregate, certificate).commitment_bytes();
@@ -233,9 +237,9 @@ fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest()
 /// and not misread it.
 #[test]
 fn dual_signature_does_not_decode_as_a_bare_bls_signature() {
-    let (bls, slh_dsa) = signature_halves(&validator(0));
+    let (bls, hybrid) = signature_halves(&validator(0));
 
-    assert_does_not_decode_as::<BLSSignature, _>(&Sig::Dual(bls, slh_dsa));
+    assert_does_not_decode_as::<BLSSignature, _>(&Sig::Dual(bls, hybrid));
 }
 
 #[test]
@@ -332,36 +336,52 @@ where
     assert!(result.is_err(), "JSON: {result:?}");
 }
 
-/// The bytes under the bare BLS signature's tag, then the SLH-DSA signature's bytes.
-fn dual_signature_bytes(bls: &BLSSignature, slh_dsa: &SlhDsaSignature) -> Vec<u8> {
-    [
-        TaggedBase64::from(bls).value().as_slice(),
-        slh_dsa.as_bytes(),
-    ]
-    .concat()
+/// The bytes under the bare BLS signature's tag, then the hybrid signature's bytes.
+fn dual_signature_bytes(bls: &BLSSignature, hybrid: &HybridSignature) -> Vec<u8> {
+    [TaggedBase64::from(bls).value(), hybrid_bytes(hybrid)].concat()
 }
 
-/// The bytes under the bare BLS aggregate's tag, then the SLH-DSA signatures joined end to end.
-fn dual_certificate_bytes(aggregate: &BLSSignature, certificate: &SlhDsaQc) -> Vec<u8> {
+/// The bytes under the bare BLS aggregate's tag, then the hybrid signatures joined end to end.
+fn dual_certificate_bytes(aggregate: &BLSSignature, certificate: &HybridQc) -> Vec<u8> {
     let mut bytes = TaggedBase64::from(aggregate).value();
-    for signature in certificate.signatures() {
-        bytes.extend_from_slice(signature.as_bytes());
+    for signature in hybrid_signatures(certificate) {
+        bytes.extend_from_slice(&hybrid_bytes(&signature));
     }
     bytes
 }
 
-/// The BLS and the SLH-DSA signature of `MESSAGE` by `validator`, each made by its bare key.
-fn signature_halves(validator: &ConsensusPrivKey) -> (BLSSignature, SlhDsaSignature) {
+/// The SLH-DSA signature's bytes, then the Ed448 signature's.
+fn hybrid_bytes(signature: &HybridSignature) -> Vec<u8> {
+    [signature.slh_dsa().as_bytes(), signature.ed448().as_bytes()].concat()
+}
+
+/// The hybrid signatures of `certificate`, in the order of its signer bits.
+fn hybrid_signatures(certificate: &HybridQc) -> Vec<HybridSignature> {
+    assert_eq!(
+        certificate.slh_dsa().signatures().len(),
+        certificate.ed448_signatures().len()
+    );
+    certificate
+        .slh_dsa()
+        .signatures()
+        .iter()
+        .zip(certificate.ed448_signatures())
+        .map(|(slh_dsa, ed448)| HybridSignature::new(slh_dsa.clone(), ed448.clone()))
+        .collect()
+}
+
+/// The BLS and the hybrid signature of `MESSAGE` by `validator`, each made by its bare key.
+fn signature_halves(validator: &ConsensusPrivKey) -> (BLSSignature, HybridSignature) {
     let Sig::Bls(bls) = BLSPubKey::sign(validator, MESSAGE, SchemeId::Bls).unwrap() else {
         panic!("a BLS key signs in the BLS form");
     };
-    let slh_dsa = validator.slh_dsa().unwrap().sign(MESSAGE).unwrap();
-    (bls, slh_dsa)
+    let hybrid = validator.hybrid().unwrap().sign(MESSAGE).unwrap();
+    (bls, hybrid)
 }
 
-/// The BLS aggregate and the SLH-DSA certificate of `MESSAGE` by the `SIGNERS`, each assembled by
+/// The BLS aggregate and the hybrid certificate of `MESSAGE` by the `SIGNERS`, each assembled by
 /// its bare scheme over the table of `STAKES`, with the same signer bits.
-fn certificate_halves(validators: &[ConsensusPrivKey]) -> (BLSSignature, SlhDsaQc) {
+fn certificate_halves(validators: &[ConsensusPrivKey]) -> (BLSSignature, HybridQc) {
     let halves: BTreeMap<_, _> = SIGNERS
         .iter()
         .map(|&index| (index, signature_halves(&validators[index])))
@@ -379,19 +399,19 @@ fn certificate_halves(validators: &[ConsensusPrivKey]) -> (BLSSignature, SlhDsaQ
         panic!("a BLS key assembles the BLS form");
     };
 
-    let slh_dsa_entries = table(validators, |validator| {
-        validator.slh_dsa().unwrap().public_key()
+    let hybrid_entries = table(validators, |validator| {
+        validator.hybrid().unwrap().public_key()
     });
-    let slh_dsa_signatures = halves
+    let hybrid_signatures = halves
         .iter()
-        .map(|(&index, (_, slh_dsa))| (index, slh_dsa.clone()))
+        .map(|(&index, (_, hybrid))| (index, hybrid.clone()))
         .collect();
-    let certificate = SlhDsaQc::assemble(
-        &CertificateParams {
-            entries: &slh_dsa_entries,
+    let certificate = HybridQc::assemble(
+        &HybridQcParams {
+            entries: &hybrid_entries,
             threshold: U256::from(THRESHOLD),
         },
-        &slh_dsa_signatures,
+        &hybrid_signatures,
     )
     .unwrap();
 
