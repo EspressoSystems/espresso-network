@@ -1795,6 +1795,106 @@ mod test {
         assert_eq!(loaded.commit(), state.commit());
     }
 
+    /// As for the used SLH-DSA keys: the hash of a state includes its used Ed448 keys, so a
+    /// state loaded without them has another hash than the one the proposer committed to.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_ed448_keys_round_trip(#[case] backend: Backend) {
+        use committable::Committable;
+
+        let (db, _guard) = backend.open(100).await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table().with_used_ed448_keys(
+            [random_ed448_key(), random_ed448_key()]
+                .into_iter()
+                .collect(),
+        );
+
+        db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+            .await
+            .unwrap();
+        let (_, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded.used_ed448_keys(), state.used_ed448_keys());
+        assert_eq!(loaded.commit(), state.commit());
+        assert_eq!(loaded, state);
+    }
+
+    /// A restarted node loads its stake tables from the database. The used Ed448 keys must come
+    /// back from there too, or the reloaded state has another hash than before the restart.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_ed448_keys_survive_restart(#[case] backend: Backend) {
+        use committable::Committable;
+
+        let tmp = backend.temp_db().await;
+        let epoch = EpochNumber::new(1);
+        let state = random_stake_table().with_used_ed448_keys(
+            [random_ed448_key(), random_ed448_key()]
+                .into_iter()
+                .collect(),
+        );
+        {
+            let db = tmp.connect(100).await;
+            db.insert_stake_table(epoch, &state, NEW_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+        }
+
+        let db = tmp.connect(100).await;
+        let (loaded_epoch, loaded, ..) = db.stake_table_lower_bound(epoch).await.unwrap().unwrap();
+
+        assert_eq!(loaded_epoch, epoch);
+        assert_eq!(loaded.used_ed448_keys(), state.used_ed448_keys());
+        assert_eq!(loaded.commit(), state.commit());
+        assert_eq!(loaded, state);
+    }
+
+    /// A used Ed448 key belongs to the epoch where it is first used and to every later epoch,
+    /// never to an earlier one. Stake tables may arrive out of order, so storing a later epoch
+    /// first must not give its keys to an earlier epoch stored after it, and storing a later
+    /// epoch last must not take a key away from the earlier epochs that already have it.
+    #[test_log::test(rstest_reuse::apply(backends))]
+    async fn test_stake_table_ed448_key_keeps_its_first_epoch(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(100).await;
+
+        let key_a = random_ed448_key();
+        let key_b = random_ed448_key();
+        let key_c = random_ed448_key();
+        let without_ed448_keys_1 = random_stake_table();
+        let without_ed448_keys_2 = chain_stake_table(&without_ed448_keys_1);
+        let without_ed448_keys_3 = chain_stake_table(&without_ed448_keys_2);
+        let state1 = without_ed448_keys_1.with_used_ed448_keys([key_a].into_iter().collect());
+        let state2 =
+            without_ed448_keys_2.with_used_ed448_keys([key_a, key_b].into_iter().collect());
+        let state3 =
+            without_ed448_keys_3.with_used_ed448_keys([key_a, key_b, key_c].into_iter().collect());
+
+        for (epoch, state) in [(2, &state2), (1, &state1), (3, &state3)] {
+            db.insert_stake_table(
+                EpochNumber::new(epoch),
+                state,
+                NEW_PROTOCOL_VERSION,
+                NEW_PROTOCOL_VERSION,
+            )
+            .await
+            .unwrap();
+        }
+
+        for (epoch, state) in [(1, state1), (2, state2), (3, state3)] {
+            let (loaded_epoch, loaded, ..) = db
+                .stake_table_lower_bound(EpochNumber::new(epoch))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded_epoch, EpochNumber::new(epoch));
+            assert_eq!(
+                loaded.used_ed448_keys(),
+                state.used_ed448_keys(),
+                "used Ed448 keys of epoch {epoch}"
+            );
+            assert_eq!(loaded, state, "stake table of epoch {epoch}");
+        }
+    }
+
     /// Storage has no place for the used Ed448 keys yet. A state stored without them would load
     /// with another hash than the one the proposer committed to, so it is refused instead.
     #[test_log::test(rstest_reuse::apply(backends))]
@@ -1917,5 +2017,11 @@ mod test {
                 .cloned()
                 .collect(),
         )
+    }
+
+    /// A random value for a used Ed448 key.
+    fn random_ed448_key() -> hotshot_contract_adapter::stake_table::Ed448KeyBytes {
+        let bytes: [u8; 57] = std::array::from_fn(|_| rand::random());
+        bytes.into()
     }
 }
