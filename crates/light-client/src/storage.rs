@@ -25,7 +25,7 @@ use espresso_types::{SeqTypes, StakeTableState};
 #[cfg(feature = "client")]
 use futures::TryStreamExt;
 #[cfg(feature = "client")]
-use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+use hotshot_contract_adapter::stake_table::{Ed448KeyBytes, SlhDsaKeyBytes};
 #[cfg(feature = "client")]
 use hotshot_query_service::data_source::storage::sql::release_only_idle;
 #[cfg(feature = "client")]
@@ -778,6 +778,18 @@ impl Storage for SqlStorage {
             .await
             .context(format!("loading SLH-DSA keys for epoch {epoch}"))?;
 
+            let used_ed448_keys =
+                query_as::<_, (String,)>("SELECT key FROM stake_table_ed448_key WHERE epoch <= $1")
+                    .bind(epoch)
+                    .fetch(tx.as_mut())
+                    .map_err(anyhow::Error::new)
+                    .and_then(|(s,)| async move {
+                        Ok(Ed448KeyBytes::from(hex::decode_to_array::<_, 57>(s)?))
+                    })
+                    .try_collect()
+                    .await
+                    .context(format!("loading Ed448 keys for epoch {epoch}"))?;
+
             Ok(Some((
                 EpochNumber::new(epoch as u64),
                 StakeTableState::new(
@@ -787,8 +799,8 @@ impl Storage for SqlStorage {
                     used_schnorr_keys,
                     used_x25519_keys,
                     used_slh_dsa_keys,
-                ),
-                // No used Ed448 keys: `insert_stake_table` refuses a state that has any.
+                )
+                .with_used_ed448_keys(used_ed448_keys),
                 epoch_root_protocol_version,
                 next_epoch_root_protocol_version,
             )))
@@ -802,12 +814,6 @@ impl Storage for SqlStorage {
         epoch_root_protocol_version: Version,
         next_epoch_root_protocol_version: Version,
     ) -> Result<()> {
-        // The used Ed448 keys have no table yet, and storing the state without them would change
-        // its hash when it is loaded again.
-        anyhow::ensure!(
-            stake_table.used_ed448_keys().is_empty(),
-            "storing the used Ed448 keys of a stake table is not supported yet"
-        );
         let epoch = i64::try_from(*epoch).context("epoch overflow")?;
         let epoch_root_protocol_version_str = epoch_root_protocol_version.to_string();
         let next_epoch_root_protocol_version_str = next_epoch_root_protocol_version.to_string();
@@ -938,6 +944,27 @@ impl Storage for SqlStorage {
                                 .await
                                 .context(format!(
                                     "inserting newly used SLH-DSA keys for epoch {epoch}"
+                                ))?;
+                        }
+
+                        // Insert only newly used Ed448 keys.
+                        if !stake_table.used_ed448_keys().is_empty() {
+                            QueryBuilder::new("INSERT INTO stake_table_ed448_key (epoch, key) ")
+                                .push_values(stake_table.used_ed448_keys(), |mut q, key| {
+                                    q.push_bind(epoch)
+                                        .push_bind(hex::encode_prefixed(key.as_slice()));
+                                })
+                                // If we insert keys out of order, make sure `epoch` reflects the earliest
+                                // time when this key was added to the state.
+                                .push(
+                                    " ON CONFLICT (key) DO UPDATE SET epoch = excluded.epoch \
+                                     WHERE excluded.epoch < stake_table_ed448_key.epoch",
+                                )
+                                .build()
+                                .execute(tx.as_mut())
+                                .await
+                                .context(format!(
+                                    "inserting newly used Ed448 keys for epoch {epoch}"
                                 ))?;
                         }
 
