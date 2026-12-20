@@ -366,7 +366,7 @@ impl AuthenticatedValidator<BLSPubKey> {
     pub fn consensus_key(&self, scheme: SchemeId) -> Option<PubKey> {
         match scheme {
             SchemeId::Bls => self.stake_table_key.map(PubKey::Bls),
-            SchemeId::SlhDsa => Some(PubKey::SlhDsa(HybridPubKey::new(
+            SchemeId::Hybrid => Some(PubKey::Hybrid(HybridPubKey::new(
                 self.slh_dsa_key?.into(),
                 self.ed448_key?.into(),
             ))),
@@ -378,7 +378,7 @@ impl AuthenticatedValidator<BLSPubKey> {
 /// `protocol_version`: SLH-DSA from [`SLH_DSA_VERSION`] on, BLS below it.
 pub fn consensus_scheme(protocol_version: Version) -> SchemeId {
     if protocol_version >= SLH_DSA_VERSION {
-        SchemeId::SlhDsa
+        SchemeId::Hybrid
     } else {
         SchemeId::Bls
     }

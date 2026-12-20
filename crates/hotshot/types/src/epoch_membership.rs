@@ -1058,10 +1058,10 @@ impl<TYPES: NodeType> EpochMembership<TYPES> {
         self.snapshot.has_stake(key)
     }
 
-    /// The SLH-DSA key registered for the validator that `key` names in this epoch's stake
-    /// table. See [`MembershipSnapshot::registered_slh_dsa_key`].
-    pub fn registered_slh_dsa_key(&self, key: &TYPES::SignatureKey) -> Option<TYPES::SignatureKey> {
-        self.snapshot.registered_slh_dsa_key(key)
+    /// The hybrid key registered for the validator that `key` names in this epoch's stake
+    /// table. See [`MembershipSnapshot::registered_hybrid_key`].
+    pub fn registered_hybrid_key(&self, key: &TYPES::SignatureKey) -> Option<TYPES::SignatureKey> {
+        self.snapshot.registered_hybrid_key(key)
     }
 
     /// The BLS key registered for the validator that `key` names in this epoch's stake table.

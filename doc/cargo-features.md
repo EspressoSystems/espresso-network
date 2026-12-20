@@ -75,7 +75,7 @@ key, which derives its public key. Key generation is compiled out. A zkVM build 
 Hybrid keys and signatures in `hotshot_types::hybrid` pair an SLH-DSA value with an Ed448 value, and a hybrid signature
 or certificate holds only if both halves verify. Without the feature, `HybridPubKey::verify` and `HybridQc::check`
 therefore fail on the Ed448 half (`Error::Ed448` and `HybridQcError::Ed448Signature`, both from `Unsupported`), and
-`HybridPrivKey::sign` fails. The post-quantum form of the consensus types (`ConsensusPubKey::SlhDsa` and the matching
+`HybridPrivKey::sign` fails. The post-quantum form of the consensus types (`ConsensusPubKey::Hybrid` and the matching
 signature and certificate) holds these hybrid values, so without the feature no signature or certificate of a
 post-quantum epoch verifies.
 

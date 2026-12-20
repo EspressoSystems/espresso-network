@@ -988,7 +988,7 @@ impl EpochCommittees {
             .await
             .map_err(EpochCommitteesError::Storage)?;
         drop(persistence);
-        if scheme == SchemeId::SlhDsa {
+        if scheme == SchemeId::Hybrid {
             self.inner.write().note_slh_dsa_epoch(epoch);
         }
         Ok(())
@@ -1065,7 +1065,7 @@ impl EpochCommittees {
         let oldest = reloaded.iter().map(|(epoch, ..)| *epoch).min()?;
         let first_reloaded = reloaded
             .iter()
-            .filter(|(.., scheme)| *scheme == SchemeId::SlhDsa)
+            .filter(|(.., scheme)| *scheme == SchemeId::Hybrid)
             .map(|(epoch, ..)| *epoch)
             .min()?;
         if first_reloaded > oldest {
@@ -1106,7 +1106,7 @@ impl EpochCommittees {
         while low < high {
             let middle = low + (high - low) / 2;
             match persistence.load_stake(below[middle]).await {
-                Ok(Some((.., SchemeId::SlhDsa))) => (first, high) = (below[middle], middle),
+                Ok(Some((.., SchemeId::Hybrid))) => (first, high) = (below[middle], middle),
                 Ok(Some(_)) => low = middle + 1,
                 Ok(None) | Err(_) => {
                     warn!(epoch = %below[middle], "cannot read a stored stake table's scheme");
@@ -1701,7 +1701,7 @@ impl Inner {
     /// Rebuild (or insert) the snapshot for `epoch` carrying forward
     /// `randomized` from any existing snapshot for that epoch.
     fn put_epoch_committee(&mut self, epoch: EpochNumber, committee: Arc<EpochCommittee>) {
-        if committee.scheme == SchemeId::SlhDsa {
+        if committee.scheme == SchemeId::Hybrid {
             self.note_slh_dsa_epoch(epoch);
         }
         let randomized = self
@@ -1904,17 +1904,17 @@ impl MembershipSnapshot<SeqTypes> for EpochSnapshot {
 
     /// Read from the validator record the committee was selected with. The genesis committee,
     /// which runs the first two epochs, keeps no records.
-    fn registered_slh_dsa_key(&self, key: &PubKey) -> Option<PubKey> {
+    fn registered_hybrid_key(&self, key: &PubKey) -> Option<PubKey> {
         let committee = &self.inner.committee;
         let address = committee.address_mapping.get(key)?;
         committee
             .validators
             .get(address)?
-            .consensus_key(SchemeId::SlhDsa)
+            .consensus_key(SchemeId::Hybrid)
     }
 
     /// Read from the validator record the committee was selected with, like
-    /// `registered_slh_dsa_key`.
+    /// `registered_hybrid_key`.
     fn registered_bls_key(&self, key: &PubKey) -> Option<PubKey> {
         let committee = &self.inner.committee;
         let address = committee.address_mapping.get(key)?;

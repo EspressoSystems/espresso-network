@@ -280,7 +280,7 @@ impl PublicNetworkConfig {
         my_own_validator_config: ValidatorConfig<SeqTypes>,
     ) -> anyhow::Result<NetworkConfig<SeqTypes>> {
         let slh_dsa_key =
-            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::SlhDsa);
+            PubKey::from_private_for(&my_own_validator_config.private_key, SchemeId::Hybrid);
         let node_index = self
             .config
             .known_nodes_with_stake

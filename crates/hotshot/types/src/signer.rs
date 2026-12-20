@@ -22,7 +22,7 @@ pub type SignError<T> = <<T as NodeType>::SignatureKey as SignatureKey>::SignErr
 #[derive(Debug, thiserror::Error)]
 pub enum DualSignError<T: NodeType> {
     #[error("the private key does not hold both an SLH-DSA and an Ed448 secret")]
-    NoSlhDsaSecret,
+    NoHybridSecret,
     #[error("the stake table of epoch {0} is not in memory")]
     NoStakeTable(EpochNumber),
     #[error("no SLH-DSA and Ed448 key pair is registered for this node in epoch {0}")]
@@ -46,7 +46,7 @@ pub struct Signer<T: NodeType> {
     /// The BLS public key of `private_key`, which every private key gives.
     bls_key: T::SignatureKey,
     /// The post-quantum public key of `private_key`, if it holds an SLH-DSA and an Ed448 secret.
-    slh_dsa_key: Option<T::SignatureKey>,
+    hybrid_key: Option<T::SignatureKey>,
     /// Where the stake table of a message's epoch is found.
     memberships: EpochMembershipCoordinator<T>,
 }
@@ -58,7 +58,7 @@ impl<T: NodeType> Signer<T> {
     ) -> Self {
         Self {
             bls_key: T::SignatureKey::from_private(&private_key),
-            slh_dsa_key: T::SignatureKey::from_private_for(&private_key, SchemeId::SlhDsa),
+            hybrid_key: T::SignatureKey::from_private_for(&private_key, SchemeId::Hybrid),
             private_key,
             memberships,
         }
@@ -136,16 +136,16 @@ impl<T: NodeType> Signer<T> {
     /// # Errors
     /// Names the check that failed.
     pub fn check_dual_key(&self, epoch: EpochNumber) -> Result<(), DualSignError<T>> {
-        let slh_dsa_key = self
-            .slh_dsa_key
+        let hybrid_key = self
+            .hybrid_key
             .as_ref()
-            .ok_or(DualSignError::NoSlhDsaSecret)?;
+            .ok_or(DualSignError::NoHybridSecret)?;
         let membership = self
             .memberships
             .epoch_membership(epoch)
             .ok_or(DualSignError::NoStakeTable(epoch))?;
-        match membership.registered_slh_dsa_key(&self.bls_key) {
-            Some(registered) if registered == *slh_dsa_key => Ok(()),
+        match membership.registered_hybrid_key(&self.bls_key) {
+            Some(registered) if registered == *hybrid_key => Ok(()),
             Some(_) => Err(DualSignError::KeyMismatch(epoch)),
             None => Err(DualSignError::NotRegistered(epoch)),
         }
@@ -167,7 +167,7 @@ impl<T: NodeType> Signer<T> {
             return membership.signature_scheme();
         }
         match self.memberships.membership().first_slh_dsa_epoch() {
-            Some(first) if first <= epoch => SchemeId::SlhDsa,
+            Some(first) if first <= epoch => SchemeId::Hybrid,
             _ => SchemeId::Bls,
         }
     }
@@ -189,9 +189,9 @@ impl<'a, T: NodeType> EpochSigner<'a, T> {
     /// private key holds no secret of that scheme.
     pub fn id(&self) -> &'a T::SignatureKey {
         match self.scheme {
-            SchemeId::SlhDsa => self
+            SchemeId::Hybrid => self
                 .signer
-                .slh_dsa_key
+                .hybrid_key
                 .as_ref()
                 .unwrap_or(&self.signer.bls_key),
             SchemeId::Bls => &self.signer.bls_key,
@@ -213,7 +213,7 @@ impl<'a, T: NodeType> EpochSigner<'a, T> {
     /// If the key cannot sign `data` with BLS.
     pub fn sign_or_placeholder(&self, data: &[u8]) -> Result<Signature<T>, SignError<T>> {
         match self.scheme {
-            SchemeId::SlhDsa => Ok(T::SignatureKey::placeholder_signature()),
+            SchemeId::Hybrid => Ok(T::SignatureKey::placeholder_signature()),
             SchemeId::Bls => self.sign(data),
         }
     }

@@ -40,7 +40,7 @@ pub enum SchemeId {
     Bls,
     /// SLH-DSA (FIPS 205) and Ed448 (RFC 8032) together: a signature holds only if both of its
     /// halves verify.
-    SlhDsa,
+    Hybrid,
 }
 
 /// Type representing stake table entries in a `StakeTable`

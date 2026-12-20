@@ -332,7 +332,7 @@ impl From<NodePublicKeys> for proto::NodeKeysResponse {
                 PubKey::Bls(_) => Some(proto::BlsPublicKey {
                     key: keys.consensus_key.to_string(),
                 }),
-                PubKey::SlhDsa(_) => None,
+                PubKey::Hybrid(_) => None,
             },
             state_ver_key: Some(proto::SchnorrPublicKey {
                 key: keys.state_ver_key.to_string(),
@@ -895,7 +895,7 @@ fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatur
     let signature = match qc {
         ConsensusQc::Bls(signature, _) => signature.to_string(),
         // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
-        ConsensusQc::SlhDsa(_) => String::new(),
+        ConsensusQc::Hybrid(_) => String::new(),
         // Only an upgrade certificate is dual. Its BLS aggregate is the aggregate signature.
         ConsensusQc::Dual(signature, _) => signature.to_string(),
     };

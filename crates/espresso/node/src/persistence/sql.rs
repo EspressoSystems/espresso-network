@@ -1887,11 +1887,12 @@ fn deserialize_authenticated_validator_map(
         .collect()
 }
 
-/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table.
+/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table. The hybrid
+/// scheme keeps the value `slh-dsa`, its name when the column was added: stored rows hold it.
 fn scheme_column(scheme: SchemeId) -> &'static str {
     match scheme {
         SchemeId::Bls => "bls",
-        SchemeId::SlhDsa => "slh-dsa",
+        SchemeId::Hybrid => "slh-dsa",
     }
 }
 
@@ -1900,7 +1901,7 @@ fn scheme_column(scheme: SchemeId) -> &'static str {
 fn scheme_from_column(column: Option<&str>) -> anyhow::Result<SchemeId> {
     match column {
         None | Some("bls") => Ok(SchemeId::Bls),
-        Some("slh-dsa") => Ok(SchemeId::SlhDsa),
+        Some("slh-dsa") => Ok(SchemeId::Hybrid),
         Some(other) => bail!("unknown stake table scheme {other:?}"),
     }
 }

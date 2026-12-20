@@ -200,7 +200,7 @@ where
             ),
             &[
                 pub_key,
-                crate::own_consensus_key(&validator_config, SchemeId::SlhDsa),
+                crate::own_consensus_key(&validator_config, SchemeId::Hybrid),
             ],
             validator_config
                 .x25519_keypair
@@ -320,7 +320,7 @@ where
                 public_key: validator_config.public_key,
                 slh_dsa_key: PubKey::from_private_for(
                     &validator_config.private_key,
-                    SchemeId::SlhDsa,
+                    SchemeId::Hybrid,
                 ),
                 l1_finalized_peers,
                 network: network_sender,
