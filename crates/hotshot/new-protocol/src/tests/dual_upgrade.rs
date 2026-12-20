@@ -22,6 +22,7 @@ use hotshot_types::{
     consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     data::{EpochNumber, ViewNumber},
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
+    hybrid::HybridPubKey,
     message::UpgradeLock,
     signer::{DualSignError, Signer},
     simple_certificate::UpgradeCertificate2,
@@ -673,6 +674,106 @@ fn vote_for_an_upgrade_below_the_signing_version_is_signed_with_bls() {
     assert!(bls_key(voter).validate(&signature, commitment.as_ref()));
 }
 
+// G. The Ed448 half of a dual vote.
+
+/// The vote's BLS and SLH-DSA halves are the voter's, its Ed448 half the
+/// outsider's signature of the same data.
+#[test]
+fn vote_with_an_ed448_half_of_another_key_is_not_counted() {
+    let validators = validators();
+    let coordinator = coordinator(registered_membership(&validators));
+    let upgrade = crossing_upgrade();
+    let odd_one = &validators[ODD_ONE];
+    let forged = with_outsiders_ed448_secret(odd_one);
+    let odd_vote = vote_signed_with(odd_one, &forged, &upgrade);
+
+    assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
+}
+
+/// The voter signs with its own three secrets, but the pair registered for it
+/// holds its SLH-DSA key and the outsider's Ed448 key.
+#[test]
+fn vote_of_a_voter_registered_with_another_ed448_key_is_not_counted() {
+    let validators = validators();
+    let coordinator = coordinator(membership_registering_another_ed448_key(&validators));
+    let upgrade = crossing_upgrade();
+    let odd_one = &validators[ODD_ONE];
+    let odd_vote = vote_signed_with(odd_one, &odd_one.private_key, &upgrade);
+
+    assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
+}
+
+/// Both halves of the hybrid half, the SLH-DSA and the Ed448 signature, verify
+/// under the pair registered for the voter.
+#[test]
+fn dual_vote_carries_a_hybrid_half_that_verifies_under_the_registered_pair() {
+    let validators = validators();
+    let coordinator = coordinator(registered_membership(&validators));
+    let upgrade = crossing_upgrade();
+    let voter = &validators[ODD_ONE];
+    let registered = epoch_membership(&coordinator).registered_slh_dsa_key(&bls_key(voter));
+    let Some(ConsensusPubKey::SlhDsa(pair)) = registered else {
+        panic!("no SLH-DSA and Ed448 pair registered: {registered:?}");
+    };
+
+    let vote = dual_vote(voter, &coordinator, &upgrade);
+    let signature = vote.signature();
+    let ConsensusSignature::Dual(_, hybrid) = &signature else {
+        panic!("not the dual form: {signature:?}");
+    };
+    let commitment = vote_commitment(&upgrade, vote.data.clone());
+    pair.verify(commitment.as_ref(), hybrid).unwrap();
+}
+
+/// One signer's BLS and SLH-DSA halves are its own, its Ed448 half the
+/// outsider's. Assembling does not check the signatures.
+#[test]
+fn verify_upgrade_certificate_rejects_a_dual_certificate_with_another_keys_ed448_signature() {
+    let validators = validators();
+    let coordinator = coordinator(registered_membership(&validators));
+    let membership = epoch_membership(&coordinator);
+    let upgrade = crossing_upgrade();
+    let lock = UpgradeLock::new(upgrade);
+    let honest = signatures_of(&validators[..UPGRADE_VOTES], &upgrade, |validator, data| {
+        ConsensusPubKey::sign_dual(&validator.private_key, data).unwrap()
+    });
+    let honest_cert = assembled_certificate(&coordinator, &upgrade, &honest);
+    verify_upgrade_certificate(&honest_cert, &membership, &lock).unwrap();
+
+    let forged = signatures_of(&validators[..UPGRADE_VOTES], &upgrade, |validator, data| {
+        let private_key = if validator.public_key == validators[ODD_ONE].public_key {
+            with_outsiders_ed448_secret(validator)
+        } else {
+            validator.private_key.clone()
+        };
+        ConsensusPubKey::sign_dual(&private_key, data).unwrap()
+    });
+    let cert = assembled_certificate(&coordinator, &upgrade, &forged);
+    assert!(matches!(cert.signatures, Some(ConsensusQc::Dual(..))));
+
+    let result = verify_upgrade_certificate(&cert, &membership, &lock);
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Every signer signs with its own secrets, but the pair registered for
+/// [`ODD_ONE`] holds its SLH-DSA key and the outsider's Ed448 key.
+#[test]
+fn verify_upgrade_certificate_rejects_a_signer_registered_with_another_ed448_key() {
+    let validators = validators();
+    let registered = coordinator(registered_membership(&validators));
+    let mismatched = coordinator(membership_registering_another_ed448_key(&validators));
+    let upgrade = crossing_upgrade();
+    let lock = UpgradeLock::new(upgrade);
+    let signatures = signatures_of(&validators[..UPGRADE_VOTES], &upgrade, |validator, data| {
+        ConsensusPubKey::sign_dual(&validator.private_key, data).unwrap()
+    });
+    let cert = assembled_certificate(&registered, &upgrade, &signatures);
+    verify_upgrade_certificate(&cert, &epoch_membership(&registered), &lock).unwrap();
+
+    let result = verify_upgrade_certificate(&cert, &epoch_membership(&mismatched), &lock);
+    assert!(result.is_err(), "{result:?}");
+}
+
 /// Adds the votes of the first `UPGRADE_VOTES - 1` validators other than
 /// [`ODD_ONE`], then `odd_vote`, which must not complete a certificate, then
 /// the vote of the validator after them, which must, without [`ODD_ONE`].
@@ -1011,4 +1112,34 @@ fn validators() -> Vec<Validator> {
 
 fn outsider() -> Validator {
     dual_key_validator(SEED, OUTSIDER, U256::from(1), true)
+}
+
+/// `validator`'s BLS and SLH-DSA secrets with the outsider's Ed448 secret.
+fn with_outsiders_ed448_secret(validator: &Validator) -> ConsensusPrivKey {
+    ConsensusPrivKey::new(
+        validator.private_key.bls().clone(),
+        validator.private_key.slh_dsa().cloned(),
+    )
+    .with_ed448(outsider().private_key.ed448().cloned())
+}
+
+/// As [`registered_membership`], with the pair of [`ODD_ONE`]'s own SLH-DSA
+/// key and the outsider's Ed448 key registered for [`ODD_ONE`].
+fn membership_registering_another_ed448_key(validators: &[Validator]) -> DualKeyMembership {
+    let membership = registered_membership(validators);
+    let odd_one = &validators[ODD_ONE];
+    let pair = HybridPubKey::new(
+        odd_one
+            .private_key
+            .slh_dsa()
+            .expect("a dual-key validator holds an SLH-DSA secret")
+            .public_key(),
+        outsider()
+            .private_key
+            .ed448()
+            .expect("a dual-key validator holds an Ed448 secret")
+            .public_key(),
+    );
+    membership.register_slh_dsa_key(bls_key(odd_one), ConsensusPubKey::SlhDsa(pair));
+    membership
 }
