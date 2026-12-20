@@ -1714,8 +1714,8 @@ async fn test_register_validator_v4_without_network_config_fails(
 
     assert_fails_with(
         cmd,
-        "V4 stake table requires --p2p-addr and either --x25519-key or --espresso-mnemonic for \
-         registration",
+        "V4 stake table requires --p2p-addr and either --x25519-key, --espresso-mnemonic or \
+         --espresso-key-file for registration",
     );
     Ok(())
 }
