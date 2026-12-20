@@ -7,6 +7,7 @@ mod consensus;
 mod decided_vid_shares;
 mod dual_upgrade;
 mod dual_upgrade_network;
+mod ed448_half;
 mod epoch_boundary_stall;
 mod epoch_change;
 mod equivocation;
