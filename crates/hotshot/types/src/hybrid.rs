@@ -164,9 +164,20 @@ impl HybridPubKey {
     /// The Ed448 half is checked first: it costs a fraction of the SLH-DSA check, so a signature
     /// of junk fails before the expensive one runs.
     pub fn verify(&self, message: &[u8], signature: &HybridSignature) -> Result<(), Error> {
+        self.verify_halves(message, &signature.slh_dsa, &signature.ed448)
+    }
+
+    /// Checks two halves of a hybrid signature as [`HybridPubKey::verify`] checks a whole one, for
+    /// a certificate, which holds the halves apart.
+    pub(crate) fn verify_halves(
+        &self,
+        message: &[u8],
+        slh_dsa: &SlhDsaSignature,
+        ed448: &Ed448Signature,
+    ) -> Result<(), Error> {
         let labelled = labelled(message);
-        self.ed448.verify(&labelled, &signature.ed448)?;
-        self.slh_dsa.verify(&labelled, &signature.slh_dsa)?;
+        self.ed448.verify(&labelled, ed448)?;
+        self.slh_dsa.verify(&labelled, slh_dsa)?;
         Ok(())
     }
 
@@ -288,7 +299,7 @@ impl HybridQc {
         // and checks the stake. After it, each set bit names an entry. It stops at the first bad
         // signature, so a certificate of junk costs one SLH-DSA check, not one per signer.
         let stake = self.slh_dsa.check(&params.slh_dsa(&entries), &labelled)?;
-        for (entry, signature) in self.signers().iter_ones().zip(&self.ed448) {
+        for (entry, _, signature) in self.signer_signatures() {
             params.entries[entry]
                 .stake_key
                 .ed448
@@ -311,6 +322,18 @@ impl HybridQc {
     /// The Ed448 halves, in the order of the set signer bits.
     pub fn ed448_signatures(&self) -> &[Ed448Signature] {
         &self.ed448
+    }
+
+    /// Each signer's stake table index and the two halves of its signature, in the order of the
+    /// set signer bits.
+    pub(crate) fn signer_signatures(
+        &self,
+    ) -> impl Iterator<Item = (usize, &SlhDsaSignature, &Ed448Signature)> + '_ {
+        self.signers()
+            .iter_ones()
+            .zip(self.slh_dsa.signatures())
+            .zip(&self.ed448)
+            .map(|((entry, slh_dsa), ed448)| (entry, slh_dsa, ed448))
     }
 
     /// The bytes a certificate commitment covers: the signer bits and a SHA-256 digest of both
@@ -336,7 +359,7 @@ impl HybridQc {
     /// The hybrid signatures joined end to end, as the certificate's tagged value holds them.
     fn joined_signatures(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.ed448.len() * HybridSignature::LEN);
-        for (slh_dsa, ed448) in self.slh_dsa.signatures().iter().zip(&self.ed448) {
+        for (_, slh_dsa, ed448) in self.signer_signatures() {
             bytes.extend_from_slice(slh_dsa.as_bytes());
             bytes.extend_from_slice(ed448.as_bytes());
         }
@@ -355,6 +378,15 @@ impl HybridQc {
                 bytes: bytes.len(),
                 signature_len: HybridSignature::LEN,
             })?;
+        Self::new(signers, signatures)
+    }
+
+    /// The certificate of `signers` and their `signatures`, in the order of the set bits: the
+    /// only way to build one from parts, so every certificate has one signature for each signer.
+    pub(crate) fn new(
+        signers: BitVec,
+        signatures: Vec<HybridSignature>,
+    ) -> Result<Self, HybridQcError> {
         let (slh_dsa, ed448): (Vec<_>, Vec<_>) = signatures
             .into_iter()
             .map(|signature| (signature.slh_dsa, signature.ed448))
