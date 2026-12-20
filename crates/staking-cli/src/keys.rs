@@ -333,6 +333,7 @@ impl fmt::Debug for EspressoKeyArgs {
 
 #[cfg(test)]
 mod tests {
+    use espresso_keyset::KeySet;
     use hotshot_types::signature_key::BLSPubKey;
 
     use super::*;
