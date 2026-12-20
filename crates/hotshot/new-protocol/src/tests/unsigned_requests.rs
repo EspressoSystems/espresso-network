@@ -197,7 +197,7 @@ fn validate_from_accepts_a_valid_signature_of_either_key_form_its_source_holds()
     let requester = validator(1);
     let source_keys = [bls_key(&requester), slh_dsa_key(&requester)];
 
-    for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+    for scheme in [SchemeId::Bls, SchemeId::Hybrid] {
         let request = signed(&requester, scheme, VIEW);
         assert!(request.validate_from(&source_keys), "{scheme:?}");
     }
@@ -210,7 +210,7 @@ fn validate_from_rejects_an_invalid_signature_of_either_key_form() {
     let [requester, other] = [1, 2].map(validator);
     let source_keys = [bls_key(&requester), slh_dsa_key(&requester)];
 
-    for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+    for scheme in [SchemeId::Bls, SchemeId::Hybrid] {
         let mut of_another_view = signed(&requester, scheme, VIEW);
         of_another_view.signature = signed(&requester, scheme, VIEW + 1).signature;
         let mut by_another_key = signed(&requester, scheme, VIEW);
@@ -384,7 +384,7 @@ async fn network_fetches_a_missed_proposal_with_an_unsigned_request_after_the_ke
         "setup: the node fetches the proposal of view {MISSED_VIEW}"
     );
     let slh_dsa_key = TestTypesDualKey::node_keys(FETCHING_NODE).all_keys[1];
-    assert_eq!(slh_dsa_key.scheme(), SchemeId::SlhDsa);
+    assert_eq!(slh_dsa_key.scheme(), SchemeId::Hybrid);
     for request in &requests {
         assert_eq!(request.payload.key, slh_dsa_key, "{request:?}");
         assert_eq!(
@@ -462,7 +462,7 @@ fn bls_key(validator: &Validator) -> ConsensusPubKey {
 }
 
 fn slh_dsa_key(validator: &Validator) -> ConsensusPubKey {
-    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa).unwrap()
+    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid).unwrap()
 }
 
 /// The memberships of [`VALIDATORS`] validators that switch to SLH-DSA keys at

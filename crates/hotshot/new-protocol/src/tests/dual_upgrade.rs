@@ -72,7 +72,7 @@ fn registered_key_of_a_bls_key_is_its_validators_slh_dsa_key() {
 
     for (index, validator) in validators.iter().enumerate() {
         assert_eq!(
-            membership.registered_slh_dsa_key(&bls_key(validator)),
+            membership.registered_hybrid_key(&bls_key(validator)),
             Some(slh_dsa_key(validator)),
             "validator {index}"
         );
@@ -84,11 +84,11 @@ fn registered_key_of_a_bls_key_is_its_validators_slh_dsa_key() {
 fn registered_key_is_the_key_registered_also_when_it_is_another() {
     let validators = validators();
     let membership = registered_membership(&validators);
-    membership.register_slh_dsa_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&outsider()));
+    membership.register_hybrid_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&outsider()));
     let membership = epoch_membership(&coordinator(membership));
 
     assert_eq!(
-        membership.registered_slh_dsa_key(&bls_key(&validators[ODD_ONE])),
+        membership.registered_hybrid_key(&bls_key(&validators[ODD_ONE])),
         Some(slh_dsa_key(&outsider()))
     );
 }
@@ -99,7 +99,7 @@ fn registered_key_of_a_key_outside_the_table_is_none() {
     let membership = epoch_membership(&coordinator(registered_membership(&validators)));
 
     for key in [bls_key(&outsider()), slh_dsa_key(&outsider())] {
-        assert_eq!(membership.registered_slh_dsa_key(&key), None, "{key}");
+        assert_eq!(membership.registered_hybrid_key(&key), None, "{key}");
     }
 }
 
@@ -114,16 +114,16 @@ fn registered_key_of_a_member_of_an_slh_dsa_epoch_is_its_own_key() {
     let membership = coordinator(membership)
         .stake_table_for_epoch(switch_epoch)
         .expect("the epoch after the first holds a stake table from the start");
-    assert_eq!(membership.signature_scheme(), SchemeId::SlhDsa);
+    assert_eq!(membership.signature_scheme(), SchemeId::Hybrid);
 
     for (index, validator) in validators.iter().enumerate() {
         assert_eq!(
-            membership.registered_slh_dsa_key(&slh_dsa_key(validator)),
+            membership.registered_hybrid_key(&slh_dsa_key(validator)),
             Some(slh_dsa_key(validator)),
             "validator {index}"
         );
         assert_eq!(
-            membership.registered_slh_dsa_key(&bls_key(validator)),
+            membership.registered_hybrid_key(&bls_key(validator)),
             None,
             "validator {index}"
         );
@@ -143,7 +143,7 @@ fn registered_key_of_a_bls_only_membership_is_none() {
     assert!(!keys.is_empty());
 
     for key in keys {
-        assert_eq!(membership.registered_slh_dsa_key(&key), None, "{key}");
+        assert_eq!(membership.registered_hybrid_key(&key), None, "{key}");
     }
 }
 
@@ -202,7 +202,7 @@ fn check_dual_key_is_no_slh_dsa_secret_for_a_bls_only_private_key() {
 
     let result = bls_only_signer(&validators[ODD_ONE], &coordinator).check_dual_key(EPOCH);
     assert!(
-        matches!(result, Err(DualSignError::NoSlhDsaSecret)),
+        matches!(result, Err(DualSignError::NoHybridSecret)),
         "{result:?}"
     );
 }
@@ -282,7 +282,7 @@ fn sign_dual_fails_where_check_dual_key_fails() {
             (Err(DualSignError::KeyMismatch(a)), Err(DualSignError::KeyMismatch(b)))
             | (Err(DualSignError::NotRegistered(a)), Err(DualSignError::NotRegistered(b)))
             | (Err(DualSignError::NoStakeTable(a)), Err(DualSignError::NoStakeTable(b))) => a == b,
-            (Err(DualSignError::NoSlhDsaSecret), Err(DualSignError::NoSlhDsaSecret)) => true,
+            (Err(DualSignError::NoHybridSecret), Err(DualSignError::NoHybridSecret)) => true,
             _ => false,
         };
         assert!(same, "{label}: check {checked:?}, sign {signed:?}");
@@ -714,8 +714,8 @@ fn dual_vote_carries_a_hybrid_half_that_verifies_under_the_registered_pair() {
     let coordinator = coordinator(registered_membership(&validators));
     let upgrade = crossing_upgrade();
     let voter = &validators[ODD_ONE];
-    let registered = epoch_membership(&coordinator).registered_slh_dsa_key(&bls_key(voter));
-    let Some(ConsensusPubKey::SlhDsa(pair)) = registered else {
+    let registered = epoch_membership(&coordinator).registered_hybrid_key(&bls_key(voter));
+    let Some(ConsensusPubKey::Hybrid(pair)) = registered else {
         panic!("no SLH-DSA and Ed448 pair registered: {registered:?}");
     };
 
@@ -1051,7 +1051,7 @@ fn registered_membership(validators: &[Validator]) -> DualKeyMembership {
 /// [`ODD_ONE`].
 fn membership_registering_another_key(validators: &[Validator]) -> DualKeyMembership {
     let membership = registered_membership(validators);
-    membership.register_slh_dsa_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&outsider()));
+    membership.register_hybrid_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&outsider()));
     membership
 }
 
@@ -1059,7 +1059,7 @@ fn membership_registering_another_key(validators: &[Validator]) -> DualKeyMember
 /// [`ODD_ONE`] too.
 fn membership_registering_a_shared_key(validators: &[Validator]) -> DualKeyMembership {
     let membership = registered_membership(validators);
-    membership.register_slh_dsa_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&validators[0]));
+    membership.register_hybrid_key(bls_key(&validators[ODD_ONE]), slh_dsa_key(&validators[0]));
     membership
 }
 
@@ -1079,7 +1079,7 @@ fn membership_without_key(validators: &[Validator]) -> DualKeyMembership {
     );
     for (index, validator) in validators.iter().enumerate() {
         if index != ODD_ONE {
-            membership.register_slh_dsa_key(bls_key(validator), slh_dsa_key(validator));
+            membership.register_hybrid_key(bls_key(validator), slh_dsa_key(validator));
         }
     }
     membership
@@ -1102,7 +1102,7 @@ fn bls_key(validator: &Validator) -> ConsensusPubKey {
 }
 
 fn slh_dsa_key(validator: &Validator) -> ConsensusPubKey {
-    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid)
         .expect("a dual-key validator holds an SLH-DSA secret")
 }
 
@@ -1143,6 +1143,6 @@ fn membership_registering_another_ed448_key(validators: &[Validator]) -> DualKey
             .expect("a dual-key validator holds an Ed448 secret")
             .public_key(),
     );
-    membership.register_slh_dsa_key(bls_key(odd_one), ConsensusPubKey::SlhDsa(pair));
+    membership.register_hybrid_key(bls_key(odd_one), ConsensusPubKey::Hybrid(pair));
     membership
 }

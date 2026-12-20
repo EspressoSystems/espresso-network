@@ -1447,7 +1447,7 @@ mod tests {
         let slh_dsa = SlhDsaPubKey::try_from(slh_dsa_bytes_of(seed).as_slice()).unwrap();
         let ed448 = Ed448PubKey::try_from(ed448_bytes_of(seed).as_slice()).unwrap();
         (
-            PubKey::SlhDsa(HybridPubKey::new(slh_dsa, ed448)),
+            PubKey::Hybrid(HybridPubKey::new(slh_dsa, ed448)),
             x25519_key_of(seed),
             addr_of(seed),
         )

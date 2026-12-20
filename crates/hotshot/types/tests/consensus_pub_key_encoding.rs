@@ -178,7 +178,7 @@ fn bare_bls_key_bytes_decode_as_the_bls_form() {
 #[test]
 fn slh_dsa_form_tagged_base64_is_its_tag_and_raw_bytes() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let tagged = TaggedBase64::from(&key);
         assert_eq!(tagged.tag(), HybridPubKey::TAG, "{bare}");
@@ -190,7 +190,7 @@ fn slh_dsa_form_tagged_base64_is_its_tag_and_raw_bytes() {
 #[test]
 fn slh_dsa_form_display_is_its_tagged_base64() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let expected = TaggedBase64::new(HybridPubKey::TAG, &bare.to_bytes()).unwrap();
         assert_eq!(key.to_string(), expected.to_string());
@@ -200,7 +200,7 @@ fn slh_dsa_form_display_is_its_tagged_base64() {
 #[test]
 fn slh_dsa_form_encodes_as_the_bare_slh_dsa_key() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         assert_eq!(
             bincode_opts().serialize(&key).unwrap(),
@@ -219,7 +219,7 @@ fn slh_dsa_form_encodes_as_the_bare_slh_dsa_key() {
 #[test]
 fn slh_dsa_form_does_not_decode_as_a_bare_bls_key() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let bincode = bincode_opts().serialize(&key).unwrap();
         assert!(
@@ -249,7 +249,7 @@ fn debug_of_each_form_is_the_bare_keys() {
     }
     for bare in slh_dsa_keys() {
         assert_eq!(
-            format!("{:?}", ConsensusPubKey::SlhDsa(bare)),
+            format!("{:?}", ConsensusPubKey::Hybrid(bare)),
             format!("{bare:?}")
         );
     }
@@ -258,7 +258,7 @@ fn debug_of_each_form_is_the_bare_keys() {
 #[test]
 fn slh_dsa_form_to_bytes_is_its_raw_bytes() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let bytes = SignatureKey::to_bytes(&key);
         assert_eq!(bytes, bare.to_bytes(), "{bare}");
@@ -269,14 +269,14 @@ fn slh_dsa_form_to_bytes_is_its_raw_bytes() {
 #[test]
 fn slh_dsa_form_round_trips_through_bincode_and_json() {
     for bare in slh_dsa_keys() {
-        assert_round_trips(&ConsensusPubKey::SlhDsa(bare));
+        assert_round_trips(&ConsensusPubKey::Hybrid(bare));
     }
 }
 
 #[test]
 fn slh_dsa_form_round_trips_through_tagged_base64_and_its_string() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let tagged = TaggedBase64::from(&key);
         assert_eq!(ConsensusPubKey::try_from(&tagged).unwrap(), key, "{bare}");
@@ -291,7 +291,7 @@ fn slh_dsa_form_round_trips_through_tagged_base64_and_its_string() {
 #[test]
 fn slh_dsa_form_round_trips_through_bytes() {
     for bare in slh_dsa_keys() {
-        let key = ConsensusPubKey::SlhDsa(bare);
+        let key = ConsensusPubKey::Hybrid(bare);
 
         let bytes = SignatureKey::to_bytes(&key);
         assert_eq!(
@@ -425,7 +425,7 @@ fn from_bytes_of_an_slh_dsa_key_length_is_the_slh_dsa_form() {
 
         assert_eq!(
             <ConsensusPubKey as SignatureKey>::from_bytes(&bytes).unwrap(),
-            ConsensusPubKey::SlhDsa(expected),
+            ConsensusPubKey::Hybrid(expected),
             "{bytes:?}"
         );
     }
@@ -496,7 +496,7 @@ fn bls_form_fields_are_the_bare_keys() {
 fn slh_dsa_form_fields_are_the_bare_keys() {
     assert_eq!(<ConsensusPubKey as ToFieldsLightClientCompat>::SIZE, 3);
     for bare in slh_dsa_keys() {
-        let fields = ConsensusPubKey::SlhDsa(bare).to_fields();
+        let fields = ConsensusPubKey::Hybrid(bare).to_fields();
 
         assert_eq!(fields, bare.to_fields(), "{bare}");
         assert_eq!(fields.len(), 3, "{bare}");
@@ -572,7 +572,7 @@ fn from_a_bls_key_is_the_bls_form() {
 #[test]
 fn from_an_slh_dsa_key_is_the_slh_dsa_form() {
     for bare in slh_dsa_keys() {
-        assert_eq!(ConsensusPubKey::from(bare), ConsensusPubKey::SlhDsa(bare));
+        assert_eq!(ConsensusPubKey::from(bare), ConsensusPubKey::Hybrid(bare));
     }
 }
 

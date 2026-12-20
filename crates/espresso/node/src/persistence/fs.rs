@@ -2912,14 +2912,14 @@ mod test {
                 stake.clone(),
                 reward,
                 hash,
-                SchemeId::SlhDsa,
+                SchemeId::Hybrid,
             )
             .await
             .unwrap();
 
         assert_eq!(
             storage.load_stake(EpochNumber::new(4)).await.unwrap(),
-            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+            Some((stake.clone(), reward, hash, SchemeId::Hybrid))
         );
         assert_eq!(
             storage.load_stake(EpochNumber::new(3)).await.unwrap(),
@@ -2928,7 +2928,7 @@ mod test {
         assert_eq!(
             storage.load_latest_stake(10).await.unwrap().unwrap(),
             vec![
-                (EpochNumber::new(4), (stake, reward), hash, SchemeId::SlhDsa),
+                (EpochNumber::new(4), (stake, reward), hash, SchemeId::Hybrid),
                 (EpochNumber::new(3), (old, reward), hash, SchemeId::Bls),
             ]
         );
@@ -2954,13 +2954,13 @@ mod test {
                 stake.clone(),
                 None,
                 None,
-                SchemeId::SlhDsa,
+                SchemeId::Hybrid,
             )
             .await
             .unwrap();
         assert_eq!(
             storage.load_stake(EpochNumber::new(3)).await.unwrap(),
-            Some((stake, reward, hash, SchemeId::SlhDsa))
+            Some((stake, reward, hash, SchemeId::Hybrid))
         );
     }
 
@@ -2975,7 +2975,7 @@ mod test {
         let reward = Some(RewardAmount(alloy::primitives::U256::from(24_000)));
         let hash = Some(espresso_types::StakeTableState::default().commit());
         storage
-            .store_stake(EpochNumber::new(5), stake, reward, hash, SchemeId::SlhDsa)
+            .store_stake(EpochNumber::new(5), stake, reward, hash, SchemeId::Hybrid)
             .await
             .unwrap();
 
@@ -2989,7 +2989,7 @@ mod test {
         let scheme_start = bytes.len() - 4;
         assert_eq!(
             bytes[scheme_start..],
-            bincode::serialize(&SchemeId::SlhDsa).unwrap()
+            bincode::serialize(&SchemeId::Hybrid).unwrap()
         );
         bytes[scheme_start..].copy_from_slice(&7u32.to_le_bytes());
         fs::write(&path, bytes).unwrap();
@@ -3234,7 +3234,7 @@ mod test {
         let mut cases = vec![];
         for reward in [None, Some(reward)] {
             for hash in [None, Some(hash)] {
-                for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+                for scheme in [SchemeId::Bls, SchemeId::Hybrid] {
                     cases.push((reward, hash, scheme));
                 }
             }

@@ -151,7 +151,7 @@ async fn reload_of_slh_dsa_tables_only_answers_the_first_stored_epoch() {
         7..=NEWEST_STORED,
     ] {
         let storage = Storage::default();
-        storage.store(stored.clone(), SchemeId::SlhDsa);
+        storage.store(stored.clone(), SchemeId::Hybrid);
 
         let committees = reloaded(&storage).await;
 
@@ -276,7 +276,7 @@ async fn reload_with_a_stalled_read_below_memory_finishes_and_answers_an_slh_dsa
 #[tokio::test]
 async fn loading_a_stored_slh_dsa_table_below_the_answer_lowers_it() {
     let storage = Storage::default();
-    storage.store(LOWEST_IN_MEMORY..=NEWEST_STORED, SchemeId::SlhDsa);
+    storage.store(LOWEST_IN_MEMORY..=NEWEST_STORED, SchemeId::Hybrid);
     let committees = reloaded(&storage).await;
     assert_eq!(
         committees.first_slh_dsa_epoch(),
@@ -284,7 +284,7 @@ async fn loading_a_stored_slh_dsa_table_below_the_answer_lowers_it() {
         "setup: after the restart"
     );
     // A catchup stores an older table after the restart.
-    storage.store(15..=15, SchemeId::SlhDsa);
+    storage.store(15..=15, SchemeId::Hybrid);
 
     load(&committees, 15).await;
 
@@ -296,10 +296,10 @@ async fn loading_a_stored_slh_dsa_table_below_the_answer_lowers_it() {
 #[tokio::test]
 async fn loading_a_stored_table_that_is_not_a_lower_slh_dsa_table_leaves_the_answer() {
     let storage = Storage::default();
-    storage.store(LOWEST_IN_MEMORY..=NEWEST_STORED, SchemeId::SlhDsa);
+    storage.store(LOWEST_IN_MEMORY..=NEWEST_STORED, SchemeId::Hybrid);
     let committees = reloaded(&storage).await;
-    storage.store(15..=15, SchemeId::SlhDsa);
-    storage.store(18..=18, SchemeId::SlhDsa);
+    storage.store(15..=15, SchemeId::Hybrid);
+    storage.store(18..=18, SchemeId::Hybrid);
     storage.store(5..=5, SchemeId::Bls);
     load(&committees, 15).await;
     assert_eq!(
@@ -323,7 +323,7 @@ async fn loading_a_stored_table_that_is_not_a_lower_slh_dsa_table_leaves_the_ans
 #[tokio::test]
 async fn loading_a_stored_slh_dsa_table_without_a_restart_answers_its_epoch() {
     let storage = Storage::default();
-    storage.store(15..=15, SchemeId::SlhDsa);
+    storage.store(15..=15, SchemeId::Hybrid);
     let committees = committees_over(&storage);
     assert_eq!(committees.first_slh_dsa_epoch(), None, "before the load");
 
@@ -375,7 +375,7 @@ fn assert_slh_dsa_epoch_up_to(answer: Option<EpochNumber>, switch_epoch: u64, hi
 fn switched_storage(switch_epoch: u64) -> Storage {
     let storage = Storage::default();
     storage.store(FIRST_STORED..=switch_epoch - 1, SchemeId::Bls);
-    storage.store(switch_epoch..=NEWEST_STORED, SchemeId::SlhDsa);
+    storage.store(switch_epoch..=NEWEST_STORED, SchemeId::Hybrid);
     storage
 }
 
@@ -438,7 +438,7 @@ fn signer_keys() -> (ConsensusPrivKey, PubKey, PubKey) {
         .expect("an SLH-DSA key from a seed");
     let ed448 = Ed448PrivKey::try_from([62; Ed448PrivKey::LEN].as_slice())
         .expect("an Ed448 key from 57 bytes");
-    let slh_dsa_key = PubKey::SlhDsa(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()));
+    let slh_dsa_key = PubKey::Hybrid(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()));
     let private_key =
         ConsensusPrivKey::new(bls_private_key.bls().clone(), Some(slh_dsa)).with_ed448(Some(ed448));
     (private_key, PubKey::Bls(bls_key), slh_dsa_key)
@@ -517,7 +517,7 @@ fn slh_dsa_peers(seed: u8, count: u64) -> Vec<PeerConfig<SeqTypes>> {
             let peer = bls_peer(seed, index);
             let slh_dsa = slh_dsa_bytes(seed, index as u8);
             let ed448 = ed448_bytes(seed, index as u8);
-            let key = PubKey::SlhDsa(HybridPubKey::new(
+            let key = PubKey::Hybrid(HybridPubKey::new(
                 SlhDsaPubKey::try_from(slh_dsa.as_slice()).unwrap(),
                 Ed448PubKey::try_from(ed448.as_slice()).unwrap(),
             ));

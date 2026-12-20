@@ -3142,7 +3142,7 @@ mod test {
     fn slh_dsa_pub_key(validator: &RegisteredValidator<BLSPubKey>) -> PubKey {
         let slh_dsa = validator.slh_dsa_key.expect("validator has an SLH-DSA key");
         let ed448 = validator.ed448_key.expect("validator has an Ed448 key");
-        PubKey::SlhDsa(hotshot_types::hybrid::HybridPubKey::new(
+        PubKey::Hybrid(hotshot_types::hybrid::HybridPubKey::new(
             hotshot_types::slh_dsa::SlhDsaPubKey::try_from(slh_dsa.as_slice())
                 .expect("32 bytes are an SLH-DSA key"),
             hotshot_types::ed448::Ed448PubKey::try_from(ed448.as_slice())

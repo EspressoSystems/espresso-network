@@ -3493,12 +3493,12 @@ mod tests {
             .store_stake(bls_epoch, stake.clone(), reward, hash, SchemeId::Bls)
             .await?;
         storage
-            .store_stake(slh_dsa_epoch, stake.clone(), reward, hash, SchemeId::SlhDsa)
+            .store_stake(slh_dsa_epoch, stake.clone(), reward, hash, SchemeId::Hybrid)
             .await?;
 
         assert_eq!(
             storage.load_stake(slh_dsa_epoch).await?,
-            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+            Some((stake.clone(), reward, hash, SchemeId::Hybrid))
         );
         assert_eq!(
             storage.load_stake(bls_epoch).await?,
@@ -3513,7 +3513,7 @@ mod tests {
                     slh_dsa_epoch,
                     (stake.clone(), reward),
                     hash,
-                    SchemeId::SlhDsa
+                    SchemeId::Hybrid
                 ),
                 (bls_epoch, (stake, reward), hash, SchemeId::Bls),
             ]
@@ -3545,11 +3545,11 @@ mod tests {
             .await?;
 
         storage
-            .store_stake(epoch, stake.clone(), None, None, SchemeId::SlhDsa)
+            .store_stake(epoch, stake.clone(), None, None, SchemeId::Hybrid)
             .await?;
         assert_eq!(
             storage.load_stake(epoch).await?,
-            Some((stake.clone(), Some(reward), Some(hash), SchemeId::SlhDsa))
+            Some((stake.clone(), Some(reward), Some(hash), SchemeId::Hybrid))
         );
         assert_eq!(
             storage.load_latest_stake(10).await?.unwrap(),
@@ -3557,7 +3557,7 @@ mod tests {
                 epoch,
                 (stake.clone(), Some(reward)),
                 Some(hash),
-                SchemeId::SlhDsa
+                SchemeId::Hybrid
             )]
         );
 
@@ -3590,16 +3590,16 @@ mod tests {
         let hash = Some(Commitment::from_raw([13; 32]));
         let epoch = EpochNumber::new(7);
         storage
-            .store_stake(epoch, stake.clone(), reward, hash, SchemeId::SlhDsa)
+            .store_stake(epoch, stake.clone(), reward, hash, SchemeId::Hybrid)
             .await?;
 
         assert_eq!(
             storage.load_stake(epoch).await?,
-            Some((stake.clone(), reward, hash, SchemeId::SlhDsa))
+            Some((stake.clone(), reward, hash, SchemeId::Hybrid))
         );
         assert_eq!(
             storage.load_latest_stake(10).await?.unwrap(),
-            vec![(epoch, (stake, reward), hash, SchemeId::SlhDsa)]
+            vec![(epoch, (stake, reward), hash, SchemeId::Hybrid)]
         );
         Ok(())
     }

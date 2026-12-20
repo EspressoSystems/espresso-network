@@ -121,7 +121,7 @@ fn epoch_signer_sign_or_placeholder_is_the_placeholder_when_bound_to_slh_dsa() {
     let coordinator = coordinator(switched_membership());
     let signer = Signer::new(quorum()[2].private_key.clone(), coordinator.clone());
 
-    for case in cases().filter(|case| case.scheme == SchemeId::SlhDsa) {
+    for case in cases().filter(|case| case.scheme == SchemeId::Hybrid) {
         assert_setup(&coordinator, &case);
         let epoch_signer = signer.for_epoch(case.epoch);
 
@@ -204,7 +204,7 @@ fn epoch_signer_keeps_its_scheme_when_the_membership_learns_an_slh_dsa_epoch() {
 
         assert_eq!(
             signer.scheme(Some(epoch)),
-            SchemeId::SlhDsa,
+            SchemeId::Hybrid,
             "setup: after epoch {learned} is registered, the signer signs epoch {epoch} with \
              SLH-DSA"
         );
@@ -241,11 +241,11 @@ fn epoch_signer_bound_to_slh_dsa_without_an_slh_dsa_secret_names_the_bls_key_and
     let bls_only = ConsensusPrivKey::from(validator.private_key.bls().clone());
     let signer = Signer::new(bls_only, coordinator.clone());
 
-    for case in cases().filter(|case| case.scheme == SchemeId::SlhDsa) {
+    for case in cases().filter(|case| case.scheme == SchemeId::Hybrid) {
         assert_setup(&coordinator, &case);
         let epoch_signer = signer.for_epoch(case.epoch);
 
-        assert_eq!(epoch_signer.scheme(), SchemeId::SlhDsa, "{}", case.name);
+        assert_eq!(epoch_signer.scheme(), SchemeId::Hybrid, "{}", case.name);
         assert_eq!(
             *epoch_signer.id(),
             form_key(validator, SchemeId::Bls),
@@ -281,19 +281,19 @@ fn cases() -> impl Iterator<Item = Case> {
             name: "epoch 6, in memory, SLH-DSA",
             epoch: Some(SWITCH_EPOCH),
             in_memory: true,
-            scheme: SchemeId::SlhDsa,
+            scheme: SchemeId::Hybrid,
         },
         Case {
             name: "epoch 8, not in memory, above the first SLH-DSA epoch",
             epoch: Some(UNLOADED_SLH_DSA_EPOCH),
             in_memory: false,
-            scheme: SchemeId::SlhDsa,
+            scheme: SchemeId::Hybrid,
         },
         Case {
             name: "epoch 50, not in memory, above the first SLH-DSA epoch",
             epoch: Some(EpochNumber::new(50)),
             in_memory: false,
-            scheme: SchemeId::SlhDsa,
+            scheme: SchemeId::Hybrid,
         },
         Case {
             name: "epoch 5, not in memory, below the first SLH-DSA epoch",
@@ -379,7 +379,7 @@ fn assert_not_in_memory(coordinator: &Coordinator, epoch: EpochNumber) {
 fn signature_scheme(signature: &ConsensusSignature) -> Option<SchemeId> {
     match signature {
         ConsensusSignature::Bls(_) => Some(SchemeId::Bls),
-        ConsensusSignature::SlhDsa(_) => Some(SchemeId::SlhDsa),
+        ConsensusSignature::Hybrid(_) => Some(SchemeId::Hybrid),
         ConsensusSignature::Dual(..) | ConsensusSignature::Placeholder => None,
     }
 }

@@ -129,7 +129,7 @@ fn validate_dual_rejects_a_plain_signature() {
     assert!(bls_key(&own).validate(&Sig::Bls(bls.clone()), MESSAGE));
     pair_key(&own).verify(MESSAGE, &hybrid).unwrap();
 
-    for signature in [Sig::Bls(bls), Sig::SlhDsa(hybrid)] {
+    for signature in [Sig::Bls(bls), Sig::Hybrid(hybrid)] {
         assert!(
             !bls_form(&own).validate_dual(&slh_dsa_form(&own), &signature, MESSAGE),
             "{signature:?}"
@@ -512,7 +512,7 @@ fn check_dual_rejects_a_plain_certificate() {
     let hybrid = hybrid_certificate(&validators);
     assert_eq!(hybrid.signers(), certificate.signers());
 
-    for qc in [bls, Qc::SlhDsa(hybrid)] {
+    for qc in [bls, Qc::Hybrid(hybrid)] {
         let result = ConsensusPubKey::check_dual(
             &params(&entries, THRESHOLD),
             &registered_keys(&validators),
@@ -763,7 +763,7 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
 }
 
 fn slh_dsa_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(pair_key(validator))
+    ConsensusPubKey::Hybrid(pair_key(validator))
 }
 
 /// The pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.

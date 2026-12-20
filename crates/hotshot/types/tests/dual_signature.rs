@@ -211,7 +211,7 @@ fn dual_certificate_commitment_bytes_are_the_bls_bytes_then_the_slh_dsa_digest()
     let bls = Qc::Bls(aggregate.clone(), certificate.signers().to_bitvec());
     let hybrid = hybrid_certificate(&validators);
     assert_eq!(hybrid.signers(), certificate.signers());
-    let slh_dsa = Qc::SlhDsa(hybrid);
+    let slh_dsa = Qc::Hybrid(hybrid);
     let bare_slh_dsa = certificate.slh_dsa().commitment_bytes();
     let mut slh_dsa_digest = Sha256::new();
     for signature in certificate.slh_dsa().signatures() {

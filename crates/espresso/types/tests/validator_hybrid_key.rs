@@ -40,8 +40,8 @@ fn consensus_key_of_slh_dsa_scheme_is_the_pair_of_the_slh_dsa_and_ed448_keys() {
         );
 
         assert_eq!(
-            authenticated(v).consensus_key(SchemeId::SlhDsa),
-            Some(PubKey::SlhDsa(expected)),
+            authenticated(v).consensus_key(SchemeId::Hybrid),
+            Some(PubKey::Hybrid(expected)),
             "{case}"
         );
     }
@@ -57,7 +57,7 @@ fn consensus_key_of_slh_dsa_scheme_is_none_without_both_keys() {
 
     for (case, v) in cases {
         assert_eq!(
-            authenticated(v).consensus_key(SchemeId::SlhDsa),
+            authenticated(v).consensus_key(SchemeId::Hybrid),
             None,
             "{case}"
         );

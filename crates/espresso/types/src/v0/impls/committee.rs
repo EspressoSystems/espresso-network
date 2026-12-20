@@ -2319,7 +2319,7 @@ mod tests {
         let stakes = (*first_slh_dsa..=*newest)
             .map(|epoch| {
                 let epoch = EpochNumber::new(epoch);
-                (epoch, (table.clone(), None), None, SchemeId::SlhDsa)
+                (epoch, (table.clone(), None), None, SchemeId::Hybrid)
             })
             .collect();
         let mut committees =
@@ -4832,7 +4832,7 @@ mod tests {
             let setup = derive_setup().await;
             setup.committees.inner.write().first_slh_dsa_epoch = start;
 
-            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+            store_empty_table_of_epoch_21(&setup, SchemeId::Hybrid)
                 .await
                 .unwrap();
 
@@ -4852,7 +4852,7 @@ mod tests {
             let setup = derive_setup().await;
             setup.committees.inner.write().first_slh_dsa_epoch = Some(start);
 
-            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+            store_empty_table_of_epoch_21(&setup, SchemeId::Hybrid)
                 .await
                 .unwrap();
 
@@ -4884,7 +4884,7 @@ mod tests {
             setup.fail_store_stake.store(true, Ordering::SeqCst);
             setup.committees.inner.write().first_slh_dsa_epoch = start;
 
-            let err = store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+            let err = store_empty_table_of_epoch_21(&setup, SchemeId::Hybrid)
                 .await
                 .unwrap_err();
 
@@ -5233,7 +5233,7 @@ mod tests {
                 stored(
                     SLH_DSA_EPOCH,
                     [validator(0xb2, 8), validator(0xc2, 9)],
-                    SchemeId::SlhDsa,
+                    SchemeId::Hybrid,
                 ),
             ])
             .await;
@@ -5282,7 +5282,7 @@ mod tests {
                 stored(
                     SLH_DSA_EPOCH,
                     [validator(0xa2, NODE), validator(0xb2, 8)],
-                    SchemeId::SlhDsa,
+                    SchemeId::Hybrid,
                 ),
             ]
         }
@@ -5332,7 +5332,7 @@ mod tests {
 
         /// The pair of the SLH-DSA key and the Ed448 key of `key_seed`.
         fn slh_dsa_key(key_seed: u8) -> PubKey {
-            PubKey::SlhDsa(HybridPubKey::new(
+            PubKey::Hybrid(HybridPubKey::new(
                 SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap(),
                 Ed448PubKey::try_from(ed448_bytes(key_seed).as_slice()).unwrap(),
             ))

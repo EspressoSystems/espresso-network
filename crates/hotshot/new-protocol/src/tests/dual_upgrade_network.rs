@@ -91,13 +91,13 @@ async fn network_below_the_threshold_of_registered_keys_does_not_upgrade() {
             let stranger = dual_key_validator([1; 32], node as u64, U256::from(1), true);
             (
                 key_of(&validators[node], SchemeId::Bls),
-                key_of(&stranger, SchemeId::SlhDsa),
+                key_of(&stranger, SchemeId::Hybrid),
             )
         })
         .collect();
     let hook: MembershipHook<TestTypesDualKey> = Arc::new(move |membership| {
         for (bls_key, slh_dsa_key) in &wrong_keys {
-            membership.register_slh_dsa_key(*bls_key, *slh_dsa_key);
+            membership.register_hybrid_key(*bls_key, *slh_dsa_key);
         }
     });
 
@@ -232,7 +232,7 @@ fn assert_dual_certificate(node: usize, certificate: &UpgradeCertificate<TestTyp
             validators
                 .iter()
                 .find(|validator| key_of(validator, SchemeId::Bls) == entry.stake_key)
-                .map(|validator| key_of(validator, SchemeId::SlhDsa))
+                .map(|validator| key_of(validator, SchemeId::Hybrid))
         })
         .collect();
     let params = ConsensusPubKey::public_parameter(&entries, upgrade_threshold(total));

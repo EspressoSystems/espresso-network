@@ -298,7 +298,7 @@ async fn dual_key_runner_rejects_a_switch_before_epoch_3() {
 /// table's.
 fn scheme_of(epoch: Option<EpochNumber>) -> SchemeId {
     match epoch {
-        Some(epoch) if epoch >= SWITCH_EPOCH => SchemeId::SlhDsa,
+        Some(epoch) if epoch >= SWITCH_EPOCH => SchemeId::Hybrid,
         _ => SchemeId::Bls,
     }
 }
@@ -306,7 +306,7 @@ fn scheme_of(epoch: Option<EpochNumber>) -> SchemeId {
 fn signature_scheme(signature: &ConsensusSignature) -> SchemeId {
     match signature {
         ConsensusSignature::Bls(_) => SchemeId::Bls,
-        ConsensusSignature::SlhDsa(_) => SchemeId::SlhDsa,
+        ConsensusSignature::Hybrid(_) => SchemeId::Hybrid,
         ConsensusSignature::Dual(..) => panic!("a dual signature in a run without an upgrade"),
         ConsensusSignature::Placeholder => panic!("a placeholder signature on a consensus message"),
     }
@@ -315,7 +315,7 @@ fn signature_scheme(signature: &ConsensusSignature) -> SchemeId {
 fn certificate_scheme(certificate: &ConsensusQc) -> SchemeId {
     match certificate {
         ConsensusQc::Bls(..) => SchemeId::Bls,
-        ConsensusQc::SlhDsa(_) => SchemeId::SlhDsa,
+        ConsensusQc::Hybrid(_) => SchemeId::Hybrid,
         ConsensusQc::Dual(..) => panic!("a dual certificate in a run without an upgrade"),
     }
 }
@@ -460,7 +460,7 @@ async fn assert_anchored_after_switch(
     );
     assert_eq!(
         certificate.signatures.as_ref().map(certificate_scheme),
-        Some(SchemeId::SlhDsa),
+        Some(SchemeId::Hybrid),
         "node {node}'s anchor certificate"
     );
 }
@@ -668,7 +668,7 @@ impl Forms {
     }
 
     fn assert_seen_in_both_schemes(&self, kind: &'static str) {
-        for scheme in [SchemeId::Bls, SchemeId::SlhDsa] {
+        for scheme in [SchemeId::Bls, SchemeId::Hybrid] {
             assert!(
                 self.seen.contains_key(&(kind, scheme)),
                 "no {kind} of {scheme:?} was seen; seen: {:?}",

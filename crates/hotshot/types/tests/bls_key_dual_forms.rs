@@ -57,7 +57,7 @@ fn from_private_for_slh_dsa_is_none_also_with_an_slh_dsa_secret() {
     let both = with_slh_dsa(&private_key);
 
     for key in [private_key, both] {
-        assert_eq!(BLSPubKey::from_private_for(&key, SchemeId::SlhDsa), None);
+        assert_eq!(BLSPubKey::from_private_for(&key, SchemeId::Hybrid), None);
     }
 }
 
@@ -81,7 +81,7 @@ fn sign_with_slh_dsa_fails_also_with_an_slh_dsa_secret() {
     let both = with_slh_dsa(&private_key);
 
     for key in [&private_key, &both] {
-        let result = BLSPubKey::sign(key, MESSAGE, SchemeId::SlhDsa);
+        let result = BLSPubKey::sign(key, MESSAGE, SchemeId::Hybrid);
         assert!(result.is_err(), "{result:?}");
     }
 }
@@ -98,7 +98,7 @@ fn validate_rejects_a_valid_slh_dsa_signature() {
     let bls = BLSPubKey::sign(&both, MESSAGE, SchemeId::Bls).unwrap();
     assert!(public_key.validate(&bls, MESSAGE));
 
-    assert!(!public_key.validate(&ConsensusSignature::SlhDsa(signature), MESSAGE));
+    assert!(!public_key.validate(&ConsensusSignature::Hybrid(signature), MESSAGE));
 }
 
 #[test]
@@ -109,13 +109,13 @@ fn assemble_rejects_a_map_with_an_slh_dsa_signature() {
     let mut signatures = bls_signatures(&members);
     assert!(BLSPubKey::assemble(&params, &signatures).is_ok());
 
-    signatures.insert(SIGNERS[1], ConsensusSignature::SlhDsa(slh_dsa_signature()));
+    signatures.insert(SIGNERS[1], ConsensusSignature::Hybrid(slh_dsa_signature()));
     let result = BLSPubKey::assemble(&params, &signatures);
     assert!(result.is_err(), "one SLH-DSA signature: {result:?}");
 
     let only_slh_dsa: BTreeMap<_, _> = SIGNERS
         .iter()
-        .map(|&index| (index, ConsensusSignature::SlhDsa(slh_dsa_signature())))
+        .map(|&index| (index, ConsensusSignature::Hybrid(slh_dsa_signature())))
         .collect();
     let result = BLSPubKey::assemble(&params, &only_slh_dsa);
     assert!(result.is_err(), "only SLH-DSA signatures: {result:?}");
@@ -132,7 +132,7 @@ fn check_rejects_a_well_formed_slh_dsa_certificate() {
     let certificate = slh_dsa_certificate();
     assert_eq!(certificate.signers(), bits![0, 1, 1, 0]);
 
-    let result = BLSPubKey::check(&params, MESSAGE, &ConsensusQc::SlhDsa(certificate));
+    let result = BLSPubKey::check(&params, MESSAGE, &ConsensusQc::Hybrid(certificate));
     assert!(result.is_err(), "{result:?}");
 }
 
@@ -144,14 +144,14 @@ fn signers_of_an_slh_dsa_certificate_is_an_error() {
     let bls_signers = BLSPubKey::signers(&params, &bls_certificate(&members)).unwrap();
     assert_eq!(bls_signers, SIGNERS.map(|index| members[index].0));
 
-    let result = BLSPubKey::signers(&params, &ConsensusQc::SlhDsa(slh_dsa_certificate()));
+    let result = BLSPubKey::signers(&params, &ConsensusQc::Hybrid(slh_dsa_certificate()));
     assert!(result.is_err(), "{result:?}");
 }
 
 #[test]
 fn signer_bits_and_commitment_bytes_of_an_slh_dsa_certificate_are_the_certificates() {
     let certificate = slh_dsa_certificate();
-    let qc = ConsensusQc::SlhDsa(certificate.clone());
+    let qc = ConsensusQc::Hybrid(certificate.clone());
 
     assert_eq!(BLSPubKey::signer_bits(&qc), certificate.signers());
     assert_eq!(

@@ -292,7 +292,7 @@ fn bls_signature(validator: &ConsensusPrivKey) -> Sig {
 }
 
 fn slh_dsa_signature(validator: &ConsensusPrivKey) -> Sig {
-    let signature = ConsensusPubKey::sign(validator, MESSAGE, SchemeId::SlhDsa).unwrap();
+    let signature = ConsensusPubKey::sign(validator, MESSAGE, SchemeId::Hybrid).unwrap();
     assert!(slh_dsa_form(validator).validate(&signature, MESSAGE));
     signature
 }
@@ -325,7 +325,7 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
 
 /// The SLH-DSA form: the pair of the public keys of `validator`'s SLH-DSA and Ed448 secrets.
 fn slh_dsa_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(HybridPubKey::new(
+    ConsensusPubKey::Hybrid(HybridPubKey::new(
         validator.slh_dsa().unwrap().public_key(),
         validator.ed448().unwrap().public_key(),
     ))

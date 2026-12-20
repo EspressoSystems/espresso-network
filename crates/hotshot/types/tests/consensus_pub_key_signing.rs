@@ -87,7 +87,7 @@ fn from_private_for_slh_dsa_is_the_slh_dsa_form_of_the_slh_dsa_secret() {
     let own = validator(0);
 
     assert_eq!(
-        ConsensusPubKey::from_private_for(&own, SchemeId::SlhDsa),
+        ConsensusPubKey::from_private_for(&own, SchemeId::Hybrid),
         Some(slh_dsa_form(&own))
     );
 }
@@ -97,7 +97,7 @@ fn from_private_for_slh_dsa_without_an_slh_dsa_secret_is_none() {
     let bls_only = ConsensusPrivKey::from(validator(0).bls().clone());
 
     assert_eq!(
-        ConsensusPubKey::from_private_for(&bls_only, SchemeId::SlhDsa),
+        ConsensusPubKey::from_private_for(&bls_only, SchemeId::Hybrid),
         None
     );
 }
@@ -107,7 +107,7 @@ fn scheme_is_the_form_of_the_key() {
     let own = validator(0);
 
     assert_eq!(bls_form(&own).scheme(), SchemeId::Bls);
-    assert_eq!(slh_dsa_form(&own).scheme(), SchemeId::SlhDsa);
+    assert_eq!(slh_dsa_form(&own).scheme(), SchemeId::Hybrid);
 }
 
 /// BLS signing is deterministic, so the signature is the one the bare key makes.
@@ -128,8 +128,8 @@ fn sign_with_bls_is_the_bare_bls_signature() {
 fn sign_with_slh_dsa_makes_a_signature_the_slh_dsa_key_verifies() {
     let own = validator(0);
 
-    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::SlhDsa).unwrap();
-    let ConsensusSignature::SlhDsa(bare) = &signature else {
+    let signature = ConsensusPubKey::sign(&own, MESSAGE, SchemeId::Hybrid).unwrap();
+    let ConsensusSignature::Hybrid(bare) = &signature else {
         panic!("not the SLH-DSA form: {signature:?}");
     };
     slh_dsa_key(&own).verify(MESSAGE, bare).unwrap();
@@ -139,7 +139,7 @@ fn sign_with_slh_dsa_makes_a_signature_the_slh_dsa_key_verifies() {
 fn sign_with_slh_dsa_without_an_slh_dsa_secret_fails() {
     let bls_only = ConsensusPrivKey::from(validator(0).bls().clone());
 
-    let result = ConsensusPubKey::sign(&bls_only, MESSAGE, SchemeId::SlhDsa);
+    let result = ConsensusPubKey::sign(&bls_only, MESSAGE, SchemeId::Hybrid);
     assert!(result.is_err(), "{result:?}");
 }
 
@@ -178,7 +178,7 @@ fn bls_form_rejects_every_slh_dsa_signature() {
     let signatures = [&own, &other].map(|signer| {
         let signature = signer.hybrid().unwrap().sign(MESSAGE).unwrap();
         slh_dsa_key(signer).verify(MESSAGE, &signature).unwrap();
-        ConsensusSignature::SlhDsa(signature)
+        ConsensusSignature::Hybrid(signature)
     });
 
     for signature in &signatures {
@@ -200,7 +200,7 @@ fn slh_dsa_form_rejects_a_signature_of_other_data() {
     let signature = own.hybrid().unwrap().sign(OTHER_MESSAGE).unwrap();
     slh_dsa_key(&own).verify(OTHER_MESSAGE, &signature).unwrap();
 
-    let signature = ConsensusSignature::SlhDsa(signature);
+    let signature = ConsensusSignature::Hybrid(signature);
     assert!(!slh_dsa_form(&own).validate(&signature, MESSAGE));
 }
 
@@ -211,7 +211,7 @@ fn slh_dsa_form_rejects_another_keys_signature() {
     let signature = other.hybrid().unwrap().sign(MESSAGE).unwrap();
     slh_dsa_key(&other).verify(MESSAGE, &signature).unwrap();
 
-    let signature = ConsensusSignature::SlhDsa(signature);
+    let signature = ConsensusSignature::Hybrid(signature);
     assert!(!slh_dsa_form(&own).validate(&signature, MESSAGE));
 }
 
@@ -363,7 +363,7 @@ fn slh_dsa_table_assembles_the_bare_certificate_and_checks_it() {
     .unwrap();
 
     let qc = ConsensusPubKey::assemble(&params, &consensus_signatures(bare_signatures)).unwrap();
-    assert_eq!(qc, ConsensusQc::SlhDsa(expected));
+    assert_eq!(qc, ConsensusQc::Hybrid(expected));
     ConsensusPubKey::check(&params, MESSAGE, &qc).unwrap();
 }
 
@@ -632,7 +632,7 @@ fn bare_slh_dsa_certificate(validators: &[ConsensusPrivKey]) -> ConsensusQc {
     let certificate =
         HybridQc::assemble(&params, &bare_slh_dsa_signatures(validators, &SIGNERS)).unwrap();
     certificate.check(&params, MESSAGE).unwrap();
-    ConsensusQc::SlhDsa(certificate)
+    ConsensusQc::Hybrid(certificate)
 }
 
 fn params(entries: &[Entry], threshold: u8) -> QcParams<'_, ConsensusPubKey, ()> {
@@ -702,7 +702,7 @@ fn consensus_signatures(
 ) -> BTreeMap<usize, ConsensusSignature> {
     signatures
         .into_iter()
-        .map(|(index, signature)| (index, ConsensusSignature::SlhDsa(signature)))
+        .map(|(index, signature)| (index, ConsensusSignature::Hybrid(signature)))
         .collect()
 }
 
@@ -711,7 +711,7 @@ fn bls_signature(validator: &ConsensusPrivKey, message: &[u8]) -> ConsensusSigna
 }
 
 fn slh_dsa_signature(validator: &ConsensusPrivKey, message: &[u8]) -> ConsensusSignature {
-    ConsensusSignature::SlhDsa(validator.hybrid().unwrap().sign(message).unwrap())
+    ConsensusSignature::Hybrid(validator.hybrid().unwrap().sign(message).unwrap())
 }
 
 fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
@@ -719,7 +719,7 @@ fn bls_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
 }
 
 fn slh_dsa_form(validator: &ConsensusPrivKey) -> ConsensusPubKey {
-    ConsensusPubKey::SlhDsa(slh_dsa_key(validator))
+    ConsensusPubKey::Hybrid(slh_dsa_key(validator))
 }
 
 fn bls_key(validator: &ConsensusPrivKey) -> BLSPubKey {

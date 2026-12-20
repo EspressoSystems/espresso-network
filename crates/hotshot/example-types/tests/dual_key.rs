@@ -144,17 +144,17 @@ fn slh_dsa_keys_differ_between_indices_and_seeds() {
 #[test]
 fn slh_dsa_form_signs_and_its_bls_form_rejects_the_signature() {
     let validator = dual_key_validator(SEED, 1, U256::from(100), false);
-    let slh_dsa_form = ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa);
+    let slh_dsa_form = ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid);
     assert!(
-        matches!(slh_dsa_form, Some(ConsensusPubKey::SlhDsa(_))),
+        matches!(slh_dsa_form, Some(ConsensusPubKey::Hybrid(_))),
         "SLH-DSA form: {slh_dsa_form:?}"
     );
     let slh_dsa_form = slh_dsa_form.unwrap();
 
-    let signature = ConsensusPubKey::sign(&validator.private_key, DATA, SchemeId::SlhDsa)
+    let signature = ConsensusPubKey::sign(&validator.private_key, DATA, SchemeId::Hybrid)
         .expect("an SLH-DSA signature");
 
-    assert!(matches!(signature, ConsensusSignature::SlhDsa(_)));
+    assert!(matches!(signature, ConsensusSignature::Hybrid(_)));
     assert!(slh_dsa_form.validate(&signature, DATA));
     assert!(!validator.public_key.validate(&signature, DATA));
 }
@@ -195,7 +195,7 @@ fn slh_dsa_peer_config_names_the_slh_dsa_key_with_the_validators_stake() {
         with_connect_info(dual_key_validator(SEED, 1, U256::from(100), false)),
     ] {
         let public = validator.public_config();
-        let peer = peer_config(&validator, SchemeId::SlhDsa);
+        let peer = peer_config(&validator, SchemeId::Hybrid);
 
         assert_eq!(peer.stake_table_entry.stake_key, slh_dsa_key(&validator));
         assert_eq!(peer.stake_table_entry.stake_amount, validator.stake_value);
@@ -210,7 +210,7 @@ fn slh_dsa_peer_config_names_the_slh_dsa_key_with_the_validators_stake() {
 fn slh_dsa_peer_config_of_a_validator_without_an_slh_dsa_secret_panics() {
     let validator =
         ValidatorConfig::<TestTypesDualKey>::generated_from_seed_indexed(SEED, 0, U256::ONE, true);
-    peer_config(&validator, SchemeId::SlhDsa);
+    peer_config(&validator, SchemeId::Hybrid);
 }
 
 /// The genesis stake tables are the BLS form of the quorum and DA members, in
@@ -335,7 +335,7 @@ fn switch_at_the_first_epoch_makes_every_epoch_slh_dsa_and_keeps_genesis_bls() {
     let membership = registered_membership(&quorum, &da, FIRST_EPOCH);
 
     for epoch in epochs() {
-        assert_tables_of_form(&membership, epoch, &quorum, &da, SchemeId::SlhDsa);
+        assert_tables_of_form(&membership, epoch, &quorum, &da, SchemeId::Hybrid);
     }
     let genesis = membership.genesis_stake_tables();
     let stake_table: Vec<_> = genesis.stake_table().cloned().collect();
@@ -425,7 +425,7 @@ fn signer_signs_with_slh_dsa_from_the_switch_epoch() {
     for epoch in [SWITCH_EPOCH, LAST_EPOCH] {
         let signature = signer.sign(Some(epoch), DATA).expect("a signature");
         assert!(
-            matches!(signature, ConsensusSignature::SlhDsa(_)),
+            matches!(signature, ConsensusSignature::Hybrid(_)),
             "epoch {epoch}"
         );
         assert!(
@@ -459,7 +459,7 @@ fn signer_signs_with_bls_before_the_switch_epoch() {
             "epoch {epoch}"
         );
         assert!(
-            !form_key(validator, SchemeId::SlhDsa).validate(&signature, DATA),
+            !form_key(validator, SchemeId::Hybrid).validate(&signature, DATA),
             "epoch {epoch}"
         );
     }
@@ -475,10 +475,10 @@ fn quorum_signatures_assemble_into_an_slh_dsa_certificate_in_an_slh_dsa_epoch() 
     let (entries, certificate) = certificate(&coordinator, &quorum, SWITCH_EPOCH);
     let params = ConsensusPubKey::public_parameter(&entries, U256::from(THRESHOLD));
 
-    assert!(matches!(certificate, ConsensusQc::SlhDsa(_)));
+    assert!(matches!(certificate, ConsensusQc::Hybrid(_)));
     ConsensusPubKey::check(&params, COMMITMENT, &certificate).expect("the certificate checks");
     let signers = ConsensusPubKey::signers(&params, &certificate).expect("signers");
-    assert_eq!(signers, keys(&forms(&quorum, SchemeId::SlhDsa)));
+    assert_eq!(signers, keys(&forms(&quorum, SchemeId::Hybrid)));
 }
 
 /// In a BLS epoch the quorum's signatures assemble into a BLS certificate that
@@ -508,11 +508,11 @@ fn slh_dsa_key_registered_for_two_bls_keys_has_no_registered_bls_key() {
     let first_bls = form_key(&quorum[0], SchemeId::Bls);
     let second_bls = form_key(&quorum[1], SchemeId::Bls);
 
-    membership.register_slh_dsa_key(second_bls, shared);
+    membership.register_hybrid_key(second_bls, shared);
 
     let bls_epoch = snapshot(&membership, FIRST_EPOCH);
-    assert_eq!(bls_epoch.registered_slh_dsa_key(&first_bls), Some(shared));
-    assert_eq!(bls_epoch.registered_slh_dsa_key(&second_bls), Some(shared));
+    assert_eq!(bls_epoch.registered_hybrid_key(&first_bls), Some(shared));
+    assert_eq!(bls_epoch.registered_hybrid_key(&second_bls), Some(shared));
     let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
     assert!(slh_dsa_epoch.has_stake(&shared), "the shared key has stake");
     assert_eq!(slh_dsa_epoch.registered_bls_key(&shared), None);
@@ -527,10 +527,10 @@ fn registering_the_same_pair_again_keeps_it() {
     let bls = form_key(&quorum[0], SchemeId::Bls);
     let slh_dsa = slh_dsa_key(&quorum[0]);
 
-    membership.register_slh_dsa_key(bls, slh_dsa);
+    membership.register_hybrid_key(bls, slh_dsa);
 
     let bls_epoch = snapshot(&membership, FIRST_EPOCH);
-    assert_eq!(bls_epoch.registered_slh_dsa_key(&bls), Some(slh_dsa));
+    assert_eq!(bls_epoch.registered_hybrid_key(&bls), Some(slh_dsa));
     let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
     assert_eq!(slh_dsa_epoch.registered_bls_key(&slh_dsa), Some(bls));
 }
@@ -545,13 +545,13 @@ fn registering_a_new_slh_dsa_key_replaces_the_old_one() {
     let old = slh_dsa_key(&quorum[0]);
     let new = slh_dsa_key(&outsider());
 
-    membership.register_slh_dsa_key(bls, new);
-    let mut committee = forms(&quorum, SchemeId::SlhDsa);
+    membership.register_hybrid_key(bls, new);
+    let mut committee = forms(&quorum, SchemeId::Hybrid);
     committee[0].stake_table_entry.stake_key = new;
     membership.add_quorum_committee(LAST_EPOCH, committee);
 
     let bls_epoch = snapshot(&membership, FIRST_EPOCH);
-    assert_eq!(bls_epoch.registered_slh_dsa_key(&bls), Some(new));
+    assert_eq!(bls_epoch.registered_hybrid_key(&bls), Some(new));
     let old_key_epoch = snapshot(&membership, SWITCH_EPOCH);
     assert!(old_key_epoch.has_stake(&old), "the old key has stake");
     assert_eq!(old_key_epoch.registered_bls_key(&old), None);
@@ -569,14 +569,14 @@ fn slh_dsa_key_given_up_may_be_registered_by_another_bls_key() {
     let old = slh_dsa_key(&quorum[0]);
     let other_bls = form_key(&quorum[1], SchemeId::Bls);
 
-    membership.register_slh_dsa_key(
+    membership.register_hybrid_key(
         form_key(&quorum[0], SchemeId::Bls),
         slh_dsa_key(&outsider()),
     );
-    membership.register_slh_dsa_key(other_bls, old);
+    membership.register_hybrid_key(other_bls, old);
 
     let bls_epoch = snapshot(&membership, FIRST_EPOCH);
-    assert_eq!(bls_epoch.registered_slh_dsa_key(&other_bls), Some(old));
+    assert_eq!(bls_epoch.registered_hybrid_key(&other_bls), Some(old));
     let slh_dsa_epoch = snapshot(&membership, SWITCH_EPOCH);
     assert_eq!(slh_dsa_epoch.registered_bls_key(&old), Some(other_bls));
 }
@@ -590,8 +590,8 @@ fn shared_slh_dsa_key_names_the_remaining_bls_key_once_the_other_moves() {
     let shared = slh_dsa_key(&quorum[0]);
     let remaining_bls = form_key(&quorum[1], SchemeId::Bls);
 
-    membership.register_slh_dsa_key(remaining_bls, shared);
-    membership.register_slh_dsa_key(
+    membership.register_hybrid_key(remaining_bls, shared);
+    membership.register_hybrid_key(
         form_key(&quorum[0], SchemeId::Bls),
         slh_dsa_key(&outsider()),
     );
@@ -753,7 +753,7 @@ fn form_key(validator: &Validator, scheme: SchemeId) -> ConsensusPubKey {
 }
 
 fn slh_dsa_key(validator: &Validator) -> ConsensusPubKey {
-    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::SlhDsa)
+    ConsensusPubKey::from_private_for(&validator.private_key, SchemeId::Hybrid)
         .expect("the validator has an SLH-DSA key")
 }
 
@@ -761,14 +761,14 @@ fn scheme_of(epoch: EpochNumber, switch_epoch: EpochNumber) -> SchemeId {
     if epoch < switch_epoch {
         SchemeId::Bls
     } else {
-        SchemeId::SlhDsa
+        SchemeId::Hybrid
     }
 }
 
 fn other_scheme(scheme: SchemeId) -> SchemeId {
     match scheme {
-        SchemeId::Bls => SchemeId::SlhDsa,
-        SchemeId::SlhDsa => SchemeId::Bls,
+        SchemeId::Bls => SchemeId::Hybrid,
+        SchemeId::Hybrid => SchemeId::Bls,
     }
 }
 

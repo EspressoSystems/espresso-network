@@ -3512,7 +3512,7 @@ mod test {
             .collect();
         let reward = RewardAmount(alloy::primitives::U256::from(23_456));
         let hash = espresso_types::StakeTableState::default().commit();
-        let scheme = SchemeId::SlhDsa;
+        let scheme = SchemeId::Hybrid;
         let epoch = EpochNumber::new(3);
         let mut tx = persistence.db.write().await.unwrap();
         tx.execute(

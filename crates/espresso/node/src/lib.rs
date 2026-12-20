@@ -2293,7 +2293,7 @@ mod test {
 
             assert_eq!(config.private_key.slh_dsa(), Some(&secret));
             assert_eq!(
-                PubKey::from_private_for(&config.private_key, SchemeId::SlhDsa),
+                PubKey::from_private_for(&config.private_key, SchemeId::Hybrid),
                 Some(post_quantum_key(&secret, &ed448))
             );
             assert_eq!(config.public_key, bls_key(&keys));
@@ -2325,7 +2325,7 @@ mod test {
             let config = config_with(&keys, Some(secret.clone()), Some(ed448.clone()));
 
             assert_eq!(
-                own_consensus_key(&config, SchemeId::SlhDsa),
+                own_consensus_key(&config, SchemeId::Hybrid),
                 post_quantum_key(&secret, &ed448)
             );
         }
@@ -2335,7 +2335,7 @@ mod test {
             let keys = test_keys();
             let config = config_with(&keys, None, None);
 
-            assert_eq!(own_consensus_key(&config, SchemeId::SlhDsa), bls_key(&keys));
+            assert_eq!(own_consensus_key(&config, SchemeId::Hybrid), bls_key(&keys));
         }
 
         #[test]
@@ -2384,7 +2384,7 @@ mod test {
 
         /// The post-quantum key of the SLH-DSA secret `slh_dsa` and the Ed448 secret `ed448`.
         fn post_quantum_key(slh_dsa: &SlhDsaPrivKey, ed448: &Ed448PrivKey) -> PubKey {
-            PubKey::SlhDsa(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()))
+            PubKey::Hybrid(HybridPubKey::new(slh_dsa.public_key(), ed448.public_key()))
         }
 
         fn slh_dsa_secret() -> SlhDsaPrivKey {

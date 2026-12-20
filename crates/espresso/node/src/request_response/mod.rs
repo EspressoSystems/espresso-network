@@ -157,11 +157,11 @@ mod tests {
     #[test]
     fn request_key_for_slh_dsa_is_the_slh_dsa_key_of_the_private_key() {
         let (public_key, private_key) = dual_keys();
-        let slh_dsa_key = PubKey::from_private_for(&private_key, SchemeId::SlhDsa).unwrap();
+        let slh_dsa_key = PubKey::from_private_for(&private_key, SchemeId::Hybrid).unwrap();
         assert_ne!(slh_dsa_key, public_key, "setup: the node has two keys");
 
         assert_eq!(
-            request_key(&public_key, &private_key, SchemeId::SlhDsa),
+            request_key(&public_key, &private_key, SchemeId::Hybrid),
             slh_dsa_key
         );
     }
@@ -172,7 +172,7 @@ mod tests {
         let (public_key, private_key) = bls_only_keys();
 
         assert_eq!(
-            request_key(&public_key, &private_key, SchemeId::SlhDsa),
+            request_key(&public_key, &private_key, SchemeId::Hybrid),
             public_key
         );
     }

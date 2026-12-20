@@ -109,13 +109,13 @@ pub fn switching_membership(
         first_epoch,
     );
     for validator in quorum {
-        membership.register_slh_dsa_key(
+        membership.register_hybrid_key(
             key_of(validator, SchemeId::Bls),
-            key_of(validator, SchemeId::SlhDsa),
+            key_of(validator, SchemeId::Hybrid),
         );
     }
-    membership.add_quorum_committee(switch_epoch, peer_configs(quorum, SchemeId::SlhDsa));
-    membership.add_da_committee(switch_epoch, peer_configs(da, SchemeId::SlhDsa));
+    membership.add_quorum_committee(switch_epoch, peer_configs(quorum, SchemeId::Hybrid));
+    membership.add_da_committee(switch_epoch, peer_configs(da, SchemeId::Hybrid));
     membership
 }
 
