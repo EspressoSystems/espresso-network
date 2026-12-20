@@ -425,7 +425,7 @@ pub(crate) enum Commands {
 
         /// x25519 public key (tagged base64, output by keygen). Required for V3 stake tables,
         /// unless derived from `--espresso-mnemonic`, with which it conflicts.
-        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", conflicts_with = "espresso_mnemonic")]
+        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", conflicts_with = "espresso_key_source")]
         x25519_key: Option<x25519::PublicKey>,
 
         /// p2p address in host:port format. Required for V3 stake tables.
@@ -482,7 +482,7 @@ pub(crate) enum Commands {
         /// The x25519 public key (tagged base64, output by keygen).
         ///
         /// Conflicts with `--espresso-mnemonic`.
-        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
+        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", required_unless_present = "espresso_key_source", conflicts_with = "espresso_key_source")]
         x25519_key: Option<x25519::PublicKey>,
 
         #[clap(flatten)]
@@ -501,7 +501,7 @@ pub(crate) enum Commands {
         /// The x25519 public key (tagged base64, output by keygen).
         ///
         /// Conflicts with `--espresso-mnemonic`.
-        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
+        #[clap(long, value_parser = parse::parse_x25519_key, env = "X25519_KEY", required_unless_present = "espresso_key_source", conflicts_with = "espresso_key_source")]
         x25519_key: Option<x25519::PublicKey>,
 
         #[clap(flatten)]
@@ -613,11 +613,11 @@ pub(crate) enum Commands {
         address: Address,
 
         /// The BLS private key for signing. Conflicts with `--espresso-mnemonic`.
-        #[clap(long, value_parser = parse::parse_bls_priv_key, env = "BLS_PRIVATE_KEY", required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
+        #[clap(long, value_parser = parse::parse_bls_priv_key, env = "BLS_PRIVATE_KEY", required_unless_present = "espresso_key_source", conflicts_with = "espresso_key_source")]
         consensus_private_key: Option<BLSPrivKey>,
 
         /// The Schnorr private key for signing. Conflicts with `--espresso-mnemonic`.
-        #[clap(long, value_parser = parse::parse_state_priv_key, env = "SCHNORR_PRIVATE_KEY", required_unless_present = "espresso_mnemonic", conflicts_with = "espresso_mnemonic")]
+        #[clap(long, value_parser = parse::parse_state_priv_key, env = "SCHNORR_PRIVATE_KEY", required_unless_present = "espresso_key_source", conflicts_with = "espresso_key_source")]
         state_private_key: Option<StateSignKey>,
 
         #[clap(flatten)]

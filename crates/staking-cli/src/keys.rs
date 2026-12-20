@@ -26,7 +26,12 @@ pub struct EspressoKeyArgs {
     ///
     /// Conflicts with the keys it derives, so that a stale key in the environment cannot
     /// silently replace one of them.
-    #[clap(long, env = "ESPRESSO_NODE_KEY_MNEMONIC", hide_env_values = true)]
+    #[clap(
+        long,
+        env = "ESPRESSO_NODE_KEY_MNEMONIC",
+        hide_env_values = true,
+        group = "espresso_key_source"
+    )]
     pub espresso_mnemonic: Option<String>,
 
     /// Keyset index to derive from `--espresso-mnemonic`. Defaults to 0.
@@ -41,13 +46,13 @@ pub struct PqKeyArgs {
     /// SLH-DSA private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY`). V4
     /// stake tables need it with `--ed448-private-key`, unless both come from
     /// `--espresso-mnemonic`, with which it conflicts; older ones reject it.
-    #[clap(long, value_parser = parse::SecretKeyParser::<SlhDsaPrivKey>::new("the SLH-DSA private key"), env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic", requires = "ed448_private_key")]
+    #[clap(long, value_parser = parse::SecretKeyParser::<SlhDsaPrivKey>::new("the SLH-DSA private key"), env = "SLH_DSA_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_key_source", requires = "ed448_private_key")]
     pub slh_dsa_private_key: Option<SlhDsaPrivKey>,
 
     /// Ed448 private key (tagged base64, the node's `ESPRESSO_NODE_PRIVATE_ED448_KEY`). V4 stake
     /// tables need it with `--slh-dsa-private-key`, unless both come from `--espresso-mnemonic`,
     /// with which it conflicts; older ones reject it.
-    #[clap(long, value_parser = parse::SecretKeyParser::<Ed448PrivKey>::new("the Ed448 private key"), env = "ED448_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_mnemonic", requires = "slh_dsa_private_key")]
+    #[clap(long, value_parser = parse::SecretKeyParser::<Ed448PrivKey>::new("the Ed448 private key"), env = "ED448_PRIVATE_KEY", hide_env_values = true, conflicts_with = "espresso_key_source", requires = "slh_dsa_private_key")]
     pub ed448_private_key: Option<Ed448PrivKey>,
 }
 
