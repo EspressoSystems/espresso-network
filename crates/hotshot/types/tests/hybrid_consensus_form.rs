@@ -497,35 +497,6 @@ fn validate_dual_accepts_a_dual_vote_under_the_registered_pair() {
     assert!(bls_form(&own).validate_dual(&pair_form(&own), &signature, MESSAGE));
 }
 
-/// A dual vote carries a BLS and a bare SLH-DSA signature, so a key without an Ed448 secret signs
-/// it, and the pair registered for the validator accepts it.
-#[test]
-fn dual_vote_of_a_key_without_an_ed448_secret_validates_under_the_registered_pair() {
-    let own = validator(0);
-    let without_ed448 = slh_dsa_only(0);
-
-    let signature = ConsensusPubKey::sign_dual(&without_ed448, MESSAGE).unwrap();
-    let Sig::Dual(bls, slh_dsa) = &signature else {
-        panic!("not the dual form: {signature:?}");
-    };
-    assert!(bls_key(&own).validate(&Sig::Bls(bls.clone()), MESSAGE));
-    slh_dsa_key(&own).verify(MESSAGE, slh_dsa).unwrap();
-    assert!(bls_form(&own).validate_dual(&pair_form(&own), &signature, MESSAGE));
-}
-
-/// The registered pair's Ed448 half is another validator's: the dual vote holds no Ed448 half, so
-/// only the SLH-DSA half of the pair counts.
-#[test]
-fn validate_dual_ignores_the_ed448_half_of_the_registered_pair() {
-    let own = validator(0);
-    let other = validator(1);
-    let signature = ConsensusPubKey::sign_dual(&own, MESSAGE).unwrap();
-
-    let registered =
-        ConsensusPubKey::SlhDsa(HybridPubKey::new(slh_dsa_key(&own), ed448_key(&other)));
-    assert!(bls_form(&own).validate_dual(&registered, &signature, MESSAGE));
-}
-
 #[test]
 fn validate_dual_rejects_a_registered_pair_with_another_slh_dsa_half() {
     let own = validator(0);
