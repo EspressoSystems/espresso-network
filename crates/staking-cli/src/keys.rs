@@ -227,6 +227,7 @@ mod tests {
         EspressoKeyArgs {
             espresso_mnemonic: Some(DEV_MNEMONIC.into()),
             espresso_key_index: index,
+            espresso_key_file: None,
         }
     }
 
@@ -347,6 +348,7 @@ mod tests {
         let err = EspressoKeyArgs {
             espresso_mnemonic: Some(bad.into()),
             espresso_key_index: None,
+            espresso_key_file: None,
         }
         .key_set()
         .unwrap_err()
