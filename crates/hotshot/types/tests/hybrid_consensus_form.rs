@@ -3,8 +3,9 @@
 //! a hybrid certificate. The tests check that signing in that form needs both secrets of the pair,
 //! what `validate`, `assemble`, `check` and `signers` accept over a table of pairs, the
 //! commitment bytes, the byte, tagged, serde and light client forms, and that bare SLH-DSA values
-//! no longer decode as that form. The dual vote of the upgrade to the signing version keeps its
-//! bare SLH-DSA half, checked against the SLH-DSA half of the registered pair only.
+//! no longer decode as that form. The dual vote of the upgrade to the signing version carries a
+//! hybrid half, checked against the whole registered pair, and the signers of a dual certificate
+//! are told apart by the SLH-DSA halves of their pairs.
 
 use std::{collections::BTreeMap, fmt::Debug, str::FromStr};
 
@@ -18,7 +19,7 @@ use hotshot_types::{
     light_client::ToFieldsLightClientCompat,
     qc::QcParams,
     signature_key::{BLSPrivKey, BLSPubKey, BLSSignature},
-    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaQc},
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
     utils::bincode_opts,
@@ -497,35 +498,6 @@ fn validate_dual_accepts_a_dual_vote_under_the_registered_pair() {
     assert!(bls_form(&own).validate_dual(&pair_form(&own), &signature, MESSAGE));
 }
 
-/// A dual vote carries a BLS and a bare SLH-DSA signature, so a key without an Ed448 secret signs
-/// it, and the pair registered for the validator accepts it.
-#[test]
-fn dual_vote_of_a_key_without_an_ed448_secret_validates_under_the_registered_pair() {
-    let own = validator(0);
-    let without_ed448 = slh_dsa_only(0);
-
-    let signature = ConsensusPubKey::sign_dual(&without_ed448, MESSAGE).unwrap();
-    let Sig::Dual(bls, slh_dsa) = &signature else {
-        panic!("not the dual form: {signature:?}");
-    };
-    assert!(bls_key(&own).validate(&Sig::Bls(bls.clone()), MESSAGE));
-    slh_dsa_key(&own).verify(MESSAGE, slh_dsa).unwrap();
-    assert!(bls_form(&own).validate_dual(&pair_form(&own), &signature, MESSAGE));
-}
-
-/// The registered pair's Ed448 half is another validator's: the dual vote holds no Ed448 half, so
-/// only the SLH-DSA half of the pair counts.
-#[test]
-fn validate_dual_ignores_the_ed448_half_of_the_registered_pair() {
-    let own = validator(0);
-    let other = validator(1);
-    let signature = ConsensusPubKey::sign_dual(&own, MESSAGE).unwrap();
-
-    let registered =
-        ConsensusPubKey::SlhDsa(HybridPubKey::new(slh_dsa_key(&own), ed448_key(&other)));
-    assert!(bls_form(&own).validate_dual(&registered, &signature, MESSAGE));
-}
-
 #[test]
 fn validate_dual_rejects_a_registered_pair_with_another_slh_dsa_half() {
     let own = validator(0);
@@ -566,21 +538,25 @@ fn check_dual_rejects_a_signer_registered_with_another_slh_dsa_half() {
     assert!(result.is_err(), "{result:?}");
 }
 
-/// The second signer's pair has the first signer's SLH-DSA half and its own Ed448 half, and its
-/// vote copies the first signer's SLH-DSA half. The two pairs differ, and each vote validates
-/// under its pair, but one SLH-DSA key must not count twice: signers are told apart by the
-/// SLH-DSA half of their pairs.
+/// The second signer's pair has the first signer's SLH-DSA half and its own Ed448 half, and the
+/// hybrid half of its vote copies the first signer's SLH-DSA half beside its own Ed448 half. The
+/// two pairs differ, and each vote validates under its pair, but one SLH-DSA key must not count
+/// twice: signers are told apart by the SLH-DSA half of their pairs.
 #[test]
 fn check_dual_rejects_two_signers_whose_pairs_share_an_slh_dsa_half() {
     let validators = validators();
     let entries = bls_table(&validators);
     let params = params(&entries, THRESHOLD);
     let [first, second] = SIGNERS.map(|index| &validators[index]);
-    let (first_bls, shared) = dual_halves(first, MESSAGE);
-    let (second_bls, _) = dual_halves(second, MESSAGE);
+    let (first_bls, first_hybrid) = dual_halves(first, MESSAGE);
+    let (second_bls, second_hybrid) = dual_halves(second, MESSAGE);
+    let copied = HybridSignature::new(
+        first_hybrid.slh_dsa().clone(),
+        second_hybrid.ed448().clone(),
+    );
     let signatures = BTreeMap::from([
-        (SIGNERS[0], Sig::Dual(first_bls, shared.clone())),
-        (SIGNERS[1], Sig::Dual(second_bls, shared)),
+        (SIGNERS[0], Sig::Dual(first_bls, first_hybrid)),
+        (SIGNERS[1], Sig::Dual(second_bls, copied)),
     ]);
     let mut registered = registered_pairs(&validators);
     registered[SIGNERS[1]] = Some(ConsensusPubKey::SlhDsa(HybridPubKey::new(
@@ -683,7 +659,10 @@ fn bare_slh_dsa_certificate(validators: &[ConsensusPrivKey]) -> SlhDsaQc {
     let entries = table(validators, slh_dsa_key);
     let signatures = SIGNERS
         .iter()
-        .map(|&index| (index, dual_halves(&validators[index], MESSAGE).1))
+        .map(|&index| {
+            let signature = validators[index].slh_dsa().unwrap().sign(MESSAGE).unwrap();
+            (index, signature)
+        })
         .collect();
     SlhDsaQc::assemble(
         &CertificateParams {
@@ -737,13 +716,12 @@ fn registered_pairs(validators: &[ConsensusPrivKey]) -> Vec<Option<ConsensusPubK
         .collect()
 }
 
-/// The BLS and the bare SLH-DSA signature of `message` by `validator`, the halves of a dual vote.
-fn dual_halves(validator: &ConsensusPrivKey, message: &[u8]) -> (BLSSignature, SlhDsaSignature) {
+/// The BLS and the hybrid signature of `message` by `validator`, the halves of a dual vote.
+fn dual_halves(validator: &ConsensusPrivKey, message: &[u8]) -> (BLSSignature, HybridSignature) {
     let Sig::Bls(bls) = bls_signature(validator, message) else {
         panic!("a BLS key signs in the BLS form");
     };
-    let slh_dsa = validator.slh_dsa().unwrap().sign(message).unwrap();
-    (bls, slh_dsa)
+    (bls, hybrid_signature(validator, message))
 }
 
 fn bls_signature(validator: &ConsensusPrivKey, message: &[u8]) -> ConsensusSignature {

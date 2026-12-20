@@ -34,8 +34,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tagged_base64::TaggedBase64;
 
-const DUAL_SIGNATURE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_SIG";
-const DUAL_CERTIFICATE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_QC";
+const DUAL_SIGNATURE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_ED448_SIG";
+const DUAL_CERTIFICATE_TAG: &str = "BLS_SLH_DSA_SHA2_128F_ED448_QC";
 
 /// The root of the SLH-DSA-SHA2-128f key whose seed is the bytes 1 to 48, as
 /// `openssl genpkey -algorithm SLH-DSA-SHA2-128f -pkeyopt hexseed:0102..2f30` (OpenSSL 3.5) gives
@@ -222,16 +222,17 @@ fn placeholder_forms_are_pinned() {
     );
 }
 
-/// The value is the bytes under the BLS signature's own tag, then the SLH-DSA signature.
+/// The value is the bytes under the BLS signature's own tag, then the hybrid signature: its
+/// SLH-DSA half, then its Ed448 half.
 #[test]
 fn dual_signature_forms_are_pinned() {
     const JSON_HEAD: &str =
-        "\"BLS_SLH_DSA_SHA2_128F_SIG~vteRkvrXB2xOkgI_rM5n4A6LXA10PxMzFnw8L74C5gwE";
-    const JSON_SHA256: &str = "3f296932d704edbf48b5fdd6abfe6b9e998847360751fbea7719511bb5ea2d4a";
-    const BINCODE_SHA256: &str = "86e4b5b68ba272f516c0ff11a11a7ce6f61e0eccf31dddb0a67a31de832839c3";
+        "\"BLS_SLH_DSA_SHA2_128F_ED448_SIG~vteRkvrXB2xOkgI_rM5n4A6LXA10PxMzFnw8L74C5gwE";
+    const JSON_SHA256: &str = "9a6bdd7c379ec0fa67eb147a521078425d110320e395d7ecf07e3707dc4bdcc6";
+    const BINCODE_SHA256: &str = "894a6ea7d5db243eb801f22635f22c270782c27491cf1639c6a85d23dffc1fed";
     let bls = bls_signature();
-    let slh_dsa = pattern(ConsensusParameterSet::SIGNATURE_LEN);
-    let value = ConsensusSignature::Dual(bls.clone(), slh_dsa.as_slice().try_into().unwrap());
+    let hybrid = pattern(ConsensusParameterSet::SIGNATURE_LEN + Ed448Signature::LEN);
+    let value = ConsensusSignature::Dual(bls.clone(), hybrid.as_slice().try_into().unwrap());
 
     let tagged = TaggedBase64::from(&value);
     assert_eq!(tagged.tag(), DUAL_SIGNATURE_TAG);
@@ -239,14 +240,14 @@ fn dual_signature_forms_are_pinned() {
         ConsensusParameterSet::DUAL_SIGNATURE_TAG,
         DUAL_SIGNATURE_TAG
     );
-    assert_eq!(tagged.value(), [bls_bytes(&bls), slh_dsa].concat());
+    assert_eq!(tagged.value(), [bls_bytes(&bls), hybrid].concat());
     assert_eq!(TaggedBase64::from(value.clone()), tagged);
 
     let json = serde_json::to_string(&value).unwrap();
     assert!(json.starts_with(JSON_HEAD), "{}", &json[..80]);
     assert_eq!(sha256(json.as_bytes()), JSON_SHA256);
     let bincode = bincode::serialize(&value).unwrap();
-    assert_eq!(bincode.len(), 17202);
+    assert_eq!(bincode.len(), 17322);
     assert_eq!(sha256(&bincode), BINCODE_SHA256);
     assert_eq!(bincode_opts().serialize(&value).unwrap(), bincode);
 
@@ -261,18 +262,14 @@ fn dual_signature_forms_are_pinned() {
     );
 }
 
-/// The value is the bytes under the BLS aggregate's own tag, then the SLH-DSA signatures joined
-/// end to end; the signer bits follow it.
+/// The value is the bytes under the BLS aggregate's own tag, then the hybrid signatures joined
+/// end to end, each its SLH-DSA half and then its Ed448 half; the signer bits follow it.
 #[test]
 fn dual_certificate_pair_is_pinned() {
-    const BINCODE_SHA256: &str = "4bf5f46b02c87cb37bedc31f04cc2639605b620c963ddbb6a347ef02935d3fcc";
+    const BINCODE_SHA256: &str = "91c8ffe5a79b2c2e30b484f0fb5a1658f0c3adeb9842074e5beb158e02c38486";
     let aggregate = bls_signature();
-    let qc = ConsensusQc::Dual(aggregate.clone(), filler_certificate());
-    let value = [
-        bls_bytes(&aggregate),
-        filler_signatures::<ConsensusParameterSet>(),
-    ]
-    .concat();
+    let qc = ConsensusQc::Dual(aggregate.clone(), filler_hybrid_certificate());
+    let value = [bls_bytes(&aggregate), filler_hybrid_signatures()].concat();
     let expected = (
         TaggedBase64::new(DUAL_CERTIFICATE_TAG, &value).unwrap(),
         signers(),
@@ -284,7 +281,7 @@ fn dual_certificate_pair_is_pinned() {
     );
     assert_encodes_as(&qc, &expected);
     let bincode = bincode::serialize(&qc).unwrap();
-    assert_eq!(bincode.len(), 34342);
+    assert_eq!(bincode.len(), 34576);
     assert_eq!(sha256(&bincode), BINCODE_SHA256);
     assert_decodes_from(&expected, &qc);
 }
@@ -294,8 +291,8 @@ fn dual_certificate_pair_is_pinned() {
 #[test]
 fn dual_signature_with_a_byte_after_its_bls_half_is_malformed() {
     let bls = bls_bytes(&bls_signature());
-    let slh_dsa = pattern(ConsensusParameterSet::SIGNATURE_LEN);
-    let tagged = TaggedBase64::new(DUAL_SIGNATURE_TAG, &[bls, vec![0], slh_dsa].concat()).unwrap();
+    let hybrid = pattern(ConsensusParameterSet::SIGNATURE_LEN + Ed448Signature::LEN);
+    let tagged = TaggedBase64::new(DUAL_SIGNATURE_TAG, &[bls, vec![0], hybrid].concat()).unwrap();
 
     let result = ConsensusSignature::try_from(&tagged);
     assert!(
@@ -305,7 +302,7 @@ fn dual_signature_with_a_byte_after_its_bls_half_is_malformed() {
     );
     assert_rejected_by_serde::<ConsensusSignature>(
         &tagged,
-        "malformed BLS_SLH_DSA_SHA2_128F_SIG value: not exactly the bytes of a BLS signature",
+        "malformed BLS_SLH_DSA_SHA2_128F_ED448_SIG value: not exactly the bytes of a BLS signature",
     );
 }
 
@@ -318,11 +315,7 @@ fn dual_certificate_whose_bls_half_is_not_exactly_a_bls_signature_is_malformed()
     let bare = TaggedBase64::new("BLS_SIG", &not_a_point).unwrap();
     assert!(BLSSignature::try_from(&bare).is_err(), "a BLS signature");
     let pair_of = |half: &[u8]| {
-        let value = [
-            half,
-            filler_signatures::<ConsensusParameterSet>().as_slice(),
-        ]
-        .concat();
+        let value = [half, filler_hybrid_signatures().as_slice()].concat();
         (
             TaggedBase64::new(DUAL_CERTIFICATE_TAG, &value).unwrap(),
             signers(),
@@ -331,12 +324,12 @@ fn dual_certificate_whose_bls_half_is_not_exactly_a_bls_signature_is_malformed()
 
     assert_rejected_by_serde::<ConsensusQc>(
         &pair_of(&[bls.as_slice(), &[0]].concat()),
-        "malformed BLS_SLH_DSA_SHA2_128F_QC value: not exactly the bytes of a BLS signature",
+        "malformed BLS_SLH_DSA_SHA2_128F_ED448_QC value: not exactly the bytes of a BLS signature",
     );
     let pair = pair_of(&not_a_point);
     let bytes = bincode::serialize(&pair).unwrap();
     let error = bincode::deserialize::<ConsensusQc>(&bytes).unwrap_err();
-    let malformed = "malformed BLS_SLH_DSA_SHA2_128F_QC value: ";
+    let malformed = "malformed BLS_SLH_DSA_SHA2_128F_ED448_QC value: ";
     assert!(error.to_string().starts_with(malformed), "{error}");
     let json = serde_json::to_string(&pair).unwrap();
     let error = serde_json::from_str::<ConsensusQc>(&json).unwrap_err();
