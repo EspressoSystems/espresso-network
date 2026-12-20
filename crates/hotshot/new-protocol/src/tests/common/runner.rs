@@ -17,6 +17,7 @@ use hotshot_metrics::NoMetrics;
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, ViewNumber},
     message::UpgradeLock,
     simple_certificate::TimeoutEvidence,
@@ -188,6 +189,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// membership ends and only needs to reach its smaller target.
     #[builder(default)]
     node_decision_targets: BTreeMap<usize, usize>,
+
+    /// Per-node replacements of the private key a node's coordinator signs
+    /// with. Its network keeps the x25519 key of the node's own private key.
+    #[builder(default)]
+    private_key_overrides: BTreeMap<usize, ConsensusPrivKey>,
 
     /// View-triggered node changes.  Each entry is `(view, changes)`.
     /// Changes are applied when any node first decides a leaf at or past
@@ -579,7 +585,10 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             let (external_tx, external_rx) = mpsc::unbounded_channel();
             let mut coord = build_test_coordinator(
                 i as u64,
-                parties[i].1.private_key.clone(),
+                self.private_key_overrides
+                    .get(&i)
+                    .unwrap_or(&parties[i].1.private_key)
+                    .clone(),
                 network,
                 membership,
                 storage,
@@ -720,7 +729,10 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                 let (external_tx, external_rx) = mpsc::unbounded_channel();
                                 let coord = build_test_coordinator(
                                     change.idx as u64,
-                                    parties[change.idx].1.private_key.clone(),
+                                    self.private_key_overrides
+                                        .get(&change.idx)
+                                        .unwrap_or(&parties[change.idx].1.private_key)
+                                        .clone(),
                                     net,
                                     membership,
                                     storage,
