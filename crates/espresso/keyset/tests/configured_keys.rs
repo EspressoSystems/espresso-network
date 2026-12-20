@@ -250,6 +250,42 @@ fn key_set_from_key_file_without_x25519_entry_still_succeeds() {
 // h. Debug output.
 
 /// The debug output shows none of the five private keys.
+/// A line that the `.env` parser rejects is not repeated in the error: it may hold a private key,
+/// and the error is printed. With a missing closing quote the parser would quote the rest of the
+/// file too.
+#[test]
+fn key_file_with_unparsable_line_keeps_its_text_out_of_the_error() {
+    let keys = mnemonic_keys(INDEX);
+    let staking = staking_tb64(&keys).to_string();
+    let state = state_tb64(&keys).to_string();
+    for (case, contents) in [
+        (
+            "missing closing quote",
+            format!(
+                "ESPRESSO_NODE_PRIVATE_STAKING_KEY=\"{staking}\\
+                 nESPRESSO_NODE_PRIVATE_STATE_KEY={state}\n"
+            ),
+        ),
+        (
+            "space in a value",
+            format!(
+                "ESPRESSO_NODE_PRIVATE_STAKING_KEY={staking} \
+                 oops\nESPRESSO_NODE_PRIVATE_STATE_KEY={state}\n"
+            ),
+        ),
+    ] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), contents).unwrap();
+
+        let err = ConfiguredKeys::from_key_file(file.path()).unwrap_err();
+
+        for shown in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains(&staking), "{case}: staking key in {shown}");
+            assert!(!shown.contains(&state), "{case}: state key in {shown}");
+        }
+    }
+}
+
 #[test]
 fn debug_output_shows_no_private_key() {
     let source = mnemonic_keys(INDEX);
