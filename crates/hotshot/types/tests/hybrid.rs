@@ -620,7 +620,7 @@ fn signature_under_another_tag_is_rejected() {
 
     for other in [
         "SLH_DSA_SHA2_128F_SIG",
-        "BLS_SLH_DSA_SHA2_128F_SIG",
+        "BLS_SLH_DSA_SHA2_128F_ED448_SIG",
         Ed448Signature::TAG,
         PUBLIC_KEY_TAG,
     ] {
@@ -659,7 +659,7 @@ fn signature_serde_rejects_another_tag() {
 
     for other in [
         "SLH_DSA_SHA2_128F_SIG",
-        "BLS_SLH_DSA_SHA2_128F_SIG",
+        "BLS_SLH_DSA_SHA2_128F_ED448_SIG",
         Ed448Signature::TAG,
     ] {
         let value = TaggedBase64::new(other, &bytes).unwrap();
@@ -1069,7 +1069,7 @@ fn certificate_under_another_tag_is_rejected() {
 
     for other in [
         SLH_DSA_CERTIFICATE_TAG,
-        "BLS_SLH_DSA_SHA2_128F_QC",
+        "BLS_SLH_DSA_SHA2_128F_ED448_QC",
         SIGNATURE_TAG,
     ] {
         let pair = pair(other, &value, bits![0, 1, 1, 0]);

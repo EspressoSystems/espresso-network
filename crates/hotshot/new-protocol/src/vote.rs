@@ -177,15 +177,15 @@ where
 /// epoch the votes bind.
 ///
 /// A vote for an upgrade that crosses the signing version counts only with
-/// both its signatures, the SLH-DSA one by the key registered for the voter.
-/// Both are checked when the vote arrives, and the dual certificate is
+/// all its signatures, the post-quantum ones by the key pair registered for
+/// the voter. They are checked when the vote arrives, and the dual certificate is
 /// assembled from checked votes only. A registered key counts for the first
 /// voter it is checked for only. Other votes are counted as a [`SimpleTally`]
 /// counts them.
 pub struct UpgradeTally<T: NodeType> {
     plain: SimpleTally<T, UpgradeVote2<T>, UpgradeThreshold>,
     dual: VoteAccumulator<T, UpgradeVote2<T>, UpgradeCertificate2<T>>,
-    /// The voter each registered SLH-DSA key counts for.
+    /// The voter each registered post-quantum key counts for.
     dual_voters: HashMap<T::SignatureKey, T::SignatureKey>,
     membership: EpochMembership<T>,
     upgrade_lock: UpgradeLock<T>,
@@ -240,8 +240,8 @@ impl<T: NodeType> Tally<T> for UpgradeTally<T> {
 }
 
 impl<T: NodeType> UpgradeTally<T> {
-    /// The SLH-DSA key registered for the signer of `vote`, when both
-    /// signatures of `vote` verify, the SLH-DSA one under that key.
+    /// The post-quantum key registered for the signer of `vote`, when all
+    /// signatures of `vote` verify, the post-quantum ones under that key.
     fn registered_key_of_valid_dual_vote(&self, vote: &UpgradeVote2<T>) -> Option<T::SignatureKey> {
         let commit = vote_commitment(vote, &self.upgrade_lock)?;
         let signer = vote.signing_key();
@@ -258,7 +258,7 @@ impl<T: NodeType> UpgradeTally<T> {
 
     /// Whether `registered` counts for `signer`: every voter signs the same
     /// data, so a voter whose record names another voter's key could count
-    /// with a copy of that voter's SLH-DSA signature.
+    /// with a copy of that voter's post-quantum signature.
     fn counts_for(&mut self, registered: T::SignatureKey, signer: T::SignatureKey) -> bool {
         let counted = self
             .dual_voters

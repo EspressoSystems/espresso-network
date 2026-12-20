@@ -32,12 +32,12 @@ pub trait ParameterSet:
     /// The tag of a certificate's signatures in their `TaggedBase64` form.
     const CERTIFICATE_TAG: &'static str;
 
-    /// The tag of a dual signature, a BLS and an SLH-DSA signature over the same data, in its
-    /// `TaggedBase64` form.
+    /// The tag of a dual signature, a BLS and a hybrid (SLH-DSA and Ed448) signature over the same
+    /// data, in its `TaggedBase64` form.
     const DUAL_SIGNATURE_TAG: &'static str;
 
-    /// The tag of a dual certificate's BLS aggregate and SLH-DSA signatures in their
-    /// `TaggedBase64` form.
+    /// The tag of a dual certificate's BLS aggregate and hybrid signatures in their `TaggedBase64`
+    /// form.
     const DUAL_CERTIFICATE_TAG: &'static str;
 
     /// The tag of a hybrid public key, a key of this set and an Ed448 key, in its `TaggedBase64`
@@ -90,8 +90,9 @@ macro_rules! parameter_sets {
             type PublicKeyBytes = [u8; 2 * $n];
 
             const CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_QC");
-            const DUAL_CERTIFICATE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_QC");
-            const DUAL_SIGNATURE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_SIG");
+            const DUAL_CERTIFICATE_TAG: &'static str =
+                concat!("BLS_SLH_DSA_", $tag, "_ED448_QC");
+            const DUAL_SIGNATURE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_ED448_SIG");
             const HYBRID_CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_ED448_QC");
             const HYBRID_LABEL: &'static [u8] =
                 concat!("ESPRESSO-HYBRID-V1/", $name, "/Ed448/").as_bytes();

@@ -26,7 +26,7 @@ use crate::{
     light_client::{CircuitField, ToFieldsLightClientCompat},
     qc::QcParams,
     signature_key::{BLSPubKey, assemble_bls, check_bls, sign_bls, verify_bls},
-    slh_dsa::{CertificateError, SlhDsaQc, SlhDsaSignature},
+    slh_dsa::CertificateError,
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
 };
@@ -76,13 +76,11 @@ impl SignatureKey for ConsensusPubKey {
         private_key: &Self::PrivateKey,
         data: &[u8],
     ) -> Result<Self::PureAssembledSignatureType, Self::SignError> {
-        let slh_dsa = sign_slh_dsa(private_key, data)?;
+        let hybrid = sign_hybrid(private_key, data)?;
         let bls = sign_bls(private_key.bls(), data)?;
-        Ok(ConsensusSignature::Dual(bls, slh_dsa))
+        Ok(ConsensusSignature::Dual(bls, hybrid))
     }
 
-    /// The vote carries no Ed448 signature, so only the SLH-DSA half of the registered key
-    /// checks it.
     fn validate_dual(
         &self,
         registered: &Self,
@@ -90,8 +88,8 @@ impl SignatureKey for ConsensusPubKey {
         data: &[u8],
     ) -> bool {
         match (self, registered, signature) {
-            (Self::Bls(key), Self::SlhDsa(registered), ConsensusSignature::Dual(bls, slh_dsa)) => {
-                verify_bls(key, data, bls) && registered.slh_dsa().verify(data, slh_dsa).is_ok()
+            (Self::Bls(key), Self::SlhDsa(registered), ConsensusSignature::Dual(bls, hybrid)) => {
+                verify_bls(key, data, bls) && registered.verify(data, hybrid).is_ok()
             },
             _ => false,
         }
@@ -125,27 +123,25 @@ impl SignatureKey for ConsensusPubKey {
             &(aggregate.clone(), certificate.signers().to_bitvec()),
         )?;
         // Every voter signs the same data, so a signer whose record names another signer's
-        // SLH-DSA key could count with a copy of that signer's SLH-DSA signature. The vote has no
-        // Ed448 signature, so records are told apart by their SLH-DSA halves. The stake table
-        // refuses a reused SLH-DSA key, and the leader's tally, which tells voters apart by the
-        // whole registered key, relies on that rule; this check does not.
+        // SLH-DSA key could count with a copy of that signer's SLH-DSA half. Records are told
+        // apart by their SLH-DSA halves, on which the post-quantum guarantee rests. The stake
+        // table refuses a reused SLH-DSA key, and the leader's tally, which tells voters apart by
+        // the whole registered key, relies on that rule; this check does not.
         let mut used = BTreeSet::new();
-        let signers = certificate.signers().iter_ones();
-        for (entry, signature) in signers.zip(certificate.signatures()) {
+        for (entry, slh_dsa, ed448) in certificate.signer_signatures() {
             let Some(Some(Self::SlhDsa(pair))) = registered.get(entry) else {
                 return Err(SignatureError::ParameterError(format!(
                     "stake table entry {entry} signed without a registered SLH-DSA key"
                 )));
             };
-            let key = pair.slh_dsa();
-            if !used.insert(key) {
+            if !used.insert(pair.slh_dsa()) {
                 return Err(SignatureError::ParameterError(format!(
                     "stake table entry {entry} signed with the SLH-DSA key of another signer"
                 )));
             }
-            key.verify(data, signature).map_err(|err| {
+            pair.verify_halves(data, slh_dsa, ed448).map_err(|err| {
                 SignatureError::VerificationError(format!(
-                    "the SLH-DSA signature of stake table entry {entry} does not verify: {err}"
+                    "the hybrid signature of stake table entry {entry} does not verify: {err}"
                 ))
             })?;
         }
@@ -515,26 +511,26 @@ fn is_dual(signature: &ConsensusSignature) -> bool {
 }
 
 /// A dual certificate over a BLS table: the BLS aggregate of the signatures' BLS halves, which
-/// sets the signer bits and checks the stake, and their SLH-DSA halves in index order.
+/// sets the signer bits and checks the stake, and their hybrid halves in index order.
 fn assemble_dual(
     real_qc_pp: &QcParams<'_, ConsensusPubKey, ()>,
     signatures: &BTreeMap<usize, ConsensusSignature>,
 ) -> Result<ConsensusQc, SignatureError> {
     let mut bls = BTreeMap::new();
-    let mut slh_dsa = Vec::with_capacity(signatures.len());
+    let mut hybrid = Vec::with_capacity(signatures.len());
     for (&index, signature) in signatures {
-        let ConsensusSignature::Dual(bls_half, slh_dsa_half) = signature else {
+        let ConsensusSignature::Dual(bls_half, hybrid_half) = signature else {
             return Err(SignatureError::ParameterError(
                 "a dual certificate needs dual signatures only".to_string(),
             ));
         };
         bls.insert(index, bls_half.clone());
-        slh_dsa.push(slh_dsa_half.clone());
+        hybrid.push(hybrid_half.clone());
     }
     let entries = bls_entries(real_qc_pp.stake_entries)?;
     let params = BLSPubKey::public_parameter(&entries, real_qc_pp.threshold);
     let (aggregate, signers) = assemble_bls(&params, &bls)?;
-    let certificate = SlhDsaQc::new(signers, slh_dsa).map_err(certificate_error)?;
+    let certificate = HybridQc::new(signers, hybrid).map_err(hybrid_qc_error)?;
     Ok(ConsensusQc::Dual(aggregate, certificate))
 }
 
@@ -547,19 +543,6 @@ fn sign_hybrid(
         SignatureError::ParameterError(
             "the private key does not hold both an SLH-DSA and an Ed448 secret".to_string(),
         )
-    })?;
-    secret
-        .sign(data)
-        .map_err(|err| SignatureError::ParameterError(err.to_string()))
-}
-
-/// `private_key`'s bare SLH-DSA signature over `data`, as the dual vote carries it.
-fn sign_slh_dsa(
-    private_key: &ConsensusPrivKey,
-    data: &[u8],
-) -> Result<SlhDsaSignature, SignatureError> {
-    let secret = private_key.slh_dsa().ok_or_else(|| {
-        SignatureError::ParameterError("the private key holds no SLH-DSA secret".to_string())
     })?;
     secret
         .sign(data)

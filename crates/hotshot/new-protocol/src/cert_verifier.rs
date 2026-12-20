@@ -206,8 +206,8 @@ where
 ///
 /// A certificate of an upgrade that crosses the signing version must be dual:
 /// its BLS aggregate and stake are checked against the epoch's stake table at
-/// the upgrade threshold, and each SLH-DSA signature against the key registered
-/// for its signer. Any other upgrade certificate is checked as
+/// the upgrade threshold, and each post-quantum signature against the key pair
+/// registered for its signer. Any other upgrade certificate is checked as
 /// [`verify_signatures`] checks it, so a dual one fails.
 pub(crate) fn verify_upgrade_certificate<T: NodeType>(
     cert: &UpgradeCertificate2<T>,
