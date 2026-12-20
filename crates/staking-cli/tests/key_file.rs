@@ -471,6 +471,41 @@ fn test_key_file_rejects_node_key_variables(#[case] entry: Entry) -> Result<()> 
 
 // f. Bad key files.
 
+/// A key file line that the `.env` parser rejects is not printed: it may hold a private key. With
+/// a missing closing quote the parser would quote every later line of the file too.
+#[test_log::test]
+fn test_key_file_with_unparsable_line_does_not_print_it() -> Result<()> {
+    let keys = espresso_keys(KEY_INDEX)?;
+    let staking = Entry::Staking.private_tb64(&keys)?;
+    let state = Entry::State.private_tb64(&keys)?;
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        file.path(),
+        format!(
+            "{}=\"{staking}\n{}={state}\n",
+            Entry::Staking.var(),
+            Entry::State.var()
+        ),
+    )?;
+
+    let output = base_cmd()
+        .args(["export-node-signatures", "--address", ADDRESS])
+        .arg("--espresso-key-file")
+        .arg(file.path())
+        .output()?;
+
+    assert!(
+        !output.status.success(),
+        "a key file that does not parse was accepted"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(&staking), "staking key printed:\n{stderr}");
+    assert!(!stderr.contains(&state), "state key printed:\n{stderr}");
+    assert!(stderr.contains(&path_str(file.path())), "{stderr}");
+    assert!(output.stdout.is_empty(), "something was exported");
+    Ok(())
+}
+
 /// A key file that does not exist fails, names the path, and exports nothing.
 #[rstest::rstest]
 #[case::flag(KeyFileFrom::Flag)]
