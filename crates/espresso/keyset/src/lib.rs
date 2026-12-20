@@ -343,10 +343,7 @@ impl TryFrom<KeySetOptions> for ConfiguredKeys {
                 ed448 = Some(ed448_key_from_mnemonic(&entropy[..], index)?);
             }
         } else if let Some(path) = &opt.key_file {
-            let vars = dotenvy::from_path_iter(path)
-                .context("reading key file")?
-                .collect::<Result<HashMap<_, _>, _>>()
-                .context("reading key file")?;
+            let vars = read_key_file(path)?;
             if staking.is_none() {
                 staking = Some(read_from_key_file(
                     &vars,
@@ -400,6 +397,35 @@ impl TryFrom<KeySetOptions> for ConfiguredKeys {
             ed448,
         })
     }
+}
+
+/// The entries of a key file. A line that does not parse may hold a private key, and the error is
+/// printed, so the error says where the line is but not what it holds. The `.env` parser's own
+/// error quotes the line, and after an unclosed quote the rest of the file.
+fn read_key_file(path: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let mut vars = HashMap::new();
+    let mut last_key = None;
+    for entry in dotenvy::from_path_iter(path).context("reading key file")? {
+        match entry {
+            Ok((key, value)) => {
+                last_key = Some(key.clone());
+                vars.insert(key, value);
+            },
+            Err(dotenvy::Error::LineParse(..)) => {
+                let place = match &last_key {
+                    Some(key) => format!("after the entry {key}"),
+                    None => "before the first entry".to_string(),
+                };
+                bail!(
+                    "reading key file: a line {place} does not parse, for example an unclosed \
+                     quote or a space in a value. Its text is not shown, since it may hold a \
+                     private key."
+                );
+            },
+            Err(err) => return Err(anyhow::Error::new(err).context("reading key file")),
+        }
+    }
+    Ok(vars)
 }
 
 fn read_from_key_file<
