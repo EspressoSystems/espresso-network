@@ -1,6 +1,6 @@
-//! Votes for an upgrade to the signing version carry a BLS and an SLH-DSA
-//! signature, so the upgrade passes only when the stake it needs has working
-//! SLH-DSA keys.
+//! Votes for an upgrade to the signing version carry a BLS and a hybrid
+//! (SLH-DSA and Ed448) signature, so the upgrade passes only when the stake it
+//! needs has working SLH-DSA and Ed448 keys.
 //!
 //! Every validator here is a dual-key validator in a BLS epoch. The SLH-DSA key
 //! registered for it, as its validator record holds it, is its own unless a
@@ -384,15 +384,16 @@ fn vote_with_an_slh_dsa_half_of_an_unregistered_key_is_not_counted() {
     let forged = ConsensusPrivKey::new(
         validators[ODD_ONE].private_key.bls().clone(),
         outsider().private_key.slh_dsa().cloned(),
-    );
+    )
+    .with_ed448(validators[ODD_ONE].private_key.ed448().cloned());
     let odd_vote = vote_signed_with(&validators[ODD_ONE], &forged, &upgrade);
 
     assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
 }
 
-/// [`ODD_ONE`]'s record names validator 0's SLH-DSA key, and its vote carries
-/// its own BLS half with validator 0's SLH-DSA half, after validator 0's vote
-/// was counted.
+/// [`ODD_ONE`]'s record names validator 0's key pair, and its vote carries its
+/// own BLS half with validator 0's hybrid half, after validator 0's vote was
+/// counted.
 #[test]
 fn vote_replaying_another_voters_slh_dsa_half_is_not_counted() {
     let validators = validators();
@@ -401,7 +402,8 @@ fn vote_replaying_another_voters_slh_dsa_half_is_not_counted() {
     let replayed = ConsensusPrivKey::new(
         validators[ODD_ONE].private_key.bls().clone(),
         validators[0].private_key.slh_dsa().cloned(),
-    );
+    )
+    .with_ed448(validators[0].private_key.ed448().cloned());
     let odd_vote = vote_signed_with(&validators[ODD_ONE], &replayed, &upgrade);
 
     assert_not_counted(&validators, &coordinator, &upgrade, odd_vote);
@@ -516,6 +518,7 @@ fn verify_upgrade_certificate_rejects_a_dual_certificate_with_another_keys_slh_d
                 validator.private_key.bls().clone(),
                 outsider().private_key.slh_dsa().cloned(),
             )
+            .with_ed448(validator.private_key.ed448().cloned())
         } else {
             validator.private_key.clone()
         };
