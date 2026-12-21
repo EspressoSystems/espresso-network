@@ -5,7 +5,7 @@
 //! trace names its node by one key throughout, so a checker reads a dual-key
 //! node as one node on both sides of the key switch.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, path::Path, time::Duration};
 
 use hotshot_example_types::node_types::TestTypesDualKey;
 use serde_json::Value;
@@ -153,6 +153,40 @@ async fn failed_run_has_the_failure_noted_in_every_trace() {
         result.is_err(),
         "setup: the run cannot reach its target in time"
     );
+
+    let label = test_label();
+    let traces = traces_in(tmp.path());
+    for node in 0..NUM_NODES {
+        trace_of(&traces, &label, node, 0);
+    }
+    for (name, trace) in &traces {
+        assert!(
+            trace.lines().any(|l| l == TEST_FAILED),
+            "{name} does not say the test failed"
+        );
+    }
+}
+
+/// A test that fails after its run passed has the failure noted in every
+/// trace of the run: a check after `run()` is part of the test, and a checker
+/// leaves the runs of a failed test out.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failing_after_its_run_has_the_failure_noted_in_every_trace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut runner = TestRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .target_decisions(5)
+        .max_runtime(MAX_RUNTIME)
+        .trace_dir(tmp.path())
+        .build();
+    runner.run().await.unwrap();
+    // A check after the run fails while the test still holds the runner.
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _runner = runner;
+        panic!("a check after the run fails");
+    }));
+    assert!(unwound.is_err(), "setup: the check after the run fails");
 
     let label = test_label();
     let traces = traces_in(tmp.path());
