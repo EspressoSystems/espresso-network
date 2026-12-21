@@ -29,16 +29,14 @@ use anyhow::{Context as _, Result};
 use chrono::DateTime;
 use hotshot_contract_adapter::{
     sol_types::{
-        EdOnBN254PointSol, G2PointSol,
-        StakeTableV3::{
-            self, CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
-            MetadataUriUpdated, P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2,
-            ValidatorExit, ValidatorExitClaimed, ValidatorExitV2, ValidatorRegistered,
-            ValidatorRegisteredV2, ValidatorRegisteredV3, Withdrawal, WithdrawalClaimed,
-            X25519KeyUpdated,
-        },
+        EdOnBN254PointSol, G2PointSol, StakeTableV3,
         StakeTableV4::{
-            ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, StakeTableV4Events, ValidatorRegisteredV4,
+            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2,
+            ConsensusKeysUpdatedV4, Delegated, MetadataUriUpdated, P2pAddrUpdated,
+            SlhDsaKeyUpdated, StakeTableV4Events, Undelegated, UndelegatedV2, ValidatorExit,
+            ValidatorExitClaimed, ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2,
+            ValidatorRegisteredV3, ValidatorRegisteredV4, Withdrawal, WithdrawalClaimed,
+            X25519KeyUpdated,
         },
     },
     stake_table::StakeTableSolError,
@@ -450,10 +448,10 @@ where
     let mut exits = BTreeMap::new();
     for log in &logs {
         match decode(log)? {
-            StakeTableV3Events::ValidatorExit(e) => {
+            StakeTableV4Events::ValidatorExit(e) => {
                 exits.insert(e.validator, None);
             },
-            StakeTableV3Events::ValidatorExitV2(e) => {
+            StakeTableV4Events::ValidatorExitV2(e) => {
                 exits.insert(e.validator, Some(e.unlocksAt.saturating_to()));
             },
             _ => tracing::warn!(topics = ?log.topics(), "ignoring unexpected event"),
@@ -491,15 +489,15 @@ fn fold_positions(
             .entry(topic_address(log, counterparty_topic)?)
             .or_default();
         match decode(log)? {
-            StakeTableV3Events::Delegated(e) => position.stake += e.amount,
-            StakeTableV3Events::Undelegated(e) => {
+            StakeTableV4Events::Delegated(e) => position.stake += e.amount,
+            StakeTableV4Events::Undelegated(e) => {
                 position.stake = undelegate(position.stake, e.amount)?;
                 position.pending = Some(PendingWithdrawal {
                     amount: e.amount.into(),
                     unlocks_at: None,
                 });
             },
-            StakeTableV3Events::UndelegatedV2(e) => {
+            StakeTableV4Events::UndelegatedV2(e) => {
                 position.stake = undelegate(position.stake, e.amount)?;
                 position.pending = Some(PendingWithdrawal {
                     amount: e.amount.into(),
@@ -507,9 +505,9 @@ fn fold_positions(
                 });
             },
             // The contract allows at most one outstanding undelegation per pair.
-            StakeTableV3Events::WithdrawalClaimed(_) => position.pending = None,
+            StakeTableV4Events::WithdrawalClaimed(_) => position.pending = None,
             // The contract zeroes the whole delegation rather than subtracting.
-            StakeTableV3Events::ValidatorExitClaimed(_) => position.stake = U256::ZERO,
+            StakeTableV4Events::ValidatorExitClaimed(_) => position.stake = U256::ZERO,
             _ => tracing::warn!(topics = ?log.topics(), "ignoring unexpected event"),
         }
     }
@@ -572,7 +570,7 @@ impl Registration {
 fn fold_registration(logs: &[Log]) -> Result<Option<Registration>> {
     let mut registration: Option<Registration> = None;
     for log in logs {
-        let event = decode_registration(log)?;
+        let event = decode(log)?;
         // The contract rejects registering an address twice, so this only ever runs once. The
         // reset is defensive: a second registration must not inherit the first one's state.
         if let Some(block_number) = registration_block(&event, log)? {
@@ -585,39 +583,18 @@ fn fold_registration(logs: &[Log]) -> Result<Option<Registration>> {
             tracing::warn!(topics = ?log.topics(), "ignoring event before registration");
             continue;
         };
-        match event {
-            RegistrationEvent::V3(event) => apply_registration_event(current, event),
-            RegistrationEvent::V4(event) => apply_v4_registration_event(current, event),
-        }
+        apply_registration_event(current, event);
     }
     Ok(registration)
 }
 
-/// A registration log. The V4 bindings decode the V3 events too, but as other types, which lack
-/// the V3 events' `authenticate` methods.
-enum RegistrationEvent {
-    V3(StakeTableV3Events),
-    /// An event that only StakeTableV4 emits.
-    V4(StakeTableV4Events),
-}
-
-fn decode_registration(log: &Log) -> Result<RegistrationEvent> {
-    match decode(log) {
-        Ok(event) => Ok(RegistrationEvent::V3(event)),
-        Err(_) => StakeTableV4Events::decode_raw_log(log.topics(), &log.data().data)
-            .map(RegistrationEvent::V4)
-            .context("failed to decode stake table event"),
-    }
-}
-
-fn registration_block(event: &RegistrationEvent, log: &Log) -> Result<Option<u64>> {
+fn registration_block(event: &StakeTableV4Events, log: &Log) -> Result<Option<u64>> {
     let is_registration = matches!(
         event,
-        RegistrationEvent::V3(
-            StakeTableV3Events::ValidatorRegistered(_)
-                | StakeTableV3Events::ValidatorRegisteredV2(_)
-                | StakeTableV3Events::ValidatorRegisteredV3(_)
-        ) | RegistrationEvent::V4(StakeTableV4Events::ValidatorRegisteredV4(_))
+        StakeTableV4Events::ValidatorRegistered(_)
+            | StakeTableV4Events::ValidatorRegisteredV2(_)
+            | StakeTableV4Events::ValidatorRegisteredV3(_)
+            | StakeTableV4Events::ValidatorRegisteredV4(_)
     );
     if !is_registration {
         return Ok(None);
@@ -628,79 +605,42 @@ fn registration_block(event: &RegistrationEvent, log: &Log) -> Result<Option<u64
     Ok(Some(block_number))
 }
 
-fn apply_registration_event(current: &mut Registration, event: StakeTableV3Events) {
+fn apply_registration_event(current: &mut Registration, event: StakeTableV4Events) {
     match event {
         // V1 events carry no signatures, so keys count as authenticated iff they parse.
-        StakeTableV3Events::ValidatorRegistered(e) => {
+        StakeTableV4Events::ValidatorRegistered(e) => {
             set_parsed_keys(current, e.blsVk, e.schnorrVk);
             current.commission = e.commission;
         },
         // A key update whose keys do not parse or verify is skipped by the network, which keeps
         // serving the previous keys. Blanking them here would misreport that.
-        StakeTableV3Events::ConsensusKeysUpdated(e) => {
+        StakeTableV4Events::ConsensusKeysUpdated(e) => {
             if let (Ok(bls), Ok(schnorr)) = (
                 BLSPubKey::try_from(e.blsVK),
                 StateVerKey::try_from(e.schnorrVK),
             ) {
-                current.consensus_public_key = Some(bls);
-                current.state_public_key = Some(schnorr);
-                current.authenticated = true;
+                set_authenticated_keys(current, bls, schnorr);
             }
         },
-        StakeTableV3Events::ValidatorRegisteredV2(e) => {
+        StakeTableV4Events::ValidatorRegisteredV2(e) => {
             set_verified_keys(current, e.authenticate().ok(), e.blsVK, e.schnorrVK);
             current.commission = e.commission;
             current.metadata_uri = Some(e.metadataUri);
         },
-        StakeTableV3Events::ConsensusKeysUpdatedV2(e) => {
+        StakeTableV4Events::ConsensusKeysUpdatedV2(e) => {
             if let Ok((bls, schnorr)) = e.authenticate() {
-                current.consensus_public_key = Some(bls);
-                current.state_public_key = Some(schnorr);
-                current.authenticated = true;
+                set_authenticated_keys(current, bls, schnorr);
             }
         },
-        StakeTableV3Events::ValidatorRegisteredV3(e) => {
+        StakeTableV4Events::ValidatorRegisteredV3(e) => {
             set_verified_keys(current, e.authenticate().ok(), e.blsVK, e.schnorrVK);
             current.commission = e.commission;
             current.metadata_uri = Some(e.metadataUri);
             current.x25519_public_key = parse_x25519_key(e.x25519Key.0);
             current.p2p_addr = e.p2pAddr.parse().ok();
         },
-        StakeTableV3Events::CommissionUpdated(e) => current.commission = e.newCommission,
-        StakeTableV3Events::MetadataUriUpdated(e) => current.metadata_uri = Some(e.metadataUri),
-        StakeTableV3Events::X25519KeyUpdated(e) => {
-            current.x25519_public_key = parse_x25519_key(e.x25519Key.0)
-        },
-        StakeTableV3Events::P2pAddrUpdated(e) => current.p2p_addr = e.p2pAddr.parse().ok(),
-        StakeTableV3Events::ValidatorExit(_) => current.exited = true,
-        StakeTableV3Events::ValidatorExitV2(e) => {
-            current.exited = true;
-            current.exit_unlocks_at = Some(e.unlocksAt.saturating_to());
-        },
-        _ => tracing::warn!("ignoring unexpected stake table event"),
-    }
-}
-
-/// Apply a V4 event as the network does (`register_v4` and `update_keys_v4` of the stake table
-/// state): the Schnorr proof decides `authenticated`, a registration whose SLH-DSA proof fails
-/// keeps the validator without the key, and a key update that does not verify is skipped.
-fn apply_v4_registration_event(current: &mut Registration, event: StakeTableV4Events) {
-    match event {
-        StakeTableV4Events::ValidatorRegisteredV4(e) => {
-            let schnorr = e.authenticate_schnorr().ok();
-            current.slh_dsa_public_key = e
-                .authenticate_slh_dsa()
-                .inspect_err(warn_if_unchecked)
-                .ok()
-                .map(SlhDsaPubKey::from);
-            current.authenticated = schnorr.is_some();
-            current.state_public_key = schnorr
-                .or_else(|| StateVerKey::try_from(EdOnBN254PointSol::from(e.schnorrVK)).ok());
-            current.commission = e.commission;
-            current.metadata_uri = Some(e.metadataUri);
-            current.x25519_public_key = parse_x25519_key(e.x25519Key.0);
-            current.p2p_addr = e.p2pAddr.parse().ok();
-        },
+        StakeTableV4Events::ValidatorRegisteredV4(e) => apply_register_v4(current, e),
+        // A key update that does not verify is skipped, as the network skips it.
         StakeTableV4Events::ConsensusKeysUpdatedV4(e) => match e.authenticate() {
             Ok((schnorr, slh_dsa)) => {
                 current.state_public_key = Some(schnorr);
@@ -713,8 +653,37 @@ fn apply_v4_registration_event(current: &mut Registration, event: StakeTableV4Ev
             Ok(slh_dsa) => current.slh_dsa_public_key = Some(slh_dsa.into()),
             Err(err) => warn_if_unchecked(&err),
         },
+        StakeTableV4Events::CommissionUpdated(e) => current.commission = e.newCommission,
+        StakeTableV4Events::MetadataUriUpdated(e) => current.metadata_uri = Some(e.metadataUri),
+        StakeTableV4Events::X25519KeyUpdated(e) => {
+            current.x25519_public_key = parse_x25519_key(e.x25519Key.0)
+        },
+        StakeTableV4Events::P2pAddrUpdated(e) => current.p2p_addr = e.p2pAddr.parse().ok(),
+        StakeTableV4Events::ValidatorExit(_) => current.exited = true,
+        StakeTableV4Events::ValidatorExitV2(e) => {
+            current.exited = true;
+            current.exit_unlocks_at = Some(e.unlocksAt.saturating_to());
+        },
         _ => tracing::warn!("ignoring unexpected stake table event"),
     }
+}
+
+/// Apply a V4 registration as the network does (`register_v4` of the stake table state): the
+/// Schnorr proof decides `authenticated`, and a registration whose SLH-DSA proof fails keeps the
+/// validator without the key.
+fn apply_register_v4(current: &mut Registration, e: ValidatorRegisteredV4) {
+    let schnorr = e.authenticate_schnorr().ok();
+    current.slh_dsa_public_key = e
+        .authenticate_slh_dsa()
+        .inspect_err(warn_if_unchecked)
+        .ok()
+        .map(SlhDsaPubKey::from);
+    current.authenticated = schnorr.is_some();
+    current.state_public_key = schnorr.or_else(|| StateVerKey::try_from(e.schnorrVK).ok());
+    current.commission = e.commission;
+    current.metadata_uri = Some(e.metadataUri);
+    current.x25519_public_key = parse_x25519_key(e.x25519Key.0);
+    current.p2p_addr = e.p2pAddr.parse().ok();
 }
 
 /// A proof that fails is skipped, as the network skips it. A verifier that failed before it
@@ -743,16 +712,18 @@ fn set_verified_keys(
     schnorr_vk: EdOnBN254PointSol,
 ) {
     match verified {
-        Some((bls, schnorr)) => {
-            current.consensus_public_key = Some(bls);
-            current.state_public_key = Some(schnorr);
-            current.authenticated = true;
-        },
+        Some((bls, schnorr)) => set_authenticated_keys(current, bls, schnorr),
         None => {
             set_parsed_keys(current, bls_vk, schnorr_vk);
             current.authenticated = false;
         },
     }
+}
+
+fn set_authenticated_keys(current: &mut Registration, bls: BLSPubKey, schnorr: StateVerKey) {
+    current.consensus_public_key = Some(bls);
+    current.state_public_key = Some(schnorr);
+    current.authenticated = true;
 }
 
 /// The contract rejects the zero key, which the Rust parser would otherwise accept.
@@ -763,8 +734,8 @@ fn parse_x25519_key(bytes: [u8; 32]) -> Option<x25519::PublicKey> {
     x25519::PublicKey::try_from(bytes.as_slice()).ok()
 }
 
-fn decode(log: &Log) -> Result<StakeTableV3Events> {
-    StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data)
+fn decode(log: &Log) -> Result<StakeTableV4Events> {
+    StakeTableV4Events::decode_raw_log(log.topics(), &log.data().data)
         .context("failed to decode stake table event")
 }
 

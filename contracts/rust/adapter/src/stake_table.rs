@@ -320,7 +320,7 @@ impl From<slh_dsa::Error> for StakeTableSolError {
     }
 }
 
-impl StakeTableV3::ValidatorRegisteredV3 {
+impl StakeTableV4::ValidatorRegisteredV3 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -333,7 +333,7 @@ impl StakeTableV3::ValidatorRegisteredV3 {
     }
 }
 
-impl StakeTableV3::ValidatorRegisteredV2 {
+impl StakeTableV4::ValidatorRegisteredV2 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -346,7 +346,7 @@ impl StakeTableV3::ValidatorRegisteredV2 {
     }
 }
 
-impl StakeTableV3::ConsensusKeysUpdatedV2 {
+impl StakeTableV4::ConsensusKeysUpdatedV2 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -365,11 +365,7 @@ impl StakeTableV4::ValidatorRegisteredV4 {
     /// The two proofs are checked on their own: a registration with a failed SLH-DSA proof still
     /// registers the validator, without the SLH-DSA key.
     pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
-        authenticate_schnorr_event(
-            self.account,
-            self.schnorrVK.clone().into(),
-            &self.schnorrSig,
-        )
+        authenticate_schnorr_event(self.account, self.schnorrVK, &self.schnorrSig)
     }
 
     /// Verify the SLH-DSA signature in the event and return the key.
@@ -388,11 +384,8 @@ impl StakeTableV4::SlhDsaKeyUpdated {
 impl StakeTableV4::ConsensusKeysUpdatedV4 {
     /// Verify the Schnorr and SLH-DSA signatures in the event and return the keys.
     pub fn authenticate(&self) -> Result<(StateVerKey, SlhDsaKeyBytes), StakeTableSolError> {
-        let schnorr_vk = authenticate_schnorr_event(
-            self.account,
-            self.schnorrVK.clone().into(),
-            &self.schnorrSig,
-        )?;
+        let schnorr_vk =
+            authenticate_schnorr_event(self.account, self.schnorrVK, &self.schnorrSig)?;
         let slh_dsa_key = authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)?;
         Ok((schnorr_vk, slh_dsa_key))
     }

@@ -18,10 +18,7 @@ use espresso_types::{
     v0_6::AvidmGf2NsProof,
 };
 use hotshot_contract_adapter::{
-    sol_types::{
-        EdOnBN254PointSol, G2PointSol, stake_table_v3::BN254::G1Point as G1PointSol,
-        stake_table_v4::EdOnBN254::EdOnBN254Point as EdOnBN254PointV4,
-    },
+    sol_types::{EdOnBN254PointSol, G2PointSol, stake_table_v4::BN254::G1Point},
     stake_table::SlhDsaKeyBytes,
 };
 use hotshot_query_service_types::{
@@ -1407,8 +1404,8 @@ impl From<&StakeTableEvent> for proto::StakeTableEvent {
     }
 }
 
-impl From<&G1PointSol> for proto::Bn254G1Point {
-    fn from(point: &G1PointSol) -> Self {
+impl From<&G1Point> for proto::Bn254G1Point {
+    fn from(point: &G1Point) -> Self {
         proto::Bn254G1Point {
             x: format!("{:#x}", point.x),
             y: format!("{:#x}", point.y),
@@ -1433,13 +1430,6 @@ impl From<&EdOnBN254PointSol> for proto::EdOnBn254Point {
             x: format!("{:#x}", point.x),
             y: format!("{:#x}", point.y),
         }
-    }
-}
-
-// The StakeTableV4 bindings have their own type for the same Solidity struct.
-impl From<&EdOnBN254PointV4> for proto::EdOnBn254Point {
-    fn from(point: &EdOnBN254PointV4) -> Self {
-        (&EdOnBN254PointSol::from(point.clone())).into()
     }
 }
 

@@ -41,15 +41,11 @@ use hotshot_contract_adapter::sol_types::{
     LightClientStateSol, LightClientV3, StakeTableV3,
 };
 use hotshot_contract_adapter::{
-    sol_types::{
-        EdOnBN254PointSol,
-        StakeTableV3::{
-            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
-            P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit,
-            ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
-            X25519KeyUpdated,
-        },
-        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+    sol_types::StakeTableV4::{
+        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, ConsensusKeysUpdatedV4,
+        Delegated, P2pAddrUpdated, SlhDsaKeyUpdated, StakeTableV4Events, Undelegated,
+        UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2,
+        ValidatorRegisteredV3, ValidatorRegisteredV4, X25519KeyUpdated,
     },
     stake_table::{SlhDsaKeyBytes, StakeTableSolError},
 };
@@ -147,72 +143,45 @@ impl DisplayLog for Log {
     }
 }
 
-impl TryFrom<StakeTableV3Events> for StakeTableEvent {
+impl TryFrom<StakeTableV4Events> for StakeTableEvent {
     type Error = anyhow::Error;
 
-    fn try_from(value: StakeTableV3Events) -> anyhow::Result<Self> {
+    fn try_from(value: StakeTableV4Events) -> anyhow::Result<Self> {
         match value {
-            StakeTableV3Events::ValidatorRegistered(v) => Ok(StakeTableEvent::Register(v)),
-            StakeTableV3Events::ValidatorRegisteredV2(v) => Ok(StakeTableEvent::RegisterV2(v)),
-            StakeTableV3Events::ValidatorRegisteredV3(v) => Ok(StakeTableEvent::RegisterV3(v)),
-            StakeTableV3Events::ValidatorExit(v) => Ok(StakeTableEvent::Deregister(v)),
-            StakeTableV3Events::ValidatorExitV2(v) => Ok(StakeTableEvent::DeregisterV2(v)),
-            StakeTableV3Events::Delegated(v) => Ok(StakeTableEvent::Delegate(v)),
-            StakeTableV3Events::Undelegated(v) => Ok(StakeTableEvent::Undelegate(v)),
-            StakeTableV3Events::UndelegatedV2(v) => Ok(StakeTableEvent::UndelegateV2(v)),
-            StakeTableV3Events::ConsensusKeysUpdated(v) => Ok(StakeTableEvent::KeyUpdate(v)),
-            StakeTableV3Events::ConsensusKeysUpdatedV2(v) => Ok(StakeTableEvent::KeyUpdateV2(v)),
-            StakeTableV3Events::CommissionUpdated(v) => Ok(StakeTableEvent::CommissionUpdate(v)),
-            StakeTableV3Events::X25519KeyUpdated(v) => Ok(StakeTableEvent::X25519KeyUpdate(v)),
-            StakeTableV3Events::P2pAddrUpdated(v) => Ok(StakeTableEvent::P2pAddrUpdate(v)),
-            StakeTableV3Events::ExitEscrowPeriodUpdated(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::ExitEscrowPeriodUpdated({v:?})"
-            )),
-            StakeTableV3Events::Initialized(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::Initialized({v:?})"
-            )),
-            StakeTableV3Events::MaxCommissionIncreaseUpdated(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::MaxCommissionIncreaseUpdated({v:?})"
-            )),
-            StakeTableV3Events::MinCommissionUpdateIntervalUpdated(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::MinCommissionUpdateIntervalUpdated({v:?})"
-            )),
-            StakeTableV3Events::OwnershipTransferred(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::OwnershipTransferred({v:?})"
-            )),
-            StakeTableV3Events::Paused(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::Paused({v:?})"
-            )),
-            StakeTableV3Events::RoleAdminChanged(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::RoleAdminChanged({v:?})"
-            )),
-            StakeTableV3Events::RoleGranted(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::RoleGranted({v:?})"
-            )),
-            StakeTableV3Events::RoleRevoked(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::RoleRevoked({v:?})"
-            )),
-            StakeTableV3Events::Unpaused(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::Unpaused({v:?})"
-            )),
-            StakeTableV3Events::Upgraded(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::Upgraded({v:?})"
-            )),
-            StakeTableV3Events::WithdrawalClaimed(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::WithdrawalClaimed({v:?})"
-            )),
-            StakeTableV3Events::ValidatorExitClaimed(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::ValidatorExitClaimed({v:?})"
-            )),
-            StakeTableV3Events::Withdrawal(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::Withdrawal({v:?})"
-            )),
-            StakeTableV3Events::MetadataUriUpdated(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::MetadataUriUpdated({v:?})"
-            )),
-            StakeTableV3Events::MinDelegateAmountUpdated(v) => Err(anyhow::anyhow!(
-                "Unsupported StakeTableV3Events::MinDelegateAmountUpdated({v:?})"
-            )),
+            StakeTableV4Events::ValidatorRegistered(v) => Ok(StakeTableEvent::Register(v)),
+            StakeTableV4Events::ValidatorRegisteredV2(v) => Ok(StakeTableEvent::RegisterV2(v)),
+            StakeTableV4Events::ValidatorRegisteredV3(v) => Ok(StakeTableEvent::RegisterV3(v)),
+            StakeTableV4Events::ValidatorRegisteredV4(v) => Ok(StakeTableEvent::RegisterV4(v)),
+            StakeTableV4Events::ValidatorExit(v) => Ok(StakeTableEvent::Deregister(v)),
+            StakeTableV4Events::ValidatorExitV2(v) => Ok(StakeTableEvent::DeregisterV2(v)),
+            StakeTableV4Events::Delegated(v) => Ok(StakeTableEvent::Delegate(v)),
+            StakeTableV4Events::Undelegated(v) => Ok(StakeTableEvent::Undelegate(v)),
+            StakeTableV4Events::UndelegatedV2(v) => Ok(StakeTableEvent::UndelegateV2(v)),
+            StakeTableV4Events::ConsensusKeysUpdated(v) => Ok(StakeTableEvent::KeyUpdate(v)),
+            StakeTableV4Events::ConsensusKeysUpdatedV2(v) => Ok(StakeTableEvent::KeyUpdateV2(v)),
+            StakeTableV4Events::ConsensusKeysUpdatedV4(v) => Ok(StakeTableEvent::KeyUpdateV4(v)),
+            StakeTableV4Events::SlhDsaKeyUpdated(v) => Ok(StakeTableEvent::SlhDsaKeyUpdate(v)),
+            StakeTableV4Events::CommissionUpdated(v) => Ok(StakeTableEvent::CommissionUpdate(v)),
+            StakeTableV4Events::X25519KeyUpdated(v) => Ok(StakeTableEvent::X25519KeyUpdate(v)),
+            StakeTableV4Events::P2pAddrUpdated(v) => Ok(StakeTableEvent::P2pAddrUpdate(v)),
+            other @ (StakeTableV4Events::ExitEscrowPeriodUpdated(_)
+            | StakeTableV4Events::Initialized(_)
+            | StakeTableV4Events::MaxCommissionIncreaseUpdated(_)
+            | StakeTableV4Events::MetadataUriUpdated(_)
+            | StakeTableV4Events::MinCommissionUpdateIntervalUpdated(_)
+            | StakeTableV4Events::MinDelegateAmountUpdated(_)
+            | StakeTableV4Events::OwnershipTransferred(_)
+            | StakeTableV4Events::Paused(_)
+            | StakeTableV4Events::RoleAdminChanged(_)
+            | StakeTableV4Events::RoleGranted(_)
+            | StakeTableV4Events::RoleRevoked(_)
+            | StakeTableV4Events::Unpaused(_)
+            | StakeTableV4Events::Upgraded(_)
+            | StakeTableV4Events::ValidatorExitClaimed(_)
+            | StakeTableV4Events::Withdrawal(_)
+            | StakeTableV4Events::WithdrawalClaimed(_)) => {
+                Err(anyhow::anyhow!("Unsupported stake table event {other:?}"))
+            },
         }
     }
 }
@@ -940,8 +909,7 @@ impl StakeTableState {
             Ok(schnorr) => (Some(schnorr), true),
             Err(e) => {
                 tracing::warn!(?account, %e, "registering unauthenticated validator");
-                let key = EdOnBN254PointSol::from(reg.schnorrVK.clone());
-                (SchnorrPubKey::try_from(key).ok(), false)
+                (SchnorrPubKey::try_from(reg.schnorrVK).ok(), false)
             },
         };
 
@@ -1965,7 +1933,7 @@ impl Fetcher {
         let event = match Self::decode_v4_event(&log)? {
             Some(event) => event,
             None => {
-                let Ok(event) = StakeTableV3Events::decode_raw_log(log.topics(), &log.data().data)
+                let Ok(event) = StakeTableV4Events::decode_raw_log(log.topics(), &log.data().data)
                 else {
                     return Ok(None);
                 };
