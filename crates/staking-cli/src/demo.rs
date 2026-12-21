@@ -1113,44 +1113,34 @@ fn dotenv_require(name: &str) -> Result<String> {
     Ok(value)
 }
 
-/// Load consensus, state, and x25519 keys for a validator.
+/// Load the node keys of a validator.
 ///
-/// If `mnemonic_phrase` is `Some`, derives all three keys from the mnemonic at index
+/// If `mnemonic_phrase` is `Some`, derives the keys from the mnemonic at index
 /// `DEMO_VALIDATOR_START_INDEX + val_index`, matching the Ethereum signer account index for the
-/// same validator. Otherwise reads each key from the corresponding
-/// `ESPRESSO_DEMO_NODE_{STAKING,STATE,X25519}_PRIVATE_KEY_{val_index}` environment variable.
-fn load_validator_keys(
-    val_index: u16,
-    mnemonic_phrase: Option<&str>,
-) -> Result<(BLSKeyPair, StateKeyPair, x25519::Keypair)> {
+/// same validator, as a node does with `ESPRESSO_NODE_KEY_MNEMONIC`. Otherwise reads the consensus,
+/// state and x25519 keys from the corresponding
+/// `ESPRESSO_DEMO_NODE_{STAKING,STATE,X25519}_PRIVATE_KEY_{val_index}` environment variable; these
+/// give no SLH-DSA key.
+fn load_validator_keys(val_index: u16, mnemonic_phrase: Option<&str>) -> Result<KeySet> {
     if let Some(phrase) = mnemonic_phrase {
         let mnemonic = Mnemonic::<English>::new_from_phrase(phrase)?;
-        let keyset = KeySet::from_mnemonic(
+        return KeySet::from_mnemonic(
             mnemonic,
             Some(u64::from(DEMO_VALIDATOR_START_INDEX) + u64::from(val_index)),
-        )?;
-        Ok((
-            BLSKeyPair::from(keyset.staking),
-            StateKeyPair::from_sign_key(keyset.state),
-            x25519::Keypair::from(keyset.x25519),
-        ))
-    } else {
-        let bls: BLSKeyPair = parse_bls_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_{val_index}"
-        ))?)?
-        .into();
-        let state_sign = parse_state_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_{val_index}"
-        ))?)?;
-        let x25519_secret = parse_x25519_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_{val_index}"
-        ))?)?;
-        Ok((
-            bls,
-            StateKeyPair::from_sign_key(state_sign),
-            x25519::Keypair::from(x25519_secret),
-        ))
+        );
     }
+    Ok(KeySet {
+        staking: parse_bls_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        state: parse_state_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        x25519: parse_x25519_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        slh_dsa: None,
+    })
 }
 
 /// Load the p2p advertise address for the validator at `val_index`.
@@ -1324,7 +1314,10 @@ pub(crate) async fn stake_for_demo(
             DEMO_VALIDATOR_START_INDEX + val_index as u32,
         );
 
-        let (bls, state, x25519) = load_validator_keys(val_index, mnemonic_env.as_deref())?;
+        let keys = load_validator_keys(val_index, mnemonic_env.as_deref())?;
+        let bls = BLSKeyPair::from(keys.staking);
+        let state = StateKeyPair::from_sign_key(keys.state);
+        let x25519 = x25519::Keypair::from(keys.x25519);
         let p2p_addr = load_p2p_addr(val_index)?;
         let metadata_uri = metadata_uris
             .as_ref()

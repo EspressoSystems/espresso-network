@@ -683,7 +683,7 @@ impl Transaction {
 }
 
 /// The SLH-DSA key as the `bytes32` StakeTableV4 takes.
-fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
+pub(crate) fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
     Ok(FixedBytes(slh_dsa.key_bytes()?.into()))
 }
 
