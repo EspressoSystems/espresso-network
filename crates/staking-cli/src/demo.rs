@@ -33,7 +33,10 @@ use hotshot_contract_adapter::{
     sol_types::{EspToken, StakeTableV3, StakeTableV4},
     stake_table::StakeTableContractVersion,
 };
-use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, x25519};
+use hotshot_types::{
+    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+    x25519,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use thiserror::Error;
@@ -62,6 +65,9 @@ pub struct StakingKeySet {
     pub p2p_addr: NetAddr,
     /// `None` registers the demo placeholder URI.
     pub metadata_uri: Option<Url>,
+    /// The SLH-DSA key that StakeTable V4 registers. Required on V4; not used before V4, which has
+    /// no SLH-DSA key.
+    pub slh_dsa: Option<SlhDsaPrivKey>,
 }
 
 #[derive(Debug, Error)]
@@ -86,6 +92,8 @@ pub enum CreateTransactionsError {
     },
     #[error("delegation amount {amount} ESP is below minimum of {min} ESP")]
     DelegationBelowMinimum { amount: String, min: String },
+    #[error("StakeTable V4 registration needs an SLH-DSA key, but validator {validator} has none")]
+    MissingSlhDsaKey { validator: Address },
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
@@ -261,6 +269,8 @@ impl fmt::Display for DelegationConfig {
 /// Retrieved after calling `staking_cli::demo::create()` to get validator addresses.
 /// The staking UI service tests use these addresses to verify that registration
 /// events are correctly processed on the L1 stake table contract.
+///
+/// On StakeTable V4 only the Schnorr half of `payload` is registered: V4 records no BLS key.
 #[derive(Clone, Debug)]
 pub struct RegistrationInfo {
     pub from: Address,
@@ -296,6 +306,17 @@ enum StakeTableTx {
         from: Address,
         commission: Commission,
         payload: Box<NodeSignatures>,
+        x25519_key: x25519::PublicKey,
+        p2p_addr: NetAddr,
+        metadata_uri: MetadataUri,
+    },
+    /// Registration on StakeTable V4, which takes an SLH-DSA key and no BLS key: only the Schnorr
+    /// half of `payload` is sent.
+    RegisterValidatorV4 {
+        from: Address,
+        commission: Commission,
+        payload: Box<NodeSignatures>,
+        slh_dsa: SlhDsaProof,
         x25519_key: x25519::PublicKey,
         p2p_addr: NetAddr,
         metadata_uri: MetadataUri,
@@ -338,7 +359,54 @@ struct ValidatorConfig {
     x25519: x25519::Keypair,
     p2p_addr: NetAddr,
     metadata_uri: MetadataUri,
+    slh_dsa: Option<SlhDsaPrivKey>,
     index: usize,
+}
+
+impl ValidatorConfig {
+    /// The registration of this validator on a stake table of `version`.
+    fn registration(
+        &self,
+        version: StakeTableContractVersion,
+    ) -> Result<StakeTableTx, CreateTransactionsError> {
+        let from = self.signer.address();
+        let commission = self.commission;
+        let payload = Box::new(NodeSignatures::create(
+            from,
+            &self.bls_key_pair,
+            &self.state_key_pair,
+        ));
+        let x25519_key = self.x25519.public_key();
+        let p2p_addr = self.p2p_addr.clone();
+        let metadata_uri = self.metadata_uri.clone();
+        match version {
+            StakeTableContractVersion::V4 => {
+                let key = self
+                    .slh_dsa
+                    .as_ref()
+                    .ok_or(CreateTransactionsError::MissingSlhDsaKey { validator: from })?;
+                Ok(StakeTableTx::RegisterValidatorV4 {
+                    from,
+                    commission,
+                    payload,
+                    slh_dsa: SlhDsaProof::create(from, key)?,
+                    x25519_key,
+                    p2p_addr,
+                    metadata_uri,
+                })
+            },
+            StakeTableContractVersion::V1
+            | StakeTableContractVersion::V2
+            | StakeTableContractVersion::V3 => Ok(StakeTableTx::RegisterValidator {
+                from,
+                commission,
+                payload,
+                x25519_key,
+                p2p_addr,
+                metadata_uri,
+            }),
+        }
+    }
 }
 
 struct DelegatorConfig {
@@ -429,6 +497,28 @@ impl<P: Provider + Clone> TransactionProcessor<P> {
                     version: self.version,
                     x25519_key,
                     p2p_addr,
+                }
+                .send(self.provider(from)?)
+                .await
+            },
+            StakeTableTx::RegisterValidatorV4 {
+                from,
+                commission,
+                payload,
+                slh_dsa,
+                x25519_key,
+                p2p_addr,
+                metadata_uri,
+            } => {
+                Transaction::RegisterValidatorV4 {
+                    stake_table: self.stake_table,
+                    commission,
+                    metadata_uri,
+                    schnorr_vk: payload.schnorr_vk,
+                    schnorr_signature: payload.schnorr_signature,
+                    x25519_key,
+                    p2p_addr,
+                    slh_dsa,
                 }
                 .send(self.provider(from)?)
                 .await
@@ -774,6 +864,15 @@ impl<P: Provider + Clone> StakingTransactions<P> {
                     x25519_key,
                     p2p_addr,
                     metadata_uri: _,
+                }
+                | StakeTableTx::RegisterValidatorV4 {
+                    from,
+                    commission,
+                    payload,
+                    x25519_key,
+                    p2p_addr,
+                    metadata_uri: _,
+                    slh_dsa: _,
                 } = tx
                 {
                     Some(RegistrationInfo {
@@ -913,6 +1012,7 @@ impl StakingTransactions<HttpProviderWithWallet> {
                         .metadata_uri
                         .unwrap_or_else(placeholder_metadata_uri),
                 )?,
+                slh_dsa: key_set.slh_dsa,
                 index: val_index,
             });
         }
@@ -1014,16 +1114,7 @@ impl StakingTransactions<HttpProviderWithWallet> {
                     .connect_client(shared_client.clone())
             });
 
-            let payload =
-                NodeSignatures::create(address, &validator.bls_key_pair, &validator.state_key_pair);
-            registration.push_back(StakeTableTx::RegisterValidator {
-                from: address,
-                commission: validator.commission,
-                payload: Box::new(payload),
-                x25519_key: validator.x25519.public_key(),
-                p2p_addr: validator.p2p_addr.clone(),
-                metadata_uri: validator.metadata_uri.clone(),
-            });
+            registration.push_back(validator.registration(version)?);
         }
 
         let mut approvals = VecDeque::new();
@@ -1349,6 +1440,7 @@ pub(crate) async fn stake_for_demo(
             x25519,
             p2p_addr,
             metadata_uri,
+            slh_dsa: keys.slh_dsa,
         });
     }
 
@@ -1360,7 +1452,14 @@ pub(crate) async fn stake_for_demo(
         num_delegators_per_validator,
         delegation_config,
     )
-    .await?
+    .await
+    .map_err(|err| match err {
+        err @ CreateTransactionsError::MissingSlhDsaKey { .. } => anyhow::Error::new(err).context(
+            "set ESPRESSO_NODE_KEY_MNEMONIC: demo stake derives from it the SLH-DSA keys that \
+             StakeTable V4 registers",
+        ),
+        err => err.into(),
+    })?
     .apply_with_backpressure(concurrency)
     .await?;
 
