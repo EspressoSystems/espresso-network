@@ -2838,6 +2838,238 @@ mod tests {
         Ok(())
     }
 
+    /// The startup check of the node's SLH-DSA key against its validator record on L1. The
+    /// storage backend does not matter here, so these tests use file-system storage only.
+    mod slh_dsa_key_check {
+        use espresso_types::testing::slh_dsa_key_bytes;
+        use hotshot_types::{ValidatorConfig, consensus_signature::ConsensusPrivKey};
+
+        use super::*;
+        use crate::{
+            SlhDsaCheckSkipped, SlhDsaKeyOnL1, persistence::fs::Persistence, slh_dsa_key_check,
+        };
+
+        /// Long enough for a check that returns at once, shorter than the retries of an L1
+        /// read.
+        const NO_L1_READ: Duration = Duration::from_secs(1);
+
+        /// A node without an SLH-DSA secret has nothing to check: the check returns at once,
+        /// without reading L1.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn skips_a_node_without_an_slh_dsa_secret_without_reading_l1() -> anyhow::Result<()> {
+            let node = node_config(0, None);
+
+            let result = tokio::time::timeout(
+                NO_L1_READ,
+                slh_dsa_key_check(
+                    &Fetcher::mock(),
+                    &node,
+                    Some(Address::repeat_byte(1)),
+                    &unreachable_l1()?,
+                ),
+            )
+            .await
+            .expect("the check without an SLH-DSA secret must not read L1");
+
+            assert!(
+                matches!(result, Err(SlhDsaCheckSkipped::NoSecret)),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        /// A chain config without a stake table contract has no records to check against: the
+        /// check returns at once, without reading L1.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn skips_a_chain_without_a_stake_table_contract_without_reading_l1()
+        -> anyhow::Result<()> {
+            let node = node_config(0, Some(SlhDsaPrivKey::generate()?));
+
+            let result = tokio::time::timeout(
+                NO_L1_READ,
+                slh_dsa_key_check(&Fetcher::mock(), &node, None, &unreachable_l1()?),
+            )
+            .await
+            .expect("the check without a stake table contract must not read L1");
+
+            assert!(
+                matches!(result, Err(SlhDsaCheckSkipped::NoContract)),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        /// An L1 that does not answer leaves the stake table version unknown: the check gives up
+        /// after its retries, without a panic.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn skips_when_the_stake_table_version_is_unreadable() -> anyhow::Result<()> {
+            let node = node_config(0, Some(SlhDsaPrivKey::generate()?));
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                slh_dsa_key_check(
+                    &Fetcher::mock(),
+                    &node,
+                    Some(Address::repeat_byte(1)),
+                    &unreachable_l1()?,
+                ),
+            )
+            .await
+            .expect("the check must give up on an L1 that does not answer");
+
+            assert!(
+                matches!(result, Err(SlhDsaCheckSkipped::VersionUnreadable)),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        /// A StakeTableV3 holds no SLH-DSA keys: the check does not read its records, and names
+        /// the contract's major version.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn skips_a_stake_table_before_v4() -> anyhow::Result<()> {
+            let network_config = TestConfigBuilder::<1>::default().build();
+            let validators = staking_key_sets(1);
+            let (st_addr, mut planned_txns) =
+                deploy_stake_table_v3(&network_config, validators).await;
+            planned_txns.apply_all().await?;
+            let l1_client = l1_client(&network_config).await?;
+            let tmp = Persistence::tmp_storage().await;
+            let persistence = Persistence::connect(&tmp).await;
+            let node = node_config(0, Some(SlhDsaPrivKey::generate()?));
+
+            let result = slh_dsa_key_check(
+                &fetcher(&persistence, &l1_client, st_addr),
+                &node,
+                Some(st_addr),
+                &l1_client,
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(SlhDsaCheckSkipped::BeforeV4 { major: 3 })),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        /// On a StakeTableV4 the check finds the record that names the node's BLS key and
+        /// compares its SLH-DSA key with the node's: missing until the validator registers one,
+        /// registered once it registers the node's key, different when it registered another
+        /// key. A node whose keys no record names has no record.
+        #[test_log::test(tokio::test(flavor = "multi_thread"))]
+        async fn classifies_the_node_slh_dsa_key_on_stake_table_v4() -> anyhow::Result<()> {
+            let network_config = TestConfigBuilder::<1>::default().build();
+            let validators = staking_key_sets(2);
+            let accounts: Vec<Address> = validators.iter().map(|v| v.signer.address()).collect();
+            let (st_addr, mut planned_txns) =
+                deploy_stake_table_v3(&network_config, validators).await;
+            planned_txns.apply_all().await?;
+            let upgraded = upgrade_to_v4(&network_config, st_addr, V4Upgrade::Initialized).await?;
+            let l1_client = l1_client(&network_config).await?;
+            let tmp = Persistence::tmp_storage().await;
+            let persistence = Persistence::connect(&tmp).await;
+            let fetcher = fetcher(&persistence, &l1_client, st_addr);
+            let check = async |node: &ValidatorConfig<SeqTypes>, block: u64| {
+                wait_for_finalized(&l1_client, block).await;
+                slh_dsa_key_check(&fetcher, node, Some(st_addr), &l1_client).await
+            };
+
+            let secret_0 = SlhDsaPrivKey::generate()?;
+            let node_0 = node_config(0, Some(secret_0.clone()));
+            let result = check(&node_0, upgraded).await;
+            assert_eq!(
+                result.as_ref().ok(),
+                Some(&SlhDsaKeyOnL1::Missing {
+                    account: accounts[0]
+                }),
+                "before validator 0 registers an SLH-DSA key: {result:?}"
+            );
+
+            let stranger = node_config(7, Some(SlhDsaPrivKey::generate()?));
+            let result = check(&stranger, upgraded).await;
+            assert_eq!(
+                result.as_ref().ok(),
+                Some(&SlhDsaKeyOnL1::NoRecord),
+                "a node whose keys no record names: {result:?}"
+            );
+
+            let registered =
+                update_slh_dsa_key(&planned_txns, st_addr, accounts[0], &secret_0).await?;
+            let result = check(&node_0, registered).await;
+            assert_eq!(
+                result.as_ref().ok(),
+                Some(&SlhDsaKeyOnL1::Registered {
+                    account: accounts[0]
+                }),
+                "after validator 0 registers the node's SLH-DSA key: {result:?}"
+            );
+
+            let node_1 = node_config(1, Some(SlhDsaPrivKey::generate()?));
+            let another_key = SlhDsaPrivKey::generate()?;
+            let registered =
+                update_slh_dsa_key(&planned_txns, st_addr, accounts[1], &another_key).await?;
+            let result = check(&node_1, registered).await;
+            assert_eq!(
+                result.as_ref().ok(),
+                Some(&SlhDsaKeyOnL1::Differs {
+                    account: accounts[1],
+                    registered: slh_dsa_key_bytes(&another_key),
+                }),
+                "after validator 1 registers another SLH-DSA key: {result:?}"
+            );
+            Ok(())
+        }
+
+        /// The validator config of a node with the BLS key of validator `index` of
+        /// `staking_key_sets`, and `slh_dsa` beside it.
+        fn node_config(index: u64, slh_dsa: Option<SlhDsaPrivKey>) -> ValidatorConfig<SeqTypes> {
+            let config = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
+                [1; 32],
+                index,
+                U256::from(1),
+                false,
+            );
+            ValidatorConfig {
+                private_key: ConsensusPrivKey::new(config.private_key.bls().clone(), slh_dsa),
+                ..config
+            }
+        }
+
+        /// The key sets of `count` validators, with the BLS keys of `node_config(0..count, _)`.
+        fn staking_key_sets(count: usize) -> Vec<StakingKeySet> {
+            let priv_keys: Vec<_> = (0..count)
+                .map(|i| <PubKey as SignatureKey>::generated_from_seed_indexed([1; 32], i as u64).1)
+                .collect();
+            let state_key_pairs: Vec<_> = (0..count)
+                .map(|i| StateKeyPair::generate_from_seed_indexed([2; 32], i as u64))
+                .collect();
+            staking_priv_keys(&priv_keys, &state_key_pairs, &[], count)
+        }
+
+        async fn l1_client<const N: usize>(
+            network_config: &TestConfig<N>,
+        ) -> anyhow::Result<L1Client> {
+            let l1_client = L1ClientOptions {
+                l1_retry_delay: Duration::from_millis(10),
+                ..Default::default()
+            }
+            .connect(vec![network_config.l1_url()])?;
+            l1_client.spawn_tasks().await;
+            Ok(l1_client)
+        }
+
+        /// Wait until `l1_client` sees `block` finalized, so the check reads up to it.
+        async fn wait_for_finalized(l1_client: &L1Client, block: u64) {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                l1_client.wait_for_latest_finalized_at_least(block),
+            )
+            .await
+            .expect("the L1 client sees the block finalized");
+        }
+    }
+
     /// A store that a release without the StakeTableV4 events took past one of them is scanned
     /// again, once, and ends as the store of a node that read the event the first time.
     #[rstest_reuse::apply(persistence_types)]

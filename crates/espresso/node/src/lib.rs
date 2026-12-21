@@ -2355,4 +2355,203 @@ mod test {
             SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
         }
     }
+
+    /// The node's SLH-DSA key against the validator records of the L1 stake table: the record
+    /// that names the node's BLS key decides; without one, a record that holds the node's SLH-DSA
+    /// key.
+    mod slh_dsa_key_on_l1 {
+        use std::collections::HashMap;
+
+        use alloy::primitives::Address;
+        use espresso_types::{v0::RegisteredValidatorMap, v0_3::RegisteredValidator};
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::slh_dsa::SlhDsaPubKey;
+
+        use super::*;
+
+        #[test]
+        fn own_record_without_an_slh_dsa_key_is_missing() {
+            let own = record(account(1), Some(node_bls_key()), None);
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Missing {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_record_with_the_node_slh_dsa_key_is_registered() {
+            let own = record(account(1), Some(node_bls_key()), Some(node_slh_dsa_key()));
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Registered {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_record_with_another_slh_dsa_key_differs() {
+            let own = record(account(1), Some(node_bls_key()), Some(other_slh_dsa_key(2)));
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Differs {
+                    account: account(1),
+                    registered: other_slh_dsa_key(2),
+                }
+            );
+        }
+
+        /// A validator registered on StakeTableV4 has no BLS key: its SLH-DSA key names it.
+        #[test]
+        fn record_without_a_bls_key_holding_the_node_slh_dsa_key_is_registered() {
+            let v4_record = record(account(1), None, Some(node_slh_dsa_key()));
+
+            assert_eq!(
+                classify([v4_record]),
+                SlhDsaKeyOnL1::Registered {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_bls_record_decides_over_a_record_holding_the_node_slh_dsa_key() {
+            let own = record(account(1), Some(node_bls_key()), None);
+            let v4_record = record(account(2), None, Some(node_slh_dsa_key()));
+            let expected = SlhDsaKeyOnL1::Missing {
+                account: account(1),
+            };
+
+            assert_eq!(
+                classify([v4_record.clone(), own.clone()]),
+                expected,
+                "the record holding the node's SLH-DSA key comes first"
+            );
+            assert_eq!(
+                classify([own, v4_record]),
+                expected,
+                "the record naming the node's BLS key comes first"
+            );
+        }
+
+        #[test]
+        fn empty_stake_table_is_no_record() {
+            assert_eq!(classify([]), SlhDsaKeyOnL1::NoRecord);
+        }
+
+        #[test]
+        fn records_of_other_keys_are_no_record() {
+            assert_eq!(classify(unrelated_records()), SlhDsaKeyOnL1::NoRecord);
+        }
+
+        #[test]
+        fn records_of_other_keys_do_not_change_the_result() {
+            let cases = [
+                (
+                    record(account(1), Some(node_bls_key()), None),
+                    SlhDsaKeyOnL1::Missing {
+                        account: account(1),
+                    },
+                ),
+                (
+                    record(account(1), Some(node_bls_key()), Some(node_slh_dsa_key())),
+                    SlhDsaKeyOnL1::Registered {
+                        account: account(1),
+                    },
+                ),
+                (
+                    record(account(1), Some(node_bls_key()), Some(other_slh_dsa_key(2))),
+                    SlhDsaKeyOnL1::Differs {
+                        account: account(1),
+                        registered: other_slh_dsa_key(2),
+                    },
+                ),
+                (
+                    record(account(1), None, Some(node_slh_dsa_key())),
+                    SlhDsaKeyOnL1::Registered {
+                        account: account(1),
+                    },
+                ),
+            ];
+
+            for (node_record, expected) in cases {
+                let mut records = unrelated_records();
+                records.insert(1, node_record);
+                assert_eq!(classify(records), expected);
+            }
+        }
+
+        /// Classify the node's keys, `node_bls_key()` and `node_slh_dsa_key()`, against
+        /// `records`.
+        fn classify(
+            records: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+        ) -> SlhDsaKeyOnL1 {
+            let validators: RegisteredValidatorMap = records
+                .into_iter()
+                .map(|record| (record.account, record))
+                .collect();
+            slh_dsa_key_on_l1(
+                &validators,
+                &node_bls_key(),
+                &SlhDsaPubKey::from(node_slh_dsa_key()),
+            )
+        }
+
+        /// Records that name neither the node's BLS key nor its SLH-DSA key.
+        fn unrelated_records() -> Vec<RegisteredValidator<BLSPubKey>> {
+            vec![
+                record(account(11), Some(other_bls_key(1)), None),
+                record(
+                    account(12),
+                    Some(other_bls_key(2)),
+                    Some(other_slh_dsa_key(12)),
+                ),
+                record(account(13), None, Some(other_slh_dsa_key(13))),
+            ]
+        }
+
+        fn record(
+            account: Address,
+            stake_table_key: Option<BLSPubKey>,
+            slh_dsa_key: Option<SlhDsaKeyBytes>,
+        ) -> RegisteredValidator<BLSPubKey> {
+            RegisteredValidator {
+                account,
+                stake_table_key,
+                state_ver_key: None,
+                stake: U256::from(1),
+                commission: 0,
+                delegators: HashMap::new(),
+                authenticated: true,
+                x25519_key: None,
+                p2p_addr: None,
+                slh_dsa_key,
+            }
+        }
+
+        fn account(byte: u8) -> Address {
+            Address::repeat_byte(byte)
+        }
+
+        fn node_bls_key() -> BLSPubKey {
+            BLSPubKey::generated_from_seed_indexed([1; 32], 0).0
+        }
+
+        fn other_bls_key(index: u64) -> BLSPubKey {
+            BLSPubKey::generated_from_seed_indexed([1; 32], index).0
+        }
+
+        fn node_slh_dsa_key() -> SlhDsaKeyBytes {
+            [1; 32].into()
+        }
+
+        fn other_slh_dsa_key(byte: u8) -> SlhDsaKeyBytes {
+            [byte; 32].into()
+        }
+    }
 }
