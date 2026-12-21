@@ -23,7 +23,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{DEFAULT_UPLOAD_STREAMS, Objects, PayloadStore, UploadMetrics},
+    payload::{DEFAULT_UPLOAD_STREAMS, HoldMetrics, Objects, PayloadStore, UploadMetrics},
     server,
     state::StateStore,
 };
@@ -157,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let registry = PrometheusMetrics::default();
     let metrics = registry.subgroup("store".into());
+    payloads = payloads.with_hold_metrics(HoldMetrics::new(&*metrics));
     // The service runs as long as all of its tasks do.
     let mut tasks = JoinSet::new();
     if let Some(dir) = &options.payload_dir {

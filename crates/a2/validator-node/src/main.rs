@@ -40,7 +40,7 @@ use store_service::{
     epochs::EpochStore,
     ingest::{self, payloads::StagingLimit},
     ops::{self, StoreMetrics},
-    payload::{DEFAULT_UPLOAD_STREAMS, Objects, PayloadStore, UploadMetrics},
+    payload::{DEFAULT_UPLOAD_STREAMS, HoldMetrics, Objects, PayloadStore, UploadMetrics},
     state::StateStore,
     with_causes,
 };
@@ -310,6 +310,10 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .context("starting the runtime of the store and the API")?;
     let handle = runtime.handle().clone();
+    let hold_metrics = match &registry {
+        Some(registry) => HoldMetrics::new(&*registry.subgroup("store".into())),
+        None => HoldMetrics::new(&NoMetrics),
+    };
     let opened = handle.spawn(async move {
         let objects = Objects::from_url(&store.payload_store, store.payload_url)?
             .with_upload_streams(store.upload_streams);
@@ -349,7 +353,8 @@ async fn main() -> anyhow::Result<()> {
         let mut payloads = payloads
             .with_recent_payloads(store.recent_payloads.as_u64())
             .with_scan_threads(scan_threads)
-            .context("starting the payload scan threads")?;
+            .context("starting the payload scan threads")?
+            .with_hold_metrics(hold_metrics);
         let mut uploader = None;
         if let Some(dir) = store.payload_dir {
             let (staged, staged_uploader) =

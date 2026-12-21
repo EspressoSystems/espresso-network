@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use super::{
-    Objects, PayloadStore, Scan, UploadMetrics,
+    HoldMetrics, Objects, PayloadStore, Scan, UploadMetrics,
     records::{PayloadRecord, Records},
 };
 use crate::chain::{ChainStore, conformance::h};
@@ -45,6 +45,7 @@ where
     a_payload_that_cannot_be_indexed_is_marked(store(fresh().await)).await;
     uploads_staged_payloads_also_after_a_restart(store(fresh().await)).await;
     uploads_staged_payloads_at_once_and_times_them(store(fresh().await)).await;
+    times_each_step_of_holding_a_new_payload(store(fresh().await)).await;
     serves_recent_payloads_from_memory(store(fresh().await)).await;
     scans_and_stages_large_payloads_as_they_come(store(fresh().await)).await;
     stops_writing_a_payload_longer_than_its_size(store(fresh().await)).await;
@@ -60,6 +61,7 @@ fn store(records: impl Records) -> PayloadStore {
         staging: None,
         recent: None,
         scans: None,
+        hold_metrics: None,
     }
 }
 
@@ -298,6 +300,26 @@ async fn uploads_staged_payloads_at_once_and_times_them(store: PayloadStore) {
     })
     .await
     .expect("every upload is timed");
+}
+
+async fn times_each_step_of_holding_a_new_payload(store: PayloadStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let ns_table = empty_ns_table();
+    let metrics = PrometheusMetrics::default();
+    let (staged, _uploader) = store.clone().staged(dir.path().into()).await.unwrap();
+    let staged = staged.with_hold_metrics(HoldMetrics::new(&metrics));
+    let (commitment, payload) = (commitment(7), Bytes::from_static(b"timed payload"));
+    save(&store, &item(0, commitment).await).await;
+    hold(&staged, &commitment, &ns_table, payload.clone()).await;
+    // Holding it again finds it held, which is not timed.
+    hold(&staged, &commitment, &ns_table, payload).await;
+    let exported = metrics.export().unwrap();
+    for step in [
+        "open", "stream", "scan", "finish", "record", "fill", "total",
+    ] {
+        let count = format!("payload_hold_{step}_seconds_count 1");
+        assert!(exported.contains(&count), "{count} in {exported}");
+    }
 }
 
 async fn prunes_only_payloads_no_block_has(store: PayloadStore) {

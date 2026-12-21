@@ -22,6 +22,7 @@ use consensus_api::payloads::{
 use consensus_store::mem::MemStore;
 use espresso_types::{NamespaceId, NsTable, Payload, Transaction, v0_3::ChainConfig};
 use futures::TryStreamExt;
+use hotshot_metrics::prometheus::PrometheusMetrics;
 use hotshot_types::{data::VidCommitment, traits::EncodeBytes};
 use membership::MembershipStore;
 use object_store::memory::InMemory;
@@ -36,7 +37,7 @@ use crate::{
     LocalStore,
     chain::ChainStore,
     epochs::EpochStore,
-    payload::{Objects, PayloadStore, Scan, Scanner},
+    payload::{HoldMetrics, Objects, PayloadStore, Scan, Scanner},
     state::StateStore,
     tmp_postgres::TmpPostgres,
 };
@@ -50,12 +51,16 @@ const ROUNDS: usize = 9;
 /// The scan threads of the store, as on a c8gn.xlarge store host.
 const SCAN_THREADS: usize = 4;
 
+/// The steps of a hold, as [`HoldMetrics`] names them.
+const HOLD_STEPS: &[&str] = &["open", "stream", "scan", "finish", "record", "fill"];
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a benchmark; run it on purpose"]
 async fn payload_path() {
     let postgres = TmpPostgres::init().await;
     let staging = tempfile::tempdir().unwrap();
-    let store = staged_store(&postgres, staging.path()).await;
+    let metrics = PrometheusMetrics::default();
+    let store = staged_store(&postgres, staging.path(), &metrics).await;
     println!("medians of {ROUNDS} in ms, ms/MB in brackets; offer to acknowledgement");
     println!(
         "{:>5} | {:>13} {:>13} {:>13} {:>13}",
@@ -69,14 +74,22 @@ async fn payload_path() {
     let taking = store.clone();
     let hold_addr = hold.addr;
     tokio::spawn(async move { super::payloads::run(hold_addr, &taking, None).await });
+    let mut hold_steps = Vec::new();
     for &mb in SIZES_MB {
         let (payload, ns_table) = payload(mb);
         let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut step_sums = vec![0.0; HOLD_STEPS.len()];
         for _ in 0..ROUNDS {
+            let before = hold_sums(&metrics);
+            let streamed = hold.offer(&payload, &ns_table).await;
+            for (sum, (after, before)) in step_sums.iter_mut().zip(hold_sums(&metrics).zip(before))
+            {
+                *sum += after - before;
+            }
             let steps = [
                 drain.offer(&payload, &ns_table).await,
                 scan.offer(&payload, &ns_table).await,
-                hold.offer(&payload, &ns_table).await,
+                streamed,
                 hold_in_process(&store, &payload, &ns_table).await,
             ];
             for (times, step) in times.iter_mut().zip(steps) {
@@ -94,7 +107,34 @@ async fn payload_path() {
             })
             .collect();
         println!("{size:>5.0} | {}", cells.join(" "));
+        hold_steps.push((size, step_sums));
     }
+    println!("\nstream+hold by step, means in ms");
+    let header: Vec<_> = HOLD_STEPS.iter().map(|step| format!("{step:>7}")).collect();
+    println!("{:>5} | {}", "MB", header.join(" "));
+    for (size, sums) in hold_steps {
+        let cells: Vec<_> = sums
+            .iter()
+            .map(|sum| format!("{:7.1}", sum / ROUNDS as f64 * 1e3))
+            .collect();
+        println!("{size:>5.0} | {}", cells.join(" "));
+    }
+}
+
+/// The seconds each step of [`HOLD_STEPS`] has taken in all holds so far.
+fn hold_sums(metrics: &PrometheusMetrics) -> std::vec::IntoIter<f64> {
+    let exported = metrics.export().unwrap();
+    let sums: Vec<_> = HOLD_STEPS
+        .iter()
+        .map(|step| {
+            let name = format!("payload_hold_{step}_seconds_sum ");
+            exported
+                .lines()
+                .find_map(|line| line.strip_prefix(&name))
+                .map_or(0.0, |sum| sum.trim().parse().unwrap())
+        })
+        .collect();
+    sums.into_iter()
 }
 
 /// What a taker does with a payload before it acknowledges it.
@@ -228,7 +268,11 @@ fn clear(dir: &std::path::Path) {
 }
 
 /// A store that stages payloads under `staging` and records them in Postgres, as a store service.
-async fn staged_store(postgres: &TmpPostgres, staging: &std::path::Path) -> LocalStore {
+async fn staged_store(
+    postgres: &TmpPostgres,
+    staging: &std::path::Path,
+    metrics: &PrometheusMetrics,
+) -> LocalStore {
     let pool = postgres.pool().await;
     let chain = ChainStore::postgres(pool.clone()).await.unwrap();
     let objects = Objects::new(Arc::new(InMemory::new()), "payloads", None).unwrap();
@@ -236,7 +280,8 @@ async fn staged_store(postgres: &TmpPostgres, staging: &std::path::Path) -> Loca
         .await
         .unwrap()
         .with_scan_threads(SCAN_THREADS)
-        .unwrap();
+        .unwrap()
+        .with_hold_metrics(HoldMetrics::new(metrics));
     // The uploader does not run: each round removes what it staged.
     let (payloads, _uploader) = payloads.staged(staging.to_path_buf()).await.unwrap();
     LocalStore::new(

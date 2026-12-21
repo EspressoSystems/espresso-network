@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     pin::pin,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -26,6 +26,7 @@ use futures::{
     future::{self, Either},
     stream,
 };
+use hotshot_metrics::{Histogram, Metrics};
 use hotshot_types::data::{BlockNumber, VidCommitment};
 use store_api::{
     IndexRefusal, Lookup, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, Totals,
@@ -82,6 +83,9 @@ pub struct PayloadStore {
 
     /// The threads that scan payloads, if not rayon's global ones.
     scans: Option<Arc<rayon::ThreadPool>>,
+
+    /// How the steps of [`Self::hold`] go, if they are measured.
+    hold_metrics: Option<Arc<HoldMetrics>>,
 }
 
 impl std::fmt::Debug for PayloadStore {
@@ -100,6 +104,7 @@ impl PayloadStore {
             staging: None,
             recent: None,
             scans: None,
+            hold_metrics: None,
         }
     }
 
@@ -120,6 +125,7 @@ impl PayloadStore {
             staging: None,
             recent: None,
             scans: None,
+            hold_metrics: None,
         })
     }
 
@@ -141,6 +147,7 @@ impl PayloadStore {
             staging: None,
             recent: None,
             scans: None,
+            hold_metrics: None,
         })
     }
 
@@ -181,6 +188,12 @@ impl PayloadStore {
             .build()?;
         self.scans = Some(Arc::new(pool));
         Ok(self)
+    }
+
+    /// The store, measuring the steps of [`Self::hold`] into `metrics`.
+    pub fn with_hold_metrics(mut self, metrics: HoldMetrics) -> Self {
+        self.hold_metrics = Some(Arc::new(metrics));
+        self
     }
 
     /// How many bytes the store has staged, as it changes, if it stages.
@@ -374,6 +387,7 @@ impl PayloadStore {
         stage: bool,
     ) -> anyhow::Result<()> {
         let mut chunks = pin!(chunks);
+        let mut laps = Laps::new(self.hold_metrics.as_deref().filter(|_| stage));
         // Before the record is read, so that an expiry of the payload under way ends first, and a
         // later one finds it in use.
         self.records
@@ -398,6 +412,7 @@ impl PayloadStore {
             None => Writer::Object(self.objects.writer(commitment, size).await?),
         };
         let mut scanner = Scanner::new(scan, self.scans.clone());
+        laps.lap(|m| &*m.open);
         let written = async {
             while let Some(chunk) = chunks.try_next().await? {
                 if let Some(kept) = &mut kept {
@@ -406,7 +421,10 @@ impl PayloadStore {
                 scanner.update(chunk.clone()).await?;
                 writer.write(chunk).await?;
             }
-            scanner.finish().await
+            laps.lap(|m| &*m.stream);
+            let scanned = scanner.finish().await;
+            laps.lap(|m| &*m.scan);
+            scanned
         };
         let (info, index) = match written.await {
             Ok(read) => read,
@@ -416,6 +434,7 @@ impl PayloadStore {
             },
         };
         let staged = writer.finish().await?;
+        laps.lap(|m| &*m.finish);
         let update = PayloadRecord {
             info: Some(info),
             index: Some(index),
@@ -431,10 +450,14 @@ impl PayloadStore {
             }
         }
         recorded?;
+        laps.lap(|m| &*m.record);
         if let Some((recent, kept)) = self.recent.as_ref().zip(kept) {
             recent.insert(*commitment, kept);
         }
-        self.fill(commitment).await
+        self.fill(commitment).await?;
+        laps.lap(|m| &*m.fill);
+        laps.done();
+        Ok(())
     }
 
     /// Gives the heights that wait for the payload `commitment` what the store records of it.
@@ -459,6 +482,51 @@ impl PayloadStore {
         self.chain
             .save_payload_parts(height, info, record.index.as_ref(), stored)
             .await
+    }
+}
+
+/// How long the steps of [`PayloadStore::hold`] take for a payload the store does not hold yet,
+/// which a vote on the payload's block waits for, each from the end of the step before.
+pub struct HoldMetrics {
+    /// Seconds marking the payload in use, reading its record, and opening its writer.
+    open: Box<dyn Histogram>,
+
+    /// Seconds until the last chunk has arrived and is written, scanned as far as the scan keeps
+    /// up.
+    stream: Box<dyn Histogram>,
+
+    /// Seconds the scan takes after the last chunk.
+    scan: Box<dyn Histogram>,
+
+    /// Seconds making the written payload durable: syncing the staged file and its directory, or
+    /// completing its upload.
+    finish: Box<dyn Histogram>,
+
+    /// Seconds recording the payload's info and index.
+    record: Box<dyn Histogram>,
+
+    /// Seconds giving the heights that wait for the payload what the store records of it.
+    fill: Box<dyn Histogram>,
+
+    /// Seconds of all of these.
+    total: Box<dyn Histogram>,
+}
+
+impl HoldMetrics {
+    /// The histograms in `metrics`.
+    pub fn new(metrics: &dyn Metrics) -> Self {
+        let histogram = |step: &str| {
+            metrics.create_histogram(format!("payload_hold_{step}_seconds"), Some("s".into()))
+        };
+        Self {
+            open: histogram("open"),
+            stream: histogram("stream"),
+            scan: histogram("scan"),
+            finish: histogram("finish"),
+            record: histogram("record"),
+            fill: histogram("fill"),
+            total: histogram("total"),
+        }
     }
 }
 
@@ -489,6 +557,47 @@ impl Writer {
             Self::Staged(writer) => writer.abort().await,
             Self::Object(writer) => writer.abort().await,
         }
+    }
+}
+
+/// Times the steps of one hold, into [`HoldMetrics`] if there are any once it succeeds.
+struct Laps<'a> {
+    metrics: Option<&'a HoldMetrics>,
+    start: Instant,
+    last: Instant,
+    steps: Vec<(Step, Duration)>,
+}
+
+/// Picks the histogram of a step out of [`HoldMetrics`].
+type Step = for<'m> fn(&'m HoldMetrics) -> &'m dyn Histogram;
+
+impl<'a> Laps<'a> {
+    fn new(metrics: Option<&'a HoldMetrics>) -> Self {
+        let now = Instant::now();
+        Self {
+            metrics,
+            start: now,
+            last: now,
+            steps: Vec::new(),
+        }
+    }
+
+    /// Ends the step `step` picks, which began when the step before ended.
+    fn lap(&mut self, step: Step) {
+        let now = Instant::now();
+        self.steps.push((step, now - self.last));
+        self.last = now;
+    }
+
+    /// Records the steps and the whole of the hold, which succeeded.
+    fn done(self) {
+        let Some(metrics) = self.metrics else {
+            return;
+        };
+        for (step, took) in self.steps {
+            step(metrics).add_point(took.as_secs_f64());
+        }
+        metrics.total.add_point(self.start.elapsed().as_secs_f64());
     }
 }
 
