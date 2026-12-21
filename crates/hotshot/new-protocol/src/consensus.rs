@@ -896,9 +896,12 @@ impl<T: NodeType> Consensus<T> {
         self.state_certs.insert(key, state_cert);
     }
 
-    /// Announce a previously locked root QC once a matching state certificate
-    /// makes it possible to serve the pair. The certificate may come from a
-    /// fetch, the local tally, or the root's child proposal.
+    /// Keep `state_cert`, and announce the root QC this node locked on while
+    /// it could not serve the pair, now that it can. The certificate may come
+    /// from a fetch, the local tally, or the root's child proposal.
+    ///
+    /// Where certificates are relayed, the QC went out in full at the lock and
+    /// is not sent again.
     fn hold_state_cert(
         &mut self,
         state_cert: LightClientStateUpdateCertificateV2<T>,
@@ -909,7 +912,8 @@ impl<T: NodeType> Consensus<T> {
             .certs1
             .get(&key)
             .filter(|cert1| {
-                self.state_cert_of(cert1).is_none()
+                self.certificate_relay(LockView::of(cert1).epoch) == CertificateRelay::Withheld
+                    && self.state_cert_of(cert1).is_none()
                     && self.locked_cert.as_ref().is_some_and(|locked| {
                         locked.view_number() == cert1.view_number()
                             && locked.data.leaf_commit == cert1.data.leaf_commit
