@@ -263,6 +263,29 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// The label of the running test, which names its traces.
     #[builder(skip)]
     test_label: String,
+
+    /// Whether [`NetworkRunner::run`] failed, which the traces note when
+    /// the runner drops.
+    #[builder(skip)]
+    run_failed: bool,
+}
+
+/// Write the trace of every start of a node, once the test is done with the
+/// runner. The traces are noted as failed if the run failed, or if the test
+/// failed after it: a failing test drops the runner while its thread unwinds.
+impl<T: RunnerTypes> Drop for NetworkRunner<T> {
+    fn drop(&mut self) {
+        let outcome = if self.run_failed || std::thread::panicking() {
+            trace::Outcome::Failed
+        } else {
+            trace::Outcome::Passed
+        };
+        for trace in self.stopped_traces.drain(..) {
+            if let Err(err) = trace.finish(outcome) {
+                eprintln!("trace: cannot write a node's trace: {err}");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -503,16 +526,13 @@ impl<T: RunnerTypes> NetworkRunner<T> {
     /// every node.
     ///
     /// With a trace directory, or `NP_TRACE_DIR`, each start of a node
-    /// writes its trace when the run ends, noted as failed if the run failed.
+    /// writes its trace when the runner drops; see the [`Drop`] impl.
     pub async fn run(&mut self) -> Result<(), TestError> {
         // Read on the test's thread: node tasks run on the runtime's workers.
         self.test_label = trace::current_test_label();
         let result = self.run_nodes().await;
-        let outcome = match result {
-            Ok(()) => trace::Outcome::Passed,
-            Err(_) => trace::Outcome::Failed,
-        };
-        self.stop_nodes(outcome).await;
+        self.run_failed |= result.is_err();
+        self.stop_nodes().await;
         result
     }
 
@@ -878,7 +898,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
     }
 
     /// Stop node `idx` if it runs, and keep its recorder to write when the
-    /// run ends.
+    /// runner drops.
     async fn stop_node(&mut self, idx: usize) {
         // Gracefully, so it closes its cliquenet listener and flushes storage.
         if let Some(tx) = self.cancels.remove(&idx) {
@@ -897,16 +917,10 @@ impl<T: RunnerTypes> NetworkRunner<T> {
         }
     }
 
-    /// Stop every node, and write the trace of every start of a node with
-    /// how the run ended.
-    async fn stop_nodes(&mut self, outcome: trace::Outcome) {
+    /// Stop every node, keeping its recorder.
+    async fn stop_nodes(&mut self) {
         for idx in 0..self.node_tasks.len() {
             self.stop_node(idx).await;
-        }
-        for trace in self.stopped_traces.drain(..) {
-            if let Err(err) = trace.finish(outcome) {
-                eprintln!("trace: cannot write a node's trace: {err}");
-            }
         }
     }
 
