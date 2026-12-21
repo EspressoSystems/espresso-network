@@ -1292,7 +1292,8 @@ where
                 );
                 self.notify_vid_reconstructor(&proposal, PinnedBy::Certificate);
             },
-            ConsensusOutput::BlockPayloadReconstructed { .. } => {},
+            ConsensusOutput::BlockPayloadReconstructed { .. }
+            | ConsensusOutput::LateCertificate2(_) => {},
             ConsensusOutput::UpgradeDecided(cert) => {
                 info!(
                     %node,

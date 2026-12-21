@@ -1194,6 +1194,40 @@ async fn node_votes2_on_a_revote_of_a_block_it_decided() {
     );
 }
 
+/// A re-vote's `Certificate2` over a block the node decided is reported as a
+/// late certificate of that block, as one at the block's own view is.
+#[tokio::test]
+async fn revotes_certificate2_over_a_decided_block_is_reported_late() {
+    let test_data = TestData::new_with_epoch_height(BOUNDARY + 1, EPOCH_HEIGHT).await;
+    let boundary = &test_data.views[BOUNDARY];
+    let mut harness =
+        node_before_the_boundary_certificate(0, &test_data, test_timeout_epoch_lock()).await;
+    harness.apply(boundary.cert1_input()).await;
+    harness.apply(boundary.cert2_input()).await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 10)),
+        "setup: the node decides the boundary block"
+    );
+
+    let (_, cert2_12) = revote_certs(&harness, &test_data, view(12));
+    harness
+        .apply(ConsensusInput::Certificate2(ValidCert::new(
+            cert2_12.clone(),
+            epoch(1),
+        )))
+        .await;
+
+    let late: Vec<_> = harness
+        .outputs()
+        .iter()
+        .filter_map(|o| match o {
+            ConsensusOutput::LateCertificate2(cert2) => Some(cert2.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(late, vec![cert2_12]);
+}
+
 /// A vote2 still waiting for its lock to be stored is not sent once the node
 /// has moved to a later epoch: a node votes for no epoch earlier than its own.
 #[tokio::test]

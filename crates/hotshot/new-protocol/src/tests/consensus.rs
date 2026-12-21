@@ -2023,6 +2023,73 @@ async fn test_gap_fill_decide_of_older_view() {
     );
 }
 
+/// A Cert2 over a block that was decided as an ancestor of a later one
+/// cannot decide it again. It is reported once, for the block's finality
+/// proof, and not relayed.
+#[tokio::test]
+async fn test_late_cert2_for_decided_block_is_reported_once() {
+    let mut harness = ConsensusHarness::new(0).await;
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    // Views 1 and 2 arrive in full, except for view 1's Cert2.
+    for view in &test_data.views[..2] {
+        harness
+            .apply_pair(view.proposal_input_consensus(&node_key))
+            .await;
+        harness.apply(view.block_reconstructed_input()).await;
+        harness.apply(view.cert1_input()).await;
+    }
+    harness.apply(test_data.views[1].cert2_input()).await;
+
+    let late_cert2s = |harness: &ConsensusHarness| -> Vec<_> {
+        harness
+            .outputs()
+            .iter()
+            .filter_map(|output| match output {
+                ConsensusOutput::LateCertificate2(cert2) => Some(cert2.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        count_matching(harness.outputs(), is_leaf_decided),
+        1,
+        "view 2's cert2 decides views 1 and 2 together"
+    );
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 1)
+            && decides_view(o, 2)),
+        "view 1 is decided as view 2's ancestor"
+    );
+    assert_eq!(
+        late_cert2s(&harness),
+        vec![],
+        "a cert2 that decides its block is carried by the decide, not reported as late"
+    );
+    let relayed = count_matching(harness.outputs(), is_send_cert2);
+
+    // View 1's Cert2 arrives after the decide, twice.
+    harness.apply(test_data.views[0].cert2_input()).await;
+    harness.apply(test_data.views[0].cert2_input()).await;
+
+    assert_eq!(
+        late_cert2s(&harness),
+        vec![test_data.views[0].cert2.clone()],
+        "the late cert2 is reported exactly once"
+    );
+    assert_eq!(
+        count_matching(harness.outputs(), is_leaf_decided),
+        1,
+        "a decided view is not decided again"
+    );
+    assert_eq!(
+        count_matching(harness.outputs(), is_send_cert2),
+        relayed,
+        "a cert2 for a decided view is not relayed"
+    );
+}
+
 /// Duplicate votes are prevented — only one Vote1 per view.
 #[tokio::test]
 async fn test_no_duplicate_vote1() {
