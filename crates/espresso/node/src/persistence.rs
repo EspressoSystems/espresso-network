@@ -59,6 +59,7 @@ impl RegisteredValidatorNoX25519 {
             x25519_key: None,
             p2p_addr: None,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }
@@ -91,6 +92,42 @@ impl RegisteredValidatorPreOption {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
+        }
+    }
+}
+
+// Layout written before the Ed448 key: with slh_dsa_key, no ed448_key. No release wrote it, but
+// nodes built from `main` between the two keys did.
+// Field order must match exactly (bincode is order-sensitive).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegisteredValidatorPreEd448 {
+    pub account: Address,
+    pub stake_table_key: Option<BLSPubKey>,
+    pub state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+    pub stake: U256,
+    pub commission: u16,
+    pub delegators: HashMap<Address, U256>,
+    pub authenticated: bool,
+    pub x25519_key: Option<hotshot_types::x25519::PublicKey>,
+    pub p2p_addr: Option<hotshot_types::addr::NetAddr>,
+    pub slh_dsa_key: Option<hotshot_contract_adapter::stake_table::SlhDsaKeyBytes>,
+}
+
+impl RegisteredValidatorPreEd448 {
+    pub fn migrate(self) -> RegisteredValidator<BLSPubKey> {
+        RegisteredValidator {
+            account: self.account,
+            stake_table_key: self.stake_table_key,
+            state_ver_key: self.state_ver_key,
+            stake: self.stake,
+            commission: self.commission,
+            delegators: self.delegators,
+            authenticated: self.authenticated,
+            x25519_key: self.x25519_key,
+            p2p_addr: self.p2p_addr,
+            slh_dsa_key: self.slh_dsa_key,
+            ed448_key: None,
         }
     }
 }
@@ -124,6 +161,7 @@ impl RegisteredValidatorPreSlhDsa {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }
@@ -158,6 +196,7 @@ impl RegisteredValidatorPreSchnorrOption {
             x25519_key: self.x25519_key,
             p2p_addr: self.p2p_addr,
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 }
@@ -3400,6 +3439,43 @@ mod tests {
         Ok(())
     }
 
+    /// A stake table whose validators have SLH-DSA and Ed448 keys keeps both, with its reward
+    /// and hash.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_stake_keeps_ed448_keys<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+
+        let validators = validators_with_both_keys().map(|v| RegisteredValidator {
+            ed448_key: Some(hotshot_contract_adapter::stake_table::Ed448KeyBytes::from(
+                [v.account[0].wrapping_add(80); 57],
+            )),
+            ..v
+        });
+        let stake = authenticated_map(validators);
+        let reward = Some(RewardAmount(U256::from(65_432)));
+        let hash = Some(espresso_types::StakeTableState::default().commit());
+        let epoch = EpochNumber::new(4);
+        storage
+            .store_stake(epoch, stake.clone(), reward, hash, SchemeId::Bls)
+            .await?;
+
+        let loaded = storage.load_stake(epoch).await?.unwrap();
+        assert!(
+            loaded
+                .0
+                .values()
+                .all(|v| v.slh_dsa_key.is_some() && v.ed448_key.is_some())
+        );
+        assert_eq!(loaded, (stake.clone(), reward, hash, SchemeId::Bls));
+
+        let latest = storage.load_latest_stake(10).await?.unwrap();
+        assert_eq!(latest, vec![(epoch, (stake, reward), hash, SchemeId::Bls)]);
+        Ok(())
+    }
+
     /// A stake table keeps the scheme of the keys that name its validators.
     #[rstest_reuse::apply(persistence_types)]
     pub async fn test_store_stake_keeps_scheme<P: TestablePersistence>(
@@ -3569,6 +3645,39 @@ mod tests {
         }
     }
 
+    /// `RegisteredValidator<BLSPubKey>` as stored before the Ed448 key: the same fields in the same
+    /// order, with the SLH-DSA key, as bincode is order-sensitive.
+    #[derive(serde::Serialize)]
+    pub struct ValidatorWithoutEd448Key {
+        account: Address,
+        stake_table_key: Option<BLSPubKey>,
+        state_ver_key: Option<hotshot_types::light_client::StateVerKey>,
+        stake: alloy::primitives::U256,
+        commission: u16,
+        delegators: std::collections::HashMap<Address, alloy::primitives::U256>,
+        authenticated: bool,
+        x25519_key: Option<hotshot_types::x25519::PublicKey>,
+        p2p_addr: Option<hotshot_types::addr::NetAddr>,
+        slh_dsa_key: Option<hotshot_contract_adapter::stake_table::SlhDsaKeyBytes>,
+    }
+
+    impl From<&RegisteredValidator<BLSPubKey>> for ValidatorWithoutEd448Key {
+        fn from(v: &RegisteredValidator<BLSPubKey>) -> Self {
+            Self {
+                account: v.account,
+                stake_table_key: v.stake_table_key,
+                state_ver_key: v.state_ver_key.clone(),
+                stake: v.stake,
+                commission: v.commission,
+                delegators: v.delegators.clone(),
+                authenticated: v.authenticated,
+                x25519_key: v.x25519_key,
+                p2p_addr: v.p2p_addr.clone(),
+                slh_dsa_key: v.slh_dsa_key,
+            }
+        }
+    }
+
     /// Two validators with every field set: one with a hostname and one with an IP address.
     /// They have no SLH-DSA key.
     pub fn slh_dsa_test_validators() -> [RegisteredValidator<BLSPubKey>; 2] {
@@ -3616,6 +3725,7 @@ mod tests {
             ),
             p2p_addr: Some(p2p_addr),
             slh_dsa_key: None,
+            ed448_key: None,
         }
     }
 

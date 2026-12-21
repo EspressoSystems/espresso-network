@@ -539,6 +539,7 @@ impl InnerTestClient {
                     .network_info
                     .then(|| "127.0.0.1:9000".parse::<NetAddr>().unwrap()),
                 slh_dsa_key: None,
+                ed448_key: None,
             }
             .try_into()
             .expect("authenticated validator");
@@ -1445,6 +1446,7 @@ pub fn random_validator() -> AuthenticatedValidator<BLSPubKey> {
         x25519_key: None,
         p2p_addr: None,
         slh_dsa_key: None,
+        ed448_key: None,
     }
     .try_into()
     .expect("authenticated validator")

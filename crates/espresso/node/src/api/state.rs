@@ -5274,6 +5274,7 @@ mod tests {
             x25519_key: Some(key),
             p2p_addr: Some(p2p_addr.clone()),
             slh_dsa_key: None,
+            ed448_key: None,
         };
 
         let proto = proto::Validator::from(registered);
