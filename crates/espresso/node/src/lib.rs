@@ -913,8 +913,10 @@ fn log_slh_dsa_key_on_l1(outcome: &SlhDsaKeyOnL1) {
             %account,
             "The validator's record on L1 holds no SLH-DSA key. Until it does, this node cannot \
              vote for the upgrade to protocol {SLH_DSA_VERSION}, and stake tables selected at that \
-             version leave the validator out. To fix: `staking-cli update-slh-dsa-key \
-             --slh-dsa-private-key <this node's ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY>`."
+             version leave the validator out. To fix, register this node's key: `staking-cli \
+             update-slh-dsa-key --slh-dsa-private-key <this node's \
+             ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY>`, or with `--espresso-mnemonic <mnemonic> \
+             --espresso-key-index <index>` for a node that derives its keys from a mnemonic."
         ),
         SlhDsaKeyOnL1::Differs {
             account,
