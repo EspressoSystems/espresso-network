@@ -19,7 +19,7 @@ use futures::stream;
 use hotshot_types::data::VidCommitment;
 use url::Url;
 
-use super::{Objects, PayloadStore, Scan, Scanner, records::PayloadRecord};
+use super::{Objects, PayloadStore, Scan, Scanner, Writer, records::PayloadRecord};
 use crate::{chain::ChainStore, tmp_postgres::TmpPostgres};
 
 /// The payload sizes measured, in MB.
@@ -71,6 +71,172 @@ async fn store_path() {
         .await
         .unwrap();
     measure("postgres", store, threads, dir.path()).await;
+}
+
+/// The payload sizes of the step benchmark, in MB.
+const STEP_SIZES_MB: &[usize] = &[1, 5, 20, 50, 100];
+
+/// The steps of [`PayloadStore::keep`] that [`steps`] times, in order.
+const STEPS: &[&str] = &[
+    "touch", "record", "open", "stream", "scan", "finish", "commit", "fill", "total",
+];
+
+/// Times each step of keeping a payload of 1 MB transactions, for a store service, which stages
+/// payloads in 16 MiB chunks with records in Postgres, and for a validator node, which writes a
+/// whole payload to a `file` object store with records in SQLite.
+///
+/// Run it as `store_path`, with `TMPDIR` on a disk rather than a tmpfs, so that Postgres syncs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a benchmark; run it on purpose"]
+async fn store_steps() {
+    let threads = std::env::var("STORE_BENCH_SCAN_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
+        .unwrap_or(4);
+    println!("scan threads {threads}; medians of {ROUNDS} in ms");
+    println!(
+        "{:<10} {:>5} | {}",
+        "layout",
+        "MB",
+        STEPS
+            .iter()
+            .map(|step| format!("{step:>7}"))
+            .collect::<String>()
+    );
+    let dir = tempfile::Builder::new()
+        .prefix(".store-bench")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+
+    let postgres = TmpPostgres::init().await;
+    let pool = postgres.pool().await;
+    let chain = ChainStore::postgres(pool.clone()).await.unwrap();
+    let store = PayloadStore::postgres(pool, chain, objects(dir.path()))
+        .await
+        .unwrap()
+        .with_scan_threads(threads)
+        .unwrap();
+    let staging = dir.path().join("staging");
+    let (store, _uploader) = store.staged(staging.clone()).await.unwrap();
+    time_steps("staged", &store, 16 << 20, true, &staging).await;
+
+    let pool = crate::sqlite::tmp_pool(&dir.path().join("records.db")).await;
+    let chain = ChainStore::sqlite(pool.clone()).await.unwrap();
+    let store = PayloadStore::sqlite(pool, chain, objects(dir.path()))
+        .await
+        .unwrap()
+        .with_scan_threads(threads)
+        .unwrap();
+    time_steps(
+        "validator",
+        &store,
+        usize::MAX,
+        false,
+        &dir.path().join("objects"),
+    )
+    .await;
+}
+
+/// Prints the median time of each step for each size, keeping payloads in chunks of `chunk`
+/// bytes, staged or written to the object store, and removing the written files under `written`.
+async fn time_steps(layout: &str, store: &PayloadStore, chunk: usize, stage: bool, written: &Path) {
+    for &mb in STEP_SIZES_MB {
+        let (payload, ns_table) = payload(mb, 1_000_000);
+        let mut times = vec![Vec::new(); STEPS.len()];
+        for _ in 0..ROUNDS {
+            let steps = steps(store, &payload, &ns_table, chunk, stage).await;
+            for (times, step) in times.iter_mut().zip(steps) {
+                times.push(step);
+            }
+            clear_all(written);
+        }
+        let cells: String = times
+            .iter_mut()
+            .map(|times| {
+                times.sort();
+                format!("{:7.1}", times[ROUNDS / 2].as_secs_f64() * 1e3)
+            })
+            .collect();
+        println!("{layout:<10} {:>5.0} | {cells}", payload.len() as f64 / 1e6);
+    }
+}
+
+/// The time of each step of [`STEPS`] in keeping `payload`, done as [`PayloadStore::keep`] does.
+async fn steps(
+    store: &PayloadStore,
+    payload: &Bytes,
+    ns_table: &NsTable,
+    chunk: usize,
+    stage: bool,
+) -> Vec<Duration> {
+    let commitment = fresh_commitment();
+    let size = payload.len() as u64;
+    let start = Instant::now();
+    let mut lap = {
+        let mut last = start;
+        move || {
+            let now = Instant::now();
+            let lap = now - last;
+            last = now;
+            lap
+        }
+    };
+    let records = &store.records;
+    records
+        .touch(&commitment, &PayloadRecord::default())
+        .await
+        .unwrap();
+    let touch = lap();
+    records.record(&commitment).await.unwrap();
+    let record = lap();
+    let scan = Scan::new(ns_table, size).unwrap();
+    let mut writer = match store.staging.as_ref().filter(|_| stage) {
+        Some(staging) => Writer::Staged(staging.writer(&commitment).await.unwrap()),
+        None => Writer::Object(store.objects.writer(&commitment, size).await.unwrap()),
+    };
+    let mut scanner = Scanner::new(scan, store.scans.clone());
+    let open = lap();
+    for chunk in chunks(payload, chunk) {
+        scanner.update(chunk.clone()).await.unwrap();
+        writer.write(chunk).await.unwrap();
+    }
+    let stream = lap();
+    let (info, index) = scanner.finish().await.unwrap();
+    let scanned = lap();
+    let staged = writer.finish().await.unwrap();
+    let finish = lap();
+    let update = PayloadRecord {
+        info: Some(info),
+        index: Some(index),
+        stored: staged.is_none(),
+    };
+    records.touch(&commitment, &update).await.unwrap();
+    let commit = lap();
+    store.fill(&commitment).await.unwrap();
+    let fill = lap();
+    vec![
+        touch,
+        record,
+        open,
+        stream,
+        scanned,
+        finish,
+        commit,
+        fill,
+        start.elapsed(),
+    ]
+}
+
+/// Removes every file under `dir`.
+fn clear_all(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Measures every case on `store`, staging in `dir`, and prints a line for each.

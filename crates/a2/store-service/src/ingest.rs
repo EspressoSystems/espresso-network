@@ -53,6 +53,8 @@ use tonic::transport::Channel;
 
 use crate::{LocalStore, with_causes};
 
+#[cfg(all(test, feature = "postgres"))]
+mod bench;
 pub mod payloads;
 #[cfg(test)]
 mod tests;

@@ -18,10 +18,22 @@ use futures::{Stream, StreamExt, stream};
 use hotshot_types::data::VidCommitment;
 use store_api::wire;
 use tokio::time::sleep;
-use tonic::Streaming;
+use tonic::{Streaming, transport::Endpoint};
 
 use super::RECONNECT_DELAY;
 use crate::{LocalStore, payload::StagedBytes, with_causes};
+
+/// The HTTP/2 flow-control window of the payload stream and of its connection.
+///
+/// With tonic's default of 2 MiB, the next chunk stops after 2 MiB while the store keeps the
+/// current one, so receiving and keeping a payload take turns instead of overlapping. Consensus
+/// sends a subscription one payload until it is acknowledged, which bounds what the window lets
+/// in at one payload, so the window need only exceed a payload's chunks in flight.
+pub(super) const WINDOW: u32 = 256 << 20;
+
+/// The largest HTTP/2 frame the payload stream accepts, HTTP/2's own limit, so that a chunk
+/// takes few frames.
+pub(super) const MAX_FRAME: u32 = (1 << 24) - 1;
 
 /// A bound on the bytes the store has staged, past which this service takes no payloads.
 pub struct StagingLimit {
@@ -93,10 +105,16 @@ async fn take(
     store: &LocalStore,
     limit: Option<&StagingLimit>,
 ) -> anyhow::Result<Stopped> {
-    let mut client = DecideLogClient::connect(format!("http://{addr}"))
-        .await
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
         .context("connecting to the decide log")?
-        .max_decoding_message_size(MAX_PAYLOAD_OFFER_SIZE);
+        .initial_stream_window_size(WINDOW)
+        .initial_connection_window_size(WINDOW)
+        .max_frame_size(MAX_FRAME)
+        .connect()
+        .await
+        .context("connecting to the decide log")?;
+    let mut client =
+        DecideLogClient::new(channel).max_decoding_message_size(MAX_PAYLOAD_OFFER_SIZE);
     let mut offers = client
         .take_payloads(TakePayloadsRequest {})
         .await?

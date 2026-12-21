@@ -493,7 +493,7 @@ impl Writer {
 }
 
 /// Where [`PayloadStore::keep`] scans a payload while it writes it.
-enum Scanner {
+pub(crate) enum Scanner {
     /// A small payload, scanned as its chunks come.
     Inline(Box<Scan>),
 
@@ -507,7 +507,7 @@ enum Scanner {
 
 impl Scanner {
     /// A scanner for `scan`, which runs on `scans` if given, else on rayon's global threads.
-    fn new(scan: Scan, scans: Option<Arc<rayon::ThreadPool>>) -> Self {
+    pub(crate) fn new(scan: Scan, scans: Option<Arc<rayon::ThreadPool>>) -> Self {
         if scan.size < PARALLEL_SCAN_BYTES as u64 {
             return Self::Inline(Box::new(scan));
         }
@@ -526,7 +526,7 @@ impl Scanner {
     }
 
     /// Scans the next `chunk` of the payload, or hands it to the job.
-    async fn update(&mut self, chunk: Bytes) -> anyhow::Result<()> {
+    pub(crate) async fn update(&mut self, chunk: Bytes) -> anyhow::Result<()> {
         match self {
             Self::Inline(scan) => scan.update(&chunk),
             Self::Job { chunks, scanned } => {
@@ -543,7 +543,7 @@ impl Scanner {
     }
 
     /// The payload's info and index, once every chunk is scanned.
-    async fn finish(self) -> anyhow::Result<(PayloadInfo, PayloadIndex)> {
+    pub(crate) async fn finish(self) -> anyhow::Result<(PayloadInfo, PayloadIndex)> {
         match self {
             Self::Inline(scan) => scan.finish(),
             Self::Job { chunks, scanned } => {
@@ -555,7 +555,7 @@ impl Scanner {
 }
 
 /// What the store reads from a payload as its bytes pass: its info and its index.
-struct Scan {
+pub(crate) struct Scan {
     size: u64,
     blake3: blake3::Hasher,
     payload: PayloadScan,
@@ -563,7 +563,7 @@ struct Scan {
 
 impl Scan {
     /// A scan of a payload of `size` bytes whose namespace table is `ns_table`.
-    fn new(ns_table: &NsTable, size: u64) -> anyhow::Result<Self> {
+    pub(crate) fn new(ns_table: &NsTable, size: u64) -> anyhow::Result<Self> {
         Ok(Self {
             size,
             blake3: blake3::Hasher::new(),
