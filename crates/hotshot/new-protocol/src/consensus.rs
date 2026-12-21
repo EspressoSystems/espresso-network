@@ -3187,8 +3187,7 @@ impl<T: NodeType> Consensus<T> {
             None
         };
         // If the parent QC is for an epoch-root block, attach the state_cert.
-        let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
-        let state_cert = if self.epoch_length.position(parent_block_number).is_root() {
+        let state_cert = if certifies_epoch_root(&parent_cert, self.epoch_length) {
             let Some(sc) = self.state_cert_of(&parent_cert).cloned() else {
                 warn!(%view, "epoch-root parent QC without matching state_cert; skipping propose");
                 return;
@@ -4605,8 +4604,7 @@ impl<T: NodeType> Consensus<T> {
             }
         }
 
-        let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
-        if self.epoch_length.position(parent_block_number).is_root() {
+        if certifies_epoch_root(parent_cert, self.epoch_length) {
             if parent_cert.data.epoch().is_none() {
                 missing.push("parent_cert_epoch");
             } else if self.state_cert_of(parent_cert).is_none() {
