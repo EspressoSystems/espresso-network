@@ -1,8 +1,10 @@
-//! A benchmark of the path a payload takes from a consensus node's payload stream to the
-//! acknowledgement, on loopback, taken apart by what the store does with it.
+//! Benchmarks of the path a payload takes from a consensus node's payload stream to the
+//! acknowledgement, on loopback: `payload_path` takes it apart by what the store does with it,
+//! and `store_ceiling` finds how many payloads store services hold when the next one is always
+//! ready.
 //!
-//! Run it with
-//! `cargo test --release -p store-service --all-features --lib -- --ignored --nocapture payload_path`.
+//! Run them with
+//! `cargo test --release -p store-service --all-features --lib -- --ignored --nocapture <name>`.
 //! Staging and Postgres go to the system's temporary directory, which should be a tmpfs, so that
 //! no disk takes part.
 
@@ -30,7 +32,8 @@ use store_api::wire;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
-    time::timeout,
+    task::JoinSet,
+    time::{sleep, timeout},
 };
 
 use crate::{
@@ -50,6 +53,18 @@ const ROUNDS: usize = 9;
 
 /// The scan threads of the store, as on a c8gn.xlarge store host.
 const SCAN_THREADS: usize = 4;
+
+/// The payload sizes of the ceiling cases, in MB.
+const CEILING_MB: &[usize] = &[20, 50, 100];
+
+/// How many store services take payloads in the ceiling cases.
+const CEILING_STORES: &[usize] = &[1, 3];
+
+/// How long a ceiling case runs before it is measured.
+const CEILING_WARMUP: Duration = Duration::from_secs(2);
+
+/// How long a ceiling case is measured.
+const CEILING_RUN: Duration = Duration::from_secs(10);
 
 /// The steps of a hold, as [`HoldMetrics`] names them.
 const HOLD_STEPS: &[&str] = &["open", "stream", "scan", "finish", "record", "fill"];
@@ -118,6 +133,58 @@ async fn payload_path() {
             .map(|sum| format!("{:7.1}", sum / ROUNDS as f64 * 1e3))
             .collect();
         println!("{size:>5.0} | {}", cells.join(" "));
+    }
+}
+
+/// The payloads store services hold when the consensus node always has the next one ready: each
+/// connection gets a payload as soon as it acknowledged the one before.
+///
+/// The store services share one Postgres and one machine, so with several of them the numbers
+/// are a lower bound for services on hosts of their own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a benchmark; run it on purpose"]
+async fn store_ceiling() {
+    let postgres = TmpPostgres::init().await;
+    println!("store services saturated for {CEILING_RUN:?}, each with {SCAN_THREADS} scan threads");
+    println!(
+        "{:>5} {:>6} | {:>8} {:>9} {:>11}",
+        "MB", "stores", "MB/s", "payloads", "mean ack ms"
+    );
+    for &mb in CEILING_MB {
+        let (payload, ns_table) = payload(mb);
+        for &stores in CEILING_STORES {
+            let source = Source::serve(payload.clone(), &ns_table).await;
+            let staging = tempfile::tempdir().unwrap();
+            let mut services = JoinSet::new();
+            let mut dirs = Vec::new();
+            for n in 0..stores {
+                let dir = staging.path().join(n.to_string());
+                std::fs::create_dir(&dir).unwrap();
+                let store = staged_store(&postgres, &dir, &PrometheusMetrics::default()).await;
+                let addr = source.addr;
+                services.spawn(async move { super::payloads::run(addr, &store, None).await });
+                dirs.push(dir);
+            }
+            // The uploader does not run, so staged payloads are removed as they come.
+            services.spawn(async move {
+                loop {
+                    sleep(Duration::from_millis(100)).await;
+                    dirs.iter().for_each(|dir| clear(dir));
+                }
+            });
+            sleep(CEILING_WARMUP).await;
+            let before = source.acked();
+            sleep(CEILING_RUN).await;
+            let after = source.acked();
+            services.abort_all();
+            let payloads = after.payloads - before.payloads;
+            let mb_s = (payloads * payload.len() as u64) as f64 / 1e6 / CEILING_RUN.as_secs_f64();
+            let ack_ms = (after.waited - before.waited).as_secs_f64() * 1e3 / payloads as f64;
+            println!(
+                "{:>5.0} {stores:>6} | {mb_s:>8.0} {payloads:>9} {ack_ms:>11.1}",
+                payload.len() as f64 / 1e6
+            );
+        }
     }
 }
 
@@ -260,10 +327,84 @@ impl Node {
     }
 }
 
-/// Removes the payloads staged in `dir`, so that the tmpfs holds no more than a round's.
+/// A consensus node's payload stream that always has the next payload: every connection gets
+/// `payload`, under a fresh commitment, as soon as it acknowledged the one before.
+struct Source {
+    addr: SocketAddr,
+    acked: Arc<Mutex<Acked>>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+/// The payloads acknowledged to a [`Source`], and how long each waited for it, summed.
+#[derive(Clone, Copy, Default)]
+struct Acked {
+    payloads: u64,
+    waited: Duration,
+}
+
+impl Source {
+    async fn serve(payload: Bytes, ns_table: &NsTable) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acked: Arc<Mutex<Acked>> = Arc::default();
+        let ns_table = Bytes::copy_from_slice(&ns_table.encode());
+        let counted = acked.clone();
+        let serving = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (payload, ns_table, acked) =
+                    (payload.clone(), ns_table.clone(), counted.clone());
+                connections.spawn(async move {
+                    socket.set_nodelay(true).unwrap();
+                    let (mut reader, mut writer) = socket.into_split();
+                    loop {
+                        let head = PayloadHead {
+                            view: 1,
+                            payload_commitment: wire::encode(&fresh_commitment()).unwrap(),
+                            ns_table: ns_table.clone(),
+                            size: payload.len() as u64,
+                        };
+                        let start = Instant::now();
+                        if write_payload(&mut writer, &head, &payload).await.is_err() {
+                            return;
+                        }
+                        let Ok(Some(_)) = read_frame::<PayloadAck>(&mut reader).await else {
+                            return;
+                        };
+                        let mut acked = acked.lock().unwrap();
+                        acked.payloads += 1;
+                        acked.waited += start.elapsed();
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            acked,
+            serving,
+        }
+    }
+
+    fn acked(&self) -> Acked {
+        *self.acked.lock().unwrap()
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+/// Removes the payloads staged in `dir`, so that the tmpfs does not fill up, but not
+/// the partial writes, whose names start with a dot.
 fn clear(dir: &std::path::Path) {
     for entry in std::fs::read_dir(dir).unwrap() {
-        let _ = std::fs::remove_file(entry.unwrap().path());
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with('.') {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -282,7 +423,7 @@ async fn staged_store(
         .with_scan_threads(SCAN_THREADS)
         .unwrap()
         .with_hold_metrics(HoldMetrics::new(metrics));
-    // The uploader does not run: each round removes what it staged.
+    // The uploader does not run: the benchmarks remove what is staged.
     let (payloads, _uploader) = payloads.staged(staging.to_path_buf()).await.unwrap();
     LocalStore::new(
         payloads,
