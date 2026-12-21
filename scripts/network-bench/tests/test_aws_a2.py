@@ -179,6 +179,7 @@ def test_a_distributed_node_wires_its_hosts_to_each_other():
     consensus = env("node1")
     assert consensus["ESPRESSO_NODE_PRIVATE_X25519_KEY"] == "x25519-1"
     assert consensus["ESPRESSO_CONSENSUS_API_ADDRESS"] == f"{ip['node1']}:9978"
+    assert consensus["ESPRESSO_CONSENSUS_PAYLOAD_ADDRESS"] == f"{ip['node1']}:9979"
     assert consensus["ESPRESSO_CONSENSUS_L1_PROVIDER"] == f"http://{ip['ctl']}:8545"
     assert (
         consensus["ESPRESSO_CONSENSUS_PUBLIC_API_URL"]
@@ -189,6 +190,7 @@ def test_a_distributed_node_wires_its_hosts_to_each_other():
         f"postgres://root:password@{ip['node1-db']}:"
     )
     assert store["ESPRESSO_STORE_SERVICE_CONSENSUS_API"] == f"{ip['node1']}:9978"
+    assert store["ESPRESSO_STORE_SERVICE_CONSENSUS_PAYLOADS"] == f"{ip['node1']}:9979"
     assert (
         store["ESPRESSO_STORE_SERVICE_PAYLOAD_STORE"] == "s3://espresso-bench-abc/node1"
     )

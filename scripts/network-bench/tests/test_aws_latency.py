@@ -90,7 +90,8 @@ def test_tcp_cc_and_mtu_need_a_profile_and_default_to_bbr_and_1500():
     cfg = awsb.config_from_args(plan_args("--latency", "decaf-2025"))
     assert (cfg.tcp_cc, cfg.mtu) == ("bbr", 1500)
     meta = awsb.latency_meta(cfg, awsb.plan_hosts(cfg))
-    assert meta["sysctls"]["net.ipv4.tcp_congestion_control"] == "bbr"
+    assert meta["tcp_cc"] == "bbr"
+    assert meta["sysctls"]["net.ipv4.tcp_congestion_control"] == "cubic"
     assert meta["mtu"] == 1500
     flags = ("--latency", "decaf-2025", "--tcp-cc", "cubic", "--mtu", "9001")
     assert awsb.config_from_args(plan_args(*flags)).mtu == 9001
@@ -295,6 +296,18 @@ printf '%s' "${3#*=}" > "$FAKE_HOST/${3%%=*}"
 "-o -4 route show to default") echo "default via 10.0.0.1 dev eth0 proto dhcp" ;;
 "link set dev eth0 mtu "*) printf '%s' "$6" > "$FAKE_HOST/mtu" ;;
 "-o link show dev eth0") echo "2: eth0: <UP> mtu $(cat "$FAKE_HOST/mtu") qdisc mq" ;;
+"-o route get "*) echo "$4 via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0" ;;
+"-o route show proto 177"|"route show proto 177")
+  for conf in "$FAKE_NETWORKD"/*.d/bench-mtu.conf; do
+    if [ -e "$conf" ]; then awk -F= '
+      function show() { if (d) print d " dev eth0 proto 177 scope link mtu " m " congctl " c " " }
+      /^\\[Route\\]/ { show(); d = "" }
+      $1 == "Destination" { d = $2 } $1 == "MTUBytes" { m = $2 }
+      $1 == "TCPCongestionControlAlgorithm" { c = $2 }
+      END { show() }' "$conf"; fi
+  done
+  if [ -e "$FAKE_HOST/stale-route" ]; then cat "$FAKE_HOST/stale-route"; fi ;;
+"route flush proto 177") rm -f "$FAKE_HOST/stale-route" ;;
 *) echo "unexpected: ip $*" >&2; exit 1 ;;
 esac
 """,
@@ -332,6 +345,7 @@ def fake_host(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_HOST": str(host),
+        "FAKE_NETWORKD": str(tmp_path / "networkd"),
     }
     return host, env
 
@@ -351,17 +365,36 @@ def settings(host: Path) -> dict[str, str]:
 
 def test_reset_restores_the_tcp_settings_and_mtu_shaping_changed(tmp_path: Path):
     host, env = fake_host(tmp_path)
-    shaping = latency.shaping("decaf-2025", 2, intra=False, tcp_cc="bbr", mtu=1500)
-    shape = latency.tc_script(
-        0, {0: "10.0.0.2", 1: "10.0.0.3"}, shaping.delays, shaping.tcp_cc, shaping.mtu
+    shaping = latency.shaping(
+        "decaf-2025", 2, intra=False, tcp_cc="bbr", mtu=1500, link_mtu=8900
     )
-    restore = f"{latency.TC_IFACE}\n{latency.RESTORE_BASELINE}\n"
-    assert latency.RESTORE_BASELINE in awsb.reset_script("validator")
+    shape = latency.tc_script(
+        0,
+        {0: "10.0.0.2", 1: "10.0.0.3"},
+        shaping.delays,
+        shaping.tcp_cc,
+        shaping.mtu,
+        link_mtu=shaping.link_mtu,
+    )
+    restore = (
+        f"{latency.TC_IFACE}\n{latency.RESTORE_BASELINE}\n{latency.ROUTES_CLEAR}\n"
+    )
+    reset = awsb.reset_script("validator")
+    assert latency.ROUTES_CLEAR in reset and latency.RESTORE_BASELINE in reset
     for _ in range(2):
         run_on(shape, tmp_path, env)
         run_on(shape, tmp_path, env)
-        assert settings(host)["mtu"] == "1500"
-        assert settings(host)["net.ipv4.tcp_congestion_control"] == "bbr"
+        assert settings(host)["mtu"] == "8900"
+        assert settings(host)["net.core.default_qdisc"] == "fq"
+        (conf,) = (tmp_path / "networkd").glob(f"*.d/{latency.MTU_DROPIN}")
+        text = conf.read_text()
+        # Shaping again writes the route once, through the gateway of the route to the peer.
+        assert text.count("[Route]") == 1
+        assert "Destination=10.0.0.3/32\nMTUBytes=1500\n" in text
+        assert "TCPCongestionControlAlgorithm=bbr\n" in text
+        assert "Gateway=10.0.0.1\n" in text
+        # A route networkd did not set, such as one an earlier bench added, goes as well.
+        (host / "stale-route").write_text("10.0.0.9 dev eth0 proto 177 mtu 1500\n")
         run_on(restore, tmp_path, env)
         assert settings(host) == UBUNTU_DEFAULTS
         assert not list((tmp_path / "networkd").glob(f"*.d/{latency.MTU_DROPIN}"))
@@ -508,6 +541,17 @@ def test_render_refreshes_the_index_row_of_a_run_without_consensus_storage(
     assert netbench.read_json(tmp_path / awsb.INDEX_ROW_JSON)["storage"] == "journal"
 
 
+def test_latency_line_names_the_mtus_and_the_congestion_control_between_nodes():
+    shaping = latency.shaping(
+        "decaf-2025", 2, intra=True, tcp_cc="bbr3", mtu=1500, link_mtu=8900
+    )
+    line = netbench.latency_line(shaping.meta())
+    assert (
+        "; mtu 1500 between nodes, 8900 to other hosts; bbr3 between nodes; sysctl "
+        in line
+    )
+
+
 def test_latency_line_before_host_tuning():
     meta: netbench.LatencyMeta = {
         "profile": "decaf-2025",
@@ -530,9 +574,28 @@ def test_publish_does_not_sign(tmp_path: Path):
     assert runner.ran("commit.gpgsign=false", "commit -m x")
 
 
-def test_mtu_mismatches_name_each_node_whose_interface_differs(isolated: Path):
+def test_mtu_above_a_vpcs_is_refused():
+    with pytest.raises(awsb.Refused, match="at most 9001 bytes: --mtu 9216"):
+        awsb.check_latency_flags(
+            "decaf-2025", True, "bbr", 9216, "delay", awsb.JITTER_RATIO, False
+        )
+
+
+def test_mtu_mismatches_name_each_node_whose_interface_or_routes_differ(
+    isolated: Path,
+):
     runner = Scripted(
-        {"/sys/class/net/": [completed(stdout="9001\n"), completed(stdout="1500\n")]}
+        {
+            "/sys/class/net/": [
+                completed(stdout="9001\nok\n"),
+                completed(stdout="8900\n0\n"),
+            ]
+        }
     )
-    found = awsb.mtu_mismatches(remote(runner, isolated), ["node0", "node1"], 1500)
-    assert found == ["node0: mtu 9001, expected 1500"]
+    found = awsb.mtu_mismatches(
+        remote(runner, isolated), ["node0", "node1"], 1500, 8900, "bbr3"
+    )
+    assert found == [
+        "node0: mtu 9001, expected 8900",
+        "node1: 0 routes at mtu 1500 with bbr, expected 1",
+    ]

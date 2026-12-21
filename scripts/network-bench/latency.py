@@ -35,7 +35,8 @@ LOSS_FLOOR_PCT = 0.01
 # any instance's bandwidth.
 NETEM_ORDER_RATE = "100gbit"
 TC_IFACE = "IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -1)"
-# Congestion control of the shaped nodes. cubic, the Linux default, sends a burst as fast as its
+# Congestion control between the shaped nodes, set on the route to each other node; a node's
+# traffic to its own hosts keeps cubic, the Linux default. cubic sends a burst as fast as its
 # window allows. bbr paces at its bandwidth estimate: bursty validator traffic keeps it in
 # STARTUP (pacing gain 2.89) until the first overload, after which cross-region sockets pace
 # 3-5x slower for the rest of the run (run lulu-20261008-110417).
@@ -61,17 +62,31 @@ BASE_TCP_SYSCTLS: tuple[tuple[str, str], ...] = (
 def tcp_sysctls(tcp_cc: str) -> tuple[tuple[str, str], ...]:
     qdisc = "fq_codel" if tcp_cc == "cubic" else "fq"
     return (
-        ("net.ipv4.tcp_congestion_control", "bbr" if tcp_cc == "bbr3" else tcp_cc),
+        ("net.ipv4.tcp_congestion_control", "cubic"),
         ("net.core.default_qdisc", qdisc),
         *BASE_TCP_SYSCTLS,
     )
 
 
+def route_congestion_control(tcp_cc: str) -> str:
+    """The kernel's name of `tcp_cc`, for the routes between nodes."""
+    return "bbr" if tcp_cc == "bbr3" else tcp_cc
+
+
 # Traffic between AWS regions, over inter-region peering or an internet gateway carries at most
-# 1500 bytes; only traffic inside one VPC gets jumbo frames (9001). `--mtu` sets the interface MTU.
+# 1500 bytes; only traffic inside one VPC gets jumbo frames (9001). The nodes stand for separate
+# deployments, so `--mtu` applies on the routes between them; each node's interface keeps the jumbo
+# frames a deployment has to its own hosts.
 # https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html
 INTERNET_MTU = 1500
+VPC_MTU = 9001
 TC_CLEAR = 'if tc qdisc show dev "$IFACE" | grep -q "htb 1:"; then tc qdisc del dev "$IFACE" root; fi'
+# The routing protocol number that marks the routes to other nodes.
+ROUTE_PROTO = 177
+ROUTES_CLEAR = (
+    f"if ip route show proto {ROUTE_PROTO} | grep -q .; then "
+    f"ip route flush proto {ROUTE_PROTO}; fi"
+)
 # Sysctls and MTU outlive the qdisc until a reboot, which a fleet never gets between runs. The
 # first shaping after a reset saves the host's values here, and the reset replays them.
 BASELINE = "/var/lib/aws-bench-net-baseline.sh"
@@ -151,10 +166,13 @@ class Shaping:
     delays: dict[tuple[int, int], float]
     intra: bool
     tcp_cc: str
+    # The MTU of the routes to other nodes.
     mtu: int
     # Empty for `netem="delay"`.
     noise: dict[tuple[int, int], Noise] = field(default_factory=dict)
     netem: str = "delay"
+    # The MTU of each node's interface, for its traffic to every host but the other nodes.
+    link_mtu: int = VPC_MTU
 
     def meta(self) -> dict:
         return {
@@ -171,7 +189,9 @@ class Shaping:
             "netem": self.netem,
             "matrix_sha256": matrix_sha256(self.delays, self.noise),
             "sysctls": dict(tcp_sysctls(self.tcp_cc)),
+            "tcp_cc": self.tcp_cc,
             "mtu": self.mtu,
+            "link_mtu": self.link_mtu,
             "probes": [],
         }
 
@@ -201,6 +221,7 @@ def shaping(
     mtu: int,
     netem: str = "delay",
     jitter_ratio: float = JITTER_RATIO,
+    link_mtu: int = VPC_MTU,
 ) -> Shaping:
     if netem not in NETEMS:
         raise ValueError(f"netem {netem!r}; expected one of {NETEMS}")
@@ -210,7 +231,9 @@ def shaping(
     noise = (
         noise_for(assignment, profile, delays, jitter_ratio) if netem == "full" else {}
     )
-    return Shaping(profile, assignment, delays, intra, tcp_cc, mtu, noise, netem)
+    return Shaping(
+        profile, assignment, delays, intra, tcp_cc, mtu, noise, netem, link_mtu
+    )
 
 
 def read_matrix(text: str) -> dict[tuple[str, str], float]:
@@ -361,19 +384,41 @@ def matrix_sha256(
     ).hexdigest()
 
 
-def mtu_lines(mtu: int) -> list[str]:
-    """Sets the MTU where systemd-networkd keeps it: an MTU change resets the ENA link, and on
-    link-up networkd re-applies the 9001 of the DHCP lease (seen in run lulu-20261008-121303).
-    Waits up to 10 s for the link to report it."""
-    return [
+def networkd_lines(
+    link_mtu: int, peer_ips: list[str], mtu: int, tcp_cc: str
+) -> list[str]:
+    """Sets the interface MTU and a host route to each of `peer_ips` with `mtu` and `tcp_cc`, in a
+    systemd-networkd drop-in, so that networkd keeps them: an MTU change resets the ENA link, on
+    link-up networkd re-applies the 9001 of the DHCP lease (seen in run lulu-20261008-121303), and
+    on reconfiguring a link it removes routes it did not set. A route goes through the gateway the
+    peer is reached by, if any. TCP takes its segment size and congestion control from the route,
+    on both ends of a pair. Waits up to 10 s for each to take effect."""
+    conf = f'"$dropin/{MTU_DROPIN}"'
+    lines = [
         "unit=$(networkctl status \"$IFACE\" | awk '/Network File:/ {print $3}')",
         'test -n "$unit"',
         f'dropin="{NETWORKD_DIR}/$(basename "$unit").d"',
         'mkdir -p "$dropin"',
-        f"printf '[Link]\\nMTUBytes={mtu}\\n[DHCPv4]\\nUseMTU=no\\n' > \"$dropin/{MTU_DROPIN}\"",
+        f"printf '[Link]\\nMTUBytes={link_mtu}\\n[DHCPv4]\\nUseMTU=no\\n' > {conf}.tmp",
+    ]
+    for ip in peer_ips:
+        lines += [
+            f"via=$(ip -o route get {ip} | sed -n 's/.* via \\([0-9.]*\\) .*/\\1/p')",
+            (
+                f"printf '[Route]\\nDestination={ip}/32\\nMTUBytes={mtu}\\n"
+                f"TCPCongestionControlAlgorithm={tcp_cc}\\nProtocol={ROUTE_PROTO}\\n' >> {conf}.tmp"
+            ),
+            f'if [ -n "$via" ]; then printf \'Gateway=%s\\n\' "$via" >> {conf}.tmp; fi',
+        ]
+    return lines + [
+        f"mv {conf}.tmp {conf}",
         "networkctl reload",
-        f'ip link set dev "$IFACE" mtu {mtu}',
-        f'for _ in $(seq 50); do [ "$(cat /sys/class/net/$IFACE/mtu)" = {mtu} ] && break; sleep 0.2; done',
+        f'ip link set dev "$IFACE" mtu {link_mtu}',
+        f'for _ in $(seq 50); do [ "$(cat /sys/class/net/$IFACE/mtu)" = {link_mtu} ] && break; sleep 0.2; done',
+        (
+            f"for _ in $(seq 50); do [ \"$(ip -o route show proto {ROUTE_PROTO} | grep -E ' mtu {mtu}( |$)' "
+            f"| grep -cE ' congctl {tcp_cc}( |$)' || true)\" = {len(peer_ips)} ] && break; sleep 0.2; done"
+        ),
     ]
 
 
@@ -384,7 +429,11 @@ def tc_script(
     tcp_cc: str,
     mtu: int,
     noise: dict[tuple[int, int], Noise] | None = None,
+    link_mtu: int = VPC_MTU,
 ) -> str:
+    """Shapes the traffic of node `node` to the other nodes: the delay of each pair, and `mtu` and
+    `tcp_cc` on the route to each. The interface gets `link_mtu`, for the node's traffic to other
+    hosts, which keeps cubic."""
     lines = [
         "set -eu",
         TC_IFACE,
@@ -398,7 +447,12 @@ def tc_script(
             }.get(tcp_cc, [])
         ),
         *(f'sysctl -q -w {key}="{value}"' for key, value in tcp_sysctls(tcp_cc)),
-        *mtu_lines(mtu),
+        *networkd_lines(
+            link_mtu,
+            [ip for peer, ip in sorted(peer_ips.items()) if peer != node],
+            mtu,
+            route_congestion_control(tcp_cc),
+        ),
         TC_CLEAR,
         'tc qdisc add dev "$IFACE" root handle 1: htb default 1',
         'tc class add dev "$IFACE" parent 1: classid 1:1 htb rate 100gbit',

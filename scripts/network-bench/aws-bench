@@ -391,6 +391,8 @@ A2_MODE_BINARIES: dict[A2Mode, tuple[str, ...]] = {
 }
 A2_DATA_DIR = "/data/a2"
 A2_CONSENSUS_API_PORT = 9978
+# Where a consensus node sends its store services the payloads, over plain TCP.
+A2_PAYLOAD_PORT = 9979
 A2_STORE_PORT = 8070
 A2_METRICS_PORT = 9090
 # Where a store service serves its metrics, the payload uploads' among them.
@@ -467,9 +469,11 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 # Matches bench.sample_host, so host_stats/process_stats coverage math is unchanged.
 HOST_SAMPLE_S = 2.0
 PG_SAMPLE_S = 5.0
-# Validator sockets (cliquenet) per second, and the netem queues every QDISC_EVERY samples:
-# separates a sender-side backlog (notsent, Send-Q) from TCP state (cwnd, bbr bw, pacing).
+# Validator sockets (cliquenet), a2 consensus API sockets (stores, API services) and a2 payload
+# stream sockets per second, and the netem queues every QDISC_EVERY samples: separates a
+# sender-side backlog (notsent, Send-Q) from TCP state (cwnd, bbr bw, pacing, rwnd_limited).
 SOCKET_SAMPLE_S = 1.0
+SAMPLED_PORTS = (CLIQUENET_PORT, A2_CONSENSUS_API_PORT, A2_PAYLOAD_PORT)
 QDISC_EVERY = 5
 # Cumulative counters of /proc/net/snmp and /proc/net/netstat sampled with the sockets.
 TCP_COUNTERS = {
@@ -1115,6 +1119,13 @@ class Ec2Balance(TypedDict):
 
 # The class body's `latency` field shadows the module inside it.
 INTERNET_MTU = latency.INTERNET_MTU
+# The largest packet ENA Express carries; larger ones go over plain ENA.
+ENA_EXPRESS_MAX_MTU = 8900
+# The hosts `--ena-express` turns it on for: those that send blocks and payloads to each other.
+# Ctl, the API and the database hosts keep plain ENA, so that their types need not support it.
+ENA_EXPRESS_ROLES: frozenset[str] = frozenset(
+    {"query", "validator", "a2-validator", "a2-consensus", "a2-store"}
+)
 JITTER_RATIO = latency.JITTER_RATIO
 
 
@@ -1148,7 +1159,7 @@ class RunConfig:
     # `latency.PROFILES` name; `off` shapes nothing. `intra_latency` adds the same-location delay.
     latency: str = "off"
     intra_latency: bool = True
-    # `latency.TCP_CCS` name and interface MTU, set on the nodes with the latency shaping.
+    # `latency.TCP_CCS` name and the MTU between nodes, set on the nodes with the latency shaping.
     tcp_cc: str = "bbr"
     mtu: int = INTERNET_MTU
     # `latency.NETEMS` name: `full` adds jitter and loss to the delay.
@@ -1180,6 +1191,9 @@ class RunConfig:
     # The store hosts of each node of `--a2 distributed`.
     store_type: str = A2_STORE_TYPE
     store_hosts: int = A2_STORE_HOSTS
+    # ENA Express on the node and store hosts: TCP between them over AWS's SRD, up to 25 Gbit/s
+    # per flow rather than 5.
+    ena_express: bool = False
 
 
 # Callers need the return code and stderr, unlike scripts/release's Runner, to report a
@@ -1952,6 +1966,7 @@ def format_node_summary(cfg: RunConfig) -> list[str]:
             f"leader-trace {'on' if cfg.leader_trace else 'off'}"
         ),
         f"node-env: {' '.join(cfg.node_env) or 'none'}",
+        *(["ena express: node and store hosts"] if cfg.ena_express else []),
         *([format_slow_nodes_summary(cfg)] if cfg.slow_nodes else []),
         *([format_chaos_summary(cfg.chaos, cfg.latency)] if cfg.chaos else []),
         *(
@@ -2440,6 +2455,12 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
         check_prover_ctl(memory_mib[cfg.ctl_type])
     if cfg.tcp_cc == "bbr3" and arch != "amd64":
         raise Refused("--tcp-cc bbr3 needs the XanMod kernel, which is x86_64 only")
+    if cfg.ena_express:
+        refuse_without_ena_express(
+            run,
+            cfg.region,
+            {h["instance_type"] for h in hosts if h["role"] in ENA_EXPRESS_ROLES},
+        )
     refuse_an_s3_endpoint(run, cfg.region)
     prices = fetch_prices(run, cfg.region, types)
     az = capable_az(run, cfg.region, types)
@@ -2458,6 +2479,25 @@ def preflight(system: System, cfg: RunConfig, hosts: list[HostSpec]) -> Prefligh
     if rds_minor is not None:
         pre["rds_engine_version"] = rds_minor
     return pre
+
+
+def refuse_without_ena_express(run: Runner, region: str, types: set[str]) -> None:
+    """Refuses `--ena-express` unless every instance type supports ENA Express for TCP."""
+    described = aws_json(
+        run,
+        "ec2",
+        "describe-instance-types",
+        "--instance-types",
+        *sorted(types),
+        region=region,
+    )["InstanceTypes"]
+    unsupported = sorted(
+        t["InstanceType"]
+        for t in described
+        if not t.get("NetworkInfo", {}).get("EnaSrdSupported", False)
+    )
+    if unsupported:
+        raise Refused(f"--ena-express: not supported by {', '.join(unsupported)}")
 
 
 def refuse_an_s3_endpoint(run: Runner, region: str) -> None:
@@ -3200,6 +3240,7 @@ def render_a2_role_env(
             "ESPRESSO_CONSENSUS_BIND_ADDRESS": f"{host['private_ip']}:{CLIQUENET_PORT}",
             # On the private address: the store and API hosts of the node read it.
             "ESPRESSO_CONSENSUS_API_ADDRESS": _a2_consensus_api(hosts, node),
+            "ESPRESSO_CONSENSUS_PAYLOAD_ADDRESS": _a2_payloads(hosts, node),
             "ESPRESSO_CONSENSUS_PUBLIC_API_URL": api,
             "ESPRESSO_CONSENSUS_METRICS_ADDRESS": f"0.0.0.0:{A2_METRICS_PORT}",
         }
@@ -3212,6 +3253,7 @@ def render_a2_role_env(
                 f"{pg['database']}"
             ),
             "ESPRESSO_STORE_SERVICE_CONSENSUS_API": _a2_consensus_api(hosts, node),
+            "ESPRESSO_STORE_SERVICE_CONSENSUS_PAYLOADS": _a2_payloads(hosts, node),
             # Shared by the node's store services, as they share its database.
             "ESPRESSO_STORE_SERVICE_PAYLOAD_STORE": f"s3://{bucket['name']}/{node}",
             "ESPRESSO_STORE_SERVICE_PAYLOAD_DIR": f"{A2_DATA_DIR}/staging",
@@ -3258,6 +3300,11 @@ def _a2_keys(
 def _a2_consensus_api(hosts: dict[str, HostInfo], node: str) -> str:
     """Where the consensus node of `--a2 distributed` node `node` serves its API."""
     return f"{hosts[node]['private_ip']}:{A2_CONSENSUS_API_PORT}"
+
+
+def _a2_payloads(hosts: dict[str, HostInfo], node: str) -> str:
+    """Where the consensus node of `--a2 distributed` node `node` serves its payload stream."""
+    return f"{hosts[node]['private_ip']}:{A2_PAYLOAD_PORT}"
 
 
 def bucket_url(bucket: PayloadBucket) -> str:
@@ -3545,6 +3592,12 @@ def add_run_flags(parser: argparse.ArgumentParser, tag_required: bool = True) ->
         default=defaults.store_hosts,
         help="store hosts per node of --a2 distributed",
     )
+    parser.add_argument(
+        "--ena-express",
+        action="store_true",
+        help="ENA Express on the node and store hosts: up to 25 Gbit/s per TCP flow within "
+        "the AZ; also carries the traffic between nodes",
+    )
     parser.add_argument("--query-nodes", type=int, default=defaults.query_nodes)
     parser.add_argument("--node-type", default=defaults.node_type)
     parser.add_argument("--ctl-type", default=defaults.ctl_type)
@@ -3740,7 +3793,7 @@ def add_latency_flags(parser: argparse.ArgumentParser) -> None:
         "--mtu",
         type=positive_int,
         default=RunConfig.mtu,
-        help="with --latency: interface MTU of the nodes; 1500 for internet-sized packets",
+        help="with --latency: MTU between nodes; 1500 for internet-sized packets",
     )
     parser.add_argument(
         "--netem",
@@ -3766,7 +3819,13 @@ def add_consensus_storage_flag(parser: argparse.ArgumentParser) -> None:
 
 
 def check_latency_flags(
-    profile: str, intra: bool, tcp_cc: str, mtu: int, netem: str, jitter_ratio: float
+    profile: str,
+    intra: bool,
+    tcp_cc: str,
+    mtu: int,
+    netem: str,
+    jitter_ratio: float,
+    ena_express: bool,
 ) -> None:
     if profile == "off" and not intra:
         raise Refused("--no-intra-latency needs --latency decaf-2025 or mainnet")
@@ -3774,6 +3833,18 @@ def check_latency_flags(
         raise Refused("--tcp-cc needs --latency decaf-2025 or mainnet")
     if profile == "off" and mtu != RunConfig.mtu:
         raise Refused("--mtu needs --latency decaf-2025 or mainnet")
+    if profile == "off" and ena_express:
+        # Without shaping, hosts keep the VPC MTU of 9001, and ENA Express carries packets of
+        # at most 8900 bytes.
+        raise Refused(
+            "--ena-express needs --latency decaf-2025 or mainnet, for its MTU"
+        )
+    if mtu > latency.VPC_MTU:
+        raise Refused(f"a VPC carries packets of at most {latency.VPC_MTU} bytes: --mtu {mtu}")
+    if ena_express and mtu > ENA_EXPRESS_MAX_MTU:
+        raise Refused(
+            f"--ena-express carries packets of at most {ENA_EXPRESS_MAX_MTU} bytes: --mtu {mtu}"
+        )
     if profile == "off" and netem != RunConfig.netem:
         raise Refused("--netem needs --latency decaf-2025 or mainnet")
     if netem != "full" and jitter_ratio != RunConfig.jitter_ratio:
@@ -3983,7 +4054,13 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
     profile = chaos_default(args, "--latency", CHAOS_LATENCY)
     netem = args.netem if profile == "off" else chaos_default(args, "--netem", "full")
     check_latency_flags(
-        profile, args.intra_latency, args.tcp_cc, args.mtu, netem, args.jitter_ratio
+        profile,
+        args.intra_latency,
+        args.tcp_cc,
+        args.mtu,
+        netem,
+        args.jitter_ratio,
+        args.ena_express,
     )
     chaos = chaos_from_args(args)
     nodes = chaos_default(args, "--nodes", CHAOS_NODES)
@@ -4018,6 +4095,7 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         max_block_size=args.max_block_size,
         protocol_version=args.protocol_version,
         leader_trace=args.leader_trace,
+        ena_express=args.ena_express,
         latency=profile,
         intra_latency=args.intra_latency,
         tcp_cc=args.tcp_cc,
@@ -4782,6 +4860,14 @@ def up_fleet(fleet: FleetState) -> None:
     enter_phase(fleet, fleet.manifest_path, "applying", "tofu apply")
     fleet.tf.apply()
     remote = connect(fleet)
+    if fleet.cfg.ena_express:
+        enter_phase(
+            fleet,
+            fleet.manifest_path,
+            "enabling-ena-express",
+            f"ENA Express on {len(remote.hosts)} hosts",
+        )
+        enable_ena_express(fleet)
     enter_phase(
         fleet,
         fleet.manifest_path,
@@ -4801,6 +4887,51 @@ def up_fleet(fleet: FleetState) -> None:
         )
         prepare_rds(fleet)
     update_manifest(fleet.manifest_path, "idle")
+
+
+def enable_ena_express(fleet: FleetState) -> None:
+    """Turns ENA Express on for the primary network interface of every host of
+    `ENA_EXPRESS_ROLES`, and refuses unless each reports it on. TCP between two hosts uses it
+    once both have it."""
+    run, region = fleet.system.run, fleet.cfg.region
+    ids = sorted(
+        info["instance_id"]
+        for info in fleet.manifest["hosts_info"].values()
+        if info["role"] in ENA_EXPRESS_ROLES
+    )
+
+    def interfaces() -> list[dict[str, Any]]:
+        return aws_json(
+            run,
+            "ec2",
+            "describe-instances",
+            "--instance-ids",
+            *ids,
+            "--query",
+            "Reservations[].Instances[].NetworkInterfaces[?Attachment.DeviceIndex==`0`][]",
+            region=region,
+        )
+
+    for interface in interfaces():
+        aws_json(
+            run,
+            "ec2",
+            "modify-network-interface-attribute",
+            "--network-interface-id",
+            interface["NetworkInterfaceId"],
+            "--ena-srd-specification",
+            json.dumps({"EnaSrdEnabled": True}),
+            region=region,
+        )
+    off = [
+        interface["NetworkInterfaceId"]
+        for interface in interfaces()
+        if not interface["Attachment"]
+        .get("EnaSrdSpecification", {})
+        .get("EnaSrdEnabled")
+    ]
+    if off:
+        raise Refused(f"ENA Express did not turn on for {', '.join(off)}")
 
 
 def run_on_fleet(run: Run, cloudwatch: bool) -> None:
@@ -5512,6 +5643,10 @@ def fleet_run_config(args: argparse.Namespace, saved: FleetManifest) -> RunConfi
     """The fleet's own config with the flags that belong to one run: image tag and allocator, load, database mode, node env."""
     base = config_from_manifest(saved["config"])
     cli = fleet_config_from_args(args)
+    if cli.ena_express and not base.ena_express:
+        raise Refused(
+            f"--ena-express: fleet {saved['name']} was set up without it, and it is set at `up`"
+        )
     load = dataclasses.replace(
         cli.load,
         submit_nodes=submit_nodes(args, base.nodes),
@@ -5925,6 +6060,7 @@ def reset_script(role: str, pg_store: str = "") -> str:
         "docker rm -f $ids; fi\n"
         "find /data/journal -mindepth 1 -delete\n"
         f"{latency.TC_IFACE}\n{latency.TC_CLEAR}\n{latency.RESTORE_BASELINE}\n"
+        f"{latency.ROUTES_CLEAR}\n"
         f"find {BENCH_DIR} -mindepth 1 -maxdepth 1 {keep} -exec rm -rf {{}} +\n"
     )
     if has_postgres(role):
@@ -6171,6 +6307,7 @@ def latency_shaping(cfg: RunConfig, node_count: int) -> latency.Shaping:
             cfg.mtu,
             cfg.netem,
             cfg.jitter_ratio,
+            ENA_EXPRESS_MAX_MTU if cfg.ena_express else latency.VPC_MTU,
         )
     except (KeyError, ValueError, OSError) as exc:
         raise Refused(f"latency {cfg.latency}: {type(exc).__name__}: {exc}") from exc
@@ -6182,13 +6319,14 @@ def latency_meta(cfg: RunConfig, hosts: list[HostSpec]) -> nb.LatencyMeta:
     )
     meta = cast(nb.LatencyMeta, shaping.meta())
     log.info(
-        "latency %s: %s; intra %g ms %s; tcp %s; mtu %d; netem %s",
+        "latency %s: %s; intra %g ms %s; tcp %s; mtu %d between nodes, %d to other hosts; netem %s",
         meta["profile"],
         ", ".join(f"{label} {count}" for label, count in meta["nodes"].items()),
         shaping.profile.intra_ms[shaping.assignment[0]],
         "on" if cfg.intra_latency else "off",
         shaping.tcp_cc,
         shaping.mtu,
+        shaping.link_mtu,
         cfg.netem,
     )
     return meta
@@ -6222,6 +6360,7 @@ def run_config_hash(
             cfg.query_engine.encode(),
             *([json.dumps(sorted(cfg.node_env)).encode()] if cfg.node_env else []),
             *([b"leader-trace"] if cfg.leader_trace else []),
+            *([b"ena-express"] if cfg.ena_express else []),
             *([b"staking"] if staking(cfg) else []),
             *([b"prover"] if cfg.prover else []),
             f"prune={cfg.prune}".encode(),
@@ -6797,7 +6936,13 @@ def shape_nodes(remote: Remote, shaping: latency.Shaping) -> None:
     peer_ips = {i: remote.hosts[name]["private_ip"] for i, name in enumerate(names)}
     scripts = {
         name: latency.tc_script(
-            i, peer_ips, shaping.delays, shaping.tcp_cc, shaping.mtu, shaping.noise
+            i,
+            peer_ips,
+            shaping.delays,
+            shaping.tcp_cc,
+            shaping.mtu,
+            shaping.noise,
+            shaping.link_mtu,
         )
         for i, name in enumerate(names)
     }
@@ -6844,26 +6989,39 @@ def verify_shaping(
         probes.append(
             {**dataclasses.asdict(probe), "measured_ms": measured, "ok": error is None}
         )
-    failures += mtu_mismatches(remote, names, shaping.mtu)
+    failures += mtu_mismatches(
+        remote, names, shaping.mtu, shaping.link_mtu, shaping.tcp_cc
+    )
     meta = {**shaping.meta(), "probes": probes}
     update_manifest(manifest_path, "shaping", latency=meta)
     if failures:
         raise ShapingMismatch("; ".join(failures))
 
 
-def mtu_mismatches(remote: Remote, names: list[str], mtu: int) -> list[str]:
-    """The default-route interface MTU of every node, against the one shaping set."""
-    found = {
-        name: remote.ssh(
-            name, f'{latency.TC_IFACE}; cat "/sys/class/net/$IFACE/mtu"', check=False
-        ).stdout.strip()
-        for name in names
-    }
-    return [
-        f"{name}: mtu {got or '?'}, expected {mtu}"
-        for name, got in found.items()
-        if got != str(mtu)
-    ]
+def mtu_mismatches(
+    remote: Remote, names: list[str], mtu: int, link_mtu: int, tcp_cc: str
+) -> list[str]:
+    """Every node whose default-route interface lacks `link_mtu`, or whose routes to the other
+    nodes do not all have `mtu` and the congestion control of `tcp_cc`."""
+    peers = len(names) - 1
+    cc = latency.route_congestion_control(tcp_cc)
+    command = (
+        f'{latency.TC_IFACE}; cat "/sys/class/net/$IFACE/mtu"; '
+        f"n=$(ip -o route show proto {latency.ROUTE_PROTO} | grep -E ' mtu {mtu}( |$)' "
+        f"| grep -cE ' congctl {cc}( |$)' || true); "
+        f'if [ "$n" = {peers} ]; then echo ok; else echo "$n"; fi'
+    )
+    failures = []
+    for name in names:
+        lines = remote.ssh(name, command, check=False).stdout.split()
+        got, routes = (lines + ["?", "?"])[:2]
+        if got != str(link_mtu):
+            failures.append(f"{name}: mtu {got}, expected {link_mtu}")
+        if routes != "ok":
+            failures.append(
+                f"{name}: {routes} routes at mtu {mtu} with {cc}, expected {peers}"
+            )
+    return failures
 
 
 def create_containers(remote: Remote) -> None:
@@ -7751,7 +7909,10 @@ COLLECT_SCRIPT = (
     "grep MemTotal /proc/meminfo > meminfo.txt\n"
     "cp /var/log/cloud-init-output.log .\n"
     "ethtool -S $(ip -o -4 route show to default | awk '{print $5}' | head -1)"
-    " | grep allowance_exceeded > ena-allowance.txt\n"
+    " > ethtool.txt\n"
+    "grep allowance_exceeded ethtool.txt > ena-allowance.txt\n"
+    "grep ena_srd ethtool.txt > ena-srd.txt\n"
+    "rm ethtool.txt\n"
 )
 PG_STATS_SQL = (
     "select json_build_object('database_bytes', pg_database_size('espresso'), 'tables', "
@@ -10834,9 +10995,10 @@ def proc_counters(text: str, wanted: dict[str, tuple[str, ...]]) -> dict[str, in
 
 
 def socket_sample(system: System, qdisc: bool) -> dict[str, Any]:
-    """A failing `ss` or `tc` is recorded in the sample: the host samples go on."""
-    port = f"( sport = :{CLIQUENET_PORT} or dport = :{CLIQUENET_PORT} )"
-    ss = system.run(["ss", "-tinmOH", port])
+    """The sockets of `SAMPLED_PORTS`. A failing `ss` or `tc` is recorded in the sample: the
+    host samples go on."""
+    ports = " or ".join(f"sport = :{p} or dport = :{p}" for p in SAMPLED_PORTS)
+    ss = system.run(["ss", "-tinmOH", f"( {ports} )"])
     counters = proc_counters(Path("/proc/net/snmp").read_text(), TCP_COUNTERS)
     counters |= proc_counters(Path("/proc/net/netstat").read_text(), TCP_COUNTERS)
     sample: dict[str, Any] = {"ts": system.clock.time(), "tcp": counters}

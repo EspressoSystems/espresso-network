@@ -220,15 +220,18 @@ just bench aws run --tag release-x --latency decaf-2026 --netem full     # per-p
 ```
 
 - Shaped: node-to-node traffic, including catchup on 8080.
-- `--tcp-cc` (default `bbr`, or `cubic`): congestion control of the nodes.
+- `--tcp-cc` (default `bbr`, or `cubic`): congestion control between nodes, set on the route to each other node. A
+  node's traffic to its own hosts, such as the a2 store hosts, keeps cubic, the Linux default.
   - bbr stays in its startup mode while traffic is bursty and leaves it for good at the first overload; cross-region
     sockets then send 3-5x slower for the rest of the run.
   - cubic keeps small windows on the 158 ms links and backs off on rare losses: a 70 MB block run failed 150 MB/s.
   - `bbr_hold` (experiment): BBR held in its startup mode, built and loaded on each node by `aws/bbr-hold.sh` (kernel
     headers, mainline `tcp_bbr.c` of the kernel's version, ~1 min). Not a stock congestion control.
   - `bbr3`: BBR v3 of the XanMod kernel, installed on the node hosts with a reboot (~5 min, x86_64 only).
-- `--mtu` (default 1500): interface MTU of the nodes. Traffic between AWS regions or over the internet carries at most
-  1500 bytes; only one VPC gets jumbo frames (9001). Checked on every node after shaping.
+- `--mtu` (default 1500): MTU of the routes between nodes. Traffic between AWS regions or over the internet carries at
+  most 1500 bytes; only one VPC gets jumbo frames (9001). Each node is a deployment of its own, so its interface keeps
+  jumbo frames for its other hosts, such as the a2 store hosts: 9001, or 8900 with `--ena-express`, the largest packet
+  SRD carries. Both are checked on every node after shaping.
   [AWS: network MTU](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html).
 - `--netem` (default `delay`; `full` with `--chaos`): `full` adds per-pair jitter and loss to the delay. Model:
   [Latency model](#latency-model).
@@ -693,8 +696,8 @@ Where:
 | `--slow-nodes`, `--slow-cores`        | off                            | per run      | the last N validator-only nodes run espresso-node on C cores                                  |
 | `--latency`                           | `off`                          | per run      | `off`, `decaf-2025`, `decaf-2026`, `mainnet`; `decaf-2025` with `--chaos`                     |
 | `--no-intra-latency`                  | off                            | per run      | with `--latency`: no same-location delay                                                      |
-| `--tcp-cc`                            | bbr                            | per run      | with `--latency`: TCP congestion control, `bbr`, `cubic`, `bbr_hold` or `bbr3`                |
-| `--mtu`                               | 1500                           | per run      | with `--latency`: interface MTU of the nodes                                                  |
+| `--tcp-cc`                            | bbr                            | per run      | with `--latency`: congestion control between nodes, `bbr`, `cubic`, `bbr_hold` or `bbr3`      |
+| `--mtu`                               | 1500                           | per run      | with `--latency`: MTU of the routes between nodes                                             |
 | `--netem`                             | `delay`; `full` with `--chaos` | per run      | with `--latency`: `full` adds per-pair jitter and loss to the delay                           |
 | `--jitter-ratio`                      | 0.0065                         | per run      | with `--netem full`: floor of the jitter half-width as a ratio of the one-way delay           |
 | `--prover`                            | off                            | per run      | light-client prover on `ctl`; see [Light client prover](#light-client-prover)                 |
@@ -853,7 +856,8 @@ Each step is judged over its second half. A step stopped early is judged over it
 - Per node: CPU, RSS, tokio busy, top ops from `/v1/status/metrics` (`consensus_`, `journal_`, `sql`, `storage`,
   `pruner_`, ...).
 - Per host (AWS): CPU, steal, memory, disk and net rates, per-container CPU and memory (cgroups).
-- Per node host (AWS), `sockets.jsonl`: every 1 s the established cliquenet sockets from `ss -tinmO` (Send-Q, Recv-Q,
+- Per host but ctl (AWS), `sockets.jsonl`: every 1 s the established sockets of cliquenet, of the a2 consensus API
+  (stores' decide log, API services) and of the a2 payload stream from `ss -tinmO` (Send-Q, Recv-Q,
   cwnd, bbr, pacing and delivery rate, notsent, retrans, skmem verbatim) and TCP counters (retransmits, timeouts, memory
   pressure, drops); `tc -s qdisc` (netem queues) every 5 s. Not analyzed yet; read with a script.
 - Query node: `pg_stat_database`, checkpointer, wal and activity every 5 s; `pg_stat_statements` and settings at
@@ -988,13 +992,17 @@ real-world RTT. Without it, nodes see about 0.1 ms (one AZ).
   European mainnet nodes.
 - Placement: nodes fill locations in profile order by largest remainder. 5 nodes on `decaf-2025`: eu-central-1 2,
   ap-southeast-1 2, us-east-1 1.
-- Host settings applied with shaping: `--tcp-cc` (cubic with `fq_codel`, or bbr with `fq`), `tcp_rmem` and `tcp_wmem`
-  max 256 MB, `tcp_notsent_lowat=131072`, `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`, `--mtu` on the default
-  interface. A 128 MB window covers a 100 MB proposal or 5 Gbps x 330 ms. Ubuntu's 4 MB cap holds one flow near 25 MB/s
-  at 158 ms.
+- Host settings applied with shaping: `--tcp-cc` and `--mtu` on a host route to each other node, kept by
+  systemd-networkd in a drop-in; cubic, and 9001 (8900 with `--ena-express`) on the default interface, for the node's
+  other traffic; `fq_codel` as the default qdisc with `--tcp-cc cubic`, `fq` otherwise, which applies only where shaping
+  installs no HTB root, so not on the default interface; `tcp_rmem` and `tcp_wmem` max
+  256 MB, `tcp_notsent_lowat=131072`, `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`. A 128 MB window covers a
+  100 MB proposal or 5 Gbps x 330 ms. Ubuntu's 4 MB cap holds one flow near 25 MB/s at 158 ms.
 - Recorded: `deployment.latency` in `manifest.json` and `result.json` (profile, intra, nodes per location, assignment,
-  matrix sha256, probes, `sysctls`, `mtu`), a `- latency:` bullet in `summary.md`, the matrix sha256 in `config_hash`.
-- `ena-allowance.txt` per host shows whether AWS dropped packets at the instance bandwidth cap.
+  matrix sha256, probes, `sysctls`, `mtu`, `link_mtu`, `tcp_cc`), a `- latency:` bullet in `summary.md`, the matrix
+  sha256 in `config_hash`.
+- `ena-allowance.txt` per host shows whether AWS dropped packets at the instance bandwidth cap, and `ena-srd.txt` the
+  ENA Express counters, which show whether `--ena-express` carried the traffic.
 
 ### Cleanup and tags
 
@@ -1030,7 +1038,7 @@ runs/01-run/             one measurement
   manifest.json          fleet.json copy plus fleet, start_spread_s, config_hash, latency (profile, probes)
   genesis.toml topology.json config.json
   hosts/<host>/          node.env|ctl.env, start.sh, agent.json, <container>.log.gz, collect-<k>/ (`collect`),
-                         cloud-init-output.log, chrony.txt, host.jsonl, sockets.jsonl (nodes), ena-allowance.txt,
+                         cloud-init-output.log, chrony.txt, host.jsonl, sockets.jsonl, ena-allowance.txt, ena-srd.txt,
                          node-rejoin.env, recreate.sh (--chaos), espresso-node.wiped.log.gz (wiped nodes)
                          trace/ (--leader-trace: leader_trace_node*.csv, cpu_node*.csv, net_node*.csv)
                          pg-stats.json pg-stats.jsonl pg-statements.json pg-settings.json du-payload.txt (node0)

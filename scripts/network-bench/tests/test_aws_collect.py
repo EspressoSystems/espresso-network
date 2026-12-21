@@ -150,6 +150,19 @@ def test_socket_sampler_records_ss_failures_and_samples_qdisc_every_few(tmp_path
     assert "RetransSegs" in samples[1]["tcp"]
 
 
+def test_socket_sampler_takes_cliquenet_and_a2_sockets():
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], env: dict | None = None) -> Any:
+        calls.append(argv)
+        return completed(stdout=SS_OUT)
+
+    awsb.socket_sample(FakeSystem(run=run, clock=FakeClock()), qdisc=False)
+    (ss,) = calls
+    for port in (awsb.CLIQUENET_PORT, awsb.A2_CONSENSUS_API_PORT, awsb.A2_PAYLOAD_PORT):
+        assert f"sport = :{port} or dport = :{port}" in ss[-1]
+
+
 NETDEV_FMT = (
     "Inter-|   Receive\n face |bytes packets\n"
     "    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"

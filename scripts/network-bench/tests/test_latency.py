@@ -222,8 +222,12 @@ def test_tc_script_four_peers():
     assert "match ip dst 10.0.0.12/32 flowid 1:4" in script
     assert 'sysctl -q -w net.ipv4.tcp_rmem="4096 131072 268435456"' in script
     assert script.index("sysctl") < script.index("tc qdisc add")
-    assert 'ip link set dev "$IFACE" mtu 1500' in script
-    assert "MTUBytes=1500" in script and "UseMTU=no" in script
+    assert f'ip link set dev "$IFACE" mtu {latency.VPC_MTU}' in script
+    assert f"MTUBytes={latency.VPC_MTU}" in script and "UseMTU=no" in script
+    assert script.count("\\nMTUBytes=1500\\nTCPCongestionControlAlgorithm=bbr\\n") == 4
+    assert "Destination=10.0.0.12/32" in script
+    assert "Destination=10.0.0.10/32" not in script
+    assert script.index("Destination=") < script.index("networkctl reload")
     assert script.index("networkctl reload") < script.index('ip link set dev "$IFACE"')
     assert "tcp_adv_win_scale" not in script
 
@@ -241,14 +245,15 @@ def test_tc_script_sets_the_congestion_control(tcp_cc, qdisc, setup):
     delays = latency.delays_ms(latency.assign(5, profile), profile, intra=True)
     peers = {i: f"10.0.0.{i + 10}" for i in range(5)}
     script = latency.tc_script(0, peers, delays, tcp_cc, 9001)
-    assert f'net.ipv4.tcp_congestion_control="{tcp_cc}"' in script
+    assert 'net.ipv4.tcp_congestion_control="cubic"' in script
+    assert script.count(f"TCPCongestionControlAlgorithm={tcp_cc}\\n") == 4
     assert f'net.core.default_qdisc="{qdisc}"' in script
     setups = [
         line for line in script.splitlines() if line.startswith(("modprobe", "bash "))
     ]
     assert setups == ([] if setup is None else [setup])
     if setup is not None:
-        assert script.index(setup) < script.index(f'tcp_congestion_control="{tcp_cc}"')
+        assert script.index(setup) < script.index("networkctl reload")
 
 
 def test_tc_script_skips_peers_without_delay():
@@ -257,7 +262,9 @@ def test_tc_script_skips_peers_without_delay():
     peers = {i: f"10.0.0.{i + 10}" for i in range(5)}
     script = latency.tc_script(0, peers, delays, "bbr", 1500)
     assert script.count(" netem ") == 3
-    assert "10.0.0.11/32" not in script
+    assert "match ip dst 10.0.0.11/32" not in script
+    # Its route still carries the MTU between nodes.
+    assert "Destination=10.0.0.11/32" in script
 
 
 # TEST:tc-script-ok
@@ -340,6 +347,8 @@ def test_shaping_meta_shape():
         "matrix_sha256": DECAF5_SHA256,
         "sysctls": dict(latency.tcp_sysctls("cubic")),
         "mtu": 1500,
+        "link_mtu": latency.VPC_MTU,
+        "tcp_cc": "cubic",
         "probes": [],
     }
 
@@ -349,11 +358,11 @@ def test_tc_script_bbr3_uses_bbr_of_the_xanmod_kernel():
     delays = latency.delays_ms(latency.assign(5, profile), profile, intra=True)
     peers = {i: f"10.0.0.{i + 10}" for i in range(5)}
     script = latency.tc_script(0, peers, delays, "bbr3", 9001)
-    assert 'net.ipv4.tcp_congestion_control="bbr"' in script
+    assert script.count("TCPCongestionControlAlgorithm=bbr\\n") == 4
     assert 'net.core.default_qdisc="fq"' in script
     assert "modprobe" not in script
     assert script.index("grep -q xanmod /proc/version") < script.index(
-        'tcp_congestion_control="bbr"'
+        "networkctl reload"
     )
 
 
