@@ -112,3 +112,31 @@ pub fn test_timeout_epoch_lock<T: NodeType>() -> hotshot_types::message::Upgrade
 
     hotshot_types::message::UpgradeLock::new(Upgrade::trivial(TIMEOUT_EPOCH_VERSION))
 }
+
+#[cfg(test)]
+mod tests {
+    use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION};
+
+    use super::version_named;
+
+    #[test]
+    fn each_version_the_suite_runs_at_is_named_by_its_number() {
+        assert_eq!(version_named("0.6"), Some(NEW_PROTOCOL_VERSION));
+        assert_eq!(version_named("0.7"), Some(TIMEOUT_EPOCH_VERSION));
+        assert_eq!(version_named("0.8"), Some(SLH_DSA_VERSION));
+    }
+
+    #[test]
+    fn a_version_the_suite_does_not_run_at_names_none() {
+        for name in ["0.5", "0.9", "1.0"] {
+            assert_eq!(version_named(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_exactly_a_version_number_names_none() {
+        for name in ["x", "", " 0.8", "0.8 ", "v0.8"] {
+            assert_eq!(version_named(name), None, "{name:?}");
+        }
+    }
+}

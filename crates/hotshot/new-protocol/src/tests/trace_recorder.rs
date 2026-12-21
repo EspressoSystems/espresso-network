@@ -4,6 +4,9 @@
 //! leaves a run out, or reads it by fewer rules, on the notes the recorder
 //! writes. These tests record a run to a file and read the trace back.
 
+use std::path::{Path, PathBuf};
+
+use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     signature_key::BLSPubKey,
@@ -23,7 +26,7 @@ use crate::{
     message::{ReVote, ReVoteMessage},
     storage::ActionKind,
     tests::common::signing::test_signer,
-    trace::BEFORE_CERTIFICATE_RULE,
+    trace::{BEFORE_CERTIFICATE_RULE, Outcome, Recorder},
 };
 
 const EPOCH_HEIGHT: u64 = 10;
@@ -517,4 +520,142 @@ async fn committee_of_the_nodes_epoch_is_written() {
     let members: Vec<&str> = committee.split(' ').collect();
     assert_eq!(members.len(), 10);
     assert!(members.contains(&format!("\"{node}\"").as_str()));
+}
+
+/// The key of node 0 of the test network.
+fn leader_key() -> BLSPubKey {
+    BLSPubKey::generated_from_seed_indexed([0u8; 32], 0).0
+}
+
+/// `recorder` with one line written: the leader of view 1 in epoch 1.
+fn with_a_line(mut recorder: Recorder) -> Recorder {
+    recorder.leader::<TestTypes>(ViewNumber::new(1), EpochNumber::new(1), Some(&leader_key()));
+    recorder
+}
+
+/// The line [`with_a_line`] writes.
+fn the_line() -> String {
+    format!(
+        "# leader {} {} \"{}\"",
+        ViewNumber::new(1),
+        EpochNumber::new(1),
+        leader_key()
+    )
+}
+
+/// The files in `dir`, sorted.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("the directory exists")
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The name and the text of the one file in `dir`.
+fn only_file_in(dir: &Path) -> (String, String) {
+    let files = files_in(dir);
+    assert_eq!(files.len(), 1, "one file in {}: {files:?}", dir.display());
+    let name = files[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("a file name in UTF-8")
+        .to_string();
+    let text = std::fs::read_to_string(&files[0]).expect("the trace is readable");
+    (name, text)
+}
+
+/// A recorder for a directory creates it with its missing parents, and
+/// writes one file there named by its label, `::` written as `-`, and a
+/// sequence number.
+#[test]
+fn recorder_in_a_directory_writes_one_file_named_by_its_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("missing").join("parents");
+    let recorder = Recorder::in_dir(&dir, "tests::trace_recorder::label").unwrap();
+    assert!(recorder.recording());
+    drop(with_a_line(recorder));
+
+    let (name, text) = only_file_in(&dir);
+    let seq = name
+        .strip_prefix("tests-trace_recorder-label.")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+        .unwrap_or_else(|| panic!("{name} is not named <label>.<n>.jsonl"));
+    assert!(
+        !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()),
+        "{name}: the sequence number is not decimal"
+    );
+    assert!(text.lines().any(|l| l == the_line()), "{text}");
+}
+
+/// A recorder for a directory that wrote no line writes no file.
+#[test]
+fn recorder_in_a_directory_that_wrote_nothing_writes_no_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("traces");
+    let recorder = Recorder::in_dir(&dir, "label").unwrap();
+    assert!(dir.is_dir(), "the directory is created");
+    drop(recorder);
+    assert_eq!(files_in(&dir), Vec::<PathBuf>::new());
+}
+
+/// A directory below a regular file cannot be created.
+#[test]
+fn recorder_in_a_directory_below_a_file_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    assert!(Recorder::in_dir(&file.join("traces"), "label").is_err());
+}
+
+/// A run finished as failed is written with the failure note as its last
+/// line, and nothing is written after it.
+#[test]
+fn finished_failed_run_ends_with_the_failure_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = with_a_line(Recorder::in_dir(tmp.path(), "label").unwrap());
+    recorder.finish(Outcome::Failed).unwrap();
+
+    let (_, text) = only_file_in(tmp.path());
+    assert!(text.lines().any(|l| l == the_line()), "{text}");
+    assert_eq!(text.lines().last(), Some("# test failed"), "{text}");
+}
+
+/// A run finished as passed has no failure note.
+#[test]
+fn finished_passed_run_has_no_failure_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorder = with_a_line(Recorder::in_dir(tmp.path(), "label").unwrap());
+    recorder.finish(Outcome::Passed).unwrap();
+
+    let (_, text) = only_file_in(tmp.path());
+    assert!(text.lines().any(|l| l == the_line()), "{text}");
+    assert!(!text.lines().any(|l| l == "# test failed"), "{text}");
+}
+
+/// A run finished as passed is written as the recorder would write it on
+/// drop.
+#[test]
+fn finished_passed_run_is_the_trace_drop_writes() {
+    let dropped = tempfile::tempdir().unwrap();
+    let finished = tempfile::tempdir().unwrap();
+    drop(with_a_line(
+        Recorder::in_dir(dropped.path(), "label").unwrap(),
+    ));
+    with_a_line(Recorder::in_dir(finished.path(), "label").unwrap())
+        .finish(Outcome::Passed)
+        .unwrap();
+
+    assert_eq!(
+        only_file_in(finished.path()).1,
+        only_file_in(dropped.path()).1
+    );
+}
+
+/// An inert recorder has nothing to write, and finishes either way.
+#[test]
+fn inert_recorder_finishes_without_writing() {
+    Recorder::writing_to(None).finish(Outcome::Passed).unwrap();
+    Recorder::writing_to(None).finish(Outcome::Failed).unwrap();
 }

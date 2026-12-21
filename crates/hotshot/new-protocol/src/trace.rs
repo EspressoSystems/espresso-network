@@ -1587,7 +1587,9 @@ fn tagged(tag: &str, body: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ANCHOR_LOCK, ANCHOR_UNKNOWN, fill_anchor_lock};
+    use std::collections::BTreeMap;
+
+    use super::{ANCHOR_LOCK, ANCHOR_UNKNOWN, fill_anchor_lock, name_nodes};
 
     /// A trace whose identity line names no anchor, and whose step has a lock
     /// standing for the anchor's certificate.
@@ -1624,5 +1626,60 @@ mod tests {
         let text = "# trace {\"node\":1}\n{\"lock\":\"L\"}\n";
         assert_eq!(fill_anchor_lock(text, None, Some("\"F\"")), text);
         assert_eq!(fill_anchor_lock(text, None, None), text);
+    }
+
+    /// The text of two SLH-DSA keys as a trace writes them, each mapped to the
+    /// name of its node, its BLS key, written the same way.
+    fn names() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "\"SLH_DSA_SHA2_128F_VER_KEY~abc\"".to_string(),
+                "\"BLS_VER_KEY~xyz\"".to_string(),
+            ),
+            (
+                "\"SLH_DSA_SHA2_128F_VER_KEY~def\"".to_string(),
+                "\"BLS_VER_KEY~uvw\"".to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn every_key_is_written_as_its_nodes_name() {
+        let text = concat!(
+            "# committee 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\" \"SLH_DSA_SHA2_128F_VER_KEY~def\"\n",
+            "{\"signer\":\"SLH_DSA_SHA2_128F_VER_KEY~def\",\"sender\":\"\
+             SLH_DSA_SHA2_128F_VER_KEY~def\"}\n",
+            "# leader 21 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\"\n",
+        );
+        assert_eq!(
+            name_nodes(text.to_string(), &names()),
+            concat!(
+                "# committee 3 \"BLS_VER_KEY~xyz\" \"BLS_VER_KEY~uvw\"\n",
+                "{\"signer\":\"BLS_VER_KEY~uvw\",\"sender\":\"BLS_VER_KEY~uvw\"}\n",
+                "# leader 21 3 \"BLS_VER_KEY~xyz\"\n",
+            )
+        );
+    }
+
+    #[test]
+    fn text_with_no_key_is_unchanged() {
+        let text = "# trace {\"node\":\"BLS_VER_KEY~xyz\"}\n{\"lock\":\"L\"}\n";
+        assert_eq!(name_nodes(text.to_string(), &names()), text);
+    }
+
+    #[test]
+    fn with_no_names_the_text_is_unchanged() {
+        let text = "# committee 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\"\n";
+        assert_eq!(name_nodes(text.to_string(), &BTreeMap::new()), text);
+    }
+
+    #[test]
+    fn a_key_without_its_quotes_is_not_replaced() {
+        let text = concat!(
+            "SLH_DSA_SHA2_128F_VER_KEY~abc\n",
+            "\"SLH_DSA_SHA2_128F_VER_KEY~abcd\"\n",
+            "\"xSLH_DSA_SHA2_128F_VER_KEY~def\"\n",
+        );
+        assert_eq!(name_nodes(text.to_string(), &names()), text);
     }
 }

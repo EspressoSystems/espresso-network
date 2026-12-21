@@ -21,6 +21,7 @@ mod peer_map_bls_entry;
 mod proposal;
 mod random;
 mod restarts;
+mod runner_traces;
 mod safety;
 mod scenario;
 mod sign_sites;
