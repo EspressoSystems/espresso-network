@@ -3,11 +3,15 @@
 
 mod common;
 
-use alloy::{network::EthereumWallet, primitives::Address, providers::ProviderBuilder};
-use anyhow::{Context as _, Result};
+use alloy::{
+    network::EthereumWallet,
+    primitives::Address,
+    providers::{ProviderBuilder, WalletProvider as _},
+};
+use anyhow::{Context as _, Result, ensure};
 use assert_cmd::Command;
 use common::{Signer, TestSystemExt};
-use espresso_contract_deployer::build_signer;
+use espresso_contract_deployer::{build_provider, build_signer};
 use espresso_keyset::KeySet;
 use hotshot_contract_adapter::{
     sol_types::StakeTableV4,
@@ -15,7 +19,9 @@ use hotshot_contract_adapter::{
 };
 use hotshot_types::slh_dsa::SlhDsaPrivKey;
 use predicates::{prelude::PredicateBooleanExt as _, str};
-use staking_cli::{DEMO_VALIDATOR_START_INDEX, DEV_MNEMONIC, deploy::TestSystem};
+use staking_cli::{
+    DEMO_VALIDATOR_START_INDEX, DEV_MNEMONIC, SlhDsaProof, Transaction, deploy::TestSystem,
+};
 
 /// The node key mnemonic. It differs from the Ethereum mnemonic `DEV_MNEMONIC`, so a key derived
 /// from the wrong mnemonic does not match.
@@ -101,6 +107,55 @@ async fn test_update_slh_dsa_keys_without_node_key_mnemonic_fails() -> Result<()
     Ok(())
 }
 
+/// When another account holds the key that validator 0's node derives, the command fails and names
+/// validator 0, instead of skipping it as if its key were set, and sends nothing.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_keys_fails_when_another_account_holds_the_key() -> Result<()> {
+    let system = demo_validators_upgraded_to_v4(2).await?;
+    set_slh_dsa_key(&system, 1, &derived_slh_dsa_key(0)?).await?;
+    let before = slh_dsa_key_updates(&system).await?;
+
+    update_slh_dsa_keys_cmd(&system, 2)
+        .assert()
+        .failure()
+        .stderr(
+            str::contains(demo_validator_address(0).to_string())
+                .and(str::contains("panicked").not()),
+        );
+
+    assert_eq!(
+        slh_dsa_key_updates(&system).await?,
+        before,
+        "nothing is sent"
+    );
+    Ok(())
+}
+
+/// When validator 0 replaced its derived key with another key, a second run fails and names
+/// validator 0: the contract never takes a used key again, so the derived key cannot come back.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_keys_fails_after_the_key_was_replaced() -> Result<()> {
+    let system = demo_validators_upgraded_to_v4(1).await?;
+    update_slh_dsa_keys_cmd(&system, 1).assert().success();
+    set_slh_dsa_key(&system, 0, &SlhDsaPrivKey::generate()?).await?;
+    let before = slh_dsa_key_updates(&system).await?;
+
+    update_slh_dsa_keys_cmd(&system, 1)
+        .assert()
+        .failure()
+        .stderr(
+            str::contains(demo_validator_address(0).to_string())
+                .and(str::contains("panicked").not()),
+        );
+
+    assert_eq!(
+        slh_dsa_key_updates(&system).await?,
+        before,
+        "nothing is sent"
+    );
+    Ok(())
+}
+
 /// `num_validators` demo validators registered by `demo stake` on V3, as on water before the
 /// upgrade.
 async fn demo_validators_staked(num_validators: u16) -> Result<TestSystem> {
@@ -170,6 +225,29 @@ fn assert_derived_key_set(events: &[StakeTableV4::SlhDsaKeyUpdated], index: u16)
         "validator {index} has the wrong SLH-DSA key"
     );
     assert_eq!(event.authenticate()?, key_bytes(&key));
+    Ok(())
+}
+
+/// Sets `key` as the SLH-DSA key of demo validator `index`, sent from its own account.
+async fn set_slh_dsa_key(system: &TestSystem, index: u16, key: &SlhDsaPrivKey) -> Result<()> {
+    let provider = build_provider(
+        DEV_MNEMONIC,
+        DEMO_VALIDATOR_START_INDEX + u32::from(index),
+        system.rpc_url.clone(),
+        None,
+    );
+    let receipt = Transaction::UpdateSlhDsaKey {
+        stake_table: system.stake_table,
+        slh_dsa: SlhDsaProof::create(provider.default_signer_address(), key)?,
+    }
+    .send(&provider)
+    .await?
+    .get_receipt()
+    .await?;
+    ensure!(
+        receipt.status(),
+        "updateSlhDsaKey of validator {index} reverted"
+    );
     Ok(())
 }
 
