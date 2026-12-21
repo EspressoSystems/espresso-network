@@ -844,3 +844,28 @@ async fn test_v7_new_protocol_message_compat() {
         &unchecked,
     );
 }
+
+/// The messages of version 0.8 while its epochs still sign with BLS.
+///
+/// The signing version changes the header and nothing else in a message, so
+/// against v7 the vectors differ in the version, the block header, and each
+/// leaf commitment and signature over it. An SLH-DSA epoch sends the same
+/// messages with the keys, signatures and certificates that
+/// `espresso-types::reference_tests::consensus_signatures` pins.
+#[cfg(any(test, feature = "testing"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_v8_new_protocol_message_compat() {
+    let messages =
+        reference_new_protocol_messages(<StaticVersion<0, 8> as StaticVersionType>::VERSION).await;
+    let unchecked: Vec<NewProtocolMessage<SeqTypes, Unchecked>> = messages
+        .iter()
+        .cloned()
+        .map(NewProtocolMessage::into_unchecked)
+        .collect();
+
+    check_reference_messages::<StaticVersion<0, 8>, _, _>(
+        "new_protocol_messages",
+        &messages,
+        &unchecked,
+    );
+}
