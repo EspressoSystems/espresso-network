@@ -10,7 +10,6 @@ use hotshot_types::{
     data::EpochNumber,
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     traits::{
-        election::Membership,
         node_implementation::NodeType,
         signature_key::{SchemeId, SignatureKey},
     },

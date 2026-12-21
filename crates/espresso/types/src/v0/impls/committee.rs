@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    ops::Bound,
     sync::Arc,
     time::Duration,
 };
@@ -86,10 +85,10 @@ pub struct EpochCommittees {
 struct Inner {
     /// The stake tables of views before the first epoch.
     ///
-    /// Built once at constructor time. `add_da_committee` does not change it.
+    /// Built once at constructor time.
     genesis: GenesisStakeTables<SeqTypes>,
 
-    /// The DA committee of the epochs that no entry of `da_committees` covers.
+    /// The DA committee of every epoch.
     genesis_da_committee: Arc<DaCommittee>,
 
     /// Per-epoch snapshots.
@@ -100,11 +99,6 @@ struct Inner {
     /// Holds the full validator candidate sets temporarily, until we store them.
     #[cfg_attr(not(feature = "node"), allow(dead_code))]
     all_validators: BTreeMap<EpochNumber, RegisteredValidatorMap>,
-
-    /// DA committees, indexed by the first epoch in which they apply.
-    ///
-    /// Kept separate from `snapshots` because the lookup is a range query.
-    da_committees: BTreeMap<EpochNumber, Arc<DaCommittee>>,
 
     /// Epochs below this have been evicted by `prune_epochs`.
     ///
@@ -560,7 +554,6 @@ impl EpochCommittees {
             inner: Arc::new(RwLock::new(Inner {
                 genesis,
                 genesis_da_committee: da_committee,
-                da_committees: BTreeMap::new(),
                 snapshots,
                 all_validators: BTreeMap::new(),
                 prune_cutoff: EpochNumber::genesis(),
@@ -1530,62 +1523,6 @@ impl Membership<SeqTypes> for EpochCommittees {
     fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
         self.inner.read().first_slh_dsa_epoch
     }
-
-    fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<SeqTypes>>) {
-        let indexed_committee: HashMap<PubKey, _> = committee
-            .iter()
-            .map(|peer_config| {
-                (
-                    PubKey::public_key(&peer_config.stake_table_entry),
-                    peer_config.clone(),
-                )
-            })
-            .collect();
-
-        let da_committee = Arc::new(DaCommittee {
-            committee,
-            indexed_committee,
-        });
-
-        let mut inner = self.inner.write();
-        inner
-            .da_committees
-            .insert(first_epoch, da_committee.clone());
-
-        // The DA committee inserted at `first_epoch` applies to every epoch
-        // up to (but not including) the next `da_committees` key. Snapshots
-        // for those epochs were built with whatever DA was current at the
-        // time and must be rebuilt so reads of `da_stake_table()` etc.
-        // reflect the new committee.
-        let upper = inner
-            .da_committees
-            .range((Bound::Excluded(first_epoch), Bound::Unbounded))
-            .next()
-            .map(|(k, _)| *k);
-
-        let range = if let Some(u) = upper {
-            (Bound::Included(first_epoch), Bound::Excluded(u))
-        } else {
-            (Bound::Included(first_epoch), Bound::Unbounded)
-        };
-
-        let affected: Vec<EpochNumber> = inner.snapshots.range(range).map(|(k, _)| *k).collect();
-        let first_epoch_field = inner.first_epoch;
-
-        for epoch in affected {
-            let Some(existing) = inner.snapshots.get(&epoch) else {
-                continue;
-            };
-            let new_snapshot = EpochSnapshot::new(
-                epoch,
-                first_epoch_field,
-                existing.inner.committee.clone(),
-                existing.inner.randomized.clone(),
-                da_committee.clone(),
-            );
-            inner.snapshots.insert(epoch, new_snapshot);
-        }
-    }
 }
 
 /// What `EpochCommittees::store_derived_stake_table` did.
@@ -1666,17 +1603,6 @@ impl Inner {
         (decided != held).then_some(held)
     }
 
-    /// The DA committee that applies to `epoch`, or the genesis DA committee
-    /// when no explicit DA committee covers it.
-    fn resolve_da_committee(&self, epoch: EpochNumber) -> Arc<DaCommittee> {
-        // The greatest key ≤ `epoch` is the DA committee that applies.
-        self.da_committees
-            .range((Bound::Included(0.into()), Bound::Included(epoch)))
-            .last()
-            .map(|(_, committee)| committee.clone())
-            .unwrap_or_else(|| self.genesis_da_committee.clone())
-    }
-
     /// Borrow the per-epoch `EpochCommittee` if loaded.
     fn epoch_committee(&self, e: EpochNumber) -> Option<&Arc<EpochCommittee>> {
         self.snapshots.get(&e).map(|s| &s.inner.committee)
@@ -1711,7 +1637,7 @@ impl Inner {
             .snapshots
             .get(&epoch)
             .and_then(|s| s.inner.randomized.clone());
-        let da_committee = self.resolve_da_committee(epoch);
+        let da_committee = self.genesis_da_committee.clone();
         let first_epoch = self.first_epoch;
         self.snapshots.insert(
             epoch,
@@ -1763,11 +1689,6 @@ impl Inner {
     /// An insert below `prune_cutoff`, a walk below a seeded window, evicts
     /// below its own cutoff and leaves everything above it. A contiguous walk keeps its
     /// last `RECENT_STAKE_TABLES_LIMIT + 1` tables.
-    ///
-    /// `da_committees` is exempt: it holds one entry per configured DA
-    /// committee (seeded from config at startup and on upgrade certificates),
-    /// so it is bounded, and `resolve_da_committee`'s greatest-key-below
-    /// lookup needs the full history for re-inserted old epochs.
     #[cfg_attr(not(feature = "node"), allow(dead_code))]
     fn prune_epochs(&mut self, added: EpochNumber) {
         let cutoff = EpochNumber::new(added.saturating_sub(RECENT_STAKE_TABLES_LIMIT));
@@ -2437,17 +2358,6 @@ mod tests {
             let c = committees.clone();
             let stop = Arc::clone(&stop);
             async move {
-                let extra: Vec<PeerConfig<SeqTypes>> = (0..3)
-                    .map(|i| {
-                        ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
-                            [99u8; 32],
-                            i,
-                            U256::from(50),
-                            true,
-                        )
-                        .public_config()
-                    })
-                    .collect();
                 let mut i: u64 = 0;
                 while !stop.load(Ordering::Relaxed) {
                     // Pre-populated epochs 2..5 — these acquire the
@@ -2456,9 +2366,6 @@ mod tests {
                     // Non-existent epoch — exercises the read-then-no-op
                     // branch of `add_drb_result` (read lock only).
                     c.add_drb_result(EpochNumber::new(10_000 + i), [0xAB; 32]);
-                    if i.is_multiple_of(50) {
-                        c.add_da_committee(i.into(), extra.clone());
-                    }
                     if i.is_multiple_of(16) {
                         tokio::task::yield_now().await;
                     }
@@ -2816,152 +2723,6 @@ mod tests {
         );
     }
 
-    // `add_da_committee` updates the per-epoch `da_committees` map and
-    // must retroactively rebuild every loaded snapshot whose epoch
-    // resolves to the new committee. Without the rebuild, snapshots
-    // baked the old DA at construction time and reads would silently
-    // observe stale data until `add_epoch_root` rebuilt them.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn add_da_committee_rebuilds_affected_snapshots() {
-        fn da_keys(c: &EpochCommittees, e: EpochNumber) -> Vec<PubKey> {
-            c.snapshot(e)
-                .expect("snapshot")
-                .da_stake_table()
-                .map(|p| PubKey::public_key(&p.stake_table_entry))
-                .collect()
-        }
-
-        // `EpochNumber::genesis()` is 1, so `new` keeps snapshots for
-        // epochs 1 and 2, and seeds epochs 2 and 3 for `first_epoch = 2`,
-        // all with the bootstrap DA.
-        let committees = build_committees_with_fetcher(4, Fetcher::mock(), EpochNumber::new(2));
-
-        let initial_e2 = da_keys(&committees, EpochNumber::new(2));
-        let initial_e3 = da_keys(&committees, EpochNumber::new(3));
-
-        let new_da: Vec<PeerConfig<SeqTypes>> = (0..2)
-            .map(|i| {
-                ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
-                    [123u8; 32],
-                    i,
-                    U256::from(50),
-                    true,
-                )
-                .public_config()
-            })
-            .collect();
-        let new_da_keys: Vec<PubKey> = new_da
-            .iter()
-            .map(|p| PubKey::public_key(&p.stake_table_entry))
-            .collect();
-        assert_ne!(
-            new_da_keys, initial_e2,
-            "test setup: new DA must differ from initial"
-        );
-
-        // Apply the new DA starting at epoch 2. Snapshot(2) and
-        // snapshot(3) were seeded with the bootstrap DA; both must
-        // observe the new DA after this call. Snapshot(1) lies before
-        // `first_epoch=2`, so it stays on the bootstrap DA.
-        committees.add_da_committee(EpochNumber::new(2), new_da);
-
-        assert_eq!(
-            da_keys(&committees, EpochNumber::new(2)),
-            new_da_keys,
-            "snapshot(2) must reflect the new DA",
-        );
-        assert_eq!(
-            da_keys(&committees, EpochNumber::new(3)),
-            new_da_keys,
-            "snapshot(3) must reflect the new DA",
-        );
-        assert_eq!(
-            da_keys(&committees, EpochNumber::new(1)),
-            initial_e2,
-            "snapshot(1) lies before first_epoch=2 and must keep the bootstrap DA",
-        );
-        // Sanity: the original epoch-2 and epoch-3 snapshots both used
-        // the bootstrap DA before the call. If a future change to
-        // `new` makes these diverge, this assertion will
-        // catch it so the test setup can be revisited.
-        assert_eq!(initial_e2, initial_e3);
-    }
-
-    // A `add_da_committee` call with a `first_epoch` greater than every
-    // entry in an existing layered map must only rebuild snapshots in
-    // its own range, not earlier ranges owned by other committees.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn add_da_committee_layered_does_not_rebuild_earlier_ranges() {
-        fn da_keys(c: &EpochCommittees, e: EpochNumber) -> Vec<PubKey> {
-            c.snapshot(e)
-                .expect("snapshot")
-                .da_stake_table()
-                .map(|p| PubKey::public_key(&p.stake_table_entry))
-                .collect()
-        }
-
-        let committees = build_committees(4);
-
-        // Pre-populate snapshots for epochs 2..6 (`new` only seeds 1
-        // and 2, but the range query needs more epochs to
-        // exercise the layered case).
-        {
-            let mut inner = committees.inner.write();
-            let template = inner
-                .epoch_committee(EpochNumber::genesis())
-                .expect("genesis committee exists")
-                .clone();
-            for e in 3..6 {
-                inner.put_epoch_committee(EpochNumber::new(e), template.clone());
-            }
-        }
-
-        let da_b: Vec<PeerConfig<SeqTypes>> = (0..2)
-            .map(|i| {
-                ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
-                    [200u8; 32],
-                    i,
-                    U256::from(50),
-                    true,
-                )
-                .public_config()
-            })
-            .collect();
-        let da_b_keys: Vec<PubKey> = da_b
-            .iter()
-            .map(|p| PubKey::public_key(&p.stake_table_entry))
-            .collect();
-
-        let da_c: Vec<PeerConfig<SeqTypes>> = (0..2)
-            .map(|i| {
-                ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
-                    [201u8; 32],
-                    i,
-                    U256::from(50),
-                    true,
-                )
-                .public_config()
-            })
-            .collect();
-        let da_c_keys: Vec<PubKey> = da_c
-            .iter()
-            .map(|p| PubKey::public_key(&p.stake_table_entry))
-            .collect();
-
-        // Insert C first at epoch 5, then B at epoch 3. Range [3, 5)
-        // must be rebuilt with B; [5, ∞) must keep C.
-        committees.add_da_committee(EpochNumber::new(5), da_c);
-        committees.add_da_committee(EpochNumber::new(3), da_b);
-
-        assert_eq!(da_keys(&committees, EpochNumber::new(3)), da_b_keys);
-        assert_eq!(da_keys(&committees, EpochNumber::new(4)), da_b_keys);
-        assert_eq!(
-            da_keys(&committees, EpochNumber::new(5)),
-            da_c_keys,
-            "epoch 5 must keep C — it is outside B's range",
-        );
-    }
-
     fn peer(seed: u8, index: u64, stake: u64) -> PeerConfig<SeqTypes> {
         ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
             [seed; 32],
@@ -3044,81 +2805,6 @@ mod tests {
 
         assert_runs_on_committee(&committees, first_epoch, &staked);
         assert_runs_on_committee(&committees, first_epoch + 1, &staked);
-    }
-
-    // A snapshot rebuilt after construction must still know the first epoch:
-    // without it, `lookup_leader` fails.
-    #[rstest]
-    #[case::genesis(1)]
-    #[case::later(5)]
-    fn add_da_committee_keeps_leaders_of_first_two_epochs(#[case] first_epoch: u64) {
-        let first_epoch = EpochNumber::new(first_epoch);
-        let (_, staked) = genesis_members();
-        let committees = committees_from_first_epoch(first_epoch, Fetcher::mock());
-
-        let other_da: Vec<_> = (0..2).map(|i| peer(123, i, 50)).collect();
-        committees.add_da_committee(first_epoch, other_da.clone());
-
-        for epoch in [first_epoch, first_epoch + 1] {
-            assert_runs_on_committee(&committees, epoch, &staked);
-            let da: Vec<_> = committees
-                .snapshot(epoch)
-                .expect("snapshot")
-                .da_stake_table()
-                .cloned()
-                .collect();
-            assert_eq!(da, other_da, "epoch {epoch}: DA committee");
-        }
-    }
-
-    // A node adds the configured DA committees at startup, before it builds
-    // the snapshots of later epochs. Each such snapshot takes the DA committee
-    // with the greatest start epoch at or below its epoch, or the genesis DA
-    // committee when no added committee starts at or below it.
-    #[tokio::test]
-    async fn snapshots_built_after_add_da_committee_take_the_da_committee_of_their_epoch() {
-        let (_, staked) = genesis_members();
-        let stored = AuthenticatedValidator::mock();
-        let stored_table: AuthenticatedValidatorMap =
-            [(stored.account, stored)].into_iter().collect();
-        let fetcher = fetcher_with_latest_stake(
-            (3..=8)
-                .map(|e| {
-                    (
-                        EpochNumber::new(e),
-                        (stored_table.clone(), None),
-                        None,
-                        SchemeId::Bls,
-                    )
-                })
-                .collect(),
-        );
-        let mut committees = committees_from_first_epoch(EpochNumber::genesis(), fetcher);
-
-        let da_from_4: Vec<_> = (0..2).map(|i| peer(61, i, 50)).collect();
-        let da_from_6: Vec<_> = (0..3).map(|i| peer(62, i, 50)).collect();
-        let da_from_9: Vec<_> = (0..2).map(|i| peer(63, i, 50)).collect();
-        committees.add_da_committee(EpochNumber::new(6), da_from_6.clone());
-        committees.add_da_committee(EpochNumber::new(4), da_from_4.clone());
-        committees.add_da_committee(EpochNumber::new(9), da_from_9);
-        committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
-
-        for (epoch, expected) in [
-            (3, &staked),
-            (4, &da_from_4),
-            (5, &da_from_4),
-            (6, &da_from_6),
-            (7, &da_from_6),
-            (8, &da_from_6),
-        ] {
-            let da: Vec<_> = committees
-                .snapshot(EpochNumber::new(epoch))
-                .unwrap_or_else(|| panic!("stored stake table for epoch {epoch} was not loaded"))
-                .da_stake_table()
-                .cloned()
-                .collect();
-            assert_eq!(&da, expected, "epoch {epoch}: DA committee");
-        }
     }
 
     /// `count` committee members, none of them with stake.
@@ -3526,38 +3212,12 @@ mod tests {
         }
     }
 
-    // Before epochs were enabled, the DA committee was the genesis one. A DA
-    // committee that starts at the first epoch does not change that.
     #[rstest]
     #[case::genesis(1)]
     #[case::later(5)]
     #[case::mainnet(275)]
     #[tokio::test]
-    async fn genesis_stake_tables_keep_genesis_da_committee_when_first_epoch_has_another(
-        #[case] first_epoch: u64,
-    ) {
-        let first_epoch = EpochNumber::new(first_epoch);
-        let (members, staked) = genesis_members();
-        let committees = committees_from_first_epoch(first_epoch, Fetcher::mock());
-        let other_da: Vec<_> = (0..2).map(|i| peer(123, i, 50)).collect();
-        committees.add_da_committee(first_epoch, other_da.clone());
-
-        let first = committees
-            .snapshot(first_epoch)
-            .unwrap_or_else(|| panic!("no snapshot for epoch {first_epoch}"));
-        assert_snapshot_da_committee(first_epoch, &first, &other_da);
-        assert_genesis_da_committee(&committees.genesis_stake_tables(), &staked);
-        assert_genesis_reads_first_epoch(&committees, first_epoch, &members);
-    }
-
-    #[rstest]
-    #[case::genesis(1)]
-    #[case::later(5)]
-    #[case::mainnet(275)]
-    #[tokio::test]
-    async fn genesis_stake_tables_ignore_stake_table_and_da_committee_of_later_epoch(
-        #[case] first_epoch: u64,
-    ) {
+    async fn genesis_stake_tables_ignore_stake_table_of_later_epoch(#[case] first_epoch: u64) {
         let first_epoch = EpochNumber::new(first_epoch);
         let later = first_epoch + 2;
         let (_, staked) = genesis_members();
@@ -3570,8 +3230,6 @@ mod tests {
             fetcher_with_latest_stake(vec![(later, (stored_table, None), None, SchemeId::Bls)]);
         let mut committees = committees_from_first_epoch(first_epoch, fetcher);
         committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
-        let later_da: Vec<_> = (0..2).map(|i| peer(77, i, 50)).collect();
-        committees.add_da_committee(later, later_da.clone());
 
         let loaded = committees
             .snapshot(later)
@@ -3581,8 +3239,6 @@ mod tests {
             .map(|p| PubKey::public_key(&p.stake_table_entry))
             .collect();
         assert_eq!(loaded_keys, vec![stored_key], "epoch {later}: stake table");
-        let loaded_da: Vec<_> = loaded.da_stake_table().cloned().collect();
-        assert_eq!(loaded_da, later_da, "epoch {later}: DA committee");
 
         // The genesis DA members are all staked, so the genesis DA committee
         // is `staked` as well.
@@ -3694,57 +3350,6 @@ mod tests {
     ) {
         let da: Vec<_> = genesis.da_stake_table().cloned().collect();
         assert_eq!(da, expected, "genesis DA stake table");
-    }
-
-    /// Asserts that every read of the DA committee of the snapshot of `epoch`
-    /// gives `expected`, in order, and nothing else.
-    fn assert_snapshot_da_committee(
-        epoch: EpochNumber,
-        snapshot: &EpochSnapshot,
-        expected: &[PeerConfig<SeqTypes>],
-    ) {
-        let da: Vec<_> = snapshot.da_stake_table().cloned().collect();
-        assert_eq!(da, expected, "epoch {epoch}: DA stake table");
-        assert_eq!(
-            snapshot.da_total_nodes(),
-            expected.len(),
-            "epoch {epoch}: DA total nodes"
-        );
-        let members: std::collections::HashSet<PubKey> = snapshot
-            .da_committee_members(ViewNumber::new(0))
-            .copied()
-            .collect();
-        assert_eq!(
-            members,
-            keys_of(expected),
-            "epoch {epoch}: DA committee members"
-        );
-
-        for peer in expected {
-            let key = PubKey::public_key(&peer.stake_table_entry);
-            let da_stake = snapshot.da_stake(&key);
-            assert_eq!(
-                da_stake.as_ref(),
-                Some(peer),
-                "epoch {epoch}: da_stake({key})"
-            );
-            assert!(
-                snapshot.has_da_stake(&key),
-                "epoch {epoch}: has_da_stake({key})"
-            );
-        }
-        let outsider = PubKey::public_key(&peer(99, 0, 100).stake_table_entry);
-        assert!(
-            !snapshot.has_da_stake(&outsider),
-            "epoch {epoch}: has_da_stake of a key outside the DA committee"
-        );
-    }
-
-    fn keys_of(peers: &[PeerConfig<SeqTypes>]) -> std::collections::HashSet<PubKey> {
-        peers
-            .iter()
-            .map(|p| PubKey::public_key(&p.stake_table_entry))
-            .collect()
     }
 
     /// One member for each of `stakes`, in order, with keys from `seed`.

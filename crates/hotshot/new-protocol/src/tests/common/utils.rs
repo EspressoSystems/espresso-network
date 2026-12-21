@@ -45,7 +45,6 @@ use hotshot_types::{
     traits::{
         BlockPayload, EncodeBytes, ValidatedState,
         block_contents::{BlockHeader, BuilderFee},
-        election::Membership,
         node_implementation::NodeType,
         signature_key::{
             LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,

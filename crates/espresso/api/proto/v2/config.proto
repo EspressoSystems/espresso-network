@@ -85,8 +85,8 @@ message HotshotConfigResponse {
 
   repeated PeerConfig known_da_nodes = 24;
 
-  // DA committee overrides that take effect at a given version and epoch
-  repeated VersionedDaCommittee da_committees = 25;
+  // Always empty: the DA committee is known_da_nodes in every epoch
+  repeated VersionedDaCommittee da_committees = 25 [deprecated = true];
 
   uint64 fixed_leader_for_gpuvid = 26;
 

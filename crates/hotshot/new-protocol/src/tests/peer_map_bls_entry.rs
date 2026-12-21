@@ -53,10 +53,7 @@ use hotshot_types::{
         QuorumData2, SimpleVote, TimeoutData2, TimeoutData3, TimeoutVote2, UpgradeProposalData2,
         VersionedVoteData, Vote2Data, Voteable,
     },
-    traits::{
-        election::Membership,
-        signature_key::{SchemeId, SignatureKey},
-    },
+    traits::signature_key::{SchemeId, SignatureKey},
     utils::BuilderCommitment,
     x25519::Keypair,
 };

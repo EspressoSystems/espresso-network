@@ -983,14 +983,11 @@ impl PublicNodeConfig {
 pub(crate) mod tests {
     use alloy::primitives::{Address, B256, U256};
     use espresso_types::{
-        FeeAccount, GenesisHeader, L1BlockInfo, PubKey, SeqTypes, Timestamp, Upgrade, UpgradeMode,
+        FeeAccount, GenesisHeader, L1BlockInfo, PubKey, Timestamp, Upgrade, UpgradeMode,
         UpgradeType, ViewBasedUpgrade, v0_3::ChainConfig,
     };
     use espresso_utils::ser::FromStringOrInteger;
-    use hotshot_types::{
-        PeerConfig, VersionedDaCommittee, light_client::StateKeyPair, stake_table::StakeTableEntry,
-        traits::signature_key::SignatureKey, x25519,
-    };
+    use hotshot_types::{light_client::StateKeyPair, traits::signature_key::SignatureKey, x25519};
     use tagged_base64::TaggedBase64;
     use vbs::version::Version;
 
@@ -1057,7 +1054,7 @@ pub(crate) mod tests {
         Options::parse_from(args)
     }
 
-    /// A `Genesis` with every field populated (both upgrade modes, DA committee) so the
+    /// A `Genesis` with every field populated (both upgrade modes) so the
     /// `/config/runtime` snapshot documents the full response shape.
     pub(crate) fn test_genesis() -> Genesis {
         let chain_config = ChainConfig {
@@ -1067,14 +1064,6 @@ pub(crate) mod tests {
             fee_recipient: FeeAccount::default(),
             fee_contract: Some(Address::from([0x11; 20])),
             stake_table_contract: Some(Address::from([0x22; 20])),
-        };
-        let peer = PeerConfig::<SeqTypes> {
-            stake_table_entry: StakeTableEntry {
-                stake_key: PubKey::generated_from_seed_indexed([0; 32], 0).0,
-                stake_amount: U256::from(1),
-            },
-            state_ver_key: StateKeyPair::generate_from_seed_indexed([0; 32], 0).ver_key(),
-            connect_info: None,
         };
         Genesis {
             base_version: Version { major: 0, minor: 4 },
@@ -1111,11 +1100,6 @@ pub(crate) mod tests {
             )]
             .into_iter()
             .collect(),
-            da_committees: Some(vec![VersionedDaCommittee {
-                start_version: Version { major: 0, minor: 6 },
-                start_epoch: 10,
-                committee: vec![peer],
-            }]),
         }
     }
 

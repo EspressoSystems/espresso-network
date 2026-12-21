@@ -714,7 +714,6 @@ impl TestNetwork {
                 .into_iter()
                 .collect(),
             genesis_version: NEW_PROTOCOL_VERSION,
-            da_committees: None,
         };
 
         let node_params = (0..da_nodes + regular_nodes)

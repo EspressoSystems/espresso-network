@@ -6418,7 +6418,6 @@ mod test {
                 ..Default::default()
             },
             upgrades: cfg.upgrades(),
-            da_committees: None,
         }
     }
 
@@ -11378,20 +11377,6 @@ mod test {
                     .iter()
                     .cloned()
                     .map(Into::into)
-                    .collect(),
-                da_committees: v1_hotshot
-                    .da_committees
-                    .iter()
-                    .map(|da_committee| espresso_api::proto::VersionedDaCommittee {
-                        start_version: da_committee.start_version.to_string(),
-                        start_epoch: da_committee.start_epoch,
-                        committee: da_committee
-                            .committee
-                            .iter()
-                            .cloned()
-                            .map(Into::into)
-                            .collect(),
-                    })
                     .collect(),
                 fixed_leader_for_gpuvid: v1_hotshot.fixed_leader_for_gpuvid as u64,
                 num_bootstrap: v1_hotshot.num_bootstrap as u64,
