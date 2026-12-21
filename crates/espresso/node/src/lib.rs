@@ -787,33 +787,11 @@ async fn check_cliquenet_info_registered(
     let Some(addr) = stake_table_contract else {
         return;
     };
-    let stake_table =
-        hotshot_contract_adapter::sol_types::StakeTableV3::new(addr, l1_client.provider.clone());
-    let mut major = None;
-    let mut last_err = None;
-    for attempt in 1..=3 {
-        match stake_table.getVersion().call().await {
-            Ok(v) => {
-                major = Some(v.majorVersion);
-                break;
-            },
-            Err(e) => {
-                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), retrying");
-                last_err = Some(e);
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            },
-        }
-    }
-    let Some(major) = major else {
-        tracing::warn!(
-            err = ?last_err,
-            "could not read StakeTable getVersion() after 3 attempts; skipping check"
-        );
+    let Some(major) = stake_table_major_version(addr, l1_client).await else {
+        tracing::warn!("could not read StakeTable getVersion() after 3 attempts; skipping check");
         return;
     };
-    if major < 3 {
+    if major < STAKE_TABLE_V3_MAJOR {
         tracing::info!(
             major,
             "StakeTableV3 not deployed; skipping network-info registration check"
@@ -834,6 +812,32 @@ async fn check_cliquenet_info_registered(
          --out keys.env`), then (2) register it on-chain (`staking-cli update-network-config \
          --x25519-key <ESPRESSO_NODE_PUBLIC_X25519_KEY> --p2p-addr <host:port>`)."
     );
+}
+
+/// The first major version of the stake table contract that holds an x25519 key and a p2p
+/// address.
+const STAKE_TABLE_V3_MAJOR: u8 = 3;
+
+/// The major version of the stake table contract at `addr`, by `getVersion()`, or `None` after 3
+/// failed attempts.
+async fn stake_table_major_version(
+    addr: alloy::primitives::Address,
+    l1_client: &espresso_types::v0::L1Client,
+) -> Option<u8> {
+    let stake_table =
+        hotshot_contract_adapter::sol_types::StakeTableV3::new(addr, l1_client.provider.clone());
+    for attempt in 1..=3 {
+        match stake_table.getVersion().call().await {
+            Ok(v) => return Some(v.majorVersion),
+            Err(e) => {
+                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), retrying");
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            },
+        }
+    }
+    None
 }
 
 #[cfg(any(test, feature = "testing"))]
