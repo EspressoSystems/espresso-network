@@ -397,13 +397,12 @@ where
         &instance_state.l1_client,
     )
     .await;
-    check_slh_dsa_key_on_l1(
-        coordinator.membership().fetcher(),
-        &validator_config,
+    tokio::spawn(check_slh_dsa_key_on_l1(
+        coordinator.membership().fetcher().clone(),
+        validator_config.clone(),
         genesis.chain_config.stake_table_contract,
-        &instance_state.l1_client,
-    )
-    .await;
+        instance_state.l1_client.clone(),
+    ));
 
     // Load saved consensus state from storage. It is loaded once here, both to
     // seed consensus in `SequencerContext::init` below and to tell whether the
@@ -826,14 +825,22 @@ async fn check_cliquenet_info_registered(
 
 /// At startup, warn when the node's validator record on L1 holds no SLH-DSA key, or another key
 /// than the node's: the node votes for the upgrade to `SLH_DSA_VERSION` only with the key on its
-/// record. It logs and returns; the node starts either way.
+/// record. It only logs. It runs in a task of its own: its L1 event fetch retries and then panics
+/// on an L1 that does not answer, and that must not hold up startup or end it.
 async fn check_slh_dsa_key_on_l1(
-    fetcher: &Fetcher,
-    validator_config: &ValidatorConfig<SeqTypes>,
+    fetcher: Fetcher,
+    validator_config: ValidatorConfig<SeqTypes>,
     stake_table_contract: Option<Address>,
-    l1_client: &L1Client,
+    l1_client: L1Client,
 ) {
-    match slh_dsa_key_check(fetcher, validator_config, stake_table_contract, l1_client).await {
+    match slh_dsa_key_check(
+        &fetcher,
+        &validator_config,
+        stake_table_contract,
+        &l1_client,
+    )
+    .await
+    {
         Ok(outcome) => log_slh_dsa_key_on_l1(&outcome),
         Err(err @ (SlhDsaCheckSkipped::VersionUnreadable | SlhDsaCheckSkipped::Unreadable(_))) => {
             tracing::warn!("not checking this node's SLH-DSA key on L1: {err}")
