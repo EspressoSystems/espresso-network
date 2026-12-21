@@ -34,7 +34,10 @@ use hotshot_contract_adapter::{
     stake_table::StakeTableContractVersion,
 };
 use hotshot_types::{
-    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+    addr::NetAddr,
+    light_client::StateKeyPair,
+    signature_key::BLSKeyPair,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
     x25519,
 };
 use rand::{Rng, SeedableRng};
@@ -44,6 +47,7 @@ use url::Url;
 
 use crate::{
     Config, DEMO_VALIDATOR_START_INDEX,
+    entry::fetch_registration,
     info::{fetch_stake_table_version, fetch_token_address},
     metadata::MetadataUri,
     parse::{
@@ -1863,8 +1867,9 @@ pub struct ChurnParams {
 
 /// Sets the SLH-DSA key of demo validators `0..num_validators` on StakeTable V4, sending from the
 /// accounts `demo stake` registers. Each key is the one the validator's node derives from
-/// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A key already in use is skipped, so a failed
-/// run can be repeated: the contract never frees a key, and rejects one that is in use.
+/// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A validator that already has its key is
+/// skipped, so a failed run can be repeated. A key in use elsewhere is an error: the contract
+/// never frees a key, and rejects one that is in use.
 pub(crate) async fn update_slh_dsa_keys_for_demo(
     config: &Config,
     num_validators: u16,
@@ -1905,6 +1910,14 @@ pub(crate) async fn update_slh_dsa_keys_for_demo(
             .call()
             .await?
         {
+            ensure_current_slh_dsa_key(
+                &readonly,
+                config.stake_table_address,
+                address,
+                &proof.slh_dsa_vk,
+            )
+            .await
+            .with_context(|| format!("demo validator {val_index}"))?;
             tracing::info!(val_index, %address, "SLH-DSA key already set, skipping");
             continue;
         }
@@ -1917,6 +1930,28 @@ pub(crate) async fn update_slh_dsa_keys_for_demo(
         .assert_success()
         .await?;
         tracing::info!(val_index, %address, "SLH-DSA key set");
+    }
+    Ok(())
+}
+
+/// Fails unless `key`, which the stake table marks as used, is the current SLH-DSA key of
+/// `validator`. A key that another account holds, or that the validator replaced, can never be set
+/// again.
+async fn ensure_current_slh_dsa_key(
+    provider: &impl Provider,
+    stake_table: Address,
+    validator: Address,
+    key: &SlhDsaPubKey,
+) -> Result<()> {
+    let block = provider.get_block_number().await?;
+    let current = fetch_registration(provider, stake_table, validator, block)
+        .await?
+        .and_then(|registration| registration.slh_dsa_public_key);
+    if current.as_ref() != Some(key) {
+        bail!(
+            "the SLH-DSA key derived for validator {validator} is already in use, but it is not \
+             that validator's current key, and the stake table never takes a used key again"
+        );
     }
     Ok(())
 }

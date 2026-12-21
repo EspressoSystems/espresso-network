@@ -81,7 +81,9 @@ Options:
 
 For each validator `N` the command sends `updateSlhDsaKey` from the account `demo stake` registered, with the key that
 `ESPRESSO_NODE_KEY_MNEMONIC` derives at index `20 + N`, the key the node signs with. It needs the mnemonic and a V4
-stake table. Keys already on chain are skipped, so the command can be run again after a failure.
+stake table. A validator that already has its key is skipped, so the command can be run again after a failure. If
+another account holds the derived key, or the validator replaced it, the command fails and names the validator: the
+contract never takes a used key again.
 
 ### `demo delegate`
 
