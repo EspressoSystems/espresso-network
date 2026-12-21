@@ -992,6 +992,7 @@ pub mod testing {
                     .cloned()
                     .unwrap_or_else(|| "127.0.0.1:8080".parse().unwrap()),
                 metadata_uri: None,
+                slh_dsa: bls.slh_dsa().cloned(),
             })
             .collect()
     }
