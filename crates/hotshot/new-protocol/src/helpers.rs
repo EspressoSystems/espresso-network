@@ -70,18 +70,37 @@ pub fn validated_state_cert<T: NodeType>(
 /// [`TIMEOUT_EPOCH_VERSION`](versions::TIMEOUT_EPOCH_VERSION) instead, whose
 /// timeout votes and certificates sign their lock: the form the Lean
 /// specification covers. `just test-lean-check` records the tests that way.
+/// `NP_TEST_VERSION=0.8` runs them at
+/// [`SLH_DSA_VERSION`](versions::SLH_DSA_VERSION), which signs as 0.7 does.
 ///
 /// A test of behaviour one version has and another lacks pins its version
 /// ([`pin_test_version`]), and runs at it whatever `NP_TEST_VERSION` says.
+///
+/// # Panics
+///
+/// If `NP_TEST_VERSION` names no version the suite runs at: a mistyped value
+/// would otherwise run the suite at the default, and a check meant for 0.8
+/// would pass having checked nothing at 0.8.
 #[cfg(test)]
 pub fn test_version() -> versions::Version {
     if let Some(version) = PINNED_TEST_VERSION.get() {
         return version;
     }
-    match std::env::var("NP_TEST_VERSION").as_deref() {
-        Ok("0.7") => versions::TIMEOUT_EPOCH_VERSION,
-        _ => versions::NEW_PROTOCOL_VERSION,
+    match std::env::var("NP_TEST_VERSION") {
+        Err(_) => versions::NEW_PROTOCOL_VERSION,
+        Ok(name) => version_named(&name)
+            .unwrap_or_else(|| panic!("NP_TEST_VERSION={name:?}: expected 0.6, 0.7 or 0.8")),
     }
+}
+
+/// The version `NP_TEST_VERSION` names, if it is one the suite runs at: 0.6
+/// to 0.8.
+#[cfg(test)]
+pub(crate) fn version_named(name: &str) -> Option<versions::Version> {
+    let version = versions::parse_version(name).ok()?;
+    (versions::NEW_PROTOCOL_VERSION..=versions::SLH_DSA_VERSION)
+        .contains(&version)
+        .then_some(version)
 }
 
 #[cfg(test)]
