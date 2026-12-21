@@ -4473,7 +4473,7 @@ mod tests {
             (
                 (1, 1),
                 crate::v0_3::StakeTableEvent::Delegate(
-                    hotshot_contract_adapter::sol_types::StakeTableV3::Delegated {
+                    hotshot_contract_adapter::sol_types::StakeTableV4::Delegated {
                         delegator: Address::ZERO,
                         validator: validator.account,
                         amount: U256::from(100),

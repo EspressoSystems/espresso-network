@@ -413,8 +413,10 @@ mod test {
     };
     use crate::sol_types::{
         EdOnBN254PointSol, G1PointSol, G2PointSol,
-        StakeTableV3::{ConsensusKeysUpdatedV2, ValidatorRegisteredV2},
-        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+        StakeTableV4::{
+            ConsensusKeysUpdatedV2, ConsensusKeysUpdatedV4, SlhDsaKeyUpdated,
+            ValidatorRegisteredV2, ValidatorRegisteredV4,
+        },
     };
 
     fn check_round_trip(pk: BLSPubKey) {
@@ -724,7 +726,7 @@ mod test {
 
         let valid_event = ValidatorRegisteredV4 {
             account: address,
-            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()).into(),
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()),
             commission: 1000, // 10%
             schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
                 .into(),
@@ -804,7 +806,7 @@ mod test {
 
         let valid_event = ConsensusKeysUpdatedV4 {
             account: address,
-            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()).into(),
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()),
             schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
                 .into(),
             slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
@@ -836,8 +838,7 @@ mod test {
         zero_schnorr_key_event.schnorrVK = EdOnBN254PointSol {
             x: U256::ZERO,
             y: U256::ZERO,
-        }
-        .into();
+        };
         assert!(matches!(
             zero_schnorr_key_event.authenticate(),
             Err(StakeTableSolError::InvalidSchnorrKey)

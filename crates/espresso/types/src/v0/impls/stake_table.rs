@@ -2726,7 +2726,7 @@ pub mod testing {
     ) -> ValidatorRegisteredV4 {
         ValidatorRegisteredV4 {
             account: validator.account,
-            schnorrVK: validator.schnorr_vk.into(),
+            schnorrVK: validator.schnorr_vk,
             commission: validator.commission,
             schnorrSig: validator.schnorr_sig.clone(),
             metadataUri: "dummy-meta".to_string(),
@@ -2752,7 +2752,7 @@ pub mod testing {
     ) -> ConsensusKeysUpdatedV4 {
         ConsensusKeysUpdatedV4 {
             account: validator.account,
-            schnorrVK: validator.schnorr_vk.into(),
+            schnorrVK: validator.schnorr_vk,
             schnorrSig: validator.schnorr_sig.clone(),
             slhDsaVK: FixedBytes(slh_dsa_key_bytes(slh_dsa_key).into()),
             slhDsaSig: slh_dsa_proof(slh_dsa_key, validator.account),
@@ -6089,6 +6089,7 @@ mod proptest_x25519_key {
         primitives::FixedBytes,
         providers::{ProviderBuilder, WalletProvider},
     };
+    use hotshot_contract_adapter::sol_types::StakeTableV4;
     use proptest::{
         prelude::*,
         test_runner::{Config as ProptestConfig, TestRunner},
@@ -6148,7 +6149,8 @@ mod proptest_x25519_key {
             let contract = StakeTableV3::deploy(&provider).await.unwrap();
             *contract.address()
         });
-        let contract = StakeTableV3::new(contract_addr, &provider);
+        // The V4 bindings, whose types the test keys have; the calldata is the same as V3's.
+        let contract = StakeTableV4::new(contract_addr, &provider);
 
         // Committed registration for the update-path oracle: gives `updateX25519Key` an
         // active validator. Done before both passes so every case sees identical state.
@@ -6430,48 +6432,56 @@ mod fetch_v4_tests {
         assert_eq!((Fetcher::EVENT_SET_VERSION, asked), (2, pinned));
     }
 
-    /// The fetch decodes every event but the three new ones with the V3 bindings, also when
-    /// StakeTableV4 emitted it. That holds while V4 emits them with the signatures of V3.
+    /// The fetch decodes every log with the V4 bindings, also the logs of a V1 to V3 contract.
+    /// That holds while V4 emits the V1 to V3 events with the signatures of V3.
     #[test]
     fn test_v4_emits_the_v3_events_with_the_same_signatures() {
+        use hotshot_contract_adapter::sol_types::StakeTableV3 as V3;
+
         let signatures = [
             (
-                ValidatorRegistered::SIGNATURE,
+                V3::ValidatorRegistered::SIGNATURE,
                 V4::ValidatorRegistered::SIGNATURE,
             ),
             (
-                ValidatorRegisteredV2::SIGNATURE,
+                V3::ValidatorRegisteredV2::SIGNATURE,
                 V4::ValidatorRegisteredV2::SIGNATURE,
             ),
             (
-                ValidatorRegisteredV3::SIGNATURE,
+                V3::ValidatorRegisteredV3::SIGNATURE,
                 V4::ValidatorRegisteredV3::SIGNATURE,
             ),
-            (ValidatorExit::SIGNATURE, V4::ValidatorExit::SIGNATURE),
-            (ValidatorExitV2::SIGNATURE, V4::ValidatorExitV2::SIGNATURE),
-            (Delegated::SIGNATURE, V4::Delegated::SIGNATURE),
-            (Undelegated::SIGNATURE, V4::Undelegated::SIGNATURE),
-            (UndelegatedV2::SIGNATURE, V4::UndelegatedV2::SIGNATURE),
+            (V3::ValidatorExit::SIGNATURE, V4::ValidatorExit::SIGNATURE),
             (
-                ConsensusKeysUpdated::SIGNATURE,
+                V3::ValidatorExitV2::SIGNATURE,
+                V4::ValidatorExitV2::SIGNATURE,
+            ),
+            (V3::Delegated::SIGNATURE, V4::Delegated::SIGNATURE),
+            (V3::Undelegated::SIGNATURE, V4::Undelegated::SIGNATURE),
+            (V3::UndelegatedV2::SIGNATURE, V4::UndelegatedV2::SIGNATURE),
+            (
+                V3::ConsensusKeysUpdated::SIGNATURE,
                 V4::ConsensusKeysUpdated::SIGNATURE,
             ),
             (
-                ConsensusKeysUpdatedV2::SIGNATURE,
+                V3::ConsensusKeysUpdatedV2::SIGNATURE,
                 V4::ConsensusKeysUpdatedV2::SIGNATURE,
             ),
             (
-                CommissionUpdated::SIGNATURE,
+                V3::CommissionUpdated::SIGNATURE,
                 V4::CommissionUpdated::SIGNATURE,
             ),
-            (X25519KeyUpdated::SIGNATURE, V4::X25519KeyUpdated::SIGNATURE),
-            (P2pAddrUpdated::SIGNATURE, V4::P2pAddrUpdated::SIGNATURE),
+            (
+                V3::X25519KeyUpdated::SIGNATURE,
+                V4::X25519KeyUpdated::SIGNATURE,
+            ),
+            (V3::P2pAddrUpdated::SIGNATURE, V4::P2pAddrUpdated::SIGNATURE),
         ];
         for (v3, v4) in signatures {
             assert_eq!(v3, v4);
         }
 
-        let delegation = V4::Delegated {
+        let delegation = V3::Delegated {
             delegator: Address::random(),
             validator: Address::random(),
             amount: U256::from(1000),

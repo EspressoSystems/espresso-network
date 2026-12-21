@@ -2572,7 +2572,7 @@ mod test {
     use alloy::primitives::U256;
     use espresso_types::{Leaf, NodeState, PubKey, ValidatedState, traits::NullEventConsumer};
     use futures::stream::TryStreamExt;
-    use hotshot_contract_adapter::sol_types::StakeTableV3::Delegated;
+    use hotshot_contract_adapter::sol_types::StakeTableV4::Delegated;
     use hotshot_example_types::node_types::TEST_VERSIONS;
     use hotshot_types::{
         data::{

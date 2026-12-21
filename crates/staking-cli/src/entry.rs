@@ -924,7 +924,7 @@ mod test {
     // A glob import here would pull in an `Option` that shadows the standard one.
     use super::{
         CommissionUpdated, ConsensusKeysUpdated, Delegated, Delegator, FoldedPosition,
-        PendingWithdrawal, Registration, StakeTableV3Events, Summary, UndelegatedV2,
+        PendingWithdrawal, Registration, StakeTableV4Events, Summary, UndelegatedV2,
         VALIDATOR_TOPIC, ValidatorExitClaimed, ValidatorExitV2, WithdrawalClaimed,
         apply_registration_event, block_ranges, fold_positions, fold_registration,
         parse_x25519_key, timestamp,
@@ -1097,7 +1097,7 @@ mod test {
         let mut registration = Registration::default();
         apply_registration_event(
             &mut registration,
-            StakeTableV3Events::CommissionUpdated(CommissionUpdated {
+            StakeTableV4Events::CommissionUpdated(CommissionUpdated {
                 validator: VALIDATOR,
                 timestamp: U256::ZERO,
                 oldCommission: 100,
@@ -1117,7 +1117,7 @@ mod test {
         };
         apply_registration_event(
             &mut registration,
-            StakeTableV3Events::ConsensusKeysUpdated(ConsensusKeysUpdated {
+            StakeTableV4Events::ConsensusKeysUpdated(ConsensusKeysUpdated {
                 account: VALIDATOR,
                 blsVK: Default::default(),
                 schnorrVK: Default::default(),
@@ -1132,7 +1132,7 @@ mod test {
         let mut registration = Registration::default();
         apply_registration_event(
             &mut registration,
-            StakeTableV3Events::ValidatorExitV2(ValidatorExitV2 {
+            StakeTableV4Events::ValidatorExitV2(ValidatorExitV2 {
                 validator: VALIDATOR,
                 unlocksAt: U256::from(1234),
             }),

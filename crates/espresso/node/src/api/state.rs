@@ -6662,11 +6662,9 @@ mod tests {
     #[test]
     fn stake_table_events_carry_every_v1_field() {
         use espresso_types::{testing::TestValidator, v0_3::StakeTableEvent};
-        use hotshot_contract_adapter::sol_types::{
-            StakeTableV3::{
-                CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
-            },
-            StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+        use hotshot_contract_adapter::sol_types::StakeTableV4::{
+            CommissionUpdated, ConsensusKeysUpdatedV4, Delegated, SlhDsaKeyUpdated, Undelegated,
+            UndelegatedV2, ValidatorExitV2, ValidatorRegisteredV4,
         };
 
         let validator = TestValidator::random();
@@ -6711,7 +6709,7 @@ mod tests {
             validator.p2p_update("10.0.0.1:9000"),
             StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
                 account: validator.account,
-                schnorrVK: validator.schnorr_vk.into(),
+                schnorrVK: validator.schnorr_vk,
                 commission: 250,
                 schnorrSig: validator.schnorr_sig.clone(),
                 metadataUri: "https://example.com".to_string(),
@@ -6727,7 +6725,7 @@ mod tests {
             }),
             StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
                 account: validator.account,
-                schnorrVK: validator.schnorr_vk.into(),
+                schnorrVK: validator.schnorr_vk,
                 schnorrSig: validator.schnorr_sig.clone(),
                 slhDsaVK: [5; 32].into(),
                 slhDsaSig: slh_dsa_sig,
