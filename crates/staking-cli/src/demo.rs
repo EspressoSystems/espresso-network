@@ -30,7 +30,7 @@ use espresso_keyset::KeySet;
 use espresso_types::parse_duration;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use hotshot_contract_adapter::{
-    sol_types::{EspToken, StakeTableV3},
+    sol_types::{EspToken, StakeTableV3, StakeTableV4},
     stake_table::StakeTableContractVersion,
 };
 use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, x25519};
@@ -41,15 +41,15 @@ use url::Url;
 
 use crate::{
     Config, DEMO_VALIDATOR_START_INDEX,
-    info::fetch_token_address,
+    info::{fetch_stake_table_version, fetch_token_address},
     metadata::MetadataUri,
     parse::{
         Commission, ParseCommissionError, parse_bls_priv_key, parse_state_priv_key,
         parse_x25519_priv_key,
     },
     receipt::ReceiptExt as _,
-    signature::NodeSignatures,
-    transaction::Transaction,
+    signature::{NodeSignatures, SlhDsaProof},
+    transaction::{Transaction, slh_dsa_vk_word},
     tx_log::{TxInput, TxLog, TxPhase, execute_signed_tx_log, sign_all_transactions},
 };
 
@@ -180,6 +180,16 @@ pub enum DemoCommands {
         /// Number of concurrent transaction submissions
         #[clap(long, default_value_t = crate::tx_log::DEFAULT_CONCURRENCY)]
         concurrency: usize,
+    },
+    /// Set the SLH-DSA key of every demo validator on StakeTable V4.
+    ///
+    /// For validators that `demo stake` registered before the stake table upgrade to V4. The keys
+    /// come from `ESPRESSO_NODE_KEY_MNEMONIC` at the indices `demo stake` uses, so they are the
+    /// keys the nodes derive.
+    UpdateSlhDsaKeys {
+        /// The number of validators to update.
+        #[clap(long, default_value_t = 5)]
+        num_validators: u16,
     },
     /// Deploy staking contracts for testing (requires --features testing)
     #[cfg(feature = "testing")]
@@ -1750,6 +1760,66 @@ pub struct ChurnParams {
     pub max_amount: U256,
     pub delay: Duration,
     pub concurrency: usize,
+}
+
+/// Sets the SLH-DSA key of demo validators `0..num_validators` on StakeTable V4, sending from the
+/// accounts `demo stake` registers. Each key is the one the validator's node derives from
+/// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A key already in use is skipped, so a failed
+/// run can be repeated: the contract never frees a key, and rejects one that is in use.
+pub(crate) async fn update_slh_dsa_keys_for_demo(
+    config: &Config,
+    num_validators: u16,
+) -> Result<()> {
+    let node_mnemonic = dotenv_require("ESPRESSO_NODE_KEY_MNEMONIC")?;
+    let eth_mnemonic = config.signer.mnemonic.clone().context(
+        "demo update-slh-dsa-keys needs --mnemonic (MNEMONIC), the mnemonic of the demo validator \
+         accounts",
+    )?;
+    let readonly = ProviderBuilder::new().connect_http(config.rpc_url.clone());
+    match fetch_stake_table_version(&readonly, config.stake_table_address).await? {
+        StakeTableContractVersion::V4 => {},
+        version @ (StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3) => {
+            bail!(
+                "demo update-slh-dsa-keys needs StakeTable V4; the deployed contract is \
+                 {version:?}"
+            )
+        },
+    }
+    let stake_table = StakeTableV4::new(config.stake_table_address, &readonly);
+
+    for val_index in 0..num_validators {
+        let provider = build_provider(
+            &eth_mnemonic,
+            DEMO_VALIDATOR_START_INDEX + u32::from(val_index),
+            config.rpc_url.clone(),
+            /* polling_interval */ None,
+        );
+        let address = provider.default_signer_address();
+        let key = load_validator_keys(val_index, Some(&node_mnemonic))?
+            .slh_dsa
+            .context("the node key mnemonic derives no SLH-DSA key")?;
+        let proof = SlhDsaProof::create(address, &key)?;
+        if stake_table
+            .slhDsaKeys(slh_dsa_vk_word(&proof)?)
+            .call()
+            .await?
+        {
+            tracing::info!(val_index, %address, "SLH-DSA key already set, skipping");
+            continue;
+        }
+        Transaction::UpdateSlhDsaKey {
+            stake_table: config.stake_table_address,
+            slh_dsa: proof,
+        }
+        .send(&provider)
+        .await?
+        .assert_success()
+        .await?;
+        tracing::info!(val_index, %address, "SLH-DSA key set");
+    }
+    Ok(())
 }
 
 pub(crate) async fn churn_for_demo(config: &Config, params: ChurnParams) -> Result<()> {

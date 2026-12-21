@@ -36,7 +36,7 @@ use crate::{
     claim::fetch_claim_rewards_inputs,
     demo::{
         ChurnParams, DemoCommands, churn_for_demo, delegate_for_demo, stake_for_demo,
-        undelegate_for_demo,
+        undelegate_for_demo, update_slh_dsa_keys_for_demo,
     },
     entry::{display_stake_table_entry, fetch_registration, fetch_stake_table_entry},
     info::{
@@ -838,6 +838,12 @@ pub async fn run(migrated_envs: Vec<(&str, &str)>) -> Result<()> {
                 )
                 .await
                 .context("failed to churn for demo")?;
+                return Ok(());
+            },
+            DemoCommands::UpdateSlhDsaKeys { num_validators } => {
+                update_slh_dsa_keys_for_demo(&config, *num_validators)
+                    .await
+                    .context("failed to update the SLH-DSA keys for demo")?;
                 return Ok(());
             },
             #[cfg(feature = "testing")]
