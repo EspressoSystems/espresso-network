@@ -187,6 +187,16 @@ async fn a_peer_whose_answer_is_rejected_is_silenced() {
     assert!(!heard_after_answering(FetchedCertificate::Certificate2(forged)).await);
 }
 
+/// So is a peer that answers a request for the `Certificate1` of an epoch
+/// root with the certificate alone: the node drops it, and at the peer's
+/// deadline has no copy left to verify.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_answers_with_a_root_certificate1_alone_is_silenced() {
+    let root = TestData::epoch_root().await;
+
+    assert!(!heard_after_answering(FetchedCertificate::Certificate1(root.cert1)).await);
+}
+
 /// Have the peer announce `first` and answer with it when asked, then let
 /// its deadline pass, then have it announce a valid `Certificate2` of view 1
 /// and answer with that. Whether that second answer reaches consensus.
