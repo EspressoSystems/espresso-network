@@ -28,7 +28,8 @@ const SIZES_MB: &[usize] = &[20, 50, 100];
 /// The transaction sizes measured: the network benchmark's, and small ones.
 const TX_SIZES: &[usize] = &[1_000_000, 8 << 10];
 
-/// How the payload comes: in the chunks of the decide log, or at once as in a validator node.
+/// How the payload comes: in the chunks the payload stream yields, or at once as in a validator
+/// node.
 const CHUNKS: &[(&str, usize)] = &[
     ("1MiB", 1 << 20),
     ("4MiB", 4 << 20),

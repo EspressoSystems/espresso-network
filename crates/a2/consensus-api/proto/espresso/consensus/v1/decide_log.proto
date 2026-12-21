@@ -12,7 +12,7 @@ service DecideLog {
   // sent to a subscription that ends before the entry is acknowledged goes to another one, and
   // one can reach a second subscription even after the first stored it, if its `Ack` had not
   // arrived yet: storing an entry must be idempotent. The entries carry no payloads; those come
-  // through `TakePayloads`.
+  // through the node's payload stream, which `consensus_api::payloads` describes.
   //
   // The stream starts with `Start`, naming the earliest entry the node still keeps, the newest
   // decide's view, the format of the bodies it sends and its finality distance; entries before
@@ -33,32 +33,9 @@ service DecideLog {
 
   // Frees the entries of the heights in the given ranges. The caller has made them durable.
   rpc Ack(AckRequest) returns (AckResponse);
-
-  // The payloads of blocks the node has, before they are decided, shared out among the open
-  // subscriptions as entries are: each goes to one of them, as a `PayloadHead` followed by its
-  // chunks. The node votes on a block only once a subscriber has acknowledged its payload, with
-  // `AckPayload`, as durable. A payload sent to a subscription that ends before it is
-  // acknowledged goes to another one, and can reach a second one as entries can.
-  //
-  // A decided block whose payload this node never had, because it was decided without the node,
-  // has no payload here; it must come from elsewhere. A payload whose block is never decided is
-  // not needed.
-  rpc TakePayloads(TakePayloadsRequest) returns (stream PayloadOffer);
-
-  // Reports a payload durable.
-  rpc AckPayload(AckPayloadRequest) returns (AckResponse);
 }
 
-message TakePayloadsRequest {}
-
-message PayloadOffer {
-  oneof event {
-    PayloadHead head = 1;
-    PayloadChunk chunk = 2;
-  }
-}
-
-// A payload, followed by its chunks.
+// A payload of the payload stream, followed there by its bytes.
 message PayloadHead {
   // The view the block was proposed in.
   uint64 view = 1;
@@ -70,12 +47,12 @@ message PayloadHead {
   // The block's namespace table, as the header encodes it, to count the payload's transactions.
   bytes ns_table = 3;
 
-  // The payload's size, which its chunks add up to.
+  // The payload's size, the number of bytes that follow the head.
   uint64 size = 4;
 }
 
-// Names a payload as its `PayloadHead` did.
-message AckPayloadRequest {
+// Reports a payload of the payload stream durable, naming it as its `PayloadHead` did.
+message PayloadAck {
   uint64 view = 1;
   bytes payload_commitment = 2;
 }
@@ -277,8 +254,3 @@ message HeightRange {
 }
 
 message AckResponse {}
-
-// A part of the payload announced by the `PayloadHead` before it.
-message PayloadChunk {
-  bytes data = 1;
-}

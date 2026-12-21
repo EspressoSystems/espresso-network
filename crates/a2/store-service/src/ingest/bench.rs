@@ -1,8 +1,8 @@
-//! A benchmark of the path a payload takes from a decide log to the acknowledgement, over gRPC on
-//! loopback, taken apart by what the store does with it.
+//! A benchmark of the path a payload takes from a consensus node's payload stream to the
+//! acknowledgement, on loopback, taken apart by what the store does with it.
 //!
 //! Run it with
-//! `cargo test --release -p store-service --all-features --lib -- --ignored --nocapture grpc_path`.
+//! `cargo test --release -p store-service --all-features --lib -- --ignored --nocapture payload_path`.
 //! Staging and Postgres go to the system's temporary directory, which should be a tmpfs, so that
 //! no disk takes part.
 
@@ -16,28 +16,20 @@ use std::{
 };
 
 use bytes::Bytes;
-use consensus_api::{
-    DecideLogClient, DecideLogServer, MAX_PAYLOAD_OFFER_SIZE, PAYLOAD_CHUNK_SIZE,
-    proto::{
-        AckPayloadRequest, AckRequest, AckResponse, PayloadChunk, PayloadHead, PayloadOffer,
-        SubscribeRequest, SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
-        payload_offer::Event,
-    },
+use consensus_api::payloads::{
+    CHUNK_SIZE, PayloadAck, PayloadHead, read_frame, read_payload, write_frame, write_payload,
 };
 use consensus_store::mem::MemStore;
 use espresso_types::{NamespaceId, NsTable, Payload, Transaction, v0_3::ChainConfig};
-use futures::{StreamExt, stream::BoxStream};
+use futures::TryStreamExt;
 use hotshot_types::{data::VidCommitment, traits::EncodeBytes};
 use membership::MembershipStore;
 use object_store::memory::InMemory;
 use store_api::wire;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
-};
-use tonic::{
-    Request, Response, Status,
-    transport::{Endpoint, Server, server::TcpIncoming},
+    time::timeout,
 };
 
 use crate::{
@@ -58,36 +50,31 @@ const ROUNDS: usize = 9;
 /// The scan threads of the store, as on a c8gn.xlarge store host.
 const SCAN_THREADS: usize = 4;
 
-/// The offers a decide log has queued for a subscriber, as many as a consensus node queues.
-const QUEUED_OFFERS: usize = 64;
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a benchmark; run it on purpose"]
-async fn grpc_path() {
+async fn payload_path() {
     let postgres = TmpPostgres::init().await;
     let staging = tempfile::tempdir().unwrap();
     let store = staged_store(&postgres, staging.path()).await;
     println!("medians of {ROUNDS} in ms, ms/MB in brackets; offer to acknowledgement");
     println!(
-        "{:>5} | {:>13} {:>13} {:>13} {:>13} {:>13}",
-        "MB", "grpc", "grpc tuned", "grpc+scan", "grpc+hold", "hold"
+        "{:>5} | {:>13} {:>13} {:>13} {:>13}",
+        "MB", "stream", "stream+scan", "stream+hold", "hold"
     );
-    let drain = Log::serve().await;
-    let tuned = Log::serve().await;
-    let scan = Log::serve().await;
-    let hold = Log::serve().await;
-    tokio::spawn(take(drain.addr, Take::Drain, false));
-    tokio::spawn(take(tuned.addr, Take::Drain, true));
-    tokio::spawn(take(scan.addr, Take::Scan, true));
+    let drain = Node::serve().await;
+    let scan = Node::serve().await;
+    let hold = Node::serve().await;
+    tokio::spawn(take(drain.addr, Take::Drain));
+    tokio::spawn(take(scan.addr, Take::Scan));
     let taking = store.clone();
-    tokio::spawn(async move { super::payloads::run(hold.addr, &taking, None).await });
+    let hold_addr = hold.addr;
+    tokio::spawn(async move { super::payloads::run(hold_addr, &taking, None).await });
     for &mb in SIZES_MB {
         let (payload, ns_table) = payload(mb);
-        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for _ in 0..ROUNDS {
             let steps = [
                 drain.offer(&payload, &ns_table).await,
-                tuned.offer(&payload, &ns_table).await,
                 scan.offer(&payload, &ns_table).await,
                 hold.offer(&payload, &ns_table).await,
                 hold_in_process(&store, &payload, &ns_table).await,
@@ -120,34 +107,18 @@ enum Take {
     Scan,
 }
 
-/// Takes payloads from the decide log at `addr` and acknowledges each after `take`, over a
-/// connection with the HTTP/2 window and frames of the payload stream if `tuned`, else tonic's.
-async fn take(addr: SocketAddr, take: Take, tuned: bool) {
+/// Takes payloads from the payload stream at `addr` and acknowledges each after `take`.
+async fn take(addr: SocketAddr, take: Take) {
     let scans = Arc::new(
         rayon::ThreadPoolBuilder::new()
             .num_threads(SCAN_THREADS)
             .build()
             .unwrap(),
     );
-    let mut endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
-    if tuned {
-        endpoint = endpoint
-            .initial_stream_window_size(super::payloads::WINDOW)
-            .initial_connection_window_size(super::payloads::WINDOW)
-            .max_frame_size(super::payloads::MAX_FRAME);
-    }
-    let channel = endpoint.connect().await.unwrap();
-    let mut client =
-        DecideLogClient::new(channel).max_decoding_message_size(MAX_PAYLOAD_OFFER_SIZE);
-    let mut offers = client
-        .take_payloads(TakePayloadsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    while let Some(offer) = offers.next().await {
-        let Some(Event::Head(head)) = offer.unwrap().event else {
-            panic!("a chunk without a head");
-        };
+    let socket = TcpStream::connect(addr).await.unwrap();
+    socket.set_nodelay(true).unwrap();
+    let (mut reader, mut writer) = socket.into_split();
+    while let Some(head) = read_frame::<PayloadHead>(&mut reader).await.unwrap() {
         let ns_table = NsTable::from_bytes_unchecked(&head.ns_table);
         let mut scanner = match take {
             Take::Drain => None,
@@ -156,29 +127,25 @@ async fn take(addr: SocketAddr, take: Take, tuned: bool) {
                 Some(Scanner::new(scan, Some(scans.clone())))
             },
         };
-        let mut left = head.size;
-        while left > 0 {
-            let Some(Event::Chunk(chunk)) = offers.next().await.unwrap().unwrap().event else {
-                panic!("a payload ended early");
-            };
-            left -= chunk.data.len() as u64;
+        let mut chunks = std::pin::pin!(read_payload(&mut reader, head.size));
+        while let Some(chunk) = chunks.try_next().await.unwrap() {
             if let Some(scanner) = &mut scanner {
-                scanner.update(chunk.data).await.unwrap();
+                scanner.update(chunk).await.unwrap();
             }
         }
         if let Some(scanner) = scanner {
             scanner.finish().await.unwrap();
         }
-        let ack = AckPayloadRequest {
+        let ack = PayloadAck {
             view: head.view,
             payload_commitment: head.payload_commitment,
         };
-        client.ack_payload(ack).await.unwrap();
+        write_frame(&mut writer, &ack).await.unwrap();
     }
 }
 
-/// The time the store takes to hold `payload`, given in chunks as the decide log sends them,
-/// without gRPC.
+/// The time the store takes to hold `payload`, given in the chunks the store reads, without the
+/// payload stream.
 async fn hold_in_process(store: &LocalStore, payload: &Bytes, ns_table: &NsTable) -> Duration {
     let chunks = futures::stream::iter(chunks(payload).map(Ok));
     let start = Instant::now();
@@ -189,44 +156,54 @@ async fn hold_in_process(store: &LocalStore, payload: &Bytes, ns_table: &NsTable
     start.elapsed()
 }
 
-/// A decide log that offers what it is given to its one payload subscription, and reports each
-/// acknowledgement.
-#[derive(Default)]
-struct Log {
-    offers: Mutex<Option<mpsc::Receiver<Result<PayloadOffer, Status>>>>,
-    acks: Mutex<Option<oneshot::Sender<()>>>,
-}
-
-/// A served [`Log`], with what offers to it.
-struct Served {
+/// A consensus node's payload stream, which sends what it is offered to its one connection and
+/// reports each acknowledgement.
+struct Node {
     addr: SocketAddr,
-    log: Arc<Log>,
-    offers: mpsc::Sender<Result<PayloadOffer, Status>>,
+    offers: mpsc::Sender<(PayloadHead, Bytes)>,
+    acks: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
-impl Log {
-    async fn serve() -> Served {
-        let (offers, offers_rx) = mpsc::channel(QUEUED_OFFERS);
-        let log = Arc::new(Log {
-            offers: Mutex::new(Some(offers_rx)),
-            ..Default::default()
-        });
+impl Node {
+    async fn serve() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(
-            Server::builder()
-                .add_service(DecideLogServer::from_arc(log.clone()))
-                .serve_with_incoming(TcpIncoming::from(listener)),
-        );
-        Served { addr, log, offers }
+        let (offers, mut offers_rx) = mpsc::channel::<(PayloadHead, Bytes)>(1);
+        let acks: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::default();
+        let acked = acks.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let (mut reader, mut writer) = socket.into_split();
+            let send = async {
+                while let Some((head, payload)) = offers_rx.recv().await {
+                    write_payload(&mut writer, &head, &payload).await.unwrap();
+                }
+            };
+            let take_acks = async {
+                while read_frame::<PayloadAck>(&mut reader)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    let acked = acked.lock().unwrap().take();
+                    if let Some(acked) = acked {
+                        let _ = acked.send(());
+                    }
+                }
+            };
+            tokio::join!(send, take_acks);
+        });
+        Self { addr, offers, acks }
     }
-}
 
-impl Served {
-    /// The time from offering `payload`, as a consensus node sends it, to its acknowledgement.
+    /// The time from offering `payload` to its acknowledgement.
+    ///
+    /// A store that failed to hold a payload reconnects, which this node does not accept, so the
+    /// acknowledgement does not come.
     async fn offer(&self, payload: &Bytes, ns_table: &NsTable) -> Duration {
         let (acked, ack) = oneshot::channel();
-        *self.log.acks.lock().unwrap() = Some(acked);
+        *self.acks.lock().unwrap() = Some(acked);
         let start = Instant::now();
         let head = PayloadHead {
             view: 1,
@@ -234,54 +211,12 @@ impl Served {
             ns_table: Bytes::copy_from_slice(&ns_table.encode()),
             size: payload.len() as u64,
         };
-        let send = |event| PayloadOffer { event: Some(event) };
-        self.offers.send(Ok(send(Event::Head(head)))).await.unwrap();
-        for data in chunks(payload) {
-            let chunk = Event::Chunk(PayloadChunk { data });
-            self.offers.send(Ok(send(chunk))).await.unwrap();
-        }
-        ack.await.unwrap();
+        self.offers.send((head, payload.clone())).await.unwrap();
+        timeout(Duration::from_secs(60), ack)
+            .await
+            .expect("the payload is acknowledged")
+            .unwrap();
         start.elapsed()
-    }
-}
-
-#[tonic::async_trait]
-impl DecideLog for Log {
-    type SubscribeStream = BoxStream<'static, Result<SubscribeResponse, Status>>;
-    type TakePayloadsStream = BoxStream<'static, Result<PayloadOffer, Status>>;
-
-    async fn subscribe(
-        &self,
-        _: Request<SubscribeRequest>,
-    ) -> Result<Response<Self::SubscribeStream>, Status> {
-        Ok(Response::new(futures::stream::pending().boxed()))
-    }
-
-    async fn ack(&self, _: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
-        Ok(Response::new(AckResponse {}))
-    }
-
-    async fn take_payloads(
-        &self,
-        _: Request<TakePayloadsRequest>,
-    ) -> Result<Response<Self::TakePayloadsStream>, Status> {
-        let offers = self.offers.lock().unwrap().take();
-        let offers = offers.expect("one payload subscription");
-        let offers = futures::stream::unfold(offers, |mut offers| async move {
-            offers.recv().await.map(|offer| (offer, offers))
-        });
-        Ok(Response::new(offers.boxed()))
-    }
-
-    async fn ack_payload(
-        &self,
-        _: Request<AckPayloadRequest>,
-    ) -> Result<Response<AckResponse>, Status> {
-        let acked = self.acks.lock().unwrap().take();
-        if let Some(acked) = acked {
-            let _ = acked.send(());
-        }
-        Ok(Response::new(AckResponse {}))
     }
 }
 
@@ -312,11 +247,11 @@ async fn staged_store(postgres: &TmpPostgres, staging: &std::path::Path) -> Loca
     )
 }
 
-/// `payload` in the chunks a consensus node sends.
+/// `payload` in the chunks the store reads from the payload stream.
 fn chunks(payload: &Bytes) -> impl Iterator<Item = Bytes> + '_ {
     (0..payload.len())
-        .step_by(PAYLOAD_CHUNK_SIZE)
-        .map(move |start| payload.slice(start..(start + PAYLOAD_CHUNK_SIZE).min(payload.len())))
+        .step_by(CHUNK_SIZE)
+        .map(move |start| payload.slice(start..(start + CHUNK_SIZE).min(payload.len())))
 }
 
 /// A payload of about `mb` MB of 1 MB transactions in four namespaces, and its namespace table.

@@ -2696,10 +2696,12 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "bytes",
+ "futures",
  "hotshot-example-types",
  "hotshot-types",
  "prost",
  "thiserror 2.0.18",
+ "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

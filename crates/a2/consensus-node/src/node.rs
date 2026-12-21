@@ -54,7 +54,7 @@ use crate::{
     decided_state::EspressoState,
     initializer::{initializer, restored},
     node_state::node_state,
-    payloads::PayloadQueue,
+    payloads::{self, PayloadQueue},
     state_signer::{DecidedLeaf, StateSigner},
     store::{ConsensusStore, Import},
     writer::Writer,
@@ -90,6 +90,10 @@ pub struct Config {
 
     /// Where to serve the API of the deployment.
     pub api: SocketAddr,
+
+    /// Where to serve the payload stream for the deployment's stores, if they run in other
+    /// processes; one in the node's process takes the payloads from [`Local::payloads`].
+    pub payloads: Option<SocketAddr>,
 
     /// The URL of the deployment's API service, which the node's signed record tells the other
     /// validators. The node catches up on state and payloads from it first, then from the API
@@ -150,6 +154,7 @@ pub async fn run_with(
         store,
         bind,
         api,
+        payloads: payloads_addr,
         api_url,
         state_peers,
         catchup_base_timeout,
@@ -341,7 +346,6 @@ pub async fn run_with(
             membership,
             store: membership_store,
         },
-        payloads.clone(),
         coordinator.client_api().clone(),
         max_message,
         api,
@@ -354,6 +358,13 @@ pub async fn run_with(
             Err(err) => anyhow!(err).context("serving the API"),
         }
     });
+    if let Some(payloads_addr) = payloads_addr {
+        let (bound, server) = payloads::server::bind(payloads_addr, payloads.clone())
+            .await
+            .with_context(|| format!("binding the payload stream to {payloads_addr}"))?;
+        tracing::info!(addr = %bound, "serving the payload stream");
+        tasks.spawn(async move { match server.await {} });
+    }
     local(
         Local {
             payloads,

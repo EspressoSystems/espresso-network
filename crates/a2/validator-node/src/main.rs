@@ -393,6 +393,7 @@ async fn main() -> anyhow::Result<()> {
         store: consensus.consensus_store_path,
         bind: consensus.bind_address,
         api: consensus.consensus_api_address,
+        payloads: None,
         api_url: consensus.public_api_url,
         state_peers: consensus.state_peers,
         catchup_base_timeout: consensus.catchup_base_timeout,

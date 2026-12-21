@@ -11,7 +11,7 @@ use consensus_api::{
     DecideLogClient,
     proto::{
         BlocksFrontier, HeightRange, RewardBalance, State, blocks_frontier, body,
-        payload_offer::Event as OfferEvent, stake_table::Table, state,
+        stake_table::Table, state,
     },
 };
 use espresso_types::{
@@ -22,17 +22,14 @@ use futures::StreamExt;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_new_protocol::storage::ConsensusStorage;
 use hotshot_types::{
-    data::{EpochNumber, Leaf2},
+    data::{EpochNumber, Leaf2, VidCommitment},
     simple_certificate::Certificate1,
 };
 use tokio::time::timeout;
 use tonic::transport::{Channel, Server};
 
 use super::*;
-use crate::{
-    payloads::commitment,
-    writer::tests::{chain, service_record, settle, writer},
-};
+use crate::writer::tests::{chain, service_record, settle, writer};
 
 /// A source over entries held in memory.
 struct MemSource {
@@ -164,9 +161,9 @@ fn entry(height: u64) -> Decided {
     }
 }
 
-/// Serves `source` and `payloads` on a port of its own, and connects to it.
-async fn serve<S: Source>(source: Arc<S>, payloads: PayloadQueue) -> DecideLogClient<Channel> {
-    let (service, dispatcher) = service(source, payloads);
+/// Serves `source` on a port of its own, and connects to it.
+async fn serve<S: Source>(source: Arc<S>) -> DecideLogClient<Channel> {
+    let (service, dispatcher) = service(source);
     serve_service(DecideLogServer::new(service), dispatcher).await
 }
 
@@ -248,7 +245,7 @@ async fn subscribe_delivers_stored_then_new_entries() {
     let source = MemSource::new();
     source.decide(0);
     source.decide(1);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
 
     let mut stream = subscribe(&mut client, Some(0)).await;
     for height in [0, 1] {
@@ -269,7 +266,7 @@ async fn subscribe_delivers_stored_then_new_entries() {
 async fn starts_with_the_earliest_entry() {
     let source = MemSource::new();
     source.decide(5);
-    let mut client = serve(source, PayloadQueue::new().0).await;
+    let mut client = serve(source).await;
 
     let mut stream = subscribe(&mut client, Some(5)).await;
     assert_eq!(
@@ -283,7 +280,7 @@ async fn ack_reaches_the_source() {
     let source = MemSource::new();
     source.decide(0);
     source.decide(1);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
 
     source.decide(2);
     source.decide(3);
@@ -308,7 +305,7 @@ async fn a_late_entry_fills_its_height() {
     let source = MemSource::new();
     source.decide(3);
     source.decide(5);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe(&mut client, Some(3)).await;
     for height in [3, 5] {
         let Some(Event::Decided(decided)) = next_event(&mut stream).await else {
@@ -329,7 +326,7 @@ async fn a_late_entry_fills_its_height() {
 async fn a_late_entry_before_the_earliest_is_sent() {
     let source = MemSource::new();
     source.decide(11);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe(&mut client, Some(11)).await;
     assert_eq!(
         next_event(&mut stream).await,
@@ -349,7 +346,7 @@ async fn final_heights_get_nothing_late() {
     let source = MemSource::new();
     source.decide(3);
     source.decide(5);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe(&mut client, Some(3)).await;
     for _ in 0..2 {
         next_event(&mut stream).await.expect("an entry");
@@ -379,7 +376,7 @@ async fn a_stake_table_follows_its_membership() {
     let mut decided = entry(0);
     decided.epoch = 3;
     source.entries.lock().unwrap().insert(0, decided.clone());
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe(&mut client, Some(0)).await;
     assert_eq!(next_event(&mut stream).await, Some(Event::Decided(decided)));
     let stake_table = |membership: &'static [u8]| {
@@ -442,7 +439,7 @@ async fn stake_tables_and_records_follow_the_entries() {
     let mut decided = entry(0);
     decided.epoch = 3;
     source.entries.lock().unwrap().insert(0, decided.clone());
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
 
     let mut stream = subscribe(&mut client, Some(0)).await;
     assert_eq!(next_event(&mut stream).await, Some(Event::Decided(decided)));
@@ -504,7 +501,7 @@ async fn events_follow_the_subscribers_mark() {
     let source = MemSource::new();
     source.hold_events(5, (1..=5).map(|b| stake_event((b, 0))).collect());
     source.decide(0);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe_with(&mut client, Some(0), Some(2)).await;
     let expected: Vec<_> = (3..=5).map(|b| stake_event((b, 0))).collect();
     assert_eq!(next_events(&mut stream).await, (5, expected));
@@ -536,7 +533,7 @@ async fn events_come_in_pages() {
     all.push(stake_event((3, 0)));
     source.hold_events(3, all.clone());
     source.decide(0);
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut stream = subscribe(&mut client, Some(0)).await;
     let mut sent = Vec::new();
     loop {
@@ -558,7 +555,7 @@ async fn events_come_in_pages() {
 #[tokio::test]
 async fn subscriptions_share_the_entries() {
     let source = MemSource::new();
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut first = subscribe(&mut client, None).await;
     for height in 0..4 {
         source.decide(height);
@@ -594,7 +591,7 @@ async fn subscriptions_share_the_entries() {
 #[tokio::test]
 async fn progress_reaches_every_subscription() {
     let source = MemSource::new();
-    let mut client = serve(source.clone(), PayloadQueue::new().0).await;
+    let mut client = serve(source.clone()).await;
     let mut streams = [
         subscribe(&mut client, None).await,
         subscribe(&mut client, None).await,
@@ -611,77 +608,6 @@ async fn progress_reaches_every_subscription() {
             }
         }
     }
-}
-
-/// Payloads go to one subscription each, a store's acknowledgement reaches the writer, and a
-/// payload not acknowledged before its subscription ends goes to another.
-#[tokio::test]
-async fn payloads_are_taken_and_acknowledged() {
-    let (payloads, mut acks) = PayloadQueue::new();
-    let mut client = serve(MemSource::new(), payloads.clone()).await;
-    let offer = |view: u64| Offer {
-        view: ViewNumber::new(view),
-        commitment: commitment(view as u8),
-        ns_table: Bytes::from_static(b"ns"),
-        payload: Bytes::from(vec![view as u8; 10]),
-    };
-    let encoded = |view: u64| {
-        Bytes::from(bincode::serialize(&VidCommitment::V2(commitment(view as u8))).unwrap())
-    };
-    async fn next_offer(stream: &mut tonic::Streaming<PayloadOffer>) -> OfferEvent {
-        timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("an offer")
-            .unwrap()
-            .unwrap()
-            .event
-            .unwrap()
-    }
-    async fn take(stream: &mut tonic::Streaming<PayloadOffer>) -> (PayloadHead, Vec<u8>) {
-        let OfferEvent::Head(head) = next_offer(stream).await else {
-            panic!("expected a head");
-        };
-        let mut data = Vec::new();
-        while (data.len() as u64) < head.size {
-            let OfferEvent::Chunk(chunk) = next_offer(stream).await else {
-                panic!("expected a chunk");
-            };
-            data.extend_from_slice(&chunk.data);
-        }
-        (head, data)
-    }
-
-    let mut first = client
-        .take_payloads(TakePayloadsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    payloads.offer(offer(1));
-    let (head, data) = take(&mut first).await;
-    assert_eq!((head.view, &head.payload_commitment), (1, &encoded(1)));
-    assert_eq!(head.ns_table, Bytes::from_static(b"ns"));
-    assert_eq!(data, vec![1; 10]);
-    client
-        .ack_payload(AckPayloadRequest {
-            view: 1,
-            payload_commitment: encoded(1),
-        })
-        .await
-        .unwrap();
-    assert_eq!(acks.recv().await, Some((ViewNumber::new(1), commitment(1))));
-
-    // The first subscription takes the next one and ends without acknowledging it.
-    payloads.offer(offer(2));
-    let (head, _) = take(&mut first).await;
-    assert_eq!(head.view, 2);
-    let mut second = client
-        .take_payloads(TakePayloadsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    drop(first);
-    let (head, data) = take(&mut second).await;
-    assert_eq!((head.view, data), (2, vec![2; 10]));
 }
 
 /// The bytes of the entry the node sends of a decide log entry with every part present.
@@ -789,12 +715,7 @@ async fn serves_the_store_as_stores_read_it() {
         );
     }
     settle(&mut writer).await;
-    let (service, dispatcher) = server(
-        store.clone(),
-        100,
-        Arc::new(NoStakeTables),
-        PayloadQueue::new().0,
-    );
+    let (service, dispatcher) = server(store.clone(), 100, Arc::new(NoStakeTables));
     let mut client = serve_service(service, dispatcher).await;
     // The writer runs as in a node, applying what the service writes through it.
     tokio::spawn(async move {

@@ -1,9 +1,9 @@
 //! The payloads a consensus node hands its stores before their blocks are decided.
 //!
-//! The writer [offers](PayloadQueue::offer) each payload once. The subscriptions of the decide
-//! log service take them in turn, and a store acknowledges each payload once it is durable,
-//! which the writer learns from the [acknowledgements](Acks). A payload sent to a subscription
-//! that ends before it is acknowledged is offered again.
+//! The writer [offers](PayloadQueue::offer) each payload once. The connections of the
+//! [payload stream](server) take them in turn, and a store acknowledges each payload once it is
+//! durable, which the writer learns from the [acknowledgements](Acks). A payload sent to a
+//! subscription that ends before it is acknowledged is offered again.
 //!
 //! The queue holds every payload from its offer until its acknowledgement, and is
 //! [full](PayloadQueue::is_full) once it holds its capacity. Consensus then takes no input that
@@ -18,6 +18,8 @@ use std::{
 use bytes::Bytes;
 use hotshot_types::data::{VidCommitment2, ViewNumber};
 use tokio::sync::{Notify, mpsc};
+
+pub mod server;
 
 /// How many payloads a queue holds unacknowledged before it is full, unless configured
 /// otherwise. At the target payload size of 100 MiB, the queue holds at most about 5 GiB.
@@ -45,7 +47,7 @@ pub struct Offer {
 /// A payload a store reported durable: its view and commitment.
 pub type Acked = (ViewNumber, VidCommitment2);
 
-/// The payloads the writer offers, shared between the writer and the decide log service.
+/// The payloads the writer offers, shared between the writer and the payload stream.
 #[derive(Clone, Debug)]
 pub struct PayloadQueue {
     shared: Arc<Shared>,

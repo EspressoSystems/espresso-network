@@ -69,7 +69,8 @@ struct Options {
     #[arg(long, env = "ESPRESSO_STORE_SERVICE_SCAN_THREADS")]
     scan_threads: Option<NonZeroUsize>,
 
-    /// Where payloads from the decide log wait, durable, until they are uploaded.
+    /// Where payloads from the consensus node's payload stream wait, durable, until they are
+    /// uploaded.
     ///
     /// It is this service's own, and must outlive restarts of the service, such as a volume of
     /// its own: a payload staged here is reported durable to consensus. Required unless
@@ -81,8 +82,8 @@ struct Options {
     )]
     payload_dir: Option<PathBuf>,
 
-    /// Uploads each payload from the decide log before reporting it durable, instead of staging
-    /// it.
+    /// Uploads each payload from the consensus node's payload stream before reporting it durable,
+    /// instead of staging it.
     ///
     /// Consensus then waits for the upload before it votes. Suits a service on the consensus
     /// node's machine, where a staged copy would add nothing to the node's own.
@@ -108,12 +109,23 @@ struct Options {
     )]
     max_staged_bytes: Option<ByteSize>,
 
-    /// The address of the consensus node's API, to take a share of its decide log and its payloads
-    /// from.
+    /// The address of the consensus node's API, to take a share of its decide log from.
     ///
     /// Without it the service only serves the store.
-    #[arg(long, env = "ESPRESSO_STORE_SERVICE_CONSENSUS_API")]
+    #[arg(
+        long,
+        env = "ESPRESSO_STORE_SERVICE_CONSENSUS_API",
+        requires = "consensus_payloads"
+    )]
     consensus_api: Option<SocketAddr>,
+
+    /// The address of the consensus node's payload stream, to take a share of its payloads from.
+    #[arg(
+        long,
+        env = "ESPRESSO_STORE_SERVICE_CONSENSUS_PAYLOADS",
+        requires = "consensus_api"
+    )]
+    consensus_payloads: Option<SocketAddr>,
 
     /// How long to keep heights and payloads, such as `30days` or `12h`.
     ///
@@ -186,10 +198,10 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    if let Some(addr) = options.consensus_api {
-        tracing::info!(%addr, "taking a share of the decide log");
+    if let Some((addr, payloads_addr)) = options.consensus_api.zip(options.consensus_payloads) {
+        tracing::info!(%addr, %payloads_addr, "taking a share of the decide log and the payloads");
         let payloads = store.clone();
-        tasks.spawn(async move { ingest::payloads::run(addr, &payloads, limit).await });
+        tasks.spawn(async move { ingest::payloads::run(payloads_addr, &payloads, limit).await });
         let ingester = store.clone();
         tasks.spawn(async move {
             ingest::run(addr, &ingester)

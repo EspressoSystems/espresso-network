@@ -65,7 +65,10 @@ async fn leaves_out_a_decide_log_entry_that_does_not_decode() {
     );
     batch.put(&DECIDE_LOG, key::u64(2).to_vec(), encode(&entry).unwrap());
     store.store().apply(&batch).unwrap();
-    assert_eq!(store.decided_from(1, 1).unwrap(), std::slice::from_ref(&entry));
+    assert_eq!(
+        store.decided_from(1, 1).unwrap(),
+        std::slice::from_ref(&entry)
+    );
     assert_eq!(store.decided_from(0, 10).unwrap(), [entry.clone(), entry]);
 }
 

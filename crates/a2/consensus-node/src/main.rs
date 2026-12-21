@@ -51,6 +51,14 @@ struct Options {
     )]
     api_address: SocketAddr,
 
+    /// Where to serve the payload stream for the deployment's stores.
+    #[arg(
+        long,
+        env = "ESPRESSO_CONSENSUS_PAYLOAD_ADDRESS",
+        default_value = "127.0.0.1:9979"
+    )]
+    payload_address: SocketAddr,
+
     /// The URL of the deployment's API service, which the node's signed record tells the others.
     ///
     /// The node catches up on state and payloads from it first, then from the API services of the
@@ -121,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
         store: options.store_path,
         bind: options.bind_address,
         api: options.api_address,
+        payloads: Some(options.payload_address),
         api_url: options.public_api_url,
         state_peers: options.state_peers,
         catchup_base_timeout: options.catchup_base_timeout,

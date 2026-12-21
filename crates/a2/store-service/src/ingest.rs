@@ -9,7 +9,7 @@
 //! Each entry is checked against the blocks the store holds before and after it, so that a service
 //! pointed at the wrong node, or a store restored to the wrong place, does not mix two chains.
 //! What the node's own consensus sends is not verified otherwise. Entries carry no payloads: those
-//! come through the payload offers ([`payloads`]), to whichever service takes them.
+//! come through the node's payload stream ([`payloads`]), to whichever service takes them.
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 

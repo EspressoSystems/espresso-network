@@ -1,5 +1,4 @@
-//! The [`DecideLog`] service, which shares the decide log and the payloads out among the
-//! deployment's stores.
+//! The [`DecideLog`] service, which shares the decide log out among the deployment's stores.
 //!
 //! A dispatcher finds the entries of the decide log, also those of heights decided late, and
 //! queues each once. Each subscription takes what it is sent from that queue, one entry at a
@@ -20,21 +19,17 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use consensus_api::{
-    BODY_FORMAT, DecideLogServer, FINALITY_VIEWS, PAYLOAD_CHUNK_SIZE,
+    BODY_FORMAT, DecideLogServer, FINALITY_VIEWS,
     proto::{
-        AckPayloadRequest, AckRequest, AckResponse, Decided, PayloadChunk, PayloadHead,
-        PayloadOffer, Progress, ServiceRecords, StakeEvents, StakeTable, Start, SubscribeRequest,
-        SubscribeResponse, TakePayloadsRequest, decide_log_server::DecideLog,
-        payload_offer::Event as OfferEvent, subscribe_response::Event,
+        AckRequest, AckResponse, Decided, Progress, ServiceRecords, StakeEvents, StakeTable, Start,
+        SubscribeRequest, SubscribeResponse, decide_log_server::DecideLog,
+        subscribe_response::Event,
     },
 };
 use consensus_store::Store;
 use espresso_types::v0_3::EventKey;
 use futures::{Stream, StreamExt, stream};
-use hotshot_types::{
-    data::{VidCommitment, ViewNumber},
-    traits::node_implementation::NodeType,
-};
+use hotshot_types::traits::node_implementation::NodeType;
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -44,10 +39,7 @@ use tracing::warn;
 
 pub use self::source::StakeTables;
 use self::{source::StoreSource, work::WorkQueue};
-use crate::{
-    payloads::{Offer, PayloadQueue},
-    store::ConsensusStore,
-};
+use crate::store::ConsensusStore;
 
 mod source;
 mod work;
@@ -88,7 +80,7 @@ const EVENTS_BYTES: usize = match cfg!(test) {
 /// How long the dispatcher waits before reading the store again after a read failed.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// The gRPC service over `store` and `payloads`, and the dispatcher that finds the entries its
+/// The gRPC service over `store`, and the dispatcher that finds the entries its
 /// subscriptions share out, which must run as long as the service.
 ///
 /// The chain of `store` has epochs of `epoch_height` blocks, and the subscriptions get the stake
@@ -97,13 +89,12 @@ pub fn server<T: NodeType, S: Store>(
     store: ConsensusStore<T, S>,
     epoch_height: u64,
     stake_tables: Arc<dyn StakeTables>,
-    payloads: PayloadQueue,
 ) -> (
     DecideLogServer<impl DecideLog>,
     impl Future<Output = ()> + Send,
 ) {
     let source = StoreSource::new(store, epoch_height, stake_tables);
-    let (service, dispatcher) = service(Arc::new(source), payloads);
+    let (service, dispatcher) = service(Arc::new(source));
     (DecideLogServer::new(service), dispatcher)
 }
 
@@ -140,11 +131,8 @@ trait Source: Send + Sync + 'static {
     ) -> anyhow::Result<membership::StakeEvents>;
 }
 
-/// The service over `source` and `payloads`, and its dispatcher.
-fn service<S: Source>(
-    source: Arc<S>,
-    payloads: PayloadQueue,
-) -> (Service<S>, impl Future<Output = ()> + Send) {
+/// The service over `source`, and its dispatcher.
+fn service<S: Source>(source: Arc<S>) -> (Service<S>, impl Future<Output = ()> + Send) {
     let work = WorkQueue::new(BATCH);
     let (progress, progress_rx) = watch::channel(0);
     let dispatcher = Dispatcher::new(source.clone(), work.clone(), progress);
@@ -152,7 +140,6 @@ fn service<S: Source>(
         source,
         work,
         progress: progress_rx,
-        payloads,
     };
     (service, dispatcher.run())
 }
@@ -166,9 +153,6 @@ struct Service<S> {
 
     /// The view of the newest entry the dispatcher found.
     progress: watch::Receiver<u64>,
-
-    /// The payloads offered before their blocks are decided.
-    payloads: PayloadQueue,
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -176,7 +160,6 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 #[async_trait]
 impl<S: Source> DecideLog for Service<S> {
     type SubscribeStream = BoxStream<SubscribeResponse>;
-    type TakePayloadsStream = BoxStream<PayloadOffer>;
 
     async fn subscribe(
         &self,
@@ -219,41 +202,6 @@ impl<S: Source> DecideLog for Service<S> {
             .map(|range| range.start..range.end)
             .collect();
         self.source.ack(ranges).await.map_err(internal)?;
-        Ok(Response::new(AckResponse {}))
-    }
-
-    async fn take_payloads(
-        &self,
-        _: Request<TakePayloadsRequest>,
-    ) -> Result<Response<Self::TakePayloadsStream>, Status> {
-        let (tx, rx) = mpsc::channel(BATCH);
-        let mut taker = self.payloads.subscribe();
-        // Runs as part of the stream, and stops with it, giving back what was not acknowledged.
-        let feed = async move {
-            loop {
-                let offer = taker.next().await;
-                if send_offer(&tx, &offer).await.is_err() {
-                    return;
-                }
-            }
-        };
-        let feed = stream::once(feed).filter_map(|()| async { None });
-        Ok(Response::new(Box::pin(stream::select(
-            receiver_stream(rx),
-            feed,
-        ))))
-    }
-
-    /// An acknowledgement of a payload the queue does not hold, or names in a way this node
-    /// never sends, is ignored: it frees nothing.
-    async fn ack_payload(
-        &self,
-        request: Request<AckPayloadRequest>,
-    ) -> Result<Response<AckResponse>, Status> {
-        let r = request.into_inner();
-        if let Ok(VidCommitment::V2(commitment)) = bincode::deserialize(&r.payload_commitment) {
-            self.payloads.ack((ViewNumber::new(r.view), commitment));
-        }
         Ok(Response::new(AckResponse {}))
     }
 }
@@ -659,38 +607,6 @@ impl<S: Source> Feed<S> {
             },
         }
     }
-}
-
-/// Sends `offer` as its head and then its chunks.
-async fn send_offer(
-    tx: &mpsc::Sender<Result<PayloadOffer, Status>>,
-    offer: &Offer,
-) -> Result<(), Stop> {
-    let send = |event| async {
-        tx.send(Ok(PayloadOffer { event: Some(event) }))
-            .await
-            .map_err(|_| Stop)
-    };
-    let payload_commitment = bincode::serialize(&VidCommitment::V2(offer.commitment))
-        .expect("a commitment encodes")
-        .into();
-    send(OfferEvent::Head(PayloadHead {
-        view: *offer.view,
-        payload_commitment,
-        ns_table: offer.ns_table.clone(),
-        size: offer.payload.len() as u64,
-    }))
-    .await?;
-    let mut start = 0;
-    while start < offer.payload.len() {
-        let end = (start + PAYLOAD_CHUNK_SIZE).min(offer.payload.len());
-        send(OfferEvent::Chunk(PayloadChunk {
-            data: offer.payload.slice(start..end),
-        }))
-        .await?;
-        start = end;
-    }
-    Ok(())
 }
 
 fn receiver_stream<T: Send + 'static>(rx: mpsc::Receiver<Result<T, Status>>) -> BoxStream<T> {

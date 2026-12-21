@@ -1,5 +1,6 @@
 //! The consensus node's API for its deployment: the decide log for the stores, and transaction
-//! submission for the API services. It listens only on the deployment's private network.
+//! submission for the API services. It listens only on the deployment's private network, as does
+//! the [payload stream](crate::payloads::server).
 
 use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc};
 
@@ -28,13 +29,12 @@ use tonic::{Request, Response, Status};
 
 use crate::{
     decide_log::{self, StakeTables},
-    payloads::PayloadQueue,
     store::ConsensusStore,
 };
 
-/// Binds the API to `addr`: the decide log over `store`, with `stake_tables` and the payloads of
-/// `payloads`, and transaction submission to the coordinator behind
-/// `client`, of transactions in requests of up to `max_message` bytes.
+/// Binds the API to `addr`: the decide log over `store`, with `stake_tables`, and transaction
+/// submission to the coordinator behind `client`, of transactions in requests of up to
+/// `max_message` bytes.
 ///
 /// Returns the address it is bound to, which differs from `addr` for port 0, and the server,
 /// which runs until it fails.
@@ -42,7 +42,6 @@ pub fn bind<S: Store>(
     store: ConsensusStore<SeqTypes, S>,
     epoch_height: u64,
     stake_tables: MembershipStakeTables,
-    payloads: PayloadQueue,
     client: ClientApi<SeqTypes>,
     max_message: NonZeroUsize,
     addr: SocketAddr,
@@ -53,8 +52,7 @@ pub fn bind<S: Store>(
     // Without TCP_NODELAY a small answer waits for the client's delayed acknowledgement.
     let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
     let bound = incoming.local_addr()?;
-    let (decide_log, dispatcher) =
-        decide_log::server(store, epoch_height, Arc::new(stake_tables), payloads);
+    let (decide_log, dispatcher) = decide_log::server(store, epoch_height, Arc::new(stake_tables));
     let server = tonic::transport::Server::builder()
         .add_service(decide_log)
         .add_service(transactions(client, max_message))

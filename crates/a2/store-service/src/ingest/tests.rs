@@ -15,12 +15,12 @@ use bytes::Bytes;
 use committable::Committable;
 use consensus_api::{
     BODY_FORMAT, DecideLogServer,
+    payloads::{PayloadAck, PayloadHead, read_frame, write_payload},
     proto::{
-        self as proto, AckPayloadRequest, AckRequest, AckResponse, BlocksFrontier, Body, Decided,
-        PayloadChunk, PayloadHead, PayloadOffer, Progress, RewardBalance, ServiceRecords,
-        StakeEvents, StakeTable, Start, State, SubscribeRequest, SubscribeResponse,
-        TakePayloadsRequest, blocks_frontier, body, decide_log_server::DecideLog, payload_offer,
-        stake_table, state, subscribe_response::Event, vid_common,
+        self as proto, AckRequest, AckResponse, BlocksFrontier, Body, Decided, Progress,
+        RewardBalance, ServiceRecords, StakeEvents, StakeTable, Start, State, SubscribeRequest,
+        SubscribeResponse, blocks_frontier, body, decide_log_server::DecideLog, stake_table, state,
+        subscribe_response::Event, vid_common,
     },
 };
 use espresso_types::{
@@ -46,7 +46,7 @@ use store_api::{
     BlockState, EpochMembership, Item, Missing, Order, Part, PayloadSource, Store, wire,
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::watch,
     time::{sleep, timeout},
 };
@@ -97,23 +97,15 @@ async fn takes_and_acknowledges_offered_payloads() {
     let items = chain(2).await;
     let commitment = items[1].proposal.payload_commitment();
     let encoded = wire::encode(&commitment).unwrap();
-    // The second chunk is as large as a consensus node sends.
-    let payload = Bytes::from(vec![7; consensus_api::PAYLOAD_CHUNK_SIZE + 3]);
+    // Longer than a chunk the service reads.
+    let payload = Bytes::from(vec![7; consensus_api::payloads::CHUNK_SIZE + 3]);
     let head = PayloadHead {
         view: 1,
         payload_commitment: encoded.clone(),
         ns_table: Bytes::copy_from_slice(&Payload::empty().1.encode()),
         size: payload.len() as u64,
     };
-    offers
-        .unbounded_send(payload_offer::Event::Head(head))
-        .unwrap();
-    for data in [payload.slice(..3), payload.slice(3..)] {
-        let chunk = PayloadChunk { data };
-        offers
-            .unbounded_send(payload_offer::Event::Chunk(chunk))
-            .unwrap();
-    }
+    offers.unbounded_send((head, payload.clone())).unwrap();
     eventually(async || log.acked_payloads() == vec![(1, encoded.clone())]).await;
     let Some(PayloadSource::Chunks(chunks)) = store.payload(&commitment, None).await.unwrap()
     else {
@@ -135,7 +127,7 @@ async fn takes_and_acknowledges_offered_payloads() {
     let totals = store.totals(BlockNumber::new(1)..=BlockNumber::new(1), None);
     assert_eq!(totals.await.unwrap().refused, 1);
 
-    // An empty payload is complete with its head; an empty chunk after it does no harm.
+    // An empty payload is complete with its head, and the next head follows it.
     let empty = Payload::empty().1;
     let head = PayloadHead {
         view: 2,
@@ -143,29 +135,21 @@ async fn takes_and_acknowledges_offered_payloads() {
         ns_table: Bytes::copy_from_slice(&empty.encode()),
         size: 0,
     };
-    let chunk = PayloadChunk { data: Bytes::new() };
-    offers
-        .unbounded_send(payload_offer::Event::Head(head.clone()))
-        .unwrap();
-    offers
-        .unbounded_send(payload_offer::Event::Chunk(chunk))
-        .unwrap();
+    offers.unbounded_send((head.clone(), Bytes::new())).unwrap();
     let mut second = head;
     second.view = 3;
     second.payload_commitment = wire::encode(&payload_commitment(9)).unwrap();
-    offers
-        .unbounded_send(payload_offer::Event::Head(second))
-        .unwrap();
+    offers.unbounded_send((second, Bytes::new())).unwrap();
     eventually(async || log.acked_payloads().len() == 3).await;
 }
 
-/// A service whose staging area is full gives its payload stream back after the acknowledgement
-/// that filled it, so that consensus hands the next payloads to other services, and takes
-/// payloads again once uploads bring it a quarter below the limit.
+/// A service whose staging area is full closes its payload stream after the acknowledgement that
+/// filled it, so that consensus hands the next payloads to other services, and takes payloads
+/// again once uploads bring it a quarter below the limit.
 #[tokio::test]
 async fn takes_no_payloads_while_the_staging_area_is_full() {
     let (log, _entries, offers) = FakeLog::new();
-    let addr = serve(&log).await;
+    let addr = serve_payloads(&log).await;
     let (staged, staged_rx) = watch::channel(0);
     let limit = payloads::StagingLimit {
         staged: StagedBytes::from_receiver(staged_rx),
@@ -185,9 +169,7 @@ async fn takes_no_payloads_while_the_staging_area_is_full() {
         ns_table: Bytes::copy_from_slice(&empty.encode()),
         size: 0,
     };
-    offers
-        .unbounded_send(payload_offer::Event::Head(head))
-        .unwrap();
+    offers.unbounded_send((head, Bytes::new())).unwrap();
     eventually(async || log.acked_payloads() == vec![(2, encoded.clone())]).await;
     eventually(async || offers.is_closed()).await;
     sleep(Duration::from_millis(200)).await;
@@ -477,26 +459,27 @@ fn reads_the_entries_consensus_nodes_send() {
     }
 }
 
-/// A decide log that sends what the test gives it to its first subscriptions, and records what
-/// was acknowledged.
+/// A decide log and payload stream that send what the test gives them to their first
+/// subscription and connection, and record what was acknowledged.
 #[derive(Default)]
 struct FakeLog {
     entries: Mutex<Option<UnboundedReceiver<Event>>>,
-    offers: Mutex<Option<UnboundedReceiver<payload_offer::Event>>>,
+    offers: Mutex<Option<UnboundedReceiver<(PayloadHead, Bytes)>>>,
     acked: Mutex<Vec<(u64, u64)>>,
     acked_payloads: Mutex<Vec<(u64, Bytes)>>,
 
-    /// How many payload streams were opened.
+    /// How many connections to the payload stream were opened.
     payload_streams: AtomicUsize,
     events_until: Mutex<Vec<Option<u64>>>,
 }
 
 impl FakeLog {
-    /// The log, and where to send what its first subscriptions to entries and payloads get.
+    /// The log, and where to send what its first subscription to entries and its first
+    /// connection for payloads get.
     fn new() -> (
         Arc<Self>,
         UnboundedSender<Event>,
-        UnboundedSender<payload_offer::Event>,
+        UnboundedSender<(PayloadHead, Bytes)>,
     ) {
         let (entries, entries_rx) = unbounded();
         let (offers, offers_rx) = unbounded();
@@ -515,12 +498,38 @@ impl FakeLog {
     fn acked_payloads(&self) -> Vec<(u64, Bytes)> {
         self.acked_payloads.lock().unwrap().clone()
     }
+
+    /// Sends `socket` the payloads the test offers, if it is the first connection, and records
+    /// its acknowledgements, until it closes.
+    async fn take_payloads(&self, socket: TcpStream) {
+        let (mut reader, mut writer) = socket.into_split();
+        let offers = self.offers.lock().unwrap().take();
+        let send = async {
+            if let Some(mut offers) = offers {
+                while let Some((head, payload)) = offers.next().await {
+                    if write_payload(&mut writer, &head, &payload).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        let acks = async {
+            while let Ok(Some(ack)) = read_frame::<PayloadAck>(&mut reader).await {
+                let mut acked = self.acked_payloads.lock().unwrap();
+                acked.push((ack.view, ack.payload_commitment));
+            }
+        };
+        tokio::select! {
+            () = send => {},
+            () = acks => {},
+        }
+    }
 }
 
 #[tonic::async_trait]
 impl DecideLog for FakeLog {
     type SubscribeStream = BoxStream<'static, Result<SubscribeResponse, Status>>;
-    type TakePayloadsStream = BoxStream<'static, Result<PayloadOffer, Status>>;
 
     async fn subscribe(
         &self,
@@ -543,40 +552,17 @@ impl DecideLog for FakeLog {
         acked.extend(ranges.into_iter().map(|range| (range.start, range.end)));
         Ok(Response::new(AckResponse {}))
     }
-
-    async fn take_payloads(
-        &self,
-        _: Request<TakePayloadsRequest>,
-    ) -> Result<Response<Self::TakePayloadsStream>, Status> {
-        self.payload_streams.fetch_add(1, Ordering::SeqCst);
-        let taken = self.offers.lock().unwrap().take();
-        let events = match taken {
-            Some(events) => events.boxed(),
-            None => stream::pending().boxed(),
-        };
-        let offers = events.map(|event| Ok(PayloadOffer { event: Some(event) }));
-        Ok(Response::new(offers.boxed()))
-    }
-
-    async fn ack_payload(
-        &self,
-        request: Request<AckPayloadRequest>,
-    ) -> Result<Response<AckResponse>, Status> {
-        let request = request.into_inner();
-        let mut acked = self.acked_payloads.lock().unwrap();
-        acked.push((request.view, request.payload_commitment));
-        Ok(Response::new(AckResponse {}))
-    }
 }
 
 /// A store in memory that ingests entries and payloads from `log`.
 async fn ingesting(log: &Arc<FakeLog>) -> LocalStore {
     let addr = serve(log).await;
+    let payloads_addr = serve_payloads(log).await;
     let store = memory_store(None);
     let ingesting = store.clone();
     tokio::spawn(async move { super::run(addr, &ingesting).await });
     let taking = store.clone();
-    tokio::spawn(async move { payloads::run(addr, &taking, None).await });
+    tokio::spawn(async move { payloads::run(payloads_addr, &taking, None).await });
     store
 }
 
@@ -676,4 +662,20 @@ async fn chain(n: u64) -> Vec<Item> {
         items.push(Item { proposal, cert1 });
     }
     items
+}
+
+/// The payload stream of `log`, served on a port of its own.
+async fn serve_payloads(log: &Arc<FakeLog>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            log.payload_streams.fetch_add(1, Ordering::SeqCst);
+            let log = log.clone();
+            tokio::spawn(async move { log.take_payloads(socket).await });
+        }
+    });
+    addr
 }
