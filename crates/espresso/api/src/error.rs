@@ -17,6 +17,12 @@ pub enum AvailabilityError {
     /// Pruned by this node (410).
     #[error("{0}")]
     Pruned(String),
+    /// The node cannot answer right now, retrying later can succeed (503).
+    #[error("{0}")]
+    Unavailable(String),
+    /// The node does not serve this (501).
+    #[error("{0}")]
+    NotImplemented(String),
 }
 
 /// Why a node refused a transaction. Downcast by [`classify`] to pick the status code.
@@ -43,6 +49,26 @@ pub enum ApiError {
     Internal(anyhow::Error),
     /// The node cannot serve the request right now (maps to 503 Service Unavailable / UNAVAILABLE)
     Unavailable(anyhow::Error),
+    /// The node does not serve the request (maps to 501 Not Implemented / UNIMPLEMENTED)
+    NotImplemented(anyhow::Error),
+}
+
+impl ApiError {
+    /// This error, or [`ApiError::NotImplemented`] if it says that the state does not serve what
+    /// was asked. Routes that give every failure one kind still answer 501 then.
+    pub(crate) fn or_not_implemented(self) -> Self {
+        match self {
+            ApiError::BadRequest(err) | ApiError::Internal(err)
+                if matches!(
+                    err.downcast_ref::<AvailabilityError>(),
+                    Some(AvailabilityError::NotImplemented(_))
+                ) =>
+            {
+                ApiError::NotImplemented(err)
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -52,7 +78,8 @@ impl fmt::Display for ApiError {
             | ApiError::NotFound(err)
             | ApiError::Gone(err)
             | ApiError::Internal(err)
-            | ApiError::Unavailable(err) => {
+            | ApiError::Unavailable(err)
+            | ApiError::NotImplemented(err) => {
                 // Both transports render handler errors through this impl (v1 via the axum
                 // handlers, v2 via `to_status`), so a provider credential in the message is
                 // removed once, here.
@@ -69,7 +96,8 @@ impl std::error::Error for ApiError {
             | ApiError::NotFound(err)
             | ApiError::Gone(err)
             | ApiError::Internal(err)
-            | ApiError::Unavailable(err) => err.source(),
+            | ApiError::Unavailable(err)
+            | ApiError::NotImplemented(err) => err.source(),
         }
     }
 }
@@ -90,6 +118,8 @@ pub fn classify(err: anyhow::Error) -> ApiError {
         Some(AvailabilityError::RangeExceeded(_) | AvailabilityError::BadRequest(_)) => {
             ApiError::BadRequest(err)
         },
+        Some(AvailabilityError::Unavailable(_)) => ApiError::Unavailable(err),
+        Some(AvailabilityError::NotImplemented(_)) => ApiError::NotImplemented(err),
         None => ApiError::Internal(err),
     }
 }
@@ -105,6 +135,7 @@ pub fn to_status(err: anyhow::Error) -> tonic::Status {
         ApiError::BadRequest(_) => tonic::Status::invalid_argument(message),
         ApiError::Internal(_) => tonic::Status::internal(message),
         ApiError::Unavailable(_) => tonic::Status::unavailable(message),
+        ApiError::NotImplemented(_) => tonic::Status::unimplemented(message),
     }
 }
 

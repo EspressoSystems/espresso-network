@@ -5,6 +5,12 @@ version     = { workspace = true }
 authors     = { workspace = true }
 edition     = { workspace = true }
 
+[features]
+default = ["compat"]
+# What a network with main's nodes and main's API clients needs: `--compat`, which serves the v1
+# API and what main's nodes ask of a peer.
+compat = []
+
 [dependencies]
 anyhow                      = { workspace = true }
 axum                        = { workspace = true }
@@ -52,6 +58,7 @@ hotshot-contract-adapter   = { workspace = true }
 http-client                = { workspace = true }
 membership                 = { workspace = true }
 object_store               = { workspace = true }
+serde                      = { workspace = true }
 store-service              = { workspace = true }
 tokio                      = { workspace = true, features = ["test-util"] }
 vbs                        = { workspace = true }

@@ -255,9 +255,11 @@ struct ApiOptions {
     #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_BOOTSTRAP", value_delimiter = ',')]
     bootstrap: Vec<Url>,
 
-    /// Serves what main's nodes ask of a peer too: the v1 catchup paths and the whole network
-    /// config. For a network where some nodes still run main's node. The v1 paths the relay server
-    /// and the prover read are served without it.
+    /// Serves the v1 API, for clients of main's API, and what main's nodes ask of a peer: the v1
+    /// catchup paths and the whole network config. For a network where some nodes still run
+    /// main's node, or clients still read v1. The v1 paths the relay server and the prover read are
+    /// served without it.
+    #[cfg(feature = "compat")]
     #[arg(long, env = "ESPRESSO_VALIDATOR_NODE_COMPAT")]
     compat: bool,
 }
@@ -533,8 +535,8 @@ async fn take_payloads(
 /// Serves the API over `store` on `listener`, submitting transactions to the consensus node's API
 /// at `consensus`, and repairs the store with `repair`, if any, until either fails.
 ///
-/// It names the bootstrap services of `options`, and serves what main's nodes ask of a peer if
-/// `options.compat` is set.
+/// It names the bootstrap services of `options`, and serves the v1 API and what main's nodes ask of
+/// a peer if `options.compat` is set.
 async fn serve_api(
     store: Arc<dyn Store>,
     consensus: SocketAddr,
@@ -555,8 +557,9 @@ async fn serve_api(
         compat = compat.with_certs(repair.certs());
     }
     let mut api = api.with_compat(compat);
+    #[cfg(feature = "compat")]
     if options.compat {
-        api = api.with_main_nodes();
+        api = api.with_main_nodes().with_v1();
     }
     if let Some(metrics) = &metrics {
         api = api.with_metrics(&**metrics);

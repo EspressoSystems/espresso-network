@@ -15,11 +15,12 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use committable::Committable;
 use espresso_api::{NsPlace, error::to_status, proto};
 use espresso_types::{Header, NamespaceId, Payload, PayloadByteLen, SeqTypes, Transaction};
 use futures::stream::{self, BoxStream, StreamExt};
 use hotshot_query_service_types::availability::{
-    BlockQueryData, LeafQueryData, VidCommonQueryData,
+    BlockQueryData, BlockSummaryQueryData, LeafQueryData, NamespaceInfo, VidCommonQueryData,
 };
 use hotshot_types::{
     data::{BlockNumber, VidCommon},
@@ -441,7 +442,7 @@ impl Reader {
         &self,
         height: u64,
         wait: Wait,
-    ) -> Result<Option<proto::BlockSummaryResponse>, Status> {
+    ) -> Result<Option<BlockSummaryQueryData<SeqTypes>>, Status> {
         let deadline = wait.deadline();
         let (item, parts) = self
             .stored(height, deadline, |parts| parts.payload_info.is_some())
@@ -452,18 +453,20 @@ impl Reader {
             return Ok(None);
         };
         let namespaces = totals.namespaces.into_iter().map(|(namespace, totals)| {
-            let info = proto::NamespaceInfo {
+            let info = NamespaceInfo {
                 num_transactions: totals.transactions,
                 size: totals.bytes,
             };
             (namespace, info)
         });
-        Ok(Some(espresso_api::block_summary_by_info(
-            item.proposal.block_header(),
-            info.size,
-            info.num_transactions,
-            namespaces,
-        )))
+        let header = item.proposal.block_header().clone();
+        Ok(Some(BlockSummaryQueryData {
+            hash: header.commit(),
+            header,
+            size: info.size,
+            num_transactions: info.num_transactions,
+            namespaces: namespaces.collect(),
+        }))
     }
 
     /// The transactions of the block at `height`, those of `namespace` only if given, or `None`

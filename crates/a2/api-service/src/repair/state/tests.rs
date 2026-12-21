@@ -4,8 +4,8 @@ use alloy::primitives::Address;
 use committable::Committable;
 use espresso_api::proto::{self, catchup_service_server::CatchupService};
 use espresso_types::{
-    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, ChainConfig, FeeAccount, FeeAmount, Header,
-    NodeState, ValidatedState,
+    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleTree, FeeAccount, FeeAmount, Header, NodeState,
+    ValidatedState,
     v0_3::RewardAmount,
     v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardAccountV2, RewardMerkleTreeV2},
 };
@@ -267,7 +267,7 @@ async fn serves_no_v1_catchup_paths_unless_asked() {
     let chain = Chain::new(4, |_| true).await;
     let store = chain.store(|_| true).await;
     chain.follower(&store, vec![]).pass().await.unwrap();
-    let url = v1_catchup(&store, false).await;
+    let url = v1_catchup(&store, |api| api).await;
     let config = chain.blocks[3].state.chain_config;
     let status = reqwest::get(format!("{url}/v1/catchup/chain-config/{}", config.commit()))
         .await
@@ -283,12 +283,13 @@ async fn serves_no_v1_catchup_paths_unless_asked() {
 
 /// Catchup serves the state the store keeps over main's v1 paths, by height, and not that of
 /// heights it does not keep.
+#[cfg(feature = "compat")]
 #[tokio::test]
 async fn serves_the_v1_catchup_paths() {
     let chain = Chain::new(4, |_| true).await;
     let store = chain.store(|_| true).await;
     chain.follower(&store, vec![]).pass().await.unwrap();
-    let url = v1_catchup(&store, true).await;
+    let url = v1_catchup(&store, ApiService::with_main_nodes).await;
     let client = reqwest::Client::new();
 
     let frontier: serde_json::Value = client
@@ -303,7 +304,7 @@ async fn serves_the_v1_catchup_paths() {
     assert_eq!(frontier, expected);
 
     let config = chain.blocks[3].state.chain_config;
-    let served: ChainConfig = client
+    let served: espresso_types::ChainConfig = client
         .get(format!("{url}/v1/catchup/chain-config/{}", config.commit()))
         .send()
         .await
@@ -542,17 +543,15 @@ fn follower(store: &LocalStore, peers: Vec<Url>, genesis: GenesisState) -> State
     StateFollower::new(store, peers, genesis, "me".into())
 }
 
-/// Serves the API with the v1 paths of a [`Compat`] over `store`, and what main's nodes ask if
-/// `main_nodes`, returning the base URL.
-async fn v1_catchup(store: &LocalStore, main_nodes: bool) -> String {
+/// Serves the API with the v1 paths of a [`Compat`] over `store`, as `configure` makes it, returning
+/// the base URL.
+async fn v1_catchup(store: &LocalStore, configure: fn(ApiService) -> ApiService) -> String {
     let consensus = "http://127.0.0.1:1".parse().unwrap();
     let store: Arc<dyn Store> = Arc::new(store.clone());
-    let mut api = ApiService::new(store.clone(), &consensus, 10)
+    let api = ApiService::new(store.clone(), &consensus, 10)
         .unwrap()
         .with_compat(Compat::new(store, NetworkConfig::default()));
-    if main_nodes {
-        api = api.with_main_nodes();
-    }
+    let api = configure(api);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(api.serve(listener));

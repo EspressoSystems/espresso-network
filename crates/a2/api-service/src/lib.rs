@@ -9,9 +9,10 @@
 //!
 //! Besides the v2 services of `espresso-api`, it serves the chain service of `chain-api` over gRPC,
 //! which other API services fill the gaps of their stores from, and, if given a [`Compat`], the v1
-//! paths the state relay server and the light client prover read. In a network where some nodes
-//! still run main's node, it can also serve what those nodes ask of a peer: the v1 catchup paths,
-//! for state, and the whole network config, to start from. A
+//! paths the state relay server and the light client prover read. With the `compat` feature, it can
+//! also serve what main's nodes ask of a peer, in a network where some nodes still run main's node:
+//! the v1 catchup paths, for state, and the whole network config, to start from. It can serve the
+//! v1 API to main's API clients too, as far as the store has what v1 answers. A
 //! [`Repair`] fills the gaps of its own store from them, and with [`Certs`] a read of a
 //! certificate the store lacks asks them for it.
 
@@ -45,6 +46,8 @@ mod request;
 mod server;
 mod status;
 mod submit;
+#[cfg(feature = "compat")]
+mod v1;
 
 use catchup::Catchup;
 pub use compat::Compat;
@@ -68,7 +71,12 @@ pub struct ApiService {
     compat: Option<Arc<Compat>>,
 
     /// Whether what main's nodes ask of a peer is served.
+    #[cfg(feature = "compat")]
     main_nodes: bool,
+
+    /// Whether the v1 API is served.
+    #[cfg(feature = "compat")]
+    v1: bool,
 
     /// The certificates the store lacks, from peers, if the API asks them.
     certs: Option<Arc<Certs>>,
@@ -91,7 +99,10 @@ impl ApiService {
             epoch_height,
             consensus: submit::client(consensus)?,
             compat: None,
+            #[cfg(feature = "compat")]
             main_nodes: false,
+            #[cfg(feature = "compat")]
+            v1: false,
             certs: None,
             bootstrap: Vec::new(),
             metrics: None,
@@ -127,15 +138,30 @@ impl ApiService {
     /// These are the v1 catchup paths, which they ask for state when they list this service among
     /// their state peers, and the whole network config at the v1 hotshot config path of
     /// [`Compat`], which they start from when they list it among their config peers.
+    #[cfg(feature = "compat")]
     pub fn with_main_nodes(mut self) -> Self {
         self.main_nodes = true;
+        self
+    }
+
+    /// Also serves the v1 API, for clients of main's API.
+    ///
+    /// It answers what the store has as main's API answers it. What it does not serve yet is
+    /// answered with 501, and stays so for what the store does not keep.
+    #[cfg(feature = "compat")]
+    pub fn with_v1(mut self) -> Self {
+        self.v1 = true;
         self
     }
 
     /// Serves the API on `listener`, and follows the store, until serving fails.
     pub async fn serve(mut self, listener: TcpListener) -> anyhow::Result<()> {
         let follower = self.follower.take().expect("an API service is served once");
-        let (compat, main_nodes) = (self.compat.clone(), self.main_nodes);
+        #[cfg(feature = "compat")]
+        let (main_nodes, v1) = (self.main_nodes, self.v1);
+        #[cfg(not(feature = "compat"))]
+        let (main_nodes, v1) = (false, false);
+        let compat = self.compat.clone();
         let catchup = Arc::new(Catchup::new(
             self.reader.store().clone(),
             self.certs.clone(),
@@ -161,10 +187,16 @@ impl ApiService {
                 catchup.clone(),
             ));
         if let Some(compat) = compat {
-            rest = rest.merge(compat.router(main_nodes));
+            rest = rest.merge(compat.router(main_nodes, v1));
         }
-        if main_nodes {
-            rest = rest.merge(espresso_api::router_catchup_v1(catchup.clone()));
+        #[cfg(feature = "compat")]
+        {
+            if main_nodes {
+                rest = rest.merge(espresso_api::router_catchup_v1(catchup.clone()));
+            }
+            if v1 {
+                rest = rest.merge(v1::router(service.clone()));
+            }
         }
         let mut grpc = tonic::service::Routes::builder();
         grpc.add_service(AvailabilityServiceServer::from_arc(service.clone()))

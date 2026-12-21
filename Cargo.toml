@@ -242,6 +242,7 @@ hotshot-state-prover = { path = "crates/hotshot-state-prover" }
 hotshot-types = { path = "crates/hotshot/types" }
 hotshot-utils = { path = "crates/hotshot/utils" }
 http = "1"
+hyper = "1"
 http-client = { path = "crates/http-client" }
 http-wire = { path = "crates/http-wire", default-features = false }
 humantime = "2"

@@ -12,13 +12,14 @@ use espresso_api::{
     proto::{self, node_service_server::NodeService},
     v1::node::StakeTableWithEpochNumber,
 };
-use espresso_types::{Header, SeqTypes};
+use espresso_types::{Header, SeqTypes, v0_3::RegisteredValidator};
 use hotshot_query_service_types::node::{
     Limits, ResourceSyncStatus, SyncStatus, SyncStatusQueryData, SyncStatusRange,
     TimeWindowQueryData,
 };
 use hotshot_types::{
     data::{BlockNumber, EpochNumber},
+    signature_key::BLSPubKey,
     traits::block_contents::BlockHeader,
     utils::epoch_from_block_number,
 };
@@ -33,10 +34,10 @@ use crate::{
 };
 
 /// The most headers a header window holds, as in main's query service.
-const WINDOW_LIMIT: usize = 500;
+pub(crate) const WINDOW_LIMIT: usize = 500;
 
 /// The most validators a page of all registered validators holds, as in main's API.
-const VALIDATORS_LIMIT: u64 = 1000;
+pub(crate) const VALIDATORS_LIMIT: u64 = 1000;
 
 /// How many gaps, or heights missing a part, one question to the store returns.
 const GAP_PAGE: usize = 1000;
@@ -161,36 +162,12 @@ impl NodeService for ApiService {
         ))
     }
 
-    /// The stake table of an epoch, or of the epoch of the newest stored block.
     async fn get_stake_table(
         &self,
         request: Request<proto::GetStakeTableRequest>,
     ) -> Result<Response<proto::StakeTableResponse>, Status> {
-        let epoch = match request.into_inner().epoch {
-            Some(epoch) => EpochNumber::new(epoch),
-            None => {
-                let newest = self
-                    .reader
-                    .newest()
-                    .await?
-                    .ok_or_else(|| Status::not_found("no block is stored yet"))?;
-                EpochNumber::new(epoch_from_block_number(newest, self.epoch_height))
-            },
-        };
-        let stake_table = self
-            .reader
-            .store()
-            .stake_table(epoch)
-            .await
-            .map_err(to_status)?
-            .ok_or_else(|| Status::not_found(format!("no stake table of epoch {epoch}")))?;
-        Ok(Response::new(
-            StakeTableWithEpochNumber {
-                epoch: Some(epoch),
-                stake_table,
-            }
-            .into(),
-        ))
+        let epoch = request.into_inner().epoch.map(EpochNumber::new);
+        Ok(Response::new(self.stake_table(epoch).await?.into()))
     }
 
     async fn get_validators(
@@ -224,18 +201,10 @@ impl NodeService for ApiService {
             )));
         }
         let offset = required(r.offset, "offset")?;
-        let registered =
-            self.membership(epoch).await?.validators.ok_or_else(|| {
-                Status::not_found(format!("no validators stored for epoch {epoch}"))
-            })?;
-        let mut validators: Vec<_> = registered.into_values().collect();
-        validators.sort_by_key(|validator| validator.account);
-        let validators = validators
-            .into_iter()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-            .take(limit as usize)
-            .map(Into::into)
-            .collect();
+        let page = self.validators_page(epoch, offset, limit).await?;
+        let page = page
+            .ok_or_else(|| Status::not_found(format!("no validators stored for epoch {epoch}")))?;
+        let validators = page.into_iter().map(Into::into).collect();
         Ok(Response::new(proto::ValidatorsResponse { validators }))
     }
 
@@ -298,6 +267,56 @@ impl NodeService for ApiService {
 }
 
 impl ApiService {
+    /// The stake table of `epoch`, or of the epoch of the newest stored block.
+    pub(crate) async fn stake_table(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> Result<StakeTableWithEpochNumber<SeqTypes>, Status> {
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => {
+                let newest = self
+                    .reader
+                    .newest()
+                    .await?
+                    .ok_or_else(|| Status::not_found("no block is stored yet"))?;
+                EpochNumber::new(epoch_from_block_number(newest, self.epoch_height))
+            },
+        };
+        let stake_table = self
+            .reader
+            .store()
+            .stake_table(epoch)
+            .await
+            .map_err(to_status)?
+            .ok_or_else(|| Status::not_found(format!("no stake table of epoch {epoch}")))?;
+        Ok(StakeTableWithEpochNumber {
+            epoch: Some(epoch),
+            stake_table,
+        })
+    }
+
+    /// The validators registered in `epoch`, by account, from the `offset`th on and at most `limit`
+    /// of them, or `None` if the store does not keep the epoch's validators.
+    pub(crate) async fn validators_page(
+        &self,
+        epoch: EpochNumber,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Option<Vec<RegisteredValidator<BLSPubKey>>>, Status> {
+        let Some(registered) = self.membership(epoch).await?.validators else {
+            return Ok(None);
+        };
+        let mut validators: Vec<_> = registered.into_values().collect();
+        validators.sort_by_key(|validator| validator.account);
+        let page = validators
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect();
+        Ok(Some(page))
+    }
+
     /// The transactions and payload bytes of the stored heights from `from` to `to`, inclusive, of
     /// `namespace` only if given: from genesis and to the newest height when absent.
     async fn totals(
@@ -326,7 +345,7 @@ impl ApiService {
     ///
     /// Timestamps do not decrease with height, so the window's first height is found by a binary
     /// search over the stored heights.
-    async fn time_window(
+    pub(crate) async fn time_window(
         &self,
         start: u64,
         end: u64,
@@ -358,7 +377,7 @@ impl ApiService {
     /// The headers from `height` on whose timestamps are before `end`, at most [`WINDOW_LIMIT`]
     /// of them, with the header before them and, unless the limit cut the window short, the one
     /// after.
-    async fn height_window(
+    pub(crate) async fn height_window(
         &self,
         height: u64,
         end: u64,
@@ -430,7 +449,7 @@ impl ApiService {
     }
 
     /// What the store keeps of `epoch`.
-    async fn membership(&self, epoch: EpochNumber) -> Result<EpochMembership, Status> {
+    pub(crate) async fn membership(&self, epoch: EpochNumber) -> Result<EpochMembership, Status> {
         self.reader
             .store()
             .membership(epoch)

@@ -57,18 +57,21 @@ impl Compat {
     /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API
     /// serves them.
     ///
-    /// For `main_nodes` the hotshot config is the whole network config.
-    pub(crate) fn router(self: Arc<Self>, main_nodes: bool) -> Router {
+    /// For `main_nodes` the hotshot config is the whole network config. With `v1` the v1 API
+    /// serves the stake table and the state certificate, so only the hotshot config is here.
+    pub(crate) fn router(self: Arc<Self>, main_nodes: bool, v1: bool) -> Router {
         let config = if main_nodes {
             get(network_config)
         } else {
             get(hotshot_config)
         };
-        let routes = Router::new()
-            .route("/node/stake-table/{epoch}", get(stake_table))
-            .route("/config/hotshot", config)
-            .route("/availability/state-cert-v2/{epoch}", get(state_cert))
-            .with_state(self);
+        let mut routes = Router::new().route("/config/hotshot", config);
+        if !v1 {
+            routes = routes
+                .route("/node/stake-table/{epoch}", get(stake_table))
+                .route("/availability/state-cert-v2/{epoch}", get(state_cert));
+        }
+        let routes = routes.with_state(self);
         Router::new()
             .merge(routes.clone())
             .nest("/v0", routes.clone())
@@ -145,7 +148,7 @@ mod tests {
     };
     use espresso_types::PubKey;
     use hotshot_types::{
-        PeerConfig, ValidatorConfig,
+        PeerConfig,
         light_client::{StateKeyPair, StateVerKey},
         simple_certificate::LightClientStateUpdateCertificateV2,
         traits::signature_key::SignatureKey,
@@ -175,7 +178,7 @@ mod tests {
         let store = memory_store();
         let epoch = EpochNumber::new(2);
         store.save_stake_table(epoch, &committee()).await.unwrap();
-        let base = serve(&store, false).await;
+        let base = serve(&store, |api| api).await;
         for prefix in PREFIXES {
             let url = base.join(prefix).unwrap();
             let config = fetch_epoch_config_from_sequencer(&url).await.unwrap();
@@ -199,9 +202,10 @@ mod tests {
     /// A node of main's that lists the service among its config peers reads its whole network
     /// config, and finds itself in the stake table, under each prefix it may be given. The relay
     /// server reads it too. Without `with_main_nodes` only what the relay server reads is served.
+    #[cfg(feature = "compat")]
     #[tokio::test]
     async fn answers_a_main_node_for_its_config() {
-        let base = serve(&memory_store(), true).await;
+        let base = serve(&memory_store(), ApiService::with_main_nodes).await;
         for prefix in PREFIXES {
             let url = base.join(prefix).unwrap().join("config/hotshot").unwrap();
             let public: PublicNetworkConfig = reqwest::get(url)
@@ -212,8 +216,12 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
-            let validator =
-                ValidatorConfig::generated_from_seed_indexed([0; 32], 2, U256::from(100), true);
+            let validator = hotshot_types::ValidatorConfig::generated_from_seed_indexed(
+                [0; 32],
+                2,
+                U256::from(100),
+                true,
+            );
             let config = public.into_network_config(validator).unwrap();
             assert_eq!(config.node_index, 2, "{prefix}");
             assert_eq!(
@@ -227,7 +235,7 @@ mod tests {
             let relayed = fetch_epoch_config_from_sequencer(&base.join(prefix).unwrap()).await;
             assert_eq!(relayed.unwrap(), (EPOCH_HEIGHT, 1), "{prefix}");
         }
-        let base = serve(&memory_store(), false).await;
+        let base = serve(&memory_store(), |api| api).await;
         let url = base.join("v1/config/hotshot").unwrap();
         let partial = reqwest::get(url)
             .await
@@ -265,7 +273,7 @@ mod tests {
             .save_parts(BlockNumber::new(root), &parts)
             .await
             .unwrap();
-        let base = serve(&store, false).await;
+        let base = serve(&store, |api| api).await;
 
         for prefix in PREFIXES {
             let client = Client::<ClientErr, StaticVersion<0, 1>>::new(base.join(prefix).unwrap());
@@ -298,9 +306,9 @@ mod tests {
             .collect()
     }
 
-    /// Serves the API with the v1 paths over `store`, and what main's nodes ask if `main_nodes`,
-    /// returning its URL as the relay server is given it.
-    async fn serve(store: &LocalStore, main_nodes: bool) -> Url {
+    /// Serves the API with the v1 paths over `store`, as `configure` makes it, returning its URL as
+    /// the relay server is given it.
+    async fn serve(store: &LocalStore, configure: fn(ApiService) -> ApiService) -> Url {
         let mut config = NetworkConfig::<SeqTypes>::default();
         config.config.known_nodes_with_stake = committee();
         config.config.known_da_nodes = committee();
@@ -308,12 +316,10 @@ mod tests {
         config.config.epoch_start_block = 1;
         let store: Arc<dyn Store> = Arc::new(store.clone());
         let consensus = "http://127.0.0.1:1".parse().unwrap();
-        let mut service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
+        let service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
             .unwrap()
             .with_compat(Compat::new(store, config));
-        if main_nodes {
-            service = service.with_main_nodes();
-        }
+        let service = configure(service);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(service.serve(listener));

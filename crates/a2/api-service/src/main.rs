@@ -61,9 +61,11 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_PUBLIC_URL")]
     public_url: Option<Url>,
 
-    /// Serves what main's nodes ask of a peer too: the v1 catchup paths and the whole network
-    /// config. For a network where some nodes still run main's node. The v1 paths the relay server
-    /// and the prover read are served without it.
+    /// Serves the v1 API, for clients of main's API, and what main's nodes ask of a peer: the v1
+    /// catchup paths and the whole network config. For a network where some nodes still run
+    /// main's node, or clients still read v1. The v1 paths the relay server and the prover read are
+    /// served without it.
+    #[cfg(feature = "compat")]
     #[arg(long, env = "ESPRESSO_API_SERVICE_COMPAT")]
     compat: bool,
 
@@ -112,8 +114,9 @@ async fn main() -> anyhow::Result<()> {
         compat = compat.with_certs(repair.certs());
     }
     let mut api = api.with_compat(compat);
+    #[cfg(feature = "compat")]
     if options.compat {
-        api = api.with_main_nodes();
+        api = api.with_main_nodes().with_v1();
     }
     let registry = options
         .metrics_address

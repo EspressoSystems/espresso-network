@@ -5,9 +5,14 @@ version     = { workspace = true }
 authors     = { workspace = true }
 edition     = { workspace = true }
 
+[features]
+default = ["compat"]
+# `--compat`: the API serves the v1 API and what main's nodes ask of a peer.
+compat = ["api-service/compat"]
+
 [dependencies]
 anyhow             = { workspace = true }
-api-service        = { path = "../api-service" }
+api-service        = { path = "../api-service", default-features = false }
 bytesize           = { workspace = true }
 clap               = { workspace = true }
 consensus-node     = { path = "../consensus-node" }

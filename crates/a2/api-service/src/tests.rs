@@ -271,8 +271,7 @@ async fn reads_of_parts_of_a_payload_match_the_whole_block() {
     assert_eq!(status.code(), Code::NotFound);
 
     let summary = api.reader.block_summary(0, Wait::Briefly).await.unwrap();
-    let expected = proto::BlockSummaryResponse::from(&BlockSummaryQueryData::from(whole.clone()));
-    assert_eq!(summary, Some(expected));
+    assert_eq!(summary, Some(BlockSummaryQueryData::from(whole.clone())));
 
     assert_streamed_as_whole(&api, &whole).await;
 }
@@ -1021,7 +1020,7 @@ fn several_namespaces() -> Vec<Transaction> {
 /// A block, its payload, and its VID common data.
 pub(crate) struct Block {
     pub(crate) item: Item,
-    payload: Payload,
+    pub(crate) payload: Payload,
     pub(crate) bytes: Bytes,
     pub(crate) common: VidCommon,
 }

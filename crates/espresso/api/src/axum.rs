@@ -100,14 +100,16 @@ impl ErrorResponse {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match &self {
+        let error = self.or_not_implemented();
+        let status = match &error {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Gone(_) => StatusCode::GONE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
         };
-        (status, Json(ErrorResponse::new(status, self.to_string()))).into_response()
+        (status, Json(ErrorResponse::new(status, error.to_string()))).into_response()
     }
 }
 
@@ -955,7 +957,7 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             Ok(None) => Err(ApiError::NotFound(anyhow::anyhow!(
                 "no cert2 available for height {height}"
             ))),
-            Err(err) => Err(ApiError::Internal(err)),
+            Err(err) => Err(classify_availability_error(err)),
         }
     };
 
@@ -965,12 +967,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                          headers: HeaderMap,
                          Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_leaves(height).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_leaves: {e}"),
-            }
-        })
+        let stream = state
+            .stream_leaves(height)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_headers = |ws: WebSocketUpgrade,
@@ -978,12 +979,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                           headers: HeaderMap,
                           Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_headers(height).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_headers: {e}"),
-            }
-        })
+        let stream = state
+            .stream_headers(height)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_blocks = |ws: WebSocketUpgrade,
@@ -991,12 +991,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                          headers: HeaderMap,
                          Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_blocks(height).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_blocks: {e}"),
-            }
-        })
+        let stream = state
+            .stream_blocks(height)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_payloads = |ws: WebSocketUpgrade,
@@ -1004,12 +1003,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                            headers: HeaderMap,
                            Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_payloads(height).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_payloads: {e}"),
-            }
-        })
+        let stream = state
+            .stream_payloads(height)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_vid_common = |ws: WebSocketUpgrade,
@@ -1017,12 +1015,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                              headers: HeaderMap,
                              Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_vid_common(height).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_vid_common: {e}"),
-            }
-        })
+        let stream = state
+            .stream_vid_common(height)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_transactions = |ws: WebSocketUpgrade,
@@ -1030,12 +1027,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                                headers: HeaderMap,
                                Path(height): Path<usize>| async move {
         let format = ContentType::negotiate(&headers);
-        ws.on_upgrade(move |socket| async move {
-            match state.stream_transactions(height, None).await {
-                Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                Err(e) => tracing::warn!("stream_transactions: {e}"),
-            }
-        })
+        let stream = state
+            .stream_transactions(height, None)
+            .await
+            .map_err(classify_availability_error)?;
+        Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
     };
 
     let stream_transactions_ns =
@@ -1044,12 +1040,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
          headers: HeaderMap,
          Path((height, namespace)): Path<(usize, u32)>| async move {
             let format = ContentType::negotiate(&headers);
-            ws.on_upgrade(move |socket| async move {
-                match state.stream_transactions(height, Some(namespace)).await {
-                    Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                    Err(e) => tracing::warn!("stream_transactions_ns: {e}"),
-                }
-            })
+            let stream = state
+                .stream_transactions(height, Some(namespace))
+                .await
+                .map_err(classify_availability_error)?;
+            Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
         };
 
     let stream_namespace_proofs =
@@ -1058,12 +1053,11 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
          headers: HeaderMap,
          Path((height, namespace)): Path<(usize, u32)>| async move {
             let format = ContentType::negotiate(&headers);
-            ws.on_upgrade(move |socket| async move {
-                match state.stream_namespace_proofs(height, namespace).await {
-                    Ok(stream) => drive_ws_stream(socket, stream, format).await,
-                    Err(e) => tracing::warn!("stream_namespace_proofs: {e}"),
-                }
-            })
+            let stream = state
+                .stream_namespace_proofs(height, namespace)
+                .await
+                .map_err(classify_availability_error)?;
+            Ok::<_, ApiError>(ws.on_upgrade(move |socket| drive_ws_stream(socket, stream, format)))
         };
 
     ApiRouter::new()
@@ -2615,29 +2609,65 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
 
 /// The v1 catchup routes, with the formats and errors this crate's servers give them.
 ///
-/// Besides `/v1/catchup/...`, this serves the unversioned `/catchup/...` and `/v0/catchup/...`
-/// forms that peers address, which this crate's servers reach through `rewrite_legacy_uri`. It
-/// attaches no OpenAPI document and no body limit: the bulk routes take bodies over axum's
-/// default limit, so the caller applies `http_wire::body_limit_layer`.
+/// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the bulk routes take
+/// bodies over axum's default limit, so the caller applies `http_wire::body_limit_layer`.
 pub fn router_catchup_v1(state: Arc<dyn v1::CatchupApi + Send + Sync>) -> Router {
-    let router = Router::from(router_catchup(state));
+    with_legacy_paths(router_catchup(state), "catchup")
+}
+
+/// The v1 availability routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_availability_v1<S>(state: Arc<S>) -> Router
+where
+    S: v1::AvailabilityApi + v1::HotShotAvailabilityApi + Send + Sync + 'static,
+{
+    with_legacy_paths(router_availability(state), "availability")
+}
+
+/// The v1 node routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_node_v1(state: Arc<dyn v1::NodeApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_node(state), "node")
+}
+
+/// The v1 status routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_status_v1(state: Arc<dyn v1::StatusApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_status(state), "status")
+}
+
+/// `router`, the routes of `module` under `/v1`, also under `/{module}` and `/v0/{module}`, where
+/// it answers the module's healthcheck too.
+///
+/// These are the unversioned and `/v0` forms that clients address, which this crate's servers
+/// reach through `rewrite_legacy_uri`. No OpenAPI document is attached.
+fn with_legacy_paths(router: ApiRouter, module: &'static str) -> Router {
+    let router = Router::from(router);
+    let healthcheck = format!("/v1/{module}/healthcheck");
     let legacy = tower::service_fn({
-        let router = router.clone();
+        let router = router.clone().route(&healthcheck, get(module_healthcheck));
         move |req: Request| {
             // A fresh request, since the outer route's path parameters would otherwise reach the
-            // inner route's `Path` extractor too.
-            let (parts, body) = rewrite_legacy_uri(req).into_parts();
+            // inner route's `Path` extractor too. It keeps the connection's upgrade, which a
+            // websocket stream takes.
+            let (mut parts, body) = rewrite_legacy_uri(req).into_parts();
             let mut fresh = Request::new(body);
             *fresh.method_mut() = parts.method;
             *fresh.uri_mut() = parts.uri;
             *fresh.version_mut() = parts.version;
             *fresh.headers_mut() = parts.headers;
+            if let Some(upgrade) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() {
+                fresh.extensions_mut().insert(upgrade);
+            }
             tower::ServiceExt::oneshot(router.clone(), fresh)
         }
     });
     router
-        .route_service("/catchup/{*path}", legacy.clone())
-        .route_service("/v0/catchup/{*path}", legacy)
+        .route_service(&format!("/{module}/{{*path}}"), legacy.clone())
+        .route_service(&format!("/v0/{module}/{{*path}}"), legacy)
 }
 
 pub(crate) fn router_submit(state: SubmitState) -> ApiRouter {

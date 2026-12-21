@@ -14,7 +14,9 @@ use futures::{
 use hotshot_query_service_types::availability::{
     BlockQueryData, BlockSummaryQueryData, TransactionQueryData,
 };
-use hotshot_types::{data::BlockNumber, utils::root_block_in_epoch};
+use hotshot_types::{
+    data::BlockNumber, simple_certificate::Certificate2, utils::root_block_in_epoch,
+};
 use tonic::{Request, Response, Status};
 
 use crate::{
@@ -25,10 +27,10 @@ use crate::{
 };
 
 /// The most small objects (leaves, headers, VID common data) a range request returns.
-const SMALL_RANGE_LIMIT: u64 = 500;
+pub(crate) const SMALL_RANGE_LIMIT: u64 = 500;
 
 /// The most blocks or payloads a range request returns.
-const LARGE_RANGE_LIMIT: u64 = 100;
+pub(crate) const LARGE_RANGE_LIMIT: u64 = 100;
 
 /// The most namespace proofs a range request returns.
 const NAMESPACE_PROOF_RANGE_LIMIT: u64 = 100;
@@ -38,7 +40,7 @@ type Stream<T> = BoxStream<'static, Result<T, Status>>;
 impl ApiService {
     /// The values `read` gives for each height of `ranges`, which together cover at most `limit`
     /// heights, with their records read ahead.
-    async fn read_ranges<T, F, Fut>(
+    pub(crate) async fn read_ranges<T, F, Fut>(
         &self,
         ranges: impl IntoIterator<Item = Range<u64>>,
         limit: u64,
@@ -71,7 +73,10 @@ impl ApiService {
 
     /// The light client state certificate of `epoch`, which the store keeps at the epoch's root
     /// block.
-    async fn state_cert(&self, epoch: u64) -> Result<StateCertQueryDataV2<SeqTypes>, Status> {
+    pub(crate) async fn state_cert(
+        &self,
+        epoch: u64,
+    ) -> Result<StateCertQueryDataV2<SeqTypes>, Status> {
         let root = root_block_in_epoch(epoch, self.epoch_height);
         let cert = match &self.certs {
             Some(certs) => certs.state_cert(root).await,
@@ -81,6 +86,20 @@ impl ApiService {
         let cert = cert
             .ok_or_else(|| Status::not_found(format!("no state certificate of epoch {epoch}")))?;
         Ok(StateCertQueryDataV2(cert))
+    }
+
+    /// The certificate that decided the block at `height` directly, if any did. A height the store
+    /// lacks is not found.
+    pub(crate) async fn cert2(
+        &self,
+        height: u64,
+    ) -> Result<Option<Certificate2<SeqTypes>>, Status> {
+        self.reader.item(height, Wait::Briefly).await?;
+        let cert2 = match &self.certs {
+            Some(certs) => certs.cert2(height).await,
+            None => self.reader.store().cert2(BlockNumber::new(height)).await,
+        };
+        cert2.map_err(cert_status)
     }
 }
 
@@ -107,14 +126,15 @@ fn ranges(ranges: Vec<proto::HeightRange>) -> Result<Vec<Range<u64>>, Status> {
 
 /// The summary of the block at `height`, from the store's totals of its namespaces, or else from
 /// its payload.
-async fn block_summary(reader: Reader, height: u64) -> Result<proto::BlockSummaryResponse, Status> {
+pub(crate) async fn block_summary(
+    reader: Reader,
+    height: u64,
+) -> Result<BlockSummaryQueryData<SeqTypes>, Status> {
     if let Some(summary) = reader.block_summary(height, Wait::Briefly).await? {
         return Ok(summary);
     }
     let block = reader.block(height, Wait::Briefly).await?;
-    Ok(proto::BlockSummaryResponse::from(
-        &BlockSummaryQueryData::from(block),
-    ))
+    Ok(BlockSummaryQueryData::from(block))
 }
 
 /// The transactions of `block`, those of `namespace` only if given.
@@ -226,13 +246,7 @@ impl AvailabilityService for ApiService {
         request: Request<proto::GetCert2Request>,
     ) -> Result<Response<proto::Cert2Response>, Status> {
         let height = required(request.into_inner().height, "height")?;
-        self.reader.item(height, Wait::Briefly).await?;
-        let cert2 = match &self.certs {
-            Some(certs) => certs.cert2(height).await,
-            None => self.reader.store().cert2(BlockNumber::new(height)).await,
-        };
-        let cert2 = cert2.map_err(cert_status)?;
-        let cert2 = cert2.ok_or_else(|| {
+        let cert2 = self.cert2(height).await?.ok_or_else(|| {
             Status::not_found(format!("no cert2 decided height {height} directly"))
         })?;
         Ok(Response::new(proto::Cert2Response {
@@ -387,9 +401,8 @@ impl AvailabilityService for ApiService {
         request: Request<proto::GetBlockSummaryRequest>,
     ) -> Result<Response<proto::BlockSummaryResponse>, Status> {
         let height = required(request.into_inner().height, "height")?;
-        Ok(Response::new(
-            block_summary(self.reader.clone(), height).await?,
-        ))
+        let summary = block_summary(self.reader.clone(), height).await?;
+        Ok(Response::new(proto::BlockSummaryResponse::from(&summary)))
     }
 
     async fn get_block_summary_range(
@@ -402,7 +415,7 @@ impl AvailabilityService for ApiService {
             .read_ranges([range], LARGE_RANGE_LIMIT, block_summary)
             .await?;
         Ok(Response::new(proto::BlockSummaryRangeResponse {
-            summaries,
+            summaries: summaries.iter().map(Into::into).collect(),
         }))
     }
 
