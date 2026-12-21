@@ -21,9 +21,14 @@ use hotshot_query_service_types::{
     availability::{BlockQueryData, LeafId, LeafQueryData, PayloadQueryData, VidCommonQueryData},
     node::BlockId,
 };
-use hotshot_types::{data::EpochNumber, stake_table::StakeTableEntry, utils::root_block_in_epoch};
+use hotshot_types::{
+    data::EpochNumber,
+    stake_table::StakeTableEntry,
+    utils::{epoch_from_block_number, root_block_in_epoch},
+};
 use serde::{Deserialize, Serialize};
 use vbs::version::{StaticVersionType, Version};
+use versions::NEW_PROTOCOL_VERSION;
 
 use crate::{
     client::Client,
@@ -360,7 +365,11 @@ where
 
     /// Fetch and verify the [`Certificate2`] at the given block height.
     ///
-    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height
+    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height.
+    ///
+    /// Verification checks the block number, that the block is at least `NEW_PROTOCOL_VERSION`,
+    /// the epoch of that height and the quorum's signature. It does not compare `cert2.data.leaf_commit` with the leaf at this height, so
+    /// it relies on that epoch's quorum never certifying two leaves at one height.
     pub async fn fetch_certificate2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
         let Some(cert2) = self.server.cert2(height).await? else {
             return Ok(None);
@@ -374,6 +383,8 @@ where
 
     /// [`fetch_certificate2`](Self::fetch_certificate2) for a caller that already holds the
     /// verified header of the block, which saves fetching it again.
+    ///
+    /// As there, `cert2.data.leaf_commit` is not compared with the leaf at this height.
     pub async fn fetch_certificate2_for_header(
         &self,
         header: &Header,
@@ -396,7 +407,25 @@ where
                 header.height(),
             )));
         }
-        let quorum = StakeTableQuorum::new((cert2.data.epoch, self), self.epoch_height);
+        if header.version() < NEW_PROTOCOL_VERSION {
+            return Err(self.verification_failure(anyhow!(
+                "cert2 for block {} at version {}, before the new protocol",
+                header.height(),
+                header.version(),
+            )));
+        }
+        // `cert2.data.epoch` is chosen by the server. Derive the epoch from the verified height
+        // instead, so a quorum of another epoch's stake table (e.g. keys that have since left)
+        // cannot finalize this block. `LeafProof::verify` checks the same.
+        let epoch = EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height));
+        if cert2.data.epoch != epoch {
+            return Err(self.verification_failure(anyhow!(
+                "cert2 epoch {} does not match the epoch {epoch} of height {}",
+                cert2.data.epoch,
+                header.height(),
+            )));
+        }
+        let quorum = StakeTableQuorum::new((epoch, self), self.epoch_height);
         quorum
             .verify_cert2(&cert2, header.version())
             .await
@@ -1597,6 +1626,68 @@ mod test {
         assert_eq!(
             lc.fetch_header(BlockId::Number(1)).await.unwrap(),
             *client.leaf(1).await.header(),
+        );
+    }
+
+    /// Fetching a cert2 that claims an epoch other than its height's fails, even though that
+    /// epoch's quorum validly signed it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_certificate2_wrong_epoch_rejected() {
+        let client = TestClient::with_epoch_height(10);
+        client.register_network_info().await;
+        client.set_upgrade(1, NEW_PROTOCOL_VERSION).await;
+        client.serve_cert2s().await;
+        let genesis = client.genesis().await;
+        let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
+        let height = root_block_in_epoch(*epoch, 10);
+        let (lc, metrics) = metered(SqlStorage::default().await.unwrap(), &client, genesis);
+
+        assert!(lc.fetch_certificate2(height).await.unwrap().is_some());
+        // Honest cert2s on both sides of an epoch boundary still verify.
+        let last = *epoch * 10;
+        assert_eq!(epoch_from_block_number(last, 10), *epoch);
+        assert_eq!(epoch_from_block_number(last + 1, 10), *epoch + 1);
+        assert!(lc.fetch_certificate2(last).await.unwrap().is_some());
+        assert!(lc.fetch_certificate2(last + 1).await.unwrap().is_some());
+
+        client
+            .sign_cert2_with_epoch(height as usize, epoch - 1)
+            .await;
+        let err = lc.fetch_certificate2(height).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the epoch"),
+            "{err:#}"
+        );
+        assert_eq!(
+            metrics.get_counter("verification_failures").unwrap().get(),
+            1
+        );
+    }
+
+    /// Fetching a cert2 for a block before `NEW_PROTOCOL_VERSION` fails, even though the quorum
+    /// of the block's epoch validly signed it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_certificate2_before_new_protocol_rejected() {
+        let client = TestClient::with_epoch_height(10);
+        client.register_network_info().await;
+        let genesis = client.genesis().await;
+        let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
+        let height = root_block_in_epoch(*epoch, 10);
+        client.set_upgrade(height + 50, NEW_PROTOCOL_VERSION).await;
+        client.serve_cert2s().await;
+        client.sign_cert2_for_leaf(height as usize).await;
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            genesis,
+        );
+
+        let err = lc.fetch_certificate2(height).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("before the new protocol"),
+            "{err:#}"
         );
     }
 
