@@ -3073,6 +3073,35 @@ mod tests {
         validator: Address,
         upgrade: V4Upgrade,
     ) -> anyhow::Result<u64> {
+        upgrade_to_v4(network_config, st_addr, upgrade).await?;
+        let key_updated = update_slh_dsa_key(
+            planned_txns,
+            st_addr,
+            validator,
+            &SlhDsaPrivKey::generate()?,
+        )
+        .await?;
+        if matches!(upgrade, V4Upgrade::Initialized) {
+            return Ok(key_updated);
+        }
+
+        let owner = ProviderBuilder::new()
+            .wallet(EthereumWallet::from(network_config.signer().clone()))
+            .connect_http(network_config.l1_url());
+        let proxy = StakeTableV4::new(st_addr, &owner);
+        let initialized = proxy.initializeV4().send().await?.get_receipt().await?;
+        ensure!(initialized.status(), "initializeV4 failed");
+        Ok(initialized.block_number.unwrap())
+    }
+
+    /// Upgrade the stake table to StakeTableV4, which the deployer cannot do yet. With
+    /// `V4Upgrade::InitializedLater` the proxy is not initialized yet. Returns the L1 block of the
+    /// upgrade.
+    async fn upgrade_to_v4<const N: usize>(
+        network_config: &TestConfig<N>,
+        st_addr: Address,
+        upgrade: V4Upgrade,
+    ) -> anyhow::Result<u64> {
         let owner = ProviderBuilder::new()
             .wallet(EthereumWallet::from(network_config.signer().clone()))
             .connect_http(network_config.l1_url());
@@ -3089,8 +3118,18 @@ mod tests {
             .get_receipt()
             .await?;
         ensure!(upgraded.status(), "the upgrade to StakeTableV4 failed");
+        Ok(upgraded.block_number.unwrap())
+    }
 
-        let key_update = slh_dsa_key_update(validator, &SlhDsaPrivKey::generate()?);
+    /// Have `validator` register `slh_dsa_key` on the StakeTableV4 at `st_addr`. Returns the L1
+    /// block of the update.
+    async fn update_slh_dsa_key(
+        planned_txns: &StakingTransactions<HttpProviderWithWallet>,
+        st_addr: Address,
+        validator: Address,
+        slh_dsa_key: &SlhDsaPrivKey,
+    ) -> anyhow::Result<u64> {
+        let key_update = slh_dsa_key_update(validator, slh_dsa_key);
         let validator = planned_txns.provider(validator).unwrap();
         let key_updated = StakeTableV4::new(st_addr, validator)
             .updateSlhDsaKey(key_update.slhDsaVK, key_update.slhDsaSig)
@@ -3099,13 +3138,7 @@ mod tests {
             .get_receipt()
             .await?;
         ensure!(key_updated.status(), "the SLH-DSA key update failed");
-        if matches!(upgrade, V4Upgrade::Initialized) {
-            return Ok(key_updated.block_number.unwrap());
-        }
-
-        let initialized = proxy.initializeV4().send().await?.get_receipt().await?;
-        ensure!(initialized.status(), "initializeV4 failed");
-        Ok(initialized.block_number.unwrap())
+        Ok(key_updated.block_number.unwrap())
     }
 
     /// A StakeTableV3 on the L1 of `network_config`, and the transactions that register
