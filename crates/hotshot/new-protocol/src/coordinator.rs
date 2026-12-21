@@ -48,7 +48,7 @@ use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
     cert_verifier::CertVerifiers,
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
-    consensus::{Consensus, ConsensusInput, ConsensusOutput, GC_MARGIN_VIEWS},
+    consensus::{Consensus, ConsensusInput, ConsensusOutput, DECIDE_BUFFER, GC_MARGIN_VIEWS},
     coordinator::{
         error::{CoordinatorError, ErrorSource, Severity},
         timer::Timer,
@@ -2358,12 +2358,12 @@ where
     fn gc(&mut self, epoch: EpochNumber, scope: GcScope) -> Result<(), CoordinatorError> {
         self.consensus.gc(scope);
         match scope {
-            GcScope::Local(view) => {
+            GcScope::Local(current) => {
                 // The previous view is kept: its messages may still arrive, and
                 // at an epoch boundary a re-vote's certificate can move this node
                 // past the view of the next epoch's first block before it votes
                 // on it or, as its leader, proposes it.
-                let view = view.saturating_sub(GC_MARGIN_VIEWS.get() - 1).into();
+                let view = current.saturating_sub(GC_MARGIN_VIEWS.get() - 1).into();
                 self.block_builder.gc(view);
                 self.vid_disperser.gc(view);
                 self.vid_fragment_accumulator.gc(view);
@@ -2373,7 +2373,7 @@ where
                 self.timeout3_collector.gc(view);
                 self.timeout_one_honest3_collector.gc(view);
                 self.vote1_collector.gc(view);
-                self.vote2_collector.gc(view);
+                self.vote2_collector.gc(self.vote2_tally_floor(current));
                 self.upgrade_vote_collector.gc(view);
                 self.upgrade_protocol.gc(view);
             },
@@ -2421,6 +2421,23 @@ where
             },
         }
         Ok(())
+    }
+
+    /// The earliest view whose vote2s are still tallied once the node is in
+    /// `current`.
+    ///
+    /// A `Certificate2` decides its block at any view later than the decide
+    /// floor, and a node that gets no relay of it has only its own tally to
+    /// form it from. The tally therefore outlives the view changes that end
+    /// the other collectors: a vote2 can arrive, or its signature check
+    /// finish, after the node has moved on.
+    ///
+    /// The floor stands still while nothing decides, so the tallies never
+    /// reach further back than [`DECIDE_BUFFER`] views, which bounds what a
+    /// stall retains.
+    fn vote2_tally_floor(&self, current: ViewNumber) -> ViewNumber {
+        let decidable = self.consensus.decide_floor() + 1;
+        decidable.max(current.saturating_sub(DECIDE_BUFFER).into())
     }
 
     /// We ignore votes more than `MAX_VIEWS_AHEAD` ahead of ours.
