@@ -865,6 +865,207 @@ mod test {
             "{result:?}"
         );
     }
+
+    /// The StakeTableV4 copies of the V2 and V3 events with BLS and Schnorr proofs.
+    mod v4_copies_with_bls_proofs {
+        use alloy::primitives::{Address, Bytes, FixedBytes, U256};
+        use hotshot_types::{
+            light_client::{StateKeyPair, StateVerKey},
+            signature_key::{BLSKeyPair, BLSPubKey},
+        };
+
+        use super::super::{
+            StakeTableSolError, StateSignatureSol, sign_address_bls, sign_address_schnorr,
+        };
+        use crate::sol_types::{
+            EdOnBN254PointSol, G1PointSol, G2PointSol, StakeTableV4, stake_table_v4,
+        };
+
+        /// `StakeTableV4::ValidatorRegisteredV2::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_validator_registered_v2_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ValidatorRegisteredV2 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                commission: 1000,
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+                metadataUri: "dummy-meta".to_string(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ValidatorRegisteredV2::authenticate,
+                StakeTableV4::ValidatorRegisteredV2 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV2 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV2 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// `StakeTableV4::ValidatorRegisteredV3::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_validator_registered_v3_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ValidatorRegisteredV3 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                commission: 1000,
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+                metadataUri: "dummy-meta".to_string(),
+                x25519Key: FixedBytes([1u8; 32]),
+                p2pAddr: "127.0.0.1:8080".to_string(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ValidatorRegisteredV3::authenticate,
+                StakeTableV4::ValidatorRegisteredV3 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV3 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV3 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// `StakeTableV4::ConsensusKeysUpdatedV2::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_consensus_keys_updated_v2_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ConsensusKeysUpdatedV2 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ConsensusKeysUpdatedV2::authenticate,
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// An account with its key pairs, and the proofs over the account that the contract
+        /// takes.
+        struct Signer {
+            account: Address,
+            bls: BLSKeyPair,
+            schnorr: StateKeyPair,
+        }
+
+        impl Signer {
+            fn random() -> Self {
+                Self {
+                    account: Address::random(),
+                    bls: BLSKeyPair::generate(&mut rand::thread_rng()),
+                    schnorr: StateKeyPair::generate(),
+                }
+            }
+
+            fn keys(&self) -> (BLSPubKey, StateVerKey) {
+                (self.bls.ver_key(), self.schnorr.ver_key())
+            }
+
+            fn bls_vk(&self) -> G2PointSol {
+                G2PointSol::from(self.bls.ver_key())
+            }
+
+            fn schnorr_vk(&self) -> EdOnBN254PointSol {
+                EdOnBN254PointSol::from(self.schnorr.ver_key())
+            }
+
+            fn bls_sig(&self) -> stake_table_v4::BN254::G1Point {
+                G1PointSol::from(sign_address_bls(&self.bls, self.account)).into()
+            }
+
+            fn schnorr_sig(&self) -> Bytes {
+                StateSignatureSol::from(sign_address_schnorr(&self.schnorr, self.account)).into()
+            }
+
+            /// A BLS proof over the account, by another key.
+            fn bls_sig_of_another_key(&self) -> stake_table_v4::BN254::G1Point {
+                let other = BLSKeyPair::generate(&mut rand::thread_rng());
+                G1PointSol::from(sign_address_bls(&other, self.account)).into()
+            }
+
+            /// A Schnorr proof over the account, by another key.
+            fn schnorr_sig_of_another_key(&self) -> Bytes {
+                let other = StateKeyPair::generate();
+                StateSignatureSol::from(sign_address_schnorr(&other, self.account)).into()
+            }
+        }
+
+        fn zero_g2() -> G2PointSol {
+            G2PointSol {
+                x0: U256::ZERO,
+                x1: U256::ZERO,
+                y0: U256::ZERO,
+                y1: U256::ZERO,
+            }
+        }
+
+        #[track_caller]
+        fn assert_checks_proofs<E>(
+            signer: &Signer,
+            authenticate: impl Fn(&E) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError>,
+            bad_bls_sig: E,
+            bad_schnorr_sig: E,
+            zero_bls_key: E,
+            valid: E,
+        ) {
+            assert_eq!(authenticate(&valid).expect("valid proofs"), signer.keys());
+
+            let result = authenticate(&bad_bls_sig);
+            assert!(
+                matches!(result, Err(StakeTableSolError::InvalidBlsSignature)),
+                "{result:?}"
+            );
+
+            let result = authenticate(&bad_schnorr_sig);
+            assert!(
+                matches!(result, Err(StakeTableSolError::InvalidSchnorrSignature(_))),
+                "{result:?}"
+            );
+
+            let result = authenticate(&zero_bls_key);
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
 }
 
 // Solidity `validateP2pAddr` and Rust `NetAddr::from_str` both parse `host:port` strings.

@@ -1193,4 +1193,240 @@ mod test {
         assert_eq!(timestamp(None), "unknown");
         assert_eq!(timestamp(Some(0)), "1970-01-01T00:00:00+00:00");
     }
+
+    /// `fold_registration` over the StakeTableV4 copies of the V2 and V3 events with BLS proofs.
+    mod v4_copies {
+        use alloy::{
+            primitives::{Bytes, FixedBytes, LogData},
+            sol_types::SolEvent as _,
+        };
+        use hotshot_contract_adapter::{
+            sol_types::{
+                EdOnBN254PointSol, G1PointSol, G2PointSol, StakeTableV3 as V3, StakeTableV4 as V4,
+                stake_table_v3, stake_table_v4,
+            },
+            stake_table::{StateSignatureSol, sign_address_bls, sign_address_schnorr},
+        };
+        use hotshot_types::{light_client::StateKeyPair, signature_key::BLSKeyPair};
+        use pretty_assertions::assert_eq;
+
+        use super::{Registration, VALIDATOR, fold_registration, log};
+
+        /// A `ValidatorRegisteredV2` log of the StakeTableV4 copy folds to the same registration
+        /// as the log of the V3 copy: authenticated with valid proofs, not with a bad BLS proof,
+        /// and with the keys of the event in both cases.
+        #[test]
+        fn test_validator_registered_v2_folds_the_same_from_both_copies() {
+            let keys = Keys::random();
+            let valid = register_v2(&keys, &keys.bls);
+            let bad_bls_proof = register_v2(&keys, &BLSKeyPair::generate(&mut rand::thread_rng()));
+
+            let registration = fold_both(
+                valid.encode_log_data(),
+                v3_register_v2(&valid).encode_log_data(),
+            );
+            assert!(registration.authenticated);
+            keys.assert_keys_of(&registration);
+
+            let registration = fold_both(
+                bad_bls_proof.encode_log_data(),
+                v3_register_v2(&bad_bls_proof).encode_log_data(),
+            );
+            assert!(!registration.authenticated);
+            keys.assert_keys_of(&registration);
+        }
+
+        /// A `ValidatorRegisteredV3` log of the StakeTableV4 copy folds to the same registration
+        /// as the log of the V3 copy: authenticated with valid proofs, not with a bad BLS proof,
+        /// and with the keys of the event in both cases.
+        #[test]
+        fn test_validator_registered_v3_folds_the_same_from_both_copies() {
+            let keys = Keys::random();
+            let valid = register_v3(&keys, &keys.bls);
+            let bad_bls_proof = register_v3(&keys, &BLSKeyPair::generate(&mut rand::thread_rng()));
+
+            let registration = fold_both(
+                valid.encode_log_data(),
+                v3_register_v3(&valid).encode_log_data(),
+            );
+            assert!(registration.authenticated);
+            keys.assert_keys_of(&registration);
+            assert!(registration.x25519_public_key.is_some());
+            assert!(registration.p2p_addr.is_some());
+
+            let registration = fold_both(
+                bad_bls_proof.encode_log_data(),
+                v3_register_v3(&bad_bls_proof).encode_log_data(),
+            );
+            assert!(!registration.authenticated);
+            keys.assert_keys_of(&registration);
+        }
+
+        /// After a registration, a `ConsensusKeysUpdatedV2` log of the StakeTableV4 copy replaces
+        /// the keys when its proofs are valid, and keeps the old keys when its BLS proof is bad.
+        #[test]
+        fn test_consensus_keys_updated_v2_replaces_the_keys_only_with_valid_proofs() {
+            let keys = Keys::random();
+            let new_keys = Keys::random();
+            let registered = log(1, register_v2(&keys, &keys.bls).encode_log_data());
+
+            let valid = key_update_v2(&new_keys, &new_keys.bls);
+            let registration =
+                fold_registration(&[registered.clone(), log(2, valid.encode_log_data())])
+                    .expect("fold succeeds")
+                    .expect("registered");
+            assert!(registration.authenticated);
+            new_keys.assert_keys_of(&registration);
+
+            let bad_bls_proof = key_update_v2(&new_keys, &keys.bls);
+            let registration =
+                fold_registration(&[registered, log(2, bad_bls_proof.encode_log_data())])
+                    .expect("fold succeeds")
+                    .expect("registered");
+            assert!(registration.authenticated);
+            keys.assert_keys_of(&registration);
+        }
+
+        /// The registration that the log of each copy folds to. Both must be the same.
+        #[track_caller]
+        fn fold_both(v4: LogData, v3: LogData) -> Registration {
+            let from_v4 = fold(v4);
+            let from_v3 = fold(v3);
+            // `Registration` has no `PartialEq`; its `Debug` form shows every field.
+            assert_eq!(format!("{from_v4:?}"), format!("{from_v3:?}"));
+            from_v4
+        }
+
+        fn fold(data: LogData) -> Registration {
+            fold_registration(&[log(1, data)])
+                .expect("fold succeeds")
+                .expect("registered")
+        }
+
+        /// The key pairs of `VALIDATOR`.
+        struct Keys {
+            bls: BLSKeyPair,
+            schnorr: StateKeyPair,
+        }
+
+        impl Keys {
+            fn random() -> Self {
+                Self {
+                    bls: BLSKeyPair::generate(&mut rand::thread_rng()),
+                    schnorr: StateKeyPair::generate(),
+                }
+            }
+
+            fn bls_vk(&self) -> G2PointSol {
+                G2PointSol::from(self.bls.ver_key())
+            }
+
+            fn schnorr_vk(&self) -> EdOnBN254PointSol {
+                EdOnBN254PointSol::from(self.schnorr.ver_key())
+            }
+
+            fn schnorr_sig(&self) -> Bytes {
+                StateSignatureSol::from(sign_address_schnorr(&self.schnorr, VALIDATOR)).into()
+            }
+
+            #[track_caller]
+            fn assert_keys_of(&self, registration: &Registration) {
+                assert_eq!(registration.consensus_public_key, Some(self.bls.ver_key()));
+                assert_eq!(registration.state_public_key, Some(self.schnorr.ver_key()));
+            }
+        }
+
+        /// The BLS proof over `VALIDATOR` by `signer`.
+        fn bls_sig(signer: &BLSKeyPair) -> stake_table_v4::BN254::G1Point {
+            G1PointSol::from(sign_address_bls(signer, VALIDATOR)).into()
+        }
+
+        /// The registration of the keys, with the BLS proof by `bls_signer`.
+        fn register_v2(keys: &Keys, bls_signer: &BLSKeyPair) -> V4::ValidatorRegisteredV2 {
+            V4::ValidatorRegisteredV2 {
+                account: VALIDATOR,
+                blsVK: keys.bls_vk(),
+                schnorrVK: keys.schnorr_vk(),
+                commission: 1234,
+                blsSig: bls_sig(bls_signer),
+                schnorrSig: keys.schnorr_sig(),
+                metadataUri: "https://example.com/meta".to_string(),
+            }
+        }
+
+        /// The registration of the keys, with the BLS proof by `bls_signer`.
+        fn register_v3(keys: &Keys, bls_signer: &BLSKeyPair) -> V4::ValidatorRegisteredV3 {
+            V4::ValidatorRegisteredV3 {
+                account: VALIDATOR,
+                blsVK: keys.bls_vk(),
+                schnorrVK: keys.schnorr_vk(),
+                commission: 1234,
+                blsSig: bls_sig(bls_signer),
+                schnorrSig: keys.schnorr_sig(),
+                metadataUri: "https://example.com/meta".to_string(),
+                x25519Key: FixedBytes([1u8; 32]),
+                p2pAddr: "127.0.0.1:8080".to_string(),
+            }
+        }
+
+        /// The rotation to the keys, with the BLS proof by `bls_signer`.
+        fn key_update_v2(keys: &Keys, bls_signer: &BLSKeyPair) -> V4::ConsensusKeysUpdatedV2 {
+            V4::ConsensusKeysUpdatedV2 {
+                account: VALIDATOR,
+                blsVK: keys.bls_vk(),
+                schnorrVK: keys.schnorr_vk(),
+                blsSig: bls_sig(bls_signer),
+                schnorrSig: keys.schnorr_sig(),
+            }
+        }
+
+        fn v3_register_v2(e: &V4::ValidatorRegisteredV2) -> V3::ValidatorRegisteredV2 {
+            V3::ValidatorRegisteredV2 {
+                account: e.account,
+                blsVK: v3_g2(e.blsVK),
+                schnorrVK: v3_ed(e.schnorrVK),
+                commission: e.commission,
+                blsSig: v3_g1(e.blsSig),
+                schnorrSig: e.schnorrSig.clone(),
+                metadataUri: e.metadataUri.clone(),
+            }
+        }
+
+        fn v3_register_v3(e: &V4::ValidatorRegisteredV3) -> V3::ValidatorRegisteredV3 {
+            V3::ValidatorRegisteredV3 {
+                account: e.account,
+                blsVK: v3_g2(e.blsVK),
+                schnorrVK: v3_ed(e.schnorrVK),
+                commission: e.commission,
+                blsSig: v3_g1(e.blsSig),
+                schnorrSig: e.schnorrSig.clone(),
+                metadataUri: e.metadataUri.clone(),
+                x25519Key: e.x25519Key,
+                p2pAddr: e.p2pAddr.clone(),
+            }
+        }
+
+        fn v3_g2(point: G2PointSol) -> stake_table_v3::BN254::G2Point {
+            stake_table_v3::BN254::G2Point {
+                x0: point.x0,
+                x1: point.x1,
+                y0: point.y0,
+                y1: point.y1,
+            }
+        }
+
+        fn v3_g1(point: stake_table_v4::BN254::G1Point) -> stake_table_v3::BN254::G1Point {
+            stake_table_v3::BN254::G1Point {
+                x: point.x,
+                y: point.y,
+            }
+        }
+
+        fn v3_ed(point: EdOnBN254PointSol) -> stake_table_v3::EdOnBN254::EdOnBN254Point {
+            stake_table_v3::EdOnBN254::EdOnBN254Point {
+                x: point.x,
+                y: point.y,
+            }
+        }
+    }
 }
