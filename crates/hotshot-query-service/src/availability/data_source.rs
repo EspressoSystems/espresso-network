@@ -311,4 +311,21 @@ pub trait UpdateAvailabilityData<Types: NodeType> {
     ) -> impl Send + Future<Output = anyhow::Result<()>> {
         async { Ok(()) }
     }
+
+    /// Append a cert2 for a block whose leaf was already decided without it.
+    ///
+    /// A decide carries a cert2 only for its newest leaf, so the older leaves of a batch are
+    /// stored without one. Consensus may still obtain a cert2 of such a leaf afterwards, and the
+    /// data source uses this method to store it, notifying any pending fetchers. A proof of the
+    /// leaf's finality is then the leaf and this cert2, with no chain to a later one.
+    /// Implementations that don't track cert2s may leave the default no-op.
+    ///
+    /// Implementations must verify that the cert2 names the decided leaf at its height before
+    /// storing it.
+    fn append_cert2(
+        &self,
+        _cert2: Certificate2<Types>,
+    ) -> impl Send + Future<Output = anyhow::Result<()>> {
+        async { Ok(()) }
+    }
 }

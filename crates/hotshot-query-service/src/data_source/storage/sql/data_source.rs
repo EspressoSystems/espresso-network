@@ -377,6 +377,7 @@ mod test {
         node_types::TEST_VERSIONS,
         state_types::{TestInstanceState, TestValidatedState},
     };
+    use hotshot_types::new_protocol::CoordinatorEvent;
 
     use super::*;
     use crate::{
@@ -389,7 +390,11 @@ mod test {
             storage::{NodeStorage, UpdateAvailabilityStorage},
         },
         fetching::provider::NoFetching,
-        testing::{chain::genesis_vid, consensus::DataSourceLifeCycle, mocks::MockTypes},
+        testing::{
+            chain::{EPOCH_HEIGHT, MockChain, NUM_NODES, genesis_vid},
+            consensus::DataSourceLifeCycle,
+            mocks::MockTypes,
+        },
     };
 
     type D = SqlDataSource<MockTypes, NoFetching>;
@@ -431,6 +436,49 @@ mod test {
                 .unwrap(),
             share0
         );
+    }
+
+    // This function should be generic, but the file system data source does not currently support
+    // storing a cert2 below the highest one it holds.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_late_cert2() {
+        let storage = D::create(0).await;
+        let ds = <D as DataSourceLifeCycle>::connect(&storage).await;
+        let mut chain = MockChain::new(NUM_NODES, EPOCH_HEIGHT).await;
+        chain.push_empty(4).await;
+        let cert2 = |height: usize| chain.cert2(&chain.blocks()[height]).unwrap();
+        let late = |cert2| CoordinatorEvent::LateCertificate2 { cert2 };
+
+        // Heights 1 and 2 are decided together, so the decide's cert2 finalizes only height 2.
+        ds.handle_event(&chain.decide_event(0..=0, 0)).await;
+        ds.handle_event(&chain.decide_event(1..=2, 0)).await;
+        assert!(ds.get_cert2(1).await.try_resolve().is_err());
+        assert_eq!(ds.get_cert2(2).await.await, cert2(2));
+
+        // A cert2 naming a leaf other than the one decided at its height is discarded.
+        let mut forked = cert2(1);
+        forked.data.leaf_commit = chain.blocks()[2].leaf.hash();
+        ds.handle_event(&late(forked)).await;
+        assert!(ds.get_cert2(1).await.try_resolve().is_err());
+
+        // The cert2 naming the decided leaf is stored.
+        ds.handle_event(&late(cert2(1))).await;
+        assert_eq!(ds.get_cert2(1).await.await, cert2(1));
+
+        // A stored cert2 is kept when another one over the same leaf arrives, as a re-vote's
+        // would at a later view.
+        let mut revote = cert2(1);
+        revote.view_number += 1;
+        ds.handle_event(&late(revote)).await;
+        assert_eq!(ds.get_cert2(1).await.await, cert2(1));
+
+        // A cert2 arriving before its leaf has been ingested is dropped, not held; it can be
+        // stored once the leaf is available.
+        ds.handle_event(&late(cert2(3))).await;
+        ds.handle_event(&chain.decide_event(3..=4, 0)).await;
+        assert!(ds.get_cert2(3).await.try_resolve().is_err());
+        ds.handle_event(&late(cert2(3))).await;
+        assert_eq!(ds.get_cert2(3).await.await, cert2(3));
     }
 
     /// Test subscription streams for identical payloads.

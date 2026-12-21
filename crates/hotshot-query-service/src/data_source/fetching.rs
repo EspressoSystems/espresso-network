@@ -982,6 +982,52 @@ where
         self.fetcher.store_and_notify(&block).await;
         Ok(())
     }
+
+    /// Append a cert2 for a block whose leaf was already decided without it.
+    ///
+    /// The cert2 is only stored if it names the decided leaf at its height. If that leaf hasn't
+    /// been ingested yet the cert2 is dropped: when the decide arrives,
+    /// [`append`](Self::append) spawns a fetch that asks the peers for one.
+    ///
+    /// A cert2 already stored at the height is kept. Either one proves the leaf final, so this
+    /// saves a write and makes a repeat a no-op.
+    ///
+    /// File system storage cannot fill in an entry below its newest one, so there a late cert2
+    /// is not kept once a later height has one.
+    async fn append_cert2(&self, cert2: Certificate2<Types>) -> anyhow::Result<()> {
+        let height = cert2.data.block_number;
+        {
+            let mut tx = self.read().await.context("opening read transaction")?;
+            let leaf = match tx.get_leaf(LeafId::Number(height as usize)).await {
+                Ok(leaf) => leaf,
+                Err(QueryError::Missing | QueryError::NotFound) => {
+                    tracing::info!(height, "dropping late cert2; leaf not yet available");
+                    return Ok(());
+                },
+                Err(err) => {
+                    return Err(err).context(format!("loading leaf {height} to verify late cert2"));
+                },
+            };
+            if leaf.hash() != cert2.data.leaf_commit {
+                tracing::warn!(
+                    height,
+                    decided = %leaf.hash(),
+                    certified = %cert2.data.leaf_commit,
+                    "late cert2 does not certify decided leaf; discarding"
+                );
+                return Ok(());
+            }
+            let stored = tx
+                .load_cert2(height)
+                .await
+                .context(format!("loading cert2 {height}"))?;
+            if stored.is_some() {
+                return Ok(());
+            }
+        }
+        self.fetcher.store_and_notify(&cert2).await;
+        Ok(())
+    }
 }
 
 impl<Types, S, P> VersionedDataSource for FetchingDataSource<Types, S, P>
