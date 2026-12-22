@@ -15,7 +15,7 @@ use alloy::{
     providers::{PendingTransactionBuilder, Provider, ProviderBuilder, WalletProvider},
     rpc::{
         client::RpcClient,
-        types::{TransactionReceipt, TransactionRequest},
+        types::{BlockId, TransactionReceipt, TransactionRequest},
     },
     signers::local::{
         PrivateKeySigner,
@@ -34,10 +34,7 @@ use hotshot_contract_adapter::{
     stake_table::StakeTableContractVersion,
 };
 use hotshot_types::{
-    addr::NetAddr,
-    light_client::StateKeyPair,
-    signature_key::BLSKeyPair,
-    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
+    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
     x25519,
 };
 use rand::{Rng, SeedableRng};
@@ -1868,8 +1865,8 @@ pub struct ChurnParams {
 /// Sets the SLH-DSA key of demo validators `0..num_validators` on StakeTable V4, sending from the
 /// accounts `demo stake` registers. Each key is the one the validator's node derives from
 /// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A validator that already has its key is
-/// skipped, so a failed run can be repeated. A key in use elsewhere is an error: the contract
-/// never frees a key, and rejects one that is in use.
+/// skipped, so a failed run can be repeated. A validator with another key, or a key held by
+/// another account, is an error: the contract never takes a used key again.
 pub(crate) async fn update_slh_dsa_keys_for_demo(
     config: &Config,
     num_validators: u16,
@@ -1891,7 +1888,6 @@ pub(crate) async fn update_slh_dsa_keys_for_demo(
             )
         },
     }
-    let stake_table = StakeTableV4::new(config.stake_table_address, &readonly);
 
     for val_index in 0..num_validators {
         let provider = build_provider(
@@ -1905,19 +1901,11 @@ pub(crate) async fn update_slh_dsa_keys_for_demo(
             .slh_dsa
             .context("the node key mnemonic derives no SLH-DSA key")?;
         let proof = SlhDsaProof::create(address, &key)?;
-        if stake_table
-            .slhDsaKeys(slh_dsa_vk_word(&proof)?)
-            .call()
-            .await?
-        {
-            ensure_current_slh_dsa_key(
-                &readonly,
-                config.stake_table_address,
-                address,
-                &proof.slh_dsa_vk,
-            )
+        let validator = || format!("demo validator {val_index} ({address})");
+        if slh_dsa_key_already_set(&readonly, config.stake_table_address, address, &proof)
             .await
-            .with_context(|| format!("demo validator {val_index}"))?;
+            .with_context(validator)?
+        {
             tracing::info!(val_index, %address, "SLH-DSA key already set, skipping");
             continue;
         }
@@ -1926,34 +1914,50 @@ pub(crate) async fn update_slh_dsa_keys_for_demo(
             slh_dsa: proof,
         }
         .send(&provider)
-        .await?
+        .await
+        .with_context(validator)?
         .assert_success()
-        .await?;
+        .await
+        .with_context(validator)?;
         tracing::info!(val_index, %address, "SLH-DSA key set");
     }
     Ok(())
 }
 
-/// Fails unless `key`, which the stake table marks as used, is the current SLH-DSA key of
-/// `validator`. A key that another account holds, or that the validator replaced, can never be set
-/// again.
-async fn ensure_current_slh_dsa_key(
+/// Whether `validator` already has the SLH-DSA key of `proof`, with every read at one L1 block.
+/// Fails when the validator has another key, or when another account holds this one: the stake
+/// table never takes a used key again, so an update would burn the current key, or revert.
+async fn slh_dsa_key_already_set(
     provider: &impl Provider,
     stake_table: Address,
     validator: Address,
-    key: &SlhDsaPubKey,
-) -> Result<()> {
+    proof: &SlhDsaProof,
+) -> Result<bool> {
     let block = provider.get_block_number().await?;
     let current = fetch_registration(provider, stake_table, validator, block)
         .await?
         .and_then(|registration| registration.slh_dsa_public_key);
-    if current.as_ref() != Some(key) {
-        bail!(
-            "the SLH-DSA key derived for validator {validator} is already in use, but it is not \
-             that validator's current key, and the stake table never takes a used key again"
-        );
+    match current {
+        Some(current) if current == proof.slh_dsa_vk => Ok(true),
+        Some(_) => bail!(
+            "validator {validator} already has another SLH-DSA key; setting the derived key would \
+             replace it, and the stake table never takes a replaced key again"
+        ),
+        None => {
+            let used = StakeTableV4::new(stake_table, provider)
+                .slhDsaKeys(slh_dsa_vk_word(proof)?)
+                .block(BlockId::number(block))
+                .call()
+                .await?;
+            if used {
+                bail!(
+                    "the SLH-DSA key derived for validator {validator} is already used by another \
+                     account, and the stake table never takes a used key again"
+                );
+            }
+            Ok(false)
+        },
     }
-    Ok(())
 }
 
 pub(crate) async fn churn_for_demo(config: &Config, params: ChurnParams) -> Result<()> {
