@@ -1,7 +1,8 @@
 //! The v1 availability routes.
 //!
-//! Leaves, headers, VID common data, block summaries and certificates are served. Blocks,
-//! payloads, transactions and namespace proofs are not yet: v1 carries their payload bytes inline.
+//! Leaves, headers, VID common data, blocks, payloads, block summaries and certificates are served.
+//! Transactions and namespace proofs are not yet. Blocks and payloads carry their bytes inline, as
+//! v1 has no other form, so they pass through the API service.
 
 use std::ops::Range;
 
@@ -79,28 +80,52 @@ impl HotShotAvailabilityApi for V1 {
             .map_err(error)
     }
 
-    async fn get_block(&self, _: BlockId) -> anyhow::Result<BlockQueryData<SeqTypes>> {
-        Err(not_served("blocks in v1 yet"))
+    async fn get_block(&self, id: BlockId) -> anyhow::Result<BlockQueryData<SeqTypes>> {
+        let reader = &self.0.reader;
+        let height = reader.height(&block_key(id)?).await.map_err(error)?;
+        reader.block(height, Wait::Briefly).await.map_err(error)
     }
 
     async fn get_block_range(
         &self,
-        _: usize,
-        _: usize,
+        from: usize,
+        until: usize,
     ) -> anyhow::Result<Vec<BlockQueryData<SeqTypes>>> {
-        Err(not_served("blocks in v1 yet"))
+        let range = enforce_range(from, until, LARGE_RANGE_LIMIT)?;
+        self.0
+            .read_ranges([range], LARGE_RANGE_LIMIT, |reader, height| async move {
+                reader.block(height, Wait::Briefly).await
+            })
+            .await
+            .map_err(error)
     }
 
-    async fn get_payload(&self, _: PayloadId) -> anyhow::Result<PayloadQueryData<SeqTypes>> {
-        Err(not_served("payloads in v1 yet"))
+    async fn get_payload(&self, id: PayloadId) -> anyhow::Result<PayloadQueryData<SeqTypes>> {
+        let key = match id {
+            PayloadId::Height(height) => BlockKey::Height(height),
+            PayloadId::Hash(hash) => BlockKey::Payload(parse(&hash, "hash").map_err(error)?),
+            PayloadId::BlockHash(hash) => {
+                BlockKey::Header(parse(&hash, "block hash").map_err(error)?)
+            },
+        };
+        let reader = &self.0.reader;
+        let height = reader.height(&key).await.map_err(error)?;
+        let block = reader.block(height, Wait::Briefly).await.map_err(error)?;
+        Ok(block.into())
     }
 
     async fn get_payload_range(
         &self,
-        _: usize,
-        _: usize,
+        from: usize,
+        until: usize,
     ) -> anyhow::Result<Vec<PayloadQueryData<SeqTypes>>> {
-        Err(not_served("payloads in v1 yet"))
+        let range = enforce_range(from, until, LARGE_RANGE_LIMIT)?;
+        self.0
+            .read_ranges([range], LARGE_RANGE_LIMIT, |reader, height| async move {
+                Ok(reader.block(height, Wait::Briefly).await?.into())
+            })
+            .await
+            .map_err(error)
     }
 
     async fn get_vid_common(&self, id: BlockId) -> anyhow::Result<VidCommonQueryData<SeqTypes>> {
@@ -141,9 +166,15 @@ impl HotShotAvailabilityApi for V1 {
 
     async fn get_block_ranges(
         &self,
-        _: Vec<Range<u64>>,
+        ranges: Vec<Range<u64>>,
     ) -> anyhow::Result<Vec<BlockQueryData<SeqTypes>>> {
-        Err(not_served("blocks in v1 yet"))
+        let ranges = validate_ranges(ranges, LARGE_RANGE_LIMIT)?;
+        self.0
+            .read_ranges(ranges, LARGE_RANGE_LIMIT, |reader, height| async move {
+                reader.block(height, Wait::Briefly).await
+            })
+            .await
+            .map_err(error)
     }
 
     async fn get_vid_common_ranges(
@@ -250,16 +281,28 @@ impl HotShotAvailabilityApi for V1 {
 
     async fn stream_blocks(
         &self,
-        _: usize,
+        from: usize,
     ) -> anyhow::Result<BoxStream<'static, BlockQueryData<SeqTypes>>> {
-        Err(not_served("blocks in v1 yet"))
+        let blocks = self
+            .0
+            .reader
+            .stream(from as u64, |reader, height| async move {
+                reader.block(height, Wait::Forever).await
+            });
+        Ok(until_error(blocks))
     }
 
     async fn stream_payloads(
         &self,
-        _: usize,
+        from: usize,
     ) -> anyhow::Result<BoxStream<'static, PayloadQueryData<SeqTypes>>> {
-        Err(not_served("payloads in v1 yet"))
+        let payloads = self
+            .0
+            .reader
+            .stream(from as u64, |reader, height| async move {
+                Ok(reader.block(height, Wait::Forever).await?.into())
+            });
+        Ok(until_error(payloads))
     }
 
     async fn stream_vid_common(

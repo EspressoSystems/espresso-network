@@ -190,7 +190,7 @@ impl Genesis {
     }
 
     /// The network config of a process without stake, such as an API instance: the genesis stake
-    /// table and the epochs.
+    /// table, the epochs and the DA committees.
     pub fn unstaked_network_config(&self) -> anyhow::Result<NetworkConfig<SeqTypes>> {
         // Any key outside the stake table reads it.
         let (key, _) = PubKey::generated_from_seed_indexed([0; 32], u64::MAX);
@@ -199,6 +199,7 @@ impl Genesis {
             .context("the genesis file has no stake table")?;
         config.config.epoch_height = self.epoch_height.unwrap_or_default();
         config.config.epoch_start_block = self.epoch_start_block.unwrap_or_default();
+        config.config.da_committees = self.da_committees.clone().unwrap_or_default();
         Ok(config)
     }
 
@@ -681,6 +682,22 @@ mod test {
             Some(unstaked.config.epoch_start_block),
             genesis.epoch_start_block
         );
+
+        let mut genesis = genesis;
+        genesis.da_committees = Some(vec![VersionedDaCommittee {
+            start_version: Version { major: 0, minor: 6 },
+            start_epoch: 10,
+            committee: config.config.known_da_nodes.clone(),
+        }]);
+        let unstaked = genesis.unstaked_network_config().unwrap();
+        let [committee] = &unstaked.config.da_committees[..] else {
+            panic!(
+                "one DA committee: {:?}",
+                unstaked.config.da_committees.len()
+            );
+        };
+        assert_eq!(committee.start_epoch, 10);
+        assert_eq!(committee.committee, config.config.known_da_nodes);
     }
 
     /// Without a genesis stake table there is no network config to build.

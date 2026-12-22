@@ -985,7 +985,12 @@ fn api(store: &LocalStore) -> ApiService {
 
 /// The genesis item at `height`, its certificate certifying it.
 pub(crate) async fn item_at(height: u64) -> Item {
-    let instance = NodeState::mock().with_current_version(NEW_PROTOCOL_VERSION);
+    item_on(NodeState::mock(), height).await
+}
+
+/// The genesis item of `instance` at `height`, its certificate certifying it.
+pub(crate) async fn item_on(instance: NodeState, height: u64) -> Item {
+    let instance = instance.with_current_version(NEW_PROTOCOL_VERSION);
     let state = ValidatedState {
         chain_config: instance.chain_config.into(),
         ..Default::default()

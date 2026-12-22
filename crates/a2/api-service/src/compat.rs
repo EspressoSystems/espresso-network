@@ -54,6 +54,58 @@ impl Compat {
         self
     }
 
+    /// The DA committee of `epoch` on a chain that runs `version`, as main's nodes choose it.
+    ///
+    /// It is the committee of the genesis file's DA committees whose version the chain runs that
+    /// starts latest by `epoch`, the later one in the file if two start together, or the genesis
+    /// DA committee if none does. Without a version, it is the genesis DA committee.
+    #[cfg(feature = "compat")]
+    pub(crate) fn da_committee(
+        &self,
+        epoch: EpochNumber,
+        version: Option<versions::Version>,
+    ) -> Vec<hotshot_types::PeerConfig<SeqTypes>> {
+        let chosen = version.and_then(|version| {
+            self.config
+                .config
+                .da_committees
+                .iter()
+                .filter(|da| da.start_version <= version && da.start_epoch <= epoch.u64())
+                .max_by_key(|da| da.start_epoch)
+        });
+        match chosen {
+            Some(da) => da.committee.clone(),
+            None => self.genesis_da_committee(),
+        }
+    }
+
+    /// The genesis DA committee, of the views before the first epoch: its members with stake, as
+    /// main's nodes keep it.
+    #[cfg(feature = "compat")]
+    pub(crate) fn genesis_da_committee(&self) -> Vec<hotshot_types::PeerConfig<SeqTypes>> {
+        use hotshot_types::traits::signature_key::StakeTableEntryType;
+
+        let members = self.config.config.known_da_nodes.iter();
+        members
+            .filter(|peer| !peer.stake_table_entry.stake().is_zero())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether main's nodes hold the committees of `epoch` from their start: epochs 0 and 1, and
+    /// the first epoch and the one after, which run on the genesis stake table.
+    #[cfg(feature = "compat")]
+    pub(crate) fn seeded(&self, epoch: EpochNumber) -> bool {
+        let config = &self.config.config;
+        let first = match config.epoch_height {
+            0 => 0,
+            height => {
+                hotshot_types::utils::epoch_from_block_number(config.epoch_start_block, height)
+            },
+        };
+        [0, 1, first, first + 1].contains(&epoch.u64())
+    }
+
     /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API
     /// serves them.
     ///

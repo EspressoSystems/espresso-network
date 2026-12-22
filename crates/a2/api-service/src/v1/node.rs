@@ -1,9 +1,9 @@
 //! The v1 node routes.
 //!
 //! The height, counts and sizes, the sync status, the header windows, the stake tables, the
-//! validators, the block reward of an epoch and the oldest block and leaf are served. DA stake
-//! tables are not yet. VID shares and participation are not: the deployment's consensus node keeps
-//! them, if anything does.
+//! validators, the DA committees, the block rewards and the oldest block and leaf are served; the
+//! fixed block reward only for mainnet and decaf. VID shares and participation are not: the
+//! deployment's consensus node keeps them, if anything does.
 
 use std::collections::HashMap;
 
@@ -12,7 +12,7 @@ use espresso_api::{
     v1::{HeaderWindowStart, NodeApi, VidShareId, node::StakeTableWithEpochNumber},
 };
 use espresso_types::{
-    AuthenticatedValidatorMap, PubKey, SeqTypes,
+    AuthenticatedValidatorMap, PubKey, SeqTypes, fixed_block_reward, known_initial_supply,
     v0_3::{RegisteredValidator, RewardAmount},
 };
 use hotshot_query_service_types::{
@@ -24,6 +24,7 @@ use hotshot_types::{
     PeerConfig,
     data::{BlockNumber, EpochNumber, VidShare},
     signature_key::BLSPubKey,
+    utils::epoch_from_block_number,
 };
 use store_api::{Missing, Order, Totals};
 
@@ -106,12 +107,28 @@ impl NodeApi for V1 {
         self.0.stake_table(None).await.map_err(error)
     }
 
-    async fn da_stake_table(&self, _: u64) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
-        Err(not_served("DA stake tables in v1 yet"))
+    /// The DA committee of `epoch`; see [`V1::da_stake_table_of`].
+    async fn da_stake_table(&self, epoch: u64) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+        let newest = self.0.reader.newest().await.map_err(error)?;
+        self.da_stake_table_of(EpochNumber::new(epoch), newest)
+            .await
     }
 
+    /// The DA committee of the epoch of the newest stored block, or before any block the genesis
+    /// DA committee without an epoch, as main's nodes answer before the first epoch.
     async fn da_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
-        Err(not_served("DA stake tables in v1 yet"))
+        let Some(newest) = self.0.reader.newest().await.map_err(error)? else {
+            let compat = self.0.compat.as_ref().ok_or_else(no_genesis)?;
+            return Ok(StakeTableWithEpochNumber {
+                epoch: None,
+                stake_table: compat.genesis_da_committee(),
+            });
+        };
+        let epoch = EpochNumber::new(epoch_from_block_number(newest, self.0.epoch_height));
+        Ok(StakeTableWithEpochNumber {
+            epoch: Some(epoch),
+            stake_table: self.da_stake_table_of(epoch, Some(newest)).await?,
+        })
     }
 
     /// The validators of the stake table of `epoch`. An epoch the store does not keep the stake
@@ -160,11 +177,38 @@ impl NodeApi for V1 {
         Err(not_served("participation"))
     }
 
-    /// The block reward of an epoch the store keeps the stake table of. The fixed reward from
-    /// before rewards depended on the epoch is not served yet: it needs the token's initial supply.
+    /// The block reward of an epoch the store keeps the stake table of, or without an epoch the
+    /// fixed reward from before rewards depended on the epoch.
+    ///
+    /// The fixed reward follows from the token's initial supply, which is known for mainnet and
+    /// decaf. Elsewhere main's nodes read it from L1, which an API service does not, so it is not
+    /// served there. Before any block it is not known which network this is, and without the stake
+    /// table contract in the chain config the supply is not known: main's nodes answer `null`
+    /// before they know the reward, and so does this.
     async fn get_block_reward(&self, epoch: Option<u64>) -> anyhow::Result<Option<RewardAmount>> {
         let Some(epoch) = epoch else {
-            return Err(not_served("the block reward without an epoch yet"));
+            let Some(newest) = self.0.reader.newest().await.map_err(error)? else {
+                return Ok(None);
+            };
+            let item = self.0.reader.item(newest, Wait::Briefly).await;
+            let resolvable = item.map_err(error)?.proposal.block_header().chain_config();
+            let chain_config = match resolvable.resolve() {
+                Some(chain_config) => chain_config,
+                None => {
+                    let commitment = resolvable.commit();
+                    let stored = self.0.reader.store().chain_config(commitment).await?;
+                    stored.ok_or_else(|| anyhow::anyhow!("no chain config {commitment}"))?
+                },
+            };
+            // Main's nodes cannot compute it without the contract either.
+            let Some(contract) = chain_config.stake_table_contract else {
+                return Ok(None);
+            };
+            let supply =
+                known_initial_supply(chain_config.chain_id, contract).ok_or_else(|| {
+                    not_served("the block reward without an epoch outside mainnet and decaf")
+                })?;
+            return Ok(Some(fixed_block_reward(supply)?));
         };
         let membership = self.0.membership(EpochNumber::new(epoch));
         let stake = membership.await.map_err(error)?.stake;
@@ -191,6 +235,30 @@ impl NodeApi for V1 {
 }
 
 impl V1 {
+    /// The DA committee of `epoch`, chosen from the genesis file's by the version of the block at
+    /// `newest`, or before any block the genesis DA committee.
+    ///
+    /// An epoch has none unless main's nodes hold it from their start or the store has its stake
+    /// table, as main's nodes have none for an epoch they have not loaded.
+    async fn da_stake_table_of(
+        &self,
+        epoch: EpochNumber,
+        newest: Option<u64>,
+    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+        let compat = self.0.compat.as_ref().ok_or_else(no_genesis)?;
+        if !compat.seeded(epoch) && self.0.reader.store().stake_table(epoch).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let version = match newest {
+            Some(newest) => {
+                let item = self.0.reader.item(newest, Wait::Briefly).await;
+                Some(item.map_err(error)?.proposal.block_header().version())
+            },
+            None => None,
+        };
+        Ok(compat.da_committee(epoch, version))
+    }
+
     /// The totals of the stored heights from `from` to `to`, inclusive, of `namespace` only if
     /// given: from genesis and to the newest height when absent.
     ///
@@ -240,4 +308,9 @@ impl V1 {
         };
         Ok((oldest < within.end).then_some(oldest.u64()))
     }
+}
+
+/// The error of a DA committee asked of an API service not given the genesis file's.
+fn no_genesis() -> anyhow::Error {
+    not_served("DA stake tables without the genesis file's configuration")
 }

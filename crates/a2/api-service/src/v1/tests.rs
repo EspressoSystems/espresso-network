@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256, address};
 use committable::{Commitment, Committable};
 use consensus_api::{
     TransactionsServer,
@@ -9,24 +9,26 @@ use consensus_api::{
         submit_transaction_request::Transaction as Sent, transactions_server::Transactions,
     },
 };
+use espresso_api::v1::node::StakeTableWithEpochNumber;
 use espresso_contract_deployer::network_config::{
     fetch_epoch_config_from_sequencer, fetch_stake_table_from_sequencer,
 };
 use espresso_types::{
-    AuthenticatedValidatorMap, NamespaceId, PubKey, SeqTypes, StateCertQueryDataV1,
-    StateCertQueryDataV2, Transaction,
+    AuthenticatedValidatorMap, ChainConfig, ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID, NamespaceId,
+    NodeState, PubKey, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
 };
 use futures::{StreamExt, TryStreamExt};
 use hotshot_query_service_types::{
     Header, HeightIndexed,
     availability::{
-        BlockQueryData, BlockSummaryQueryData, LeafQueryData, Limits, VidCommonQueryData,
+        BlockQueryData, BlockSummaryQueryData, LeafQueryData, Limits, PayloadQueryData,
+        VidCommonQueryData,
     },
     node::{self, SyncStatusQueryData, TimeWindowQueryData},
 };
 use hotshot_types::{
-    PeerConfig,
+    PeerConfig, VersionedDaCommittee,
     data::{BlockNumber, EpochNumber},
     light_client::{StateKeyPair, StateVerKey},
     network::NetworkConfig,
@@ -48,12 +50,12 @@ use tokio::{
 };
 use tonic::transport::{Server, server::TcpIncoming};
 use url::Url;
-use vbs::version::StaticVersion;
+use vbs::version::{StaticVersion, Version};
 
 use crate::{
     ApiService, Compat,
     repair::tests::cert2,
-    tests::{Block, item_at, memory_store},
+    tests::{Block, item_at, item_on, memory_store},
 };
 
 const EPOCH_HEIGHT: u64 = 10;
@@ -154,6 +156,8 @@ async fn refuses_ranges_as_main_does() {
         "leaf/0/501",
         "vid/common/0/501",
         "block/summaries/0/101",
+        "block/0/101",
+        "payload/0/101",
     ] {
         let url = base.join(&format!("v1/availability/{path}")).unwrap();
         let status = reqwest::get(url).await.unwrap().status();
@@ -189,6 +193,14 @@ async fn refuses_ranges_as_main_does() {
         let err = ranges(refused.clone()).await.unwrap_err();
         assert_eq!(err.status(), 400, "{refused:?}: {err}");
     }
+    let refused = client
+        .post::<Vec<BlockQueryData<SeqTypes>>>("availability/block/ranges")
+        .body_json(&vec![0u64..50, 50..101])
+        .unwrap()
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), 400, "{refused}");
     let commons = client
         .post::<Vec<VidCommonQueryData<SeqTypes>>>("availability/vid/common/ranges")
         .body_json(&vec![1u64..2, 2..3])
@@ -207,15 +219,11 @@ async fn answers_what_it_does_not_serve_with_501() {
     let base = serve(&store).await;
     caught_up(&base, 1).await;
     let paths = [
-        "availability/block/0",
-        "availability/payload/0",
         "availability/transaction/0/0",
         "availability/block/0/namespace/1",
         "availability/incorrect-encoding-proof/0/1",
         "node/vid/share/0",
-        "node/da-stake-table/1",
         "node/participation/vote/current",
-        "node/block-reward",
         "status/metrics",
         "status/keys",
     ];
@@ -236,8 +244,6 @@ async fn answers_what_it_does_not_serve_with_501() {
         );
     }
     let streams = [
-        "blocks/0",
-        "payloads/0",
         "transactions/0",
         "transactions/0/namespace/1",
         "blocks/0/namespace/1",
@@ -251,6 +257,108 @@ async fn answers_what_it_does_not_serve_with_501() {
             .unwrap_err();
         assert_eq!(refused.status(), 501, "{stream}: {refused}");
     }
+}
+
+/// Blocks and payloads read back whole, by each name, in ranges and in streams, under each prefix.
+#[tokio::test]
+async fn serves_blocks_and_payloads() {
+    let store = memory_store();
+    let blocks = save_blocks(&store, 3).await;
+    let base = serve(&store).await;
+    caught_up(&base, 3).await;
+    let whole = |block: &Block| {
+        let header = block.item.proposal.block_header().clone();
+        BlockQueryData::<SeqTypes>::new(header, block.payload.clone())
+    };
+    for prefix in PREFIXES {
+        let client = V1Client::new(base.join(prefix).unwrap());
+        for block in &blocks {
+            let expected = whole(block);
+            let header = block.item.proposal.block_header();
+            let height = header.height();
+            let block_names = [
+                height.to_string(),
+                format!("hash/{}", header.commit()),
+                format!("payload-hash/{}", header.payload_commitment()),
+            ];
+            for name in block_names {
+                let read: BlockQueryData<SeqTypes> =
+                    get(&client, &format!("availability/block/{name}")).await;
+                assert_eq!(read, expected, "{prefix}{name}");
+            }
+            let payload = PayloadQueryData::from(expected.clone());
+            let payload_names = [
+                height.to_string(),
+                format!("hash/{}", header.payload_commitment()),
+                format!("block-hash/{}", header.commit()),
+            ];
+            for name in payload_names {
+                let read: PayloadQueryData<SeqTypes> =
+                    get(&client, &format!("availability/payload/{name}")).await;
+                assert_eq!(read, payload, "{prefix}{name}");
+            }
+        }
+        let range: Vec<BlockQueryData<SeqTypes>> = get(&client, "availability/block/1/3").await;
+        assert_eq!(range, [whole(&blocks[1]), whole(&blocks[2])], "{prefix}");
+        let range: Vec<PayloadQueryData<SeqTypes>> = get(&client, "availability/payload/0/2").await;
+        let expected: Vec<_> = blocks[..2]
+            .iter()
+            .map(|block| PayloadQueryData::from(whole(block)))
+            .collect();
+        assert_eq!(range, expected, "{prefix}");
+        let ranges = client
+            .post::<Vec<BlockQueryData<SeqTypes>>>("availability/block/ranges")
+            .body_json(&vec![0u64..1, 2..3])
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranges, [whole(&blocks[0]), whole(&blocks[2])], "{prefix}");
+    }
+    let unknown = Block::new(9, 190, &transactions(9)).await;
+    let unknown = unknown.item.proposal.block_header();
+    let missing = [
+        "block/3".to_string(),
+        "payload/3".to_string(),
+        format!("block/hash/{}", unknown.commit()),
+        format!("payload/hash/{}", unknown.payload_commitment()),
+        format!("payload/block-hash/{}", unknown.commit()),
+    ];
+    for path in missing {
+        let url = format!("v1/availability/{path}");
+        assert_eq!(status(&base, &url).await, 404, "{path}");
+    }
+    for path in ["block/hash/nonsense", "payload/hash/nonsense"] {
+        let url = format!("v1/availability/{path}");
+        assert_eq!(status(&base, &url).await, 400, "{path}");
+    }
+
+    let client = client_of(&base);
+    let mut stream = client
+        .socket("availability/stream/blocks/1")
+        .subscribe::<BlockQueryData<SeqTypes>>()
+        .await
+        .unwrap();
+    let mut payloads = client
+        .socket("availability/stream/payloads/2")
+        .subscribe::<PayloadQueryData<SeqTypes>>()
+        .await
+        .unwrap();
+    for expected in &blocks[1..] {
+        let next = timeout(Duration::from_secs(10), stream.next()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap(), whole(expected));
+    }
+    let next = timeout(Duration::from_secs(10), payloads.next()).await;
+    let expected = PayloadQueryData::from(whole(&blocks[2]));
+    assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+    // Both wait for a block saved after they reach the newest height.
+    let later = Block::new(3, 130, &transactions(3)).await;
+    later.save(&store).await;
+    let next = timeout(Duration::from_secs(10), stream.next()).await;
+    assert_eq!(next.unwrap().unwrap().unwrap(), whole(&later));
+    let next = timeout(Duration::from_secs(10), payloads.next()).await;
+    let expected = PayloadQueryData::from(whole(&later));
+    assert_eq!(next.unwrap().unwrap().unwrap(), expected);
 }
 
 /// The node and status routes answer from the store: heights, header windows, stake tables,
@@ -425,7 +533,7 @@ async fn submits_to_consensus() {
             .add_service(TransactionsServer::new(Consensus))
             .serve_with_incoming(incoming),
     );
-    let base = serve_with(&store, &consensus.parse().unwrap()).await;
+    let base = serve_with(&store, &consensus.parse().unwrap(), network_config()).await;
     for prefix in PREFIXES {
         let client = V1Client::new(base.join(prefix).unwrap());
         let transaction = Transaction::new(NamespaceId::from(1u32), vec![1, 2, 3]);
@@ -484,6 +592,142 @@ impl Transactions for Consensus {
             _ => Err(tonic::Status::resource_exhausted("full")),
         }
     }
+}
+
+/// The fixed block reward follows from the initial supply known for mainnet and decaf. It is
+/// `null` before any block and without a stake table contract, and not served on other networks.
+#[tokio::test]
+async fn serves_the_known_fixed_block_reward() {
+    let store = memory_store();
+    let base = serve(&store).await;
+    let reward: Option<RewardAmount> = get(&client_of(&base), "node/block-reward").await;
+    assert_eq!(reward, None);
+
+    let networks = [
+        (
+            MAINNET_CHAIN_ID,
+            "0xcef474d372b5b09defe2af187bf17338dc704451",
+            6_830_289_193_302_891_933u128,
+        ),
+        (
+            DECAF_CHAIN_ID,
+            "0x40304fbe94d5e7d1492dd90c53a2d63e8506a037",
+            19_025_875_190_258_751_902u128,
+        ),
+    ];
+    for (chain_id, contract, reward) in networks {
+        let base = serve_chain(chain_id, Some(contract.parse().unwrap())).await;
+        for prefix in PREFIXES {
+            let client = V1Client::new(base.join(prefix).unwrap());
+            let read: Option<RewardAmount> = get(&client, "node/block-reward").await;
+            assert_eq!(read, Some(RewardAmount(U256::from(reward))), "{prefix}");
+        }
+    }
+
+    let base = serve_chain(MAINNET_CHAIN_ID, None).await;
+    let reward: Option<RewardAmount> = get(&client_of(&base), "node/block-reward").await;
+    assert_eq!(reward, None);
+    let other = address!("0x0000000000000000000000000000000000000001");
+    let base = serve_chain(ChainId::from(35353u64), Some(other)).await;
+    for prefix in PREFIXES {
+        let path = format!("{prefix}node/block-reward");
+        assert_eq!(status(&base, &path).await, 501, "{path}");
+    }
+}
+
+/// The DA committee of an epoch is the genesis file's that the chain runs by then, for an epoch
+/// main's nodes hold from their start or whose stake table the store keeps. Before any block the
+/// current one is the genesis DA committee, of its members with stake, without an epoch.
+#[tokio::test]
+async fn serves_the_da_committees_of_the_genesis_file() {
+    let members = committee();
+    let genesis: Vec<_> = members[2..].to_vec();
+    let mut unstaked = members[0].clone();
+    unstaked.stake_table_entry = PubKey::generated_from_seed_indexed([1; 32], 0)
+        .0
+        .stake_table_entry(U256::ZERO);
+    let early = Version { major: 0, minor: 1 };
+    let mut config = network_config();
+    config.config.known_da_nodes = [genesis.clone(), vec![unstaked]].concat();
+    config.config.da_committees = vec![
+        VersionedDaCommittee {
+            start_version: early,
+            start_epoch: 3,
+            committee: members[..1].to_vec(),
+        },
+        // Of two starting together, the later in the file counts.
+        VersionedDaCommittee {
+            start_version: early,
+            start_epoch: 3,
+            committee: members[..2].to_vec(),
+        },
+        // The chain does not run this version yet.
+        VersionedDaCommittee {
+            start_version: Version {
+                major: 99,
+                minor: 0,
+            },
+            start_epoch: 1,
+            committee: Vec::new(),
+        },
+    ];
+    let store = memory_store();
+    let consensus = "http://127.0.0.1:1".parse().unwrap();
+    let base = serve_with(&store, &consensus, config).await;
+    let client = client_of(&base);
+    let current: StakeTableWithEpochNumber<SeqTypes> =
+        get(&client, "node/da-stake-table/current").await;
+    assert_eq!(
+        (current.epoch, current.stake_table),
+        (None, genesis.clone())
+    );
+    // Epochs 0 and 1, and the first epoch, 1, and the one after, are held from the start.
+    for epoch in 0..3 {
+        let da: Vec<PeerConfig<SeqTypes>> =
+            get(&client, &format!("node/da-stake-table/{epoch}")).await;
+        assert_eq!(da, genesis, "{epoch}");
+    }
+
+    save_blocks(&store, 3).await;
+    caught_up(&base, 3).await;
+    let da: Vec<PeerConfig<SeqTypes>> = get(&client, "node/da-stake-table/3").await;
+    assert!(da.is_empty());
+    store
+        .save_stake_table(EpochNumber::new(3), &members)
+        .await
+        .unwrap();
+    let da: Vec<PeerConfig<SeqTypes>> = get(&client, "node/da-stake-table/3").await;
+    assert_eq!(da, members[..2]);
+    let da: Vec<PeerConfig<SeqTypes>> = get(&client, "node/da-stake-table/1").await;
+    assert_eq!(da, genesis);
+    // The newest height, 2, is in epoch 1.
+    let current: StakeTableWithEpochNumber<SeqTypes> =
+        get(&client, "node/da-stake-table/current").await;
+    assert_eq!(current.epoch, Some(EpochNumber::new(1)));
+    assert_eq!(current.stake_table, genesis);
+}
+
+/// Serves the API over a store with one block of a chain with `chain_id` and
+/// `stake_table_contract`, returning its base URL.
+async fn serve_chain(chain_id: ChainId, stake_table_contract: Option<Address>) -> Url {
+    let chain_config = ChainConfig {
+        chain_id,
+        stake_table_contract,
+        ..NodeState::mock().chain_config
+    };
+    let mut instance = NodeState::mock().with_chain_config(chain_config);
+    instance.genesis_header.chain_config = chain_config;
+    let store = memory_store();
+    let item = item_on(instance, 0).await;
+    store.save_block(&item, &Parts::default()).await.unwrap();
+    let base = serve(&store).await;
+    caught_up(&base, 1).await;
+    base
+}
+
+/// A client of the API at `base` under `/v1`.
+fn client_of(base: &Url) -> V1Client {
+    V1Client::new(base.join("v1/").unwrap())
 }
 
 /// The streams send each height from the one asked for, and wait for the next.
@@ -666,17 +910,13 @@ fn committee() -> Vec<PeerConfig<SeqTypes>> {
 /// Serves the API over `store` as `--compat` does, with the v1 API, returning its base URL. Its
 /// consensus node cannot be reached: nothing listens on port 1.
 async fn serve(store: &LocalStore) -> Url {
-    serve_with(store, &"http://127.0.0.1:1".parse().unwrap()).await
+    let consensus = "http://127.0.0.1:1".parse().unwrap();
+    serve_with(store, &consensus, network_config()).await
 }
 
-/// Serves the API over `store` as `--compat` does, with the v1 API and the consensus node at
-/// `consensus`, returning its base URL.
-async fn serve_with(store: &LocalStore, consensus: &Url) -> Url {
-    let mut config = NetworkConfig::<SeqTypes>::default();
-    config.config.known_nodes_with_stake = committee();
-    config.config.known_da_nodes = committee();
-    config.config.epoch_height = EPOCH_HEIGHT;
-    config.config.epoch_start_block = 1;
+/// Serves the API over `store` as `--compat` does, with the v1 API, the consensus node at
+/// `consensus` and the network config `config`, returning its base URL.
+async fn serve_with(store: &LocalStore, consensus: &Url, config: NetworkConfig<SeqTypes>) -> Url {
     let store: Arc<dyn Store> = Arc::new(store.clone());
     let service = ApiService::new(store.clone(), consensus, EPOCH_HEIGHT)
         .unwrap()
@@ -687,6 +927,16 @@ async fn serve_with(store: &LocalStore, consensus: &Url) -> Url {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     tokio::spawn(service.serve(listener));
     url.parse().unwrap()
+}
+
+/// The network config of the tests: [`committee`] is the genesis stake table and DA committee.
+fn network_config() -> NetworkConfig<SeqTypes> {
+    let mut config = NetworkConfig::<SeqTypes>::default();
+    config.config.known_nodes_with_stake = committee();
+    config.config.known_da_nodes = committee();
+    config.config.epoch_height = EPOCH_HEIGHT;
+    config.config.epoch_start_block = 1;
+    config
 }
 
 /// Waits until the API at `base` serves `height` heights.
