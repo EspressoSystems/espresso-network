@@ -16,6 +16,7 @@ use tonic::{Code, Status};
 use crate::ApiService;
 
 mod availability;
+mod block_state;
 mod light_client;
 mod node;
 mod status;
@@ -26,6 +27,7 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
     let v1 = Arc::new(V1(service));
     Router::new()
         .merge(espresso_api::router_availability_v1(v1.clone()))
+        .merge(espresso_api::router_block_state_v1(v1.clone()))
         .merge(espresso_api::router_light_client_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))
         .merge(espresso_api::router_status_v1(v1.clone()))

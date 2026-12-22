@@ -2647,6 +2647,13 @@ pub fn router_submit_v1(state: Arc<dyn v1::SubmitApi + Send + Sync>) -> Router {
     with_legacy_paths(router_submit(state), "submit")
 }
 
+/// The v1 block-state routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_block_state_v1(state: Arc<dyn v1::BlockStateApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_block_state(state), "block-state")
+}
+
 /// The v1 light-client routes, with the formats and errors this crate's servers give them.
 ///
 /// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the payload ranges POST

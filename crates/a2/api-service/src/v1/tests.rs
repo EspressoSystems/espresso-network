@@ -59,6 +59,7 @@ use crate::{
     tests::{Block, item_at, item_on, memory_store},
 };
 
+mod block_state;
 mod light_client;
 
 const EPOCH_HEIGHT: u64 = 10;

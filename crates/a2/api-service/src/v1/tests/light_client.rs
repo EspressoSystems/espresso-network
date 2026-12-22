@@ -376,7 +376,7 @@ fn namespace_transactions_at(height: u64) -> Vec<Transaction> {
 
 /// Saves `count` blocks whose headers commit to a real block tree of the blocks before them, with
 /// the state after each but `missing`, and returns their headers.
-async fn save_tree_chain(store: &impl Store, count: u64, missing: u64) -> Vec<Header> {
+pub(super) async fn save_tree_chain(store: &impl Store, count: u64, missing: u64) -> Vec<Header> {
     let mut tree = BlockMerkleTree::new(BLOCK_MERKLE_TREE_HEIGHT);
     let chain_config = NodeState::mock().chain_config;
     let mut headers = Vec::new();

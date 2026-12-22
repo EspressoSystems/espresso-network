@@ -2,31 +2,24 @@
 //!
 //! Leaf proofs are built as main's API builds them: a new-protocol leaf with the Certificate2 of
 //! the earliest block after it that one decided directly, a legacy leaf with the leaves after it,
-//! or either up to a finalized height the client names. Header proofs are assembled from the
-//! block tree frontiers the store keeps after each height. Payload and namespace proofs are cut
-//! from whole blocks. Stake table events come from the store, which keeps them only after its
-//! checkpoint.
+//! or either up to a finalized height the client names. Header proofs are the block-state paths,
+//! assembled from the block tree frontiers the store keeps after each height. Payload and
+//! namespace proofs are cut from whole blocks. Stake table events come from the store, which
+//! keeps them only after its checkpoint.
 
-use std::{cmp::Ordering, collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use anyhow::{Context, anyhow, ensure};
-use committable::{Commitment, Committable};
+use committable::Committable;
 use espresso_api::{
     error::AvailabilityError,
     v1::{HeaderQuery, LeafQuery, LightClientApi},
 };
-use espresso_types::{
-    BlockMerkleTree, Header, NamespaceId, NsProof, SeqTypes, v0_3::StakeTableEvent,
-};
+use espresso_types::{NamespaceId, NsProof, SeqTypes, v0_3::StakeTableEvent};
 use futures::stream::{self, BoxStream, StreamExt};
 use hotshot_query_service_types::{HeightIndexed, availability::LeafQueryData};
 use hotshot_types::{
     data::BlockNumber, simple_certificate::QuorumCertificate2, utils::root_block_in_epoch,
-};
-use jf_merkle_tree_compat::{
-    DigestAlgorithm, MerkleTreeScheme,
-    internal::MerkleNode,
-    prelude::{Sha3Digest, Sha3Node},
 };
 use light_client::{
     client::NAMESPACES_PARAM_TAG,
@@ -34,7 +27,7 @@ use light_client::{
         header::HeaderProof, leaf::LeafProof, namespace::NamespaceProof, payload::PayloadProof,
     },
 };
-use store_api::{BlocksFrontier, Lookup};
+use store_api::Lookup;
 use tagged_base64::TaggedBase64;
 use tonic::Status;
 use versions::NEW_PROTOCOL_VERSION;
@@ -51,12 +44,6 @@ const CHAIN_LIMIT: u64 = SMALL_RANGE_LIMIT;
 
 /// The most stake table events read from the store at a time.
 const EVENTS_PAGE: usize = 1000;
-
-/// How many children a node of the block tree has.
-const ARITY: u64 = BlockMerkleTree::ARITY as u64;
-
-/// A node of the block tree, as a path holds it.
-type BlockMerkleNode = MerkleNode<Commitment<Header>, u64, Sha3Node>;
 
 #[tonic::async_trait]
 impl LightClientApi for V1 {
@@ -410,81 +397,6 @@ impl V1 {
         .boxed()
     }
 
-    /// The path to leaf `height` in the block tree of the first `leaves` blocks, which the header
-    /// of height `leaves` commits to.
-    ///
-    /// The store keeps after each height the frontier of the block tree: the path to its newest
-    /// leaf. The children of a node on the path are read from the frontier of the newest leaf
-    /// under it: its children up to that leaf are complete then, and those after it empty. So a
-    /// path takes a frontier per level at most, and fewer the closer `height` is to `leaves`.
-    async fn block_path(&self, leaves: u64, height: u64) -> anyhow::Result<BlocksFrontier> {
-        let mut frontiers = HashMap::new();
-        let (target, _) = self.frontier(&mut frontiers, height).await?;
-        let mut proof = vec![target.proof[0].clone()];
-        for level in 1..target.proof.len() {
-            let below = ARITY.saturating_pow(level as u32 - 1);
-            let parent = height / below / ARITY;
-            let newest = (parent + 1)
-                .saturating_mul(ARITY.saturating_mul(below))
-                .saturating_sub(1)
-                .min(leaves - 1);
-            let (frontier, values) = self.frontier(&mut frontiers, newest).await?;
-            ensure!(
-                frontier.proof.len() == target.proof.len(),
-                "frontiers of different heights"
-            );
-            let edge = newest / below;
-            let values = child_values(&frontier.proof[level], parent, edge, values[level - 1])?;
-            let children = values
-                .into_iter()
-                .enumerate()
-                .map(|(n, value)| {
-                    Arc::new(match (parent * ARITY + n as u64).cmp(&edge) {
-                        Ordering::Greater => BlockMerkleNode::Empty,
-                        _ => BlockMerkleNode::ForgettenSubtree { value },
-                    })
-                })
-                .collect();
-            proof.push(BlockMerkleNode::Branch {
-                value: Sha3Node::default(),
-                children,
-            });
-        }
-        Ok(BlocksFrontier { pos: height, proof })
-    }
-
-    /// The frontier whose newest leaf is `leaf`, the one the store keeps after height `leaf + 1`,
-    /// with the value of each node of its path from the leaf up.
-    async fn frontier(
-        &self,
-        read: &mut HashMap<u64, (BlocksFrontier, Vec<Sha3Node>)>,
-        leaf: u64,
-    ) -> anyhow::Result<(BlocksFrontier, Vec<Sha3Node>)> {
-        if let Some(found) = read.get(&leaf) {
-            return Ok(found.clone());
-        }
-        let row = self.0.reader.store().state_row(BlockNumber::new(leaf + 1));
-        let row = row.await?.ok_or_else(|| {
-            AvailabilityError::NotFound(format!("no state kept after height {}", leaf + 1))
-        })?;
-        let frontier = row.frontier.context("an empty block tree after a block")?;
-        ensure!(
-            frontier.pos == leaf,
-            "the frontier after {} is of leaf {}",
-            leaf + 1,
-            frontier.pos
-        );
-        let mut values = vec![frontier.proof[0].value()];
-        for (level, node) in frontier.proof.iter().enumerate().skip(1) {
-            let edge = leaf / ARITY.saturating_pow(level as u32 - 1);
-            let data = child_values(node, edge / ARITY, edge, values[level - 1])?;
-            let digest = <Sha3Digest as DigestAlgorithm<Commitment<Header>, u64, _>>::digest;
-            values.push(digest(&data)?);
-        }
-        read.insert(leaf, (frontier.clone(), values.clone()));
-        Ok((frontier, values))
-    }
-
     /// The L1 block that the header of `height` names finalized.
     async fn l1_finalized(&self, height: u64) -> anyhow::Result<u64> {
         let item = self
@@ -581,26 +493,4 @@ async fn payload_proof(reader: &Reader, height: u64) -> Result<PayloadProof, Sta
         block.payload().clone(),
         common.common().clone(),
     ))
-}
-
-/// The values of the children of `node`, whose children are `parent * ARITY + n` at their level,
-/// in the tree whose newest node at that level is `edge`, of value `edge_value`.
-fn child_values(
-    node: &BlockMerkleNode,
-    parent: u64,
-    edge: u64,
-    edge_value: Sha3Node,
-) -> anyhow::Result<Vec<Sha3Node>> {
-    let BlockMerkleNode::Branch { children, .. } = node else {
-        anyhow::bail!("expected a branch node in the frontier");
-    };
-    Ok(children
-        .iter()
-        .enumerate()
-        .map(|(n, child)| match (parent * ARITY + n as u64).cmp(&edge) {
-            Ordering::Less => child.value(),
-            Ordering::Equal => edge_value,
-            Ordering::Greater => Sha3Node::default(),
-        })
-        .collect())
 }
