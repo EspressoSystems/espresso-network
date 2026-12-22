@@ -2654,6 +2654,13 @@ pub fn router_block_state_v1(state: Arc<dyn v1::BlockStateApi + Send + Sync>) ->
     with_legacy_paths(router_block_state(state), "block-state")
 }
 
+/// The v1 fee-state routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_fee_state_v1(state: Arc<dyn v1::FeeStateApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_fee_state(state), "fee-state")
+}
+
 /// The v1 light-client routes, with the formats and errors this crate's servers give them.
 ///
 /// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the payload ranges POST

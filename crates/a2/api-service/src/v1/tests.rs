@@ -60,6 +60,7 @@ use crate::{
 };
 
 mod block_state;
+mod fee_state;
 mod light_client;
 
 const EPOCH_HEIGHT: u64 = 10;
