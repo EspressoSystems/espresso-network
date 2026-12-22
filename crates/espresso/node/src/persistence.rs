@@ -228,11 +228,6 @@ fn migrate_network_config(
         config.insert("drb_upgrade_difficulty".into(), 0.into());
     }
 
-    // HotShotConfig was upgraded to include `da_committeees`. Initialize with an empty `da_committees` if missing.
-    if !config.contains_key("da_committees") {
-        config.insert("da_committees".into(), serde_json::json!([]));
-    }
-
     Ok(network_config)
 }
 

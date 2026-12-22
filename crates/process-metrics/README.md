@@ -182,7 +182,6 @@ just soak::render                       # re-render saved samples
 just soak::down                         # tear down compose
 
 DURATION_SECONDS=30 just soak::run      # shorter local soak
-ESPRESSO_NODE_GENESIS_FILE=genesis/demo-da-committees.toml just soak::run
 
 just soak::test                         # unit tests
 just soak::fmt && just soak::lint       # format + lint

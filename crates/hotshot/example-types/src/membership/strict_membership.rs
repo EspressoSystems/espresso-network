@@ -132,6 +132,13 @@ where
         );
     }
 
+    pub fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<T>>) {
+        self.inner.write().table.add_da_committee(
+            *first_epoch,
+            committee.into_iter().map(Into::into).collect(),
+        );
+    }
+
     /// Record `slh_dsa_key` as the SLH-DSA key registered for the validator that
     /// `key` names, in every epoch. Test setup only: in the node the key comes
     /// from the validator's record on L1.
@@ -336,13 +343,6 @@ where
                 .into()),
             }
         }
-    }
-
-    fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<T>>) {
-        self.inner.write().table.add_da_committee(
-            *first_epoch,
-            committee.into_iter().map(Into::into).collect(),
-        );
     }
 
     async fn load_stake_table(&self, _: EpochNumber) -> Option<Self::Snapshot> {

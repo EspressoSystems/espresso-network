@@ -19,10 +19,7 @@ use hotshot_types::{
     PeerConfig, ValidatorConfig,
     data::EpochNumber,
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
-    traits::{
-        election::Membership,
-        signature_key::{SchemeId, SignatureKey},
-    },
+    traits::signature_key::{SchemeId, SignatureKey},
 };
 
 /// Blocks per epoch, as in the other `EpochCommittees` tests.
@@ -47,18 +44,13 @@ async fn first_epochs_sign_with_bls() {
 }
 
 /// The rule behind the scheme: in every epoch, it is the scheme of each key in
-/// the epoch's stake table and DA stake table. The second epoch has a DA
-/// committee of other keys than the stake table.
+/// the epoch's stake table and DA stake table.
 #[tokio::test]
 async fn every_epoch_signs_with_the_scheme_of_its_keys() {
     let all: Vec<_> = FIRST_EPOCHS
         .map(EpochNumber::new)
         .into_iter()
-        .flat_map(|first_epoch| {
-            let committees = committees(first_epoch);
-            committees.add_da_committee(first_epoch + 1, peers(43, 3));
-            first_two_epochs(committees)
-        })
+        .flat_map(|first_epoch| first_two_epochs(committees(first_epoch)))
         .collect();
     for (label, membership) in &all {
         assert_ne!(membership.stake_table().len(), 0, "{label}: stake");

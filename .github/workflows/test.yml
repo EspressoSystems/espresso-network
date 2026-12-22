@@ -295,7 +295,6 @@ jobs:
       matrix:
         include:
           - test-name: test_native_demo_base
-          - test-name: test_native_demo_da_committee
           - test-name: test_native_demo_ff_base
 
       fail-fast: false

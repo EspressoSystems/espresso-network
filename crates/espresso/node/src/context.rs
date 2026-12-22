@@ -38,10 +38,7 @@ use hotshot_types::{
     message::UpgradeLock,
     network::NetworkConfig,
     new_protocol::CoordinatorEvent,
-    traits::{
-        election::Membership,
-        signature_key::{SchemeId, SignatureKey},
-    },
+    traits::signature_key::{SchemeId, SignatureKey},
     upgrade_config::UpgradeConfig,
     x25519,
 };
@@ -178,7 +175,7 @@ where
         let should_vote =
             state_signature::should_vote(&stake_table, &validator_config.state_public_key);
 
-        seed_membership(&membership_coordinator, config, &upgrade_lock, &initializer).await;
+        seed_membership(&membership_coordinator, config, &initializer).await;
 
         // Before the anchor `apply_epoch` in `connect_startup_peers`, which can start a catchup.
         let mut stake_table_backfill = None;
@@ -785,21 +782,9 @@ fn startup_dial_targets(
 async fn seed_membership(
     membership_coordinator: &EpochMembershipCoordinator<SeqTypes>,
     config: &HotShotConfig<SeqTypes>,
-    upgrade_lock: &UpgradeLock<SeqTypes>,
     initializer: &HotShotInitializer<SeqTypes>,
 ) {
     membership_coordinator.set_drb_difficulty_selector(drb_difficulty_selector(config));
-
-    let running_version = running_version(upgrade_lock);
-    let membership = membership_coordinator.membership();
-    for da_committee in &config.da_committees {
-        if running_version >= da_committee.start_version {
-            membership.add_da_committee(
-                da_committee.start_epoch.into(),
-                da_committee.committee.clone(),
-            );
-        }
-    }
 
     load_start_epoch_info(membership_coordinator, initializer.start_epoch_info()).await;
 }

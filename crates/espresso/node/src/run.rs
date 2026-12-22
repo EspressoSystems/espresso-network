@@ -514,7 +514,6 @@ mod test {
             epoch_start_block: None,
             stake_table_capacity: None,
             genesis_version: NEW_PROTOCOL_VERSION,
-            da_committees: None,
         };
         genesis.to_file(&genesis_file).unwrap();
 

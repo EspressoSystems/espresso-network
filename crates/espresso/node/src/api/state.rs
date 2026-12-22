@@ -6423,37 +6423,18 @@ mod tests {
     #[test]
     fn hotshot_config_renders_the_fields_a_test_network_leaves_empty() {
         use espresso_types::config::PublicNetworkConfig;
-        use hotshot_types::{
-            PeerConfig, VersionedDaCommittee,
-            network::{BuilderType, NetworkConfig},
-        };
+        use hotshot_types::network::{BuilderType, NetworkConfig};
 
-        let committee_member = PeerConfig::<SeqTypes>::test_default();
-
-        let mut network_config = NetworkConfig::<SeqTypes> {
+        let network_config = NetworkConfig::<SeqTypes> {
             commit_sha: "deadbeef".to_string(),
             builder: BuilderType::Random,
             ..Default::default()
         };
-        network_config.config.da_committees = vec![VersionedDaCommittee {
-            start_version: vbs::version::Version { major: 0, minor: 6 },
-            start_epoch: 10,
-            committee: vec![committee_member.clone()],
-        }];
 
         let served: proto::HotshotConfigResponse = PublicNetworkConfig::from(network_config).into();
 
         assert_eq!(served.commit_sha, "deadbeef");
         assert_eq!(served.builder, proto::BuilderType::Random as i32);
-        // The version renders as v1's `version_ser` writes it, not as `Debug`.
-        let da_committee = &served.da_committees[0];
-        assert_eq!(served.da_committees.len(), 1);
-        assert_eq!(da_committee.start_version, "0.6");
-        assert_eq!(da_committee.start_epoch, 10);
-        assert_eq!(
-            da_committee.committee,
-            vec![proto::PeerConfig::from(committee_member)]
-        );
     }
 
     #[tokio::test]

@@ -841,7 +841,6 @@ impl From<PublicNetworkConfig> for proto::HotshotConfigResponse {
             num_nodes_with_stake,
             known_nodes_with_stake,
             known_da_nodes,
-            da_committees,
             da_staked_committee_size,
             fixed_leader_for_gpuvid,
             next_view_timeout,
@@ -889,14 +888,6 @@ impl From<PublicNetworkConfig> for proto::HotshotConfigResponse {
             drb_upgrade_difficulty,
             known_nodes_with_stake: known_nodes_with_stake.into_iter().map(Into::into).collect(),
             known_da_nodes: known_da_nodes.into_iter().map(Into::into).collect(),
-            da_committees: da_committees
-                .into_iter()
-                .map(|da_committee| proto::VersionedDaCommittee {
-                    start_version: da_committee.start_version.to_string(),
-                    start_epoch: da_committee.start_epoch,
-                    committee: da_committee.committee.into_iter().map(Into::into).collect(),
-                })
-                .collect(),
             fixed_leader_for_gpuvid: fixed_leader_for_gpuvid as u64,
             num_bootstrap: num_bootstrap as u64,
             commit_sha: public_config.commit_sha().to_string(),

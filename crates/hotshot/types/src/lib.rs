@@ -20,7 +20,6 @@ use traits::{
     signature_key::{SignatureKey, StateSignatureKey},
 };
 use url::Url;
-use vbs::version::Version;
 use vec1::Vec1;
 
 use crate::{addr::NetAddr, utils::bincode_opts};
@@ -200,15 +199,6 @@ impl<TYPES: NodeType> Debug for PeerConfig<TYPES> {
     }
 }
 
-#[derive(Clone, derive_more::Debug, serde::Serialize, serde::Deserialize)]
-#[serde(bound(deserialize = ""))]
-pub struct VersionedDaCommittee<TYPES: NodeType> {
-    #[serde(with = "version_ser")]
-    pub start_version: Version,
-    pub start_epoch: u64,
-    pub committee: Vec<PeerConfig<TYPES>>,
-}
-
 /// Holds configuration for a `HotShot`
 #[derive(Clone, derive_more::Debug, serde::Serialize, serde::Deserialize)]
 #[serde(bound(deserialize = ""))]
@@ -223,8 +213,6 @@ pub struct HotShotConfig<TYPES: NodeType> {
     pub known_nodes_with_stake: Vec<PeerConfig<TYPES>>,
     /// All public keys known to be DA nodes
     pub known_da_nodes: Vec<PeerConfig<TYPES>>,
-    /// All public keys known to be DA nodes, by start epoch
-    pub da_committees: Vec<VersionedDaCommittee<TYPES>>,
     /// List of DA committee (staking)nodes for static DA committee
     pub da_staked_committee_size: usize,
     /// Number of fixed leaders for GPU VID, normally it will be 0, it's only used when running GPU VID

@@ -570,11 +570,6 @@ pub(crate) fn apply_genesis_overrides(
     network_config.config.drb_upgrade_difficulty = drb_upgrade_difficulty;
     network_config.config.epoch_start_block = epoch_start_block;
     network_config.config.stake_table_capacity = stake_table_capacity;
-
-    if let Some(da_committees) = &genesis.da_committees {
-        tracing::warn!("setting da_committees from genesis: {da_committees:?}");
-        network_config.config.da_committees = da_committees.clone();
-    }
 }
 
 /// The epoch layout is read from `genesis`, not `network_config`, so a caller that skips
@@ -1255,7 +1250,6 @@ pub mod testing {
                 fixed_leader_for_gpuvid: 0,
                 num_nodes_with_stake: num_nodes.try_into().unwrap(),
                 known_da_nodes: known_nodes_with_stake.clone(),
-                da_committees: Default::default(),
                 known_nodes_with_stake: known_nodes_with_stake.clone(),
                 next_view_timeout: Duration::from_secs(5).as_millis() as u64,
                 num_bootstrap: 1usize,
@@ -2102,7 +2096,6 @@ mod test {
             drb_upgrade_difficulty: Some(20),
             epoch_start_block: Some(100),
             stake_table_capacity: None,
-            da_committees: None,
         };
         let mut config = NetworkConfig::<SeqTypes>::default();
 

@@ -14,8 +14,8 @@ their gRPC methods).
 - Unset means the JSON omits the field, and a gRPC client that reads through the unset message gets its default, an
   empty key string, not an error. Nothing fails on the wire, so a client that still reads the old field finds no key
   rather than an error.
-- `/v2/config/hotshot` serves the same entries in `known_nodes_with_stake`, `known_da_nodes` and each `committee` of
-  `da_committees`. They name the key each peer was configured with, whatever the current epoch signs with: a peer
-  configured by BLS key keeps `stake_key` after the switch, and one configured by SLH-DSA key has only `consensus_key`.
+- `/v2/config/hotshot` serves the same entries in `known_nodes_with_stake` and `known_da_nodes`. They name the key each
+  peer was configured with, whatever the current epoch signs with: a peer configured by BLS key keeps `stake_key` after
+  the switch, and one configured by SLH-DSA key has only `consensus_key`.
 - A validator's consensus key changes at that epoch, from its BLS key to its SLH-DSA key, and its L1 `account` does not.
   Follow a validator across the switch by `account`, which each entry of an L1-selected stake table carries.

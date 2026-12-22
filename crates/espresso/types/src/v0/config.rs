@@ -1,7 +1,7 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use hotshot_types::{
-    HotShotConfig, PeerConfig, ValidatorConfig, VersionedDaCommittee,
+    HotShotConfig, PeerConfig, ValidatorConfig,
     addr::NetAddr,
     network::{BuilderType, NetworkConfig, RandomBuilderConfig},
     traits::signature_key::{SchemeId, SignatureKey},
@@ -62,8 +62,6 @@ pub struct PublicHotShotConfig {
     num_nodes_with_stake: NonZeroUsize,
     known_nodes_with_stake: Vec<PeerConfig<SeqTypes>>,
     known_da_nodes: Vec<PeerConfig<SeqTypes>>,
-    #[serde(default)]
-    da_committees: Vec<VersionedDaCommittee<SeqTypes>>,
     da_staked_committee_size: usize,
     fixed_leader_for_gpuvid: usize,
     next_view_timeout: u64,
@@ -114,7 +112,6 @@ impl From<HotShotConfig<SeqTypes>> for PublicHotShotConfig {
             num_nodes_with_stake,
             known_nodes_with_stake,
             known_da_nodes,
-            da_committees,
             da_staked_committee_size,
             fixed_leader_for_gpuvid,
             next_view_timeout,
@@ -143,7 +140,6 @@ impl From<HotShotConfig<SeqTypes>> for PublicHotShotConfig {
             num_nodes_with_stake,
             known_nodes_with_stake,
             known_da_nodes,
-            da_committees,
             da_staked_committee_size,
             fixed_leader_for_gpuvid,
             next_view_timeout,
@@ -176,7 +172,6 @@ impl PublicHotShotConfig {
             num_nodes_with_stake: self.num_nodes_with_stake,
             known_nodes_with_stake: self.known_nodes_with_stake,
             known_da_nodes: self.known_da_nodes,
-            da_committees: self.da_committees,
             da_staked_committee_size: self.da_staked_committee_size,
             fixed_leader_for_gpuvid: self.fixed_leader_for_gpuvid,
             next_view_timeout: self.next_view_timeout,

@@ -20,7 +20,6 @@ use hotshot_types::{
     drb::INITIAL_DRB_RESULT,
     epoch_membership::EpochMembershipCoordinator,
     signature_key::{BLSPubKey, SchnorrPubKey},
-    traits::election::Membership,
     x25519::Keypair,
 };
 use tokio::time::timeout;

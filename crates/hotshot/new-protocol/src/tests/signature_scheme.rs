@@ -19,10 +19,7 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::{EpochMembership, EpochMembershipCoordinator},
     signature_key::{BLSPubKey, SchnorrPubKey},
-    traits::{
-        election::Membership,
-        signature_key::{SchemeId, SignatureKey},
-    },
+    traits::signature_key::{SchemeId, SignatureKey},
 };
 
 use super::common::{signing::test_memberships, utils::epoch_length_or_single_epoch};
