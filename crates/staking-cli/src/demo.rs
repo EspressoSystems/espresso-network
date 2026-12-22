@@ -2238,6 +2238,7 @@ mod test {
     use hotshot_types::signature_key::BLSPubKey;
     use pretty_assertions::assert_matches;
     use rand::rngs::StdRng;
+    use tagged_base64::TaggedBase64;
 
     use super::*;
     use crate::{deploy::TestSystem, info::stake_table_info};
@@ -2381,6 +2382,16 @@ mod test {
                 .unwrap(),
             )
             .unwrap();
+            let env_slh_dsa = SlhDsaPrivKey::try_from(
+                &TaggedBase64::parse(
+                    &dotenv_require(&format!(
+                        "ESPRESSO_DEMO_NODE_SLH_DSA_PRIVATE_KEY_{val_index}"
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
 
             assert_eq!(
                 keyset.staking, env_bls,
@@ -2393,6 +2404,11 @@ mod test {
             assert_eq!(
                 keyset.x25519, env_x25519,
                 "x25519 key mismatch at validator {val_index}"
+            );
+            assert_eq!(
+                keyset.slh_dsa,
+                Some(env_slh_dsa),
+                "SLH-DSA key mismatch at validator {val_index}"
             );
         }
     }
