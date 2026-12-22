@@ -1950,7 +1950,14 @@ impl Fetcher {
                 tracing::error!(%err, "Failed to decode StakeTableV4 event: {}", log.display());
                 return Err(err.into());
             },
-            Err(_) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "Dropping a stake table log that does not decode: {}",
+                    log.display()
+                );
+                return Ok(None);
+            },
         };
         let event = event
             .try_into()
