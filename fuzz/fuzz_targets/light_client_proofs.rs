@@ -75,6 +75,7 @@ struct Chain {
     leaves: Vec<Leaf2>,
     headers: Vec<Header>,
     payloads: Vec<Payload>,
+    vid_total_weights: Vec<usize>,
     leaf_proofs: Vec<(LeafProof, Option<Leaf2>)>,
     header_proofs: Vec<(u64, HeaderProof)>,
     payload_proofs: Vec<PayloadProof>,
@@ -134,7 +135,8 @@ fuzz_target!(init: { LazyLock::force(&CHAIN); }, |input: Input| {
                 return;
             };
             let namespace = NamespaceId::from(NAMESPACES[usize::from(input.namespace) % NAMESPACES.len()]);
-            if let Ok(txs) = proof.verify(header, namespace) {
+            let total_weight = chain.vid_total_weights[header.height() as usize];
+            if let Ok(txs) = proof.verify(header, namespace, total_weight) {
                 assert_eq!(
                     txs,
                     chain.namespace_txs(header.height() as usize, namespace),
@@ -189,6 +191,7 @@ impl Chain {
         let mut leaves = vec![];
         let mut headers = vec![];
         let mut payloads = vec![];
+        let mut vid_total_weights = vec![];
         let mut leaf_proofs = vec![];
         let mut header_proofs = vec![];
         let mut payload_proofs = vec![];
@@ -200,6 +203,7 @@ impl Chain {
             leaves.push(leaf.leaf().clone());
             leaves.push(new_protocol.leaf(height).await.leaf().clone());
             payloads.push(client.payload(height).await);
+            vid_total_weights.push(client.vid_total_weight(height as u64).await);
 
             leaf_proofs.push((client.leaf_proof(id, None).await.unwrap(), None));
             leaf_proofs.push((
@@ -237,6 +241,7 @@ impl Chain {
             leaves,
             headers,
             payloads,
+            vid_total_weights,
             leaf_proofs,
             header_proofs,
             payload_proofs,
@@ -270,7 +275,13 @@ impl Chain {
             let height = i / NAMESPACES.len();
             let namespace = NamespaceId::from(NAMESPACES[i % NAMESPACES.len()]);
             assert_eq!(
-                proof.verify(self.header(height), namespace).unwrap(),
+                proof
+                    .verify(
+                        self.header(height),
+                        namespace,
+                        self.vid_total_weights[height]
+                    )
+                    .unwrap(),
                 self.namespace_txs(height, namespace)
             );
         }
