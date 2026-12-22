@@ -82,9 +82,9 @@ impl<T: NodeType> CertificateFetcher<T> {
             .fetches
             .entry(FetchKey::of(&id))
             .or_insert_with(|| Fetch::starting(now + FETCH_GRACE));
-        if !fetch.asked.contains_key(&announcer) {
-            fetch.wake(now);
-            fetch.waiting.entry(announcer).or_insert(id);
+        if !fetch.asked.contains_key(&announcer) && !fetch.waiting.contains_key(&announcer) {
+            fetch.wake(now, &self.silenced);
+            fetch.waiting.insert(announcer, id);
         }
     }
 
@@ -298,12 +298,15 @@ impl<T: NodeType> Fetch<T> {
     }
 
     /// Start over, with a grace period of its own and one peer at a time, if
-    /// nobody is waited for and nobody is left to ask. Such a fetch is kept
-    /// only for the answers of the peers it asked, and a new announcer, which
-    /// may name another leaf, must not skip the grace period in which the
-    /// node's own tally usually completes.
-    fn wake(&mut self, now: Instant) {
-        if self.waiting.is_empty() && self.waited_for() == 0 {
+    /// nobody is waited for and nobody is left to ask but silenced peers.
+    /// Such a fetch is kept only for the answers of the peers it asked and
+    /// the hints of the silenced ones, and a new announcer, which may name
+    /// another leaf, must not skip the grace period in which the node's own
+    /// tally usually completes. A silenced peer could otherwise hint a view
+    /// early and use up the grace period of every announcer after it.
+    fn wake(&mut self, now: Instant, silenced: &HashMap<T::SignatureKey, Instant>) {
+        let askable = self.waiting.keys().any(|peer| !silenced.contains_key(peer));
+        if !askable && self.waited_for() == 0 {
             self.ask_at = now + FETCH_GRACE;
             self.width = 1;
         }
@@ -730,6 +733,44 @@ mod tests {
             fetcher.response(&id(3, 1), &key(0)),
             "the first peer's answer"
         );
+    }
+
+    /// A silenced peer that hints a view early is not asked, so its hint must
+    /// not use up the grace period of the announcer that comes after it.
+    #[tokio::test]
+    async fn a_silenced_announcer_does_not_use_up_the_grace_period() {
+        let start = Instant::now();
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(retry, always);
+        fetcher.hint(id(4, 1), key(0), retry);
+
+        let later = retry + SILENCE / 2;
+        fetcher.hint(id(4, 1), key(1), later);
+        assert_eq!(fetcher.next_due(), Some(later + FETCH_GRACE));
+        let early = fetcher.requests(later, always);
+        assert!(early.is_empty(), "asked during the grace period: {early:?}");
+        assert_eq!(
+            fetcher.requests(later + FETCH_GRACE, always),
+            [(key(1), id(4, 1))]
+        );
+    }
+
+    /// Only the first hint of a silenced peer counts: repeating it does not
+    /// put off when the peer is asked.
+    #[tokio::test]
+    async fn a_repeated_hint_does_not_restart_the_grace_period() {
+        let start = Instant::now();
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(retry, always);
+        fetcher.hint(id(4, 1), key(0), retry);
+
+        let heard = retry + SILENCE;
+        fetcher.hint(id(4, 1), key(0), heard - FETCH_GRACE / 2);
+        assert_eq!(fetcher.next_due(), Some(heard));
     }
 
     /// Garbage collection drops the fetches up to the decide floor. A silence
