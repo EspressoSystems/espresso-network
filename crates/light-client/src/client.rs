@@ -547,7 +547,7 @@ mod test {
             sql,
             test_helpers::{TestNetwork, TestNetworkConfigBuilder},
         },
-        testing::{TestConfigBuilder, wait_for_decide_on_handle},
+        testing::{TestConfig, TestConfigBuilder, wait_for_decide_on_handle},
     };
     use espresso_types::{Header, TEST_UPGRADE, Transaction};
     use futures::{TryStreamExt, stream::StreamExt};
@@ -555,18 +555,34 @@ mod test {
         Resolvable,
         availability::{BlockQueryData, LeafQueryData},
     };
-    use hotshot_types::data::vid_disperse::vid_total_weight;
+    use hotshot_types::utils::epoch_from_block_number;
     use pretty_assertions::assert_eq;
     use rand::RngCore;
     use rstest_reuse::apply;
     use test_utils;
     use tokio::time::sleep;
+    use versions::EPOCH_VERSION;
 
     use super::*;
     use crate::{
         consensus::leaf::{FinalityProof, LeafProofHint},
         testing::AlwaysTrueQuorum,
     };
+
+    /// The VID total weight consensus used for `header` on the test network, whose static stake
+    /// table serves every epoch.
+    fn vid_total_weight(cfg: &TestConfig<1>, header: &Header) -> usize {
+        let epoch = (header.version() >= EPOCH_VERSION).then(|| {
+            EpochNumber::new(epoch_from_block_number(
+                header.height(),
+                cfg.hotshot_config().epoch_height,
+            ))
+        });
+        hotshot_types::data::vid_disperse::vid_total_weight(
+            cfg.known_nodes_with_stake().iter(),
+            epoch,
+        )
+    }
 
     #[rstest_reuse::template]
     #[rstest::rstest]
@@ -778,10 +794,6 @@ mod test {
         let url: Url = format!("http://localhost:{port}").parse().unwrap();
 
         let test_config = TestConfigBuilder::default().build();
-        let vid_total_weight = vid_total_weight(
-            test_config.known_nodes_with_stake().iter(),
-            Some(EpochNumber::new(1)),
-        );
         let storage = D::create_storage().await;
         let persistence = <D as TestableSequencerDataSource>::persistence_options(&storage);
 
@@ -791,7 +803,7 @@ mod test {
             .network_config(test_config)
             .build();
 
-        let _network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
         let client = client(url.clone());
 
         // Wait for a few blocks to be produced.
@@ -806,8 +818,9 @@ mod test {
             .unwrap();
 
         let proof = client.payload_proof(1).await.unwrap();
+        let total_weight = vid_total_weight(&network.cfg, blocks[0].header());
         assert_eq!(
-            proof.verify(blocks[0].header()).unwrap(),
+            proof.verify(blocks[0].header(), total_weight).unwrap(),
             *blocks[0].payload()
         );
 
@@ -817,7 +830,7 @@ mod test {
         let ns_proof = client.namespace_proof(1, ns).await.unwrap();
         assert_eq!(
             ns_proof
-                .verify(blocks[0].header(), ns, vid_total_weight)
+                .verify(blocks[0].header(), ns, Some(total_weight))
                 .unwrap(),
             vec![]
         );
@@ -826,7 +839,11 @@ mod test {
         let proofs = client.payload_proofs_in_range(1, 3).await.unwrap();
         assert_eq!(proofs.len(), 2);
         for (block, proof) in blocks.iter().zip(proofs) {
-            assert_eq!(proof.verify(block.header()).unwrap(), *block.payload());
+            let total_weight = vid_total_weight(&network.cfg, block.header());
+            assert_eq!(
+                proof.verify(block.header(), total_weight).unwrap(),
+                *block.payload()
+            );
         }
     }
 
@@ -837,10 +854,6 @@ mod test {
         let url: Url = format!("http://localhost:{port}").parse().unwrap();
 
         let test_config = TestConfigBuilder::default().build();
-        let vid_total_weight = vid_total_weight(
-            test_config.known_nodes_with_stake().iter(),
-            Some(EpochNumber::new(1)),
-        );
         let storage = D::create_storage().await;
         let persistence = <D as TestableSequencerDataSource>::persistence_options(&storage);
 
@@ -880,8 +893,9 @@ mod test {
         // Query namespaces individually.
         for (tx, header) in txs.iter().zip(&headers) {
             let proof = client.namespace_proof(header.height(), ns).await.unwrap();
+            let total_weight = vid_total_weight(&network.cfg, header);
             assert_eq!(
-                proof.verify(header, ns, vid_total_weight).unwrap(),
+                proof.verify(header, ns, Some(total_weight)).unwrap(),
                 std::slice::from_ref(tx)
             );
         }
@@ -896,12 +910,22 @@ mod test {
             headers[1].height() + 1 - headers[0].height()
         );
         assert_eq!(
-            proofs[0].verify(&headers[0], ns, vid_total_weight).unwrap(),
+            proofs[0]
+                .verify(
+                    &headers[0],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[0]))
+                )
+                .unwrap(),
             std::slice::from_ref(&txs[0])
         );
         assert_eq!(
             proofs[proofs.len() - 1]
-                .verify(&headers[1], ns, vid_total_weight)
+                .verify(
+                    &headers[1],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[1]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[1])
         );
@@ -915,7 +939,11 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(proof.verify(&header, ns, vid_total_weight).unwrap(), vec![]);
+            let total_weight = vid_total_weight(&network.cfg, &header);
+            assert_eq!(
+                proof.verify(&header, ns, Some(total_weight)).unwrap(),
+                vec![]
+            );
         }
 
         let absent = NamespaceId::from(u64::from(ns) + 1);
@@ -933,10 +961,11 @@ mod test {
                 .send()
                 .await
                 .unwrap();
+            let total_weight = vid_total_weight(&network.cfg, &header);
             for queried in [ns, absent] {
                 match (header.ns_table().find_ns_id(&queried), block.get(&queried)) {
                     (Some(_), Some(proof)) => {
-                        proof.verify(&header, queried, vid_total_weight).unwrap();
+                        proof.verify(&header, queried, Some(total_weight)).unwrap();
                     },
                     (None, None) => {},
                     (present, returned) => panic!(
@@ -954,7 +983,11 @@ mod test {
             blocks[0]
                 .get(&ns)
                 .unwrap()
-                .verify(&headers[0], ns, vid_total_weight)
+                .verify(
+                    &headers[0],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[0]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[0])
         );
@@ -962,7 +995,11 @@ mod test {
             blocks[blocks.len() - 1]
                 .get(&ns)
                 .unwrap()
-                .verify(&headers[1], ns, vid_total_weight)
+                .verify(
+                    &headers[1],
+                    ns,
+                    Some(vid_total_weight(&network.cfg, &headers[1]))
+                )
                 .unwrap(),
             std::slice::from_ref(&txs[1])
         );

@@ -2011,13 +2011,8 @@ mod test {
             .unwrap();
         assert_eq!(proofs.len(), 3);
         for (leaf, proof) in leaves.iter().zip(proofs) {
-            proof
-                .verify(
-                    leaf.header(),
-                    ns,
-                    client.vid_total_weight(leaf.height()).await,
-                )
-                .unwrap();
+            let total_weight = client.vid_total_weight(leaf.height()).await;
+            proof.verify(leaf.header(), ns, Some(total_weight)).unwrap();
         }
 
         // Test happy path: subset.
@@ -2032,9 +2027,10 @@ mod test {
             .await
             .unwrap();
         assert_eq!(proofs.len(), 1);
+        let total_weight = client.vid_total_weight(1).await;
         assert_eq!(
             proofs[0]
-                .verify(leaves[1].header(), ns, client.vid_total_weight(1).await)
+                .verify(leaves[1].header(), ns, Some(total_weight))
                 .unwrap(),
             [tx]
         );
