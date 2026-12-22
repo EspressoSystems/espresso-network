@@ -1374,6 +1374,17 @@ where
         self.built_dispersals.contains_key(&(view, epoch, commit))
     }
 
+    /// What a fetch of the certificate of `kind` at `view` of `epoch` is told.
+    #[cfg(test)]
+    pub(crate) fn wanted_for_fetch(
+        &self,
+        kind: CertificateKind,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Wanted {
+        wanted_for_fetch(&self.consensus, &self.cert_verifiers, kind, view, epoch)
+    }
+
     #[cfg(test)]
     pub(crate) fn block_builder_mut(&mut self) -> &mut BlockBuilder<T> {
         &mut self.block_builder
@@ -2830,8 +2841,8 @@ fn wants_certificate<T: NodeType>(
 }
 
 /// Whether `consensus` still wants the certificate of `kind` at `view` of
-/// `epoch`, and if so whether `verifiers` hold a copy of it: one being
-/// verified, or one waiting for the stake table of its epoch.
+/// `epoch`, and if so whether `verifiers` hold a copy of it, and whether
+/// they can verify one before a stake table is loaded.
 fn wanted_for_fetch<T: NodeType>(
     consensus: &Consensus<T>,
     verifiers: &CertVerifiers<T>,
@@ -2843,10 +2854,12 @@ fn wanted_for_fetch<T: NodeType>(
         return Wanted::No;
     }
     let key = ViewEpoch(view, epoch);
-    let verifying = match kind {
-        CertificateKind::Certificate2 => verifiers.cert2.is_pending(key),
+    let verifier = match kind {
+        CertificateKind::Certificate2 => &verifiers.cert2,
     };
-    if verifying {
+    if verifier.awaits_stake_table(key) {
+        Wanted::AwaitingStakeTable
+    } else if verifier.is_pending(key) {
         Wanted::Verifying
     } else {
         Wanted::Yes

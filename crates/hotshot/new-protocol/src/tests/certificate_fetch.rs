@@ -22,13 +22,13 @@ use tokio::time::timeout;
 use super::common::{
     assertions::{any, is_cert2},
     harness::TestHarness,
-    utils::{TestData, build_timeout_cert, timeout_cert_input},
+    utils::{TEST_DRB_RESULT, TestData, build_timeout_cert, timeout_cert_input},
 };
 use crate::{
-    cert_fetch::{FETCH_GRACE, FETCH_RETRY},
+    cert_fetch::{FETCH_GRACE, FETCH_RETRY, Wanted},
     consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
-        Message, MessageType, Validated,
+        ConsensusMessage, Message, MessageType, Validated,
         certificate::{CertificateFetchMessage, FetchedCertificate},
     },
 };
@@ -43,6 +43,18 @@ fn from_peer(fetch: CertificateFetchMessage<TestTypes>) -> Message<TestTypes, Va
         sender: peer(),
         message_type: MessageType::CertificateFetch(fetch),
     }
+}
+
+/// A certificate of epoch 3, whose stake table no harness has loaded. The
+/// verifier holds it until one is: it never checks the missing signatures.
+fn parked() -> Certificate2<TestTypes> {
+    let data = Vote2Data {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: EpochNumber::new(3),
+        block_number: 25,
+    };
+    let view = ViewNumber::new(5);
+    Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData)
 }
 
 /// An answer that comes after the peer's deadline still reaches consensus.
@@ -108,17 +120,34 @@ async fn a_timeout_retires_only_fetches_outside_the_window() {
 /// certificate it announces, and takes that answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_whose_answer_awaits_its_stake_table_is_still_heard() {
-    // No stake table of epoch 3 is loaded, and the verifier holds the
-    // certificate until one is: it never checks the missing signatures.
-    let data = Vote2Data {
-        leaf_commit: Commitment::from_raw([7; 32]),
-        epoch: EpochNumber::new(3),
-        block_number: 25,
-    };
-    let view = ViewNumber::new(5);
-    let parked = Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData);
+    assert!(heard_after_answering(FetchedCertificate::Certificate2(parked())).await);
+}
 
-    assert!(heard_after_answering(FetchedCertificate::Certificate2(parked)).await);
+/// What a fetch is told of a certificate the node holds a copy of: that the
+/// copy awaits its stake table, until that is loaded. From then on another
+/// copy would be verified, though the verifier has not tried this one again.
+#[tokio::test]
+async fn a_held_copy_awaits_its_stake_table_until_it_is_loaded() {
+    let id = FetchedCertificate::Certificate2(parked()).id();
+    let mut harness = TestHarness::new(0).await;
+    let wanted = |harness: &TestHarness| {
+        harness
+            .coordinator()
+            .wanted_for_fetch(id.kind, id.view, id.epoch)
+    };
+    assert_eq!(wanted(&harness), Wanted::Yes);
+
+    harness.message(Message::<TestTypes, Validated> {
+        sender: peer(),
+        message_type: MessageType::Consensus(ConsensusMessage::Certificate2(parked(), peer())),
+    });
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable);
+
+    harness
+        .membership()
+        .membership()
+        .register_epoch(id.epoch, TEST_DRB_RESULT);
+    assert_eq!(wanted(&harness), Wanted::Verifying);
 }
 
 /// A peer whose answer the verifier rejects is silenced: the node does not
