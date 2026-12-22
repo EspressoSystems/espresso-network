@@ -43,6 +43,7 @@ use super::common::{
     utils::{ConsensusHarness, TestData, TestView},
 };
 use crate::{
+    cert_fetch::FETCH_GRACE,
     consensus::{ConsensusInput, ConsensusOutput},
     helpers::test_upgrade_lock,
     message::{
@@ -181,6 +182,50 @@ async fn a_withheld_certificate2_is_announced_and_served_once() {
         )),
         "the certificate itself is not broadcast"
     );
+}
+
+/// A node told of a Certificate2 it lacks asks the announcer for it, once and
+/// under its own key, and takes the answer as it takes a relayed certificate.
+/// An answer it did not ask for it drops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hinted_certificate2_is_asked_for_and_only_then_accepted() {
+    let test_data = TestData::new(1).await;
+    let certified = &test_data.views[0];
+    let id = CertificateId::of_certificate2(&certified.cert2);
+    let node_key = key_pair(0).0;
+    let mut harness = TestHarness::new(0).await;
+    let peer = LatePeer::node(1);
+    harness.add_peer(peer.key, peer.info.clone());
+    let sender = peer.key;
+    let from_peer = move |fetch| Message::<TestTypes, Validated> {
+        sender,
+        message_type: MessageType::CertificateFetch(fetch),
+    };
+    let answer = CertificateFetchMessage::Response(FetchedCertificate::Certificate2(
+        certified.cert2.clone(),
+    ));
+
+    harness.message(from_peer(answer.clone()));
+    let unasked = harness.process_for(Duration::from_millis(500)).await;
+    assert!(!any(&unasked, is_cert2), "an unasked answer is taken");
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(answer));
+    harness.process_until(|inputs| any(inputs, is_cert2)).await;
+
+    let slot = harness.current_view().max(certified.view_number);
+    let received = received_before_marker(&harness, peer, slot).await;
+    let requests: Vec<_> = received
+        .iter()
+        .filter_map(|m| match &m.message_type {
+            MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
+                Some((m.sender, *id))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [(node_key, id)], "received: {received:#?}");
 }
 
 /// A node that has entered epoch 2 answers a timeout vote that still names
