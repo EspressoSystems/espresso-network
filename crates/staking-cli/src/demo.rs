@@ -386,6 +386,11 @@ impl ValidatorConfig {
                     .slh_dsa
                     .as_ref()
                     .ok_or(CreateTransactionsError::MissingSlhDsaKey { validator: from })?;
+                tracing::info!(
+                    %from,
+                    slh_dsa_key = %key.public_key(),
+                    "registering on stake table V4 with this SLH-DSA key and no BLS key",
+                );
                 Ok(StakeTableTx::RegisterValidatorV4 {
                     from,
                     commission,
@@ -1066,6 +1071,12 @@ impl StakingTransactions<HttpProviderWithWallet> {
             tracing::warn!(
                 "stake table V1 does not record metadata URIs: the configured metadata hosts will \
                  not be registered"
+            );
+        }
+        if matches!(version, StakeTableContractVersion::V4) {
+            tracing::warn!(
+                "stake table V4 registers an SLH-DSA key and no BLS key: these validators take \
+                 part in consensus only after the switch to SLH-DSA"
             );
         }
         if !matches!(version, StakeTableContractVersion::V1) {
