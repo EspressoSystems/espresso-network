@@ -140,7 +140,9 @@ the voting snapshot. Install the signing-capable release with both consensus sec
 
 Set `base_version = "0.7"` and `upgrade_version = "0.8"` for a network already on 0.7. The
 [local example](../data/genesis/demo-signing-upgrade.toml) schedules a view window with `[upgrade.slh_dsa]`. This
-upgrade inherits the decided chain configuration. Each public network needs its own scheduled window.
+upgrade inherits the decided chain configuration. Each public network needs its own scheduled window. Run the
+local example with `just demo-native-signing-upgrade`: the demo registers the validators on StakeTableV3, upgrades the
+contract to V4 and then sets their SLH-DSA keys.
 
 1. The validators vote with both keys. The same signers must supply the upgrade threshold under both schemes.
 2. Once the carrying leaf finalizes, protocol 0.8 starts 20 views after the upgrade proposal. The current committee

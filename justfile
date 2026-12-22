@@ -137,6 +137,9 @@ demo-native-large-block-upgrade *args: (build "test" "--no-default-features")
 demo-native-ff *args: (build "test" "--no-default-features")
     ESPRESSO_NODE_GENESIS_FILE=data/genesis/demo-ff.toml scripts/demo-native -f process-compose.yaml {{args}}
 
+demo-native-signing-upgrade *args: (build "test" "--no-default-features")
+    ESPRESSO_NODE_GENESIS_FILE=data/genesis/demo-signing-upgrade.toml scripts/demo-native -f process-compose.yaml {{args}}
+
 # A/B the leader's block build and VID work between two git refs (see scripts/bench-block-build)
 [positional-arguments]
 [script("scripts/with-tools", "python", "uv")]
@@ -269,9 +272,13 @@ test-demo test_name:
 			features="--no-default-features"
 			test="test_native_demo_ff_base"
 			;;
+		signing-upgrade)
+			features="--no-default-features"
+			test="test_native_demo_signing_upgrade"
+			;;
 		*)
 			echo "Unknown test: {{test_name}}"
-			echo "Available tests: base, ff-base, da-committees, large-block-upgrade"
+			echo "Available tests: base, ff-base, da-committees, large-block-upgrade, signing-upgrade"
 			exit 1
 			;;
 	esac
