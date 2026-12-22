@@ -2,7 +2,8 @@
 //!
 //! The network rejects a message whose sender is not the peer it came from,
 //! and other tests check most of what a node signs and sends. These tests
-//! cover the rest: the key a certificate message names, the senders of an
+//! cover the rest: the key a certificate message names, the senders of a
+//! certificate hint and of the messages that fetch the certificate, of an
 //! epoch change sent to a lagging voter and of a payload refusal, the node's
 //! own VID share, the peers a payload fetch asks, and the stake check before
 //! a vote. They pass with the key the node holds today, and must still pass
@@ -46,6 +47,7 @@ use crate::{
     helpers::test_upgrade_lock,
     message::{
         ConsensusMessage, EpochChangeMessage, Message, MessageType, Unchecked, Validated,
+        certificate::{CertificateFetchMessage, CertificateId, FetchedCertificate},
         fetch::Request,
         payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
     },
@@ -127,6 +129,57 @@ async fn certificates_and_payload_refusals_name_the_node_as_sender() {
         kinds,
         BTreeSet::from(["certificate1", "certificate2", "payload refusal"]),
         "every kind arrives; received: {received:#?}"
+    );
+}
+
+/// A node that obtains a Certificate2 it does not relay broadcasts a hint for
+/// it, and sends the certificate to a peer that asks, once however often the
+/// peer asks. Both go out under the node's own key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_certificate2_is_announced_and_served_once() {
+    let test_data = TestData::new(1).await;
+    let certified = &test_data.views[0];
+    let id = CertificateId::of_certificate2(&certified.cert2);
+    let node_key = key_pair(0).0;
+    let mut harness = TestHarness::new(0).await;
+    harness
+        .coordinator_mut()
+        .consensus_mut()
+        .withhold_certificates_from(EpochNumber::genesis());
+    let peer = LatePeer::node(1);
+    harness.add_peer(peer.key, peer.info.clone());
+
+    harness.apply_and_process(certified.cert2_input());
+    for _ in 0..2 {
+        harness.message(Message::<TestTypes, Validated> {
+            sender: peer.key,
+            message_type: MessageType::CertificateFetch(CertificateFetchMessage::Request(id)),
+        });
+    }
+
+    let slot = harness.current_view().max(certified.view_number);
+    let received = received_before_marker(&harness, peer, slot).await;
+    let mut hints = Vec::new();
+    let mut served = Vec::new();
+    for message in &received {
+        match &message.message_type {
+            MessageType::CertificateFetch(CertificateFetchMessage::Hint(id)) => {
+                hints.push((message.sender, *id))
+            },
+            MessageType::CertificateFetch(CertificateFetchMessage::Response(
+                FetchedCertificate::Certificate2(cert2),
+            )) => served.push((message.sender, cert2.clone())),
+            _ => {},
+        }
+    }
+    assert_eq!(hints, [(node_key, id)], "received: {received:#?}");
+    assert_eq!(served, [(node_key, certified.cert2.clone())]);
+    assert!(
+        !received.iter().any(|m| matches!(
+            m.message_type,
+            MessageType::Consensus(ConsensusMessage::Certificate2(..))
+        )),
+        "the certificate itself is not broadcast"
     );
 }
 
