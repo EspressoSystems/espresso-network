@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FETCH_GRACE","FETCH_RETRY","MAX_ASKED","SILENCE"],"enum":["Answer","Wanted"],"struct":["Asked","CertificateFetcher","Fetch","FetchKey"]};
