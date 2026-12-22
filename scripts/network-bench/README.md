@@ -428,7 +428,7 @@ just bench aws run --fleet --prover   # the fleet's ctl needs 12288 MiB, e.g. up
 - `prover.sh` runs as unit `bench-prover` on `ctl` once the nodes have started and the load never waits for it. Steps:
   `node0-up` (node0 answers `block-height`), `lc-deployed` (container `deploy-lc`:
   `deploy --deploy-light-client-v1 --upgrade-light-client-v2 --upgrade-light-client-v3`), `lc-address-ok` (code at
-  `ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS` of `.env`), `prover-started`.
+  `LIGHT_CLIENT_PROXY_ADDRESS` of `aws-bench`), `prover-started`.
 - Output: `hosts/ctl/prover.log` (`<epoch s> <step>`, or `<epoch s> failed <step>`), `hosts/ctl/prover-state.json`
   (written at freeze: `state-prover` container status, exit code, `finalizedState().blockHeight` of the light client
   from anvil) and the `light-client prover:` line of `summary.md`: the last step, or once started `running, LC height N`
