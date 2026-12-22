@@ -26,7 +26,7 @@ use hotshot_types::data::BlockNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
 use store_api::{
     Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TableSize,
-    Totals, TransactionPlace,
+    Totals, TransactionPlace, TransactionRank,
 };
 use tokio::{
     sync::{Notify, watch},
@@ -38,7 +38,7 @@ use super::{
     backend::{Backend, Limit, Read, Row, seconds_up},
     sql::{
         ADVANCE_STEPS, ALL_NAMESPACES, ITEMS, PRUNE_BATCH, PlaceRow, ReadRow, block, clamped,
-        height_totals_of, id, int, location_columns, place_of, reads_of, uint,
+        height_totals_of, id, int, location_columns, namespace_bound, place_of, reads_of, uint,
     },
 };
 use crate::with_causes;
@@ -566,7 +566,8 @@ impl Backend for Postgres {
         hash: Commitment<EspressoTransaction>,
     ) -> anyhow::Result<Option<TransactionPlace>> {
         let row: Option<PlaceRow> = sqlx::query_as(
-            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+            "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, t.start_byte,
+                    t.end_byte
                FROM chain_transactions t
                JOIN chain_items i ON i.height = t.height
               WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
@@ -584,7 +585,8 @@ impl Backend for Postgres {
         position: u64,
     ) -> anyhow::Result<Option<TransactionPlace>> {
         let row: Option<PlaceRow> = sqlx::query_as(
-            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+            "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, t.start_byte,
+                    t.end_byte
                FROM chain_transactions t
                JOIN chain_items i ON i.height = t.height
               WHERE t.height = $1 AND t.position = $2
@@ -614,7 +616,8 @@ impl Backend for Postgres {
             },
         };
         let rows: Vec<PlaceRow> = sqlx::query_as(
-            "SELECT t.height, t.position, t.namespace, t.in_namespace, t.start_byte, t.end_byte
+            "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, t.start_byte,
+                    t.end_byte
                FROM chain_transactions t
                JOIN chain_items i ON i.height = t.height
               WHERE t.height = $1 AND t.position >= $2
@@ -625,6 +628,88 @@ impl Backend for Postgres {
         .bind(clamped(*height))
         .bind(clamped(from))
         .bind(namespace)
+        .bind(clamped(limit as u64))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(place_of).collect()
+    }
+
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let at = at.unwrap_or(TransactionRank {
+            height: BlockNumber::new(u64::MAX),
+            namespace: NamespaceId(u64::MAX),
+            index_in_namespace: u64::MAX,
+        });
+        let rows: Vec<PlaceRow> = match namespace {
+            None => {
+                sqlx::query_as(
+                    "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, \
+                     t.start_byte,
+                            t.end_byte
+                       FROM chain_transactions t
+                       JOIN chain_items i ON i.height = t.height
+                      WHERE (t.height, t.namespace, t.in_namespace) <= ($1, $2, $3)
+                        AND t.height >= (SELECT height FROM chain_floor)
+                      ORDER BY t.height DESC, t.namespace DESC, t.in_namespace DESC
+                      LIMIT $4",
+                )
+                .bind(clamped(*at.height))
+                .bind(clamped(at.namespace.0))
+                .bind(clamped(at.index_in_namespace))
+                .bind(clamped(limit as u64))
+                .fetch_all(&self.pool)
+                .await?
+            },
+            Some(namespace) => {
+                // Every stored namespace fits a 64-bit integer, so none is stored under one that
+                // does not.
+                let (Ok(id), Some((height, index))) =
+                    (i64::try_from(namespace.0), namespace_bound(at, namespace))
+                else {
+                    return Ok(Vec::new());
+                };
+                sqlx::query_as(
+                    "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, \
+                     t.start_byte,
+                            t.end_byte
+                       FROM chain_transactions t
+                       JOIN chain_items i ON i.height = t.height
+                      WHERE t.namespace = $1 AND (t.height, t.in_namespace) <= ($2, $3)
+                        AND t.height >= (SELECT height FROM chain_floor)
+                      ORDER BY t.height DESC, t.in_namespace DESC
+                      LIMIT $4",
+                )
+                .bind(id)
+                .bind(height)
+                .bind(index)
+                .bind(clamped(limit as u64))
+                .fetch_all(&self.pool)
+                .await?
+            },
+        };
+        rows.into_iter().map(place_of).collect()
+    }
+
+    async fn transactions_with_hash(
+        &self,
+        hash: Commitment<EspressoTransaction>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let rows: Vec<PlaceRow> = sqlx::query_as(
+            "SELECT t.hash, t.height, t.position, t.namespace, t.in_namespace, t.start_byte,
+                    t.end_byte
+               FROM chain_transactions t
+               JOIN chain_items i ON i.height = t.height
+              WHERE t.hash = $1 AND t.height >= (SELECT height FROM chain_floor)
+              ORDER BY t.height DESC, t.namespace DESC, t.in_namespace DESC
+              LIMIT $2",
+        )
+        .bind(AsRef::<[u8]>::as_ref(&hash))
         .bind(clamped(limit as u64))
         .fetch_all(&self.pool)
         .await?;

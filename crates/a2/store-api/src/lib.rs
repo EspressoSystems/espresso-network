@@ -46,7 +46,7 @@ pub use crate::{
     chain::{
         BlockState, BlocksFrontier, Bounds, HeightTotals, IndexRefusal, Item, Lookup, Missing,
         Order, Part, Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals,
-        Record, TableSize, Totals, TransactionLocation, TransactionPlace,
+        Record, TableSize, Totals, TransactionLocation, TransactionPlace, TransactionRank,
     },
     remote::{DEFAULT_RETRIES, RemoteStore},
     state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
@@ -175,6 +175,29 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
         height: BlockNumber,
         namespace: Option<NamespaceId>,
         from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// The places of the transactions ranked at or before `at`, or of all if `None`, in the order
+    /// of their [`TransactionRank`], latest first; those of `namespace` only if given; at most
+    /// `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Only heights with both an item and a payload index are searched.
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// The places of the transaction `hash` in every stored block that holds it, in the order of
+    /// their [`TransactionRank`], latest first; at most `limit`, and at most
+    /// [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Only heights with both an item and a payload index are searched.
+    async fn transactions_with_hash(
+        &self,
+        hash: &Commitment<Transaction>,
         limit: usize,
     ) -> anyhow::Result<Vec<TransactionPlace>>;
 

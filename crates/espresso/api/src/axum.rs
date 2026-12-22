@@ -2684,6 +2684,13 @@ pub fn router_reward_v1(state: Arc<dyn v1::RewardApi + Send + Sync>) -> Router {
     with_legacy_paths_of(router, "reward-state-v2")
 }
 
+/// The v1 explorer routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`].
+pub fn router_explorer_v1(state: Arc<dyn v1::ExplorerApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_explorer(state), "explorer")
+}
+
 /// The v1 light-client routes, with the formats and errors this crate's servers give them.
 ///
 /// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the payload ranges POST

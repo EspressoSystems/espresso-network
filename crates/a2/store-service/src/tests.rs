@@ -30,7 +30,7 @@ use object_store::memory::InMemory;
 use store_api::{
     BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
     PayloadInfo, PayloadSource, PayloadStatus, RANGE_LIMIT, RemoteStore, RewardWrite, StateRow,
-    Store, StoredRewards, Totals, TransactionLocation, TransactionPlace, proto,
+    Store, StoredRewards, Totals, TransactionLocation, TransactionPlace, TransactionRank, proto,
     wire::{CHUNK_SIZE, MAX_MESSAGE_SIZE},
 };
 use tokio::{
@@ -138,6 +138,7 @@ async fn a_block_reads_back_as_written() {
         let before_genesis = Lookup::Before(SystemTime::UNIX_EPOCH);
         assert_eq!(store.height_of(&before_genesis).await.unwrap(), None);
         let place = TransactionPlace {
+            hash: index.transactions[0],
             height,
             position: 0,
             location: TransactionLocation {
@@ -157,6 +158,21 @@ async fn a_block_reads_back_as_written() {
         assert_eq!(places.await.unwrap(), std::slice::from_ref(&place));
         let places = store.transaction_places(height, Some(NamespaceId(6)), 0, 10);
         assert_eq!(places.await.unwrap(), []);
+        let places = store.transactions_before(None, None, 10).await;
+        assert_eq!(places.unwrap(), std::slice::from_ref(&place));
+        let rank = TransactionRank::of(&place);
+        let places = store
+            .transactions_before(Some(rank), Some(NamespaceId(5)), 10)
+            .await;
+        assert_eq!(places.unwrap(), std::slice::from_ref(&place));
+        let places = store
+            .transactions_before(None, Some(NamespaceId(6)), 10)
+            .await;
+        assert_eq!(places.unwrap(), []);
+        let places = store
+            .transactions_with_hash(&index.transactions[0], 10)
+            .await;
+        assert_eq!(places.unwrap(), std::slice::from_ref(&place));
         let counted = HeightTotals {
             namespaces: vec![(NamespaceId(5), total)],
             refused: false,

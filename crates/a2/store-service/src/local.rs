@@ -28,7 +28,7 @@ use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
     BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
     PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
-    TableSize, TransactionPlace,
+    TableSize, TransactionPlace, TransactionRank,
 };
 
 use crate::{
@@ -226,6 +226,23 @@ impl Store for LocalStore {
         self.chain
             .transaction_places(height, namespace, from, limit)
             .await
+    }
+
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        self.chain.transactions_before(at, namespace, limit).await
+    }
+
+    async fn transactions_with_hash(
+        &self,
+        hash: &Commitment<Transaction>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        self.chain.transactions_with_hash(hash, limit).await
     }
 
     async fn height_totals(&self, height: BlockNumber) -> anyhow::Result<Option<HeightTotals>> {

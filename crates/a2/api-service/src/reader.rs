@@ -355,6 +355,21 @@ impl Reader {
         place: &TransactionPlace,
         wait: Wait,
     ) -> Result<proto::TransactionResponse, Status> {
+        let (header, transaction) = self.transaction_of(place, wait).await?;
+        Ok(espresso_api::transaction_by_place(
+            &header,
+            &transaction,
+            place.position,
+            pos_in_namespace(&place.location)?,
+        ))
+    }
+
+    /// The transaction at `place`, with the header of its block, reading only its bytes.
+    pub(crate) async fn transaction_of(
+        &self,
+        place: &TransactionPlace,
+        wait: Wait,
+    ) -> Result<(Header, Transaction), Status> {
         let (height, location) = (place.height.u64(), &place.location);
         let deadline = wait.deadline();
         let (item, _) = self
@@ -364,12 +379,7 @@ impl Reader {
         let range = Some(location.range.clone());
         let bytes = self.payload(height, header, range, deadline).await?;
         let transaction = Transaction::new(location.namespace, bytes.to_vec());
-        Ok(espresso_api::transaction_by_place(
-            header,
-            &transaction,
-            place.position,
-            pos_in_namespace(location)?,
-        ))
+        Ok((header.clone(), transaction))
     }
 
     /// The transaction at `place` with its proof.

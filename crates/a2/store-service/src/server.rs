@@ -17,7 +17,7 @@ use store_api::{
     },
     wire::{
         MAX_MESSAGE_SIZE, decode, decode_json, encode_json, limit_from, part_from, part_to,
-        parts_from, place_to, range_from, range_to,
+        parts_from, place_to, range_from, range_to, rank_from,
     },
 };
 use tonic::{Request, Response, Status, Streaming};
@@ -265,6 +265,37 @@ impl proto::store_server::Store for Service {
             r.from,
             limit_from(r.limit),
         );
+        let places = places.await.map_err(internal)?;
+        Ok(Response::new(proto::GetTransactionPlacesResponse {
+            places: places.iter().map(place_to).collect(),
+        }))
+    }
+
+    async fn get_transactions_before(
+        &self,
+        request: Request<proto::GetTransactionsBeforeRequest>,
+    ) -> Answer<proto::GetTransactionPlacesResponse> {
+        let r = request.into_inner();
+        let at = r.at.map(rank_from);
+        let namespace = r.namespace.map(espresso_types::NamespaceId);
+        let places = self
+            .store
+            .transactions_before(at, namespace, limit_from(r.limit));
+        let places = places.await.map_err(internal)?;
+        Ok(Response::new(proto::GetTransactionPlacesResponse {
+            places: places.iter().map(place_to).collect(),
+        }))
+    }
+
+    async fn get_transactions_with_hash(
+        &self,
+        request: Request<proto::GetTransactionsWithHashRequest>,
+    ) -> Answer<proto::GetTransactionPlacesResponse> {
+        let r = request.into_inner();
+        let hash = decode(&r.hash).map_err(invalid)?;
+        let places = self
+            .store
+            .transactions_with_hash(&hash, limit_from(r.limit));
         let places = places.await.map_err(internal)?;
         Ok(Response::new(proto::GetTransactionPlacesResponse {
             places: places.iter().map(place_to).collect(),

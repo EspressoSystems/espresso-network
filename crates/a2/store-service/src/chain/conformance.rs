@@ -14,7 +14,7 @@ use store_api::{
     Bounds, HeightTotals, IndexRefusal, Lookup, Missing,
     Order::{NewestFirst, OldestFirst},
     Part::{self, Cert2, CertsKnown, Index, StateCert, VidCommon},
-    PayloadIndex, RangeTotals, Totals, TransactionLocation, TransactionPlace,
+    PayloadIndex, RangeTotals, Totals, TransactionLocation, TransactionPlace, TransactionRank,
 };
 use versions::NEW_PROTOCOL_VERSION;
 
@@ -55,6 +55,7 @@ where
     a_write_with_a_bad_index_writes_nothing(&fresh().await).await;
     a_lease_has_one_holder_until_it_runs_out(&fresh().await).await;
     the_index_locates_transactions(&fresh().await).await;
+    transactions_are_listed_by_rank(&fresh().await).await;
 }
 
 /// The row of `height`, with payload `payload`, from time `height`.
@@ -667,6 +668,7 @@ async fn the_index_locates_transactions(backend: &dyn Backend) {
         range: range_of(position),
     };
     let c = TransactionPlace {
+        hash: tx(b'c'),
         height: h(10),
         position: 2,
         location: location(9, 0, 2),
@@ -747,4 +749,66 @@ async fn a_lease_has_one_holder_until_it_runs_out(backend: &impl Backend) {
     );
     assert!(!backend.lease("a", "one", short).await.unwrap());
     assert!(!changes.has_changed().unwrap());
+}
+
+/// Transactions are listed latest first by height, namespace and index in the namespace, which
+/// differs from block order where a block's namespaces are not in the order of their ids, and only
+/// at heights with an item.
+async fn transactions_are_listed_by_rank(backend: &dyn Backend) {
+    let parts = vec![index(b"abc", &[(9, 1, 5), (7, 2, 20)])];
+    backend.put(h(10), Some(row(10, 0)), parts).await.unwrap();
+    let parts = vec![index(b"da", &[(7, 2, 20)])];
+    backend.put(h(12), Some(row(12, 1)), parts).await.unwrap();
+    let parts = vec![index(b"e", &[(7, 1, 10)])];
+    backend.put(h(14), None, parts).await.unwrap();
+
+    let rank = |height, namespace, index_in_namespace| TransactionRank {
+        height: h(height),
+        namespace: NamespaceId(namespace),
+        index_in_namespace,
+    };
+    let listed = |at: Option<TransactionRank>, namespace: Option<u64>, limit| async move {
+        let places = backend.transactions_before(at, namespace.map(NamespaceId), limit);
+        let places = places.await.unwrap();
+        for pair in places.windows(2) {
+            assert!(TransactionRank::of(&pair[0]) > TransactionRank::of(&pair[1]));
+        }
+        places
+            .into_iter()
+            .map(|place| (place.height.u64(), place.hash))
+            .collect::<Vec<_>>()
+    };
+    let all = vec![
+        (12, tx(b'a')),
+        (12, tx(b'd')),
+        (10, tx(b'a')),
+        (10, tx(b'c')),
+        (10, tx(b'b')),
+    ];
+    assert_eq!(listed(None, None, 10).await, all);
+    assert_eq!(listed(None, None, 2).await, all[..2]);
+    assert_eq!(listed(Some(rank(10, 7, 1)), None, 10).await, all[3..]);
+    assert_eq!(listed(Some(rank(12, 5, 0)), None, 10).await, all[2..]);
+    assert_eq!(listed(Some(rank(9, 99, 99)), None, 10).await, []);
+
+    let in_7 = vec![all[0], all[1], all[3], all[4]];
+    assert_eq!(listed(None, Some(7), 10).await, in_7);
+    assert_eq!(listed(Some(rank(12, 5, 0)), Some(7), 10).await, in_7[2..]);
+    assert_eq!(listed(Some(rank(10, 9, 0)), Some(7), 10).await, in_7[2..]);
+    assert_eq!(listed(Some(rank(10, 7, 0)), Some(7), 10).await, in_7[3..]);
+    assert_eq!(listed(Some(rank(0, 0, 0)), Some(7), 10).await, []);
+    assert_eq!(listed(None, Some(8), 10).await, []);
+    assert_eq!(listed(None, Some(u64::MAX), 10).await, []);
+
+    let with_hash = |hash, limit| async move {
+        let places = backend.transactions_with_hash(hash, limit).await.unwrap();
+        places
+            .into_iter()
+            .map(|place| (place.height.u64(), place.position))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(with_hash(tx(b'a'), 10).await, [(12, 1), (10, 0)]);
+    assert_eq!(with_hash(tx(b'a'), 1).await, [(12, 1)]);
+    assert_eq!(with_hash(tx(b'e'), 10).await, []);
+    assert_eq!(with_hash(tx(b'z'), 10).await, []);
 }

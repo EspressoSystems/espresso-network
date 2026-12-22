@@ -6,10 +6,11 @@ use std::ops::Range;
 
 use anyhow::Context;
 use bytes::Bytes;
+use committable::Commitment;
 use hotshot_types::data::BlockNumber;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Part, Parts, TransactionLocation, TransactionPlace, encoding, proto};
+use crate::{Part, Parts, TransactionLocation, TransactionPlace, TransactionRank, encoding, proto};
 
 /// The largest message the client and the server send or accept.
 ///
@@ -118,6 +119,7 @@ pub fn parts_from(parts: Option<proto::Parts>) -> anyhow::Result<Parts> {
 /// The place as sent.
 pub fn place_to(place: &TransactionPlace) -> proto::TransactionPlace {
     proto::TransactionPlace {
+        hash: Bytes::copy_from_slice(place.hash.as_ref()),
         height: *place.height,
         position: place.position,
         location: Some(proto::TransactionLocation {
@@ -134,7 +136,10 @@ pub fn place_from(place: proto::TransactionPlace) -> anyhow::Result<TransactionP
     let location = place
         .location
         .context("a transaction place without location")?;
+    let hash =
+        <[u8; 32]>::try_from(place.hash.as_ref()).context("a transaction hash of a bad size")?;
     Ok(TransactionPlace {
+        hash: Commitment::from_raw(hash),
         height: BlockNumber::new(place.height),
         position: place.position,
         location: TransactionLocation {
@@ -143,6 +148,24 @@ pub fn place_from(place: proto::TransactionPlace) -> anyhow::Result<TransactionP
             range: location.start..location.end,
         },
     })
+}
+
+/// The rank to send.
+pub fn rank_to(rank: &TransactionRank) -> proto::TransactionRank {
+    proto::TransactionRank {
+        height: *rank.height,
+        namespace: rank.namespace.0,
+        index_in_namespace: rank.index_in_namespace,
+    }
+}
+
+/// The rank as received.
+pub fn rank_from(rank: proto::TransactionRank) -> TransactionRank {
+    TransactionRank {
+        height: BlockNumber::new(rank.height),
+        namespace: espresso_types::NamespaceId(rank.namespace),
+        index_in_namespace: rank.index_in_namespace,
+    }
 }
 
 /// `payload` in chunks of at most [`CHUNK_SIZE`], sharing its bytes.

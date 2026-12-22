@@ -61,6 +61,7 @@ use crate::{
 
 mod block_state;
 mod database;
+mod explorer;
 mod fee_state;
 mod light_client;
 mod reward_state;

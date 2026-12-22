@@ -1,9 +1,14 @@
 //! What the SQL backends of the chain share: how they lay out keys and values in their tables.
 
+use std::cmp::Ordering;
+
 use anyhow::Context;
+use committable::Commitment;
 use espresso_types::NamespaceId;
 use hotshot_types::data::BlockNumber;
-use store_api::{HeightTotals, Part, Totals, TransactionLocation, TransactionPlace};
+use store_api::{
+    HeightTotals, Part, Totals, TransactionLocation, TransactionPlace, TransactionRank,
+};
 
 use super::backend::Read;
 
@@ -94,9 +99,9 @@ pub(crate) fn block(n: i64) -> anyhow::Result<BlockNumber> {
 /// byte and the byte after the last.
 pub(crate) type LocationColumns = (i64, i64, i64, i64);
 
-/// A `chain_transactions` row as the lookups select it: height, position, and the location
+/// A `chain_transactions` row as the lookups select it: hash, height, position, and the location
 /// columns.
-pub(crate) type PlaceRow = (i64, i64, i64, i64, i64, i64);
+pub(crate) type PlaceRow = (Vec<u8>, i64, i64, i64, i64, i64, i64);
 
 /// The location columns of a transaction at `location`.
 pub(crate) fn location_columns(location: &TransactionLocation) -> anyhow::Result<LocationColumns> {
@@ -110,8 +115,10 @@ pub(crate) fn location_columns(location: &TransactionLocation) -> anyhow::Result
 
 /// The place of the transaction of `row`.
 pub(crate) fn place_of(row: PlaceRow) -> anyhow::Result<TransactionPlace> {
-    let (height, position, namespace, index_in_namespace, start, end) = row;
+    let (hash, height, position, namespace, index_in_namespace, start, end) = row;
+    let hash = <[u8; 32]>::try_from(hash.as_slice()).context("a transaction hash of a bad size")?;
     Ok(TransactionPlace {
+        hash: Commitment::from_raw(hash),
         height: block(height)?,
         position: uint(position)?,
         location: TransactionLocation {
@@ -120,6 +127,18 @@ pub(crate) fn place_of(row: PlaceRow) -> anyhow::Result<TransactionPlace> {
             range: uint(start)?..uint(end)?,
         },
     })
+}
+
+/// The bounds on height and index in the namespace of the transactions of `namespace` ranked at
+/// or before `at`; `None` if none is.
+pub(crate) fn namespace_bound(at: TransactionRank, namespace: NamespaceId) -> Option<(i64, i64)> {
+    let height = *at.height;
+    let (height, index) = match at.namespace.cmp(&namespace) {
+        Ordering::Greater => (height, u64::MAX),
+        Ordering::Equal => (height, at.index_in_namespace),
+        Ordering::Less => (height.checked_sub(1)?, u64::MAX),
+    };
+    Some((clamped(height), clamped(index)))
 }
 
 /// The totals of one height from its `chain_totals` rows of namespace, transactions, bytes and

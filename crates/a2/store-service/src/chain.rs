@@ -35,7 +35,7 @@ use hotshot_types::{
 use store_api::{
     BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
     PayloadInfo, RANGE_BYTES, RANGE_LIMIT, RangeTotals, Record, TRANSACTION_PLACES_LIMIT,
-    TableSize, TransactionPlace,
+    TableSize, TransactionPlace, TransactionRank,
     encoding::{Stored, decode, encode},
 };
 use tokio::sync::watch;
@@ -279,6 +279,34 @@ impl ChainStore {
         self.backend
             .transaction_places(height, namespace, from, limit)
             .await
+    }
+
+    /// The places of the transactions ranked at or before `at`, or of all if `None`, latest
+    /// first; those of `namespace` only if given; at most `limit`, and at most
+    /// [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Only heights with both an item and a payload index are searched.
+    pub async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let limit = limit.min(TRANSACTION_PLACES_LIMIT);
+        self.backend.transactions_before(at, namespace, limit).await
+    }
+
+    /// The places of the transaction `hash` in every stored block that holds it, latest first in
+    /// the order of their rank; at most `limit`, and at most [`TRANSACTION_PLACES_LIMIT`].
+    ///
+    /// Only heights with both an item and a payload index are searched.
+    pub async fn transactions_with_hash(
+        &self,
+        hash: &Commitment<Transaction>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let limit = limit.min(TRANSACTION_PLACES_LIMIT);
+        self.backend.transactions_with_hash(*hash, limit).await
     }
 
     /// The transactions and payload bytes of each namespace of `height`.

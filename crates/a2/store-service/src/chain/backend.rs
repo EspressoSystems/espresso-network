@@ -14,6 +14,7 @@ use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
 use store_api::{
     Bounds, HeightTotals, Lookup, Missing, Order, Part, RangeTotals, TableSize, TransactionPlace,
+    TransactionRank,
 };
 use tokio::sync::watch;
 
@@ -114,6 +115,21 @@ pub(crate) trait Backend: Send + Sync + 'static {
         height: BlockNumber,
         namespace: Option<NamespaceId>,
         from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// See [`ChainStore::transactions_before`](super::ChainStore::transactions_before).
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>>;
+
+    /// See [`ChainStore::transactions_with_hash`](super::ChainStore::transactions_with_hash).
+    async fn transactions_with_hash(
+        &self,
+        hash: Commitment<Transaction>,
         limit: usize,
     ) -> anyhow::Result<Vec<TransactionPlace>>;
 

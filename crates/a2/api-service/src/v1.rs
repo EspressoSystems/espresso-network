@@ -19,6 +19,7 @@ use crate::{ApiService, reader::Wait};
 mod availability;
 mod block_state;
 mod database;
+mod explorer;
 mod fee_state;
 mod l1;
 mod light_client;
@@ -38,6 +39,7 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
         .merge(espresso_api::router_availability_v1(v1.clone()))
         .merge(espresso_api::router_block_state_v1(v1.clone()))
         .merge(espresso_api::router_database_v1(v1.clone()))
+        .merge(espresso_api::router_explorer_v1(v1.clone()))
         .merge(espresso_api::router_fee_state_v1(v1.clone()))
         .merge(espresso_api::router_light_client_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))

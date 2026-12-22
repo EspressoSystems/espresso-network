@@ -28,6 +28,8 @@ CREATE TABLE chain_transactions (
     PRIMARY KEY (hash, height, position)
 );
 CREATE INDEX chain_transactions_position ON chain_transactions (height, position);
+CREATE INDEX chain_transactions_rank ON chain_transactions (height, namespace, in_namespace);
+CREATE INDEX chain_transactions_namespace ON chain_transactions (namespace, height, in_namespace);
 CREATE TABLE chain_totals (
     height       INTEGER NOT NULL,
     namespace    INTEGER NOT NULL,

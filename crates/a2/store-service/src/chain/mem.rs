@@ -1,6 +1,7 @@
 //! The chain in memory.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, btree_map::Entry},
     ops::{Range, RangeInclusive},
     sync::Mutex,
@@ -14,7 +15,7 @@ use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
 use store_api::{
     Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TableSize,
-    TransactionPlace,
+    TransactionPlace, TransactionRank,
 };
 use tokio::{sync::watch, time::Instant};
 
@@ -257,6 +258,7 @@ impl Backend for Mem {
                 state.rows.get(&height)?;
                 let position = index.transactions.iter().position(|tx| *tx == hash)? as u64;
                 Some(TransactionPlace {
+                    hash,
                     height,
                     position,
                     location: index.location(position)?,
@@ -274,6 +276,7 @@ impl Backend for Mem {
             state.rows.get(&height)?;
             let index = state.indexes.get(&height)?;
             Some(TransactionPlace {
+                hash: *index.transactions.get(usize::try_from(position).ok()?)?,
                 height,
                 position,
                 location: index.location(position)?,
@@ -298,6 +301,7 @@ impl Backend for Mem {
                     let location = index.location(position)?;
                     let wanted = namespace.is_none_or(|ns| location.namespace == ns);
                     wanted.then_some(TransactionPlace {
+                        hash: index.transactions[position as usize],
                         height,
                         position,
                         location,
@@ -305,6 +309,32 @@ impl Backend for Mem {
                 })
                 .take(limit)
                 .collect()
+        }))
+    }
+
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            let ranked = state.ranked(|place| {
+                namespace.is_none_or(|namespace| place.location.namespace == namespace)
+                    && at.is_none_or(|at| TransactionRank::of(place) <= at)
+            });
+            ranked.take(limit).collect()
+        }))
+    }
+
+    async fn transactions_with_hash(
+        &self,
+        hash: Commitment<Transaction>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        Ok(self.read_state(|state| {
+            let ranked = state.ranked(|place| place.hash == hash);
+            ranked.take(limit).collect()
         }))
     }
 
@@ -360,6 +390,34 @@ impl Mem {
 
     fn read_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
         f(&self.state.lock().unwrap())
+    }
+}
+
+impl State {
+    /// The places of the indexed transactions of the heights with a row that `wanted` keeps,
+    /// latest first in the order of their rank.
+    fn ranked<'a>(
+        &'a self,
+        wanted: impl Fn(&TransactionPlace) -> bool + 'a,
+    ) -> impl Iterator<Item = TransactionPlace> + 'a {
+        let indexed = self.indexes.iter().rev();
+        let indexed = indexed.filter(|(height, _)| self.rows.contains_key(height));
+        indexed
+            .flat_map(|(&height, index)| {
+                let mut places: Vec<_> = (0..index.transactions.len() as u64)
+                    .filter_map(|position| {
+                        Some(TransactionPlace {
+                            hash: index.transactions[position as usize],
+                            height,
+                            position,
+                            location: index.location(position)?,
+                        })
+                    })
+                    .collect();
+                places.sort_by_key(|place| Reverse(TransactionRank::of(place)));
+                places
+            })
+            .filter(move |place| wanted(place))
     }
 }
 

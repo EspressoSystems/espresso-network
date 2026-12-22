@@ -63,6 +63,13 @@ service Store {
   // of one namespace only. Empty if the height has no item or payload index.
   rpc GetTransactionPlaces(GetTransactionPlacesRequest) returns (GetTransactionPlacesResponse);
 
+  // The places of the transactions ranked at or before a rank, by height, namespace and index in
+  // the namespace, latest first, optionally of one namespace only.
+  rpc GetTransactionsBefore(GetTransactionsBeforeRequest) returns (GetTransactionPlacesResponse);
+
+  // The places of a transaction in every stored block that holds it, latest first.
+  rpc GetTransactionsWithHash(GetTransactionsWithHashRequest) returns (GetTransactionPlacesResponse);
+
   // The transactions and payload bytes of each namespace of one height.
   rpc GetHeightTotals(GetHeightTotalsRequest) returns (GetHeightTotalsResponse);
 
@@ -373,6 +380,32 @@ message GetTransactionPlacesResponse {
   repeated TransactionPlace places = 1;
 }
 
+message GetTransactionsBeforeRequest {
+  // Absent for all transactions.
+  TransactionRank at = 1;
+
+  optional uint64 namespace = 2;
+
+  // The most places to answer; the store answers at most its own limit.
+  uint32 limit = 3;
+}
+
+message GetTransactionsWithHashRequest {
+  bytes hash = 1;
+
+  // The most places to answer; the store answers at most its own limit.
+  uint32 limit = 2;
+}
+
+// A transaction's rank among all stored transactions.
+message TransactionRank {
+  uint64 height = 1;
+
+  uint64 namespace = 2;
+
+  uint64 index_in_namespace = 3;
+}
+
 // Where a stored transaction is.
 message TransactionPlace {
   uint64 height = 1;
@@ -381,6 +414,8 @@ message TransactionPlace {
   uint64 position = 2;
 
   TransactionLocation location = 3;
+
+  bytes hash = 4;
 }
 
 // Where a transaction's bytes are in its payload.

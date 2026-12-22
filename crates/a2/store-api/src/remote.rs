@@ -41,11 +41,11 @@ use url::Url;
 use crate::{
     BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
     PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
-    TableSize, Totals, TransactionPlace, encoding,
+    TableSize, Totals, TransactionPlace, TransactionRank, encoding,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, encode, encode_json, limit_to, part_from, part_to,
-        parts_to, place_from, range_from, range_to,
+        parts_to, place_from, range_from, range_to, rank_to,
     },
 };
 
@@ -385,6 +385,36 @@ impl Store for RemoteStore {
             limit: limit_to(limit),
         };
         let response = call!(self, Repeat::Safe, get_transaction_places(request)).await?;
+        let places = response.into_inner().places.into_iter().map(place_from);
+        places.collect()
+    }
+
+    async fn transactions_before(
+        &self,
+        at: Option<TransactionRank>,
+        namespace: Option<NamespaceId>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let request = proto::GetTransactionsBeforeRequest {
+            at: at.as_ref().map(rank_to),
+            namespace: namespace.map(|namespace| namespace.0),
+            limit: limit_to(limit),
+        };
+        let response = call!(self, Repeat::Safe, get_transactions_before(request)).await?;
+        let places = response.into_inner().places.into_iter().map(place_from);
+        places.collect()
+    }
+
+    async fn transactions_with_hash(
+        &self,
+        hash: &Commitment<Transaction>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TransactionPlace>> {
+        let request = proto::GetTransactionsWithHashRequest {
+            hash: encode(hash)?,
+            limit: limit_to(limit),
+        };
+        let response = call!(self, Repeat::Safe, get_transactions_with_hash(request)).await?;
         let places = response.into_inner().places.into_iter().map(place_from);
         places.collect()
     }

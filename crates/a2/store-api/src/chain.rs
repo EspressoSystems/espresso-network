@@ -282,6 +282,8 @@ pub struct TableSize {
 /// Where a stored transaction is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionPlace {
+    pub hash: Commitment<Transaction>,
+
     pub height: BlockNumber,
 
     /// The transaction's index in block order, starting at 0.
@@ -289,6 +291,29 @@ pub struct TransactionPlace {
 
     /// Where its bytes are.
     pub location: TransactionLocation,
+}
+
+/// A transaction's rank among all stored transactions: by height, then namespace, then index in
+/// the namespace.
+///
+/// This is the order in which main's explorer lists transactions, newest first. It differs from
+/// block order where a block's namespaces are not in the order of their ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TransactionRank {
+    pub height: BlockNumber,
+    pub namespace: NamespaceId,
+    pub index_in_namespace: u64,
+}
+
+impl TransactionRank {
+    /// The rank of the transaction at `place`.
+    pub fn of(place: &TransactionPlace) -> Self {
+        Self {
+            height: place.height,
+            namespace: place.location.namespace,
+            index_in_namespace: place.location.index_in_namespace,
+        }
+    }
 }
 
 /// Where a transaction's bytes are in its payload.
