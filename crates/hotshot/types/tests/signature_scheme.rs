@@ -6,7 +6,8 @@
 
 use alloy_primitives::U256;
 use hotshot_types::{
-    signature_key::{BLSPrivKey, BLSPubKey},
+    consensus_signature::ConsensusPrivKey,
+    signature_key::BLSPubKey,
     traits::signature_key::{SchemeId, SignatureKey},
 };
 use tagged_base64::TaggedBase64;
@@ -98,7 +99,7 @@ fn round_trips(key: &BLSPubKey) -> Vec<(&'static str, BLSPubKey)> {
 }
 
 /// Key pairs from several seeds, and several indices of each seed.
-fn seeded_key_pairs() -> Vec<(BLSPubKey, BLSPrivKey)> {
+fn seeded_key_pairs() -> Vec<(BLSPubKey, ConsensusPrivKey)> {
     [[0u8; 32], [1; 32], [42; 32], [255; 32]]
         .into_iter()
         .flat_map(|seed| {

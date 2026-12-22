@@ -21,6 +21,7 @@ use hotshot_example_types::{
 use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
+    consensus_signature::ConsensusPrivKey,
     data::{
         EpochNumber, Leaf2, VidCommitment, VidCommitment2, VidDisperse2, VidDisperseShare2,
         ViewNumber, vid_commitment,
@@ -30,7 +31,7 @@ use hotshot_types::{
     epoch_membership::EpochMembershipCoordinator,
     light_client::{StakeTableState, StateKeyPair},
     message::{Proposal as SignedProposal, UpgradeLock},
-    signature_key::{BLSPrivKey, BLSPubKey, SchnorrPubKey},
+    signature_key::{BLSPubKey, SchnorrPubKey},
     signer::Signer,
     simple_certificate::{
         TimeoutCertificate2, TimeoutCertificate3, TimeoutEvidence, UpgradeCertificate,
@@ -45,6 +46,7 @@ use hotshot_types::{
         BlockPayload, EncodeBytes, ValidatedState,
         block_contents::{BlockHeader, BuilderFee},
         election::Membership,
+        node_implementation::NodeType,
         signature_key::{
             LCV2StateSignatureKey, LCV3StateSignatureKey, SchemeId, SignatureKey,
             StakeTableEntryType,
@@ -941,7 +943,36 @@ fn mock_membership_core(
             membership.add_da_committee(EpochNumber::new(*first_epoch), committee);
         }
     }
-    // Forward external messages to the membership's Leaf2Fetcher for epoch catchup.
+    membership_coordinator(
+        membership,
+        epoch_height,
+        leaf_fetcher_network,
+        public_key,
+        storage,
+    )
+}
+
+/// `membership` as the coordinator a test node runs, with a leaf fetcher for
+/// epoch catchup that sends under `fetcher_key` through `leaf_fetcher_network`.
+///
+/// Returns the coordinator, `storage`, and the sender that feeds the leaf
+/// fetcher the external messages the node receives.
+pub fn membership_coordinator<T: NodeType>(
+    membership: T::Membership,
+    epoch_height: u64,
+    leaf_fetcher_network: Arc<
+        dyn hotshot_types::traits::leaf_fetcher_network::LeafFetcherNetwork<T>,
+    >,
+    fetcher_key: T::SignatureKey,
+    storage: TestStorage<T>,
+) -> (
+    EpochMembershipCoordinator<T>,
+    TestStorage<T>,
+    async_broadcast::Sender<ExternalMessage>,
+)
+where
+    T::Membership: TestableMembership<T>,
+{
     // Overflow is enabled so slow listeners don't stall the Coordinator.
     let (mut external_events_tx, mut external_events_rx) =
         async_broadcast::broadcast::<ExternalMessage>(1024);
@@ -950,23 +981,22 @@ fn mock_membership_core(
     membership.set_leaf_fetcher(
         leaf_fetcher_network,
         storage.clone(),
-        public_key,
+        fetcher_key,
         external_events_rx,
     );
 
     let coordinator = EpochMembershipCoordinator::new(
         membership,
         epoch_length_or_single_epoch(epoch_height),
-        &TestStorage::default(),
+        &TestStorage::<T>::default(),
     );
     // Set the DRB difficulty selector so compute_drb_result can run.
     // Difficulty 0 makes the computation instant for tests.
-    coordinator
-        .set_drb_difficulty_selector(std::sync::Arc::new(|_version| Box::pin(async { 0u64 })));
+    coordinator.set_drb_difficulty_selector(Arc::new(|_version| Box::pin(async { 0u64 })));
     (coordinator, storage, external_events_tx)
 }
 
-pub fn key_map_with_num_nodes(num_nodes: u64) -> BTreeMap<BLSPubKey, BLSPrivKey> {
+pub fn key_map_with_num_nodes(num_nodes: u64) -> BTreeMap<BLSPubKey, ConsensusPrivKey> {
     let mut map = BTreeMap::new();
     for i in 0..num_nodes {
         let (public_key, private_key) = BLSPubKey::generated_from_seed_indexed([0u8; 32], i);
@@ -1864,7 +1894,7 @@ pub(crate) fn build_cert1(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> Certificate1<TestTypes> {
     let data = hotshot_types::simple_vote::QuorumData2 {
         leaf_commit,
@@ -1891,7 +1921,7 @@ pub(crate) fn build_cert2(
     block_number: u64,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     view_number: ViewNumber,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> Certificate2<TestTypes> {
     let data = Vote2Data {
         leaf_commit,
@@ -2034,7 +2064,7 @@ pub(crate) fn build_timeout_cert(
     view_number: ViewNumber,
     epoch: EpochNumber,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     build_timeout_cert_with_lock(view_number, epoch, None, epoch_membership, private_key)
 }
@@ -2048,7 +2078,7 @@ pub(crate) fn build_timeout_cert_with_lock(
     epoch: EpochNumber,
     lock: Option<Certificate1<TestTypes>>,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     if test_upgrade_lock::<TestTypes>().timeout_epoch_bound(view_number) {
         return TimeoutEvidence::V3(build_timeout_cert3_with_lock(
@@ -2083,7 +2113,7 @@ pub(crate) fn build_timeout_cert3(
     epoch: EpochNumber,
     epoch_membership: &hotshot_types::epoch_membership::EpochMembership<TestTypes>,
     public_key: &BLSPubKey,
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
 ) -> TimeoutEvidence<TestTypes> {
     let _ = (public_key, private_key);
     TimeoutEvidence::V3(build_timeout_cert3_with_lock(

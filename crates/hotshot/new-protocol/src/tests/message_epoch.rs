@@ -12,10 +12,11 @@ use std::marker::PhantomData;
 use committable::Committable;
 use hotshot_example_types::{block_types::TestTransaction, node_types::TestTypes};
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::{EpochNumber, UpgradeProposal2, ViewNumber},
     message::Proposal as SignedProposal,
     request_response::ProposalRequestPayload,
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     simple_certificate::TimeoutCertificate2,
     simple_vote::{HasEpoch, TimeoutData2},
     traits::signature_key::{SchemeId, SignatureKey},
@@ -31,6 +32,7 @@ use crate::{
         BlockMessage, CatchupEvidence, Certificate1, ConsensusMessage, DedupManifest,
         EpochChangeMessage, Message, MessageType, ProposalFetchMessage, ProposalFetchRequest,
         ReVote, ReVoteMessage, TransactionMessage, Validated,
+        certificate::{CertificateFetchMessage, CertificateId, FetchedCertificate},
         fetch::{Request, Response},
         payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
     },
@@ -49,7 +51,7 @@ fn epoch(n: u64) -> EpochNumber {
 }
 
 /// The key pair of the test node with index `i`.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 
@@ -417,6 +419,24 @@ async fn proposal_fetch_names_the_epoch_of_a_response_only() {
         Kind::ProposalFetch(ProposalFetchMessage::Request(request)).epoch(),
         None
     );
+}
+
+/// A certificate hint, its request and its response all name the epoch of the
+/// certificate, so each goes out under the node's key in that epoch.
+#[tokio::test]
+async fn certificate_fetch_names_the_epoch_of_its_certificate() {
+    let mut cert2 = test_view().await.cert2;
+    cert2.data.epoch = epoch(5);
+    let id = CertificateId::of_certificate2(&cert2);
+    let response = CertificateFetchMessage::Response(FetchedCertificate::Certificate2(cert2));
+
+    for message in [
+        CertificateFetchMessage::Hint(id),
+        CertificateFetchMessage::Request(id),
+        response,
+    ] {
+        assert_eq!(Kind::CertificateFetch(message).epoch(), Some(epoch(5)));
+    }
 }
 
 /// External messages and payload fetch messages name no epoch.

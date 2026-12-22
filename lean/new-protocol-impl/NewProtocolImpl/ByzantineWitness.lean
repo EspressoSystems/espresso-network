@@ -739,7 +739,7 @@ theorem hasCert1 {n : Nat} {x : Cert1} (hc : (H k n).HasCert1 cfg x) :
   · obtain ⟨w, -, rfl, -, -, hw⟩ := recv_epochChange hr
     refine Or.inr ⟨3 * w + 2, rfl, ?_⟩
     rw [sAt_at w 2 (by omega)]
-    rcases offs_nat k with ⟨h, -⟩ | ⟨h, -⟩ <;> omega
+    lia [offs_nat k]
 
 theorem hasCert1_of {n : Nat} (u : Nat) (h : sAt u + c1Off k < n) : (H k n).HasCert1 cfg (certOf (blk u)) := by
   rcases offs k with ⟨hk, h5, -⟩ | ⟨hk, h3, -⟩
@@ -916,7 +916,7 @@ theorem viewGround {n : Nat} {v : ViewNumber} (hv : (H k n).ViewGround cfg v) : 
     show vOf (3 * w + 2) + 1 ≤ _
     refine hc _ ?_
     rw [sAt_at w 2 (by omega)]
-    rcases offs_nat k with ⟨h, -⟩ | ⟨h, -⟩ <;> omega
+    lia [offs_nat k]
 
 theorem inView (n : Nat) : (H k n).InView cfg ⟨vAt k n⟩ := by
   refine ⟨?_, fun v hv => viewGround hv⟩
@@ -995,7 +995,7 @@ theorem epochGround {n : Nat} {e : EpochNumber} (he : (H k n).EpochGround cfg e)
     rw [c2_epoch]
     subst hB
     show (3 * w + 2) / 3 + 1 + 1 ≤ eAt' true n
-    simp only [eAt']; split <;> omega
+    simp only [eAt']; lia
   · obtain ⟨w, rfl, hw⟩ := received_tc htc
     exact eAt_tc (by omega)
   · rcases hasCert1 hx with rfl | ⟨u, rfl, hu⟩
@@ -1014,7 +1014,7 @@ theorem inEpoch (n : Nat) : (H k n).InEpoch cfg ⟨eAt n⟩ := by
   · by_cases hs3 : s < 3
     · rw [(eAt_faulty w s hs).1 hs3]
       refine Or.inr (Or.inr (Or.inr ⟨certOf (blk (3 * w + 2)), hasCert1_of _ ?_, ?_, ?_⟩))
-      · rw [sAt_at w 2 (by omega)]; rcases offs_nat k with ⟨h, -⟩ | ⟨h, -⟩ <;> omega
+      · rw [sAt_at w 2 (by omega)]; lia [offs_nat k]
       · rw [cert_epoch, cert_number]; exact (epochOf_number _).symm
       · rw [cert_epoch]
     · rw [(eAt_faulty w s hs).2 (by omega)]

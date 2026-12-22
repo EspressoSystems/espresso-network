@@ -774,12 +774,12 @@ theorem lockedOn_lockAt (n : Nat) : (H k n).LockedOn cfg (lockAt k n) := by
     · show _ ≤ 3 * u + 2
       rcases hv with h0 | ⟨j, hj, hjc⟩ | ⟨j, hj, -, hjt⟩
       · omega
-      · rcases hjc with ⟨-, h'⟩ | h' <;> omega
+      · lia
       · omega
     · rw [hA]
       rcases hv with h0 | ⟨j, hj, hjc⟩ | ⟨j, hj, hjl, hjt⟩
       · omega
-      · rcases hjc with ⟨-, h'⟩ | h' <;> omega
+      · lia
       · by_cases hju : j = u
         · subst hju; exact absurd ⟨hjl, by omega⟩ h1
         · omega
@@ -788,7 +788,7 @@ theorem lockedOn_lockAt (n : Nat) : (H k n).LockedOn cfg (lockAt k n) := by
         show _ ≤ 0
         rcases hv with h0 | ⟨j, hj, hjc⟩ | ⟨j, hj, hjl, hjt⟩
         · omega
-        · obtain rfl : j = 0 := by rcases hjc with ⟨-, h'⟩ | h' <;> omega
+        · obtain rfl : j = 0 := by lia
           refine absurd ?_ h2
           rcases hjc with ⟨hl, h'⟩ | h'
           · exact Or.inl ⟨hl, by omega⟩
@@ -805,7 +805,7 @@ theorem lockedOn_lockAt (n : Nat) : (H k n).LockedOn cfg (lockAt k n) := by
             rcases hjc with ⟨hl, h'⟩ | h'
             · exact Or.inl ⟨hl, by omega⟩
             · exact Or.inr (by omega)
-          · have : j ≤ u := by rcases hjc with ⟨-, h'⟩ | h' <;> omega
+          · have : j ≤ u := by lia
             by_cases hl : lag k u = 0
             · rw [hp0 hl]; omega
             · rw [hp2 hl]; omega
@@ -853,7 +853,7 @@ theorem lockAt_timeout_le (u : Nat) : LockLE (lockAt k (15 * u + 12)) (CR u) := 
 theorem lockAt_a (u r : Nat) (hr : r < 5) : lockAt a (15 * (u + 1) + r) = CR u := by
   rcases lockAt_cases (k := a) (u + 1) r (by omega) with ⟨-, h7, -⟩ | ⟨-, h2, -⟩ | ⟨-, -, h⟩
   · omega
-  · rcases h2 with ⟨-, h⟩ | h <;> omega
+  · lia
   · rw [h, prevLock_succ, lag_a, ite_eq_left rfl]
 
 end Holds
@@ -969,7 +969,7 @@ theorem sent_revote {k : PubKey} {j : Nat} {r : RevoteRequest} (hr : Output.send
   refine ⟨x, ?_⟩
   rcases hx with rfl | rfl
   · refine Or.inl ⟨by rw [cert_view]; rfl, ?_⟩
-    rcases lockable_blk hl with ⟨-, h⟩ | h <;> omega
+    lia [lockable_blk hl]
   · refine Or.inr ⟨rfl, ?_⟩
     have hcv : (CR x).view.toNat = 3 * x + 2 := rfl
     rcases lockable_view hl with h | ⟨i, hi, -⟩ | ⟨i, hi, -, hit⟩
