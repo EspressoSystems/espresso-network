@@ -999,6 +999,7 @@ dependencies = [
  "jf-merkle-tree-compat",
  "light-client",
  "membership",
+ "moka",
  "object_store",
  "prost",
  "rand 0.8.6",

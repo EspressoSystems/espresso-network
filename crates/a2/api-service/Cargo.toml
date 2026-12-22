@@ -9,7 +9,7 @@ edition     = { workspace = true }
 default = ["compat"]
 # What a network with main's nodes and main's API clients needs: `--compat`, which serves the v1
 # API and what main's nodes ask of a peer.
-compat = ["dep:alloy", "dep:hotshot-contract-adapter", "dep:tagged-base64"]
+compat = ["dep:alloy", "dep:hotshot-contract-adapter", "dep:moka", "dep:tagged-base64"]
 
 [dependencies]
 alloy                       = { workspace = true, optional = true }
@@ -35,6 +35,7 @@ http-wire                   = { workspace = true, features = ["server"] }
 jf-advz                     = { workspace = true }
 jf-merkle-tree-compat       = { workspace = true }
 light-client                = { workspace = true }
+moka                        = { workspace = true, optional = true }
 prost                       = { workspace = true }
 rand                        = { workspace = true }
 reqwest                     = { workspace = true, features = ["stream"] }

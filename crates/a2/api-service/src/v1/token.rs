@@ -5,29 +5,12 @@
 //! rewards distributed also need the token's initial supply, which is known for mainnet and decaf
 //! only, or the token's supply on L1, which needs an L1 provider.
 
-use std::time::{Duration, Instant};
-
-use alloy::{
-    primitives::{Address, U256, utils::format_ether},
-    providers::{DynProvider, Provider, ProviderBuilder},
-};
+use alloy::primitives::{Address, U256, utils::format_ether};
 use anyhow::Context;
 use espresso_api::{error::AvailabilityError, v1::TokenApi};
 use espresso_types::{known_initial_supply, unlock_schedule::SupplyCalculator};
-use hotshot_contract_adapter::sol_types::{EspToken, StakeTableV3};
-use tokio::{
-    sync::{Mutex, OnceCell},
-    time::timeout,
-};
-use url::Url;
 
 use super::{V1, not_served};
-
-/// How long the token's supply on L1 is kept, as main's nodes keep it.
-const SUPPLY_KEPT: Duration = Duration::from_secs(3600);
-
-/// How long a read of L1 may take. Requests for the supply wait behind the one reading it.
-const L1_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tonic::async_trait]
 impl TokenApi for V1 {
@@ -69,54 +52,6 @@ impl TokenApi for V1 {
     }
 }
 
-/// The token's supply on L1, read through an L1 provider and kept for an hour.
-pub(crate) struct L1Supply {
-    provider: DynProvider,
-
-    /// The token contract, which the stake table contract names.
-    token: OnceCell<Address>,
-
-    /// The supply, with when it was read.
-    supply: Mutex<Option<(Instant, U256)>>,
-}
-
-impl L1Supply {
-    /// The supply read through the L1 provider at `l1`.
-    pub(crate) fn new(l1: Url) -> Self {
-        Self {
-            provider: ProviderBuilder::new().connect_http(l1).erased(),
-            token: OnceCell::new(),
-            supply: Mutex::new(None),
-        }
-    }
-
-    /// The supply of the token that the stake table contract at `stake_table` names.
-    async fn total_supply(&self, stake_table: Address) -> anyhow::Result<U256> {
-        let mut kept = self.supply.lock().await;
-        if let Some((read, supply)) = *kept
-            && read.elapsed() < SUPPLY_KEPT
-        {
-            return Ok(supply);
-        }
-        let token = self.token.get_or_try_init(|| async {
-            let stake_table = StakeTableV3::new(stake_table, &self.provider);
-            let token = timeout(L1_TIMEOUT, stake_table.token().call()).await;
-            token
-                .context("timed out")
-                .and_then(|token| Ok(token?))
-                .context("reading the token contract from the stake table contract")
-        });
-        let token = EspToken::new(*token.await?, &self.provider);
-        let supply = timeout(L1_TIMEOUT, token.totalSupply().call()).await;
-        let supply = supply
-            .context("timed out")
-            .and_then(|supply| Ok(supply?))
-            .context("reading the token's total supply")?;
-        *kept = Some((Instant::now(), supply));
-        Ok(supply)
-    }
-}
-
 impl V1 {
     /// The supply figures as of the newest block, with the token's supply on L1 if `on_l1`, else
     /// with zero for it.
@@ -142,7 +77,7 @@ impl V1 {
 
     /// The supply on L1 of the token that the stake table contract at `stake_table` names.
     async fn l1_supply(&self, stake_table: Address) -> anyhow::Result<U256> {
-        let l1 = self.0.l1_supply.as_ref();
+        let l1 = self.0.l1.as_ref();
         let l1 = l1.ok_or_else(|| not_served("the token supply on L1 without an L1 provider"))?;
         l1.total_supply(stake_table).await
     }

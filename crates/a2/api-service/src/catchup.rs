@@ -3,9 +3,10 @@
 //! It serves the v2 catchup service and the v1 catchup paths main's nodes ask, both by decided
 //! height: a v1 path's view is ignored. The state after a height is served only if the store
 //! keeps it, as the state follower of [`repair`](crate::repair) wrote it after checking it against
-//! the height's header. Other heights are not found. The v1 paths over the v1 reward tree and
-//! over single reward accounts are not found either, since the store keeps the v2 reward balances
-//! only.
+//! the height's header. Other heights are not found. The v1 reward tree is served as main's nodes
+//! serve it: empty, as it is from V0.4 on, and not found for a V0.3 tree that is not empty, of
+//! which neither keeps nodes. The path over a single v2 reward account is not found yet: it needs
+//! the rebuilt reward tree the v1 `reward-state-v2` routes prove from.
 
 use std::sync::Arc;
 
@@ -20,15 +21,18 @@ use espresso_api::{
 use espresso_types::{
     AccountQueryData, BlockMerkleTree, ChainConfig, FEE_MERKLE_TREE_HEIGHT, FeeAccount,
     FeeAccountProof, FeeMerkleTree, Header, Leaf2, SeqTypes,
-    v0_3::{RewardAccountQueryDataV1, RewardAccountV1, RewardMerkleTreeV1},
-    v0_4::RewardAccountQueryDataV2,
+    v0_3::{
+        REWARD_MERKLE_TREE_V1_HEIGHT, RewardAccountProofV1, RewardAccountQueryDataV1,
+        RewardAccountV1, RewardMerkleTreeV1,
+    },
+    v0_4::{RewardAccountQueryDataV2, RewardAccountV2},
 };
 use hotshot_types::{
     data::{BlockNumber, VidCommitment},
     simple_certificate::{Certificate2, LightClientStateUpdateCertificateV2},
     utils::root_block_in_epoch,
 };
-use jf_merkle_tree_compat::MerkleTreeScheme;
+use jf_merkle_tree_compat::{MerkleCommitment, MerkleTreeScheme, prelude::Sha3Node};
 use store_api::{Lookup, RANGE_LIMIT, RewardBalances, StateRow, Store};
 use tonic::{Request, Response, Status};
 
@@ -217,6 +221,22 @@ impl Catchup {
         Ok(item.proposal)
     }
 
+    /// The v1 reward tree after `height`, if it is empty, as it is from V0.4 on, where headers name
+    /// the v2 tree.
+    ///
+    /// Main's nodes keep no nodes of a V0.3 tree that is not empty any more, and nor does the
+    /// store, so that is not found.
+    async fn v1_reward_tree(&self, height: u64) -> anyhow::Result<RewardMerkleTreeV1> {
+        self.row(height).await?;
+        if let Either::Left(root) = self.header(height).await?.reward_merkle_tree_root()
+            && root.digest() != Sha3Node::default()
+        {
+            let message = format!("no nodes kept of the v1 reward tree after height {height}");
+            return Err(not_found(message));
+        }
+        Ok(RewardMerkleTreeV1::new(REWARD_MERKLE_TREE_V1_HEIGHT))
+    }
+
     async fn row(&self, height: u64) -> anyhow::Result<StateRow> {
         self.store
             .state_row(BlockNumber::new(height))
@@ -367,22 +387,33 @@ impl v1::CatchupApi for Catchup {
         self.cert2(height).await
     }
 
+    /// A zero balance and the proof that the v1 tree lacks `address`, if the tree is empty; see
+    /// [`Catchup::v1_reward_tree`].
     async fn get_reward_account_v1(
         &self,
-        _height: u64,
+        height: u64,
         _view: u64,
-        _address: String,
+        address: String,
     ) -> anyhow::Result<RewardAccountQueryDataV1> {
-        Err(not_found("this API service keeps no v1 reward state"))
+        let account: RewardAccountV2 = address
+            .parse()
+            .map_err(|err| bad_request(format!("malformed reward account {address}: {err}")))?;
+        let tree = self.v1_reward_tree(height).await?;
+        let (proof, balance) =
+            RewardAccountProofV1::prove(&tree, account.0).with_context(|| {
+                format!("reward account {account} not available for height {height}")
+            })?;
+        Ok(RewardAccountQueryDataV1 { balance, proof })
     }
 
+    /// The v1 tree, if it is empty; see [`Catchup::v1_reward_tree`].
     async fn get_reward_accounts_v1(
         &self,
-        _height: u64,
+        height: u64,
         _view: u64,
         _accounts: Vec<RewardAccountV1>,
     ) -> anyhow::Result<RewardMerkleTreeV1> {
-        Err(not_found("this API service keeps no v1 reward state"))
+        self.v1_reward_tree(height).await
     }
 
     async fn get_reward_account_v2(

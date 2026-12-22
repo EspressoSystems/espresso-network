@@ -70,7 +70,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tonic::{Code, Request};
-use versions::{NEW_PROTOCOL_VERSION, Upgrade};
+use versions::{NEW_PROTOCOL_VERSION, Upgrade, Version};
 
 use crate::{ApiService, reader::Wait, request::TransactionKey};
 
@@ -990,12 +990,19 @@ pub(crate) async fn item_at(height: u64) -> Item {
 
 /// The genesis item of `instance` at `height`, its certificate certifying it.
 pub(crate) async fn item_on(instance: NodeState, height: u64) -> Item {
-    let instance = instance.with_current_version(NEW_PROTOCOL_VERSION);
+    item_of_version(instance, height, NEW_PROTOCOL_VERSION).await
+}
+
+/// The genesis item of `instance` at `height` with a header of `version`, its certificate
+/// certifying it.
+pub(crate) async fn item_of_version(instance: NodeState, height: u64, version: Version) -> Item {
+    let mut instance = instance.with_current_version(version);
+    instance.genesis_version = version;
     let state = ValidatedState {
         chain_config: instance.chain_config.into(),
         ..Default::default()
     };
-    let mut proposal = Leaf2::genesis(&state, &instance, NEW_PROTOCOL_VERSION).await;
+    let mut proposal = Leaf2::genesis(&state, &instance, version).await;
     *proposal.block_header_mut().height_mut() = height;
     certified(proposal, &state, &instance).await
 }

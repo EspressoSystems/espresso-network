@@ -63,6 +63,7 @@ mod block_state;
 mod database;
 mod fee_state;
 mod light_client;
+mod reward_state;
 mod token;
 
 const EPOCH_HEIGHT: u64 = 10;
@@ -1153,6 +1154,44 @@ async fn serve_with(store: &LocalStore, consensus: &Url, config: NetworkConfig<S
     let url = format!("http://{}/", listener.local_addr().unwrap());
     tokio::spawn(service.serve(listener));
     url.parse().unwrap()
+}
+
+/// Sets every field `name` in `value` to `to`.
+fn set_field(value: &mut Value, name: &str, to: Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                match key == name {
+                    true => *field = to.clone(),
+                    false => set_field(field, name, to.clone()),
+                }
+            }
+        },
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| set_field(item, name, to.clone())),
+        _ => {},
+    }
+}
+
+/// Serves the v1 API over `store`, reading L1 through `l1`, if given.
+async fn serve_with_l1(store: &LocalStore, l1: Option<Url>) -> Url {
+    let store: Arc<dyn Store> = Arc::new(store.clone());
+    let consensus = "http://127.0.0.1:1".parse().unwrap();
+    let mut service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
+        .unwrap()
+        .with_compat(Compat::new(store.clone(), network_config()))
+        .with_main_nodes()
+        .with_v1();
+    if let Some(l1) = l1 {
+        service = service.with_l1_provider(l1);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base: Url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    tokio::spawn(service.serve(listener));
+    base
 }
 
 /// The network config of the tests: [`committee`] is the genesis stake table and DA committee.

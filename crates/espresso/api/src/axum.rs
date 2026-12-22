@@ -2675,6 +2675,15 @@ pub fn router_database_v1(state: Arc<dyn v1::DatabaseApi + Send + Sync>) -> Rout
     with_legacy_paths(router_database(state), "database")
 }
 
+/// The v1 reward-state and reward-state-v2 routes, with the formats and errors this crate's
+/// servers give them.
+///
+/// The paths are as for [`with_legacy_paths`], for each of the two modules.
+pub fn router_reward_v1(state: Arc<dyn v1::RewardApi + Send + Sync>) -> Router {
+    let router = with_legacy_paths(router_reward(state), "reward-state");
+    with_legacy_paths_of(router, "reward-state-v2")
+}
+
 /// The v1 light-client routes, with the formats and errors this crate's servers give them.
 ///
 /// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the payload ranges POST
@@ -2689,7 +2698,12 @@ pub fn router_light_client_v1(state: Arc<dyn v1::LightClientApi + Send + Sync>) 
 /// These are the unversioned and `/v0` forms that clients address, which this crate's servers
 /// reach through `rewrite_legacy_uri`. No OpenAPI document is attached.
 fn with_legacy_paths(router: ApiRouter, module: &'static str) -> Router {
-    let router = Router::from(router);
+    with_legacy_paths_of(Router::from(router), module)
+}
+
+/// `router`, whose routes are those of `module` and others under `/v1`, also with the routes of
+/// `module` under `/{module}` and `/v0/{module}`; see [`with_legacy_paths`].
+fn with_legacy_paths_of(router: Router, module: &'static str) -> Router {
     let healthcheck = format!("/v1/{module}/healthcheck");
     let legacy = tower::service_fn({
         let router = router.clone().route(&healthcheck, get(module_healthcheck));

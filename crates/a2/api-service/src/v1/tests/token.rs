@@ -21,11 +21,8 @@ use store_service::LocalStore;
 use tokio::net::TcpListener;
 use url::Url;
 
-use super::{EPOCH_HEIGHT, PREFIXES, V1Client, caught_up, client_of, get, network_config, status};
-use crate::{
-    ApiService, Compat,
-    tests::{item_on, memory_store},
-};
+use super::{PREFIXES, V1Client, caught_up, client_of, get, serve_with_l1, set_field, status};
+use crate::tests::{item_on, memory_store};
 
 /// The stake table contract main's nodes know the token's initial supply on mainnet for.
 const MAINNET_STAKE_TABLE: Address = address!("0xcef474d372b5b09defe2af187bf17338dc704451");
@@ -57,7 +54,7 @@ async fn serves_the_token_supply() {
         let on_l1 = initial + U256::from(5_000_000_000_000_000_000u128);
         let l1 = FakeL1::serve(on_l1).await;
         let store = chain_store(chain_id, Some(contract), reward).await;
-        let base = serve(&store, Some(l1.url.clone())).await;
+        let base = serve_with_l1(&store, Some(l1.url.clone())).await;
         caught_up(&base, 1).await;
         let locked = match chain_id == MAINNET_CHAIN_ID {
             true => initial - unlocked_amount_at(NOW),
@@ -94,7 +91,7 @@ async fn serves_the_token_supply() {
 async fn answers_what_it_cannot_know() {
     let reward = U256::from(1);
     let store = chain_store(MAINNET_CHAIN_ID, Some(MAINNET_STAKE_TABLE), reward).await;
-    let base = serve(&store, None).await;
+    let base = serve_with_l1(&store, None).await;
     caught_up(&base, 1).await;
     for (route, code) in [
         ("total-minted-supply", 501),
@@ -112,7 +109,7 @@ async fn answers_what_it_cannot_know() {
 
     let l1 = FakeL1::serve(U256::from(10)).await;
     let store = chain_store(ChainId::from(35353u64), Some(OTHER_STAKE_TABLE), reward).await;
-    let base = serve(&store, Some(l1.url)).await;
+    let base = serve_with_l1(&store, Some(l1.url)).await;
     caught_up(&base, 1).await;
     for (route, code) in [
         ("total-minted-supply", 200),
@@ -129,11 +126,11 @@ async fn answers_what_it_cannot_know() {
     }
 
     let store = chain_store(MAINNET_CHAIN_ID, None, reward).await;
-    let base = serve(&store, None).await;
+    let base = serve_with_l1(&store, None).await;
     caught_up(&base, 1).await;
     assert_eq!(status(&base, "v1/token/total-issued-supply").await, 500);
 
-    let base = serve(&memory_store(), None).await;
+    let base = serve_with_l1(&memory_store(), None).await;
     assert_eq!(status(&base, "v1/token/total-issued-supply").await, 404);
 }
 
@@ -145,7 +142,7 @@ async fn reads_l1_again_after_a_failure() {
     let initial = known_initial_supply(MAINNET_CHAIN_ID, MAINNET_STAKE_TABLE).unwrap();
     let l1 = FakeL1::failing(initial, &[0, 2]).await;
     let store = chain_store(MAINNET_CHAIN_ID, Some(MAINNET_STAKE_TABLE), U256::ZERO).await;
-    let base = serve(&store, Some(l1.url.clone())).await;
+    let base = serve_with_l1(&store, Some(l1.url.clone())).await;
     caught_up(&base, 1).await;
     for _ in 0..2 {
         assert_eq!(status(&base, "v1/token/total-minted-supply").await, 500);
@@ -179,43 +176,6 @@ async fn chain_store(chain_id: ChainId, contract: Option<Address>, reward: U256)
     let store = memory_store();
     store.save_block(&item, &Parts::default()).await.unwrap();
     store
-}
-
-/// Sets every field `name` in `value` to `to`.
-fn set_field(value: &mut Value, name: &str, to: Value) {
-    match value {
-        Value::Object(fields) => {
-            for (key, field) in fields.iter_mut() {
-                match key == name {
-                    true => *field = to.clone(),
-                    false => set_field(field, name, to.clone()),
-                }
-            }
-        },
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| set_field(item, name, to.clone())),
-        _ => {},
-    }
-}
-
-/// Serves the v1 API over `store`, reading L1 through `l1`.
-async fn serve(store: &LocalStore, l1: Option<Url>) -> Url {
-    let store: Arc<dyn Store> = Arc::new(store.clone());
-    let consensus = "http://127.0.0.1:1".parse().unwrap();
-    let mut service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
-        .unwrap()
-        .with_compat(Compat::new(store.clone(), network_config()))
-        .with_v1();
-    if let Some(l1) = l1 {
-        service = service.with_l1_provider(l1);
-    }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base: Url = format!("http://{}/", listener.local_addr().unwrap())
-        .parse()
-        .unwrap();
-    tokio::spawn(service.serve(listener));
-    base
 }
 
 /// An L1 provider that answers the two calls the token routes make: the stake table contract's

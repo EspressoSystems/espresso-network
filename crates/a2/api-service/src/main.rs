@@ -69,8 +69,8 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_COMPAT")]
     compat: bool,
 
-    /// The L1 provider the v1 token routes read the token's supply from. Without it, the routes
-    /// that need that supply answer 501.
+    /// The L1 provider the v1 routes read the token's supply and the height the light client
+    /// contract has finalized from. Without it, the routes that need them answer 501.
     #[cfg(feature = "compat")]
     #[arg(long, env = "ESPRESSO_API_SERVICE_L1_PROVIDER")]
     l1_provider: Option<Url>,

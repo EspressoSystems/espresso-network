@@ -20,13 +20,16 @@ mod availability;
 mod block_state;
 mod database;
 mod fee_state;
+mod l1;
 mod light_client;
 mod node;
+mod reward_state;
 mod status;
 mod submit;
 mod token;
 
-pub(crate) use token::L1Supply;
+pub(crate) use l1::L1;
+pub(crate) use reward_state::RewardTrees;
 
 /// The v1 routes, over `service`.
 pub(crate) fn router(service: Arc<ApiService>) -> Router {
@@ -38,6 +41,7 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
         .merge(espresso_api::router_fee_state_v1(v1.clone()))
         .merge(espresso_api::router_light_client_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))
+        .merge(espresso_api::router_reward_v1(v1.clone()))
         .merge(espresso_api::router_status_v1(v1.clone()))
         .merge(espresso_api::router_submit_v1(v1.clone()))
         .merge(espresso_api::router_token_v1(v1))
