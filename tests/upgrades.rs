@@ -53,7 +53,8 @@ async fn assert_upgrade_happens(genesis: &Genesis, upgrade: Upgrade) -> Result<(
 
         // TODO is it possible to discover the view at which upgrade should be finished?
         // First few views should be `Base` version.
-        if header.height() <= 20 {
+        // The genesis header has the genesis version, which can be older than the base version.
+        if (1..=20).contains(&header.height()) {
             assert_eq!(header.version(), upgrade.base);
         }
 
@@ -93,7 +94,8 @@ async fn assert_upgrade_happens(genesis: &Genesis, upgrade: Upgrade) -> Result<(
     Ok(())
 }
 
-async fn run_upgrade_test(genesis_path: &str, upgrade: Upgrade) -> Result<()> {
+/// Returns the running demo, so that a test can check more after the upgrade.
+async fn run_upgrade_test(genesis_path: &str, upgrade: Upgrade) -> Result<NativeDemo> {
     let genesis = load_genesis_file(genesis_path)?;
     // The only transactions that land come from the load generators, one per
     // ESPRESSO_SUBMIT_TRANSACTIONS_DELAY each. At the default 2s the txn requirement
@@ -108,7 +110,7 @@ async fn run_upgrade_test(genesis_path: &str, upgrade: Upgrade) -> Result<()> {
             "200ms".to_string(),
         ),
     ];
-    let _demo = NativeDemo::run(None, Some(env_overrides))?;
+    let demo = NativeDemo::run(None, Some(env_overrides))?;
 
     assert_native_demo_works(Default::default()).await?;
     assert_upgrade_happens(&genesis, upgrade).await?;
@@ -157,7 +159,7 @@ async fn run_upgrade_test(genesis_path: &str, upgrade: Upgrade) -> Result<()> {
 
     assert_native_demo_works(progress_requirements).await?;
 
-    Ok(())
+    Ok(demo)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -166,5 +168,6 @@ async fn test_native_demo_large_block_upgrade() -> Result<()> {
         "data/genesis/demo-large-block-upgrade.toml",
         Upgrade::new(NEW_PROTOCOL_VERSION, LARGE_BLOCK_VERSION),
     )
-    .await
+    .await?;
+    Ok(())
 }
