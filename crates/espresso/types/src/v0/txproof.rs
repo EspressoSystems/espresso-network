@@ -40,7 +40,11 @@ impl VerifiableInclusion<SeqTypes> for TxProof {
         tx: &Transaction,
         commit: &VidCommitment,
         common: &VidCommon,
+        vid_total_weight: usize,
     ) -> bool {
+        if !common.matches_total_weight(vid_total_weight) {
+            return false;
+        }
         match self {
             TxProof::V0(tx_proof) => tx_proof.verify(ns_table, tx, commit, common),
             TxProof::V1(tx_proof) => tx_proof.verify(ns_table, tx, commit, common),

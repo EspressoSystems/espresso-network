@@ -76,10 +76,22 @@ fuzz_target!(init: { LazyLock::force(&BLOCK); }, |input: Input| {
             let Some(proof) = mutate(proof, &input.format, &input.edits) else {
                 return;
             };
-            proof.verify(&block.ns_table, tx, &vid.commit, &vid.common);
+            proof.verify(
+                &block.ns_table,
+                tx,
+                &vid.commit,
+                &vid.common,
+                NUM_STORAGE_NODES,
+            );
             for forged in block.forgeries_of(tx) {
                 assert!(
-                    !proof.verify(&block.ns_table, &forged, &vid.commit, &vid.common),
+                    !proof.verify(
+                        &block.ns_table,
+                        &forged,
+                        &vid.commit,
+                        &vid.common,
+                        NUM_STORAGE_NODES,
+                    ),
                     "proved {forged:?}, which is not in the block"
                 );
             }
@@ -89,7 +101,9 @@ fuzz_target!(init: { LazyLock::force(&BLOCK); }, |input: Input| {
             let Some(proof) = mutate(proof, &input.format, &input.edits) else {
                 return;
             };
-            if let Some((txs, ns_id)) = proof.verify(&block.ns_table, &vid.commit, &vid.common) {
+            if let Some((txs, ns_id)) =
+                proof.verify(&block.ns_table, &vid.commit, &vid.common, NUM_STORAGE_NODES)
+            {
                 assert_eq!(
                     txs,
                     block.namespace_txs(ns_id),
@@ -178,11 +192,17 @@ impl Block {
     fn assert_honest_proofs_verify(&self) {
         for vid in &self.vids {
             for (tx, proof) in &vid.tx_proofs {
-                assert!(proof.verify(&self.ns_table, tx, &vid.commit, &vid.common));
+                assert!(proof.verify(
+                    &self.ns_table,
+                    tx,
+                    &vid.commit,
+                    &vid.common,
+                    NUM_STORAGE_NODES
+                ));
             }
             for proof in &vid.ns_proofs {
                 let (txs, ns_id) = proof
-                    .verify(&self.ns_table, &vid.commit, &vid.common)
+                    .verify(&self.ns_table, &vid.commit, &vid.common, NUM_STORAGE_NODES)
                     .expect("honest namespace proof verifies");
                 assert_eq!(txs, self.namespace_txs(ns_id));
             }
