@@ -187,18 +187,8 @@ impl NodeApi for V1 {
     /// before they know the reward, and so does this.
     async fn get_block_reward(&self, epoch: Option<u64>) -> anyhow::Result<Option<RewardAmount>> {
         let Some(epoch) = epoch else {
-            let Some(newest) = self.0.reader.newest().await.map_err(error)? else {
+            let Some((_, chain_config)) = self.newest_header().await? else {
                 return Ok(None);
-            };
-            let item = self.0.reader.item(newest, Wait::Briefly).await;
-            let resolvable = item.map_err(error)?.proposal.block_header().chain_config();
-            let chain_config = match resolvable.resolve() {
-                Some(chain_config) => chain_config,
-                None => {
-                    let commitment = resolvable.commit();
-                    let stored = self.0.reader.store().chain_config(commitment).await?;
-                    stored.ok_or_else(|| anyhow::anyhow!("no chain config {commitment}"))?
-                },
             };
             // Main's nodes cannot compute it without the contract either.
             let Some(contract) = chain_config.stake_table_contract else {

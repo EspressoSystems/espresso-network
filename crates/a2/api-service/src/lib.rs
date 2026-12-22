@@ -78,6 +78,10 @@ pub struct ApiService {
     #[cfg(feature = "compat")]
     v1: bool,
 
+    /// The token's supply on L1, for the v1 token routes, if an L1 provider is configured.
+    #[cfg(feature = "compat")]
+    l1_supply: Option<v1::L1Supply>,
+
     /// The certificates the store lacks, from peers, if the API asks them.
     certs: Option<Arc<Certs>>,
 
@@ -103,6 +107,8 @@ impl ApiService {
             main_nodes: false,
             #[cfg(feature = "compat")]
             v1: false,
+            #[cfg(feature = "compat")]
+            l1_supply: None,
             certs: None,
             bootstrap: Vec::new(),
             metrics: None,
@@ -151,6 +157,13 @@ impl ApiService {
     #[cfg(feature = "compat")]
     pub fn with_v1(mut self) -> Self {
         self.v1 = true;
+        self
+    }
+
+    /// Reads the token's supply for the v1 token routes from the L1 provider at `l1`.
+    #[cfg(feature = "compat")]
+    pub fn with_l1_provider(mut self, l1: Url) -> Self {
+        self.l1_supply = Some(v1::L1Supply::new(l1));
         self
     }
 

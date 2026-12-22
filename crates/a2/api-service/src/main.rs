@@ -69,6 +69,12 @@ struct Options {
     #[arg(long, env = "ESPRESSO_API_SERVICE_COMPAT")]
     compat: bool,
 
+    /// The L1 provider the v1 token routes read the token's supply from. Without it, the routes
+    /// that need that supply answer 501.
+    #[cfg(feature = "compat")]
+    #[arg(long, env = "ESPRESSO_API_SERVICE_L1_PROVIDER")]
+    l1_provider: Option<Url>,
+
     /// Where to serve the service's metrics, in the Prometheus text format at `/metrics`. None
     /// are kept if unset.
     #[arg(long, env = "ESPRESSO_API_SERVICE_METRICS_ADDRESS")]
@@ -117,6 +123,14 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "compat")]
     if options.compat {
         api = api.with_main_nodes().with_v1();
+    }
+    #[cfg(feature = "compat")]
+    if let Some(l1) = options.l1_provider {
+        anyhow::ensure!(
+            options.compat,
+            "--l1-provider is for the v1 API, which needs --compat"
+        );
+        api = api.with_l1_provider(l1);
     }
     let registry = options
         .metrics_address

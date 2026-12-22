@@ -10,10 +10,11 @@ use std::{ops::Range, sync::Arc};
 
 use axum::Router;
 use espresso_api::error::AvailabilityError;
+use espresso_types::{ChainConfig, Header};
 use futures::stream::{BoxStream, StreamExt};
 use tonic::{Code, Status};
 
-use crate::ApiService;
+use crate::{ApiService, reader::Wait};
 
 mod availability;
 mod block_state;
@@ -22,6 +23,9 @@ mod light_client;
 mod node;
 mod status;
 mod submit;
+mod token;
+
+pub(crate) use token::L1Supply;
 
 /// The v1 routes, over `service`.
 pub(crate) fn router(service: Arc<ApiService>) -> Router {
@@ -33,11 +37,34 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
         .merge(espresso_api::router_light_client_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))
         .merge(espresso_api::router_status_v1(v1.clone()))
-        .merge(espresso_api::router_submit_v1(v1))
+        .merge(espresso_api::router_submit_v1(v1.clone()))
+        .merge(espresso_api::router_token_v1(v1))
 }
 
 /// The v1 API over the API service.
 struct V1(Arc<ApiService>);
+
+impl V1 {
+    /// The header of the newest stored block and the chain config it names, if a block is
+    /// stored.
+    async fn newest_header(&self) -> anyhow::Result<Option<(Header, ChainConfig)>> {
+        let Some(newest) = self.0.reader.newest().await.map_err(error)? else {
+            return Ok(None);
+        };
+        let item = self.0.reader.item(newest, Wait::Briefly).await;
+        let header = item.map_err(error)?.proposal.block_header().clone();
+        let resolvable = header.chain_config();
+        let config = match resolvable.resolve() {
+            Some(config) => config,
+            None => {
+                let commitment = resolvable.commit();
+                let stored = self.0.reader.store().chain_config(commitment).await?;
+                stored.ok_or_else(|| anyhow::anyhow!("no chain config {commitment}"))?
+            },
+        };
+        Ok(Some((header, config)))
+    }
+}
 
 /// The v1 error of a failed read, whose kind `espresso-api` turns into the status main's API
 /// answers.
