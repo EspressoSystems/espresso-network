@@ -18,6 +18,7 @@ use crate::ApiService;
 mod availability;
 mod node;
 mod status;
+mod submit;
 
 /// The v1 routes, over `service`.
 pub(crate) fn router(service: Arc<ApiService>) -> Router {
@@ -25,7 +26,8 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
     Router::new()
         .merge(espresso_api::router_availability_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))
-        .merge(espresso_api::router_status_v1(v1))
+        .merge(espresso_api::router_status_v1(v1.clone()))
+        .merge(espresso_api::router_submit_v1(v1))
 }
 
 /// The v1 API over the API service.

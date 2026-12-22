@@ -1,7 +1,14 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use alloy::primitives::U256;
-use committable::Committable;
+use committable::{Commitment, Committable};
+use consensus_api::{
+    TransactionsServer,
+    proto::{
+        SubmitTransactionRequest, SubmitTransactionResponse,
+        submit_transaction_request::Transaction as Sent, transactions_server::Transactions,
+    },
+};
 use espresso_contract_deployer::network_config::{
     fetch_epoch_config_from_sequencer, fetch_stake_table_from_sequencer,
 };
@@ -16,7 +23,7 @@ use hotshot_query_service_types::{
     availability::{
         BlockQueryData, BlockSummaryQueryData, LeafQueryData, Limits, VidCommonQueryData,
     },
-    node::{self, TimeWindowQueryData},
+    node::{self, SyncStatusQueryData, TimeWindowQueryData},
 };
 use hotshot_types::{
     PeerConfig,
@@ -39,6 +46,7 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
+use tonic::transport::{Server, server::TcpIncoming};
 use url::Url;
 use vbs::version::StaticVersion;
 
@@ -204,14 +212,10 @@ async fn answers_what_it_does_not_serve_with_501() {
         "availability/transaction/0/0",
         "availability/block/0/namespace/1",
         "availability/incorrect-encoding-proof/0/1",
-        "node/transactions/count",
-        "node/payloads/size",
-        "node/sync-status",
         "node/vid/share/0",
         "node/da-stake-table/1",
         "node/participation/vote/current",
         "node/block-reward",
-        "node/oldest-leaf",
         "status/metrics",
         "status/keys",
     ];
@@ -323,6 +327,163 @@ async fn serves_the_node_and_status_routes() {
     let since: u64 = get(&client, "status/time-since-last-decide").await;
     assert!(since > 1_000_000, "{since}");
     assert_eq!(status(&base, "v1/status/success-rate").await, 200);
+}
+
+/// Counts and sizes cover the stored heights asked for. As in main's API, a height past the newest
+/// is not found, and a namespace that cannot be in a namespace table has nothing.
+#[tokio::test]
+async fn counts_transactions_and_payload_bytes() {
+    let store = memory_store();
+    save_blocks(&store, 3).await;
+    let base = serve(&store).await;
+    caught_up(&base, 3).await;
+    let client = V1Client::new(base.join("v1/").unwrap());
+    let counts = [
+        ("", 3),
+        ("/1", 2),
+        ("/1/2", 2),
+        ("/namespace/1", 3),
+        ("/namespace/1/0", 1),
+        ("/namespace/1/1/2", 2),
+        ("/namespace/2", 0),
+        ("/namespace/4294967296", 0),
+    ];
+    for (path, count) in counts {
+        let read: u64 = get(&client, &format!("node/transactions/count{path}")).await;
+        assert_eq!(read, count, "{path}");
+    }
+    let one: u64 = get(&client, "node/payloads/size/1/1").await;
+    assert!(one > 0);
+    for path in ["", "/2", "/0/2", "/namespace/1", "/namespace/1/0/2"] {
+        let read: u64 = get(&client, &format!("node/payloads/size{path}")).await;
+        assert_eq!(read, 3 * one, "{path}");
+    }
+    assert_eq!(
+        get::<u64>(&client, "node/payloads/total-size").await,
+        3 * one
+    );
+    assert_eq!(
+        get::<u64>(&client, "node/payloads/size/namespace/2").await,
+        0
+    );
+    assert_eq!(get::<u64>(&client, "node/transactions/count/2/1").await, 0);
+    let past = [
+        "transactions/count/3",
+        "transactions/count/namespace/1/3",
+        "transactions/count/5/2",
+        "payloads/size/0/3",
+    ];
+    for path in past {
+        let url = format!("v1/node/{path}");
+        assert_eq!(status(&base, &url).await, 404, "{path}");
+    }
+
+    // A height whose payload is not indexed yet is not counted, as main's API does not count a
+    // height before it aggregates it.
+    let item = item_at(3).await;
+    store.save_block(&item, &Parts::default()).await.unwrap();
+    caught_up(&base, 4).await;
+    assert_eq!(status(&base, "v1/node/transactions/count/3").await, 404);
+    assert_eq!(get::<u64>(&client, "node/transactions/count").await, 3);
+}
+
+/// The sync status describes the store, and the oldest block and leaf are at its first height.
+#[tokio::test]
+async fn serves_the_sync_status_and_the_oldest_block_and_leaf() {
+    let store = memory_store();
+    let base = serve(&store).await;
+    let client = V1Client::new(base.join("v1/").unwrap());
+    let none: Option<LeafQueryData<SeqTypes>> = get(&client, "node/oldest-leaf").await;
+    assert!(none.is_none());
+    let none: Option<BlockQueryData<SeqTypes>> = get(&client, "node/oldest-block").await;
+    assert!(none.is_none());
+
+    let blocks = save_blocks(&store, 2).await;
+    caught_up(&base, 2).await;
+    let status: SyncStatusQueryData = get(&client, "node/sync-status").await;
+    let missing = [&status.blocks, &status.leaves, &status.vid_common].map(|s| s.missing);
+    assert_eq!(missing, [0; 3], "{status:?}");
+    assert_eq!(status.pruned_height, None);
+    let leaf: Option<LeafQueryData<SeqTypes>> = get(&client, "node/oldest-leaf").await;
+    assert_eq!(leaf.unwrap().height(), 0);
+    let block: Option<BlockQueryData<SeqTypes>> = get(&client, "node/oldest-block").await;
+    let block = block.unwrap();
+    assert_eq!(block.header(), blocks[0].item.proposal.block_header());
+    assert_eq!(block.payload(), &blocks[0].payload);
+}
+
+/// A submission is handed to consensus and answered with the transaction's hash. One consensus
+/// refuses is a 400, one it has no room for a 503, and one it cannot be reached for a 500, as in
+/// main's API.
+#[tokio::test]
+async fn submits_to_consensus() {
+    let store = memory_store();
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let consensus = format!("http://{}", incoming.local_addr().unwrap());
+    tokio::spawn(
+        Server::builder()
+            .add_service(TransactionsServer::new(Consensus))
+            .serve_with_incoming(incoming),
+    );
+    let base = serve_with(&store, &consensus.parse().unwrap()).await;
+    for prefix in PREFIXES {
+        let client = V1Client::new(base.join(prefix).unwrap());
+        let transaction = Transaction::new(NamespaceId::from(1u32), vec![1, 2, 3]);
+        let hash: Commitment<Transaction> = client
+            .post("submit/submit")
+            .body_json(&transaction)
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hash, transaction.commit(), "{prefix}");
+    }
+    let client = V1Client::new(base.join("v1/").unwrap());
+    for (namespace, expected) in [(2u32, 400), (3, 503)] {
+        let transaction = Transaction::new(NamespaceId::from(namespace), vec![1]);
+        let refused = client
+            .post::<Commitment<Transaction>>("submit/submit")
+            .body_json(&transaction)
+            .unwrap()
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), expected, "{refused}");
+    }
+
+    let unreachable = serve(&store).await;
+    let client = V1Client::new(unreachable.join("v1/").unwrap());
+    let transaction = Transaction::new(NamespaceId::from(1u32), vec![1]);
+    let refused = client
+        .post::<Commitment<Transaction>>("submit/submit")
+        .body_json(&transaction)
+        .unwrap()
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), 500, "{refused}");
+}
+
+/// A consensus node that takes transactions of namespace 1, refuses those of namespace 2 and has
+/// no room for any other.
+struct Consensus;
+
+#[tonic::async_trait]
+impl Transactions for Consensus {
+    async fn submit_transaction(
+        &self,
+        request: tonic::Request<SubmitTransactionRequest>,
+    ) -> Result<tonic::Response<SubmitTransactionResponse>, tonic::Status> {
+        let Some(Sent::EspressoTransaction(bytes)) = request.into_inner().transaction else {
+            return Err(tonic::Status::invalid_argument("not a transaction"));
+        };
+        let transaction: Transaction = bincode::deserialize(&bytes).unwrap();
+        match u32::from(transaction.namespace()) {
+            1 => Ok(tonic::Response::new(SubmitTransactionResponse {})),
+            2 => Err(tonic::Status::invalid_argument("refused")),
+            _ => Err(tonic::Status::resource_exhausted("full")),
+        }
+    }
 }
 
 /// The streams send each height from the one asked for, and wait for the next.
@@ -502,16 +663,22 @@ fn committee() -> Vec<PeerConfig<SeqTypes>> {
         .collect()
 }
 
-/// Serves the API over `store` as `--compat` does, with the v1 API, returning its base URL.
+/// Serves the API over `store` as `--compat` does, with the v1 API, returning its base URL. Its
+/// consensus node cannot be reached: nothing listens on port 1.
 async fn serve(store: &LocalStore) -> Url {
+    serve_with(store, &"http://127.0.0.1:1".parse().unwrap()).await
+}
+
+/// Serves the API over `store` as `--compat` does, with the v1 API and the consensus node at
+/// `consensus`, returning its base URL.
+async fn serve_with(store: &LocalStore, consensus: &Url) -> Url {
     let mut config = NetworkConfig::<SeqTypes>::default();
     config.config.known_nodes_with_stake = committee();
     config.config.known_da_nodes = committee();
     config.config.epoch_height = EPOCH_HEIGHT;
     config.config.epoch_start_block = 1;
     let store: Arc<dyn Store> = Arc::new(store.clone());
-    let consensus = "http://127.0.0.1:1".parse().unwrap();
-    let service = ApiService::new(store.clone(), &consensus, EPOCH_HEIGHT)
+    let service = ApiService::new(store.clone(), consensus, EPOCH_HEIGHT)
         .unwrap()
         .with_compat(Compat::new(store, config))
         .with_main_nodes()

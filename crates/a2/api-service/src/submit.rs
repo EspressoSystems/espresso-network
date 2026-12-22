@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use committable::Committable;
+use committable::{Commitment, Committable};
 use consensus_api::{
     TransactionsClient,
     proto::{
@@ -55,9 +55,24 @@ impl SubmitService for ApiService {
             namespace(r.namespace)?,
             required(r.payload, "payload")?.into(),
         );
-        let hash = transaction.commit();
+        let hash = self.submit(&transaction).await?;
+        Ok(Response::new(proto::SubmitTransactionResponse {
+            hash: hash.to_string(),
+        }))
+    }
+}
+
+impl ApiService {
+    /// Hands `transaction` to the consensus node, returning its hash.
+    ///
+    /// Fails with `InvalidArgument` if consensus refused it, `ResourceExhausted` if consensus has
+    /// no room for it, and `Unavailable` if consensus could not be asked.
+    pub(crate) async fn submit(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Commitment<Transaction>, Status> {
         let mut client = self.consensus.clone();
-        let encoded = bincode::serialize(&transaction)
+        let encoded = bincode::serialize(transaction)
             .map_err(|err| Status::internal(format!("encoding the transaction: {err}")))?;
         client
             .submit_transaction(ConsensusRequest {
@@ -69,8 +84,6 @@ impl SubmitService for ApiService {
                 Code::InvalidArgument | Code::ResourceExhausted => status,
                 _ => Status::unavailable(format!("submitting to consensus: {status}")),
             })?;
-        Ok(Response::new(proto::SubmitTransactionResponse {
-            hash: hash.to_string(),
-        }))
+        Ok(transaction.commit())
     }
 }

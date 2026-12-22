@@ -76,27 +76,12 @@ impl NodeService for ApiService {
         }))
     }
 
-    /// Which heights the store has blocks, leaves and VID common data for, which it lacks, and
-    /// which it pruned.
+    /// See [`ApiService::sync_status`].
     async fn get_sync_status(
         &self,
         _: Request<proto::GetSyncStatusRequest>,
     ) -> Result<Response<proto::SyncStatusResponse>, Status> {
-        let bounds = self.reader.bounds().await?;
-        let floor = bounds.floor.u64();
-        let height = bounds.newest.map_or(0, |h| h.u64() + 1);
-        let gaps = self.gaps(Missing::Item, floor..height).await?;
-        let without_payload = self.gaps(Missing::Part(Part::PayloadStored), floor..height);
-        let without_common = self.gaps(Missing::Part(Part::VidCommon), floor..height);
-        let without_payload = [gaps.clone(), without_payload.await?].concat();
-        let without_common = [gaps.clone(), without_common.await?].concat();
-        let status = SyncStatusQueryData {
-            blocks: sync_status(floor, height, without_payload),
-            leaves: sync_status(floor, height, gaps),
-            vid_common: sync_status(floor, height, without_common),
-            pruned_height: floor.checked_sub(1).map(|h| h as usize),
-        };
-        Ok(Response::new(status.into()))
+        Ok(Response::new(self.sync_status().await?.into()))
     }
 
     /// The block reward of an epoch the store keeps the validators of. The reward used before
@@ -317,9 +302,28 @@ impl ApiService {
         Ok(Some(page))
     }
 
+    /// Which heights the store has blocks, leaves and VID common data for, which it lacks, and
+    /// which it pruned.
+    pub(crate) async fn sync_status(&self) -> Result<SyncStatusQueryData, Status> {
+        let bounds = self.reader.bounds().await?;
+        let floor = bounds.floor.u64();
+        let height = bounds.newest.map_or(0, |h| h.u64() + 1);
+        let gaps = self.gaps(Missing::Item, floor..height).await?;
+        let without_payload = self.gaps(Missing::Part(Part::PayloadStored), floor..height);
+        let without_common = self.gaps(Missing::Part(Part::VidCommon), floor..height);
+        let without_payload = [gaps.clone(), without_payload.await?].concat();
+        let without_common = [gaps.clone(), without_common.await?].concat();
+        Ok(SyncStatusQueryData {
+            blocks: sync_status(floor, height, without_payload),
+            leaves: sync_status(floor, height, gaps),
+            vid_common: sync_status(floor, height, without_common),
+            pruned_height: floor.checked_sub(1).map(|h| h as usize),
+        })
+    }
+
     /// The transactions and payload bytes of the stored heights from `from` to `to`, inclusive, of
     /// `namespace` only if given: from genesis and to the newest height when absent.
-    async fn totals(
+    pub(crate) async fn totals(
         &self,
         from: Option<u64>,
         to: Option<u64>,

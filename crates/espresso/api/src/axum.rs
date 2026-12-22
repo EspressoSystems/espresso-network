@@ -2639,6 +2639,14 @@ pub fn router_status_v1(state: Arc<dyn v1::StatusApi + Send + Sync>) -> Router {
     with_legacy_paths(router_status(state), "status")
 }
 
+/// The v1 submit route, with the formats and errors this crate's servers give it.
+///
+/// The paths are as for [`with_legacy_paths`]. It attaches no body limit: transactions can be
+/// over axum's default limit, so the caller applies `http_wire::body_limit_layer`.
+pub fn router_submit_v1(state: Arc<dyn v1::SubmitApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_submit(state), "submit")
+}
+
 /// `router`, the routes of `module` under `/v1`, also under `/{module}` and `/v0/{module}`, where
 /// it answers the module's healthcheck too.
 ///
