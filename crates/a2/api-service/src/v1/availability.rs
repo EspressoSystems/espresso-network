@@ -1,34 +1,40 @@
 //! The v1 availability routes.
 //!
-//! Leaves, headers, VID common data, blocks, payloads, block summaries and certificates are served.
-//! Transactions and namespace proofs are not yet. Blocks and payloads carry their bytes inline, as
-//! v1 has no other form, so they pass through the API service.
+//! All but incorrect-encoding proofs are served. Blocks, payloads, transactions and namespace
+//! proofs carry their bytes inline, as v1 has no other form, so they pass through the API service.
+//! A transaction or namespace proof is cut from its whole block, as main's API does.
 
 use std::ops::Range;
 
+use anyhow::anyhow;
 use espresso_api::{
     error::AvailabilityError,
     v1::{AvailabilityApi, BlockId, HotShotAvailabilityApi, LeafId, PayloadId},
 };
 use espresso_types::{
-    NamespaceProofQueryData, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2,
-    v0_3::AvidMIncorrectEncodingNsProof,
+    NamespaceId, NamespaceProofQueryData, NsProof, SeqTypes, StateCertQueryDataV1,
+    StateCertQueryDataV2, v0_3::AvidMIncorrectEncodingNsProof,
 };
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream, StreamExt};
 use hotshot_query_service_types::{
-    Header,
+    Header, HeightIndexed,
     availability::{
-        BlockQueryData, BlockSummaryQueryData, LeafQueryData, Limits, PayloadQueryData,
-        TransactionQueryData, TransactionWithProofQueryData, VidCommonQueryData,
+        BlockQueryData, BlockSummaryQueryData, BlockWithTransaction, LeafQueryData, Limits,
+        PayloadQueryData, QueryablePayload, TransactionQueryData, TransactionWithProofQueryData,
+        VidCommonQueryData,
     },
 };
 use hotshot_types::simple_certificate::Certificate2;
+use tonic::Status;
 
 use super::{V1, enforce_range, error, not_served, until_error};
 use crate::{
-    availability::{LARGE_RANGE_LIMIT, SMALL_RANGE_LIMIT, block_summary},
-    reader::Wait,
-    request::{BlockKey, parse},
+    availability::{
+        LARGE_RANGE_LIMIT, NAMESPACE_PROOF_RANGE_LIMIT, SMALL_RANGE_LIMIT, block_summary,
+        transactions,
+    },
+    reader::{Reader, Wait},
+    request::{BlockKey, TransactionKey, parse},
 };
 
 #[tonic::async_trait]
@@ -192,32 +198,36 @@ impl HotShotAvailabilityApi for V1 {
 
     async fn get_transaction_by_position(
         &self,
-        _: u64,
-        _: u64,
+        height: u64,
+        index: u64,
     ) -> anyhow::Result<TransactionQueryData<SeqTypes>> {
-        Err(not_served("transactions in v1 yet"))
+        let key = TransactionKey::Position(height, index);
+        Ok(self.transaction(key).await?.transaction)
     }
 
     async fn get_transaction_by_hash(
         &self,
-        _: String,
+        hash: String,
     ) -> anyhow::Result<TransactionQueryData<SeqTypes>> {
-        Err(not_served("transactions in v1 yet"))
+        let key = TransactionKey::Hash(parse(&hash, "hash").map_err(error)?);
+        Ok(self.transaction(key).await?.transaction)
     }
 
     async fn get_transaction_proof_by_position(
         &self,
-        _: u64,
-        _: u64,
+        height: u64,
+        index: u64,
     ) -> anyhow::Result<TransactionWithProofQueryData<SeqTypes>> {
-        Err(not_served("transaction proofs in v1 yet"))
+        let key = TransactionKey::Position(height, index);
+        self.transaction_proof(key).await
     }
 
     async fn get_transaction_proof_by_hash(
         &self,
-        _: String,
+        hash: String,
     ) -> anyhow::Result<TransactionWithProofQueryData<SeqTypes>> {
-        Err(not_served("transaction proofs in v1 yet"))
+        let key = TransactionKey::Hash(parse(&hash, "hash").map_err(error)?);
+        self.transaction_proof(key).await
     }
 
     async fn get_block_summary(
@@ -320,10 +330,19 @@ impl HotShotAvailabilityApi for V1 {
 
     async fn stream_transactions(
         &self,
-        _: usize,
-        _: Option<u32>,
+        from: usize,
+        namespace: Option<u32>,
     ) -> anyhow::Result<BoxStream<'static, TransactionQueryData<SeqTypes>>> {
-        Err(not_served("transactions in v1 yet"))
+        let namespace = namespace.map(NamespaceId::from);
+        let blocks = self
+            .0
+            .reader
+            .stream(from as u64, |reader, height| async move {
+                reader.block(height, Wait::Forever).await
+            });
+        let transactions = until_error(blocks)
+            .flat_map(move |block| stream::iter(transactions(&block, namespace)));
+        Ok(transactions.boxed())
     }
 }
 
@@ -331,27 +350,55 @@ impl HotShotAvailabilityApi for V1 {
 impl AvailabilityApi for V1 {
     async fn get_namespace_proof(
         &self,
-        _: BlockId,
-        _: u32,
+        id: BlockId,
+        namespace: u32,
     ) -> anyhow::Result<NamespaceProofQueryData> {
-        Err(not_served("namespace proofs in v1 yet"))
+        let reader = &self.0.reader;
+        let height = reader.height(&block_key(id)?).await.map_err(error)?;
+        let namespace = NamespaceId::from(namespace);
+        namespace_proof(reader, height, namespace, Wait::Briefly)
+            .await
+            .map_err(error)
     }
 
+    /// Refuses an empty or inverted range, where other v1 ranges answer `[]`, as main's API does.
     async fn get_namespace_proof_range(
         &self,
-        _: u64,
-        _: u64,
-        _: u32,
+        from: u64,
+        until: u64,
+        namespace: u32,
     ) -> anyhow::Result<Vec<NamespaceProofQueryData>> {
-        Err(not_served("namespace proofs in v1 yet"))
+        if until <= from {
+            let message = format!("range {from}..{until} is empty");
+            return Err(AvailabilityError::BadRequest(message).into());
+        }
+        let range = enforce_range(from as usize, until as usize, NAMESPACE_PROOF_RANGE_LIMIT)?;
+        let namespace = NamespaceId::from(namespace);
+        self.0
+            .read_ranges(
+                [range],
+                NAMESPACE_PROOF_RANGE_LIMIT,
+                |reader, height| async move {
+                    namespace_proof(&reader, height, namespace, Wait::Briefly).await
+                },
+            )
+            .await
+            .map_err(error)
     }
 
     async fn stream_namespace_proofs(
         &self,
-        _: usize,
-        _: u32,
+        from: usize,
+        namespace: u32,
     ) -> anyhow::Result<BoxStream<'static, NamespaceProofQueryData>> {
-        Err(not_served("namespace proofs in v1 yet"))
+        let namespace = NamespaceId::from(namespace);
+        let proofs = self
+            .0
+            .reader
+            .stream(from as u64, move |reader, height| async move {
+                namespace_proof(&reader, height, namespace, Wait::Forever).await
+            });
+        Ok(until_error(proofs))
     }
 
     async fn get_incorrect_encoding_proof(
@@ -373,6 +420,85 @@ impl AvailabilityApi for V1 {
     ) -> anyhow::Result<StateCertQueryDataV2<SeqTypes>> {
         self.0.state_cert(epoch).await.map_err(error)
     }
+}
+
+impl V1 {
+    /// The transaction `key` names, in its whole block.
+    ///
+    /// By hash, it is the one in the earliest stored block that holds it.
+    async fn transaction(
+        &self,
+        key: TransactionKey,
+    ) -> anyhow::Result<BlockWithTransaction<SeqTypes>> {
+        let reader = &self.0.reader;
+        let (height, position) = match key {
+            TransactionKey::Position(height, position) => (height, position),
+            TransactionKey::Hash(_) => {
+                let place = reader.place(&key, Wait::Briefly).await.map_err(error)?;
+                (place.height.u64(), place.position)
+            },
+        };
+        let block = reader.block(height, Wait::Briefly).await.map_err(error)?;
+        let missing = || {
+            let message = format!("block {height} has no transaction {position}");
+            anyhow::Error::from(AvailabilityError::NotFound(message))
+        };
+        let index = usize::try_from(position).map_err(|_| missing())?;
+        let index = block.payload().nth(block.metadata(), index);
+        let index = index.ok_or_else(missing)?;
+        let transaction = block.transaction(&index).ok_or_else(missing)?;
+        let transaction = TransactionQueryData::new(transaction, &block, &index, position)
+            .ok_or_else(|| anyhow!("transaction {position} of {height} has no namespace"))?;
+        Ok(BlockWithTransaction {
+            block,
+            transaction,
+            index,
+        })
+    }
+
+    /// The transaction `key` names, with its proof from its whole block.
+    async fn transaction_proof(
+        &self,
+        key: TransactionKey,
+    ) -> anyhow::Result<TransactionWithProofQueryData<SeqTypes>> {
+        let found = self.transaction(key).await?;
+        let height = found.block.height();
+        let common = self.0.reader.vid_common(height, Wait::Briefly);
+        let common = common.await.map_err(error)?;
+        let proof = found
+            .block
+            .transaction_proof(&common, &found.index)
+            .ok_or_else(|| anyhow!("no proof of transaction {:?} of {height}", found.index))?;
+        Ok(TransactionWithProofQueryData::new(found.transaction, proof))
+    }
+}
+
+/// The proof of `namespace` in the block at `height`, from the whole block, as main's API builds it.
+///
+/// Empty if the block has no such namespace or the proof cannot be built.
+async fn namespace_proof(
+    reader: &Reader,
+    height: u64,
+    namespace: NamespaceId,
+    wait: Wait,
+) -> Result<NamespaceProofQueryData, Status> {
+    let (block, common) =
+        futures::try_join!(reader.block(height, wait), reader.vid_common(height, wait))?;
+    let empty = NamespaceProofQueryData {
+        proof: None,
+        transactions: vec![],
+    };
+    let payload = block.payload();
+    let Some(index) = payload.ns_table().find_ns_id(&namespace) else {
+        return Ok(empty);
+    };
+    let Some(proof) = NsProof::new(payload, &index, common.common()) else {
+        return Ok(empty);
+    };
+    Ok(NamespaceProofQueryData {
+        transactions: proof.export_all_txs(&namespace),
+        proof: Some(proof),
+    })
 }
 
 /// The block `id` names.

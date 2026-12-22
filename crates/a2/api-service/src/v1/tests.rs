@@ -15,7 +15,8 @@ use espresso_contract_deployer::network_config::{
 };
 use espresso_types::{
     AuthenticatedValidatorMap, ChainConfig, ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID, NamespaceId,
-    NodeState, PubKey, SeqTypes, StateCertQueryDataV1, StateCertQueryDataV2, Transaction,
+    NamespaceProofQueryData, NodeState, PubKey, SeqTypes, StateCertQueryDataV1,
+    StateCertQueryDataV2, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, RewardAmount},
 };
 use futures::{StreamExt, TryStreamExt};
@@ -23,7 +24,7 @@ use hotshot_query_service_types::{
     Header, HeightIndexed,
     availability::{
         BlockQueryData, BlockSummaryQueryData, LeafQueryData, Limits, PayloadQueryData,
-        VidCommonQueryData,
+        TransactionQueryData, TransactionWithProofQueryData, VidCommonQueryData,
     },
     node::{self, SyncStatusQueryData, TimeWindowQueryData},
 };
@@ -219,8 +220,6 @@ async fn answers_what_it_does_not_serve_with_501() {
     let base = serve(&store).await;
     caught_up(&base, 1).await;
     let paths = [
-        "availability/transaction/0/0",
-        "availability/block/0/namespace/1",
         "availability/incorrect-encoding-proof/0/1",
         "node/vid/share/0",
         "node/participation/vote/current",
@@ -242,20 +241,6 @@ async fn answers_what_it_does_not_serve_with_501() {
             message.contains("does not serve"),
             "{prefix}{path}: {message}"
         );
-    }
-    let streams = [
-        "transactions/0",
-        "transactions/0/namespace/1",
-        "blocks/0/namespace/1",
-    ];
-    let client = V1Client::new(base.join("v1/").unwrap());
-    for stream in streams {
-        let refused = client
-            .socket(&format!("availability/stream/{stream}"))
-            .subscribe::<Value>()
-            .await
-            .unwrap_err();
-        assert_eq!(refused.status(), 501, "{stream}: {refused}");
     }
 }
 
@@ -359,6 +344,241 @@ async fn serves_blocks_and_payloads() {
     let next = timeout(Duration::from_secs(10), payloads.next()).await;
     let expected = PayloadQueryData::from(whole(&later));
     assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+}
+
+/// Transactions, cut from whole blocks, read back as main's API builds them: by position and by
+/// hash, with and without proofs, under each prefix, and in streams.
+#[tokio::test]
+async fn serves_transactions() {
+    let store = memory_store();
+    let blocks = save_mixed(&store, 3).await;
+    let base = serve(&store).await;
+    caught_up(&base, 3).await;
+    for prefix in PREFIXES {
+        let client = V1Client::new(base.join(prefix).unwrap());
+        for block in &blocks {
+            let whole = whole_block(block);
+            let header = whole.header().clone();
+            let common = VidCommonQueryData::<SeqTypes>::new(header, block.common.clone());
+            let height = whole.height();
+            let expected = transactions_of(block, None);
+            for ((index, transaction), expected) in whole.enumerate().zip(expected) {
+                let proof = whole.transaction_proof(&common, &index).unwrap();
+                let with_proof = TransactionWithProofQueryData::new(expected.clone(), proof);
+                let names = [
+                    format!("{height}/{}", expected.index()),
+                    format!("hash/{}", transaction.commit()),
+                ];
+                for name in names {
+                    for suffix in ["", "/noproof"] {
+                        let path = format!("availability/transaction/{name}{suffix}");
+                        let read: TransactionQueryData<SeqTypes> = get(&client, &path).await;
+                        assert_eq!(read, expected, "{prefix}{path}");
+                    }
+                    let path = format!("availability/transaction/{name}/proof");
+                    let read: TransactionWithProofQueryData<SeqTypes> = get(&client, &path).await;
+                    assert_eq!(read, with_proof, "{prefix}{path}");
+                }
+            }
+        }
+    }
+    let unknown = Transaction::new(NamespaceId::from(9u32), vec![9; 3]).commit();
+    let refusals = [
+        ("transaction/0/3".to_string(), 404),
+        ("transaction/0/3/proof".to_string(), 404),
+        ("transaction/3/0".to_string(), 404),
+        ("transaction/3/0/proof".to_string(), 404),
+        (format!("transaction/hash/{unknown}"), 404),
+        (format!("transaction/hash/{unknown}/proof"), 404),
+        ("transaction/hash/nonsense".to_string(), 400),
+    ];
+    for (path, code) in refusals {
+        let url = format!("v1/availability/{path}");
+        assert_eq!(status(&base, &url).await, code, "{path}");
+    }
+
+    let client = client_of(&base);
+    let mut all = client
+        .socket("availability/stream/transactions/1")
+        .subscribe::<TransactionQueryData<SeqTypes>>()
+        .await
+        .unwrap();
+    let mut second = client
+        .socket("availability/stream/transactions/0/namespace/2")
+        .subscribe::<TransactionQueryData<SeqTypes>>()
+        .await
+        .unwrap();
+    for expected in blocks[1..]
+        .iter()
+        .flat_map(|block| transactions_of(block, None))
+    {
+        let next = timeout(Duration::from_secs(10), all.next()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+    }
+    for expected in blocks
+        .iter()
+        .flat_map(|block| transactions_of(block, Some(2)))
+    {
+        let next = timeout(Duration::from_secs(10), second.next()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+    }
+    // Block 3 repeats a transaction of block 0 and has no namespace 2.
+    let repeated = mixed(0).remove(0);
+    let later = [
+        Block::new(3, 130, std::slice::from_ref(&repeated)).await,
+        Block::new(4, 140, &mixed(4)).await,
+    ];
+    for block in &later {
+        block.save(&store).await;
+    }
+    for expected in later.iter().flat_map(|block| transactions_of(block, None)) {
+        let next = timeout(Duration::from_secs(10), all.next()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+    }
+    for expected in transactions_of(&later[1], Some(2)) {
+        let next = timeout(Duration::from_secs(10), second.next()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap(), expected);
+    }
+    let path = format!("availability/transaction/hash/{}", repeated.commit());
+    let read: TransactionQueryData<SeqTypes> = get(&client, &path).await;
+    assert_eq!(read.block_height(), 0, "the earliest block holding it");
+}
+
+/// Namespace proofs, cut from whole blocks, verify to their namespace's transactions: by each
+/// block name, for a namespace a block lacks, in ranges, under each prefix, and in a stream.
+#[tokio::test]
+async fn serves_namespace_proofs() {
+    let store = memory_store();
+    let blocks = save_mixed(&store, 3).await;
+    let base = serve(&store).await;
+    caught_up(&base, 3).await;
+    for prefix in PREFIXES {
+        let client = V1Client::new(base.join(prefix).unwrap());
+        let mut singles = Vec::new();
+        for block in &blocks {
+            let header = block.item.proposal.block_header();
+            let height = header.height();
+            for namespace in [1u32, 2] {
+                let names = [
+                    height.to_string(),
+                    format!("hash/{}", header.commit()),
+                    format!("payload-hash/{}", header.payload_commitment()),
+                ];
+                for name in names {
+                    let path = format!("availability/block/{name}/namespace/{namespace}");
+                    let read: NamespaceProofQueryData = get(&client, &path).await;
+                    assert_verifies(block, &read, namespace);
+                    if namespace == 1 && name == height.to_string() {
+                        singles.push(read);
+                    }
+                }
+            }
+            let path = format!("availability/block/{height}/namespace/3");
+            let read: NamespaceProofQueryData = get(&client, &path).await;
+            assert_eq!(read.proof, None, "{prefix}{path}");
+            assert!(read.transactions.is_empty(), "{prefix}{path}");
+        }
+        let range: Vec<NamespaceProofQueryData> =
+            get(&client, "availability/block/0/3/namespace/1").await;
+        assert_eq!(range, singles, "{prefix}");
+    }
+    let unknown = Block::new(9, 190, &mixed(9)).await;
+    let unknown = unknown.item.proposal.block_header();
+    let refusals = [
+        ("block/3/namespace/1".to_string(), 404),
+        (format!("block/hash/{}/namespace/1", unknown.commit()), 404),
+        (
+            format!(
+                "block/payload-hash/{}/namespace/1",
+                unknown.payload_commitment()
+            ),
+            404,
+        ),
+        ("block/hash/nonsense/namespace/1".to_string(), 400),
+        ("block/0/0/namespace/1".to_string(), 400),
+        ("block/2/1/namespace/1".to_string(), 400),
+        ("block/0/101/namespace/1".to_string(), 400),
+    ];
+    for (path, code) in refusals {
+        let url = format!("v1/availability/{path}");
+        assert_eq!(status(&base, &url).await, code, "{path}");
+    }
+
+    let mut proofs = client_of(&base)
+        .socket("availability/stream/blocks/1/namespace/1")
+        .subscribe::<NamespaceProofQueryData>()
+        .await
+        .unwrap();
+    for block in &blocks[1..] {
+        let next = timeout(Duration::from_secs(10), proofs.next()).await;
+        assert_verifies(block, &next.unwrap().unwrap().unwrap(), 1);
+    }
+    let later = Block::new(3, 130, &mixed(3)).await;
+    later.save(&store).await;
+    let next = timeout(Duration::from_secs(10), proofs.next()).await;
+    assert_verifies(&later, &next.unwrap().unwrap().unwrap(), 1);
+}
+
+/// Saves `count` blocks of [`mixed`] transactions from height 0.
+async fn save_mixed(store: &LocalStore, count: u64) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for height in 0..count {
+        let block = Block::new(height, 100 + 10 * height, &mixed(height)).await;
+        block.save(store).await;
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Checks that `read` proves `namespace` of `block` and carries its transactions.
+fn assert_verifies(block: &Block, read: &NamespaceProofQueryData, namespace: u32) {
+    let header = block.item.proposal.block_header();
+    let proof = read.proof.as_ref().expect("a proof");
+    let commitment = header.payload_commitment();
+    let verified = proof.verify(header.ns_table(), &commitment, &block.common);
+    let (transactions, id) = verified.expect("the proof verifies");
+    assert_eq!(id, NamespaceId::from(namespace));
+    assert_eq!(transactions, namespace_transactions(block, namespace));
+    assert_eq!(read.transactions, transactions);
+}
+
+/// The transactions of `block`, those of `namespace` only if given, as main's API builds them.
+fn transactions_of(block: &Block, namespace: Option<u32>) -> Vec<TransactionQueryData<SeqTypes>> {
+    let whole = whole_block(block);
+    let mut transactions = Vec::new();
+    for (position, (index, transaction)) in whole.enumerate().enumerate() {
+        if namespace.is_some_and(|ns| transaction.namespace() != NamespaceId::from(ns)) {
+            continue;
+        }
+        let read = TransactionQueryData::new(transaction, &whole, &index, position as u64);
+        transactions.push(read.unwrap());
+    }
+    transactions
+}
+
+/// The transactions of `namespace` that [`mixed`] put in `block`, in order.
+fn namespace_transactions(block: &Block, namespace: u32) -> Vec<Transaction> {
+    let height = block.item.proposal.block_header().height();
+    let namespace = NamespaceId::from(namespace);
+    let sent = mixed(height).into_iter();
+    sent.filter(|transaction| transaction.namespace() == namespace)
+        .collect()
+}
+
+/// Three transactions at `height`, in namespaces 1, 2 and 1.
+fn mixed(height: u64) -> Vec<Transaction> {
+    let byte = height as u8;
+    vec![
+        Transaction::new(NamespaceId::from(1u32), vec![byte; 10]),
+        Transaction::new(NamespaceId::from(2u32), vec![byte + 10; 20]),
+        Transaction::new(NamespaceId::from(1u32), vec![byte + 20; 5]),
+    ]
+}
+
+/// `block` with its payload, as v1 serves it.
+fn whole_block(block: &Block) -> BlockQueryData<SeqTypes> {
+    let header = block.item.proposal.block_header().clone();
+    BlockQueryData::new(header, block.payload.clone())
 }
 
 /// The node and status routes answer from the store: heights, header windows, stake tables,

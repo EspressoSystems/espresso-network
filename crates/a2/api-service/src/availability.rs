@@ -33,7 +33,7 @@ pub(crate) const SMALL_RANGE_LIMIT: u64 = 500;
 pub(crate) const LARGE_RANGE_LIMIT: u64 = 100;
 
 /// The most namespace proofs a range request returns.
-const NAMESPACE_PROOF_RANGE_LIMIT: u64 = 100;
+pub(crate) const NAMESPACE_PROOF_RANGE_LIMIT: u64 = 100;
 
 type Stream<T> = BoxStream<'static, Result<T, Status>>;
 
@@ -138,7 +138,7 @@ pub(crate) async fn block_summary(
 }
 
 /// The transactions of `block`, those of `namespace` only if given.
-fn transactions(
+pub(crate) fn transactions(
     block: &BlockQueryData<SeqTypes>,
     namespace: Option<NamespaceId>,
 ) -> Vec<TransactionQueryData<SeqTypes>> {
