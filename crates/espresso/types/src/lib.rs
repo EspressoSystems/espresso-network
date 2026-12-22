@@ -5,6 +5,7 @@ pub use v0::*;
 
 pub mod eth_signature_key;
 mod reference_tests;
+pub mod unlock_schedule;
 
 /// Panics when compiled without the `node` feature. Node binaries call this at
 /// startup so a build without consensus support fails immediately instead of

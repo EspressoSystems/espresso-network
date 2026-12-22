@@ -62,6 +62,9 @@ bigdecimal = { workspace = true }
 bincode = { workspace = true }
 blake3 = { workspace = true }
 bytesize = { workspace = true }
+# Direct declaration (not workspace) to leave out the clock feature, which constrained targets
+# lack; the unlock schedule only does calendar arithmetic.
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 clap = { workspace = true }
 cld = { workspace = true }
 committable = { workspace = true }
@@ -99,6 +102,7 @@ tagged-base64 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["formatting", "macros", "parsing"] }
 tokio = { workspace = true }
+toml = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
@@ -134,7 +138,6 @@ test-log = { workspace = true }
 test-server = { workspace = true }
 test-utils = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-toml = { workspace = true }
 tracing-subscriber = { workspace = true }
 warp = { workspace = true }
 

@@ -3805,7 +3805,7 @@ where
 
 async fn fetch_supply_inputs<S>(
     ds: &S,
-) -> anyhow::Result<crate::api::unlock_schedule::SupplyCalculator>
+) -> anyhow::Result<espresso_types::unlock_schedule::SupplyCalculator>
 where
     S: TokenDataSource<SeqTypes> + NodeStateDataSource + Sync + ?Sized,
 {
@@ -3826,7 +3826,7 @@ where
         .await
         .map_err(|err| anyhow::anyhow!("failed to get total supply: {err:#}"))?;
 
-    Ok(crate::api::unlock_schedule::SupplyCalculator::new(
+    Ok(espresso_types::unlock_schedule::SupplyCalculator::new(
         chain_id,
         now_secs,
         initial_supply,

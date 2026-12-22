@@ -107,7 +107,6 @@ pub mod sql {
     pub mod sqlite;
 }
 pub mod state;
-pub mod unlock_schedule;
 mod update;
 
 pub use espresso_catchup::{BlocksFrontier, RewardMerkleTreeV2Data};

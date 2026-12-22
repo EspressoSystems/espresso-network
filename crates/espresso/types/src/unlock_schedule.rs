@@ -2,12 +2,11 @@ use std::sync::LazyLock;
 
 use alloy::primitives::{U256, utils::parse_ether};
 use chrono::{Months, NaiveDate, NaiveDateTime, NaiveTime};
-use espresso_types::{v0_1::ChainId, v0_3::RewardAmount};
 use serde::Deserialize;
 
-use crate::MAINNET_CHAIN_ID;
+use crate::{MAINNET_CHAIN_ID, v0_1::ChainId, v0_3::RewardAmount};
 
-const SCHEDULE_TOML: &str = include_str!("../../../../../data/token-unlock-schedule.toml");
+const SCHEDULE_TOML: &str = include_str!("../../../../data/token-unlock-schedule.toml");
 
 #[derive(Deserialize)]
 struct UnlockEntry {
