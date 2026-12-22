@@ -740,6 +740,22 @@ impl proto::store_server::Store for Service {
             .map_err(internal)?;
         Ok(Response::new(proto::LeaseResponse { held }))
     }
+
+    async fn get_table_sizes(
+        &self,
+        _: Request<proto::GetTableSizesRequest>,
+    ) -> Answer<proto::GetTableSizesResponse> {
+        let tables = self.store.table_sizes().await.map_err(internal)?;
+        let tables = tables
+            .into_iter()
+            .map(|table| proto::TableSize {
+                name: table.name,
+                rows: table.rows,
+                bytes: table.bytes,
+            })
+            .collect();
+        Ok(Response::new(proto::GetTableSizesResponse { tables }))
+    }
 }
 
 fn not_served(rpc: &str) -> Status {

@@ -20,8 +20,8 @@ use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{QueryBuilder, Row as _, Sqlite as Lite, SqlitePool, Transaction};
 use store_api::{
-    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals,
-    TransactionPlace,
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TableSize,
+    Totals, TransactionPlace,
 };
 use tokio::sync::watch;
 
@@ -271,6 +271,29 @@ impl Backend for Sqlite {
         .await?;
         tx.commit().await?;
         Ok(held.is_some())
+    }
+
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        let mut tx = self.pool.begin().await?;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+              ORDER BY name",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut tables = Vec::with_capacity(names.len());
+        for name in names {
+            let quoted = name.replace('"', "\"\"");
+            let count = format!("SELECT count(*) FROM \"{quoted}\"");
+            let rows: i64 = sqlx::query_scalar(&count).fetch_one(&mut *tx).await?;
+            tables.push(TableSize {
+                name,
+                rows: u64::try_from(rows)?,
+                bytes: None,
+            });
+        }
+        Ok(tables)
     }
 
     async fn read_range(
@@ -632,6 +655,28 @@ mod tests {
             async move { Sqlite::new(tmp_pool(&path).await).await.unwrap() }
         })
         .await;
+    }
+
+    /// The tables are listed by name with their counted rows, and with no size, which SQLite does
+    /// not tell.
+    #[tokio::test]
+    async fn lists_the_tables_with_their_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Sqlite::new(tmp_pool(&dir.path().join("chain.db")).await)
+            .await
+            .unwrap();
+        for height in 0..2 {
+            backend
+                .put(h(height), Some(row(height, height)), Vec::new())
+                .await
+                .unwrap();
+        }
+        let tables = backend.table_sizes().await.unwrap();
+        let names: Vec<_> = tables.iter().map(|table| table.name.as_str()).collect();
+        assert!(names.is_sorted(), "{names:?}");
+        let items = tables.iter().find(|table| table.name == "chain_items");
+        let items = items.expect("the items are listed");
+        assert_eq!((items.rows, items.bytes), (2, None));
     }
 
     /// Rows before the floor that a prune has not deleted yet are not read.

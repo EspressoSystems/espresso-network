@@ -165,6 +165,9 @@ service Store {
   // Takes or renews a lease, and says whether the holder holds it now. Leases tell the processes
   // sharing the store which of them does a piece of work.
   rpc Lease(LeaseRequest) returns (LeaseResponse);
+
+  // The tables of the store's database, with how much each holds. For diagnosis.
+  rpc GetTableSizes(GetTableSizesRequest) returns (GetTableSizesResponse);
 }
 
 // A part of a height that the store keeps apart from its item.
@@ -674,6 +677,20 @@ message LeaseRequest {
 
 message LeaseResponse {
   bool held = 1;
+}
+
+message GetTableSizesRequest {}
+
+message GetTableSizesResponse {
+  repeated TableSize tables = 1;
+}
+
+message TableSize {
+  string name = 1;
+  uint64 rows = 2;
+
+  // Unset if the database does not tell it.
+  optional uint64 bytes = 3;
 }
 
 message GetStateRowRequest {

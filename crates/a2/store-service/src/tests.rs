@@ -537,7 +537,8 @@ async fn a_payload_reads_back_as_saved() {
 }
 
 /// The stores share one SQLite database, and a block, its payload and what consensus sent about
-/// epochs read back through the client as saved, also after the database is opened again.
+/// epochs read back through the client as saved, also after the database is opened again. The
+/// tables of every store are listed with their rows.
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn a_store_in_one_sqlite_database_reads_back_as_saved() {
@@ -587,6 +588,15 @@ async fn a_store_in_one_sqlite_database_reads_back_as_saved() {
     assert_eq!(missing.await.unwrap(), vec![]);
     let latest = Some((epoch, records));
     assert_eq!(remote.service_records(None).await.unwrap(), latest);
+    let tables = remote.table_sizes().await.unwrap();
+    let items = tables.iter().find(|table| table.name == "chain_items");
+    let items = items.expect("the chain's items are listed");
+    assert_eq!((items.rows, items.bytes), (1, None));
+    let names: Vec<_> = tables.iter().map(|table| table.name.as_str()).collect();
+    assert!(
+        names.iter().any(|name| name.starts_with("state_")),
+        "{names:?}"
+    );
 }
 
 /// A read of more than a chunk gets the payload's URL if readers can reach the object store; a

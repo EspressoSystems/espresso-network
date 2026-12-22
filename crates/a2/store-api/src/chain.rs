@@ -266,6 +266,19 @@ pub struct HeightTotals {
     pub refused: bool,
 }
 
+/// A table of the store's database, with how much it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSize {
+    /// The table's name, in Postgres with its schema.
+    pub name: String,
+
+    /// How many rows it has. Postgres estimates it from its statistics; SQLite counts them.
+    pub rows: u64,
+
+    /// Its size on disk with its indexes, if the database tells it. SQLite does not.
+    pub bytes: Option<u64>,
+}
+
 /// Where a stored transaction is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionPlace {

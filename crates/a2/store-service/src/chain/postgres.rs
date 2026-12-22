@@ -25,8 +25,8 @@ use espresso_types::{NamespaceId, Transaction as EspressoTransaction};
 use hotshot_types::data::BlockNumber;
 use sqlx::{PgPool, Postgres as Pg, Row as _, Transaction, postgres::PgListener};
 use store_api::{
-    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, Totals,
-    TransactionPlace,
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TableSize,
+    Totals, TransactionPlace,
 };
 use tokio::{
     sync::{Notify, watch},
@@ -370,6 +370,27 @@ impl Backend for Postgres {
         .await?;
         tx.commit().await?;
         Ok(held.is_some())
+    }
+
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        // A table dropped while it is read has no size. It is listed without one, as
+        // `espresso-node` lists it, rather than failing the read.
+        let rows: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT schemaname || '.' || relname, n_live_tup, pg_total_relation_size(relid)
+               FROM pg_stat_user_tables
+              ORDER BY 3 DESC NULLS LAST, 1",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(name, rows, bytes)| {
+                Ok(TableSize {
+                    name,
+                    rows: u64::try_from(rows)?,
+                    bytes: bytes.map(u64::try_from).transpose()?,
+                })
+            })
+            .collect()
     }
 
     async fn read_range(
@@ -837,6 +858,26 @@ mod tests {
         writer.prune_below(h(0)).await.unwrap();
         sleep(Duration::from_millis(500)).await;
         assert!(!changes.has_changed().unwrap(), "nothing changed");
+    }
+
+    /// The tables are listed with their schema and their size, largest first. The row counts are
+    /// Postgres's estimates, which lag behind the writes, so they are not checked.
+    #[tokio::test]
+    async fn lists_the_tables_with_their_sizes() {
+        let db = TmpPostgres::init().await;
+        let backend = backend(&db).await;
+        backend
+            .put(h(0), Some(row(0, 0)), Vec::new())
+            .await
+            .unwrap();
+        let tables = backend.table_sizes().await.unwrap();
+        let items = tables
+            .iter()
+            .find(|table| table.name == "public.chain_items");
+        let bytes = items.expect("the items are listed").bytes;
+        assert!(bytes.is_some_and(|bytes| bytes > 0), "{bytes:?}");
+        let sizes: Vec<_> = tables.iter().map(|table| table.bytes.unwrap()).collect();
+        assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
     }
 
     /// Rows before the floor that a prune has not deleted yet are not read.

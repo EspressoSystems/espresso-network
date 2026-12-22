@@ -46,7 +46,7 @@ pub use crate::{
     chain::{
         BlockState, BlocksFrontier, Bounds, HeightTotals, IndexRefusal, Item, Lookup, Missing,
         Order, Part, Parts, PayloadIndex, PayloadInfo, PayloadSource, PayloadStatus, RangeTotals,
-        Record, Totals, TransactionLocation, TransactionPlace,
+        Record, TableSize, Totals, TransactionLocation, TransactionPlace,
     },
     remote::{DEFAULT_RETRIES, RemoteStore},
     state::{FeeBalances, RewardBalances, RewardWrite, StateRow, StoredRewards},
@@ -377,4 +377,10 @@ pub trait Store: fmt::Debug + Send + Sync + 'static {
     /// holds the lease unless another holder holds it and its time has not run out; the store
     /// measures the time by its own clock. Taking a lease changes nothing readers see.
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
+
+    /// The tables of the store's database, largest first in Postgres and by name in SQLite.
+    ///
+    /// These are all the tables of the database, also those of other users of it. A store that
+    /// keeps nothing in a database has none.
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>>;
 }

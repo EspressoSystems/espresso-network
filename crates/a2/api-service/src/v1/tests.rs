@@ -60,6 +60,7 @@ use crate::{
 };
 
 mod block_state;
+mod database;
 mod fee_state;
 mod light_client;
 mod token;

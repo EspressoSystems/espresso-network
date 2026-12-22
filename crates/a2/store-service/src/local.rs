@@ -28,7 +28,7 @@ use membership::{Checkpoint, EpochMembership, MembershipStore, StakeEvents};
 use store_api::{
     BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
     PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
-    TransactionPlace,
+    TableSize, TransactionPlace,
 };
 
 use crate::{
@@ -401,5 +401,9 @@ impl Store for LocalStore {
 
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
         self.chain.lease(name, holder, ttl).await
+    }
+
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        self.chain.table_sizes().await
     }
 }

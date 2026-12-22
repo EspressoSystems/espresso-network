@@ -41,7 +41,7 @@ use url::Url;
 use crate::{
     BlockState, Bounds, FeeBalances, HeightTotals, Item, Lookup, Missing, Order, Parts,
     PayloadSource, PayloadStatus, RangeTotals, Record, RewardWrite, StateRow, Store, StoredRewards,
-    Totals, TransactionPlace, encoding,
+    TableSize, Totals, TransactionPlace, encoding,
     proto::{self, get_payload_response::Data, store_client::StoreClient},
     wire::{
         MAX_MESSAGE_SIZE, chunks, decode_json, encode, encode_json, limit_to, part_from, part_to,
@@ -785,6 +785,19 @@ impl Store for RemoteStore {
             .await?
             .into_inner()
             .held)
+    }
+
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        let request = proto::GetTableSizesRequest {};
+        let response = call!(self, Repeat::Safe, get_table_sizes(request)).await?;
+        let tables = response.into_inner().tables.into_iter();
+        Ok(tables
+            .map(|table| TableSize {
+                name: table.name,
+                rows: table.rows,
+                bytes: table.bytes,
+            })
+            .collect())
     }
 }
 

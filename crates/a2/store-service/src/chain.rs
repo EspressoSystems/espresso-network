@@ -35,7 +35,7 @@ use hotshot_types::{
 use store_api::{
     BlockState, Bounds, HeightTotals, Item, Lookup, Missing, Order, Part, Parts, PayloadIndex,
     PayloadInfo, RANGE_BYTES, RANGE_LIMIT, RangeTotals, Record, TRANSACTION_PLACES_LIMIT,
-    TransactionPlace,
+    TableSize, TransactionPlace,
     encoding::{Stored, decode, encode},
 };
 use tokio::sync::watch;
@@ -362,6 +362,12 @@ impl ChainStore {
     /// it now; see [`Store::lease`](store_api::Store::lease).
     pub async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool> {
         self.backend.lease(name, holder, ttl).await
+    }
+
+    /// The tables of the chain's database, with those of the stores sharing it; see
+    /// [`Store::table_sizes`](store_api::Store::table_sizes).
+    pub async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        self.backend.table_sizes().await
     }
 
     async fn decoded_part<T: Stored>(

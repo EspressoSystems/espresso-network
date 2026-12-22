@@ -13,7 +13,7 @@ use committable::Commitment;
 use espresso_types::{Header, Leaf2, NamespaceId, Transaction};
 use hotshot_types::data::{BlockNumber, VidCommitment};
 use store_api::{
-    Bounds, HeightTotals, Lookup, Missing, Order, Part, RangeTotals, TransactionPlace,
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, RangeTotals, TableSize, TransactionPlace,
 };
 use tokio::sync::watch;
 
@@ -46,6 +46,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// It does unless another holder holds the lease and its time has not run out. Leases are
     /// not part of the chain, so taking one announces no change.
     async fn lease(&self, name: &str, holder: &str, ttl: Duration) -> anyhow::Result<bool>;
+
+    /// See [`ChainStore::table_sizes`](super::ChainStore::table_sizes).
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>>;
 
     /// The item of `height` and those of `parts` it has, read together.
     ///

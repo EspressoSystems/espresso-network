@@ -13,7 +13,8 @@ use committable::Commitment;
 use espresso_types::{NamespaceId, Transaction};
 use hotshot_types::data::BlockNumber;
 use store_api::{
-    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TransactionPlace,
+    Bounds, HeightTotals, Lookup, Missing, Order, Part, PayloadIndex, RangeTotals, TableSize,
+    TransactionPlace,
 };
 use tokio::{sync::watch, time::Instant};
 
@@ -126,6 +127,10 @@ impl Backend for Mem {
             state.leases.insert(name.to_string(), lease);
         }
         Ok(held)
+    }
+
+    async fn table_sizes(&self) -> anyhow::Result<Vec<TableSize>> {
+        Ok(Vec::new())
     }
 
     async fn read_range(
