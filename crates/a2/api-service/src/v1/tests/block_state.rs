@@ -17,9 +17,6 @@ use crate::tests::memory_store;
 /// Paths assembled from the frontiers the store keeps equal those of the whole tree, by height
 /// and by commitment, under each prefix. A key the tree lacks gets the path that proves it
 /// absent, empty below the lowest node with a leaf under it.
-///
-/// The tree's own lookups leave branch values at the default, where a2 fills them in as
-/// `espresso-node` does, so the test clears them before comparing.
 #[tokio::test]
 async fn serves_the_paths_the_block_tree_gives() {
     let store = memory_store();
@@ -39,9 +36,7 @@ async fn serves_the_paths_the_block_tree_gives() {
             let path = format!("block-state/{root}/{key}");
             let read: BlockStatePath = get(&client, &path).await;
             let (_, expected) = tree.lookup(key).expect_ok().unwrap();
-            let top = read.proof.last().unwrap().value();
-            assert_eq!(top, tree.commitment().digest(), "{path}");
-            assert_eq!(without_branch_values(read), expected, "{path}");
+            assert_eq!(read, expected, "{path}");
         }
         let absent = [
             root as u64,
@@ -104,14 +99,4 @@ async fn serves_the_paths_the_block_tree_gives() {
         let url = format!("v1/block-state/{path}");
         assert_eq!(status(&base, &url).await, code, "{path}");
     }
-}
-
-/// `path` with every branch's value the default, as the tree's own lookups give it.
-fn without_branch_values(mut path: BlockStatePath) -> BlockStatePath {
-    for node in &mut path.proof {
-        if let MerkleNode::Branch { value, .. } = node {
-            *value = Default::default();
-        }
-    }
-    path
 }

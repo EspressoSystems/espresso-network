@@ -98,7 +98,8 @@ impl V1 {
     /// leaf. The children of a node on the path are read from the frontier of the newest leaf
     /// under it: its children up to that leaf are complete then, and those after it empty. So a
     /// path takes a frontier per level at most, and fewer the closer `key` is to `leaves`. A node
-    /// with no leaf under it is empty.
+    /// with no leaf under it is empty. Branches carry the default value, as the tree's own lookups
+    /// give them and as `espresso-node` stores them.
     pub(super) async fn block_path(&self, leaves: u64, key: u64) -> anyhow::Result<BlockStatePath> {
         let mut frontiers = HashMap::new();
         let leaf = match key < leaves {
@@ -118,7 +119,6 @@ impl V1 {
             let (frontier, values) = self.frontier(&mut frontiers, newest).await?;
             let edge = newest / below;
             let values = child_values(&frontier.proof[level], parent, edge, values[level - 1])?;
-            let value = digest(&values)?;
             let children = values
                 .into_iter()
                 .enumerate()
@@ -129,6 +129,7 @@ impl V1 {
                     })
                 })
                 .collect();
+            let value = Sha3Node::default();
             proof.push(BlockMerkleNode::Branch { value, children });
         }
         Ok(BlockStatePath { pos: key, proof })
@@ -163,7 +164,8 @@ impl V1 {
         for (level, node) in frontier.proof.iter().enumerate().skip(1) {
             let edge = leaf / ARITY.pow(level as u32 - 1);
             let data = child_values(node, edge / ARITY, edge, values[level - 1])?;
-            values.push(digest(&data)?);
+            let value = <Sha3Digest as DigestAlgorithm<Commitment<Header>, u64, _>>::digest(&data)?;
+            values.push(value);
         }
         read.insert(leaf, (frontier.clone(), values.clone()));
         Ok((frontier, values))
@@ -195,13 +197,4 @@ fn child_values(
             Ordering::Greater => Sha3Node::default(),
         })
         .collect())
-}
-
-/// The value of a branch whose children have `values`.
-fn digest(values: &[Sha3Node]) -> anyhow::Result<Sha3Node> {
-    Ok(<Sha3Digest as DigestAlgorithm<
-        Commitment<Header>,
-        u64,
-        _,
-    >>::digest(values)?)
 }
