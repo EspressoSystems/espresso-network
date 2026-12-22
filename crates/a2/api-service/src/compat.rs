@@ -96,14 +96,26 @@ impl Compat {
     /// the first epoch and the one after, which run on the genesis stake table.
     #[cfg(feature = "compat")]
     pub(crate) fn seeded(&self, epoch: EpochNumber) -> bool {
+        let first = self.first_epoch();
+        [0, 1, first, first + 1].contains(&epoch.u64())
+    }
+
+    /// How many blocks an epoch has, 0 without epochs.
+    #[cfg(feature = "compat")]
+    pub(crate) fn epoch_height(&self) -> u64 {
+        self.config.config.epoch_height
+    }
+
+    /// The first epoch, which runs on the genesis stake table; 0 without epochs.
+    #[cfg(feature = "compat")]
+    pub(crate) fn first_epoch(&self) -> u64 {
         let config = &self.config.config;
-        let first = match config.epoch_height {
+        match config.epoch_height {
             0 => 0,
             height => {
                 hotshot_types::utils::epoch_from_block_number(config.epoch_start_block, height)
             },
-        };
-        [0, 1, first, first + 1].contains(&epoch.u64())
+        }
     }
 
     /// The v1 paths, with the `/v1` prefix, the legacy `/v0` one, and without, as main's API

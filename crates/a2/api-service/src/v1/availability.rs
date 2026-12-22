@@ -27,7 +27,7 @@ use hotshot_query_service_types::{
 use hotshot_types::simple_certificate::Certificate2;
 use tonic::Status;
 
-use super::{V1, enforce_range, error, not_served, until_error};
+use super::{V1, enforce_range, error, not_served, until_error, validate_ranges};
 use crate::{
     availability::{
         LARGE_RANGE_LIMIT, NAMESPACE_PROOF_RANGE_LIMIT, SMALL_RANGE_LIMIT, block_summary,
@@ -510,37 +510,4 @@ fn block_key(id: BlockId) -> anyhow::Result<BlockKey> {
             BlockKey::Payload(parse(&hash, "payload hash").map_err(error)?)
         },
     })
-}
-
-/// `ranges` if they are ascending, disjoint and not empty, and cover at most `limit` heights, as
-/// main's API requires of a ranges request.
-fn validate_ranges(ranges: Vec<Range<u64>>, limit: u64) -> anyhow::Result<Vec<Range<u64>>> {
-    let bad_request = |message: String| anyhow::Error::from(AvailabilityError::BadRequest(message));
-    let exceeded = || {
-        let message = format!("ranges cover more than {limit} heights");
-        anyhow::Error::from(AvailabilityError::RangeExceeded(message))
-    };
-    let mut total = 0u64;
-    for range in &ranges {
-        if range.is_empty() {
-            return Err(bad_request(format!(
-                "empty or inverted range {}..{}",
-                range.start, range.end
-            )));
-        }
-        // Main's API binds heights as i64.
-        if range.end > i64::MAX as u64 {
-            return Err(bad_request(format!("height {} out of range", range.end)));
-        }
-        total = total
-            .checked_add(range.end - range.start)
-            .filter(|&total| total <= limit)
-            .ok_or_else(exceeded)?;
-    }
-    if !ranges.is_sorted_by(|a, b| a.end <= b.start) {
-        return Err(bad_request(
-            "ranges must be ascending and disjoint".to_string(),
-        ));
-    }
-    Ok(ranges)
 }

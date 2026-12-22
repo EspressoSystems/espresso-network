@@ -49,8 +49,8 @@ use tower::Layer;
 
 // Re-exports
 pub use self::axum::{
-    create_router_v1, router_availability_v1, router_catchup_v1, router_node_v1, router_status_v1,
-    router_submit_v1, routes,
+    create_router_v1, router_availability_v1, router_catchup_v1, router_light_client_v1,
+    router_node_v1, router_status_v1, router_submit_v1, routes,
 };
 use self::proto::{
     availability_service_server::{AvailabilityService, AvailabilityServiceServer},

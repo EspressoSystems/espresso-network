@@ -59,6 +59,8 @@ use crate::{
     tests::{Block, item_at, item_on, memory_store},
 };
 
+mod light_client;
+
 const EPOCH_HEIGHT: u64 = 10;
 
 /// The URL paths main's API may be given as.

@@ -639,7 +639,7 @@ async fn chain(n: u64) -> Vec<Block> {
 
 /// The first `n` blocks of a chain from genesis, the block at each height holding the transaction
 /// `transaction` gives for it, each certified by the parent certificate of the next.
-async fn chain_of(n: u64, transaction: impl Fn(u64) -> Transaction) -> Vec<Block> {
+pub(crate) async fn chain_of(n: u64, transaction: impl Fn(u64) -> Transaction) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     for height in 0..n {
         let mut block = Block::new(height, height, &[transaction(height)]).await;
@@ -894,7 +894,7 @@ fn cert2_in(leaf: &Leaf2, signers: &[u64], epoch: u64) -> Certificate2<SeqTypes>
         epoch: EpochNumber::new(epoch),
         block_number: leaf.height(),
     };
-    let view = ViewNumber::new(7);
+    let view = leaf.view_number();
     let lock = UpgradeLock::<SeqTypes>::new(Upgrade::trivial(leaf.block_header().version()));
     let commitment = VersionedVoteData::new_infallible(data.clone(), view, &lock).commit();
     let entries: Vec<_> = committee()

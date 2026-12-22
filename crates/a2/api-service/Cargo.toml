@@ -9,7 +9,7 @@ edition     = { workspace = true }
 default = ["compat"]
 # What a network with main's nodes and main's API clients needs: `--compat`, which serves the v1
 # API and what main's nodes ask of a peer.
-compat = []
+compat = ["dep:tagged-base64"]
 
 [dependencies]
 anyhow                      = { workspace = true }
@@ -38,6 +38,7 @@ rand                        = { workspace = true }
 reqwest                     = { workspace = true, features = ["stream"] }
 serde_json                  = { workspace = true }
 store-api                   = { workspace = true }
+tagged-base64               = { workspace = true, optional = true }
 tokio                       = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tonic                       = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 tonic-reflection            = { workspace = true }

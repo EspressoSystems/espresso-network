@@ -16,6 +16,7 @@ use tonic::{Code, Status};
 use crate::ApiService;
 
 mod availability;
+mod light_client;
 mod node;
 mod status;
 mod submit;
@@ -25,6 +26,7 @@ pub(crate) fn router(service: Arc<ApiService>) -> Router {
     let v1 = Arc::new(V1(service));
     Router::new()
         .merge(espresso_api::router_availability_v1(v1.clone()))
+        .merge(espresso_api::router_light_client_v1(v1.clone()))
         .merge(espresso_api::router_node_v1(v1.clone()))
         .merge(espresso_api::router_status_v1(v1.clone()))
         .merge(espresso_api::router_submit_v1(v1))
@@ -60,6 +62,39 @@ fn enforce_range(from: usize, until: usize, limit: u64) -> anyhow::Result<Range<
         .into());
     }
     Ok(from as u64..until as u64)
+}
+
+/// `ranges` if they are ascending, disjoint and not empty, and cover at most `limit` heights, as
+/// main's API requires of a ranges request.
+fn validate_ranges(ranges: Vec<Range<u64>>, limit: u64) -> anyhow::Result<Vec<Range<u64>>> {
+    let bad_request = |message: String| anyhow::Error::from(AvailabilityError::BadRequest(message));
+    let exceeded = || {
+        let message = format!("ranges cover more than {limit} heights");
+        anyhow::Error::from(AvailabilityError::RangeExceeded(message))
+    };
+    let mut total = 0u64;
+    for range in &ranges {
+        if range.is_empty() {
+            return Err(bad_request(format!(
+                "empty or inverted range {}..{}",
+                range.start, range.end
+            )));
+        }
+        // Main's API binds heights as i64.
+        if range.end > i64::MAX as u64 {
+            return Err(bad_request(format!("height {} out of range", range.end)));
+        }
+        total = total
+            .checked_add(range.end - range.start)
+            .filter(|&total| total <= limit)
+            .ok_or_else(exceeded)?;
+    }
+    if !ranges.is_sorted_by(|a, b| a.end <= b.start) {
+        return Err(bad_request(
+            "ranges must be ascending and disjoint".to_string(),
+        ));
+    }
+    Ok(ranges)
 }
 
 /// The values of `stream` until its first error, which v1 cannot send: a v1 stream carries no

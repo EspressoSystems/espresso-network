@@ -2647,6 +2647,14 @@ pub fn router_submit_v1(state: Arc<dyn v1::SubmitApi + Send + Sync>) -> Router {
     with_legacy_paths(router_submit(state), "submit")
 }
 
+/// The v1 light-client routes, with the formats and errors this crate's servers give them.
+///
+/// The paths are as for [`with_legacy_paths`]. It attaches no body limit: the payload ranges POST
+/// can be over axum's default limit, so the caller applies `http_wire::body_limit_layer`.
+pub fn router_light_client_v1(state: Arc<dyn v1::LightClientApi + Send + Sync>) -> Router {
+    with_legacy_paths(router_light_client(state), "light-client")
+}
+
 /// `router`, the routes of `module` under `/v1`, also under `/{module}` and `/v0/{module}`, where
 /// it answers the module's healthcheck too.
 ///
