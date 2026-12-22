@@ -14,8 +14,12 @@ use async_trait::async_trait;
 #[cfg(feature = "node")]
 use hotshot_contract_adapter::sol_types::{LightClientV3, StakeTableV3};
 use hotshot_types::{
-    HotShotConfig, data::EpochNumber, drb::DrbResult, epoch_membership::EpochMembershipCoordinator,
-    traits::states::InstanceState,
+    HotShotConfig,
+    data::EpochNumber,
+    drb::DrbResult,
+    epoch_membership::EpochMembershipCoordinator,
+    signature_key::BLSPubKey,
+    traits::{signature_key::SchemeId, states::InstanceState},
 };
 use moka::future::Cache;
 use vbs::version::Version;
@@ -30,7 +34,7 @@ use super::{
 #[cfg(feature = "node")]
 use crate::v0::L1Client;
 use crate::{
-    AuthenticatedValidatorMap, Header, PubKey, RegisteredValidatorMap,
+    AuthenticatedValidatorMap, Header, RegisteredValidatorMap,
     v0::{
         GenesisHeader, L1BlockInfo, Timestamp, Upgrade, UpgradeMode,
         impls::{StakeTableHash, fetch_and_calculate_block_reward, reward::EpochRewardsCalculator},
@@ -252,6 +256,7 @@ impl MembershipPersistence for NoStorage {
         _stake: AuthenticatedValidatorMap,
         _block_reward: Option<RewardAmount>,
         _stake_table_hash: Option<StakeTableHash>,
+        _scheme: SchemeId,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -292,7 +297,7 @@ impl MembershipPersistence for NoStorage {
         _epoch: EpochNumber,
         _offset: u64,
         _limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         bail!("unimplemented")
     }
 }

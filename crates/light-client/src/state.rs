@@ -13,7 +13,7 @@ use async_lock::RwLock;
 use committable::Committable;
 use espresso_types::{
     Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId,
-    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet,
+    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -29,7 +29,7 @@ use hotshot_types::{
 };
 use serde::{Deserialize, Serialize};
 use vbs::version::{StaticVersionType, Version};
-use versions::EPOCH_VERSION;
+use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION};
 
 use crate::{
     client::Client,
@@ -367,7 +367,11 @@ where
 
     /// Fetch and verify the [`Certificate2`] at the given block height.
     ///
-    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height
+    /// Returns `Ok(None)` if the server reports that no cert2 exists at this height.
+    ///
+    /// Verification checks the block number, that the block is at least `NEW_PROTOCOL_VERSION`,
+    /// the epoch of that height and the quorum's signature. It does not compare `cert2.data.leaf_commit` with the leaf at this height, so
+    /// it relies on that epoch's quorum never certifying two leaves at one height.
     pub async fn fetch_certificate2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
         let Some(cert2) = self.server.cert2(height).await? else {
             return Ok(None);
@@ -381,6 +385,8 @@ where
 
     /// [`fetch_certificate2`](Self::fetch_certificate2) for a caller that already holds the
     /// verified header of the block, which saves fetching it again.
+    ///
+    /// As there, `cert2.data.leaf_commit` is not compared with the leaf at this height.
     pub async fn fetch_certificate2_for_header(
         &self,
         header: &Header,
@@ -403,7 +409,25 @@ where
                 header.height(),
             )));
         }
-        let quorum = StakeTableQuorum::new((cert2.data.epoch, self), self.epoch_height);
+        if header.version() < NEW_PROTOCOL_VERSION {
+            return Err(self.verification_failure(anyhow!(
+                "cert2 for block {} at version {}, before the new protocol",
+                header.height(),
+                header.version(),
+            )));
+        }
+        // `cert2.data.epoch` is chosen by the server. Derive the epoch from the verified height
+        // instead, so a quorum of another epoch's stake table (e.g. keys that have since left)
+        // cannot finalize this block. `LeafProof::verify` checks the same.
+        let epoch = EpochNumber::new(epoch_from_block_number(header.height(), self.epoch_height));
+        if cert2.data.epoch != epoch {
+            return Err(self.verification_failure(anyhow!(
+                "cert2 epoch {} does not match the epoch {epoch} of height {}",
+                cert2.data.epoch,
+                header.height(),
+            )));
+        }
+        let quorum = StakeTableQuorum::new((epoch, self), self.epoch_height);
         quorum
             .verify_cert2(&cert2, header.version())
             .await
@@ -943,15 +967,22 @@ where
                 .namespace_vid_total_weight(header, proofs.values())
                 .await?;
             blocks.push(
-                proofs
-                    .into_iter()
-                    .map(|(namespace, proof)| {
-                        Ok((
-                            namespace,
-                            proof
-                                .verify(header, namespace, total_weight)
-                                .map_err(|err| self.verification_failure(err))?,
-                        ))
+                namespaces
+                    .iter()
+                    .filter(|namespace| header.ns_table().find_ns_id(namespace).is_some())
+                    .map(|&namespace| {
+                        let transactions = proofs
+                            .get(&namespace)
+                            .with_context(|| {
+                                format!(
+                                    "server returned no proof for namespace {namespace} in block \
+                                     {}",
+                                    header.height()
+                                )
+                            })
+                            .and_then(|proof| proof.verify(header, namespace, total_weight))
+                            .map_err(|err| self.verification_failure(err))?;
+                        Ok((namespace, transactions))
                     })
                     .collect::<Result<_>>()?,
             );
@@ -1297,11 +1328,12 @@ where
     }
 }
 
-/// The quorum of the active validators selected from `state`.
+/// The quorum of the active validators selected from `state`, each named by its key of the
+/// scheme of `protocol_version`.
 ///
-/// Fails if their stakes together do not fit in 256 bits. The state may come from events a
-/// server sent, where each stake fits but nothing bounds their sum, and the quorum's
-/// threshold is taken from the sum.
+/// Fails if their stakes together do not fit in 256 bits, or a validator has no key of that
+/// scheme. The state may come from events a server sent, where each stake fits but nothing
+/// bounds their sum, and the quorum's threshold is taken from the sum.
 fn stake_table_state_to_quorum(
     state: &StakeTableState,
     protocol_version: Version,
@@ -1313,14 +1345,19 @@ fn stake_table_state_to_quorum(
             total.checked_add(validator.stake)
         })
         .context("total stake of the active validators overflows")?;
-    Ok(vs
-        .active_validators()
+    let scheme = consensus_scheme(protocol_version);
+    vs.active_validators()
         .values()
-        .map(|validator| StakeTableEntry {
-            stake_key: *validator.stake_table_key(),
-            stake_amount: validator.stake,
+        .map(|validator| {
+            let stake_key = validator.consensus_key(scheme).with_context(|| {
+                format!("validator {:#x} has no {scheme:?} key", validator.account)
+            })?;
+            Ok(StakeTableEntry {
+                stake_key,
+                stake_amount: validator.stake,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Context for an error loading a stake table while verifying a response, which says nothing
@@ -1384,7 +1421,7 @@ mod test {
         addr::NetAddr,
         data::{VidCommon, ViewNumber},
         message::UpgradeLock,
-        signature_key::SchnorrPubKey,
+        signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::QuorumCertificate2,
         simple_vote::{QuorumData2, VersionedVoteData},
         stake_table::supermajority_threshold,
@@ -1658,6 +1695,68 @@ mod test {
         assert_eq!(
             lc.fetch_header(BlockId::Number(1)).await.unwrap(),
             *client.leaf(1).await.header(),
+        );
+    }
+
+    /// Fetching a cert2 that claims an epoch other than its height's fails, even though that
+    /// epoch's quorum validly signed it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_certificate2_wrong_epoch_rejected() {
+        let client = TestClient::with_epoch_height(10);
+        client.register_network_info().await;
+        client.set_upgrade(1, NEW_PROTOCOL_VERSION).await;
+        client.serve_cert2s().await;
+        let genesis = client.genesis().await;
+        let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
+        let height = root_block_in_epoch(*epoch, 10);
+        let (lc, metrics) = metered(SqlStorage::default().await.unwrap(), &client, genesis);
+
+        assert!(lc.fetch_certificate2(height).await.unwrap().is_some());
+        // Honest cert2s on both sides of an epoch boundary still verify.
+        let last = *epoch * 10;
+        assert_eq!(epoch_from_block_number(last, 10), *epoch);
+        assert_eq!(epoch_from_block_number(last + 1, 10), *epoch + 1);
+        assert!(lc.fetch_certificate2(last).await.unwrap().is_some());
+        assert!(lc.fetch_certificate2(last + 1).await.unwrap().is_some());
+
+        client
+            .sign_cert2_with_epoch(height as usize, epoch - 1)
+            .await;
+        let err = lc.fetch_certificate2(height).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the epoch"),
+            "{err:#}"
+        );
+        assert_eq!(
+            metrics.get_counter("verification_failures").unwrap().get(),
+            1
+        );
+    }
+
+    /// Fetching a cert2 for a block before `NEW_PROTOCOL_VERSION` fails, even though the quorum
+    /// of the block's epoch validly signed it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_certificate2_before_new_protocol_rejected() {
+        let client = TestClient::with_epoch_height(10);
+        client.register_network_info().await;
+        let genesis = client.genesis().await;
+        let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
+        let height = root_block_in_epoch(*epoch, 10);
+        client.set_upgrade(height + 50, NEW_PROTOCOL_VERSION).await;
+        client.serve_cert2s().await;
+        client.sign_cert2_for_leaf(height as usize).await;
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            genesis,
+        );
+
+        let err = lc.fetch_certificate2(height).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("before the new protocol"),
+            "{err:#}"
         );
     }
 
@@ -2485,11 +2584,11 @@ mod test {
         let genesis = client.genesis().await;
         let lc = LightClient::from_genesis(db.clone(), client.clone(), genesis.clone());
 
-        let mut complete: RegisteredValidator<PubKey> = random_validator().into();
+        let mut complete: RegisteredValidator<BLSPubKey> = random_validator().into();
         complete.x25519_key = Some(x25519::PublicKey::try_from([42u8; 32].as_slice()).unwrap());
         complete.p2p_addr = Some("127.0.0.1:9000".parse::<NetAddr>().unwrap());
 
-        let incomplete: RegisteredValidator<PubKey> = random_validator().into();
+        let incomplete: RegisteredValidator<BLSPubKey> = random_validator().into();
         assert!(incomplete.x25519_key.is_none());
         assert!(incomplete.p2p_addr.is_none());
 
@@ -2526,6 +2625,7 @@ mod test {
             used_bls,
             used_schnorr,
             used_x25519,
+            Default::default(),
         );
 
         let epoch = genesis.first_epoch_with_dynamic_stake_table + 1;
@@ -2535,7 +2635,7 @@ mod test {
 
         let quorum = lc.quorum_for_epoch(epoch).await.unwrap();
         let expected: StakeTable = vec![StakeTableEntry {
-            stake_key: complete_bls,
+            stake_key: complete_bls.into(),
             stake_amount: complete.stake,
         }]
         .into();
@@ -2799,6 +2899,37 @@ mod test {
 
     #[tokio::test]
     #[test_log::test]
+    async fn test_fetch_all_namespaces_in_range_rejects_omitted_namespace() {
+        let client = TestClient::default();
+        let lc = LightClient::from_genesis(
+            SqlStorage::default().await.unwrap(),
+            client.clone(),
+            client.genesis().await,
+        );
+
+        let ns = client
+            .payload(1)
+            .await
+            .transaction(&TransactionIndex {
+                ns_index: 0.into(),
+                position: 0,
+            })
+            .unwrap()
+            .namespace();
+        client.omit_namespace_proofs(1).await;
+
+        let err = lc
+            .fetch_all_namespaces_in_range(1, 2, &[ns])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("server returned no proof"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[test_log::test]
     async fn test_fetch_namespace_invalid() {
         let client = TestClient::default();
         let lc = LightClient::from_genesis(
@@ -2948,7 +3079,7 @@ mod test {
         let half = U256::from(1) << 255;
         let mut state = StakeTableState::default();
         let delegate_half = |state: &mut StakeTableState| {
-            let mut validator: RegisteredValidator<PubKey> = random_validator().into();
+            let mut validator: RegisteredValidator<BLSPubKey> = random_validator().into();
             validator.stake = half;
             validator.delegators = [(Address::random(), half)].into_iter().collect();
             let mut events = vec![];
@@ -2986,11 +3117,11 @@ mod test {
     async fn test_equal_stake_table_hashes_keep_the_committee() {
         let esp = U256::from(10).pow(U256::from(18));
         let validator = |i: u64, stake: U256| {
-            let (bls, priv_key) = PubKey::generated_from_seed_indexed([2; 32], i);
+            let (bls, priv_key) = BLSPubKey::generated_from_seed_indexed([2; 32], i);
             let (schnorr, _) = SchnorrPubKey::generated_from_seed_indexed([2; 32], i);
             let mut x25519_key = [1u8; 32];
             x25519_key[..8].copy_from_slice(&i.to_be_bytes());
-            let validator: AuthenticatedValidator<PubKey> = RegisteredValidator {
+            let validator: AuthenticatedValidator<BLSPubKey> = RegisteredValidator {
                 account: Address::left_padding_from(&i.to_be_bytes()),
                 stake_table_key: Some(bls),
                 state_ver_key: Some(schnorr),
@@ -3002,6 +3133,7 @@ mod test {
                 authenticated: true,
                 x25519_key: Some(x25519::PublicKey::try_from(x25519_key.as_slice()).unwrap()),
                 p2p_addr: Some("127.0.0.1:9000".parse::<NetAddr>().unwrap()),
+                slh_dsa_key: None,
             }
             .try_into()
             .unwrap();
@@ -3015,7 +3147,7 @@ mod test {
         let honest = validator(99, tied);
         let attacker = validator(100, tied);
 
-        let state = |order: Vec<&(PrivKey, AuthenticatedValidator<PubKey>)>| {
+        let state = |order: Vec<&(PrivKey, AuthenticatedValidator<BLSPubKey>)>| {
             let mut events = vec![];
             for (_, v) in order {
                 register_validator_events(&mut events, v);
@@ -3035,8 +3167,9 @@ mod test {
         let quorum = |state: &StakeTableState, version| -> Vec<StakeTableEntry<PubKey>> {
             stake_table_state_to_quorum(state, version).unwrap().into()
         };
-        let has = |q: &[StakeTableEntry<PubKey>], v: &AuthenticatedValidator<PubKey>| {
-            q.iter().any(|e| e.stake_key == *v.stake_table_key())
+        let has = |q: &[StakeTableEntry<PubKey>], v: &AuthenticatedValidator<BLSPubKey>| {
+            q.iter()
+                .any(|e| e.stake_key == PubKey::from(v.stake_table_key.unwrap()))
         };
         // Before the canonical order the tie goes to whoever registered first, so the
         // served order swaps the attacker in. This is what makes the tie decide below.
@@ -3050,6 +3183,153 @@ mod test {
             served, network,
             "tables with the same hash give different committees"
         );
+    }
+
+    /// From `SLH_DSA_VERSION` on, the quorum names each member by its SLH-DSA key.
+    #[test]
+    fn test_quorum_at_slh_dsa_version_names_members_by_slh_dsa_key() {
+        use versions::SLH_DSA_VERSION;
+
+        let validators = [1, 2, 3].map(validator_with_slh_dsa_key);
+        let state = state_of(validators.clone());
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, SLH_DSA_VERSION)
+                .unwrap()
+                .into();
+        let expected: Vec<_> = validators
+            .iter()
+            .map(|v| StakeTableEntry {
+                stake_key: slh_dsa_pub_key(v),
+                stake_amount: v.stake,
+            })
+            .collect();
+        assert_eq!(quorum, expected);
+    }
+
+    /// Below `SLH_DSA_VERSION`, the quorum names each member by its BLS key, also when the
+    /// validator has an SLH-DSA key.
+    #[test]
+    fn test_quorum_below_slh_dsa_version_names_members_by_bls_key() {
+        use versions::MAX_SUPPORTED_VERSION;
+
+        let validators = [1, 2, 3].map(validator_with_slh_dsa_key);
+        let state = state_of(validators.clone());
+        let expected: Vec<_> = validators
+            .iter()
+            .map(|v| StakeTableEntry {
+                stake_key: PubKey::from(v.stake_table_key.unwrap()),
+                stake_amount: v.stake,
+            })
+            .collect();
+
+        for version in [
+            DRB_AND_HEADER_UPGRADE_VERSION,
+            NEW_PROTOCOL_VERSION,
+            MAX_SUPPORTED_VERSION,
+        ] {
+            let quorum: Vec<StakeTableEntry<PubKey>> =
+                stake_table_state_to_quorum(&state, version).unwrap().into();
+            assert_eq!(quorum, expected, "version {version}");
+        }
+    }
+
+    /// A validator registered without a BLS key is left out of a quorum named by BLS keys, and
+    /// is in the quorum from `SLH_DSA_VERSION` on, named by its SLH-DSA key.
+    #[test]
+    fn test_quorum_at_slh_dsa_version_includes_validator_without_bls_key() {
+        use versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION};
+
+        let without_bls_key = RegisteredValidator {
+            stake_table_key: None,
+            ..validator_with_slh_dsa_key(1)
+        };
+        let with_both_keys = validator_with_slh_dsa_key(2);
+        let state = state_of([without_bls_key.clone(), with_both_keys.clone()]);
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, MAX_SUPPORTED_VERSION)
+                .unwrap()
+                .into();
+        assert_eq!(
+            quorum,
+            vec![StakeTableEntry {
+                stake_key: PubKey::from(with_both_keys.stake_table_key.unwrap()),
+                stake_amount: with_both_keys.stake,
+            }]
+        );
+
+        let quorum: Vec<StakeTableEntry<PubKey>> =
+            stake_table_state_to_quorum(&state, SLH_DSA_VERSION)
+                .unwrap()
+                .into();
+        assert_eq!(
+            quorum,
+            vec![
+                StakeTableEntry {
+                    stake_key: slh_dsa_pub_key(&without_bls_key),
+                    stake_amount: without_bls_key.stake,
+                },
+                StakeTableEntry {
+                    stake_key: slh_dsa_pub_key(&with_both_keys),
+                    stake_amount: with_both_keys.stake,
+                },
+            ]
+        );
+    }
+
+    /// An authenticated validator with stake, a delegator, an x25519 key, a valid p2p address,
+    /// a BLS key and an SLH-DSA key: eligible at every version. Its address orders it by `seed`.
+    fn validator_with_slh_dsa_key(seed: u8) -> RegisteredValidator<BLSPubKey> {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+
+        let stake = U256::from(1000 * u64::from(seed));
+        RegisteredValidator {
+            account: Address::repeat_byte(seed),
+            stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            state_ver_key: Some(SchnorrPubKey::generated_from_seed_indexed([seed; 32], 0).0),
+            stake,
+            commission: 1,
+            delegators: [(Address::repeat_byte(seed.wrapping_add(100)), stake)]
+                .into_iter()
+                .collect(),
+            authenticated: true,
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([seed; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(NetAddr::named(
+                format!("validator-{seed}.example.com"),
+                9000,
+            )),
+            slh_dsa_key: Some(SlhDsaKeyBytes::from([seed.wrapping_add(50); 32])),
+        }
+    }
+
+    /// The SLH-DSA key of `validator` as a consensus key.
+    fn slh_dsa_pub_key(validator: &RegisteredValidator<BLSPubKey>) -> PubKey {
+        let bytes = validator.slh_dsa_key.expect("validator has an SLH-DSA key");
+        PubKey::SlhDsa(
+            hotshot_types::slh_dsa::SlhDsaPubKey::try_from(bytes.as_slice())
+                .expect("32 bytes are an SLH-DSA key"),
+        )
+    }
+
+    /// A stake table state with `validators` registered in the given order.
+    fn state_of(
+        validators: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+    ) -> StakeTableState {
+        let validators: RegisteredValidatorMap =
+            validators.into_iter().map(|v| (v.account, v)).collect();
+        StakeTableState::new(
+            validators,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+        )
     }
 }
 

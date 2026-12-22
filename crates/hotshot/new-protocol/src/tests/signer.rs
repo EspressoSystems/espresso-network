@@ -6,8 +6,9 @@
 
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
+    consensus_signature::ConsensusPrivKey,
     data::EpochNumber,
-    signature_key::{BLSPrivKey, BLSPubKey},
+    signature_key::BLSPubKey,
     signer::Signer,
     traits::signature_key::{PrivateSignatureKey, SchemeId, SignatureKey},
 };
@@ -20,17 +21,17 @@ const OTHER_DATA: &[u8] = &[8; 32];
 
 /// The key pair of the test node with index `i`, a member of the stake table
 /// of [`test_memberships`].
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 
 /// A signer for `private_key` over the memberships of the ten test nodes.
-fn signer(private_key: &BLSPrivKey) -> Signer<TestTypes> {
+fn signer(private_key: &ConsensusPrivKey) -> Signer<TestTypes> {
     Signer::new(private_key.clone(), test_memberships())
 }
 
 fn key_signature(
-    private_key: &BLSPrivKey,
+    private_key: &ConsensusPrivKey,
     data: &[u8],
 ) -> <BLSPubKey as SignatureKey>::PureAssembledSignatureType {
     BLSPubKey::sign(private_key, data, SchemeId::Bls).expect("the key signs")
@@ -120,8 +121,8 @@ fn debug_does_not_reveal_the_private_key() {
 
     let rendered = format!("{signer:?}");
 
-    let bytes = <BLSPrivKey as PrivateSignatureKey>::to_bytes(&private_key);
-    let tagged = <BLSPrivKey as PrivateSignatureKey>::to_tagged_base64(&private_key)
+    let bytes = <ConsensusPrivKey as PrivateSignatureKey>::to_bytes(&private_key);
+    let tagged = <ConsensusPrivKey as PrivateSignatureKey>::to_tagged_base64(&private_key)
         .expect("the key encodes")
         .to_string();
     let tagged_value = tagged

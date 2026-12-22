@@ -6,10 +6,8 @@
 
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
-    data::EpochNumber,
-    signature_key::{BLSPrivKey, BLSPubKey},
-    signer::Signer,
-    traits::signature_key::SignatureKey,
+    consensus_signature::ConsensusPrivKey, data::EpochNumber, signature_key::BLSPubKey,
+    signer::Signer, traits::signature_key::SignatureKey,
 };
 
 use super::common::signing::test_signer;
@@ -20,7 +18,7 @@ const OTHER_DATA: &[u8] = &[8; 32];
 
 /// The key pair of the test node with index `i`, a member of the stake table
 /// of the test memberships.
-fn key_pair(i: u64) -> (BLSPubKey, BLSPrivKey) {
+fn key_pair(i: u64) -> (BLSPubKey, ConsensusPrivKey) {
     BLSPubKey::generated_from_seed_indexed([0; 32], i)
 }
 

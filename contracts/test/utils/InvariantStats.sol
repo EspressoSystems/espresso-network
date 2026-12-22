@@ -110,6 +110,8 @@ contract InvariantStats {
         _logStat("delegateOk", callStats.ok.delegate);
         _logStat("deregisterValidatorOk", callStats.ok.deregisterValidator);
         _logStat("undelegateOk", callStats.ok.undelegate);
+        _logStat("updateConsensusKeysV4Ok", callStats.ok.updateConsensusKeysV4);
+        _logStat("updateSlhDsaKeyOk", callStats.ok.updateSlhDsaKey);
         _logStat("updateX25519KeyOk", callStats.ok.updateX25519Key);
 
         console.log("-----------------------------------------------");
@@ -117,8 +119,10 @@ contract InvariantStats {
         _logStat("claimValidatorExitAny", callStats.any.claimValidatorExit);
         _logStat("delegateAny", callStats.any.delegate);
         _logStat("deregisterValidatorAny", callStats.any.deregisterValidator);
-        _logStat("registerValidatorAny", callStats.any.registerValidator);
+        _logStat("registerValidatorV4Any", callStats.any.registerValidatorV4);
         _logStat("undelegateAny", callStats.any.undelegate);
+        _logStat("updateConsensusKeysV4Any", callStats.any.updateConsensusKeysV4);
+        _logStat("updateSlhDsaKeyAny", callStats.any.updateSlhDsaKey);
         _logStat("updateX25519KeyAny", callStats.any.updateX25519Key);
 
         console.log("-----------------------------------------------");
@@ -144,5 +148,6 @@ contract InvariantStats {
         console.log("Total active delegation:", state.totalDelegated);
         console.log("Total pending withdrawal:", state.totalPendingWithdrawal);
         console.log("Tracked total supply:", state.trackedTotalSupply);
+        console.log("Num accepted SLH-DSA keys:", handler.getNumAcceptedSlhDsaKeys());
     }
 }

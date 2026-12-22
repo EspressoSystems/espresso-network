@@ -18,12 +18,12 @@ use espresso_api::{
     v1::{
         self, HotShotAvailabilityApi,
         database::{MigrationStatus, TableSize},
-        node::StakeTableWithEpochNumber,
+        node::{CurrentStakeTable, StakeTablePeer, StakeTableWithEpochNumber},
         status::NodePublicKeys,
     },
 };
 use espresso_types::{
-    NamespaceId, NamespaceProofQueryData, NsProof, SeqTypes,
+    NamespaceId, NamespaceProofQueryData, NsProof, PubKey, SeqTypes, ValidatorAccounts,
     v0_3::{RewardAccountV1, RewardAmount as InternalRewardAmount, RewardMerkleTreeV1},
     v0_4::{
         RewardAccountQueryDataV2 as InternalRewardAccountQueryData, RewardAccountV2,
@@ -69,9 +69,9 @@ use super::{
     RewardMerkleTreeDataSource, RewardMerkleTreeV2Data as InternalRewardTreeData,
     data_source::{
         CatchupDataSource, DatabaseMetadataSource, HotShotConfigDataSource, NodeKeysDataSource,
-        NodeStateDataSource, PruningDataSource, RequestResponseDataSource, StakeTableDataSource,
-        StateCertDataSource, StateCertFetchingDataSource, StateSignatureDataSource,
-        SubmitDataSource, TokenDataSource,
+        NodeStateDataSource, PruningDataSource, RequestResponseDataSource, StakeTableAccounts,
+        StakeTableDataSource, StateCertDataSource, StateCertFetchingDataSource,
+        StateSignatureDataSource, SubmitDataSource, TokenDataSource,
     },
 };
 use crate::state_cert::StateCertFetchError;
@@ -1619,17 +1619,7 @@ where
         let keys = <Self as v1::StatusApi>::keys(self)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(proto::NodeKeysResponse {
-            eth_account: keys.eth_account.map(|account| format!("{account:#x}")),
-            consensus_key: Some(proto::BlsPublicKey {
-                key: keys.consensus_key.to_string(),
-            }),
-            state_ver_key: Some(proto::SchnorrPublicKey {
-                key: keys.state_ver_key.to_string(),
-            }),
-            x25519_key: keys.x25519_key.as_ref().map(ToString::to_string),
-            p2p_addr: keys.p2p_addr.as_ref().map(ToString::to_string),
-        }))
+        Ok(tonic::Response::new(keys.into()))
     }
 }
 
@@ -1820,18 +1810,21 @@ where
         })
     }
 
-    async fn stake_table(
-        &self,
-        epoch: u64,
-    ) -> anyhow::Result<Vec<hotshot_types::PeerConfig<SeqTypes>>> {
+    async fn stake_table(&self, epoch: u64) -> anyhow::Result<Vec<StakeTablePeer>> {
         let ds = &*self.data_source;
-        ds.get_stake_table(hotshot_types::data::EpochNumber::new(epoch))
-            .await
+        let epoch = hotshot_types::data::EpochNumber::new(epoch);
+        let StakeTableAccounts { table, accounts } = ds.get_stake_table(epoch).await?;
+        Ok(table
+            .stake_table
+            .into_iter()
+            .map(|peer| StakeTablePeer::new(peer, &accounts))
+            .collect())
     }
 
-    async fn stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
+    async fn stake_table_current(&self) -> anyhow::Result<CurrentStakeTable> {
         let ds = &*self.data_source;
-        ds.get_stake_table_current().await
+        let StakeTableAccounts { table, accounts } = ds.get_stake_table_current().await?;
+        Ok(CurrentStakeTable::new(table, &accounts))
     }
 
     async fn da_stake_table(
@@ -1854,7 +1847,7 @@ where
     ) -> anyhow::Result<
         indexmap::IndexMap<
             alloy::primitives::Address,
-            espresso_types::v0_3::AuthenticatedValidator<espresso_types::PubKey>,
+            espresso_types::v0_3::AuthenticatedValidator<hotshot_types::signature_key::BLSPubKey>,
         >,
     > {
         let ds = &*self.data_source;
@@ -1867,8 +1860,9 @@ where
         epoch: u64,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<espresso_types::v0_3::RegisteredValidator<espresso_types::PubKey>>>
-    {
+    ) -> anyhow::Result<
+        Vec<espresso_types::v0_3::RegisteredValidator<hotshot_types::signature_key::BLSPubKey>>,
+    > {
         if limit > 1000 {
             return Err(bad_request("Limit cannot be greater than 1000"));
         }
@@ -2076,18 +2070,16 @@ where
         &self,
         request: tonic::Request<proto::GetStakeTableRequest>,
     ) -> Result<tonic::Response<proto::StakeTableResponse>, tonic::Status> {
-        let table = match request.into_inner().epoch {
-            Some(epoch) => StakeTableWithEpochNumber {
-                epoch: Some(EpochNumber::new(epoch)),
-                stake_table: <Self as v1::NodeApi>::stake_table(self, epoch)
+        let StakeTableAccounts { table, accounts } = match request.into_inner().epoch {
+            Some(epoch) => {
+                self.data_source
+                    .get_stake_table(EpochNumber::new(epoch))
                     .await
-                    .map_err(to_status)?,
             },
-            None => <Self as v1::NodeApi>::stake_table_current(self)
-                .await
-                .map_err(to_status)?,
-        };
-        Ok(tonic::Response::new(table.into()))
+            None => self.data_source.get_stake_table_current().await,
+        }
+        .map_err(to_status)?;
+        Ok(tonic::Response::new((table, &accounts).into()))
     }
 
     async fn get_validators(
@@ -2131,25 +2123,54 @@ where
         &self,
         request: tonic::Request<proto::GetProposalParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::proposal_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_proposal_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        Ok(tonic::Response::new(
+            participation_response(&*self.data_source, epoch, fractions).await,
+        ))
     }
 
     async fn get_vote_participation(
         &self,
         request: tonic::Request<proto::GetVoteParticipationRequest>,
     ) -> Result<tonic::Response<proto::ParticipationResponse>, tonic::Status> {
-        let fractions = match request.into_inner().epoch {
+        let epoch = request.into_inner().epoch;
+        let fractions = match epoch {
             Some(epoch) => <Self as v1::NodeApi>::vote_participation(self, epoch).await,
             None => <Self as v1::NodeApi>::current_vote_participation(self).await,
         }
         .map_err(to_status)?;
-        Ok(tonic::Response::new(fractions.into()))
+        Ok(tonic::Response::new(
+            participation_response(&*self.data_source, epoch, fractions).await,
+        ))
     }
+}
+
+/// The participation `fractions` of `epoch`, the current one when absent, with the account of each
+/// validator.
+///
+/// The accounts of an epoch that has left memory are read from storage, so they are only looked up
+/// when there is a validator to name, and an epoch without participation costs no read.
+async fn participation_response<S>(
+    data_source: &S,
+    epoch: Option<u64>,
+    fractions: HashMap<PubKey, f64>,
+) -> proto::ParticipationResponse
+where
+    S: StakeTableDataSource<SeqTypes> + ?Sized,
+{
+    let accounts = if fractions.is_empty() {
+        ValidatorAccounts::new()
+    } else {
+        data_source
+            .participation_accounts(epoch.map(EpochNumber::new))
+            .await
+    };
+    (fractions, &accounts).into()
 }
 
 // These stay here rather than in the api crate's `render` for the same reason as the stake table
@@ -4777,13 +4798,14 @@ mod tests {
     use alloy::primitives::{Address, U256};
     use base64::Engine as _;
     use committable::Committable as _;
-    use espresso_types::{PubKey, v0_3::RegisteredValidator};
+    use espresso_types::v0_3::RegisteredValidator;
     use hotshot_query_service::{
         explorer::errors::BadQuery,
         node::{ResourceSyncStatus, SyncStatus, SyncStatusRange},
     };
     use hotshot_types::{
         addr::NetAddr,
+        signature_key::BLSPubKey,
         vid::{
             advz::advz_scheme,
             avidm::{AvidMScheme, init_avidm_param},
@@ -5238,7 +5260,7 @@ mod tests {
             .public_key();
         let stake = U256::from(1_000_000_000_000_000_000u64);
         let p2p_addr = NetAddr::Inet(IpAddr::V6(Ipv6Addr::LOCALHOST), 9977);
-        let registered = RegisteredValidator::<PubKey> {
+        let registered = RegisteredValidator::<BLSPubKey> {
             account: delegator(0xab),
             stake_table_key: None,
             state_ver_key: None,
@@ -5251,6 +5273,7 @@ mod tests {
             authenticated: true,
             x25519_key: Some(key),
             p2p_addr: Some(p2p_addr.clone()),
+            slh_dsa_key: None,
         };
 
         let proto = proto::Validator::from(registered);
@@ -5388,6 +5411,7 @@ mod tests {
         use committable::Commitment;
         use espresso_types::PubKey;
         use hotshot_types::{
+            consensus_signature::ConsensusSignature,
             data::{EpochNumber, ViewChangeEvidence2, ViewNumber},
             simple_certificate::{
                 TimeoutCertificate2, UpgradeCertificate, ViewSyncFinalizeCertificate2,
@@ -5398,7 +5422,11 @@ mod tests {
         use proto::view_change_evidence2::Evidence;
 
         let (_, private_key) = PubKey::generated_from_seed_indexed([7; 32], 0);
-        let signature = PubKey::sign(&private_key, b"vote", SchemeId::Bls).unwrap();
+        let ConsensusSignature::Bls(signature) =
+            PubKey::sign(&private_key, b"vote", SchemeId::Bls).unwrap()
+        else {
+            panic!("a BLS key signs in the BLS form");
+        };
         let mut signers = bitvec::vec::BitVec::<usize, bitvec::order::Lsb0>::repeat(false, 4);
         signers.set(1, true);
         signers.set(3, true);
@@ -5410,7 +5438,7 @@ mod tests {
             },
             Commitment::from_raw([1; 32]),
             ViewNumber::new(9),
-            Some((signature.clone(), signers)),
+            Some((signature.clone(), signers).into()),
             PhantomData,
         );
         let Some(Evidence::Timeout(converted)) =
@@ -6634,12 +6662,17 @@ mod tests {
     #[test]
     fn stake_table_events_carry_every_v1_field() {
         use espresso_types::{testing::TestValidator, v0_3::StakeTableEvent};
-        use hotshot_contract_adapter::sol_types::StakeTableV3::{
-            CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
+        use hotshot_contract_adapter::sol_types::{
+            StakeTableV3::{
+                CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
+            },
+            StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
         };
 
         let validator = TestValidator::random();
         let delegator = Address::repeat_byte(7);
+        // The length the contract requires. Nothing here verifies it.
+        let slh_dsa_sig = alloy::primitives::Bytes::from(vec![0xab; 17_088]);
         let events = [
             StakeTableEvent::Register((&validator).into()),
             StakeTableEvent::RegisterV2((&validator).into()),
@@ -6676,6 +6709,29 @@ mod tests {
             }),
             validator.x25519_update([9; 32]),
             validator.p2p_update("10.0.0.1:9000"),
+            StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
+                account: validator.account,
+                schnorrVK: validator.schnorr_vk.into(),
+                commission: 250,
+                schnorrSig: validator.schnorr_sig.clone(),
+                metadataUri: "https://example.com".to_string(),
+                x25519Key: [9; 32].into(),
+                p2pAddr: "10.0.0.1:9000".to_string(),
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig.clone(),
+            }),
+            StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
+                validator: validator.account,
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig.clone(),
+            }),
+            StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
+                account: validator.account,
+                schnorrVK: validator.schnorr_vk.into(),
+                schnorrSig: validator.schnorr_sig.clone(),
+                slhDsaVK: [5; 32].into(),
+                slhDsaSig: slh_dsa_sig,
+            }),
         ];
         for event in &events {
             let v1 = serde_json::to_value(event).unwrap();

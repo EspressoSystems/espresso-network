@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use alloy::{
     network::EthereumWallet,
@@ -49,16 +54,9 @@ use futures::{
 use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
 use hotshot_orchestrator::run_orchestrator;
 use hotshot_types::{
-    PeerConfig,
-    data::EpochNumber,
-    event::LeafInfo,
-    light_client::StateKeyPair,
-    network::NetworkConfig,
-    new_protocol::CoordinatorEvent,
-    signature_key::{BLSPrivKey, BLSPubKey},
-    simple_vote::HasEpoch,
-    traits::signature_key::SignatureKey,
-    x25519,
+    PeerConfig, consensus_signature::ConsensusPrivKey, data::EpochNumber, event::LeafInfo,
+    light_client::StateKeyPair, network::NetworkConfig, new_protocol::CoordinatorEvent,
+    simple_vote::HasEpoch, traits::signature_key::SignatureKey, x25519,
 };
 use http_client::{Client, Url, error::ClientErr};
 use itertools::Itertools;
@@ -287,6 +285,19 @@ struct TestNode<S: TestableSequencerDataSource> {
     /// Number of epochs to wait after restart before running progress check.
     wait_for_epoch: EpochNumber,
     progress_timeout_factor: u32,
+    events_since_start: EventsSinceStart,
+}
+
+/// A node's events from the start of consensus on, until the first progress check after the
+/// start takes them: a decide published as consensus starts, such as the genesis leaf's, comes
+/// before any later subscription.
+#[derive(Default)]
+struct EventsSinceStart(Mutex<Option<BoxStream<'static, CoordinatorEvent<SeqTypes>>>>);
+
+impl std::fmt::Debug for EventsSinceStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EventsSinceStart")
+    }
 }
 
 impl<S: TestableSequencerDataSource> TestNode<S> {
@@ -329,6 +340,7 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
             "--private-staking-key",
             &node
                 .staking_key
+                .bls()
                 .to_tagged_base64()
                 .expect("valid tagged-base64")
                 .to_string(),
@@ -375,6 +387,7 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
             reference_state: Default::default(),
             wait_for_epoch: EpochNumber::new(3),
             progress_timeout_factor: 4,
+            events_since_start: EventsSinceStart::default(),
         }
     }
 
@@ -430,6 +443,7 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
             };
 
             tracing::info!(node_id = ctx.node_id(), "starting consensus");
+            *self.events_since_start.0.lock().unwrap() = Some(ctx.event_stream());
             ctx.start_consensus().await;
             self.context = Some(ctx);
         }
@@ -482,7 +496,8 @@ impl<S: TestableSequencerDataSource> TestNode<S> {
         tracing::info!(node_id, num_nodes, "waiting for progress from node");
 
         // A decided leaf proposed by this node proves it both follows consensus and can propose.
-        let mut events = context.event_stream();
+        let events = self.events_since_start.0.lock().unwrap().take();
+        let mut events = events.unwrap_or_else(|| context.event_stream());
         while let Some(event) = events.next().await {
             let Some(leaf_chain) = decided_leaves(&event) else {
                 continue;
@@ -839,17 +854,17 @@ impl TestNetwork {
         let blocks_per_epoch = genesis.epoch_height;
         let epoch_start_block = genesis.epoch_start_block;
 
-        let staking_keys: Vec<(BLSPrivKey, StateKeyPair)> = self
+        let staking_keys: Vec<(ConsensusPrivKey, StateKeyPair)> = self
             .da_nodes
             .iter()
             .chain(self.regular_nodes.iter())
             .map(|node| {
                 let keys = KeySet::try_from(node.opt.key_set.clone()).unwrap();
-                (keys.staking, StateKeyPair::from_sign_key(keys.state))
+                (keys.staking.into(), StateKeyPair::from_sign_key(keys.state))
             })
             .collect();
 
-        let (bls, state): (Vec<BLSPrivKey>, Vec<StateKeyPair>) =
+        let (bls, state): (Vec<ConsensusPrivKey>, Vec<StateKeyPair>) =
             staking_keys.clone().into_iter().unzip();
         // Start from the base staking sets (eth signer / BLS / state keys), then
         // override each node's cliquenet connect info with the *actual* x25519
@@ -874,7 +889,7 @@ impl TestNetwork {
         let hss_staking: Vec<PeerConfig<SeqTypes>> = staking_keys
             .iter()
             .map(|(bls, state)| PeerConfig {
-                stake_table_entry: BLSPubKey::from_private(bls).stake_table_entry(U256::from(1)),
+                stake_table_entry: PubKey::from_private(bls).stake_table_entry(U256::from(1)),
                 state_ver_key: state.ver_key(),
                 connect_info: None,
             })
@@ -914,6 +929,9 @@ impl TestNetwork {
             StakeTableContractVersion::V1 => args.deploy_to_stake_table_v1(&mut contracts).await,
             StakeTableContractVersion::V2 => args.deploy_to_stake_table_v2(&mut contracts).await,
             StakeTableContractVersion::V3 => args.deploy_to_stake_table_v3(&mut contracts).await,
+            StakeTableContractVersion::V4 => Err(anyhow::anyhow!(
+                "deploying StakeTableV4 is not supported yet"
+            )),
         }
         .context("failed to deploy contracts")?;
 

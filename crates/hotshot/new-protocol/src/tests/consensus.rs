@@ -30,11 +30,14 @@ use super::common::{
 };
 use crate::{
     cert_verifier::ValidCert,
-    consensus::{ConsensusInput, ConsensusOutput, recorded::HeldKind},
+    consensus::{CertificateRelay, ConsensusInput, ConsensusOutput, recorded::HeldKind},
     coordinator::GcScope,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     leader_trace::LeaderEvent,
-    message::{Certificate1, Proposal, ProposalMessage, TimeoutBallot, TimeoutVote},
+    message::{
+        Certificate1, Proposal, ProposalMessage, TimeoutBallot, TimeoutVote,
+        certificate::CertificateId,
+    },
     outbox::Outbox,
     proposal::{ProposalValidator, ValidationError},
     state::StateResponse,
@@ -43,9 +46,9 @@ use crate::{
         assertions::{
             any, count_matching, decides_view, is_leaf_decided, is_persist_proposal, is_proposal,
             is_proposal_certified, is_proposal_for_view, is_proposal_paired, is_record_action,
-            is_request_block_and_header, is_request_state, is_send_cert2, is_send_timeout_cert,
-            is_send_timeout_vote, is_view_changed, is_vote1, is_vote1_for_view, is_vote2,
-            is_vote2_for_view, node_index_for_key,
+            is_request_block_and_header, is_request_state, is_send_cert1, is_send_cert2,
+            is_send_certificate_hint, is_send_timeout_cert, is_send_timeout_vote, is_view_changed,
+            is_vote1, is_vote1_for_view, is_vote2, is_vote2_for_view, node_index_for_key,
         },
         signing::test_signer,
         utils::{
@@ -1848,6 +1851,155 @@ async fn test_cert2_broadcast_once() {
     );
 }
 
+/// A certificate is relayed where its votes are BLS signatures and withheld
+/// where they are SLH-DSA signatures.
+///
+/// No test stake table holds SLH-DSA keys yet, so the tests below reach the
+/// withheld side through `withhold_certificates_from`, and reach the relayed
+/// side through the scheme of their BLS stake tables.
+#[test]
+fn test_certificate_relay_follows_the_signature_scheme() {
+    assert_eq!(
+        CertificateRelay::of(SchemeId::Bls),
+        CertificateRelay::Broadcast
+    );
+    assert_eq!(
+        CertificateRelay::of(SchemeId::SlhDsa),
+        CertificateRelay::Withheld
+    );
+}
+
+/// Lock on the Cert1 of views 1 and 2, and obtain the Cert2 of view 2.
+/// Returns the views the node was given.
+async fn lock_twice_and_obtain_cert2(harness: &mut ConsensusHarness) -> TestData {
+    let test_data = TestData::new(3).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    for view in &test_data.views[0..2] {
+        harness
+            .apply_pair(view.proposal_input_consensus(&node_key))
+            .await;
+        harness.apply(view.block_reconstructed_input()).await;
+    }
+    harness.apply(test_data.views[1].cert1_input()).await;
+    harness.apply(test_data.views[1].cert2_input()).await;
+    test_data
+}
+
+/// Where an epoch's certificates are withheld, a node sends on neither the
+/// Cert1 it locks on nor the Cert2 it obtains, and still votes and decides.
+/// It says that it holds the Cert2 instead.
+#[tokio::test]
+async fn test_withheld_certificates_are_not_relayed() {
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+
+    let test_data = lock_twice_and_obtain_cert2(&mut harness).await;
+
+    assert_eq!(count_matching(harness.outputs(), is_send_cert1), 0);
+    assert_eq!(count_matching(harness.outputs(), is_send_cert2), 0);
+    let cert2 = &test_data.views[1].cert2;
+    let hints: Vec<_> = harness
+        .outputs()
+        .iter()
+        .filter(|output| is_send_certificate_hint(output))
+        .collect();
+    assert_eq!(
+        hints,
+        [&ConsensusOutput::SendCertificateHint(
+            CertificateId::of_certificate2(cert2)
+        )],
+        "the node announces the Cert2 it obtained, and only that"
+    );
+    assert_eq!(
+        harness.consensus.lock_view().map(|lock| lock.view),
+        Some(ViewNumber::new(2)),
+        "the node locks on a certificate it does not relay"
+    );
+    assert!(
+        any(harness.outputs(), |o| is_vote2_for_view(o, 2)),
+        "the node casts its vote2 on a certificate it does not relay"
+    );
+    assert!(
+        any(harness.outputs(), is_leaf_decided),
+        "the node decides on a Cert2 it does not relay"
+    );
+}
+
+/// Withholding starts at an epoch: the certificates of an earlier one are
+/// relayed as they are without it.
+#[tokio::test]
+async fn test_certificates_before_the_withheld_epoch_are_relayed() {
+    let mut relaying = ConsensusHarness::new(0).await;
+    lock_twice_and_obtain_cert2(&mut relaying).await;
+
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis() + 1);
+    lock_twice_and_obtain_cert2(&mut harness).await;
+
+    let relays = |harness: &ConsensusHarness| {
+        (
+            count_matching(harness.outputs(), is_send_cert1),
+            count_matching(harness.outputs(), is_send_cert2),
+        )
+    };
+    let (cert1_relays, cert2_relays) = relays(&harness);
+    assert!(cert1_relays > 0 && cert2_relays > 0);
+    assert_eq!(relays(&harness), relays(&relaying));
+    assert_eq!(
+        count_matching(harness.outputs(), is_send_certificate_hint),
+        0,
+        "a relayed certificate needs no hint"
+    );
+}
+
+/// A node wants a Cert2 until it holds it or has decided its view, and never
+/// one at or below the decide floor.
+#[tokio::test]
+async fn test_cert2_is_wanted_until_held_or_decided() {
+    let wants = |harness: &ConsensusHarness, view| {
+        harness
+            .consensus
+            .wants_cert2(ViewNumber::new(view), EpochNumber::genesis())
+    };
+    let mut harness = ConsensusHarness::new(0).await;
+    assert!(wants(&harness, 1) && wants(&harness, 2));
+    assert!(!wants(&harness, 0), "the genesis view is the decide floor");
+
+    lock_twice_and_obtain_cert2(&mut harness).await;
+
+    assert!(!wants(&harness, 2), "the node holds the Cert2 of view 2");
+    assert!(!wants(&harness, 1), "view 1 is decided");
+    assert!(wants(&harness, 3));
+}
+
+/// A withheld Cert2 that arrives for a view already decided is not announced,
+/// as a relayed one is not relayed: no peer can still need it to decide.
+#[tokio::test]
+async fn test_withheld_cert2_of_a_decided_view_is_not_announced() {
+    let mut harness = ConsensusHarness::new(0).await;
+    harness
+        .consensus
+        .withhold_certificates_from(EpochNumber::genesis());
+    let test_data = lock_twice_and_obtain_cert2(&mut harness).await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 1)),
+        "setup: view 1 is decided with the Cert2 of view 2"
+    );
+
+    harness.apply(test_data.views[0].cert2_input()).await;
+
+    assert_eq!(
+        count_matching(harness.outputs(), is_send_certificate_hint),
+        1,
+        "only the Cert2 of view 2 is announced"
+    );
+}
+
 /// A Cert2 arriving long after the node advanced past its view must still
 /// decide: view-change GC must not drop the decide inputs of undecided views.
 #[tokio::test]
@@ -3536,6 +3688,34 @@ async fn test_no_redecide_below_restart_anchor() {
         !any(harness.outputs(), is_leaf_decided),
         "a replayed certificate pair below the restart anchor must not re-decide"
     );
+}
+
+/// A restarted node is in the view after its high QC, the view its timer runs for.
+///
+/// Its timeout for that view is answered with a timeout vote. After all nodes restart, these
+/// votes are the only way past a leader that does not propose. The high QC is for a later
+/// view than the anchor: a timeout for the view after the anchor is answered wherever the
+/// node is.
+#[tokio::test]
+async fn restarted_node_times_out_the_view_after_its_high_qc() {
+    let test_data = TestData::new(4).await;
+    let anchor = &test_data.views[1];
+    let high_qc = &test_data.views[2];
+    let anchor_view = anchor.view_number;
+    let resume_view = high_qc.view_number + 1;
+
+    let mut harness = ConsensusHarness::restarted_from(
+        0,
+        anchor.proposal.data.clone(),
+        high_qc.cert1.clone(),
+        [high_qc.proposal.data.clone()],
+    )
+    .await;
+    harness.resume_from_restart(anchor_view, anchor_view + 1, high_qc.view_number);
+    assert_eq!(harness.consensus.current_view(), resume_view);
+
+    harness.apply(ConsensusInput::Timeout(resume_view)).await;
+    assert_eq!(count_matching(harness.outputs(), is_send_timeout_vote), 1);
 }
 
 /// A timeout for a view below `current_view` is ignored entirely: no
