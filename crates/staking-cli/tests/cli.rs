@@ -15,8 +15,17 @@ use espresso_types::{
     L1Client,
     v0_3::{Fetcher, RegisteredValidator},
 };
-use hotshot_contract_adapter::{sol_types::StakeTableV3, stake_table::StakeTableContractVersion};
-use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSPubKey, x25519};
+use hotshot_contract_adapter::{
+    sol_types::{StakeTableV3, StakeTableV4},
+    stake_table::StakeTableContractVersion,
+};
+use hotshot_types::{
+    addr::NetAddr,
+    light_client::StateKeyPair,
+    signature_key::BLSPubKey,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
+    x25519,
+};
 use predicates::{prelude::PredicateBooleanExt, str};
 use rand::{SeedableRng as _, rngs::StdRng};
 use serde::Deserialize;
@@ -54,6 +63,7 @@ mod common;
 #[case::v1(StakeTableContractVersion::V1)]
 #[case::v2(StakeTableContractVersion::V2)]
 #[case::v3(StakeTableContractVersion::V3)]
+#[case::v4(StakeTableContractVersion::V4)]
 #[tokio::test(flavor = "multi_thread")]
 async fn stake_table_versions(#[case] _version: StakeTableContractVersion) {}
 
@@ -619,17 +629,38 @@ async fn test_cli_update_consensus_keys(#[case] version: StakeTableContractVersi
     let mut rng = StdRng::from_seed([43u8; 32]);
     let new_keys = TestSystem::gen_keys(&mut rng);
 
+    let (bls_key, slh_dsa_args, expected_event) = match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => (
+            new_keys.bls.sign_key_ref().to_tagged_base64()?.to_string(),
+            vec![],
+            "ConsensusKeysUpdated",
+        ),
+        // V4 cannot change the BLS key, and rotates the SLH-DSA key with the Schnorr key.
+        StakeTableContractVersion::V4 => (
+            system.bls_private_key_str()?,
+            vec!["--slh-dsa-private-key".to_string(), new_slh_dsa_key_str()?],
+            "ConsensusKeysUpdatedV4",
+        ),
+    };
     system
         .cmd(Signer::Mnemonic)
         .arg("update-consensus-keys")
         .arg("--consensus-private-key")
-        .arg(new_keys.bls.sign_key_ref().to_tagged_base64()?.to_string())
+        .arg(bls_key)
         .arg("--state-private-key")
         .arg(new_keys.state.sign_key().to_tagged_base64()?.to_string())
+        .args(slh_dsa_args)
         .assert()
         .success()
-        .stdout(str::contains("ConsensusKeysUpdated"));
+        .stdout(str::contains(expected_event));
     Ok(())
+}
+
+/// A new SLH-DSA key, in the form `--slh-dsa-private-key` takes.
+fn new_slh_dsa_key_str() -> Result<String> {
+    Ok(SlhDsaPrivKey::generate()?.to_tagged_base64().to_string())
 }
 
 #[test_log::test(tokio::test)]
@@ -770,8 +801,9 @@ async fn test_cli_claim_withdrawal(#[case] version: StakeTableContractVersion) -
 
     let expected_event = match version {
         StakeTableContractVersion::V1 => "Withdrawal",
-        StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => "WithdrawalClaimed",
-        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
+        StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3
+        | StakeTableContractVersion::V4 => "WithdrawalClaimed",
     };
     system
         .cmd(Signer::Mnemonic)
@@ -795,8 +827,9 @@ async fn test_cli_claim_validator_exit(#[case] version: StakeTableContractVersio
 
     let expected_event = match version {
         StakeTableContractVersion::V1 => "Withdrawal",
-        StakeTableContractVersion::V2 | StakeTableContractVersion::V3 => "ValidatorExitClaimed",
-        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
+        StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3
+        | StakeTableContractVersion::V4 => "ValidatorExitClaimed",
     };
     system
         .cmd(Signer::Mnemonic)
@@ -815,12 +848,12 @@ async fn test_cli_stake_for_demo_default_num_validators(
 ) -> Result<()> {
     let system = TestSystem::deploy_version(version).await?;
 
-    system
+    let assert = system
         .cmd(Signer::Mnemonic)
         .arg("demo")
         .arg("stake")
-        .assert()
-        .success();
+        .assert();
+    assert_demo_stake(assert, version);
     Ok(())
 }
 
@@ -830,15 +863,32 @@ async fn test_cli_stake_for_demo_three_validators(
 ) -> Result<()> {
     let system = TestSystem::deploy_version(version).await?;
 
-    system
+    let assert = system
         .cmd(Signer::Mnemonic)
         .arg("demo")
         .arg("stake")
         .arg("--num-validators")
         .arg("3")
-        .assert()
-        .success();
+        .assert();
+    assert_demo_stake(assert, version);
     Ok(())
+}
+
+/// `demo stake` and `stake-for-demo` succeed on V1 to V3. Without `ESPRESSO_NODE_KEY_MNEMONIC` the
+/// demo keys hold no SLH-DSA key, so on StakeTable V4, which takes one, they fail and name the key.
+fn assert_demo_stake(assert: assert_cmd::assert::Assert, version: StakeTableContractVersion) {
+    match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => {
+            assert.success();
+        },
+        StakeTableContractVersion::V4 => {
+            assert
+                .failure()
+                .stderr(str::contains("SLH-DSA").and(str::contains("panicked").not()));
+        },
+    }
 }
 
 /// Assert that a `--metadata-network milk --metadata-hosts query-1,query-2,...` demo run registered
@@ -878,7 +928,17 @@ async fn assert_demo_metadata_uris(
             .into_iter()
             .map(|(event, _)| (event.account, event.metadataUri))
             .collect(),
-        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
+        // Without `ESPRESSO_NODE_KEY_MNEMONIC` the demo cannot register validators on V4
+        // (`assert_demo_stake`): none registered.
+        StakeTableContractVersion::V4 => {
+            let events = StakeTableV4::new(system.stake_table, &system.provider)
+                .ValidatorRegisteredV4_filter()
+                .from_block(0)
+                .query()
+                .await?;
+            assert_eq!(events.len(), 0);
+            return Ok(());
+        },
     };
 
     assert_eq!(registered.len(), num_validators as usize);
@@ -908,7 +968,7 @@ async fn test_cli_stake_for_demo_with_metadata_uris(
     let system = TestSystem::deploy_version(version).await?;
     let num_validators = 3u16;
 
-    system
+    let assert = system
         .cmd(Signer::Mnemonic)
         .arg("demo")
         .arg("stake")
@@ -918,8 +978,8 @@ async fn test_cli_stake_for_demo_with_metadata_uris(
         .arg("milk")
         .arg("--metadata-hosts")
         .arg("query-1,query-2,query-3")
-        .assert()
-        .success();
+        .assert();
+    assert_demo_stake(assert, version);
 
     assert_demo_metadata_uris(&system, version, num_validators).await
 }
@@ -931,7 +991,8 @@ async fn test_cli_stake_for_demo_with_mnemonic_env(
     let system = TestSystem::deploy_version(version).await?;
 
     let mut cmd = system.cmd(Signer::Mnemonic).into_inner();
-    cmd.env("ESPRESSO_NODE_KEY_MNEMONIC", DEV_MNEMONIC)
+    let assert = cmd
+        .env("ESPRESSO_NODE_KEY_MNEMONIC", DEV_MNEMONIC)
         .env_remove("ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_0")
         .env_remove("ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_0")
         .env_remove("ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_0")
@@ -939,8 +1000,9 @@ async fn test_cli_stake_for_demo_with_mnemonic_env(
         .arg("stake")
         .arg("--num-validators")
         .arg("1")
-        .assert()
-        .success();
+        .assert();
+    // The mnemonic gives the SLH-DSA key that StakeTable V4 registers, so every version succeeds.
+    assert.success();
     Ok(())
 }
 
@@ -1030,11 +1092,8 @@ async fn test_cli_deprecated_stake_for_demo_default(
 ) -> Result<()> {
     let system = TestSystem::deploy_version(version).await?;
 
-    system
-        .cmd(Signer::Mnemonic)
-        .arg("stake-for-demo")
-        .assert()
-        .success();
+    let assert = system.cmd(Signer::Mnemonic).arg("stake-for-demo").assert();
+    assert_demo_stake(assert, version);
     Ok(())
 }
 
@@ -1044,13 +1103,13 @@ async fn test_cli_deprecated_stake_for_demo_three_validators(
 ) -> Result<()> {
     let system = TestSystem::deploy_version(version).await?;
 
-    system
+    let assert = system
         .cmd(Signer::Mnemonic)
         .arg("stake-for-demo")
         .arg("--num-validators")
         .arg("3")
-        .assert()
-        .success();
+        .assert();
+    assert_demo_stake(assert, version);
     Ok(())
 }
 
@@ -1063,7 +1122,7 @@ async fn test_cli_deprecated_stake_for_demo_with_metadata_uris(
     let system = TestSystem::deploy_version(version).await?;
     let num_validators = 3u16;
 
-    system
+    let assert = system
         .cmd(Signer::Mnemonic)
         .arg("stake-for-demo")
         .arg("--num-validators")
@@ -1072,8 +1131,8 @@ async fn test_cli_deprecated_stake_for_demo_with_metadata_uris(
         .arg("milk")
         .arg("--metadata-hosts")
         .arg("query-1,query-2,query-3")
-        .assert()
-        .success();
+        .assert();
+    assert_demo_stake(assert, version);
 
     assert_demo_metadata_uris(&system, version, num_validators).await
 }
@@ -1273,15 +1332,30 @@ async fn test_cli_stake_table_full(#[case] version: StakeTableContractVersion) -
     let amount = parse_ether("1.123")?;
     system.delegate(amount).await?;
 
+    let validator_key = match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => "BLS_VER_KEY~ksjrqSN9jEvKOeCNNySv9Gcg7UjZvROpOm99zHov8SgxfzhLyno8IUfE1nxOBhGnajBmeTbchVI94ZUg5VLgAT2DBKXBnIC6bY9y2FBaK1wPpIQVgx99-fAzWqbweMsiXKFYwiT-0yQjJBXkWyhtCuTHT4l3CRok68mkobI09q0c",
+        // V4 registers no BLS key.
+        StakeTableContractVersion::V4 => "<no_bls_key>",
+    };
     let mut assertion = system
         .cmd(Signer::Mnemonic)
         .arg("stake-table")
         .assert()
         .success()
-        .stdout(str::contains("BLS_VER_KEY~ksjrqSN9jEvKOeCNNySv9Gcg7UjZvROpOm99zHov8SgxfzhLyno8IUfE1nxOBhGnajBmeTbchVI94ZUg5VLgAT2DBKXBnIC6bY9y2FBaK1wPpIQVgx99-fAzWqbweMsiXKFYwiT-0yQjJBXkWyhtCuTHT4l3CRok68mkobI09q0c comm=12.34 % stake=1.123000000000000000 ESP"))
-        .stdout(str::contains(" - Delegator 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266: stake=1.123000000000000000 ESP"));
+        .stdout(str::contains(format!(
+            "{validator_key} comm=12.34 % stake=1.123000000000000000 ESP"
+        )))
+        .stdout(str::contains(
+            " - Delegator 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266: stake=1.123000000000000000 \
+             ESP",
+        ));
 
-    if matches!(version, StakeTableContractVersion::V3) {
+    if matches!(
+        version,
+        StakeTableContractVersion::V3 | StakeTableContractVersion::V4
+    ) {
         assertion = assertion
             .stdout(str::contains(
                 " - X25519_PK~dhmbHhcLwJ8d83fT0i85vp9HMFY_AiOg3YlvTFBlhlft",
@@ -1303,22 +1377,31 @@ async fn test_cli_stake_table_compact(#[case] version: StakeTableContractVersion
     let amount = parse_ether("1.123")?;
     system.delegate(amount).await?;
 
+    let validator_key = match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => "BLS_VER_KEY~ksjrqSN9jEvKOeCNNySv9Gcg7UjZ..",
+        // V4 registers no BLS key.
+        StakeTableContractVersion::V4 => "<no_bls_key>..",
+    };
     let mut assertion = system
         .cmd(Signer::Mnemonic)
         .arg("stake-table")
         .arg("--compact")
         .assert()
         .success()
-        .stdout(str::contains(
-            "BLS_VER_KEY~ksjrqSN9jEvKOeCNNySv9Gcg7UjZ.. comm=12.34 % stake=1.123000000000000000 \
-             ESP",
-        ))
+        .stdout(str::contains(format!(
+            "{validator_key} comm=12.34 % stake=1.123000000000000000 ESP"
+        )))
         .stdout(str::contains(
             " - Delegator 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266: stake=1.123000000000000000 \
              ESP",
         ));
 
-    if matches!(version, StakeTableContractVersion::V3) {
+    if matches!(
+        version,
+        StakeTableContractVersion::V3 | StakeTableContractVersion::V4
+    ) {
         assertion = assertion
             .stdout(str::contains(
                 " - X25519_PK~dhmbHhcLwJ8d83fT0i85vp9HMFY_Ai..",
@@ -1788,7 +1871,10 @@ async fn test_cli_all_operations_manual_inspect(
         println!("{}", String::from_utf8_lossy(&output));
     }
 
-    if matches!(version, StakeTableContractVersion::V3) {
+    if matches!(
+        version,
+        StakeTableContractVersion::V3 | StakeTableContractVersion::V4
+    ) {
         let key = x25519::Keypair::generate().unwrap().public_key();
 
         let output = system
@@ -1835,6 +1921,14 @@ async fn test_cli_all_operations_manual_inspect(
 
     let mut rng = StdRng::from_seed([99u8; 32]);
     let new_keys = TestSystem::gen_keys(&mut rng);
+    let slh_dsa_args = match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => vec![],
+        StakeTableContractVersion::V4 => {
+            vec!["--slh-dsa-private-key".to_string(), new_slh_dsa_key_str()?]
+        },
+    };
     let output = system
         .cmd(Signer::Mnemonic)
         .arg("update-consensus-keys")
@@ -1842,6 +1936,7 @@ async fn test_cli_all_operations_manual_inspect(
         .arg(new_keys.bls.sign_key_ref().to_tagged_base64()?.to_string())
         .arg("--state-private-key")
         .arg(new_keys.state.sign_key().to_tagged_base64()?.to_string())
+        .args(slh_dsa_args)
         .assert()
         .success()
         .get_output()
@@ -3329,13 +3424,26 @@ async fn test_cli_stake_table_json(#[case] version: StakeTableContractVersion) -
         validator["account"],
         system.deployer_address.to_string().to_lowercase()
     );
-    assert_eq!(validator["stake_table_key"], system.bls_public_key_str());
+    match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => {
+            assert_eq!(validator["stake_table_key"], system.bls_public_key_str())
+        },
+        // V4 registers no BLS key.
+        StakeTableContractVersion::V4 => {
+            assert_eq!(validator["stake_table_key"], serde_json::Value::Null)
+        },
+    }
     assert_eq!(validator["commission"], 1234);
     assert_eq!(
         validator["delegators"][system.deployer_address.to_string().to_lowercase()],
         format!("{:#x}", parse_ether("1.123")?)
     );
-    if matches!(version, StakeTableContractVersion::V3) {
+    if matches!(
+        version,
+        StakeTableContractVersion::V3 | StakeTableContractVersion::V4
+    ) {
         assert!(!validator["x25519_key"].is_null());
         assert_eq!(validator["p2p_addr"], "127.0.0.1:8080");
     }
@@ -3574,32 +3682,46 @@ async fn test_cli_stake_table_entry_all_versions(
         .stdout(str::contains("  Stake: 1.5 ESP"))
         .stdout(str::contains("  Commission: 12.34 %"))
         .stdout(str::contains(format!(
-            "  Consensus public key: {}",
-            system.bls_public_key_str()
-        )))
-        .stdout(str::contains(format!(
             "  - {}: 1.5 ESP",
             system.deployer_address
         )));
+    let bls_key_line = format!("  Consensus public key: {}", system.bls_public_key_str());
 
-    // V1 has no metadata URI, and V3 is the first version with network config in the event.
+    // V1 has no metadata URI, V3 is the first version with network config in the event, and V4
+    // registers no BLS key.
     match version {
         StakeTableContractVersion::V1 => {
-            assertion.stdout(str::contains("  Metadata URI: not set"));
+            assertion
+                .stdout(str::contains(bls_key_line))
+                .stdout(str::contains("  Metadata URI: not set"));
         },
         StakeTableContractVersion::V2 => {
-            assertion.stdout(str::contains(
-                "  Metadata URI: https://example.com/metadata",
-            ));
+            assertion
+                .stdout(str::contains(bls_key_line))
+                .stdout(str::contains(
+                    "  Metadata URI: https://example.com/metadata",
+                ));
         },
         StakeTableContractVersion::V3 => {
             assertion
+                .stdout(str::contains(bls_key_line))
                 .stdout(str::contains(
                     "  Metadata URI: https://example.com/metadata",
                 ))
                 .stdout(str::contains("  p2p address: 127.0.0.1:8080"));
         },
-        StakeTableContractVersion::V4 => unimplemented!("no V4 case yet"),
+        StakeTableContractVersion::V4 => {
+            assertion
+                .stdout(str::contains("  Consensus public key: not set"))
+                .stdout(str::contains(
+                    "  Metadata URI: https://example.com/metadata",
+                ))
+                .stdout(str::contains("  p2p address: 127.0.0.1:8080"))
+                .stdout(str::contains(format!(
+                    "  SLH-DSA public key: {}",
+                    system.slh_dsa_key.public_key()
+                )));
+        },
     }
 
     Ok(())
@@ -3790,19 +3912,49 @@ async fn test_cli_update_consensus_keys_with_espresso_mnemonic(
     let system = TestSystem::deploy_version(version).await?;
     system.register_validator().await?;
 
-    system
+    let cmd = system
         .cmd(Signer::Mnemonic)
         .args(["update-consensus-keys", "--espresso-mnemonic", DEV_MNEMONIC])
-        .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()])
-        .assert()
-        .success()
-        .stdout(str::contains("ConsensusKeysUpdated"));
+        .args(["--espresso-key-index", &ESPRESSO_KEY_INDEX.to_string()]);
 
     let keys = espresso_keys(ESPRESSO_KEY_INDEX);
-    assert_eq!(
-        fetch_validator(&system).await?.stake_table_key,
-        Some(BLSPubKey::from(&keys.staking))
-    );
+    match version {
+        StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3 => {
+            cmd.assert()
+                .success()
+                .stdout(str::contains("ConsensusKeysUpdated"));
+
+            assert_eq!(
+                fetch_validator(&system).await?.stake_table_key,
+                Some(BLSPubKey::from(&keys.staking))
+            );
+        },
+        // The validator registered on V4 without a BLS key, so the mnemonic's is not sent.
+        StakeTableContractVersion::V4 => {
+            cmd.assert()
+                .success()
+                .stdout(str::contains("ConsensusKeysUpdatedV4"))
+                .stderr(str::contains(
+                    "registered without a BLS key, so the BLS key given is not sent",
+                ));
+
+            let validator = fetch_validator(&system).await?;
+            assert_eq!(validator.stake_table_key, None);
+            assert_eq!(
+                validator.state_ver_key,
+                Some(StateKeyPair::from_sign_key(keys.state).ver_key())
+            );
+            let slh_dsa = keys
+                .slh_dsa
+                .context("the mnemonic derives an SLH-DSA key")?;
+            assert_eq!(
+                validator.slh_dsa_key.map(SlhDsaPubKey::from),
+                Some(slh_dsa.public_key())
+            );
+        },
+    }
 
     Ok(())
 }
@@ -3891,6 +4043,7 @@ fn conflicting_value(flag: &str) -> Result<String> {
         "--state-private-key" => keys.state.sign_key().to_tagged_base64()?.to_string(),
         "--node-signatures" => "/dev/null".to_string(),
         "--x25519-key" => keys.x25519.public_key().to_string(),
+        "--slh-dsa-private-key" => new_slh_dsa_key_str()?,
         _ => unreachable!("no value for {flag}"),
     })
 }
@@ -3918,6 +4071,9 @@ fn conflicting_value(flag: &str) -> Result<String> {
     &["export-node-signatures", "--address", "0x1234567890123456789012345678901234567890"],
     "--state-private-key"
 )]
+#[case::register_slh_dsa(&["register-validator", "--commission", "12.34"], "--slh-dsa-private-key")]
+#[case::update_consensus_keys_slh_dsa(&["update-consensus-keys"], "--slh-dsa-private-key")]
+#[case::update_slh_dsa_key(&["update-slh-dsa-key"], "--slh-dsa-private-key")]
 #[test_log::test]
 fn test_cli_espresso_mnemonic_conflicts(
     #[case] command: &[&str],
@@ -3956,6 +4112,10 @@ fn test_cli_espresso_mnemonic_conflicts(
 #[case::staking("ESPRESSO_NODE_PRIVATE_STAKING_KEY", "BLS_SIGNING_KEY~AAAA")]
 #[case::state("ESPRESSO_NODE_PRIVATE_STATE_KEY", "SCHNORR_SIGNING_KEY~AAAA")]
 #[case::x25519("ESPRESSO_NODE_PRIVATE_X25519_KEY", "X25519_PRIV_KEY~AAAA")]
+#[case::slh_dsa(
+    "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
+    "SLH_DSA_SHA2_128F_SIGNING_KEY~AAAA"
+)]
 #[case::key_file("ESPRESSO_NODE_KEY_FILE", "/dev/null")]
 #[test_log::test]
 fn test_cli_espresso_mnemonic_rejects_node_key_overrides(
@@ -4011,6 +4171,35 @@ fn test_cli_espresso_key_index_requires_mnemonic(#[case] from_env: bool) {
     cmd.assert()
         .failure()
         .stderr(str::contains("--espresso-mnemonic <ESPRESSO_MNEMONIC>"));
+}
+
+/// `SLH_DSA_PRIVATE_KEY` in the environment conflicts with `--espresso-mnemonic` as the flag does,
+/// so a stale key there cannot replace the mnemonic's. The error does not echo the key.
+#[rstest::rstest]
+#[case::register_validator(&["register-validator", "--commission", "12.34"])]
+#[case::update_consensus_keys(&["update-consensus-keys"])]
+#[case::update_slh_dsa_key(&["update-slh-dsa-key"])]
+#[test_log::test]
+fn test_cli_espresso_mnemonic_conflicts_with_slh_dsa_key_env(
+    #[case] command: &[&str],
+) -> Result<()> {
+    let key = new_slh_dsa_key_str()?;
+    let (_, secret) = key.split_once('~').context("a tagged base64 key")?;
+
+    base_cmd()
+        .env("SLH_DSA_PRIVATE_KEY", &key)
+        .args(command)
+        .args(["--espresso-mnemonic", DEV_MNEMONIC])
+        .assert()
+        .failure()
+        .stderr(
+            str::contains("cannot be used with")
+                .and(str::contains("--espresso-mnemonic"))
+                .and(str::contains("--slh-dsa-private-key"))
+                .and(str::contains(secret).not()),
+        );
+
+    Ok(())
 }
 
 /// A mistyped phrase must not be echoed: stderr reaches shell history, CI logs and journals.
