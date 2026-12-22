@@ -49,6 +49,10 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// verifier rejected, is not asked for [`SILENCE`]. That does not bound
 /// how many requests a peer that announces falsely draws before one of its
 /// deadlines passes. See [`SILENCE`].
+///
+/// A copy cannot be verified before the stake table of its epoch is loaded,
+/// and neither could another. Once [`MAX_ASKED`] answers wait for one, the
+/// node asks nobody else for the certificate until it is loaded.
 pub struct CertificateFetcher<T: NodeType> {
     /// The newest view whose fetches have been dropped. Repeated hints
     /// must not bring them back between view changes.
@@ -100,9 +104,10 @@ impl<T: NodeType> CertificateFetcher<T> {
     /// The requests to send at `now`, as the peer to ask and what to ask for.
     ///
     /// `wanted` says whether this node still lacks the certificate of a kind
-    /// at a view and epoch, and whether it has a copy of it to verify. A fetch
-    /// of one it no longer lacks ends here, which is how a certificate that
-    /// arrives in time costs no request.
+    /// at a view and epoch, and whether it has a copy of it that it can
+    /// verify, or will once a stake table is loaded. A fetch of one it no
+    /// longer lacks ends here, which is how a certificate that arrives in
+    /// time costs no request.
     pub fn requests(
         &mut self,
         now: Instant,
@@ -158,6 +163,9 @@ impl<T: NodeType> CertificateFetcher<T> {
     /// of its epoch is loaded, is not silenced. A silenced peer stays on
     /// record, and an answer it sends later is still taken; it does not end
     /// the silence.
+    ///
+    /// While [`MAX_ASKED`] answers wait for a stake table, their peers stay
+    /// waited for, so that nobody else is asked. See [`Fetch::settle`].
     fn settle(
         &mut self,
         now: Instant,
@@ -190,9 +198,12 @@ pub enum Wanted {
     No,
     /// It lacks the certificate and has no copy of it to verify.
     Yes,
-    /// It lacks the certificate but has a copy of it to verify: one being
-    /// verified, or one waiting for the stake table of its epoch.
+    /// It lacks the certificate but has a copy of it to verify, and the
+    /// stake table to verify it with.
     Verifying,
+    /// It lacks the certificate, and the copies it has of it all wait for a
+    /// stake table that is not loaded. Another copy would wait as well.
+    AwaitingStakeTable,
 }
 
 /// What a fetch is of: the certificate of one kind at one view and epoch.
@@ -246,7 +257,9 @@ enum Answer {
     Overdue,
     /// One came and was taken, and nothing more is taken from the peer. If it
     /// came before the deadline, the peer is still waited for until then, so
-    /// that nobody else is asked while its answer is verified.
+    /// that nobody else is asked while its answer is verified. The deadline
+    /// is put off while the answer waits for a stake table with enough
+    /// others. See [`Fetch::settle`].
     Taken(Option<Instant>),
     /// One came and was taken, and the verifier rejected it.
     Rejected,
@@ -372,6 +385,13 @@ impl<T: NodeType> Fetch<T> {
     /// that have just failed to deliver. From then on [`MAX_ASKED`] peers are
     /// waited for at a time. A peer whose answer is still being verified at
     /// its deadline only stops being waited for, so one more is asked.
+    ///
+    /// An answer that waits for a stake table is not being verified, and one
+    /// more would wait with it. Once [`MAX_ASKED`] are taken, every call puts
+    /// the deadlines of their peers off to [`FETCH_RETRY`] from `now`, so
+    /// that nobody else is asked. Nothing tells the fetch that the stake
+    /// table was loaded, so that deadline is also when it looks again, and
+    /// what is left of it then is the time the answers have to be verified.
     fn settle(&mut self, now: Instant, wanted: Wanted) -> Vec<T::SignatureKey> {
         let mut failed = Vec::new();
         for (peer, asked) in &mut self.asked {
@@ -384,7 +404,23 @@ impl<T: NodeType> Fetch<T> {
         if !failed.is_empty() {
             self.width = MAX_ASKED;
         }
+        if wanted == Wanted::AwaitingStakeTable && self.taken().count() >= MAX_ASKED {
+            for waited_until in self.taken() {
+                *waited_until = Some(now + FETCH_RETRY);
+            }
+        }
         failed
+    }
+
+    /// Until when each peer whose answer was taken, and not rejected, is
+    /// waited for.
+    fn taken(&mut self) -> impl Iterator<Item = &mut Option<Instant>> + '_ {
+        self.asked
+            .values_mut()
+            .filter_map(|asked| match &mut asked.answer {
+                Answer::Taken(waited_until) => Some(waited_until),
+                Answer::Due(_) | Answer::Overdue | Answer::Rejected => None,
+            })
     }
 
     /// How many asked peers are waited for: those whose deadline is ahead.
@@ -477,6 +513,28 @@ mod tests {
             fetcher.hint(id, key(announcer), start);
         }
         fetcher
+    }
+
+    /// The node lacks every certificate, and has copies of each that wait
+    /// for a stake table.
+    fn awaiting(_: CertificateKind, _: ViewNumber, _: EpochNumber) -> Wanted {
+        Wanted::AwaitingStakeTable
+    }
+
+    /// A fetcher that `announcers` sent a hint for `id` at `start`, and that
+    /// asked `MAX_ASKED` of them, one per `FETCH_RETRY`, each of which
+    /// answered with a copy that waits for a stake table. Also the deadline
+    /// of the last one asked.
+    fn held(id: CertificateId<TestTypes>, announcers: u64, start: Instant) -> (Fetcher, Instant) {
+        let mut fetcher = hinted(id, announcers, start);
+        let mut now = start + FETCH_GRACE;
+        for _ in 0..MAX_ASKED {
+            let requests = fetcher.requests(now, awaiting);
+            assert_eq!(requests.len(), 1, "setup: one more peer per deadline");
+            assert!(fetcher.response(&id, &requests[0].0));
+            now += FETCH_RETRY;
+        }
+        (fetcher, now)
     }
 
     /// Nothing is asked during the grace period, and one announcer after it,
@@ -577,6 +635,95 @@ mod tests {
         assert!(fetcher.silenced.contains_key(&answered));
         assert_eq!(next.len(), MAX_ASKED, "{next:?}");
         assert!(!fetcher.response(&id(3, 1), &answered), "a second answer");
+    }
+
+    /// Answers that wait for a stake table cannot be verified before it is
+    /// loaded, and neither could one more: once `MAX_ASKED` are taken nobody
+    /// else is asked while that lasts, however many announcers are left.
+    #[tokio::test]
+    async fn nobody_else_is_asked_while_max_asked_answers_await_a_stake_table() {
+        let start = Instant::now();
+        let announcers = 3 * MAX_ASKED as u64;
+        let (mut fetcher, deadline) = held(id(3, 1), announcers, start);
+
+        for retry in 0..2 * MAX_ASKED as u32 {
+            let more = fetcher.requests(deadline + retry * FETCH_RETRY, awaiting);
+            assert!(more.is_empty(), "asked for one more copy: {more:?}");
+        }
+        assert!(fetcher.silenced.is_empty());
+        assert!(
+            (0..announcers).all(|peer| !fetcher.response(&id(3, 1), &key(peer))),
+            "one more copy is taken"
+        );
+    }
+
+    /// Nothing tells a fetch that the stake table its answers wait for is
+    /// loaded, so it looks again after `FETCH_RETRY`. It is never due at a
+    /// time already past, though it has announcers left to ask: the
+    /// coordinator would not rest.
+    #[tokio::test]
+    async fn a_fetch_awaiting_a_stake_table_is_due_when_it_looks_again() {
+        let start = Instant::now();
+        let (mut fetcher, deadline) = held(id(3, 1), 2 * MAX_ASKED as u64, start);
+
+        for retry in 0..3 {
+            let now = deadline + retry * FETCH_RETRY;
+            assert!(fetcher.requests(now, awaiting).is_empty());
+            assert_eq!(fetcher.next_due(), Some(now + FETCH_RETRY));
+
+            fetcher.hint(id(3, 1), key(100 + u64::from(retry)), now);
+            assert_eq!(fetcher.next_due(), Some(now + FETCH_RETRY), "a new hint");
+        }
+    }
+
+    /// Once the stake table is loaded the answers are verified. They have
+    /// until the fetch looks again for that, and only then is one more
+    /// announcer asked, as for any answer still being verified.
+    #[tokio::test]
+    async fn answers_that_awaited_a_stake_table_get_time_to_be_verified() {
+        let start = Instant::now();
+        let (mut fetcher, deadline) = held(id(3, 1), 2 * MAX_ASKED as u64, start);
+        assert!(fetcher.requests(deadline, awaiting).is_empty());
+
+        let early = fetcher.requests(deadline + FETCH_RETRY / 2, verifying);
+        assert!(early.is_empty(), "asked while they are verified: {early:?}");
+
+        let next = fetcher.requests(deadline + FETCH_RETRY, verifying);
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert!(fetcher.silenced.is_empty());
+    }
+
+    /// Should the verifier reject the answers once the stake table is
+    /// loaded, the fetch finds out when it looks again: their peers are
+    /// silenced, and `MAX_ASKED` others asked if there are any.
+    #[tokio::test]
+    async fn answers_that_awaited_a_stake_table_can_be_rejected() {
+        let start = Instant::now();
+        for others in [0, MAX_ASKED] {
+            let announcers = (MAX_ASKED + others) as u64;
+            let (mut fetcher, deadline) = held(id(3, 1), announcers, start);
+            assert!(fetcher.requests(deadline, awaiting).is_empty());
+
+            let again = fetcher.next_due().expect("the fetch looks again");
+            let next = fetcher.requests(again, always);
+            assert_eq!(fetcher.silenced.len(), MAX_ASKED);
+            let asked: HashSet<_> = next.iter().map(|(peer, _)| *peer).collect();
+            assert_eq!(asked.len(), others);
+            assert!(asked.is_disjoint(&fetcher.silenced.keys().copied().collect()));
+        }
+    }
+
+    /// Should one of the answers be the certificate, the fetch ends when it
+    /// looks again, and nobody is silenced.
+    #[tokio::test]
+    async fn a_fetch_awaiting_a_stake_table_ends_with_the_certificate() {
+        let start = Instant::now();
+        let (mut fetcher, deadline) = held(id(3, 1), 2 * MAX_ASKED as u64, start);
+        assert!(fetcher.requests(deadline, awaiting).is_empty());
+
+        let again = fetcher.next_due().expect("the fetch looks again");
+        assert!(fetcher.requests(again, never).is_empty());
+        assert!(fetcher.fetches.is_empty() && fetcher.silenced.is_empty());
     }
 
     /// A holder announces once. Hints from before and during its silence
