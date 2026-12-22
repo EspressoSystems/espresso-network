@@ -3128,7 +3128,7 @@
 <a href=#3128 id=3128 data-nosnippet>3128</a>    /// validator has an SLH-DSA key.
 <a href=#3129 id=3129 data-nosnippet>3129</a>    </span><span class="attr">#[test]
 <a href=#3130 id=3130 data-nosnippet>3130</a>    </span><span class="kw">fn </span>test_quorum_below_slh_dsa_version_names_members_by_bls_key() {
-<a href=#3131 id=3131 data-nosnippet>3131</a>        <span class="kw">use </span>versions::MAX_SUPPORTED_VERSION;
+<a href=#3131 id=3131 data-nosnippet>3131</a>        <span class="kw">use </span>versions::TIMEOUT_EPOCH_VERSION;
 <a href=#3132 id=3132 data-nosnippet>3132</a>
 <a href=#3133 id=3133 data-nosnippet>3133</a>        <span class="kw">let </span>validators = [<span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>].map(validator_with_slh_dsa_key);
 <a href=#3134 id=3134 data-nosnippet>3134</a>        <span class="kw">let </span>state = state_of(validators.clone());
@@ -3143,7 +3143,7 @@
 <a href=#3143 id=3143 data-nosnippet>3143</a>        <span class="kw">for </span>version <span class="kw">in </span>[
 <a href=#3144 id=3144 data-nosnippet>3144</a>            DRB_AND_HEADER_UPGRADE_VERSION,
 <a href=#3145 id=3145 data-nosnippet>3145</a>            NEW_PROTOCOL_VERSION,
-<a href=#3146 id=3146 data-nosnippet>3146</a>            MAX_SUPPORTED_VERSION,
+<a href=#3146 id=3146 data-nosnippet>3146</a>            TIMEOUT_EPOCH_VERSION,
 <a href=#3147 id=3147 data-nosnippet>3147</a>        ] {
 <a href=#3148 id=3148 data-nosnippet>3148</a>            <span class="kw">let </span>quorum: Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; =
 <a href=#3149 id=3149 data-nosnippet>3149</a>                stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, version).unwrap().into();
@@ -3155,7 +3155,7 @@
 <a href=#3155 id=3155 data-nosnippet>3155</a>    /// is in the quorum from `SLH_DSA_VERSION` on, named by its SLH-DSA key.
 <a href=#3156 id=3156 data-nosnippet>3156</a>    </span><span class="attr">#[test]
 <a href=#3157 id=3157 data-nosnippet>3157</a>    </span><span class="kw">fn </span>test_quorum_at_slh_dsa_version_includes_validator_without_bls_key() {
-<a href=#3158 id=3158 data-nosnippet>3158</a>        <span class="kw">use </span>versions::{MAX_SUPPORTED_VERSION, SLH_DSA_VERSION};
+<a href=#3158 id=3158 data-nosnippet>3158</a>        <span class="kw">use </span>versions::{SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION};
 <a href=#3159 id=3159 data-nosnippet>3159</a>
 <a href=#3160 id=3160 data-nosnippet>3160</a>        <span class="kw">let </span>without_bls_key = RegisteredValidator {
 <a href=#3161 id=3161 data-nosnippet>3161</a>            stake_table_key: <span class="prelude-val">None</span>,
@@ -3165,7 +3165,7 @@
 <a href=#3165 id=3165 data-nosnippet>3165</a>        <span class="kw">let </span>state = state_of([without_bls_key.clone(), with_both_keys.clone()]);
 <a href=#3166 id=3166 data-nosnippet>3166</a>
 <a href=#3167 id=3167 data-nosnippet>3167</a>        <span class="kw">let </span>quorum: Vec&lt;StakeTableEntry&lt;PubKey&gt;&gt; =
-<a href=#3168 id=3168 data-nosnippet>3168</a>            stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, MAX_SUPPORTED_VERSION)
+<a href=#3168 id=3168 data-nosnippet>3168</a>            stake_table_state_to_quorum(<span class="kw-2">&amp;</span>state, TIMEOUT_EPOCH_VERSION)
 <a href=#3169 id=3169 data-nosnippet>3169</a>                .unwrap()
 <a href=#3170 id=3170 data-nosnippet>3170</a>                .into();
 <a href=#3171 id=3171 data-nosnippet>3171</a>        <span class="macro">assert_eq!</span>(
