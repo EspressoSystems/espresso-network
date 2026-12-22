@@ -32,7 +32,7 @@ use hotshot_types::{
         vid_commitment, vid_disperse::vid_total_weight_of_stakes,
     },
     message::UpgradeLock,
-    signature_key::SchnorrPubKey,
+    signature_key::{BLSPubKey, SchnorrPubKey},
     simple_certificate::{NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate},
     simple_vote::{
         NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
@@ -463,7 +463,8 @@ struct InnerTestClient {
     invalid_proofs: HashSet<usize>,
     swapped_leaves: HashMap<usize, usize>,
     invalid_payloads: HashSet<usize>,
-    quorum: Vec<(PrivKey, AuthenticatedValidator<PubKey>)>,
+    omitted_namespace_proofs: HashSet<usize>,
+    quorum: Vec<(PrivKey, AuthenticatedValidator<BLSPubKey>)>,
     #[derivative(Default(value = "3"))]
     first_epoch_with_dynamic_stake_table: u64,
     missing_quorums: HashSet<u64>,
@@ -490,6 +491,8 @@ struct InnerTestClient {
     /// Whether validators register a network key and address, as selection asks for from
     /// `NEW_PROTOCOL_VERSION` on.
     network_info: bool,
+    /// Whether `cert2` serves the `Certificate2`s in `cert2s`, rather than reporting none.
+    serve_cert2s: bool,
 }
 
 impl InnerTestClient {
@@ -500,15 +503,17 @@ impl InnerTestClient {
         }
     }
 
-    fn quorum_for_epoch(&mut self, epoch: u64) -> &[(PrivKey, AuthenticatedValidator<PubKey>)] {
+    fn quorum_for_epoch(&mut self, epoch: u64) -> &[(PrivKey, AuthenticatedValidator<BLSPubKey>)] {
         // For testing purposes, we will say that one new node joins the quorum each epoch. The
         // static stake table used before the first epoch with dynamic stake is the same as the
         // stake table used in that epoch.
         let quorum_size = max(epoch, self.first_epoch_with_dynamic_stake_table) as usize;
 
         while self.quorum.len() < quorum_size {
-            let (stake_table_key, priv_key) =
-                PubKey::generated_from_seed_indexed(Default::default(), self.quorum.len() as u64);
+            let (stake_table_key, priv_key) = BLSPubKey::generated_from_seed_indexed(
+                Default::default(),
+                self.quorum.len() as u64,
+            );
             let (state_ver_key, _) = SchnorrPubKey::generated_from_seed_indexed(
                 Default::default(),
                 self.quorum.len() as u64,
@@ -519,7 +524,7 @@ impl InnerTestClient {
             let index = (self.quorum.len() as u64 + 1).to_be_bytes();
             let mut x25519_key = [1u8; 32];
             x25519_key[..8].copy_from_slice(&index);
-            let validator: AuthenticatedValidator<PubKey> = RegisteredValidator {
+            let validator: AuthenticatedValidator<BLSPubKey> = RegisteredValidator {
                 account: Address::left_padding_from(&index),
                 stake_table_key: Some(stake_table_key),
                 state_ver_key: Some(state_ver_key),
@@ -533,6 +538,7 @@ impl InnerTestClient {
                 p2p_addr: self
                     .network_info
                     .then(|| "127.0.0.1:9000".parse::<NetAddr>().unwrap()),
+                slh_dsa_key: None,
             }
             .try_into()
             .expect("authenticated validator");
@@ -550,7 +556,7 @@ impl InnerTestClient {
         let mut used_x25519_keys = HashSet::default();
         for (_, validator) in quorum {
             validators.insert(validator.account, validator.clone().into());
-            used_bls_keys.insert(*validator.stake_table_key());
+            used_bls_keys.insert(validator.stake_table_key.unwrap());
             used_schnorr_keys.insert(validator.state_ver_key().clone());
             used_x25519_keys.extend(validator.x25519_key);
         }
@@ -561,6 +567,7 @@ impl InnerTestClient {
             used_bls_keys,
             used_schnorr_keys,
             used_x25519_keys,
+            Default::default(),
         );
         state.commit()
     }
@@ -583,7 +590,7 @@ impl InnerTestClient {
             let mut total_stake = U256::ZERO;
             for validator in &stake_table {
                 stake_entries.push(StakeTableEntry {
-                    stake_key: *validator.stake_table_key(),
+                    stake_key: validator.stake_table_key.unwrap().into(),
                     stake_amount: validator.stake,
                 });
                 total_stake += validator.stake;
@@ -664,7 +671,7 @@ impl InnerTestClient {
                 let mut next_total = U256::ZERO;
                 for validator in &next_validators {
                     next_entries.push(StakeTableEntry {
-                        stake_key: *validator.stake_table_key(),
+                        stake_key: validator.stake_table_key.unwrap().into(),
                         stake_amount: validator.stake,
                     });
                     next_total += validator.stake;
@@ -739,24 +746,7 @@ impl InnerTestClient {
                     epoch,
                     block_number: i as u64,
                 };
-                let vote2_data_comm = VersionedVoteData::new_infallible(
-                    vote2_data.clone(),
-                    view_number,
-                    &UpgradeLock::<SeqTypes>::new(upgrade),
-                )
-                .commit();
-                let cert2_sigs = quorum
-                    .iter()
-                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref(), SchemeId::Bls).unwrap())
-                    .enumerate()
-                    .collect::<BTreeMap<_, _>>();
-                let cert2_assembled = PubKey::assemble(&pp, &cert2_sigs).unwrap();
-                let cert2 = Certificate2::<SeqTypes>::create_signed_certificate(
-                    vote2_data_comm,
-                    vote2_data,
-                    cert2_assembled,
-                    view_number,
-                );
+                let cert2 = self.sign_cert2(vote2_data, view_number);
                 self.cert2s.insert(i, cert2);
             }
 
@@ -770,6 +760,41 @@ impl InnerTestClient {
         }
 
         self.leaves[height].clone()
+    }
+
+    /// A `Certificate2` over `data`, signed by the whole quorum of `data.epoch`.
+    fn sign_cert2(
+        &mut self,
+        data: Vote2Data<SeqTypes>,
+        view_number: ViewNumber,
+    ) -> Certificate2<SeqTypes> {
+        let upgrade = Upgrade::trivial(self.version_at(data.block_number));
+        let (keys, validators): (Vec<_>, Vec<_>) =
+            self.quorum_for_epoch(*data.epoch).iter().cloned().unzip();
+        let mut entries = vec![];
+        let mut total_stake = U256::ZERO;
+        for validator in &validators {
+            entries.push(StakeTableEntry {
+                stake_key: validator.stake_table_key.unwrap().into(),
+                stake_amount: validator.stake,
+            });
+            total_stake += validator.stake;
+        }
+        let pp = PubKey::public_parameter(&entries, supermajority_threshold(total_stake));
+
+        let data_comm = VersionedVoteData::new_infallible(
+            data.clone(),
+            view_number,
+            &UpgradeLock::<SeqTypes>::new(upgrade),
+        )
+        .commit();
+        let sigs = keys
+            .iter()
+            .map(|key| PubKey::sign(key, data_comm.as_ref(), SchemeId::Bls).unwrap())
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        let signature = PubKey::assemble(&pp, &sigs).unwrap();
+        Certificate2::<SeqTypes>::create_signed_certificate(data_comm, data, signature, view_number)
     }
 
     fn leaf_height(&self, req: LeafRequest) -> Result<usize> {
@@ -844,7 +869,7 @@ impl TestClient {
                 .quorum_for_epoch(1)
                 .iter()
                 .map(|(_, validator)| StakeTableEntry {
-                    stake_key: *validator.stake_table_key(),
+                    stake_key: validator.stake_table_key.unwrap().into(),
                     stake_amount: validator.stake,
                 })
                 .collect(),
@@ -896,6 +921,11 @@ impl TestClient {
         inner.leaf(height, self.epoch_height, None).await
     }
 
+    pub async fn omit_namespace_proofs(&self, for_height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.omitted_namespace_proofs.insert(for_height);
+    }
+
     pub async fn return_invalid_proof(&self, for_height: usize) {
         let mut inner = self.inner.lock().await;
         inner.invalid_proofs.insert(for_height);
@@ -912,7 +942,7 @@ impl TestClient {
             .quorum_for_epoch(*epoch)
             .iter()
             .map(|(_, validator)| StakeTableEntry {
-                stake_key: *validator.stake_table_key(),
+                stake_key: validator.stake_table_key.unwrap().into(),
                 stake_amount: validator.stake,
             })
             .collect()
@@ -973,6 +1003,11 @@ impl TestClient {
         inner.fail_header_proofs = true;
     }
 
+    /// Serve `Certificate2`s from `cert2`, like a server that stores them. Off by default.
+    pub async fn serve_cert2s(&self) {
+        self.inner.lock().await.serve_cert2s = true;
+    }
+
     /// Have validators register a network key and address. Call it before anything asks
     /// for a quorum.
     pub async fn register_network_info(&self) {
@@ -1006,6 +1041,35 @@ impl TestClient {
         let mut inner = self.inner.lock().await;
         inner.leaf(height, self.epoch_height, None).await;
         inner.cert2s.remove(&height);
+    }
+
+    /// Replace the `Certificate2` finalizing the leaf at `height` with one that claims `epoch`
+    /// and is validly signed by that epoch's quorum.
+    pub async fn sign_cert2_with_epoch(&self, height: usize, epoch: EpochNumber) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        let cert2 = inner.cert2s[&height].clone();
+        let data = Vote2Data {
+            epoch,
+            ..cert2.data
+        };
+        let cert2 = inner.sign_cert2(data, cert2.view_number);
+        inner.cert2s.insert(height, cert2);
+    }
+
+    /// Add a `Certificate2` finalizing the leaf at `height`, signed by its epoch's quorum, even
+    /// where the leaf's version is below `NEW_PROTOCOL_VERSION` and no honest node signs one.
+    pub async fn sign_cert2_for_leaf(&self, height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        let leaf = inner.leaves[height].leaf().clone();
+        let data = Vote2Data {
+            leaf_commit: leaf.commit(),
+            epoch: EpochNumber::new(epoch_from_block_number(height as u64, self.epoch_height)),
+            block_number: height as u64,
+        };
+        let cert2 = inner.sign_cert2(data, leaf.view_number());
+        inner.cert2s.insert(height, cert2);
     }
 }
 
@@ -1322,6 +1386,10 @@ impl Client for TestClient {
             // Mirror the server: only include namespaces actually present in the block.
             let present: Vec<_> = {
                 let inner = self.inner.lock().await;
+                if inner.omitted_namespace_proofs.contains(&(i as usize)) {
+                    proofs.push(HashMap::new());
+                    continue;
+                }
                 let ns_table = inner.leaves[i as usize].header().ns_table().clone();
                 namespaces
                     .iter()
@@ -1338,19 +1406,24 @@ impl Client for TestClient {
         Ok(proofs)
     }
 
-    async fn cert2(&self, _height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
-        Ok(None)
+    async fn cert2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
+        let mut inner = self.inner.lock().await;
+        if !inner.serve_cert2s {
+            return Ok(None);
+        }
+        inner.leaf(height as usize, self.epoch_height, None).await;
+        Ok(inner.cert2s.get(&(height as usize)).cloned())
     }
 }
 
 /// The events that register `validator`, delegate its stake and set its network keys.
 pub fn register_validator_events(
     events: &mut Vec<StakeTableEvent>,
-    validator: &AuthenticatedValidator<PubKey>,
+    validator: &AuthenticatedValidator<BLSPubKey>,
 ) {
     events.push(StakeTableEvent::Register(ValidatorRegistered {
         account: validator.account,
-        blsVk: (*validator.stake_table_key()).into(),
+        blsVk: validator.stake_table_key.unwrap().into(),
         schnorrVk: validator.state_ver_key().clone().into(),
         commission: validator.commission,
     }));
@@ -1375,14 +1448,14 @@ pub fn register_validator_events(
     }
 }
 
-pub fn random_validator() -> AuthenticatedValidator<PubKey> {
+pub fn random_validator() -> AuthenticatedValidator<BLSPubKey> {
     let account = Address::random();
     let mut seed = [0; 32];
     rand::thread_rng().fill_bytes(&mut seed);
     let stake = U256::from(rand::thread_rng().next_u64());
     RegisteredValidator {
         account,
-        stake_table_key: Some(PubKey::generated_from_seed_indexed(seed, 0).0),
+        stake_table_key: Some(BLSPubKey::generated_from_seed_indexed(seed, 0).0),
         state_ver_key: Some(SchnorrPubKey::generated_from_seed_indexed(seed, 0).0),
         stake,
         commission: 1,
@@ -1390,6 +1463,7 @@ pub fn random_validator() -> AuthenticatedValidator<PubKey> {
         authenticated: true,
         x25519_key: None,
         p2p_addr: None,
+        slh_dsa_key: None,
     }
     .try_into()
     .expect("authenticated validator")

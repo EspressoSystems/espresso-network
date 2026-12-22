@@ -11,7 +11,7 @@ use espresso_api::v1::{
 };
 use espresso_types::{
     Certificate2, FeeAccount, FeeAccountProof, FeeMerkleTree, Leaf2, NodeState, PubKey,
-    Transaction,
+    Transaction, ValidatorAccounts,
     config::PublicNetworkConfig,
     v0::traits::PersistenceOptions,
     v0_3::{
@@ -140,17 +140,26 @@ pub(crate) trait TokenDataSource<T: NodeType> {
     fn get_decided_header(&self) -> impl Send + Future<Output = espresso_types::Header>;
 }
 
+/// A stake table and the L1 account of each validator in it, by the key the table names it by.
+///
+/// Both come from one read of the epoch's membership, so the accounts are this table's. A
+/// configured table has none.
+pub(crate) struct StakeTableAccounts<T: NodeType> {
+    pub table: StakeTableWithEpochNumber<T>,
+    pub accounts: ValidatorAccounts,
+}
+
 pub(crate) trait StakeTableDataSource<T: NodeType> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
-    /// Get the stake table for the current epoch if not provided
+    /// Get the stake table for the current epoch, with its accounts
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>>;
 
     /// Get the DA stake table for a given epoch
     fn get_da_stake_table(
@@ -174,30 +183,35 @@ pub(crate) trait StakeTableDataSource<T: NodeType> {
         epoch: Option<EpochNumber>,
     ) -> impl Send + Future<Output = anyhow::Result<Option<RewardAmount>>>;
     /// Get the current proposal participation.
-    fn current_proposal_participation(
-        &self,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    fn current_proposal_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
     /// Get the proposal participation for a given epoch.
     fn proposal_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
     /// Get the current vote participation.
-    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
 
     /// Get the vote participation for a given epoch.
     fn vote_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>>;
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>>;
+
+    /// The L1 account of each validator whose participation in `epoch` is reported, by the key the
+    /// participation names it by. `None` is the current participation.
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = ValidatorAccounts>;
 
     fn get_all_validators(
         &self,
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<PubKey>>>>;
+    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>>;
 
     /// Get stake table events from L1 blocks `from_l1_block..=to_l1_block`.
     fn stake_table_events(
@@ -468,14 +482,14 @@ where
     fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<PeerConfig<T>>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table(epoch).await }
     }
 
     fn get_stake_table_current(
         &self,
-    ) -> impl Send + Future<Output = anyhow::Result<StakeTableWithEpochNumber<T>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<StakeTableAccounts<T>>> {
         let this = self.clone();
         async move { (*this).get_stake_table_current().await }
     }
@@ -512,9 +526,7 @@ where
         async move { (*this).get_block_reward(epoch).await }
     }
 
-    fn current_proposal_participation(
-        &self,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    fn current_proposal_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).current_proposal_participation().await }
     }
@@ -522,12 +534,12 @@ where
     fn proposal_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).proposal_participation(epoch).await }
     }
 
-    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    fn current_vote_participation(&self) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).current_vote_participation().await }
     }
@@ -535,9 +547,17 @@ where
     fn vote_participation(
         &self,
         epoch: EpochNumber,
-    ) -> impl Send + Future<Output = HashMap<BLSPubKey, f64>> {
+    ) -> impl Send + Future<Output = HashMap<PubKey, f64>> {
         let this = self.clone();
         async move { (*this).vote_participation(epoch).await }
+    }
+
+    fn participation_accounts(
+        &self,
+        epoch: Option<EpochNumber>,
+    ) -> impl Send + Future<Output = ValidatorAccounts> {
+        let this = self.clone();
+        async move { (*this).participation_accounts(epoch).await }
     }
 
     fn get_all_validators(
@@ -545,7 +565,7 @@ where
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<PubKey>>>> {
+    ) -> impl Send + Future<Output = anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>> {
         let this = self.clone();
         async move { (*this).get_all_validators(epoch, offset, limit).await }
     }
@@ -578,9 +598,12 @@ pub(crate) trait PruningDataSource {
 
 #[cfg(test)]
 mod test {
+    use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
     use hotshot_types::{
-        addr::NetAddr, light_client::StateKeyPair, traits::signature_key::SignatureKey as _, x25519,
+        addr::NetAddr, light_client::StateKeyPair, slh_dsa::SlhDsaPubKey,
+        traits::signature_key::SignatureKey as _, x25519,
     };
+    use tagged_base64::TaggedBase64;
 
     use super::*;
 
@@ -593,6 +616,7 @@ mod test {
             .unwrap()
             .public_key();
         let p2p_addr: NetAddr = "node.example.com:9977".parse().unwrap();
+        let slh_dsa_key = [4; 32];
 
         let validator = serde_json::to_value(RegisteredValidator::<BLSPubKey> {
             account,
@@ -604,15 +628,17 @@ mod test {
             authenticated: true,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr.clone()),
+            slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_key)),
         })
         .unwrap();
 
         let keys = serde_json::to_value(NodePublicKeys {
             eth_account: Some(account),
-            consensus_key,
+            consensus_key: consensus_key.into(),
             state_ver_key,
             x25519_key: Some(x25519_key),
             p2p_addr: Some(p2p_addr),
+            slh_dsa_key: Some(SlhDsaPubKey::try_from(&slh_dsa_key[..]).unwrap()),
         })
         .unwrap();
 
@@ -622,6 +648,15 @@ mod test {
         assert_eq!(keys["x25519_key"], x25519_key.to_string());
         assert_eq!(keys["p2p_addr"], validator["p2p_addr"]);
         assert_eq!(keys["p2p_addr"], "node.example.com:9977");
+
+        // The SLH-DSA key is the exception: tagged here, `0x` hex in the validator record. Both
+        // decode to the same bytes.
+        let tagged = TaggedBase64::parse(keys["slh_dsa_key"].as_str().unwrap()).unwrap();
+        assert_eq!(tagged.tag(), SlhDsaPubKey::TAG);
+        assert_eq!(tagged.value(), slh_dsa_key);
+        let hex = validator["slh_dsa_key"].as_str().unwrap();
+        let hex = hex.strip_prefix("0x").expect("0x-prefixed hex");
+        assert_eq!(alloy::hex::decode(hex).unwrap(), slh_dsa_key);
     }
 
     #[test]

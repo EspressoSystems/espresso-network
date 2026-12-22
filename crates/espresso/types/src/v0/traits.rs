@@ -33,7 +33,9 @@ use hotshot_types::{
     drb::DrbResult,
     epoch_membership::EpochMembershipCoordinator,
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::LightClientStateUpdateCertificateV2,
+    traits::signature_key::SchemeId,
 };
 use indexmap::IndexMap;
 use serde::{Serialize, de::DeserializeOwned};
@@ -47,7 +49,7 @@ use super::{
 };
 use crate::{
     AuthenticatedValidatorMap, BlockMerkleCommitment, BlockMerkleTree, FeeAccount, FeeAccountProof,
-    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, PubKey, SeqTypes,
+    FeeMerkleCommitment, Header, LcContractFinalizedState, Leaf2, SeqTypes,
     v0::impls::StakeTableHash,
     v0_3::{
         ChainConfig, RegisteredValidator, RewardAccountProofV1, RewardAccountV1, RewardAmount,
@@ -553,11 +555,23 @@ pub enum EventsPersistenceRead {
     UntilL1Block(u64),
 }
 
-/// Tuple type for stake table data: (validators, block_reward, stake_table_hash)
+/// What the stored scan of the stake table contract covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventsScan {
+    /// The last L1 block scanned.
+    pub last_l1_block: u64,
+    /// The events every scanned block was searched for, as a
+    /// [`Fetcher::EVENT_SET_VERSION`](crate::v0_3::Fetcher::EVENT_SET_VERSION).
+    pub event_set: u32,
+}
+
+/// Tuple type for stake table data: (validators, block_reward, stake_table_hash, scheme), where
+/// `scheme` is the scheme of the keys that name the validators.
 pub type StakeTuple = (
     AuthenticatedValidatorMap,
     Option<RewardAmount>,
     Option<StakeTableHash>,
+    SchemeId,
 );
 
 #[async_trait]
@@ -587,15 +601,22 @@ pub trait MembershipPersistence: Send + Sync + 'static {
 
     /// Store stake table at `epoch` in the persistence layer. A `None` reward or hash keeps the
     /// stored value: the live path can store a table derived without a block reward after the
-    /// backfill stored it with one.
+    /// backfill stored it with one. `scheme` is the scheme of the keys that name the validators;
+    /// a table stored without one loads as BLS.
     async fn store_stake(
         &self,
         epoch: EpochNumber,
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()>;
 
+    /// Store `events` and move the scan cursor to `l1_finalized`.
+    ///
+    /// The first store of a scan records that it covers the current
+    /// [`Fetcher::EVENT_SET_VERSION`](crate::v0_3::Fetcher::EVENT_SET_VERSION). Later stores
+    /// leave the recorded event set as it is.
     async fn store_events(
         &self,
         l1_finalized: u64,
@@ -610,13 +631,31 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         Vec<(EventKey, StakeTableEvent)>,
     )>;
 
+    /// What the stored scan of stake table events covers. None if no scan is stored.
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        Ok(None)
+    }
+
+    /// Add `events`, fetched again from blocks the scan already covered, and record that the scan
+    /// now covers `event_set`. The scan cursor stays, and so does an event already stored.
+    ///
+    /// The event set is recorded with the events or after them, never before: a call that is
+    /// interrupted leaves the old event set, and the rescan is repeated.
+    async fn store_rescanned_events(
+        &self,
+        _event_set: u32,
+        _events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this storage holds no scan of stake table events")
+    }
+
     /// Delete all stake table events, the L1 block tracker, and the epoch DRB and root data.
     async fn delete_stake_tables(&self) -> anyhow::Result<()>;
 
     async fn store_all_validators(
         &self,
         epoch: EpochNumber,
-        all_validators: IndexMap<Address, RegisteredValidator<PubKey>>,
+        all_validators: IndexMap<Address, RegisteredValidator<BLSPubKey>>,
     ) -> anyhow::Result<()>;
 
     async fn load_all_validators(
@@ -624,7 +663,7 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>>;
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>>;
 }
 
 /// State certificates by epoch, apart from [`SequencerPersistence`] so that the API can hold them as

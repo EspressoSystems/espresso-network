@@ -16,12 +16,12 @@ use hotshot_types::{
         DrbResult, INITIAL_DRB_RESULT,
         election::{RandomizedCommittee, generate_stake_cdf, select_randomized_leader},
     },
-    epoch_membership::EpochMembershipCoordinator,
+    epoch_membership::{EpochMembershipCoordinator, stake_table_scheme},
     signature_key::BLSPubKey,
     stake_table::StakeTableEntry,
     traits::{
         election::{GenesisStakeTables, Membership, MembershipSnapshot},
-        signature_key::{SignatureKey as _, StakeTableEntryType},
+        signature_key::{SchemeId, SignatureKey as _, StakeTableEntryType},
     },
     utils::{epoch_from_block_number, root_block_in_epoch, transition_block_for_epoch},
 };
@@ -41,6 +41,8 @@ use super::{
     AuthenticatedValidatorMap, RegisteredValidatorMap, StakeTableHash, StakeTableState,
     compute_block_reward,
 };
+#[cfg(feature = "node")]
+use crate::v0_3::consensus_scheme;
 use crate::{
     Header, Leaf2, PubKey, SeqTypes,
     traits::StateCatchup,
@@ -57,13 +59,16 @@ use crate::{
 pub const RECENT_STAKE_TABLES_LIMIT: u64 = 20;
 
 /// Default for how long `load_stake_table` may spend on each of its two
-/// phases.
+/// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
 ///
 /// Catchup calls `load_stake_table` once per epoch it walks and bounds each
 /// call by its own `DEFAULT_CATCHUP_TIMEOUT` (300 s), so this is the tighter
 /// of the two and is what a stalled store actually costs per epoch. Neither
 /// bounds a walk as a whole.
 const DEFAULT_STORAGE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The L1 account of each validator, by the key a stake table names it by.
+pub type ValidatorAccounts = HashMap<PubKey, Address>;
 
 /// Type to describe DA and Stake memberships.
 #[derive(Clone, Debug)]
@@ -106,6 +111,15 @@ struct Inner {
     /// Only ever moves forward.
     prune_cutoff: EpochNumber,
 
+    /// The lowest epoch whose committee was put in memory with SLH-DSA keys
+    /// through `put_epoch_committee`, or whose stored stake table is SLH-DSA by
+    /// `reload_stake` or `store_derived_stake_table`. Eviction keeps it. The genesis snapshots that `new` puts
+    /// below `first_epoch` do not count, so with an SLH-DSA genesis table it is
+    /// `first_epoch`.
+    ///
+    /// Only ever moves back.
+    first_slh_dsa_epoch: Option<EpochNumber>,
+
     first_epoch: EpochNumber,
 
     /// Fixed block reward (used only in V3).
@@ -131,29 +145,42 @@ struct EpochCommittee {
     /// Keys for nodes participating in the network
     stake_table: IndexMap<PubKey, PeerConfig<SeqTypes>>,
     validators: AuthenticatedValidatorMap,
-    address_mapping: HashMap<BLSPubKey, Address>,
+    address_mapping: HashMap<PubKey, Address>,
     block_reward: Option<RewardAmount>,
     stake_table_hash: Option<StakeTableHash>,
     header: Option<Header>,
+    /// The scheme of the keys that name the members.
+    #[cfg_attr(not(feature = "node"), allow(dead_code))]
+    scheme: SchemeId,
 }
 
 impl EpochCommittee {
+    /// Names every validator by its key of `scheme`.
+    ///
+    /// # Errors
+    ///
+    /// If a validator has no key of `scheme`. Selection guarantees one, so this only guards
+    /// stored and reused tables: leaving the validator out would change the quorum.
     fn new(
         validators: AuthenticatedValidatorMap,
+        scheme: SchemeId,
         block_reward: Option<RewardAmount>,
         hash: Option<StakeTableHash>,
         header: Option<Header>,
-    ) -> Self {
+    ) -> Result<Self, MissingConsensusKey> {
         let mut address_mapping = HashMap::new();
-        let stake_table: IndexMap<PubKey, PeerConfig<SeqTypes>> = validators
+        let stake_table = validators
             .values()
             .map(|v| {
-                let key = *v.stake_table_key();
+                let key = v.consensus_key(scheme).ok_or(MissingConsensusKey {
+                    account: v.account,
+                    scheme,
+                })?;
                 address_mapping.insert(key, v.account);
-                (
+                Ok((
                     key,
                     PeerConfig {
-                        stake_table_entry: BLSPubKey::stake_table_entry(&key, v.stake),
+                        stake_table_entry: key.stake_table_entry(v.stake),
                         state_ver_key: v.state_ver_key().clone(),
                         connect_info: v.x25519_key.and_then(|p| {
                             let a = v.p2p_addr.clone()?;
@@ -163,14 +190,14 @@ impl EpochCommittee {
                             })
                         }),
                     },
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<IndexMap<PubKey, PeerConfig<SeqTypes>>, _>>()?;
 
         let eligible_leaders: Vec<PeerConfig<SeqTypes>> =
             stake_table.iter().map(|(_, l)| l.clone()).collect();
 
-        Self {
+        Ok(Self {
             eligible_leaders,
             stake_table,
             validators,
@@ -178,8 +205,17 @@ impl EpochCommittee {
             block_reward,
             stake_table_hash: hash,
             header,
-        }
+            scheme,
+        })
     }
+}
+
+/// A validator without a key of its stake table's scheme.
+#[derive(Debug, Error)]
+#[error("validator {account:#x} has no {scheme:?} key")]
+struct MissingConsensusKey {
+    account: Address,
+    scheme: SchemeId,
 }
 
 /// The table of one epoch as its root header defines it.
@@ -191,6 +227,9 @@ struct DerivedStakeTable {
     all_validators: RegisteredValidatorMap,
     block_reward: Option<RewardAmount>,
     stake_table_hash: Option<StakeTableHash>,
+    /// The scheme of the keys that name `validators`: the held committee's, or the one of the
+    /// version the set was selected at.
+    scheme: SchemeId,
 }
 
 impl EpochCommittees {
@@ -224,13 +263,15 @@ impl EpochCommittees {
         inner.genesis.stake(key)
     }
 
-    pub fn latest_account(&self, key: &PubKey) -> Option<Address> {
+    /// The account of the newest loaded epoch that names any of `keys`.
+    ///
+    /// A node has a key of each scheme, and each epoch names its members by the keys of one scheme.
+    pub fn latest_account_for(&self, keys: &[PubKey]) -> Option<Address> {
         let inner = self.inner.read();
-        inner
-            .snapshots
-            .values()
-            .rev()
-            .find_map(|snap| snap.inner.committee.address_mapping.get(key).copied())
+        inner.snapshots.values().rev().find_map(|snap| {
+            keys.iter()
+                .find_map(|key| snap.inner.committee.address_mapping.get(key).copied())
+        })
     }
 
     /// Fetch the fixed block reward and update it if its None.
@@ -411,14 +452,14 @@ impl EpochCommittees {
         self.inner.read().active_validators(e)
     }
 
-    pub fn address(&self, e: EpochNumber, key: &BLSPubKey) -> anyhow::Result<Address> {
+    pub fn address(&self, e: EpochNumber, key: &PubKey) -> anyhow::Result<Address> {
         self.inner.read().address(e, key)
     }
 
     pub fn get_validator_config(
         &self,
         epoch: EpochNumber,
-        key: &BLSPubKey,
+        key: &PubKey,
     ) -> anyhow::Result<AuthenticatedValidator<BLSPubKey>> {
         let inner = self.inner.read();
         let address = inner.address(epoch, key)?;
@@ -489,6 +530,7 @@ impl EpochCommittees {
             block_reward: Default::default(),
             stake_table_hash: None,
             header: None,
+            scheme: stake_table_scheme(stake_table.iter()),
         });
 
         let mut snapshots = BTreeMap::new();
@@ -522,6 +564,7 @@ impl EpochCommittees {
                 snapshots,
                 all_validators: BTreeMap::new(),
                 prune_cutoff: EpochNumber::genesis(),
+                first_slh_dsa_epoch: None,
                 first_epoch,
                 fixed_block_reward,
             })),
@@ -536,7 +579,8 @@ impl EpochCommittees {
     }
 
     /// Override how long `load_stake_table` may spend on each of its two
-    /// phases. Mostly for tests.
+    /// phases, and `reload_stake` on its search for the first SLH-DSA epoch.
+    /// Mostly for tests.
     pub fn with_storage_read_timeout(mut self, timeout: Duration) -> Self {
         self.storage_read_timeout = timeout;
         self
@@ -624,6 +668,7 @@ impl EpochCommittees {
             all_validators,
             block_reward,
             stake_table_hash,
+            scheme,
         } = self
             .derive_stake_table(
                 epoch,
@@ -636,10 +681,14 @@ impl EpochCommittees {
 
         let committee = EpochCommittee::new(
             active_validators,
+            scheme,
             block_reward,
             stake_table_hash,
             Some(block_header.clone()),
-        );
+        )
+        .map_err(|err| {
+            EpochCommitteesError::Message(format!("the stake table of epoch {epoch}: {err}"))
+        })?;
 
         let previous_epoch = EpochNumber::new(epoch.saturating_sub(1));
         let decided_hash = block_header.next_stake_table_hash();
@@ -667,6 +716,7 @@ impl EpochCommittees {
                     previous_committee.validators.clone(),
                     previous_committee.block_reward,
                     previous_committee.stake_table_hash,
+                    previous_committee.scheme,
                 )
                 .await
                 .map_err(EpochCommitteesError::Storage)?;
@@ -737,14 +787,19 @@ impl EpochCommittees {
 
         // A held committee keeps its validators, and its hash unless that is missing; without a
         // held committee, or without its hash, the validators are derived from events.
-        let (active_validators, all_validators, stake_table_hash) = match held {
+        let (active_validators, all_validators, stake_table_hash, scheme) = match held {
             Some(committee) => {
                 if let Some(reward) = committee.block_reward {
                     block_reward = Some(reward);
                 }
 
                 if let Some(hash) = committee.stake_table_hash {
-                    (committee.validators.clone(), Default::default(), Some(hash))
+                    (
+                        committee.validators.clone(),
+                        Default::default(),
+                        Some(hash),
+                        committee.scheme,
+                    )
                 } else {
                     // if stake table hash is missing then recalculate from events
                     info!("Stake table hash missing for epoch {epoch}. recalculating from events.");
@@ -753,10 +808,12 @@ impl EpochCommittees {
                         .fetch(epoch, header, source)
                         .await
                         .map_err(EpochCommitteesError::Fetcher)?;
+                    let scheme = consensus_scheme(set.protocol_version());
                     (
                         set.active_validators,
                         set.all_validators,
                         set.stake_table_hash,
+                        scheme,
                     )
                 }
             },
@@ -768,10 +825,12 @@ impl EpochCommittees {
                     .fetch(epoch, header, source)
                     .await
                     .map_err(EpochCommitteesError::Fetcher)?;
+                let scheme = consensus_scheme(set.protocol_version());
                 (
                     set.active_validators,
                     set.all_validators,
                     set.stake_table_hash,
+                    scheme,
                 )
             },
         };
@@ -802,6 +861,7 @@ impl EpochCommittees {
             all_validators,
             block_reward,
             stake_table_hash,
+            scheme,
         })
     }
 
@@ -852,7 +912,8 @@ impl EpochCommittees {
     /// events that storage lacks are an error.
     ///
     /// The live path's later store of the same epoch overwrites the table, validators and hash,
-    /// and keeps this block reward when its own is missing.
+    /// and keeps this block reward when its own is missing. A stored SLH-DSA table lowers the
+    /// first SLH-DSA epoch.
     #[cfg(feature = "node")]
     pub async fn store_derived_stake_table(
         &self,
@@ -894,6 +955,20 @@ impl EpochCommittees {
             });
         }
 
+        self.store_derived_table(epoch, root, derived).await?;
+        Ok(StakeTableStoreOutcome::Stored)
+    }
+
+    /// Writes `derived`, the table of `epoch` that `root` defines, to storage. Once an SLH-DSA
+    /// table is stored, it lowers the first SLH-DSA epoch, as `reload_stake` would find it there.
+    #[cfg(feature = "node")]
+    async fn store_derived_table(
+        &self,
+        epoch: EpochNumber,
+        root: &Header,
+        derived: DerivedStakeTable,
+    ) -> Result<(), EpochCommitteesError> {
+        let scheme = derived.scheme;
         let persistence = self.fetcher.persistence.lock().await;
         persistence
             .store_epoch_root(epoch, root.clone())
@@ -911,10 +986,15 @@ impl EpochCommittees {
                 derived.validators,
                 derived.block_reward,
                 derived.stake_table_hash,
+                scheme,
             )
             .await
             .map_err(EpochCommitteesError::Storage)?;
-        Ok(StakeTableStoreOutcome::Stored)
+        drop(persistence);
+        if scheme == SchemeId::SlhDsa {
+            self.inner.write().note_slh_dsa_epoch(epoch);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "node")]
@@ -949,17 +1029,95 @@ impl EpochCommittees {
             },
         };
 
+        let first_slh_dsa_epoch = self.first_stored_slh_dsa_epoch(&loaded_stake).await;
+        if let Some(epoch) = first_slh_dsa_epoch {
+            self.inner.write().note_slh_dsa_epoch(epoch);
+        }
+
         let first_epoch = self.inner.read().first_epoch;
-        for (epoch, (validators, block_reward), stake_table_hash) in loaded_stake {
+        for (epoch, (validators, block_reward), stake_table_hash, scheme) in loaded_stake {
             // `new` seeded the epochs up to `first_epoch + 1` with the genesis stake table.
             if epoch <= first_epoch + 1 {
                 continue;
             }
-            let committee = EpochCommittee::new(validators, block_reward, stake_table_hash, None);
+            let committee =
+                match EpochCommittee::new(validators, scheme, block_reward, stake_table_hash, None)
+                {
+                    Ok(committee) => committee,
+                    Err(err) => {
+                        error!(%epoch, "not reloading the stored stake table: {err}");
+                        continue;
+                    },
+                };
             self.inner
                 .write()
                 .put_epoch_committee(epoch, Arc::new(committee));
         }
+    }
+
+    /// The lowest stored epoch whose stake table is SLH-DSA, from the reloaded
+    /// tables `reloaded` and, when the oldest of them is already SLH-DSA, from
+    /// the older stored tables. The search of the older tables holds the
+    /// storage lock, so it is bounded by `storage_read_timeout`; when it runs
+    /// out, the answer is the lowest reloaded SLH-DSA epoch.
+    #[cfg(feature = "node")]
+    async fn first_stored_slh_dsa_epoch(
+        &self,
+        reloaded: &[crate::v0_3::IndexedStake],
+    ) -> Option<EpochNumber> {
+        let oldest = reloaded.iter().map(|(epoch, ..)| *epoch).min()?;
+        let first_reloaded = reloaded
+            .iter()
+            .filter(|(.., scheme)| *scheme == SchemeId::SlhDsa)
+            .map(|(epoch, ..)| *epoch)
+            .min()?;
+        if first_reloaded > oldest {
+            return Some(first_reloaded);
+        }
+        let search = self.search_stored_slh_dsa_epoch(first_reloaded);
+        match tokio::time::timeout(self.storage_read_timeout, search).await {
+            Ok(first) => Some(first),
+            Err(_) => {
+                warn!(
+                    timeout = ?self.storage_read_timeout,
+                    "the search for the first stored SLH-DSA epoch timed out"
+                );
+                Some(first_reloaded)
+            },
+        }
+    }
+
+    /// The lowest stored epoch with an SLH-DSA stake table, where the stored
+    /// table of `known` is SLH-DSA.
+    ///
+    /// The switch has no way back, so the stored tables are BLS up to some epoch
+    /// and SLH-DSA from it on, and a binary search reads about log2 of their count.
+    /// A failed read ends the search at the lowest SLH-DSA epoch found so far,
+    /// which is never below the real switch.
+    #[cfg(feature = "node")]
+    async fn search_stored_slh_dsa_epoch(&self, known: EpochNumber) -> EpochNumber {
+        let persistence = self.fetcher.persistence.lock().await;
+        let below: Vec<EpochNumber> = match persistence.stored_stake_epochs().await {
+            Ok(stored) => stored.range(..known).copied().collect(),
+            Err(err) => {
+                warn!(%err, "cannot list the stored stake tables below epoch {known}");
+                return known;
+            },
+        };
+        // `below[..low]` is BLS, `below[high..]` and `first` are SLH-DSA.
+        let (mut low, mut high, mut first) = (0, below.len(), known);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match persistence.load_stake(below[middle]).await {
+                Ok(Some((.., SchemeId::SlhDsa))) => (first, high) = (below[middle], middle),
+                Ok(Some(_)) => low = middle + 1,
+                Ok(None) | Err(_) => {
+                    warn!(epoch = %below[middle], "cannot read a stored stake table's scheme");
+                    break;
+                },
+            }
+        }
+        first
     }
 
     /// Get root leaf header for a given epoch
@@ -1193,7 +1351,7 @@ impl Membership<SeqTypes> for EpochCommittees {
             Some((stake, drb, header))
         })
         .await;
-        let ((validators, block_reward, stake_table_hash), drb, header) = match read {
+        let ((validators, block_reward, stake_table_hash, scheme), drb, header) = match read {
             Ok(Some(loaded)) => loaded,
             Ok(None) => return None,
             Err(_) => {
@@ -1216,12 +1374,14 @@ impl Membership<SeqTypes> for EpochCommittees {
             has_header = header.is_some(),
             "stake table loaded from persistence"
         );
-        let committee = Arc::new(EpochCommittee::new(
-            validators,
-            block_reward,
-            stake_table_hash,
-            header,
-        ));
+        let committee =
+            match EpochCommittee::new(validators, scheme, block_reward, stake_table_hash, header) {
+                Ok(committee) => Arc::new(committee),
+                Err(err) => {
+                    warn!(%epoch, "the stored stake table cannot be used: {err}");
+                    return None;
+                },
+            };
         let randomized = drb.map(|drb| {
             let leaders = committee
                 .eligible_leaders
@@ -1365,6 +1525,10 @@ impl Membership<SeqTypes> for EpochCommittees {
 
     fn highest_known_epoch(&self) -> Option<EpochNumber> {
         self.inner.read().snapshots.keys().max().copied()
+    }
+
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        self.inner.read().first_slh_dsa_epoch
     }
 
     fn add_da_committee(&self, first_epoch: EpochNumber, committee: Vec<PeerConfig<SeqTypes>>) {
@@ -1518,7 +1682,7 @@ impl Inner {
         self.snapshots.get(&e).map(|s| &s.inner.committee)
     }
 
-    fn address(&self, e: EpochNumber, key: &BLSPubKey) -> anyhow::Result<Address> {
+    fn address(&self, e: EpochNumber, key: &PubKey) -> anyhow::Result<Address> {
         self.epoch_committee(e)
             .context("state for found")?
             .address_mapping
@@ -1540,6 +1704,9 @@ impl Inner {
     /// Rebuild (or insert) the snapshot for `epoch` carrying forward
     /// `randomized` from any existing snapshot for that epoch.
     fn put_epoch_committee(&mut self, epoch: EpochNumber, committee: Arc<EpochCommittee>) {
+        if committee.scheme == SchemeId::SlhDsa {
+            self.note_slh_dsa_epoch(epoch);
+        }
         let randomized = self
             .snapshots
             .get(&epoch)
@@ -1549,6 +1716,14 @@ impl Inner {
         self.snapshots.insert(
             epoch,
             EpochSnapshot::new(epoch, first_epoch, committee, randomized, da_committee),
+        );
+    }
+
+    /// Lower the first SLH-DSA epoch to `epoch`, if `epoch` is below it.
+    fn note_slh_dsa_epoch(&mut self, epoch: EpochNumber) {
+        self.first_slh_dsa_epoch = Some(
+            self.first_slh_dsa_epoch
+                .map_or(epoch, |first| first.min(epoch)),
         );
     }
 
@@ -1663,7 +1838,7 @@ impl EpochSnapshot {
     /// The full validator record (account, stake, delegators, etc.) for `key`.
     pub fn validator_config(
         &self,
-        key: &BLSPubKey,
+        key: &PubKey,
     ) -> anyhow::Result<&AuthenticatedValidator<BLSPubKey>> {
         let address = self
             .inner
@@ -1687,6 +1862,13 @@ impl EpochSnapshot {
 
     pub fn validators(&self) -> &AuthenticatedValidatorMap {
         &self.inner.committee.validators
+    }
+
+    /// The L1 account of each validator, by the key this epoch's stake table names it by.
+    ///
+    /// Empty for a stake table that was configured and not selected from L1.
+    pub fn accounts(&self) -> &ValidatorAccounts {
+        &self.inner.committee.address_mapping
     }
 }
 
@@ -1728,6 +1910,28 @@ impl MembershipSnapshot<SeqTypes> for EpochSnapshot {
 
     fn da_stake(&self, key: &PubKey) -> Option<PeerConfig<SeqTypes>> {
         self.inner.da_committee.indexed_committee.get(key).cloned()
+    }
+
+    /// Read from the validator record the committee was selected with. The genesis committee,
+    /// which runs the first two epochs, keeps no records.
+    fn registered_slh_dsa_key(&self, key: &PubKey) -> Option<PubKey> {
+        let committee = &self.inner.committee;
+        let address = committee.address_mapping.get(key)?;
+        committee
+            .validators
+            .get(address)?
+            .consensus_key(SchemeId::SlhDsa)
+    }
+
+    /// Read from the validator record the committee was selected with, like
+    /// `registered_slh_dsa_key`.
+    fn registered_bls_key(&self, key: &PubKey) -> Option<PubKey> {
+        let committee = &self.inner.committee;
+        let address = committee.address_mapping.get(key)?;
+        committee
+            .validators
+            .get(address)?
+            .consensus_key(SchemeId::Bls)
     }
 
     fn has_stake(&self, key: &PubKey) -> bool {
@@ -1869,7 +2073,8 @@ mod tests {
             &self,
             epoch: EpochNumber,
         ) -> anyhow::Result<Option<crate::traits::StakeTuple>> {
-            Ok((*epoch == 7 || *epoch == 8).then(|| (Default::default(), None, None)))
+            Ok((*epoch == 7 || *epoch == 8)
+                .then(|| (Default::default(), None, None, SchemeId::Bls)))
         }
 
         async fn load_latest_stake(
@@ -1915,6 +2120,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             _block_reward: Option<RewardAmount>,
             _stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1945,7 +2151,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             _epoch: EpochNumber,
-            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1955,7 +2161,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }
@@ -2101,6 +2307,55 @@ mod tests {
         assert!(inner.snapshots.contains_key(&EpochNumber::new(5)));
         inner.prune_epochs(EpochNumber::new(51));
         assert!(!inner.snapshots.contains_key(&EpochNumber::new(5)));
+    }
+
+    // Evicting the snapshots of every SLH-DSA epoch from the first one on, as the tip advances,
+    // neither clears nor raises the first SLH-DSA epoch the membership knows.
+    #[tokio::test]
+    async fn eviction_keeps_the_first_slh_dsa_epoch() {
+        let mut validator = crate::v0_3::RegisteredValidator::mock();
+        validator.slh_dsa_key = Some(hotshot_contract_adapter::stake_table::SlhDsaKeyBytes::from(
+            [0x5a; 32],
+        ));
+        let validator =
+            AuthenticatedValidator::try_from(validator).expect("an authenticated validator");
+        let table: AuthenticatedValidatorMap =
+            [(validator.account, validator)].into_iter().collect();
+        let first_slh_dsa = EpochNumber::new(3);
+        let newest = EpochNumber::new(10);
+        let stakes = (*first_slh_dsa..=*newest)
+            .map(|epoch| {
+                let epoch = EpochNumber::new(epoch);
+                (epoch, (table.clone(), None), None, SchemeId::SlhDsa)
+            })
+            .collect();
+        let mut committees =
+            committees_from_first_epoch(EpochNumber::new(1), fetcher_with_latest_stake(stakes));
+        committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
+        assert_eq!(
+            committees.first_slh_dsa_epoch(),
+            Some(first_slh_dsa),
+            "setup: after the restart"
+        );
+
+        let tip = newest + RECENT_STAKE_TABLES_LIMIT + 1;
+        {
+            let mut inner = committees.inner.write();
+            let committee = inner
+                .epoch_committee(newest)
+                .expect("setup: the newest stored table is in memory")
+                .clone();
+            inner.put_epoch_committee(tip, committee);
+            inner.prune_epochs(tip);
+        }
+        for epoch in *first_slh_dsa..=*newest {
+            assert!(
+                committees.snapshot(EpochNumber::new(epoch)).is_none(),
+                "setup: epoch {epoch} is evicted"
+            );
+        }
+
+        assert_eq!(committees.first_slh_dsa_epoch(), Some(first_slh_dsa));
     }
 
     // Concurrent reads must not panic or deadlock while a writer drives
@@ -2376,6 +2631,7 @@ mod tests {
                     stake_table: template.stake_table.clone(),
                     validators: template.validators.clone(),
                     address_mapping: template.address_mapping.clone(),
+                    scheme: template.scheme,
                 };
                 inner.put_epoch_committee(target, Arc::new(prefilled));
             }
@@ -2476,6 +2732,7 @@ mod tests {
                 stake_table: template.stake_table.clone(),
                 validators: template.validators.clone(),
                 address_mapping: template.address_mapping.clone(),
+                scheme: template.scheme,
             };
             inner.put_epoch_committee(epoch, Arc::new(prefilled));
         }
@@ -2826,7 +3083,14 @@ mod tests {
             [(stored.account, stored)].into_iter().collect();
         let fetcher = fetcher_with_latest_stake(
             (3..=8)
-                .map(|e| (EpochNumber::new(e), (stored_table.clone(), None), None))
+                .map(|e| {
+                    (
+                        EpochNumber::new(e),
+                        (stored_table.clone(), None),
+                        None,
+                        SchemeId::Bls,
+                    )
+                })
                 .collect(),
         );
         let mut committees = committees_from_first_epoch(EpochNumber::genesis(), fetcher);
@@ -2966,6 +3230,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             _block_reward: Option<RewardAmount>,
             _stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -2996,7 +3261,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             _epoch: EpochNumber,
-            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            _all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -3006,7 +3271,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }
@@ -3024,13 +3289,13 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
             stakes: [first_epoch, first_epoch + 1, first_epoch + 2]
                 .into_iter()
-                .map(|epoch| (epoch, (stored_table.clone(), None), None))
+                .map(|epoch| (epoch, (stored_table.clone(), None), None, SchemeId::Bls))
                 .collect(),
         };
         let fetcher = Fetcher::new(
@@ -3104,11 +3369,11 @@ mod tests {
         let first_epoch = EpochNumber::new(5);
         let epoch = first_epoch + 2;
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
         let store = LatestStakeStore {
-            stakes: vec![(epoch, (stored_table, None), None)],
+            stakes: vec![(epoch, (stored_table, None), None, SchemeId::Bls)],
         };
         let fetcher = Fetcher::new(
             Arc::new(crate::mock::MockStateCatchup::default()),
@@ -3298,10 +3563,11 @@ mod tests {
         let (_, staked) = genesis_members();
 
         let stored = AuthenticatedValidator::mock();
-        let stored_key = *stored.stake_table_key();
+        let stored_key = PubKey::from(stored.stake_table_key.unwrap());
         let stored_table: AuthenticatedValidatorMap =
             [(stored.account, stored)].into_iter().collect();
-        let fetcher = fetcher_with_latest_stake(vec![(later, (stored_table, None), None)]);
+        let fetcher =
+            fetcher_with_latest_stake(vec![(later, (stored_table, None), None, SchemeId::Bls)]);
         let mut committees = committees_from_first_epoch(first_epoch, fetcher);
         committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
         let later_da: Vec<_> = (0..2).map(|i| peer(77, i, 50)).collect();
@@ -3657,6 +3923,7 @@ mod tests {
             stake_table: template.stake_table.clone(),
             validators: template.validators.clone(),
             address_mapping: template.address_mapping.clone(),
+            scheme: template.scheme,
         };
         inner.put_epoch_committee(EpochNumber::new(epoch), Arc::new(prefilled));
     }
@@ -3954,7 +4221,7 @@ mod tests {
         EpochRoot(u64),
         AllValidators(
             u64,
-            IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ),
         Stake(u64, Option<RewardAmount>, Option<StakeTableHash>),
     }
@@ -4018,6 +4285,7 @@ mod tests {
             _stake: AuthenticatedValidatorMap,
             block_reward: Option<RewardAmount>,
             stake_table_hash: Option<StakeTableHash>,
+            _scheme: SchemeId,
         ) -> anyhow::Result<()> {
             self.store_stake_entries.fetch_add(1, Ordering::SeqCst);
             while self.stall_store_stake.load(Ordering::SeqCst) {
@@ -4060,7 +4328,7 @@ mod tests {
         async fn store_all_validators(
             &self,
             epoch: EpochNumber,
-            all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<PubKey>>,
+            all_validators: IndexMap<Address, crate::v0_3::RegisteredValidator<BLSPubKey>>,
         ) -> anyhow::Result<()> {
             self.writes
                 .lock()
@@ -4073,7 +4341,7 @@ mod tests {
             _epoch: EpochNumber,
             _offset: u64,
             _limit: u64,
-        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<PubKey>>> {
+        ) -> anyhow::Result<Vec<crate::v0_3::RegisteredValidator<BLSPubKey>>> {
             Ok(vec![])
         }
     }
@@ -4544,6 +4812,97 @@ mod tests {
         }
     }
 
+    /// Stores an empty `scheme` table of epoch 21, defined by `setup.root`, through
+    /// `store_derived_table`.
+    async fn store_empty_table_of_epoch_21(
+        setup: &StalledInstall,
+        scheme: SchemeId,
+    ) -> Result<(), EpochCommitteesError> {
+        let derived = DerivedStakeTable {
+            validators: AuthenticatedValidatorMap::default(),
+            all_validators: RegisteredValidatorMap::default(),
+            block_reward: None,
+            stake_table_hash: None,
+            scheme,
+        };
+        setup
+            .committees
+            .store_derived_table(EpochNumber::new(21), &setup.root, derived)
+            .await
+    }
+
+    /// A stored SLH-DSA table of epoch 21 sets the first SLH-DSA epoch to 21 when it was unset
+    /// or higher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_slh_dsa_table_lowers_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                setup.committees.first_slh_dsa_epoch(),
+                Some(EpochNumber::new(21)),
+                "start {start:?}"
+            );
+        }
+    }
+
+    /// A stored SLH-DSA table of epoch 21 keeps a first SLH-DSA epoch that is already 21 or
+    /// lower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_slh_dsa_table_keeps_a_lower_first_slh_dsa_epoch() {
+        for start in [EpochNumber::new(10), EpochNumber::new(21)] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = Some(start);
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap();
+
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), Some(start));
+        }
+    }
+
+    /// A stored BLS table leaves the first SLH-DSA epoch as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_bls_table_keeps_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            store_empty_table_of_epoch_21(&setup, SchemeId::Bls)
+                .await
+                .unwrap();
+
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), start);
+        }
+    }
+
+    /// A failed store of an SLH-DSA table is an error and leaves the first SLH-DSA epoch as it
+    /// was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_slh_dsa_table_store_keeps_the_first_slh_dsa_epoch() {
+        for start in [None, Some(EpochNumber::new(30))] {
+            let setup = derive_setup().await;
+            setup.fail_store_stake.store(true, Ordering::SeqCst);
+            setup.committees.inner.write().first_slh_dsa_epoch = start;
+
+            let err = store_empty_table_of_epoch_21(&setup, SchemeId::SlhDsa)
+                .await
+                .unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("injected store_stake failure"),
+                "{err:#}"
+            );
+            assert_eq!(setup.committees.first_slh_dsa_epoch(), start);
+        }
+    }
+
     /// Epoch 21 is held without a block reward, and `root` is installed by the walk while its
     /// `store_stake` of epoch 20 waits. Returns the install task once it waits.
     async fn parked_walk_install(
@@ -4824,5 +5183,167 @@ mod tests {
             seeded.epoch_block_reward(EpochNumber::new(epoch)),
             walked_reward
         );
+    }
+
+    /// A node holds a key of each scheme, and each epoch names its members by the keys of one
+    /// scheme: `latest_account_for` takes the newest epoch that names the node by either key.
+    mod latest_account_for {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::{
+            light_client::StateVerKey, slh_dsa::SlhDsaPubKey,
+            traits::signature_key::StateSignatureKey,
+        };
+
+        use super::*;
+        use crate::v0_3::{IndexedStake, RegisteredValidator};
+
+        /// The older stored epoch, whose table names its members by BLS key.
+        const BLS_EPOCH: EpochNumber = EpochNumber::new(3);
+        /// The newer stored epoch, whose table names its members by SLH-DSA key.
+        const SLH_DSA_EPOCH: EpochNumber = EpochNumber::new(4);
+
+        /// The key seed of the node under test.
+        const NODE: u8 = 7;
+
+        #[tokio::test]
+        async fn newest_epoch_wins_whatever_the_order_of_the_keys() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            let older = Address::repeat_byte(0xa1);
+            let newer = Address::repeat_byte(0xa2);
+            // Each epoch names the node by its key of the epoch's scheme only.
+            assert_eq!(committees.latest_account_for(&[bls_key(NODE)]), Some(older));
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE)]),
+                Some(newer)
+            );
+
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE), bls_key(NODE)]),
+                Some(newer),
+                "SLH-DSA key first"
+            );
+            assert_eq!(
+                committees.latest_account_for(&[bls_key(NODE), slh_dsa_key(NODE)]),
+                Some(newer),
+                "BLS key first"
+            );
+        }
+
+        #[tokio::test]
+        async fn older_bls_epoch_finds_a_node_the_newer_epoch_does_not_name() {
+            let committees = committees_with_stored(vec![
+                stored(
+                    BLS_EPOCH,
+                    [validator(0xa1, NODE), validator(0xb1, 8)],
+                    SchemeId::Bls,
+                ),
+                stored(
+                    SLH_DSA_EPOCH,
+                    [validator(0xb2, 8), validator(0xc2, 9)],
+                    SchemeId::SlhDsa,
+                ),
+            ])
+            .await;
+            let older = Address::repeat_byte(0xa1);
+            assert!(
+                committees.snapshot(SLH_DSA_EPOCH).is_some(),
+                "the SLH-DSA epoch was not loaded"
+            );
+
+            assert_eq!(committees.latest_account_for(&[bls_key(NODE)]), Some(older));
+            assert_eq!(
+                committees.latest_account_for(&[slh_dsa_key(NODE), bls_key(NODE)]),
+                Some(older)
+            );
+        }
+
+        #[tokio::test]
+        async fn keys_no_loaded_epoch_names_give_none() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            let unnamed = 99;
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
+
+            assert_eq!(
+                committees.latest_account_for(&[bls_key(unnamed), slh_dsa_key(unnamed)]),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn no_keys_give_none() {
+            let committees = committees_with_stored(two_epochs_naming_the_node()).await;
+            assert!(committees.latest_account_for(&[bls_key(NODE)]).is_some());
+
+            assert_eq!(committees.latest_account_for(&[]), None);
+        }
+
+        /// The BLS epoch names the node by its BLS key under the account `0xa1..`, the newer
+        /// SLH-DSA epoch by its SLH-DSA key under the account `0xa2..`.
+        fn two_epochs_naming_the_node() -> Vec<IndexedStake> {
+            vec![
+                stored(
+                    BLS_EPOCH,
+                    [validator(0xa1, NODE), validator(0xb1, 8)],
+                    SchemeId::Bls,
+                ),
+                stored(
+                    SLH_DSA_EPOCH,
+                    [validator(0xa2, NODE), validator(0xb2, 8)],
+                    SchemeId::SlhDsa,
+                ),
+            ]
+        }
+
+        /// The membership of a chain whose epochs start at 1, after it reloads `stakes` from
+        /// storage.
+        async fn committees_with_stored(stakes: Vec<IndexedStake>) -> EpochCommittees {
+            let mut committees =
+                committees_from_first_epoch(EpochNumber::new(1), fetcher_with_latest_stake(stakes));
+            committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).await;
+            committees
+        }
+
+        fn stored<const N: usize>(
+            epoch: EpochNumber,
+            validators: [AuthenticatedValidator<BLSPubKey>; N],
+            scheme: SchemeId,
+        ) -> IndexedStake {
+            let table: AuthenticatedValidatorMap =
+                validators.into_iter().map(|v| (v.account, v)).collect();
+            (epoch, (table, None), None, scheme)
+        }
+
+        /// A validator under the account of `account`, with the BLS key and the SLH-DSA key of
+        /// `key_seed`.
+        fn validator(account: u8, key_seed: u8) -> AuthenticatedValidator<BLSPubKey> {
+            RegisteredValidator {
+                account: Address::repeat_byte(account),
+                stake_table_key: Some(BLSPubKey::generated_from_seed_indexed([key_seed; 32], 0).0),
+                state_ver_key: Some(StateVerKey::generated_from_seed_indexed([key_seed; 32], 0).0),
+                stake: U256::from(1000),
+                commission: 500,
+                delegators: Default::default(),
+                authenticated: true,
+                x25519_key: None,
+                p2p_addr: None,
+                slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
+            }
+            .try_into()
+            .expect("an authenticated validator with keys")
+        }
+
+        fn bls_key(key_seed: u8) -> PubKey {
+            PubKey::Bls(BLSPubKey::generated_from_seed_indexed([key_seed; 32], 0).0)
+        }
+
+        fn slh_dsa_key(key_seed: u8) -> PubKey {
+            PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap())
+        }
+
+        fn slh_dsa_bytes(key_seed: u8) -> [u8; 32] {
+            let mut bytes = [key_seed; 32];
+            bytes[31] = 0x5a;
+            bytes
+        }
     }
 }

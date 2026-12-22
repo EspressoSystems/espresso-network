@@ -1,3 +1,4 @@
+pub mod certificate;
 pub mod fetch;
 pub mod payload;
 
@@ -19,7 +20,9 @@ use hotshot_types::{
         TimeoutData3, TimeoutLock, TimeoutVote2, TimeoutVote3, UpgradeVote2, Vote2Data,
     },
     traits::{
-        block_contents::BlockHeader, node_implementation::NodeType, signature_key::SignatureKey,
+        block_contents::BlockHeader,
+        node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
     },
     vote::{HasViewNumber, Vote},
 };
@@ -31,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     helpers::proposal_commitment,
-    message::payload::PayloadFetchMessage,
+    message::{certificate::CertificateFetchMessage, payload::PayloadFetchMessage},
     proposal::{
         MalformedProposal, epoch_matches_height, justify_qc_matches_parent,
         state_cert_matches_parent, view_change_evidence_matches_parent,
@@ -639,27 +642,55 @@ pub struct ProposalFetchRequest<T: NodeType> {
 impl<T: NodeType> ProposalFetchRequest<T> {
     /// Sign a request for the proposal of `view_number`. A request names no
     /// epoch, so it names the requester's key in its current epoch, `epoch`,
-    /// and is signed for that epoch.
+    /// and is signed for that epoch. A request named by an SLH-DSA key carries
+    /// the placeholder of [`SignatureKey::placeholder_signature`] instead.
+    ///
+    /// # Errors
+    /// If the key cannot sign for `epoch`, as in an SLH-DSA epoch when the
+    /// private key holds no SLH-DSA secret.
     pub fn new(
         view_number: ViewNumber,
         signer: &Signer<T>,
         epoch: EpochNumber,
     ) -> Result<Self, SignError<T>> {
-        let epoch = Some(epoch);
-        let payload = ProposalRequestPayload {
+        let epoch_signer = signer.for_epoch(Some(epoch));
+        let payload: ProposalRequestPayload<T> = ProposalRequestPayload {
             view_number,
-            key: signer.id(epoch).clone(),
+            key: epoch_signer.id().clone(),
         };
-        let signature = signer.sign(epoch, payload.commit().as_ref())?;
+        let signature = match payload.key.scheme() {
+            SchemeId::SlhDsa => T::SignatureKey::placeholder_signature(),
+            SchemeId::Bls => epoch_signer.sign(payload.commit().as_ref())?,
+        };
         Ok(Self { payload, signature })
     }
 
+    /// Whether `sender` is the request's key and the request carries a valid
+    /// signature by it. It rejects the placeholder of
+    /// [`SignatureKey::placeholder_signature`]: a request from the network is
+    /// checked with [`ProposalFetchRequest::validate_from`], which knows the
+    /// keys of the request's transport source.
+    #[cfg(test)]
     pub fn validate_sender(&self, sender: &T::SignatureKey) -> bool {
         &self.payload.key == sender
             && self
                 .payload
                 .key
                 .validate(&self.signature, self.payload.commit().as_ref())
+    }
+
+    /// Whether this request may be answered when it arrived from a transport source that holds
+    /// `source_keys`: that source holds the request's key, and the request carries a valid
+    /// signature by that key, or the placeholder of [`SignatureKey::placeholder_signature`] when
+    /// the key is an SLH-DSA key.
+    pub fn validate_from(&self, source_keys: &[T::SignatureKey]) -> bool {
+        let key = &self.payload.key;
+        source_keys.contains(key)
+            && if T::SignatureKey::is_placeholder(&self.signature) {
+                key.scheme() == SchemeId::SlhDsa
+            } else {
+                key.validate(&self.signature, self.payload.commit().as_ref())
+            }
     }
 }
 
@@ -823,6 +854,8 @@ pub enum MessageType<T: NodeType, S> {
     ProposalFetch(ProposalFetchMessage<T>),
     External(#[serde(with = "serde_bytes")] Vec<u8>),
     PayloadFetch(PayloadFetchMessage),
+    // Only append new variants: bincode tags variants by index.
+    CertificateFetch(CertificateFetchMessage<T>),
 }
 
 impl<T: NodeType, S> MessageType<T, S> {
@@ -834,6 +867,7 @@ impl<T: NodeType, S> MessageType<T, S> {
             Self::ProposalFetch(r) => MessageType::ProposalFetch(r),
             Self::External(v) => MessageType::External(v),
             Self::PayloadFetch(r) => MessageType::PayloadFetch(r),
+            Self::CertificateFetch(m) => MessageType::CertificateFetch(m),
         }
     }
 }
@@ -847,6 +881,7 @@ impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
             Self::Consensus(message) => message.epoch(),
             Self::Block(BlockMessage::DedupManifest(manifest)) => Some(manifest.epoch),
             Self::ProposalFetch(ProposalFetchMessage::Response(proposal)) => proposal.data.epoch(),
+            Self::CertificateFetch(message) => message.epoch(),
             Self::Block(BlockMessage::Transactions(_))
             | Self::ProposalFetch(ProposalFetchMessage::Request(_))
             | Self::External(_)
@@ -890,11 +925,13 @@ impl<T: NodeType, S> HasViewNumber for Message<T, S> {
             MessageType::ProposalFetch(message) => message.view_number(),
             MessageType::External(_) => ViewNumber::new(1), // TODO: This can become a problem
             MessageType::PayloadFetch(message) => message.view_number(),
+            MessageType::CertificateFetch(message) => message.view_number(),
         }
     }
 }
 
 pub struct OpaqueMessage<K> {
-    pub sender: K,
+    /// The keys the peer map binds to the transport source of the message.
+    pub source_keys: Vec<K>,
     pub data: Vec<u8>,
 }

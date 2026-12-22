@@ -45,7 +45,8 @@ use espresso_node::{
     testing::TestConfigBuilder,
 };
 use espresso_types::{
-    L1ClientOptions, SeqTypes, ValidatedState, parse_duration, v0_3::ChainConfig,
+    L1ClientOptions, SeqTypes, ValidatedState, parse_duration, traits::PersistenceOptions as _,
+    v0_3::ChainConfig,
 };
 use espresso_utils::logging;
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -542,7 +543,8 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
 
             let l1_client = l1_opt.clone().connect(vec![l1_url.clone()])?;
             deployer::upgrade_stake_table_v2(&provider, l1_client, contracts, admin, admin).await?;
-            deployer::upgrade_stake_table_v3(&provider, contracts).await?;
+            deployer::upgrade_stake_table(&provider, contracts, deployer::StakeTableUpgrade::V3)
+                .await?;
 
             if let Some(multisig) = multisig_address {
                 deployer::transfer_ownership(
@@ -669,6 +671,22 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     let config = network_config.hotshot_config();
     tracing::info!("Hotshot config {config:?}");
 
+    // The query service fetches a payload missing at decide from consensus storage in its own
+    // database, so the node serving it keeps its consensus storage there, as a standalone node
+    // does. Every start deploys fresh contracts and so begins a new chain, which makes whatever a
+    // previous run left in the database stale. Creating the persistence once opens the pool that
+    // the query service and consensus storage then share.
+    let mut api_node_persistence = persistence::sql::sqlite::Options::try_from(sql)?;
+    api_node_persistence
+        .clone()
+        .reset()
+        .await
+        .context("resetting the dev node database")?;
+    api_node_persistence
+        .create()
+        .await
+        .context("opening the dev node database")?;
+
     let api_options = options::Options::from(options::Http {
         port: sequencer_api_port,
         max_connections: sequencer_api_max_connections,
@@ -677,11 +695,13 @@ async fn async_main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     .submit(Default::default())
     .config(Default::default())
     .explorer(Default::default())
-    .query_sql(Default::default(), sql);
-    let consensus_dbs = join_all((0..NUM_NODES).map(|_| DataSource::create_storage())).await;
-    let persistences: [_; NUM_NODES] = consensus_dbs
-        .iter()
-        .map(DataSource::persistence_options)
+    .query_sql(
+        Default::default(),
+        api_node_persistence.clone().into_inner(),
+    );
+    let consensus_dbs = join_all((1..NUM_NODES).map(|_| DataSource::create_storage())).await;
+    let persistences: [_; NUM_NODES] = std::iter::once(api_node_persistence)
+        .chain(consensus_dbs.iter().map(DataSource::persistence_options))
         .collect::<Vec<_>>()
         .try_into()
         .expect("one persistence per node");

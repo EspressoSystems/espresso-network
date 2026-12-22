@@ -107,13 +107,13 @@ def unresolved (env : Environment) : IO (Array (Site × String)) := do
       for c in backticked d.doc do
         if identifierShaped c && !resolves env c then
           misses := misses.push (.module m, c)
-  for (name, idx) in env.const2ModIdx.toList do
-    let some m := env.allImportedModuleNames[idx.toNat]? | continue
+  for m in env.allImportedModuleNames, data in env.header.moduleData do
     unless mods.contains m do continue
-    let some doc ← Lean.findDocString? env name | continue
-    for c in backticked doc do
-      if identifierShaped c && !resolves env c then
-        misses := misses.push (.declaration name m, c)
+    for name in data.constNames do
+      let some doc ← Lean.findDocString? env name | continue
+      for c in backticked doc do
+        if identifierShaped c && !resolves env c then
+          misses := misses.push (.declaration name m, c)
   return misses
 
 public unsafe def main : IO UInt32 := do

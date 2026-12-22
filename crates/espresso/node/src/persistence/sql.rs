@@ -6,19 +6,19 @@ use std::{
 };
 
 use alloy::primitives::Address;
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use committable::Committable;
 use derive_more::{Deref, DerefMut};
 use espresso_types::{
-    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload, PubKey,
+    AuthenticatedValidatorMap, BackoffParams, Header, Leaf, Leaf2, NetworkConfig, Payload,
     RegisteredValidatorMap, StakeTableHash,
-    traits::{EventsPersistenceRead, MembershipPersistence, StakeTuple},
+    traits::{EventsPersistenceRead, EventsScan, MembershipPersistence, StakeTuple},
     v0::traits::{
         EventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup, StateCertPersistence,
     },
     v0_3::{
-        AuthenticatedValidator, EventKey, IndexedStake, RegisteredValidator, RewardAmount,
+        AuthenticatedValidator, EventKey, Fetcher, IndexedStake, RegisteredValidator, RewardAmount,
         StakeTableEvent,
     },
 };
@@ -46,12 +46,16 @@ use hotshot_types::{
     initializer::InitializerEpochInfo,
     message::{Proposal, convert_proposal},
     new_protocol::CoordinatorEvent,
+    signature_key::BLSPubKey,
     simple_certificate::{
         CertificatePair, LightClientStateUpdateCertificateV1, LightClientStateUpdateCertificateV2,
         NextEpochQuorumCertificate2, QuorumCertificate2, UpgradeCertificate,
     },
     simple_vote::LockView,
-    traits::block_contents::{BlockHeader, BlockPayload},
+    traits::{
+        block_contents::{BlockHeader, BlockPayload},
+        signature_key::SchemeId,
+    },
     vote::HasViewNumber,
 };
 use indexmap::IndexMap;
@@ -554,6 +558,7 @@ impl Persistence {
                 .last()
                 .map(|(leaf, _)| leaf.block_header().block_number());
 
+            let mut decided_without_payload = vec![];
             // Collate all the information by view number and construct a chain of leaves.
             let chain = leaves
                 .into_iter()
@@ -580,6 +585,7 @@ impl Persistence {
                         leaf.fill_block_payload_unchecked(Payload::empty().0);
                     } else {
                         tracing::debug!(?view, "DA proposal not available at decide");
+                        decided_without_payload.push(view.u64() as i64);
                     }
 
                     let state_cert = state_certs.get(&view).cloned();
@@ -615,6 +621,19 @@ impl Persistence {
                 .into_iter()
                 .map(|(epoch, cert)| Ok((epoch as i64, bincode::serialize(&cert)?)))
                 .collect::<anyhow::Result<Vec<(i64, Vec<u8>)>>>()?;
+            // A JSON array is one bind however many views it holds, so a long backlog cannot
+            // exceed the database's bind parameter limit.
+            let kept_views = serde_json::to_string(&decided_without_payload)?;
+            let delete_consumed_da = match Db::KIND {
+                DbKind::Sqlite => {
+                    "DELETE FROM da_proposal2 WHERE view >= $1 AND view <= $2 AND view NOT IN \
+                     (SELECT value FROM json_each($3))"
+                },
+                DbKind::Postgres => {
+                    "DELETE FROM da_proposal2 WHERE view >= $1 AND view <= $2 AND view NOT IN \
+                     (SELECT jsonb_array_elements_text($3::jsonb)::bigint)"
+                },
+            };
 
             // Now that we have definitely processed leaves up to `to_view`, we can update
             // `last_processed_view` so we don't process these leaves again. We may still fail at
@@ -649,10 +668,14 @@ impl Persistence {
                         .bind(to_view_i64),
                 )
                 .await?;
+                // A leaf that went out without its payload may still be waiting for its DA write.
+                // The query service fetches that payload from this table by hash, so the row
+                // must outlive this pass. Retention pruning removes it later.
                 tx.execute(
-                    query("DELETE FROM da_proposal2 where view >= $1 AND view <= $2")
+                    query(delete_consumed_da)
                         .bind(from_view_i64)
-                        .bind(to_view_i64),
+                        .bind(to_view_i64)
+                        .bind(kept_views.as_str()),
                 )
                 .await?;
                 tx.execute(
@@ -1805,6 +1828,21 @@ fn deserialize_authenticated_validator_map(
         return Ok(map);
     }
 
+    // Pre-SLH-DSA: both keys as Option<KEY>, no slh_dsa_key.
+    if let Ok(pre_slh_dsa) = bincode::deserialize::<
+        IndexMap<Address, crate::persistence::RegisteredValidatorPreSlhDsa>,
+    >(bytes)
+    {
+        return pre_slh_dsa
+            .into_iter()
+            .map(|(addr, v)| {
+                let registered = v.migrate();
+                let authenticated = AuthenticatedValidator::try_from(registered)?;
+                Ok((addr, authenticated))
+            })
+            .collect();
+    }
+
     // Pre-Schnorr-Option: stake_table_key as Option<KEY>, state_ver_key as raw KEY.
     if let Ok(pre_schnorr) = bincode::deserialize::<
         IndexMap<Address, crate::persistence::RegisteredValidatorPreSchnorrOption>,
@@ -1833,6 +1871,24 @@ fn deserialize_authenticated_validator_map(
         .collect()
 }
 
+/// How `epoch_drb_and_root.stake_scheme` writes the scheme of a stored stake table.
+fn scheme_column(scheme: SchemeId) -> &'static str {
+    match scheme {
+        SchemeId::Bls => "bls",
+        SchemeId::SlhDsa => "slh-dsa",
+    }
+}
+
+/// The scheme in `epoch_drb_and_root.stake_scheme`. A table stored before the column existed has
+/// none and is BLS.
+fn scheme_from_column(column: Option<&str>) -> anyhow::Result<SchemeId> {
+    match column {
+        None | Some("bls") => Ok(SchemeId::Bls),
+        Some("slh-dsa") => Ok(SchemeId::SlhDsa),
+        Some(other) => bail!("unknown stake table scheme {other:?}"),
+    }
+}
+
 #[async_trait]
 impl MembershipPersistence for Persistence {
     async fn load_stake(&self, epoch: EpochNumber) -> anyhow::Result<Option<StakeTuple>> {
@@ -1842,8 +1898,8 @@ impl MembershipPersistence for Persistence {
             .await?
             .fetch_optional(
                 query(
-                    "SELECT stake, block_reward, stake_table_hash FROM epoch_drb_and_root WHERE \
-                     epoch = $1 AND stake IS NOT NULL",
+                    "SELECT stake, block_reward, stake_table_hash, stake_scheme FROM \
+                     epoch_drb_and_root WHERE epoch = $1 AND stake IS NOT NULL",
                 )
                 .bind(epoch.u64() as i64),
             )
@@ -1854,6 +1910,7 @@ impl MembershipPersistence for Persistence {
                 let stake_table_bytes: Vec<u8> = row.get("stake");
                 let reward_bytes: Option<Vec<u8>> = row.get("block_reward");
                 let stake_table_hash_bytes: Option<Vec<u8>> = row.get("stake_table_hash");
+                let scheme: Option<String> = row.get("stake_scheme");
                 let stake_table = deserialize_authenticated_validator_map(&stake_table_bytes)?;
                 let reward: Option<RewardAmount> = reward_bytes
                     .map(|b| bincode::deserialize(&b).context("deserializing block_reward"))
@@ -1862,7 +1919,12 @@ impl MembershipPersistence for Persistence {
                     .map(|b| bincode::deserialize(&b).context("deserializing stake table hash"))
                     .transpose()?;
 
-                Ok((stake_table, reward, stake_table_hash))
+                Ok((
+                    stake_table,
+                    reward,
+                    stake_table_hash,
+                    scheme_from_column(scheme.as_deref())?,
+                ))
             })
             .transpose()
     }
@@ -1950,9 +2012,15 @@ impl MembershipPersistence for Persistence {
     async fn load_latest_stake(&self, limit: u64) -> anyhow::Result<Option<Vec<IndexedStake>>> {
         let mut tx = self.db.read().await?;
 
-        let rows = match query_as::<(i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>(
-            "SELECT epoch, stake, block_reward, stake_table_hash FROM epoch_drb_and_root WHERE \
-             stake is NOT NULL ORDER BY epoch DESC LIMIT $1",
+        let rows = match query_as::<(
+            i64,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+        )>(
+            "SELECT epoch, stake, block_reward, stake_table_hash, stake_scheme FROM \
+             epoch_drb_and_root WHERE stake is NOT NULL ORDER BY epoch DESC LIMIT $1",
         )
         .bind(limit as i64)
         .fetch_all(tx.as_mut())
@@ -1968,7 +2036,7 @@ impl MembershipPersistence for Persistence {
         let stakes: anyhow::Result<Vec<IndexedStake>> = rows
             .into_iter()
             .map(
-                |(id, stake_bytes, reward_bytes_opt, stake_table_hash_bytes_opt)| {
+                |(id, stake_bytes, reward_bytes_opt, stake_table_hash_bytes_opt, scheme)| {
                     let stake_table = deserialize_authenticated_validator_map(&stake_bytes)?;
 
                     let block_reward: Option<RewardAmount> = reward_bytes_opt
@@ -1983,6 +2051,7 @@ impl MembershipPersistence for Persistence {
                         EpochNumber::new(id as u64),
                         (stake_table, block_reward),
                         stake_table_hash,
+                        scheme_from_column(scheme.as_deref())?,
                     ))
                 },
             )
@@ -1997,6 +2066,7 @@ impl MembershipPersistence for Persistence {
         stake: AuthenticatedValidatorMap,
         block_reward: Option<RewardAmount>,
         stake_table_hash: Option<StakeTableHash>,
+        scheme: SchemeId,
     ) -> anyhow::Result<()> {
         let epoch_i64 = epoch.u64() as i64;
         let stake_table_bytes = bincode::serialize(&stake).context("serializing stake table")?;
@@ -2011,10 +2081,12 @@ impl MembershipPersistence for Persistence {
             // A write without a reward or hash keeps the stored one.
             tx.execute(
                 query(
-                    "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash)
-                    VALUES ($1, $2, $3, $4)
+                    "INSERT INTO epoch_drb_and_root
+                        (epoch, stake, block_reward, stake_table_hash, stake_scheme)
+                    VALUES ($1, $2, $3, $4, $5)
                     ON CONFLICT (epoch) DO UPDATE SET
                         stake = excluded.stake,
+                        stake_scheme = excluded.stake_scheme,
                         block_reward = COALESCE(
                             excluded.block_reward, epoch_drb_and_root.block_reward),
                         stake_table_hash = COALESCE(
@@ -2023,7 +2095,8 @@ impl MembershipPersistence for Persistence {
                 .bind(epoch_i64)
                 .bind(stake_table_bytes.clone())
                 .bind(reward_bytes.clone())
-                .bind(stake_table_hash_bytes.clone()),
+                .bind(stake_table_hash_bytes.clone())
+                .bind(scheme_column(scheme)),
             )
             .await?;
             tx.commit().await
@@ -2037,16 +2110,7 @@ impl MembershipPersistence for Persistence {
         events: Vec<(EventKey, StakeTableEvent)>,
     ) -> anyhow::Result<()> {
         let l1_finalized_i64: i64 = l1_finalized.try_into()?;
-        let serialized_events = events
-            .into_iter()
-            .map(|((block_number, index), event)| {
-                Ok((
-                    i64::try_from(block_number)?,
-                    i64::try_from(index)?,
-                    serde_json::to_value(event).context("l1 event to value")?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let serialized_events = serialize_events(events)?;
 
         serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -2073,23 +2137,7 @@ impl MembershipPersistence for Persistence {
                 return Ok(());
             }
 
-            if !serialized_events.is_empty() {
-                let mut query_builder: sqlx::QueryBuilder<Db> = sqlx::QueryBuilder::new(
-                    "INSERT INTO stake_table_events (l1_block, log_index, event) ",
-                );
-
-                query_builder.push_values(
-                    serialized_events.iter().cloned(),
-                    |mut b, (l1_block, log_index, event)| {
-                        b.push_bind(l1_block).push_bind(log_index).push_bind(event);
-                    },
-                );
-
-                query_builder.push(" ON CONFLICT DO NOTHING");
-                let query = query_builder.build();
-
-                query.execute(tx.as_mut()).await?;
-            }
+            insert_events(&mut tx, &serialized_events).await?;
 
             // update l1 block
             tx.upsert(
@@ -2099,9 +2147,50 @@ impl MembershipPersistence for Persistence {
                 [(0_i32, l1_finalized_i64)],
             )
             .await?;
+            // A new scan covers the events this release asks for. An existing one keeps its
+            // event set until it is scanned again, unless a later release recorded one with
+            // more events than the blocks from here on are searched for.
+            match last_processed_l1_block {
+                None => record_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?,
+                Some(_) => lower_event_set(&mut tx, Fetcher::EVENT_SET_VERSION).await?,
+            }
 
             tx.commit().await?;
 
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        let mut tx = self.db.read().await?;
+        let row = query_as::<(i64, i32)>(
+            "SELECT last_l1_block, event_set_version FROM stake_table_events_l1_block WHERE id = 0",
+        )
+        .fetch_optional(tx.as_mut())
+        .await?;
+        row.map(|(last_l1_block, event_set)| {
+            Ok(EventsScan {
+                last_l1_block: last_l1_block.try_into()?,
+                event_set: event_set.try_into()?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn store_rescanned_events(
+        &self,
+        event_set: u32,
+        events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        let serialized_events = serialize_events(events)?;
+
+        // One transaction: the event set is never recorded without the events.
+        serializable_retry!(self, || async {
+            let mut tx = self.db.write().await?;
+            insert_events(&mut tx, &serialized_events).await?;
+            record_event_set(&mut tx, event_set).await?;
+            tx.commit().await?;
             Ok(())
         })
         .await
@@ -2267,7 +2356,7 @@ impl MembershipPersistence for Persistence {
         epoch: EpochNumber,
         offset: u64,
         limit: u64,
-    ) -> anyhow::Result<Vec<RegisteredValidator<PubKey>>> {
+    ) -> anyhow::Result<Vec<RegisteredValidator<BLSPubKey>>> {
         let mut tx = self.db.read().await?;
 
         // Use LOWER(address) in ORDER BY to ensure consistent ordering for SQlite and Postgres.
@@ -2288,11 +2377,71 @@ impl MembershipPersistence for Persistence {
         rows.into_iter()
             .map(|row| {
                 let validator_json: serde_json::Value = row.try_get("validator")?;
-                serde_json::from_value::<RegisteredValidator<PubKey>>(validator_json)
+                serde_json::from_value::<RegisteredValidator<BLSPubKey>>(validator_json)
                     .map_err(Into::into)
             })
             .collect()
     }
+}
+
+/// A stake table event as its row: L1 block, log index, event.
+type EventRow = (i64, i64, serde_json::Value);
+
+fn serialize_events(events: Vec<(EventKey, StakeTableEvent)>) -> anyhow::Result<Vec<EventRow>> {
+    events
+        .into_iter()
+        .map(|((block_number, index), event)| {
+            Ok((
+                i64::try_from(block_number)?,
+                i64::try_from(index)?,
+                serde_json::to_value(event).context("l1 event to value")?,
+            ))
+        })
+        .collect()
+}
+
+/// The events of one `INSERT`. An event takes three binds, and a statement at most 32766 of them
+/// on SQLite and 65535 on Postgres.
+const EVENTS_PER_INSERT: usize = 5000;
+
+/// Insert stake table events, keeping the ones already stored.
+async fn insert_events(tx: &mut Transaction<Write>, events: &[EventRow]) -> anyhow::Result<()> {
+    for events in events.chunks(EVENTS_PER_INSERT) {
+        let mut query_builder: sqlx::QueryBuilder<Db> =
+            sqlx::QueryBuilder::new("INSERT INTO stake_table_events (l1_block, log_index, event) ");
+        query_builder.push_values(
+            events.iter().cloned(),
+            |mut b, (l1_block, log_index, event)| {
+                b.push_bind(l1_block).push_bind(log_index).push_bind(event);
+            },
+        );
+        query_builder.push(" ON CONFLICT DO NOTHING");
+        query_builder.build().execute(tx.as_mut()).await?;
+    }
+    Ok(())
+}
+
+/// Record the event set that the stored scan of stake table events covers.
+async fn record_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow::Result<()> {
+    let scans = query("UPDATE stake_table_events_l1_block SET event_set_version = $1 WHERE id = 0")
+        .bind(i32::try_from(event_set)?)
+        .execute(tx.as_mut())
+        .await?
+        .rows_affected();
+    ensure!(scans == 1, "no scan of stake table events");
+    Ok(())
+}
+
+/// Record that the stored scan of stake table events covers no more than `event_set`.
+async fn lower_event_set(tx: &mut Transaction<Write>, event_set: u32) -> anyhow::Result<()> {
+    query(
+        "UPDATE stake_table_events_l1_block SET event_set_version = $1
+         WHERE id = 0 AND event_set_version > $1",
+    )
+    .bind(i32::try_from(event_set)?)
+    .execute(tx.as_mut())
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -2420,8 +2569,10 @@ mod testing {
 mod test {
     use std::time::Duration;
 
+    use alloy::primitives::U256;
     use espresso_types::{Leaf, NodeState, PubKey, ValidatedState, traits::NullEventConsumer};
     use futures::stream::TryStreamExt;
+    use hotshot_contract_adapter::sol_types::StakeTableV3::Delegated;
     use hotshot_example_types::node_types::TEST_VERSIONS;
     use hotshot_types::{
         data::{
@@ -2439,7 +2590,14 @@ mod test {
     };
 
     use super::*;
-    use crate::{BLSPubKey, persistence::tests::TestablePersistence as _};
+    use crate::{
+        BLSPubKey,
+        persistence::tests::{
+            TestablePersistence as _, ValidatorWithoutSlhDsaKey, authenticated_map,
+            slh_dsa_test_validators,
+        },
+        testing::bls_signed_vid_share,
+    };
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_quorum_proposals_leaf_hash_migration() {
@@ -2605,7 +2763,7 @@ mod test {
         let mut current_map = IndexMap::new();
         current_map.insert(current_addr, current_v);
         persistence
-            .store_stake(EpochNumber::new(6), current_map, None, None)
+            .store_stake(EpochNumber::new(6), current_map, None, None, SchemeId::Bls)
             .await
             .unwrap();
 
@@ -2613,7 +2771,7 @@ mod test {
         assert_eq!(latest.len(), 2);
         let by_epoch: std::collections::HashMap<_, _> = latest
             .into_iter()
-            .map(|(e, (map, _), _)| (e, map))
+            .map(|(e, (map, _), ..)| (e, map))
             .collect();
         assert!(
             by_epoch
@@ -2651,6 +2809,7 @@ mod test {
             authenticated: true,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         // Create an unauthenticated validator
@@ -2664,6 +2823,7 @@ mod test {
             authenticated: false,
             x25519_key: None,
             p2p_addr: None,
+            slh_dsa_key: None,
         };
 
         let mut validators: IndexMap<Address, RegisteredValidator<BLSPubKey>> = IndexMap::new();
@@ -2734,8 +2894,8 @@ mod test {
         let (payload_commitment, shares) =
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let vid_share = convert_proposal(
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let vid_share = convert_proposal(bls_signed_vid_share(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: ViewNumber::new(0),
                 payload_commitment,
@@ -2744,11 +2904,9 @@ mod test {
                 epoch: None,
                 target_epoch: None,
                 common: avidm_param.clone(),
-            }
-            .to_proposal(&privkey)
-            .unwrap()
-            .clone(),
-        );
+            },
+            &privkey,
+        ));
 
         let quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
@@ -2869,8 +3027,8 @@ mod test {
             AvidMScheme::ns_disperse(&avidm_param, &weights, &leaf_payload_bytes_arc, ns_table)
                 .unwrap();
 
-        let (pubkey, privkey) = BLSPubKey::generated_from_seed_indexed([0; 32], 1);
-        let vid = convert_proposal(
+        let (pubkey, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let vid = convert_proposal(bls_signed_vid_share(
             AvidMDisperseShare::<SeqTypes> {
                 view_number: data_view,
                 payload_commitment,
@@ -2879,11 +3037,9 @@ mod test {
                 epoch: None,
                 target_epoch: None,
                 common: avidm_param,
-            }
-            .to_proposal(&privkey)
-            .unwrap()
-            .clone(),
-        );
+            },
+            &privkey,
+        ));
         let quorum_proposal = QuorumProposalWrapper::<SeqTypes> {
             proposal: QuorumProposal2::<SeqTypes> {
                 epoch: None,
@@ -3085,6 +3241,56 @@ mod test {
         }
     }
 
+    /// A cursor stored before the `event_set_version` column is of a release that knew the first
+    /// event set.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_events_scan_stored_without_event_set() {
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        let mut tx = storage.db.write().await.unwrap();
+        tx.execute(query(
+            "INSERT INTO stake_table_events_l1_block (id, last_l1_block) VALUES (0, 7)",
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            storage.load_events_scan().await.unwrap(),
+            Some(EventsScan {
+                last_l1_block: 7,
+                event_set: 1
+            })
+        );
+    }
+
+    /// A scan can return more events than one statement binds: the first scan of a node and a
+    /// rescan store the events of every block since the deployment of the contract.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_more_stake_table_events_than_one_insert_binds() {
+        // Postgres binds 65535 values in a statement, three an event.
+        const EVENTS: u64 = 22_000;
+        let tmp = Persistence::tmp_storage().await;
+        let mut opt = Persistence::options(&tmp);
+        let storage = opt.create().await.unwrap();
+        let events: Vec<_> = (0..EVENTS)
+            .map(|block| {
+                let delegation = Delegated {
+                    delegator: Address::ZERO,
+                    validator: Address::ZERO,
+                    amount: U256::from(block),
+                };
+                ((block, 0), StakeTableEvent::Delegate(delegation))
+            })
+            .collect();
+
+        storage.store_events(EVENTS, events.clone()).await.unwrap();
+
+        assert_eq!(storage.load_events(0, EVENTS).await.unwrap().1, events);
+    }
+
     /// A gap-fill decide reports the older view it filled, after a newer decide already moved
     /// the cursor past it.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -3103,6 +3309,145 @@ mod test {
         assert_eq!(
             storage.load_processed_view().await.unwrap(),
             Some(ViewNumber::new(10))
+        );
+    }
+
+    /// A stake table stored before validators had an SLH-DSA key still loads.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let validators = slh_dsa_test_validators();
+        let stored: IndexMap<Address, ValidatorWithoutSlhDsaKey> = validators
+            .iter()
+            .map(|v| (v.account, ValidatorWithoutSlhDsaKey::from(v)))
+            .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let expected = authenticated_map(validators);
+        let loaded = persistence
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded,
+            (expected.clone(), Some(reward), Some(hash), SchemeId::Bls)
+        );
+
+        let latest = persistence.load_latest_stake(10).await.unwrap().unwrap();
+        assert_eq!(
+            latest,
+            vec![(
+                EpochNumber::new(3),
+                (expected, Some(reward)),
+                Some(hash),
+                SchemeId::Bls
+            )]
+        );
+    }
+
+    /// A stake table row stored before stake tables had a scheme loads as BLS.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_stake_row_without_scheme_as_bls() {
+        use crate::persistence::tests::validators_with_both_keys;
+
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let stake = authenticated_map(validators_with_both_keys());
+        let reward = RewardAmount(alloy::primitives::U256::from(31_000));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stake).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            persistence.load_stake(EpochNumber::new(3)).await.unwrap(),
+            Some((stake.clone(), Some(reward), Some(hash), SchemeId::Bls))
+        );
+        assert_eq!(
+            persistence.load_latest_stake(10).await.unwrap().unwrap(),
+            vec![(
+                EpochNumber::new(3),
+                (stake, Some(reward)),
+                Some(hash),
+                SchemeId::Bls
+            )]
+        );
+    }
+
+    /// A one-validator stake table stored before the SLH-DSA key still loads: the new layout
+    /// runs out of input, and the old layout is tried.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_load_single_validator_stake_without_slh_dsa_key() {
+        let tmp = Persistence::tmp_storage().await;
+        let persistence = Persistence::connect(&tmp).await;
+
+        let [validator, _] = slh_dsa_test_validators();
+        let stored: IndexMap<Address, ValidatorWithoutSlhDsaKey> = [(
+            validator.account,
+            ValidatorWithoutSlhDsaKey::from(&validator),
+        )]
+        .into_iter()
+        .collect();
+        let reward = RewardAmount(alloy::primitives::U256::from(12_345));
+        let hash = espresso_types::StakeTableState::default().commit();
+        let mut tx = persistence.db.write().await.unwrap();
+        tx.execute(
+            query(
+                "INSERT INTO epoch_drb_and_root (epoch, stake, block_reward, stake_table_hash) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(3i64)
+            .bind(bincode::serialize(&stored).unwrap())
+            .bind(bincode::serialize(&reward).unwrap())
+            .bind(bincode::serialize(&hash).unwrap()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let loaded = persistence
+            .load_stake(EpochNumber::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded,
+            (
+                authenticated_map([validator]),
+                Some(reward),
+                Some(hash),
+                SchemeId::Bls
+            )
         );
     }
 }
