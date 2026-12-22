@@ -156,6 +156,48 @@ async fn test_update_slh_dsa_keys_fails_after_the_key_was_replaced() -> Result<(
     Ok(())
 }
 
+/// When validator 0 already has another SLH-DSA key, the command fails and names validator 0,
+/// instead of replacing that key: the stake table would never take the replaced key again.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_keys_fails_when_validator_has_another_key() -> Result<()> {
+    let system = demo_validators_upgraded_to_v4(1).await?;
+    set_slh_dsa_key(&system, 0, &SlhDsaPrivKey::generate()?).await?;
+    let before = slh_dsa_key_updates(&system).await?;
+
+    update_slh_dsa_keys_cmd(&system, 1)
+        .assert()
+        .failure()
+        .stderr(
+            str::contains(demo_validator_address(0).to_string())
+                .and(str::contains("panicked").not()),
+        );
+
+    assert_eq!(
+        slh_dsa_key_updates(&system).await?,
+        before,
+        "nothing is sent"
+    );
+    Ok(())
+}
+
+/// When an update fails, the error names the demo validator it failed for. Here validator 2 was
+/// never registered, so its update cannot succeed; validators 0 and 1 still get their keys.
+#[test_log::test(tokio::test)]
+async fn test_update_slh_dsa_keys_failure_names_the_validator() -> Result<()> {
+    let system = demo_validators_upgraded_to_v4(2).await?;
+
+    update_slh_dsa_keys_cmd(&system, 3)
+        .assert()
+        .failure()
+        .stderr(str::contains("demo validator 2").and(str::contains("panicked").not()));
+
+    let events = slh_dsa_key_updates(&system).await?;
+    for i in 0..2 {
+        assert_derived_key_set(&events, i)?;
+    }
+    Ok(())
+}
+
 /// `num_validators` demo validators registered by `demo stake` on V3, as on water before the
 /// upgrade.
 async fn demo_validators_staked(num_validators: u16) -> Result<TestSystem> {
