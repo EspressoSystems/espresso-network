@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["verified_lc_contract_root","verified_proven_header"]};
+window.SIDEBAR_ITEMS = {"fn":["answer_within","verified_lc_contract_root","verified_proven_header"]};
