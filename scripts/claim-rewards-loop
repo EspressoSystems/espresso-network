@@ -10,8 +10,12 @@ while true; do
   unclaimed=$(staking-cli --no-config unclaimed-rewards)
   if [ "$unclaimed" != "0 ESP" ]; then
     echo "Claiming $unclaimed..."
-    staking-cli --no-config claim-rewards
-    echo "Successfully claimed rewards"
+    # A light client update between the proof fetch and the claim makes the proof invalid.
+    if staking-cli --no-config claim-rewards; then
+      echo "Successfully claimed rewards"
+    else
+      echo "Claim failed, trying again in ${SLEEP_INTERVAL}s"
+    fi
   else
     echo "No rewards to claim yet ($unclaimed)"
   fi
