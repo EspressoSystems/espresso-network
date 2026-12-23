@@ -20,6 +20,8 @@ use crate::tagged_bytes::{TagMismatch, tagged, untagged};
 
 #[cfg(feature = "openssl")]
 mod ossl;
+#[cfg(test)]
+mod tests;
 
 /// An Ed448 public key: a point of the curve, encoded as RFC 8032 encodes it.
 ///
