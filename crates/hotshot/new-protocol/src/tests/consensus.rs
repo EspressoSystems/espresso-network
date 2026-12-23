@@ -1854,9 +1854,10 @@ async fn test_cert2_broadcast_once() {
 /// A certificate is relayed where its votes are BLS signatures and withheld
 /// where they are SLH-DSA signatures.
 ///
-/// No test stake table holds SLH-DSA keys yet, so the tests below reach the
-/// withheld side through `withhold_certificates_from`, and reach the relayed
-/// side through the scheme of their BLS stake tables.
+/// The stake tables of `ConsensusHarness` hold BLS keys only, so the tests
+/// below reach the withheld side through `withhold_certificates_from`, and
+/// reach the relayed side through the scheme of their stake tables. The
+/// tests in `certificate_relay` reach both through stake tables.
 #[test]
 fn test_certificate_relay_follows_the_signature_scheme() {
     assert_eq!(

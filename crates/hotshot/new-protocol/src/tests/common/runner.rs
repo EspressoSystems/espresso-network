@@ -38,6 +38,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info};
 
 use crate::{
+    cert_fetch::FETCH_GRACE,
     cert_verifier::ValidCert,
     client::ClientApi,
     consensus::{ConsensusInput, ConsensusOutput},
@@ -116,6 +117,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// Per-node view timeout duration.
     #[builder(default = Duration::from_secs(5))]
     view_timeout: Duration,
+
+    /// How long a node waits, after the first hint for a certificate, before
+    /// it asks for it.
+    #[builder(default = FETCH_GRACE)]
+    cert_fetch_grace: Duration,
 
     /// Views that are expected to timeout.  If a node times out in a view
     /// not in this set the test fails.  If a node decides a leaf for a view
@@ -228,10 +234,6 @@ pub struct NetworkRunner<T: RunnerTypes> {
 
     /// Extra setup of every node's membership, after the node type built it.
     membership_hook: Option<MembershipHook<T>>,
-
-    /// The first epoch whose certificates no node relays. Every epoch's are
-    /// relayed by default.
-    withhold_certificates_from: Option<EpochNumber>,
 
     /// Each node's `UpgradeLock`, exposed so tests can assert on decided
     /// upgrades after a run.
@@ -591,11 +593,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                 client,
                 self.epoch_height,
                 self.view_timeout,
+                self.cert_fetch_grace,
                 UpgradeSetup {
                     lock: upgrade_lock,
                     config: self.upgrade_config.clone(),
                 },
-                self.withhold_certificates_from,
                 external_tx,
             )
             .await;
@@ -738,11 +740,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                     client,
                                     self.epoch_height,
                                     self.view_timeout,
+                                    self.cert_fetch_grace,
                                     UpgradeSetup {
                                         lock: upgrade_lock,
                                         config: self.upgrade_config.clone(),
                                     },
-                                    self.withhold_certificates_from,
                                     external_tx,
                                 )
                                 .await;

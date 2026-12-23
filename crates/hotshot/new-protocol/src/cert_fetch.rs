@@ -54,6 +54,9 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// The two certificates of a view are fetched separately: they are obtained
 /// at different times, and a node can lack either.
 pub struct CertificateFetcher<T: NodeType> {
+    /// How long to wait after the first hint for a certificate before asking
+    /// for it.
+    grace: Duration,
     /// The newest view whose fetches have been dropped. Repeated hints
     /// must not bring them back between view changes.
     floor: ViewNumber,
@@ -66,15 +69,22 @@ pub struct CertificateFetcher<T: NodeType> {
 
 impl<T: NodeType> Default for CertificateFetcher<T> {
     fn default() -> Self {
+        Self::with_grace(FETCH_GRACE)
+    }
+}
+
+impl<T: NodeType> CertificateFetcher<T> {
+    /// A fetcher that waits `grace`, in place of [`FETCH_GRACE`], before it
+    /// asks for a hinted certificate.
+    pub fn with_grace(grace: Duration) -> Self {
         Self {
+            grace,
             floor: ViewNumber::genesis(),
             fetches: HashMap::new(),
             silenced: HashMap::new(),
         }
     }
-}
 
-impl<T: NodeType> CertificateFetcher<T> {
     /// Note that `announcer` says it holds the certificate `id`, which this
     /// node wants. Only the first hint of a peer for a kind of certificate at
     /// a view and epoch counts.
@@ -82,12 +92,13 @@ impl<T: NodeType> CertificateFetcher<T> {
         if id.view <= self.floor {
             return;
         }
+        let ask_at = now + self.grace;
         let fetch = self
             .fetches
             .entry(FetchKey::of(&id))
-            .or_insert_with(|| Fetch::starting(now + FETCH_GRACE));
+            .or_insert_with(|| Fetch::starting(ask_at));
         if !fetch.asked.contains_key(&announcer) && !fetch.waiting.contains_key(&announcer) {
-            fetch.wake(now, &self.silenced);
+            fetch.wake(ask_at, &self.silenced);
             fetch.waiting.insert(announcer, id);
         }
     }
@@ -308,10 +319,10 @@ impl<T: NodeType> Fetch<T> {
     /// another leaf, must not skip the grace period in which the node's own
     /// tally usually completes. A silenced peer could otherwise hint a view
     /// early and use up the grace period of every announcer after it.
-    fn wake(&mut self, now: Instant, silenced: &HashMap<T::SignatureKey, Instant>) {
+    fn wake(&mut self, ask_at: Instant, silenced: &HashMap<T::SignatureKey, Instant>) {
         let askable = self.waiting.keys().any(|peer| !silenced.contains_key(peer));
         if !askable && self.waited_for() == 0 {
-            self.ask_at = now + FETCH_GRACE;
+            self.ask_at = ask_at;
             self.width = 1;
         }
     }
@@ -500,6 +511,28 @@ mod tests {
             fetcher.requests(start + FETCH_GRACE, always).is_empty(),
             "no second announcer is asked while the first has time to deliver"
         );
+    }
+
+    /// A fetcher built with a grace period of its own waits that long, after
+    /// the first hint and when a quiet fetch starts over.
+    #[tokio::test]
+    async fn a_fetcher_waits_the_grace_period_it_was_built_with() {
+        let grace = 4 * FETCH_GRACE;
+        let start = Instant::now();
+        let mut fetcher = Fetcher::with_grace(grace);
+        fetcher.hint(id(3, 1), key(0), start);
+
+        let early = fetcher.requests(start + FETCH_GRACE, always);
+        assert!(early.is_empty(), "asked during the grace period: {early:?}");
+        assert_eq!(
+            fetcher.requests(start + grace, always),
+            [(key(0), id(3, 1))]
+        );
+
+        let quiet = start + grace + FETCH_RETRY;
+        fetcher.requests(quiet, always);
+        fetcher.hint(id(3, 1), key(1), quiet);
+        assert_eq!(fetcher.next_due(), Some(quiet + grace));
     }
 
     /// A certificate that arrives during the grace period is never asked for,
