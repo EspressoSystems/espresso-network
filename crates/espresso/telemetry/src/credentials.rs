@@ -14,6 +14,7 @@ use http::{
     header::{AUTHORIZATION, InvalidHeaderValue},
 };
 use opentelemetry_http::{HttpClient, HttpError};
+use reqwest::redirect;
 
 /// Header of a request whose body starts with the token: the token's length in bytes. The rest of
 /// the body is the payload that `Content-Type` and `Content-Encoding` describe.
@@ -72,6 +73,14 @@ impl Credentials {
             Self::Body(token) => Ok(token.attach(headers, &body)),
         }
     }
+
+    /// The redirects a client may follow with these credentials.
+    pub(crate) fn redirect_policy(&self) -> redirect::Policy {
+        match self {
+            Self::Header(_) => redirect::Policy::default(),
+            Self::Body(_) => BodyToken::redirect_policy(),
+        }
+    }
 }
 
 pub(crate) fn bearer(jwt: &str) -> String {
@@ -79,6 +88,12 @@ pub(crate) fn bearer(jwt: &str) -> String {
 }
 
 impl BodyToken {
+    /// No redirect is followed: a client drops `Authorization` when one leads to another host, but
+    /// would send the body, and the token in it, there.
+    fn redirect_policy() -> redirect::Policy {
+        redirect::Policy::none()
+    }
+
     fn attach(&self, headers: &mut HeaderMap, body: &[u8]) -> Bytes {
         headers.insert(TOKEN_LENGTH_HEADER, self.0.len().into());
         [&self.0[..], body].concat().into()
@@ -94,6 +109,7 @@ impl BodyToken {
         let client = std::thread::spawn(|| {
             reqwest::blocking::Client::builder()
                 .timeout(LOG_EXPORT_TIMEOUT)
+                .redirect(Self::redirect_policy())
                 .build()
         })
         .join()
@@ -111,7 +127,8 @@ struct BodyTokenClient {
     token: BodyToken,
 }
 
-/// Sends as the exporter's own blocking client does, so its retries see the same errors.
+/// Sends as the exporter's own blocking client does, so its retries see the same errors. Only a
+/// redirect differs: it is returned to the exporter, which fails the export, and is not followed.
 #[async_trait]
 impl HttpClient for BodyTokenClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
