@@ -75,6 +75,10 @@ pub trait UpdateDataSource<Types: NodeType>: UpdateAvailabilityData<Types> {
     /// Leaves arrive newest first; the handler iterates in reverse so heights are appended
     /// ascending.
     ///
+    /// A cert2 that consensus obtains for one of the older leaves after the decide arrives in an
+    /// event of its own and is stored with
+    /// [`append_cert2`](UpdateAvailabilityData::append_cert2).
+    ///
     /// # Returns
     ///
     /// If all provided data is successfully inserted into the database, returns `Ok(())`. If any
@@ -202,6 +206,13 @@ where
                 let height = block.height();
                 if let Err(err) = self.append_payload(block).await {
                     tracing::error!(height, "failed to store reconstructed payload: {err:#}");
+                    return Err(height);
+                }
+            },
+            CoordinatorEvent::LateCertificate2 { cert2 } => {
+                let height = cert2.data.block_number;
+                if let Err(err) = self.append_cert2(cert2.clone()).await {
+                    tracing::error!(height, "failed to store late cert2: {err:#}");
                     return Err(height);
                 }
             },

@@ -40,6 +40,14 @@ pub enum CoordinatorEvent<TYPES: NodeType> {
         header: TYPES::BlockHeader,
         payload: Arc<TYPES::BlockPayload>,
     },
+    /// Emitted when a node obtains a cert2 over a leaf it already decided,
+    /// usually as an ancestor of a later leaf and so with no cert2 of its
+    /// own. `NewDecide` carries the cert2 that decides its newest leaf; this
+    /// lets downstream consumers (e.g. the query service) store one that came
+    /// after the decide.
+    LateCertificate2 {
+        cert2: SimpleCertificate<TYPES, Vote2Data<TYPES>, SuccessThreshold>,
+    },
 }
 
 impl<TYPES: NodeType> std::fmt::Display for CoordinatorEvent<TYPES> {
@@ -64,6 +72,13 @@ impl<TYPES: NodeType> std::fmt::Display for CoordinatorEvent<TYPES> {
             },
             Self::BlockPayloadReconstructed { view, .. } => {
                 write!(f, "BlockPayloadReconstructed: view={view}")
+            },
+            Self::LateCertificate2 { cert2 } => {
+                write!(
+                    f,
+                    "LateCertificate2: view={} block={}",
+                    cert2.view_number, cert2.data.block_number
+                )
             },
         }
     }

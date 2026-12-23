@@ -607,6 +607,9 @@ where
             header: header.clone(),
             payload: Arc::clone(payload),
         }),
+        ConsensusOutput::LateCertificate2(cert2) => Some(CoordinatorEvent::LateCertificate2 {
+            cert2: cert2.clone(),
+        }),
         _ => None,
     }
 }

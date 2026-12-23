@@ -1208,6 +1208,42 @@ async fn test_vote2_tally_finishing_views_later_delivers_certificate2() {
     assert!(any(harness.outputs(), |o| decides_view(o, 1)));
 }
 
+/// Vote2s of a view whose block a later view's `Certificate2` already
+/// decided still form the view's own `Certificate2`. It decides nothing, and
+/// is reported once for the block's finality proof.
+#[tokio::test]
+async fn test_vote2s_of_a_decided_view_report_a_late_certificate2() {
+    let test_data = TestData::new(3).await;
+    let mut harness = TestHarness::new(0).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    for i in 0..2 {
+        send_proposal_and_vote1s(&mut harness, &test_data, i, &node_key).await;
+    }
+    send_vote2s(&mut harness, &test_data, 1).await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 1)
+            && decides_view(o, 2)),
+        "setup: view 2's certificate decides view 1 as its ancestor"
+    );
+
+    send_vote2s(&mut harness, &test_data, 0).await;
+
+    let late: Vec<_> = harness
+        .outputs()
+        .iter()
+        .filter_map(|o| match o {
+            ConsensusOutput::LateCertificate2(cert2) => {
+                Some((cert2.view_number(), cert2.data.clone()))
+            },
+            _ => None,
+        })
+        .collect();
+    let view1 = &test_data.views[0];
+    assert_eq!(late, vec![(view1.view_number, view1.cert2.data.clone())]);
+    assert_eq!(count_matching(harness.outputs(), is_leaf_decided), 1);
+}
+
 /// A node whose own VID share never arrives still rebuilds the payload from
 /// the shares the voters broadcast, once a Cert2 certifies the proposal it
 /// parked without that share.

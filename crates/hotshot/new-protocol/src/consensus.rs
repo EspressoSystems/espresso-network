@@ -188,6 +188,12 @@ pub enum ConsensusOutput<T: NodeType> {
         header: T::BlockHeader,
         payload: Arc<T::BlockPayload>,
     },
+    /// A `Certificate2` obtained over a block that was already decided,
+    /// usually as an ancestor of a later block and so with no certificate of
+    /// its own. `LeafDecided` carries the certificate that decides a block;
+    /// this covers one that comes after, so downstream consumers (e.g. the
+    /// query service) can still store it and prove the block final with it.
+    LateCertificate2(Certificate2<T>),
     /// Broadcast our own VID share so peers can reconstruct the block. Emitted
     /// right after `SendVote1` so it never delays the cert-forming vote.
     BroadcastVidShare(VidDisperseShare2<T>),
@@ -2325,7 +2331,13 @@ impl<T: NodeType> Consensus<T> {
         }
         let leaf_commit = certificate.data.leaf_commit;
         let block_number = Some(certificate.data.block_number);
-        self.insert_cert2(certificate.into_cert());
+        let cert2 = certificate.into_cert();
+        // Reported here, where a certificate is taken in once, and not in
+        // `maybe_decide_at`, which runs again on every input of the view.
+        if self.certifies_decided_block(&cert2) {
+            outbox.push_back(ConsensusOutput::LateCertificate2(cert2.clone()));
+        }
+        self.insert_cert2(cert2);
         if !self.decided_or_past(view)
             && self
                 .certified_proposal(view, leaf_commit, block_number)
@@ -2336,6 +2348,19 @@ impl<T: NodeType> Consensus<T> {
             outbox.push_back(ConsensusOutput::RequestMissingProposal { view, leaf_commit });
         }
         Protocol::Continue
+    }
+
+    /// Whether the block `cert2` certifies was emitted in a `LeafDecided`.
+    ///
+    /// A re-vote's certificate is looked up by the block it certifies again,
+    /// not by its own view, as when it decides (`maybe_decide_at`).
+    fn certifies_decided_block(&self, cert2: &Certificate2<T>) -> bool {
+        self.certified_proposal(
+            cert2.view_number(),
+            cert2.data.leaf_commit,
+            Some(cert2.data.block_number),
+        )
+        .is_some_and(|(block_view, _)| self.decided_views.contains(&block_view))
     }
 
     /// Adopt the successor-epoch DRB carried by the transition leaf at `view`,

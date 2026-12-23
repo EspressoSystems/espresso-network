@@ -339,6 +339,10 @@ where
     async fn append_payload(&self, block: BlockQueryData<Types>) -> anyhow::Result<()> {
         self.data_source.append_payload(block).await
     }
+
+    async fn append_cert2(&self, cert2: Certificate2<Types>) -> anyhow::Result<()> {
+        self.data_source.append_cert2(cert2).await
+    }
 }
 
 #[async_trait]

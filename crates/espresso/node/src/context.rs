@@ -893,6 +893,15 @@ async fn handle_events<P, C>(
                     tracing::warn!("failed to handle reconstructed payload: {err:#}");
                 }
             },
+            CoordinatorEvent::LateCertificate2 { .. } => {
+                // Forward straight to the consumer: consensus storage does not keep a cert2
+                // that comes after its leaf was decided, so a decide read back from it never
+                // carries one. Query service verifies the cert2 against the decided leaf
+                // before storing it.
+                if let Err(err) = event_consumer.handle_event(&event).await {
+                    tracing::warn!("failed to handle late cert2: {err:#}");
+                }
+            },
             _ => {},
         }
 
