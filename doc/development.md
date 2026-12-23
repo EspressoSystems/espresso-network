@@ -58,8 +58,8 @@ If a daily workflow forces you to leave the default shell often, it probably bel
 - `just demo`: Docker Compose, images from ghcr (updated on every push to main)
 - `just demo-native`: process-compose, builds and runs the binaries locally (native postgres via
   `scripts/run-postgres`), so it picks up uncommitted changes
-- Variants: `just demo-native-da-committees`, `just demo-native-large-block-upgrade`, `just demo-native-ff`,
-  `just demo-native-benchmark`
+- Variants: `just demo-native-da-committees`, `just demo-native-large-block-upgrade`,
+  `just demo-native-signing-upgrade`, `just demo-native-ff`, `just demo-native-benchmark`
 - Stop with `Ctrl-C` then `scripts/cleanup-process-compose` if anything was left behind
 - See `process-compose.yaml` and `docker-compose.yaml` for more information
 

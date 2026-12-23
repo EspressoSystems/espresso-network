@@ -107,13 +107,37 @@ processes:
         condition: process_completed
     availability: *exit-ok
 
+  # A validator that registers on V4 gets no BLS key and cannot sign before the switch to SLH-DSA.
+  # So the validators register on V3 and add their SLH-DSA keys after the upgrade.
+  upgrade-stake-table-v4:
+    command: deploy --upgrade-stake-table-v4
+    namespace: setup
+    depends_on:
+      stake-for-demo:
+        condition: process_completed
+    availability: *exit-ok
+
+  update-slh-dsa-keys:
+    command: staking-cli --no-config demo update-slh-dsa-keys
+    namespace: setup
+    environment:
+      - L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
+      - MNEMONIC=${ESPRESSO_ETH_MNEMONIC}
+      # Gives the same keys as ESPRESSO_DEMO_NODE_SLH_DSA_PRIVATE_KEY_N.
+      - ESPRESSO_NODE_KEY_MNEMONIC=${ESPRESSO_ETH_MNEMONIC}
+      - STAKE_TABLE_ADDRESS=${ESPRESSO_STAKE_TABLE_PROXY_ADDRESS}
+    depends_on:
+      upgrade-stake-table-v4:
+        condition: process_completed
+    availability: *exit-ok
+
   wait-for-l1-finalized:
     command: scripts/wait-for-l1-finalized
     namespace: setup
     environment:
       - L1_PROVIDER=http://localhost:${ESPRESSO_L1_PORT}
     depends_on:
-      stake-for-demo:
+      update-slh-dsa-keys:
         condition: process_completed
     availability: *exit-ok
 

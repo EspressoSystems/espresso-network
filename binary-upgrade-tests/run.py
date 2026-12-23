@@ -55,7 +55,7 @@ SAFE_STOP_WINDOW = (2, 10)
 
 # Services NOT touched by the binary upgrade test:
 #   - one-shots that already ran in phase 1 (deploy-*, stake-for-demo,
-#     wait-for-v4)
+#     upgrade-stake-table-v4, update-slh-dsa-keys, wait-for-v4)
 #   - infra that doesn't use an espresso-network image (postgres, L1 anvil,
 #     block-explorer)
 #   - the CDN (broker-*, marshal-0, cdn-whitelist, keydb), which only
@@ -77,6 +77,8 @@ NOUPGRADE_SERVICES = (
     "espresso-node-db-1",
     "keydb",
     "stake-for-demo",
+    "update-slh-dsa-keys",
+    "upgrade-stake-table-v4",
     "wait-for-lc-epoch-2",
     "wait-for-v4",
 )

@@ -297,6 +297,7 @@ jobs:
           - test-name: test_native_demo_base
           - test-name: test_native_demo_da_committee
           - test-name: test_native_demo_ff_base
+          - test-name: test_native_demo_signing_upgrade
 
       fail-fast: false
     runs-on: ubuntu-latest

@@ -234,6 +234,25 @@ def test_prover_files_are_rendered_for_ctl_only_with_the_prover(tmp_path: Path):
     assert "prover.sh" in awsb.SHIPPED_HOST_FILES
 
 
+def test_the_prover_uses_the_light_client_address_of_the_bench_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The bench runs other deploy steps than the demo, so the address in .env can differ."""
+    monkeypatch.setattr(awsb, "dotenv", lambda: awsb.parse_dotenv(DOTENV_TEXT))
+    cfg = small_cfg(epoch_height=300, prover=True)
+    hosts = awsb.plan_hosts(cfg)
+    for spec in hosts:
+        (tmp_path / "hosts" / spec["name"]).mkdir(parents=True)
+    manifest = {"hosts": hosts, "images": fake_images(), "memory_mib": MEMORY_MIB}
+    awsb.render_host_files(tmp_path, cfg, manifest, fleet(2))
+
+    bench_address = "0xd04ff4a75edd737a73e92b2f2274cb887d96e110"
+    ctl = tmp_path / "hosts/ctl"
+    assert bench_address in (ctl / "prover.sh").read_text()
+    env = awsb.parse_dotenv((ctl / "ctl.env").read_text())
+    assert env["ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS"] == bench_address
+
+
 @pytest.mark.usefixtures("valid")
 def test_the_prover_unit_starts_after_the_nodes_and_before_the_agent(
     run_harness: RunHarness,

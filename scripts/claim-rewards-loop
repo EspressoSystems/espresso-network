@@ -3,15 +3,27 @@
 set -euo pipefail
 
 SLEEP_INTERVAL="${1:-10}"
+MAX_FAILURES=5
 
 echo "Starting reward claiming loop (checking every ${SLEEP_INTERVAL}s)..."
 
+failures=0
 while true; do
   unclaimed=$(staking-cli --no-config unclaimed-rewards)
   if [ "$unclaimed" != "0 ESP" ]; then
     echo "Claiming $unclaimed..."
-    staking-cli --no-config claim-rewards
-    echo "Successfully claimed rewards"
+    # A light client update between the proof fetch and the claim makes the proof invalid. That
+    # passes with the next proof; a claim that keeps failing is a bug and must stop the demo.
+    if staking-cli --no-config claim-rewards; then
+      echo "Successfully claimed rewards"
+      failures=0
+    else
+      failures=$((failures + 1))
+      echo "Claim failed ($failures of $MAX_FAILURES in a row)"
+      if [ "$failures" -ge "$MAX_FAILURES" ]; then
+        exit 1
+      fi
+    fi
   else
     echo "No rewards to claim yet ($unclaimed)"
   fi

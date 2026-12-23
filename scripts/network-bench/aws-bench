@@ -312,6 +312,9 @@ DEPLOY_FLAGS = (
     "--upgrade-stake-table-v2",
     "--upgrade-stake-table-v3",
 )
+# Follows from the number of transactions DEPLOY_FLAGS sends before `deploy-lc`. The demo sends
+# more, so .env has another address.
+LIGHT_CLIENT_PROXY_ADDRESS = "0xd04ff4a75edd737a73e92b2f2274cb887d96e110"
 ConsensusStorage = Literal["fs", "journal"]
 # Runs from before --consensus-storage all used the journal.
 LEGACY_CONSENSUS_STORAGE: ConsensusStorage = "journal"
@@ -2636,6 +2639,7 @@ def render_ctl_env(
 ) -> str:
     node0 = hosts["node0"]
     env = {k: v for k, v in dotenv.items() if k not in PROXY_ADDRESS_KEYS}
+    env["ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS"] = LIGHT_CLIENT_PROXY_ADDRESS
     env["ESPRESSO_ORCHESTRATOR_NUM_NODES"] = str(cfg.nodes)
     # No builder runs on ctl; leaders fall back to an empty block after the timeout.
     env["ESPRESSO_ORCHESTRATOR_BUILDER_URLS"] = "http://localhost:1"
@@ -4492,9 +4496,7 @@ def finish_run(run: Run, cloudwatch: bool) -> None:
                 "freeze",
                 lambda: freeze(
                     remote,
-                    dotenv()["ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS"]
-                    if run.cfg.prover
-                    else None,
+                    LIGHT_CLIENT_PROXY_ADDRESS if run.cfg.prover else None,
                 ),
             ),
             "collect_hosts": (
@@ -5981,7 +5983,7 @@ def render_host_files(
             if cfg.prover:
                 (host_dir / "prover.sh").write_text(
                     render_prover_sh(
-                        dotenv()["ESPRESSO_LIGHT_CLIENT_PROXY_ADDRESS"],
+                        LIGHT_CLIENT_PROXY_ADDRESS,
                         _node_url(hosts["node0"]),
                     )
                 )
