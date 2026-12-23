@@ -28,3 +28,7 @@ serialize them on the wire, so they begin with a four byte version prefix.
 ```bash
 cargo test -p espresso-node message_compat
 ```
+
+`data/v8` also holds the consensus key, signature and certificate of an SLH-DSA epoch, as `*_slh_dsa.{json,bin}`. A node
+signs the hedged variant of FIPS 205, which gives other bytes on every call, so the pinned signatures are of the
+deterministic variant, under the empty context string. A verifier does not tell the two apart.

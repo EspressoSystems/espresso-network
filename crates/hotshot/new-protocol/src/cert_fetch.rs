@@ -46,13 +46,17 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// A hint is a claim nobody checked, so each costs at most a request: one
 /// announcer is asked first, [`MAX_ASKED`] at a time once one did not
 /// deliver, and a peer that sent nothing by its deadline, or whose answer the
-/// verifier rejected, is not asked for [`SILENCE`]. That does not bound
-/// how many requests a peer that announces falsely draws before one of its
-/// deadlines passes. See [`SILENCE`].
+/// verifier rejected, is not asked for [`SILENCE`], whichever kind of
+/// certificate it announces. That does not bound how many requests a peer
+/// that announces falsely draws before one of its deadlines passes: see
+/// [`SILENCE`].
 ///
 /// A copy cannot be verified before the stake table of its epoch is loaded,
 /// and neither could another. Once [`MAX_ASKED`] answers wait for one, the
 /// node asks nobody else for the certificate until it is loaded.
+///
+/// The two certificates of a view are fetched separately: they are obtained
+/// at different times, and a node can lack either.
 pub struct CertificateFetcher<T: NodeType> {
     /// The newest view whose fetches have been dropped. Repeated hints
     /// must not bring them back between view changes.
@@ -758,6 +762,60 @@ mod tests {
         }));
         requests.sort_by_key(|(_, id)| id.view);
         assert_eq!(requests, [(key(0), id(4, 1)), (key(0), id(12, 2))]);
+    }
+
+    /// The two certificates of a view and epoch are fetched separately, and
+    /// each fetch ends when its own certificate is no longer wanted.
+    #[tokio::test]
+    async fn each_kind_of_certificate_has_its_own_fetch() {
+        let start = Instant::now();
+        let cert1 = CertificateId {
+            kind: CertificateKind::Certificate1,
+            ..id(3, 1)
+        };
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.hint(cert1, key(0), start);
+
+        let mut requests = fetcher.requests(start + FETCH_GRACE, always);
+        requests.sort_by_key(|(_, id)| id.kind == CertificateKind::Certificate2);
+        assert_eq!(requests, [(key(0), cert1), (key(0), id(3, 1))]);
+
+        assert!(fetcher.response(&cert1, &key(0)));
+        assert!(fetcher.response(&id(3, 1), &key(0)), "the other answer");
+
+        let lacks_cert2 = |kind, _, _| match kind {
+            CertificateKind::Certificate2 => Wanted::Verifying,
+            CertificateKind::Certificate1 => Wanted::No,
+        };
+        fetcher.requests(start + FETCH_GRACE, lacks_cert2);
+        assert_eq!(fetcher.fetches.len(), 1);
+        assert!(!fetcher.response(&cert1, &key(0)), "that fetch has ended");
+    }
+
+    /// Another announcer can deliver during a peer's silence, even when
+    /// the silence began with a different kind of certificate.
+    #[tokio::test]
+    async fn a_healthy_announcer_can_replace_a_silenced_one() {
+        let start = Instant::now();
+        let cert1 = CertificateId {
+            kind: CertificateKind::Certificate1,
+            ..id(4, 1)
+        };
+        let mut fetcher = hinted(id(3, 1), 1, start);
+        fetcher.requests(start + FETCH_GRACE, always);
+        let retry = start + FETCH_GRACE + FETCH_RETRY;
+        fetcher.requests(retry, always);
+
+        fetcher.hint(cert1, key(0), retry);
+        assert_eq!(fetcher.next_due(), Some(retry + SILENCE));
+        fetcher.hint(cert1, key(1), retry);
+        assert_eq!(fetcher.next_due(), Some(retry + FETCH_GRACE));
+        assert_eq!(
+            fetcher.requests(retry + FETCH_GRACE, always),
+            [(key(1), cert1)]
+        );
+        assert!(fetcher.requests(retry + SILENCE, never).is_empty());
+        assert_eq!(fetcher.next_due(), None);
     }
 
     /// After a failed request the fetch has room for several peers. Even

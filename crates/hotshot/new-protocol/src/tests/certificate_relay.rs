@@ -2,12 +2,13 @@
 //!
 //! Votes are broadcast, so every node assembles each certificate itself and a
 //! relay only repeats it. These tests withhold the relay from some epoch on
-//! and check what is left to a node that misses a view's votes: its
-//! `Certificate1` arrives in the next proposal, and a `Certificate2` it never
-//! forms it fetches from a peer that announced it: in place of a withheld
-//! `Certificate2`, a node broadcasts a hint that it holds it. The
-//! `Certificate2` of an epoch's last block, which opens the next epoch, also
-//! reaches every node in the `EpochChange` broadcast.
+//! and check what is left to a node that misses a view's votes. In place of a
+//! withheld certificate a node broadcasts a hint that it holds it, and a node
+//! that could not form the certificate fetches it from a peer that announced
+//! it. Should the hint not reach it either, its `Certificate1` still arrives
+//! in the next proposal. The `Certificate2` of an epoch's last block, which
+//! opens the next epoch, also reaches every node in the `EpochChange`
+//! broadcast.
 //!
 //! A run passes when every node decides the target and a quorum decides each
 //! view, which one node that fell behind does not prevent. Each test therefore
@@ -16,7 +17,7 @@
 //! missed the votes of.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -36,7 +37,9 @@ use hotshot_types::{
 use crate::{
     message::{
         ConsensusMessage, Message, MessageType, Unchecked,
-        certificate::{CertificateFetchMessage, CertificateId, CertificateKind},
+        certificate::{
+            CertificateFetchMessage, CertificateId, CertificateKind, FetchedCertificate,
+        },
     },
     tests::common::runner::{DropInbound, TestRunner},
 };
@@ -48,8 +51,9 @@ const VIEW_TIMEOUT: Duration = Duration::from_secs(6);
 const BLIND_NODE: usize = 4;
 /// Views whose votes do not reach every node.
 const BLIND_VIEWS: std::ops::RangeInclusive<u64> = 5..=7;
-/// The only node that receives the vote2s of `BLIND_VIEWS`, where the others
-/// have to fetch the `Certificate2`.
+/// The only node that receives the votes of `BLIND_VIEWS`, where the others
+/// have to fetch the certificate. It leads none of the views that follow one
+/// of them, so each of those is led by a node that had to fetch.
 const HOLDER: usize = 0;
 
 /// What reached any node.
@@ -57,42 +61,103 @@ const HOLDER: usize = 0;
 struct Seen {
     /// The epochs of the relayed certificates.
     relayed: BTreeSet<EpochNumber>,
-    /// The epochs of the certificate hints.
-    hinted: BTreeSet<EpochNumber>,
-    /// The certificates asked for, once for each request.
-    requested: Vec<CertificateId<TestTypes>>,
+    /// The epochs of the certificate hints, with the kinds hinted there.
+    hinted: HashSet<(EpochNumber, CertificateKind)>,
+    /// The certificates asked for and who asked, once for each request.
+    requested: Vec<(BLSPubKey, CertificateId<TestTypes>)>,
     /// The number of certificates sent in answer to a request.
     served: usize,
+    /// How many of those were an epoch root's `Certificate1` with its state
+    /// certificate.
+    served_epoch_roots: usize,
+    /// Who proposed in each view.
+    proposers: BTreeMap<ViewNumber, BLSPubKey>,
+    /// The nodes whose vote2 of a view arrived before any proposal of a
+    /// later view did: they cast it while the view lasted.
+    timely_vote2s: BTreeMap<ViewNumber, BTreeSet<BLSPubKey>>,
 }
 
-/// Records every relayed certificate and every certificate fetch message a
-/// node receives, and drops the messages `blind` names.
+impl Seen {
+    fn record(&mut self, message: &Message<TestTypes, Unchecked>) {
+        match &message.message_type {
+            MessageType::Consensus(consensus) => self.record_consensus(message.sender, consensus),
+            MessageType::CertificateFetch(CertificateFetchMessage::Hint(id)) => {
+                self.hinted.insert((id.epoch, id.kind));
+            },
+            MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
+                self.requested.push((message.sender, *id))
+            },
+            MessageType::CertificateFetch(CertificateFetchMessage::Response(certificate)) => {
+                self.served += 1;
+                if matches!(certificate, FetchedCertificate::EpochRootCertificate1(_)) {
+                    self.served_epoch_roots += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn record_consensus(
+        &mut self,
+        sender: BLSPubKey,
+        message: &ConsensusMessage<TestTypes, Unchecked>,
+    ) {
+        match message {
+            ConsensusMessage::Certificate1(cert, _) => self.relayed.extend(cert.data.epoch),
+            ConsensusMessage::Certificate2(cert, _) => {
+                self.relayed.insert(cert.data.epoch);
+            },
+            ConsensusMessage::Proposal(proposal) => {
+                let view = proposal.proposal.data.view_number;
+                self.proposers.entry(view).or_insert(sender);
+            },
+            ConsensusMessage::Vote2(vote) => {
+                let view = vote.view_number();
+                if self.proposers.range(view + 1..).next().is_none() {
+                    self.timely_vote2s.entry(view).or_default().insert(sender);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Records what a node receives, and drops the messages `blind` names.
 fn recording(
     seen: Arc<Mutex<Seen>>,
-    blind: impl Fn(usize, &ConsensusMessage<TestTypes, Unchecked>) -> bool + Send + Sync + 'static,
+    blind: impl Fn(usize, &Message<TestTypes, Unchecked>) -> bool + Send + Sync + 'static,
 ) -> DropInbound {
     Arc::new(move |node, message| {
-        let message = match &message.message_type {
-            MessageType::Consensus(message) => message,
-            MessageType::CertificateFetch(fetch) => {
-                let mut seen = seen.lock().unwrap();
-                match fetch {
-                    CertificateFetchMessage::Hint(id) => drop(seen.hinted.insert(id.epoch)),
-                    CertificateFetchMessage::Request(id) => seen.requested.push(*id),
-                    CertificateFetchMessage::Response(_) => seen.served += 1,
-                }
-                return false;
-            },
-            _ => return false,
-        };
-        let epoch = match message {
-            ConsensusMessage::Certificate1(cert, _) => cert.data.epoch,
-            ConsensusMessage::Certificate2(cert, _) => Some(cert.data.epoch),
-            _ => None,
-        };
-        seen.lock().unwrap().relayed.extend(epoch);
+        seen.lock().unwrap().record(message);
         blind(node, message)
     })
+}
+
+fn is_blind_vote1(message: &Message<TestTypes, Unchecked>) -> bool {
+    matches!(
+        &message.message_type,
+        MessageType::Consensus(ConsensusMessage::Vote1(vote))
+            if BLIND_VIEWS.contains(&vote.view_number())
+    )
+}
+
+fn is_blind_vote2(message: &Message<TestTypes, Unchecked>) -> bool {
+    matches!(
+        &message.message_type,
+        MessageType::Consensus(ConsensusMessage::Vote2(vote))
+            if BLIND_VIEWS.contains(&vote.view_number())
+    )
+}
+
+fn is_hint(message: &Message<TestTypes, Unchecked>) -> bool {
+    matches!(
+        message.message_type,
+        MessageType::CertificateFetch(CertificateFetchMessage::Hint(_))
+    )
+}
+
+fn node_key(node: usize) -> BLSPubKey {
+    BLSPubKey::generated_from_seed_indexed([0; 32], node as u64).0
 }
 
 fn assert_no_timeouts(runner: &TestRunner) {
@@ -103,8 +168,9 @@ fn assert_no_timeouts(runner: &TestRunner) {
 
 /// Certificates are relayed up to the first withheld epoch and not from it on,
 /// and the epochs without a relay decide as the one with it does. Hints take
-/// the place of the relayed `Certificate2`: an epoch that relays sends none.
-/// Nobody acts on a hint, since every node forms each certificate in time.
+/// the place of the relayed certificates: an epoch that relays sends none, of
+/// either kind. Nobody acts on a hint, since every node forms each
+/// certificate in time.
 #[tokio::test(flavor = "multi_thread")]
 async fn certificates_are_relayed_until_the_withheld_epoch() {
     let seen = Arc::<Mutex<Seen>>::default();
@@ -121,27 +187,130 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
     assert_no_timeouts(&runner);
 
     let seen = seen.lock().unwrap();
+    let withheld = EpochNumber::new(2);
     assert_eq!(seen.relayed, BTreeSet::from([EpochNumber::new(1)]));
-    assert_eq!(
-        seen.hinted.first(),
-        Some(&EpochNumber::new(2)),
-        "hints start with the first withheld epoch"
+    assert!(
+        seen.hinted.iter().all(|(epoch, _)| *epoch >= withheld),
+        "an epoch that relays sent a hint: {:?}",
+        seen.hinted
     );
+    for kind in [CertificateKind::Certificate1, CertificateKind::Certificate2] {
+        assert!(seen.hinted.contains(&(withheld, kind)), "no {kind:?} hint");
+    }
     assert_eq!(seen.requested, [], "a node asked for a certificate");
     assert_eq!(seen.served, 0);
 }
 
-/// A node that receives no vote1 of a view cannot form its `Certificate1`. It
-/// takes the certificate from the next proposal, in time to vote there.
+/// The vote1s of some views reach one node only, so no other node can form
+/// the `Certificate1` of those views. Each fetches it and casts its vote2
+/// while the view lasts, and the leader of the next view, which is never the
+/// node that had the votes, proposes on the block without a timeout.
 #[tokio::test(flavor = "multi_thread")]
-async fn node_without_vote1s_follows_by_the_next_proposal() {
+async fn nodes_without_vote1s_fetch_the_certificate() {
     let seen = Arc::<Mutex<Seen>>::default();
-    let blind = |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
-        node == BLIND_NODE
+    let blind =
+        |node, message: &Message<TestTypes, Unchecked>| node != HOLDER && is_blind_vote1(message);
+
+    let mut runner = TestRunner::builder()
+        .num_nodes(NUM_NODES)
+        .target_decisions(12)
+        .view_timeout(VIEW_TIMEOUT)
+        .withhold_certificates_from(EpochNumber::genesis())
+        .drop_inbound(recording(seen.clone(), blind))
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
+
+    let seen = seen.lock().unwrap();
+    assert!(seen.relayed.is_empty());
+    let everyone: BTreeSet<_> = (0..NUM_NODES).map(node_key).collect();
+    let mut others = everyone.clone();
+    others.remove(&node_key(HOLDER));
+    for view in BLIND_VIEWS.map(ViewNumber::new) {
+        let fetched_by: BTreeSet<_> = seen
+            .requested
+            .iter()
+            .filter(|(_, id)| id.kind == CertificateKind::Certificate1 && id.view == view)
+            .map(|(requester, _)| *requester)
+            .collect();
+        assert_eq!(
+            fetched_by, others,
+            "who asked for the Certificate1 of {view}"
+        );
+        assert_eq!(
+            seen.timely_vote2s.get(&view),
+            Some(&everyone),
+            "who cast a vote2 while {view} lasted"
+        );
+        assert!(
+            others.contains(&seen.proposers[&(view + 1)]),
+            "setup: the node that had the vote1s leads the view after {view}"
+        );
+    }
+}
+
+/// The vote1s of an epoch's root block reach one node only. The others fetch
+/// its `Certificate1` together with the light-client state certificate the
+/// next block carries, so the leader of the next view, which had to fetch,
+/// proposes on the root without a timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_without_root_vote1s_fetch_its_state_certificate() {
+    const EPOCH_HEIGHT: u64 = 10;
+    /// The root of the first epoch, five blocks before its last, and the view
+    /// it is proposed in.
+    const ROOT: u64 = 5;
+
+    let seen = Arc::<Mutex<Seen>>::default();
+    let blind = |node, message: &Message<TestTypes, Unchecked>| {
+        node != HOLDER
             && matches!(
-                message,
-                ConsensusMessage::Vote1(vote) if BLIND_VIEWS.contains(&vote.view_number())
+                &message.message_type,
+                MessageType::Consensus(ConsensusMessage::Vote1(vote))
+                    if *vote.view_number() == ROOT
             )
+    };
+
+    let mut runner = TestRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .target_decisions(12)
+        .view_timeout(VIEW_TIMEOUT)
+        .withhold_certificates_from(EpochNumber::genesis())
+        .drop_inbound(recording(seen.clone(), blind))
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
+
+    let seen = seen.lock().unwrap();
+    let root = ViewNumber::new(ROOT);
+    let mut others: BTreeSet<_> = (0..NUM_NODES).map(node_key).collect();
+    others.remove(&node_key(HOLDER));
+    let fetched_by: BTreeSet<_> = seen
+        .requested
+        .iter()
+        .filter(|(_, id)| id.kind == CertificateKind::Certificate1 && id.view == root)
+        .map(|(requester, _)| *requester)
+        .collect();
+    assert_eq!(fetched_by, others, "who asked for the root's Certificate1");
+    assert!(
+        seen.served_epoch_roots >= others.len(),
+        "{} answers carried the state certificate",
+        seen.served_epoch_roots
+    );
+    assert!(
+        others.contains(&seen.proposers[&(root + 1)]),
+        "setup: the node that had the vote1s leads the view after the root"
+    );
+}
+
+/// A node that receives neither the vote1s of a view nor the hints for its
+/// `Certificate1` cannot form the certificate and does not know whom to ask.
+/// It takes the certificate from the next proposal, in time to vote there.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_without_vote1s_or_hints_follows_by_the_next_proposal() {
+    let seen = Arc::<Mutex<Seen>>::default();
+    let blind = |node, message: &Message<TestTypes, Unchecked>| {
+        node == BLIND_NODE && (is_blind_vote1(message) || is_hint(message))
     };
 
     let mut runner = TestRunner::builder()
@@ -154,7 +323,9 @@ async fn node_without_vote1s_follows_by_the_next_proposal() {
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert!(seen.lock().unwrap().relayed.is_empty());
+    let seen = seen.lock().unwrap();
+    assert!(seen.relayed.is_empty());
+    assert_eq!(seen.requested, [], "a node asked for a certificate");
 }
 
 /// The vote2s of some views reach one node only, so no other node can form
@@ -163,13 +334,8 @@ async fn node_without_vote1s_follows_by_the_next_proposal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_without_vote2s_fetch_the_certificate() {
     let seen = Arc::<Mutex<Seen>>::default();
-    let blind = |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
-        node != HOLDER
-            && matches!(
-                message,
-                ConsensusMessage::Vote2(vote) if BLIND_VIEWS.contains(&vote.view_number())
-            )
-    };
+    let blind =
+        |node, message: &Message<TestTypes, Unchecked>| node != HOLDER && is_blind_vote2(message);
 
     let mut runner = TestRunner::builder()
         .num_nodes(NUM_NODES)
@@ -204,7 +370,7 @@ async fn false_hint_costs_one_request() {
         leaf_commit: Commitment::from_raw([7; 32]),
     };
     let false_hint = Message {
-        sender: BLSPubKey::generated_from_seed_indexed([0; 32], 1).0,
+        sender: node_key(1),
         message_type: MessageType::CertificateFetch(CertificateFetchMessage::Hint(nowhere)),
     };
 
@@ -220,7 +386,7 @@ async fn false_hint_costs_one_request() {
     assert_no_timeouts(&runner);
 
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.requested, [nowhere]);
+    assert_eq!(seen.requested, [(node_key(0), nowhere)]);
     assert_eq!(seen.served, 0);
 }
 
@@ -238,11 +404,12 @@ async fn cross_the_boundary_without_its_vote2s(blind_node: usize) {
     let missed = Arc::new(AtomicUsize::new(0));
     let blind = {
         let missed = missed.clone();
-        move |node, message: &ConsensusMessage<TestTypes, Unchecked>| {
+        move |node, message: &Message<TestTypes, Unchecked>| {
             let blind = node == blind_node
                 && matches!(
-                    message,
-                    ConsensusMessage::Vote2(vote) if *vote.view_number() == EPOCH_HEIGHT
+                    &message.message_type,
+                    MessageType::Consensus(ConsensusMessage::Vote2(vote))
+                        if *vote.view_number() == EPOCH_HEIGHT
                 );
             if blind {
                 missed.fetch_add(1, Ordering::Relaxed);

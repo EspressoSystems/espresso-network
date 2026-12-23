@@ -457,6 +457,18 @@ pub struct TestData {
 }
 
 impl TestData {
+    /// View 5 of a chain whose epochs are ten blocks long, as the harnesses
+    /// have them: the first epoch root, whose `Certificate1` comes with a
+    /// state certificate.
+    pub async fn epoch_root() -> TestView {
+        let root = Self::new_with_epoch_height(5, 10)
+            .await
+            .views
+            .swap_remove(4);
+        assert!(root.state_cert.is_some(), "view 5 is an epoch root");
+        root
+    }
+
     pub async fn new(num_views: usize) -> Self {
         Self::new_with_epoch_height(num_views, 0).await
     }

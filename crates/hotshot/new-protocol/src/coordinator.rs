@@ -48,7 +48,7 @@ use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
     cert_fetch::{CertificateFetcher, Wanted},
     cert_serve::CertificateServer,
-    cert_verifier::CertVerifiers,
+    cert_verifier::{CertVerifier, CertVerifiers, ValidCert, Verifiable},
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
     consensus::{Consensus, ConsensusInput, ConsensusOutput, DECIDE_BUFFER, GC_MARGIN_VIEWS},
     coordinator::{
@@ -57,7 +57,7 @@ use crate::{
     },
     epoch::{EpochManager, EpochRootResult},
     fetch::{Fetcher, Retry},
-    helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
+    helpers::{ViewEpoch, certifies_epoch_root, proposal_commitment, validated_state_cert},
     leader_trace::LeaderTracerHandle,
     logging::{KeyPrefix, KeyPrefixes},
     message::{
@@ -65,7 +65,8 @@ use crate::{
         MessageType, OpaqueMessage, Proposal, ProposalFetchMessage, ProposalMessage, TimeoutVote,
         TransactionMessage, Validated, Vote2,
         certificate::{
-            CertificateFetchMessage, CertificateId, CertificateKind, FetchedCertificate,
+            CertificateFetchMessage, CertificateId, CertificateKind, EpochRootCertificate1,
+            FetchedCertificate,
         },
         payload::PayloadFetchMessage,
     },
@@ -649,6 +650,19 @@ where
                     self.vote2_collector.mark_completed(cert2.view_number(), cert2.epoch());
                     return Ok(ConsensusInput::Certificate2(cert2))
                 }
+                Some(root) = self.cert_verifiers.epoch_root.next() => {
+                    let (view, epoch) = (root.view_number(), root.epoch());
+                    self.cert_verifiers.cert1.mark_completed(ViewEpoch(view, epoch));
+                    self.epoch_root_collector.mark_completed(view, epoch);
+                    let EpochRootCertificate1 { cert1, state_cert } = root.into_cert();
+                    // Verified with the certificate, which binds the view and
+                    // epoch it is stored under, as `validated_state_cert` does
+                    // for one a proposal carries.
+                    self.storage
+                        .append_state_cert(state_cert.view_number(), state_cert.clone());
+                    let cert1 = ValidCert::new(cert1, epoch);
+                    return Ok(ConsensusInput::EpochRootCertificates { cert1, state_cert })
+                }
                 Some(tc) = self.cert_verifiers.timeout.next() => {
                     self.timeout_collector.mark_completed(tc.view_number(), tc.epoch());
                     return Ok(ConsensusInput::TimeoutCertificate(tc.map(TimeoutEvidence::V2)))
@@ -678,9 +692,9 @@ where
                     return Ok(ConsensusInput::UpgradeCertificateFormed(cert))
                 }
                 Some((cert1, state_cert)) = self.epoch_root_collector.next() => {
-                    self.cert_verifiers
-                        .cert1
-                        .mark_completed(ViewEpoch(cert1.view_number(), cert1.epoch()));
+                    let key = ViewEpoch(cert1.view_number(), cert1.epoch());
+                    self.cert_verifiers.cert1.mark_completed(key);
+                    self.cert_verifiers.epoch_root.mark_completed(key);
                     self.storage
                         .append_state_cert(state_cert.view_number(), state_cert.clone());
                     return Ok(ConsensusInput::EpochRootCertificates { cert1, state_cert })
@@ -2020,8 +2034,23 @@ where
             return;
         }
         let missing_epoch = match certificate {
+            // With it alone this node could lock on the root but not propose
+            // on it. It counts as a wrong answer: at the peer's deadline the
+            // fetch asks the other announcers.
+            FetchedCertificate::Certificate1(cert1)
+                if certifies_epoch_root(&cert1, self.consensus.epoch_length) =>
+            {
+                warn!(%node, %peer, view = %id.view, "epoch root certificate1 without its state certificate");
+                return;
+            },
+            FetchedCertificate::Certificate1(cert1) => {
+                self.cert_verifiers.cert1.verify(sender, cert1)
+            },
             FetchedCertificate::Certificate2(cert2) => {
                 self.cert_verifiers.cert2.verify(sender, cert2)
+            },
+            FetchedCertificate::EpochRootCertificate1(root) => {
+                self.cert_verifiers.epoch_root.verify(sender, *root)
             },
         };
         if let Some(epoch) = missing_epoch {
@@ -2836,6 +2865,7 @@ fn wants_certificate<T: NodeType>(
     epoch: EpochNumber,
 ) -> bool {
     match kind {
+        CertificateKind::Certificate1 => consensus.wants_cert1(view, epoch),
         CertificateKind::Certificate2 => consensus.wants_cert2(view, epoch),
     }
 }
@@ -2854,9 +2884,28 @@ fn wanted_for_fetch<T: NodeType>(
         return Wanted::No;
     }
     let key = ViewEpoch(view, epoch);
-    let verifier = match kind {
-        CertificateKind::Certificate2 => &verifiers.cert2,
-    };
+    match kind {
+        // The `Certificate1` of an epoch root is verified with its state
+        // certificate, by a verifier of its own.
+        CertificateKind::Certificate1 => match (
+            wanted_given_copies(&verifiers.cert1, key),
+            wanted_given_copies(&verifiers.epoch_root, key),
+        ) {
+            (Wanted::Yes, wanted) | (wanted, Wanted::Yes) => wanted,
+            (Wanted::AwaitingStakeTable, Wanted::AwaitingStakeTable) => Wanted::AwaitingStakeTable,
+            _ => Wanted::Verifying,
+        },
+        CertificateKind::Certificate2 => wanted_given_copies(&verifiers.cert2, key),
+    }
+}
+
+/// What a fetch of a certificate the node lacks is told, given the copies
+/// `verifier` holds of it under `key`.
+fn wanted_given_copies<T, C>(verifier: &CertVerifier<T, C>, key: C::Key) -> Wanted
+where
+    T: NodeType,
+    C: Verifiable<T> + Send + 'static,
+{
     if verifier.awaits_stake_table(key) {
         Wanted::AwaitingStakeTable
     } else if verifier.is_pending(key) {

@@ -20,7 +20,7 @@ use ark_serialize::CanonicalSerialize;
 use hotshot_contract_adapter::{
     sol_types::{
         EdOnBN254PointSol, G2PointSol,
-        StakeTableV3::{
+        StakeTableV4::{
             CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
             P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
             ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
