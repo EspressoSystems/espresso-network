@@ -359,8 +359,9 @@ pub struct Consensus<T: NodeType> {
     /// The first epoch whose certificates this node does not relay, whatever
     /// its signature scheme.
     ///
-    /// A stand-in for an epoch that signs with SLH-DSA, which no test stake
-    /// table holds keys of yet (see [`Self::certificate_relay`]).
+    /// A stand-in for an epoch that signs with SLH-DSA, for the tests of one
+    /// node, whose stake tables hold BLS keys only (see
+    /// [`Self::withhold_certificates_from`]).
     #[cfg(test)]
     unrelayed_from: Option<EpochNumber>,
     /// Highest view this node may have acted in before a restart (from the
@@ -797,8 +798,13 @@ impl<T: NodeType> Consensus<T> {
     /// Stop relaying the certificates of `epoch` and of every epoch after it,
     /// as if those epochs signed with SLH-DSA.
     ///
-    /// TODO: drop this, and `unrelayed_from`, for a test stake table of
-    /// SLH-DSA keys once a test node type has them.
+    /// For the tests of one node only. Their harnesses (`ConsensusHarness`,
+    /// `TestHarness`, `TestData`) are fixed to `TestTypes`, whose keys are
+    /// BLS keys, so no stake table of theirs signs with SLH-DSA. The network
+    /// tests run `TestTypesDualKey` and withhold by their stake tables.
+    ///
+    /// TODO: drop this, and `unrelayed_from`, once those harnesses can run a
+    /// node of `TestTypesDualKey`.
     #[cfg(test)]
     pub(crate) fn withhold_certificates_from(&mut self, epoch: EpochNumber) {
         self.unrelayed_from = Some(epoch);
