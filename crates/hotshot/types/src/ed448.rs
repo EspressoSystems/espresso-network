@@ -1,9 +1,12 @@
 //! Ed448 (RFC 8032), the Edwards-curve signature scheme over Curve448.
 //!
 //! Keys and signatures hold raw bytes, so they compare, hash and serialize without a
-//! cryptographic library. Key generation, signing, verifying and deriving a public key call
-//! OpenSSL and need the `openssl` feature. Without it those fail with [`Error::Unsupported`], and
-//! keys cannot be generated.
+//! cryptographic library. Key generation, signing and deriving a public key call OpenSSL and need
+//! the `openssl` feature. Without it those fail with [`Error::Unsupported`], and keys cannot be
+//! generated. Verification calls OpenSSL with the feature, and without it the `crrl` crate, which
+//! is plain Rust: a build for a constrained target, such as a zkVM guest, verifies but cannot
+//! sign. [`crate::slh_dsa::SUPPORTED`] tells the two builds apart at compile time, for both
+//! schemes.
 //!
 //! Signatures are the pure variant of RFC 8032, not Ed448ph, under the empty context string.
 //! Signing is deterministic: a key gives one signature of a message.
@@ -20,6 +23,9 @@ use crate::tagged_bytes::{TagMismatch, tagged, untagged};
 
 #[cfg(feature = "openssl")]
 mod ossl;
+mod pure;
+#[cfg(test)]
+mod tests;
 
 /// An Ed448 public key: a point of the curve, encoded as RFC 8032 encodes it.
 ///
@@ -63,7 +69,9 @@ pub enum Error {
     },
     #[error("invalid Ed448 signature")]
     InvalidSignature,
-    #[error("this build cannot sign or verify with Ed448; it needs the `openssl` feature")]
+    #[error(
+        "this build cannot sign with Ed448 or derive a public key; it needs the `openssl` feature"
+    )]
     Unsupported,
     #[cfg(feature = "openssl")]
     #[error("OpenSSL failed: {0}")]
@@ -86,19 +94,15 @@ impl Ed448PubKey {
     ///
     /// A key that encodes no point, or a point of small order, fails as a signature that does
     /// not verify does, with [`Error::InvalidSignature`]: both come from the network.
+    ///
+    /// With the `openssl` feature OpenSSL checks the signature, and without it the `crrl` crate.
+    /// The two must give the same verdict on every input.
     pub fn verify(&self, message: &[u8], signature: &Ed448Signature) -> Result<(), Error> {
-        if self.has_small_order() {
-            return Err(Error::InvalidSignature);
-        }
-
         #[cfg(feature = "openssl")]
-        return ossl::verify(self, message, signature);
+        return self.verify_with(ossl::verify, message, signature);
 
         #[cfg(not(feature = "openssl"))]
-        {
-            let _ = (message, signature);
-            Err(Error::Unsupported)
-        }
+        self.verify_with(pure::verify, message, signature)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -110,8 +114,22 @@ impl Ed448PubKey {
     /// Verification multiplies by the cofactor 4, so under a key of order 4 one signature
     /// verifies for every message, and OpenSSL takes it. No secret derives such a key. The check
     /// sits here, before the backend, so that every backend refuses the four canonical
-    /// encodings. The other encodings of these points do not decode under RFC 8032, so the
-    /// backend refuses them itself: OpenSSL does, and the tests pin it.
+    /// encodings. The other encodings of these points do not decode under RFC 8032, so each
+    /// backend refuses them itself: OpenSSL and crrl do, and the tests pin it.
+    /// The small-order check, then `backend`: [`Self::verify`] with the backend of either build.
+    /// A build's tests have only one of the two in `verify`, so they call this with the other.
+    fn verify_with(
+        &self,
+        backend: Backend,
+        message: &[u8],
+        signature: &Ed448Signature,
+    ) -> Result<(), Error> {
+        if self.has_small_order() {
+            return Err(Error::InvalidSignature);
+        }
+        backend(self, message, signature)
+    }
+
     fn has_small_order(&self) -> bool {
         SMALL_ORDER_KEYS.contains(&self.0)
     }
@@ -279,16 +297,32 @@ impl Drop for Ed448PrivKey {
 
 /// The canonical encodings of the points of order 1, 2 and 4: (0, 1), (0, -1), (1, 0) and
 /// (-1, 0). RFC 8032 decodes no other encoding of them.
-const SMALL_ORDER_KEYS: [[u8; Ed448PubKey::LEN]; 4] = {
+/// A verifier: `ossl::verify` with the `openssl` feature, `pure::verify` without it.
+type Backend = fn(&Ed448PubKey, &[u8], &Ed448Signature) -> Result<(), Error>;
+
+const SMALL_ORDER_KEYS: [[u8; Ed448PubKey::LEN]; 4] =
+    [IDENTITY, ORDER_TWO, ORDER_FOUR[0], ORDER_FOUR[1]];
+
+/// The identity, (0, 1): y = 1.
+const IDENTITY: [u8; Ed448PubKey::LEN] = {
     let mut identity = [0; Ed448PubKey::LEN];
     identity[0] = 1;
-    // y = p - 1, where p = 2^448 - 2^224 - 1.
+    identity
+};
+
+/// The point of order 2, (0, -1): y = p - 1, where p = 2^448 - 2^224 - 1.
+const ORDER_TWO: [u8; Ed448PubKey::LEN] = {
     let mut minus_one = [0xff; Ed448PubKey::LEN];
     minus_one[0] = 0xfe;
     minus_one[28] = 0xfe;
     minus_one[56] = 0;
-    // y = 0, and the sign bit says that x = 1 is odd.
+    minus_one
+};
+
+/// The points of order 4, (1, 0) and (-1, 0): y = 0, and the sign bit says whether x is 1,
+/// which is odd, or -1, which is even.
+const ORDER_FOUR: [[u8; Ed448PubKey::LEN]; 2] = {
     let mut x_is_one = [0; Ed448PubKey::LEN];
     x_is_one[56] = 0x80;
-    [identity, minus_one, x_is_one, [0; Ed448PubKey::LEN]]
+    [x_is_one, [0; Ed448PubKey::LEN]]
 };
