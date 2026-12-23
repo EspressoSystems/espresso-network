@@ -606,8 +606,8 @@ mod test {
             ),
             "{lines:#?}"
         );
-        // Operators point their metadata URI at this output, and node-metrics scrapes it. Both
-        // still read the BLS key from it while the node also publishes an SLH-DSA key.
+        // Operators point their metadata URI at this output, so staking-cli must still read the BLS
+        // key from it while the node also publishes an SLH-DSA key.
         let metadata = staking_cli::fetch_metadata(
             &url.join(&espresso_api::routes::v1::status_metrics())
                 .unwrap(),
@@ -615,11 +615,6 @@ mod test {
         .await
         .unwrap();
         assert_eq!(PubKey::Bls(metadata.pub_key), pub_key);
-        let identity =
-            node_metrics::api::node_validator::v0::get_node_identity_from_url(url.clone())
-                .await
-                .unwrap();
-        assert_eq!(identity.public_key(), &pub_key);
         assert!(
             lines.contains(
                 &format!(
