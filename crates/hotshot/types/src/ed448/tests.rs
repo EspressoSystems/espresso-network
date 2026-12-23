@@ -13,12 +13,20 @@ use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 use self::vectors::CRAFTED;
-use super::{Ed448PrivKey, Ed448PubKey, Ed448Signature, Error, ossl, pure};
+use super::{
+    Backend, Ed448PrivKey, Ed448PubKey, Ed448Signature, Error, SMALL_ORDER_KEYS, ossl, pure,
+};
 
 const MESSAGE: &[u8] = b"ed448 test message";
 
 /// The length of `R`, the encoded point that a signature starts with. The scalar `S` follows.
 const R_LEN: usize = 57;
+
+/// The base point B of RFC 8032 section 5.2, encoded; copied from `tests/ed448.rs`.
+const BASE_POINT: &str = concat!(
+    "14fa30f25b790898adc8d74e2c13bdfdc4397ce61cffd33ad7c2a0051e9c7887",
+    "4098a36c7373ea4b62c7c9563720768824bcb66e71463f6900"
+);
 
 #[test]
 fn backends_agree_on_crafted_vectors() {
@@ -90,6 +98,58 @@ fn backends_agree_on_valid_and_malformed_inputs() {
     let other = seeded_key(&mut rng).public_key();
     with_key("key of another secret", other.as_bytes());
     with_key("all-zero key", &[0; Ed448PubKey::LEN]);
+}
+
+/// `verify` runs the small-order key check in front of the backend of its build. Under each of
+/// the four small-order keys the forgery R = B, S = 1 is refused through either backend, though
+/// the cofactored check alone accepts it under the two keys of order 4.
+#[test]
+fn verify_refuses_small_order_keys_in_front_of_either_backend() {
+    let mut forgery = [0; Ed448Signature::LEN];
+    forgery[..R_LEN].copy_from_slice(&decode(BASE_POINT));
+    forgery[R_LEN] = 1;
+    let forgery = Ed448Signature::try_from(&forgery[..]).unwrap();
+    let backends: [(&str, Backend); 2] = [("OpenSSL", ossl::verify), ("pure", pure::verify)];
+
+    for key in SMALL_ORDER_KEYS {
+        let key = Ed448PubKey::try_from(&key[..]).unwrap();
+        for (backend, verify) in backends {
+            for message in [b"" as &[u8], MESSAGE] {
+                let result = key.verify_with(verify, message, &forgery);
+                assert!(
+                    matches!(result, Err(Error::InvalidSignature)),
+                    "{key}, {backend}: the forgery gave {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Behind the small-order key check, both backends still give one verdict on every crafted
+/// vector, and it is the verdict of `verify` in this build.
+#[test]
+fn verify_with_either_backend_agrees_on_crafted_vectors() {
+    for vector in CRAFTED {
+        let key = Ed448PubKey::try_from(&decode(vector.key)[..]).unwrap();
+        let message = decode(vector.message);
+        let signature = Ed448Signature::try_from(&decode(vector.signature)[..]).unwrap();
+        let openssl = key.verify_with(ossl::verify, &message, &signature);
+        let pure = key.verify_with(pure::verify, &message, &signature);
+        let public = key.verify(&message, &signature);
+        for (path, result) in [("OpenSSL", &openssl), ("pure", &pure), ("verify", &public)] {
+            assert!(
+                result.is_ok() || matches!(result, Err(Error::InvalidSignature)),
+                "{}: {path} gave {result:?}",
+                vector.case
+            );
+        }
+        assert_eq!(
+            (openssl.is_ok(), pure.is_ok()),
+            (public.is_ok(), public.is_ok()),
+            "{}: the paths disagree",
+            vector.case
+        );
+    }
 }
 
 /// Honest signatures under random keys and messages, then random corruptions of each. OpenSSL's
