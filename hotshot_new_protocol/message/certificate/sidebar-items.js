@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CertificateFetchMessage","CertificateKind","FetchedCertificate"],"struct":["CertificateId"]};
+window.SIDEBAR_ITEMS = {"enum":["CertificateFetchMessage","CertificateKind","FetchedCertificate"],"struct":["CertificateId","EpochRootCertificate1"]};

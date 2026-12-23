@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["proposal_commitment","validated_state_cert"],"struct":["ViewEpoch"]};
+window.SIDEBAR_ITEMS = {"fn":["certifies_epoch_root","proposal_commitment","validated_state_cert"],"struct":["ViewEpoch"]};
