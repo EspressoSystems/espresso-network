@@ -339,22 +339,34 @@ async fn node_with_both_keys_keeps_its_bls_instance_id() {
         .unwrap()
         .pubkey_str()
         .to_owned();
-    let opts = TelemetryOptions {
-        logs_enable: false,
-        ..telemetry_opts(1)
-    };
     let key = SigningKey::for_node(&bls, Some(&slh_dsa));
-    let (handle, _warnings) =
-        init(&opts, key, None, None, &endpoint, Some(registry)).expect("init succeeds");
+    let (handle, _warnings) = init(
+        &telemetry_opts(1),
+        key,
+        None,
+        None,
+        &endpoint,
+        Some(registry),
+    )
+    .expect("init succeeds");
     let handle = handle.expect("telemetry enabled returns handle");
 
+    let subscriber = build_subscriber(std::io::sink, handle.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("hello from a node with both keys");
+    });
     let metrics = wait_for_path(&captured, "/api/v1/write", 1, Duration::from_secs(8)).await;
     handle.shutdown();
-    let (_, headers, body) = metrics.first().expect("a metrics push arrived");
+    let logs = wait_for_path(&captured, "/v1/logs", 1, Duration::from_secs(5)).await;
+    let split = |(_, headers, body): &CapturedRequest| {
+        let length = headers[TOKEN_LENGTH_HEADER].to_str().unwrap();
+        let (jwt, payload) = split_token_from_body(length, body).expect("token at the front");
+        (jwt.to_owned(), payload.to_vec())
+    };
+    let (jwt, metrics) = split(metrics.first().expect("a metrics push arrived"));
+    let (_, logs) = split(logs.first().expect("a log export arrived"));
 
-    let length = headers[TOKEN_LENGTH_HEADER].to_str().unwrap();
-    let (jwt, payload) = split_token_from_body(length, body).expect("token at the front");
-    let authed = UnauthenticatedToken::parse(jwt)
+    let authed = UnauthenticatedToken::parse(&jwt)
         .expect("parseable JWT")
         .verify(60)
         .expect("token verifies");
@@ -366,17 +378,23 @@ async fn node_with_both_keys_keeps_its_bls_instance_id() {
 
     // What the node's id was before it held an SLH-DSA secret.
     let instance = format!("unk-unk-{}", &bls_key[..24]).to_lowercase();
-    assert!(
-        decode_remote_write(payload)
-            .timeseries
+    let series = decode_remote_write(&metrics).timeseries;
+    assert!(!series.is_empty());
+    assert!(series.iter().all(|series| {
+        series
+            .labels
             .iter()
-            .all(|series| {
-                series
-                    .labels
-                    .iter()
-                    .any(|label| label.name == "instance" && label.value == instance)
-            })
-    );
+            .any(|label| label.name == "instance" && label.value == instance)
+    }));
+
+    let mut resource = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(logs.as_slice()),
+        &mut resource,
+    )
+    .expect("gunzip OTLP body");
+    let resource = String::from_utf8_lossy(&resource);
+    assert!(resource.contains("service.instance.id") && resource.contains(&instance));
 }
 
 #[tokio::test(flavor = "multi_thread")]
