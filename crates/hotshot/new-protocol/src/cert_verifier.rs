@@ -12,7 +12,7 @@ use hotshot_contract_adapter::light_client::check_light_client_state_update_cert
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch::EpochLength,
-    epoch_membership::{EpochMembership, EpochMembershipCoordinator},
+    epoch_membership::{EpochMembership, EpochMembershipCoordinator, ResidentEpochReadiness},
     message::UpgradeLock,
     simple_certificate::{
         Certificate1, Certificate2, SimpleCertificate, Threshold, TimeoutCertificate2,
@@ -559,6 +559,21 @@ impl<T: NodeType, C: Verifiable<T> + Send + 'static> CertVerifier<T, C> {
             || self.pending_membership.contains_key(&key)
     }
 
+    /// Whether the items of `key` all wait for a stake table that is still
+    /// not loaded: none is being checked, and another one would wait as well.
+    ///
+    /// An item is tried again only on [`Self::retry_pending`], so it can
+    /// still be held after its stake table has been loaded. The key awaits
+    /// none then: another item of it would be checked when it comes.
+    pub fn awaits_stake_table(&self, key: C::Key) -> bool {
+        !self.tasks.contains_key(&key)
+            && !self.pending_task.contains_key(&key)
+            && self
+                .pending_membership
+                .get(&key)
+                .is_some_and(|items| items.values().all(|item| self.lacks_stake_table(item)))
+    }
+
     pub async fn next(&mut self) -> Option<ValidCert<C::Output>> {
         loop {
             match self.tasks.join_next().await? {
@@ -612,6 +627,15 @@ impl<T: NodeType, C: Verifiable<T> + Send + 'static> CertVerifier<T, C> {
             self.pending_task.remove(&k);
         }
         Some((sender, cert))
+    }
+
+    /// Whether a stake table `item` is checked against is not loaded. Unlike
+    /// [`EpochMembershipCoordinator::membership_for_epoch`], which
+    /// [`Self::verify`] decides by, asking this starts no catchup.
+    fn lacks_stake_table(&self, item: &C) -> bool {
+        item.epoch().into_iter().chain(item.epochs()).any(|epoch| {
+            self.membership.resident_readiness(epoch) != ResidentEpochReadiness::Leader
+        })
     }
 
     fn is_stale(&self, key: C::Key) -> bool {
@@ -1189,6 +1213,93 @@ mod tests {
         assert!(verifier.next().await.is_none());
         assert!(!verifier.is_pending(key(&invalid)), "rejected");
         assert_eq!(verifier.num_invalid_certs(), 1);
+    }
+
+    /// A certificate awaits its stake table until that is loaded, not until
+    /// the certificate is tried again: from then on another copy is checked
+    /// when it comes.
+    #[tokio::test]
+    async fn a_certificate_awaits_its_stake_table_until_it_is_loaded() {
+        let epoch = EpochNumber::new(3);
+        let known = mock_membership();
+        known.membership().register_epoch(epoch, TEST_DRB_RESULT);
+        let membership = known.membership_for_epoch(epoch).unwrap();
+        let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let view = ViewNumber::new(21);
+        let leaf = committable::RawCommitmentBuilder::new("leaf")
+            .u64(21)
+            .finalize();
+        let cert = build_cert1(leaf, epoch, 21, &membership, view, &sk);
+        let key = ViewEpoch(view, epoch);
+
+        let coordinator = mock_membership();
+        let mut verifier = super::CertVerifier::<TestTypes, super::Certificate1<TestTypes>>::new(
+            coordinator.clone(),
+            test_upgrade_lock(),
+        );
+        assert!(!verifier.awaits_stake_table(key), "nothing is held");
+        assert_eq!(verifier.verify(pk, cert.clone()), Some(epoch));
+        assert!(verifier.awaits_stake_table(key));
+
+        coordinator
+            .membership()
+            .register_epoch(epoch, TEST_DRB_RESULT);
+        assert!(verifier.is_pending(key), "not tried again yet");
+        assert!(
+            !verifier.awaits_stake_table(key),
+            "the stake table is loaded"
+        );
+
+        assert!(verifier.verify(sender(1), cert.clone()).is_none());
+        assert_eq!(verifier.next().await.map(|c| c.into_cert()), Some(cert));
+        assert!(!verifier.awaits_stake_table(key), "verified");
+    }
+
+    /// A certificate that waits for a stake table does not make its key await
+    /// one while another copy, which needs no missing stake table, is checked.
+    #[tokio::test]
+    async fn a_key_with_a_copy_being_checked_awaits_no_stake_table() {
+        let (lock_epoch, epoch) = (EpochNumber::new(3), EpochNumber::new(4));
+        let known = mock_membership();
+        for e in [lock_epoch, epoch] {
+            known.membership().register_epoch(e, TEST_DRB_RESULT);
+        }
+        let lock_membership = known.membership_for_epoch(lock_epoch).unwrap();
+        let membership = known.membership_for_epoch(epoch).unwrap();
+        let (_, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let leaf = committable::RawCommitmentBuilder::new("leaf")
+            .u64(29)
+            .finalize();
+        let lock = build_cert1(
+            leaf,
+            lock_epoch,
+            29,
+            &lock_membership,
+            ViewNumber::new(30),
+            &sk,
+        );
+        let view = ViewNumber::new(31);
+        let locked = build_timeout_cert3_with_lock(view, epoch, Some(lock), &membership);
+        let unlocked = build_timeout_cert3_with_lock(view, epoch, None, &membership);
+
+        let coordinator = mock_membership();
+        coordinator
+            .membership()
+            .register_epoch(epoch, TEST_DRB_RESULT);
+        let mut verifier = super::CertVerifier::<TestTypes, TimeoutCertificate3<TestTypes>>::new(
+            coordinator,
+            test_timeout_epoch_lock(),
+        );
+        assert_eq!(verifier.verify(sender(1), locked), Some(lock_epoch));
+        assert!(verifier.awaits_stake_table(view), "of the lock's epoch");
+
+        assert!(verifier.verify(sender(2), unlocked.clone()).is_none());
+        assert!(
+            !verifier.awaits_stake_table(view),
+            "a copy is being checked"
+        );
+        assert_eq!(verifier.next().await.map(|c| c.into_cert()), Some(unlocked));
+        assert!(!verifier.awaits_stake_table(view), "verified");
     }
 
     // ==================== Epoch roots ====================

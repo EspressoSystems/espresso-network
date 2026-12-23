@@ -22,14 +22,14 @@ use tokio::time::timeout;
 use super::common::{
     assertions::{any, is_cert2, is_epoch_root_certificates},
     harness::TestHarness,
-    utils::{TestData, build_timeout_cert, timeout_cert_input},
+    utils::{TEST_DRB_RESULT, TestData, build_timeout_cert, timeout_cert_input},
 };
 use crate::{
-    cert_fetch::{FETCH_GRACE, FETCH_RETRY},
+    cert_fetch::{FETCH_GRACE, FETCH_RETRY, Wanted},
     cert_verifier::ValidCert,
     consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
-        Message, MessageType, Validated,
+        ConsensusMessage, Message, MessageType, Validated,
         certificate::{CertificateFetchMessage, EpochRootCertificate1, FetchedCertificate},
     },
 };
@@ -43,6 +43,33 @@ fn from_peer(fetch: CertificateFetchMessage<TestTypes>) -> Message<TestTypes, Va
     Message {
         sender: peer(),
         message_type: MessageType::CertificateFetch(fetch),
+    }
+}
+
+/// A certificate of epoch 3, whose stake table no harness has loaded. The
+/// verifier holds it until one is: it never checks the missing signatures.
+fn parked() -> Certificate2<TestTypes> {
+    let data = Vote2Data {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: EpochNumber::new(3),
+        block_number: 25,
+    };
+    let view = ViewNumber::new(5);
+    Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData)
+}
+
+/// The `Certificate1` of an epoch root of epoch 3 and its state certificate,
+/// which the verifier holds as it holds [`parked`].
+fn parked_root() -> EpochRootCertificate1<TestTypes> {
+    let data = QuorumData2 {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: Some(EpochNumber::new(3)),
+        block_number: Some(25),
+    };
+    let view = ViewNumber::new(5);
+    EpochRootCertificate1 {
+        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
+        state_cert: LightClientStateUpdateCertificateV2::genesis(),
     }
 }
 
@@ -143,37 +170,77 @@ async fn a_timeout_retires_only_fetches_outside_the_window() {
 /// certificate it announces, and takes that answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_whose_answer_awaits_its_stake_table_is_still_heard() {
-    // No stake table of epoch 3 is loaded, and the verifier holds the
-    // certificate until one is: it never checks the missing signatures.
-    let data = Vote2Data {
-        leaf_commit: Commitment::from_raw([7; 32]),
-        epoch: EpochNumber::new(3),
-        block_number: 25,
-    };
-    let view = ViewNumber::new(5);
-    let parked = Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData);
-
-    assert!(heard_after_answering(FetchedCertificate::Certificate2(parked)).await);
+    assert!(heard_after_answering(FetchedCertificate::Certificate2(parked())).await);
 }
 
-/// The same holds for the `Certificate1` of an epoch root, which waits with
-/// its state certificate in a verifier of its own.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
-    let data = QuorumData2 {
-        leaf_commit: Commitment::from_raw([7; 32]),
-        epoch: Some(EpochNumber::new(3)),
-        block_number: Some(25),
+/// What a fetch is told of a certificate the node holds a copy of: that the
+/// copy awaits its stake table, until that is loaded. From then on another
+/// copy would be verified, though the verifier has not tried this one again.
+#[tokio::test]
+async fn a_held_copy_awaits_its_stake_table_until_it_is_loaded() {
+    let id = FetchedCertificate::Certificate2(parked()).id();
+    let mut harness = TestHarness::new(0).await;
+    let wanted = |harness: &TestHarness| {
+        harness
+            .coordinator()
+            .wanted_for_fetch(id.kind, id.view, id.epoch)
     };
-    let view = ViewNumber::new(5);
-    let parked = EpochRootCertificate1 {
-        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
-        state_cert: LightClientStateUpdateCertificateV2::genesis(),
+    assert_eq!(wanted(&harness), Wanted::Yes);
+
+    harness.message(Message::<TestTypes, Validated> {
+        sender: peer(),
+        message_type: MessageType::Consensus(ConsensusMessage::Certificate2(parked(), peer())),
+    });
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable);
+
+    harness
+        .membership()
+        .membership()
+        .register_epoch(id.epoch, TEST_DRB_RESULT);
+    assert_eq!(wanted(&harness), Wanted::Verifying);
+}
+
+/// The `Certificate1` of an epoch root awaits its stake table in either of
+/// its verifiers: a relayed copy in one, and a fetched copy, which comes with
+/// its state certificate, in the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_copies_of_a_root_certificate1_await_its_stake_table() {
+    let root = parked_root();
+    let cert1 = root.cert1.clone();
+    let answer = FetchedCertificate::EpochRootCertificate1(Box::new(root));
+    let id = answer.id();
+    let mut harness = TestHarness::new(0).await;
+    let wanted = |harness: &TestHarness| {
+        harness
+            .coordinator()
+            .wanted_for_fetch(id.kind, id.view, id.epoch)
     };
 
-    assert!(
-        heard_after_answering(FetchedCertificate::EpochRootCertificate1(Box::new(parked))).await
-    );
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.process_for(2 * FETCH_GRACE).await;
+    assert_eq!(wanted(&harness), Wanted::Yes);
+    harness.message(from_peer(CertificateFetchMessage::Response(answer)));
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable, "fetched");
+
+    harness.message(Message::<TestTypes, Validated> {
+        sender: peer(),
+        message_type: MessageType::Consensus(ConsensusMessage::Certificate1(cert1, peer())),
+    });
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable, "and relayed");
+
+    harness
+        .membership()
+        .membership()
+        .register_epoch(id.epoch, TEST_DRB_RESULT);
+    assert_eq!(wanted(&harness), Wanted::Verifying);
+}
+
+/// A peer whose epoch root answer awaits its stake table is still heard too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
+    let parked = Box::new(parked_root());
+
+    assert!(heard_after_answering(FetchedCertificate::EpochRootCertificate1(parked)).await);
 }
 
 /// A peer whose answer the verifier rejects is silenced: the node does not

@@ -48,7 +48,7 @@ use crate::{
     block::{BlockAndHeaderRequest, BlockBuilder, BlockBuilderConfig},
     cert_fetch::{CertificateFetcher, Wanted},
     cert_serve::CertificateServer,
-    cert_verifier::{CertVerifiers, ValidCert},
+    cert_verifier::{CertVerifier, CertVerifiers, ValidCert, Verifiable},
     client::{ClientApi, ClientRequest, CoordinatorClient, QueryError},
     consensus::{Consensus, ConsensusInput, ConsensusOutput, DECIDE_BUFFER, GC_MARGIN_VIEWS},
     coordinator::{
@@ -1386,6 +1386,17 @@ where
         commit: VidCommitment2,
     ) -> bool {
         self.built_dispersals.contains_key(&(view, epoch, commit))
+    }
+
+    /// What a fetch of the certificate of `kind` at `view` of `epoch` is told.
+    #[cfg(test)]
+    pub(crate) fn wanted_for_fetch(
+        &self,
+        kind: CertificateKind,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Wanted {
+        wanted_for_fetch(&self.consensus, &self.cert_verifiers, kind, view, epoch)
     }
 
     #[cfg(test)]
@@ -2860,8 +2871,8 @@ fn wants_certificate<T: NodeType>(
 }
 
 /// Whether `consensus` still wants the certificate of `kind` at `view` of
-/// `epoch`, and if so whether `verifiers` hold a copy of it: one being
-/// verified, or one waiting for the stake table of its epoch.
+/// `epoch`, and if so whether `verifiers` hold a copy of it, and whether
+/// they can verify one before a stake table is loaded.
 fn wanted_for_fetch<T: NodeType>(
     consensus: &Consensus<T>,
     verifiers: &CertVerifiers<T>,
@@ -2873,15 +2884,31 @@ fn wanted_for_fetch<T: NodeType>(
         return Wanted::No;
     }
     let key = ViewEpoch(view, epoch);
-    let verifying = match kind {
+    match kind {
         // The `Certificate1` of an epoch root is verified with its state
         // certificate, by a verifier of its own.
-        CertificateKind::Certificate1 => {
-            verifiers.cert1.is_pending(key) || verifiers.epoch_root.is_pending(key)
+        CertificateKind::Certificate1 => match (
+            wanted_given_copies(&verifiers.cert1, key),
+            wanted_given_copies(&verifiers.epoch_root, key),
+        ) {
+            (Wanted::Yes, wanted) | (wanted, Wanted::Yes) => wanted,
+            (Wanted::AwaitingStakeTable, Wanted::AwaitingStakeTable) => Wanted::AwaitingStakeTable,
+            _ => Wanted::Verifying,
         },
-        CertificateKind::Certificate2 => verifiers.cert2.is_pending(key),
-    };
-    if verifying {
+        CertificateKind::Certificate2 => wanted_given_copies(&verifiers.cert2, key),
+    }
+}
+
+/// What a fetch of a certificate the node lacks is told, given the copies
+/// `verifier` holds of it under `key`.
+fn wanted_given_copies<T, C>(verifier: &CertVerifier<T, C>, key: C::Key) -> Wanted
+where
+    T: NodeType,
+    C: Verifiable<T> + Send + 'static,
+{
+    if verifier.awaits_stake_table(key) {
+        Wanted::AwaitingStakeTable
+    } else if verifier.is_pending(key) {
         Wanted::Verifying
     } else {
         Wanted::Yes
