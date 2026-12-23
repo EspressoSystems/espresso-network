@@ -1005,7 +1005,7 @@ const STAKE_TABLE_V3_MAJOR: u8 = 3;
 const STAKE_TABLE_V4_MAJOR: u8 = 4;
 
 /// The major version of the stake table contract at `addr`, by `getVersion()`, or `None` after 3
-/// failed attempts.
+/// failed attempts. Each failure is logged with its error, the last one as "giving up".
 async fn stake_table_major_version(
     addr: alloy::primitives::Address,
     l1_client: &espresso_types::v0::L1Client,
@@ -1015,11 +1015,12 @@ async fn stake_table_major_version(
     for attempt in 1..=3 {
         match stake_table.getVersion().call().await {
             Ok(v) => return Some(v.majorVersion),
-            Err(e) => {
+            Err(e) if attempt < 3 => {
                 tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), retrying");
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            },
+            Err(e) => {
+                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), giving up")
             },
         }
     }
