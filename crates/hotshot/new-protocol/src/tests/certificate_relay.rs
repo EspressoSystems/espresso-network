@@ -43,6 +43,8 @@ use crate::{
 };
 
 const NUM_NODES: usize = 5;
+/// The votes a certificate takes.
+const QUORUM: usize = NUM_NODES * 2 / 3 + 1;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(6);
 /// A node that leads none of `BLIND_VIEWS` and not the view after them, so
 /// that what it misses never keeps it from proposing.
@@ -192,9 +194,11 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
 }
 
 /// The vote1s of some views reach one node only, so no other node can form
-/// the `Certificate1` of those views. Each fetches it and casts its vote2
-/// while the view lasts, and the leader of the next view, which is never the
-/// node that had the votes, proposes on the block without a timeout.
+/// the `Certificate1` of those views. Each fetches it, and a quorum casts its
+/// vote2 while the view lasts. Not every node does: one that the others'
+/// `Certificate2` reaches first has no vote left to cast. The leader of the
+/// next view, which is never the node that had the votes, proposes on the
+/// block without a timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_without_vote1s_fetch_the_certificate() {
     let seen = Arc::<Mutex<Seen>>::default();
@@ -213,9 +217,10 @@ async fn nodes_without_vote1s_fetch_the_certificate() {
 
     let seen = seen.lock().unwrap();
     assert!(seen.relayed.is_empty());
-    let everyone: BTreeSet<_> = (0..NUM_NODES).map(node_key).collect();
-    let mut others = everyone.clone();
-    others.remove(&node_key(HOLDER));
+    let others: BTreeSet<_> = (0..NUM_NODES)
+        .filter(|node| *node != HOLDER)
+        .map(node_key)
+        .collect();
     for view in BLIND_VIEWS.map(ViewNumber::new) {
         let fetched_by: BTreeSet<_> = seen
             .requested
@@ -227,10 +232,10 @@ async fn nodes_without_vote1s_fetch_the_certificate() {
             fetched_by, others,
             "who asked for the Certificate1 of {view}"
         );
-        assert_eq!(
-            seen.timely_vote2s.get(&view),
-            Some(&everyone),
-            "who cast a vote2 while {view} lasted"
+        let timely = seen.timely_vote2s.get(&view).map_or(0, BTreeSet::len);
+        assert!(
+            timely >= QUORUM,
+            "{timely} nodes cast a vote2 while {view} lasted"
         );
         assert!(
             others.contains(&seen.proposers[&(view + 1)]),
