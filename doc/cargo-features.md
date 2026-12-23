@@ -79,6 +79,12 @@ The tests in `crates/hotshot/types/src/ed448/tests.rs` run both backends on craf
 verifiers can disagree (torsion in R or in the key, small-order points, non-canonical encodings, S not below L), on
 random corruptions, and against crrl's own signing. That is evidence, not a proof.
 
+The tests run crrl's 64-bit backend, which the riscv64 SP1 target compiles too, apart from two carry helpers that x86_64
+builds take from compiler intrinsics. A 32-bit target would select crrl's 32-bit backend (feature `w32_backend`), which
+has its own field and scalar code. That backend passed the same tests
+(`cargo test -p hotshot-types --lib --features crrl/w32_backend -- ed448::tests`) when this was written, but CI does not
+run it.
+
 `crrl` is a dependency in every build, pinned to one version, with only its `ed448` feature: an upgrade must pass those
 tests again. It pulls `sha2` and `sha3` with their `std` feature, which the SP1 target provides. `SUPPORTED` above
 covers Ed448 too: a node built without the feature would verify with `crrl` where the rest of the network uses OpenSSL.
