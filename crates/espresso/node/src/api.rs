@@ -1859,7 +1859,7 @@ pub mod test_helpers {
 
     use alloy::{
         network::EthereumWallet,
-        primitives::{Address, FixedBytes, U256, utils::parse_ether},
+        primitives::{Address, U256, utils::parse_ether},
         providers::{Provider, ProviderBuilder, ext::AnvilApi},
         signers::local::PrivateKeySigner,
     };
@@ -1877,10 +1877,7 @@ pub mod test_helpers {
         future::{FutureExt, join_all, try_join_all},
         stream::{Stream, StreamExt},
     };
-    use hotshot_contract_adapter::{
-        sol_types::StakeTableV4,
-        stake_table::{StakeTableContractVersion, sign_address_slh_dsa},
-    };
+    use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
     use hotshot_metrics::NoMetrics;
     use hotshot_types::{
         event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
@@ -1890,7 +1887,7 @@ pub mod test_helpers {
     use itertools::izip;
     use jf_merkle_tree_compat::{MerkleCommitment, MerkleTreeScheme};
     use staking_cli::{
-        Transaction as StakingTransaction,
+        SlhDsaProof, Transaction as StakingTransaction,
         demo::{DelegationConfig, StakingTransactions},
     };
     use tempfile::TempDir;
@@ -2627,9 +2624,6 @@ pub mod test_helpers {
     /// Registers, on a stake table upgraded to StakeTableV4, the keys the validators at
     /// `indices` need beside their BLS keys for the upgrade to `SLH_DSA_VERSION`: each node's
     /// SLH-DSA key, sent from its validator's own account.
-    ///
-    /// Which keys those are and how the contract takes them is still changing, so only this
-    /// function knows it and callers name nodes.
     pub async fn register_signing_keys<const NUM_NODES: usize>(
         cfg: &TestConfig<NUM_NODES>,
         stake_table: Address,
@@ -2642,16 +2636,14 @@ pub mod test_helpers {
                 let key = cfg
                     .slh_dsa_key(i)
                     .with_context(|| format!("node {i} holds no SLH-DSA secret"))?;
-                let proof = sign_address_slh_dsa(key, *account)?;
-                let receipt = StakeTableV4::new(stake_table, provider)
-                    .updateSlhDsaKey(
-                        FixedBytes::from_slice(key.public_key().as_bytes()),
-                        proof.as_bytes().to_vec().into(),
-                    )
-                    .send()
-                    .await?
-                    .get_receipt()
-                    .await?;
+                let receipt = StakingTransaction::UpdateSlhDsaKey {
+                    stake_table,
+                    slh_dsa: SlhDsaProof::create(*account, key)?,
+                }
+                .send(provider)
+                .await?
+                .get_receipt()
+                .await?;
                 anyhow::ensure!(
                     receipt.status(),
                     "SLH-DSA key registration of validator {i} ({account}) reverted"
