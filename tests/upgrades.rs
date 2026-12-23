@@ -156,7 +156,8 @@ async fn run_upgrade_test(genesis_path: &str, upgrade: Upgrade) -> Result<Native
     let progress_requirements = TestRequirements {
         block_height_increment: expected_block_height,
         txn_count_increment: 2 * expected_block_height,
-        global_timeout: Duration::from_secs(expected_block_height as u64 * 3),
+        // The light client proves one epoch after the other, which takes minutes on CI.
+        global_timeout: Duration::from_secs(900),
         first_reward_block,
         // For V5 (EPOCH_REWARD_VERSION), require a claim whose merkle proof was built against
         // an LC state at or after first_reward_block, proving the new per-epoch reward tree
