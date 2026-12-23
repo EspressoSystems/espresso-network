@@ -73,9 +73,14 @@ pub async fn main(migrated_envs: Vec<(&str, &str)>) -> anyhow::Result<()> {
     // the metrics push is attached then via `attach_metrics_push`.
     let (mut telemetry_handle, deferred_warnings, telemetry_init_error) =
         match (opt.key_set.clone().try_into(), telemetry_endpoint.as_ref()) {
-            (Ok(KeySet { staking, .. }), Some(endpoint)) => match telemetry::init(
+            (
+                Ok(KeySet {
+                    staking, slh_dsa, ..
+                }),
+                Some(endpoint),
+            ) => match telemetry::init(
                 &opt.telemetry,
-                &staking,
+                telemetry::SigningKey::for_node(&staking, slh_dsa.as_ref()),
                 opt.identity.node_name.as_deref(),
                 opt.identity.company_name.as_deref(),
                 endpoint,
