@@ -47,8 +47,9 @@ use crate::{
     tests::common::{
         coordinator_builder::{UpgradeSetup, build_test_coordinator},
         runner_types::{MembershipSetup, NodeKeys, NodeMembership, RunnerTypes},
-        utils::StakeTableSchedule,
+        utils::{StakeTableSchedule, apply_recorded, record_preamble},
     },
+    trace,
 };
 
 /// Extra inbound-message drop predicate for every node's network:
@@ -154,6 +155,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// SLH-DSA keys. Without an override, dual-key nodes follow decided root versions.
     key_switch_epoch: Option<u64>,
 
+    /// Write every node's trace to this directory, whatever `NP_TRACE_DIR`
+    /// says.
+    #[builder(into)]
+    trace_dir: Option<std::path::PathBuf>,
+
     /// Pairs of nodes that cannot connect to each other: both sides get an
     /// unreachable address for their counterpart.  Order within a pair does
     /// not matter.  Incompatible with `stake_table_schedule`, whose connect
@@ -243,6 +249,47 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// decides every view.
     #[builder(skip)]
     node_timeouts: Vec<BTreeSet<ViewNumber>>,
+
+    /// Each node's running task, which hands back the node's recorder when
+    /// it stops.
+    #[builder(skip)]
+    node_tasks: Vec<Option<JoinHandle<trace::Recorder>>>,
+
+    /// How to stop each running node gracefully.
+    #[builder(skip)]
+    cancels: HashMap<usize, oneshot::Sender<oneshot::Sender<()>>>,
+
+    /// The recorders of the node starts that have stopped, written with the
+    /// others when the run ends.
+    #[builder(skip)]
+    stopped_traces: Vec<trace::Recorder>,
+
+    /// The label of the running test, which names its traces.
+    #[builder(skip)]
+    test_label: String,
+
+    /// Whether [`NetworkRunner::run`] failed, which the traces note when
+    /// the runner drops.
+    #[builder(skip)]
+    run_failed: bool,
+}
+
+/// Write the trace of every start of a node, once the test is done with the
+/// runner. The traces are noted as failed if the run failed, or if the test
+/// failed after it: a failing test drops the runner while its thread unwinds.
+impl<T: RunnerTypes> Drop for NetworkRunner<T> {
+    fn drop(&mut self) {
+        let outcome = if self.run_failed || std::thread::panicking() {
+            trace::Outcome::Failed
+        } else {
+            trace::Outcome::Passed
+        };
+        for trace in self.stopped_traces.drain(..) {
+            if let Err(err) = trace.finish(outcome) {
+                eprintln!("trace: cannot write a node's trace: {err}");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -479,7 +526,21 @@ impl<T: RunnerTypes> NetworkRunner<T> {
         membership
     }
 
+    /// Run the network until every live node reaches its target, then stop
+    /// every node.
+    ///
+    /// With a trace directory, or `NP_TRACE_DIR`, each start of a node
+    /// writes its trace when the runner drops; see the [`Drop`] impl.
     pub async fn run(&mut self) -> Result<(), TestError> {
+        // Read on the test's thread: node tasks run on the runtime's workers.
+        self.test_label = trace::current_test_label();
+        let result = self.run_nodes().await;
+        self.run_failed |= result.is_err();
+        self.stop_nodes().await;
+        result
+    }
+
+    async fn run_nodes(&mut self) -> Result<(), TestError> {
         crate::logging::init_test_logging();
 
         assert!(
@@ -503,13 +564,11 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             .collect();
         self.node_locks = vec![None; self.num_nodes];
         let initially_down = self.initially_down_nodes();
-        let mut node_handles: Vec<Option<JoinHandle<()>>> = Vec::with_capacity(self.num_nodes);
+        self.node_tasks = Vec::with_capacity(self.num_nodes);
         let mut clients = Vec::new();
         let mut generations: Vec<u64> = vec![0; self.num_nodes];
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TaggedEvent>();
         let mut currently_down = initially_down;
-
-        let mut cancels = HashMap::new();
 
         // Generate keys and addresses for all nodes.
         let mut parties = (0..self.num_nodes)
@@ -562,7 +621,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             // the port here would leave it held until the discarded instance's server
             // task exits (release is asynchronous), racing the later rebind.
             if currently_down.contains(&i) {
-                node_handles.push(None);
+                self.node_tasks.push(None);
                 continue;
             }
             let upgrade_lock = self.make_upgrade_lock(i).await;
@@ -600,11 +659,17 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             )
             .await;
 
+            let generation = generations[i];
+            let mut trace = self.recorder_for(i, generation, &coord);
             if let Some(certs) = self.initial_timeout_certs.get(&i) {
                 for tc in certs {
                     let epoch = tc.epoch().expect("seeded timeout cert has an epoch");
                     let tc = ValidCert::new(tc.clone(), epoch);
-                    coord.apply_consensus(ConsensusInput::TimeoutCertificate(tc));
+                    apply_recorded(
+                        &mut coord,
+                        &mut trace,
+                        ConsensusInput::TimeoutCertificate(tc),
+                    );
                     for output in coord.outbox_mut().take() {
                         // Keep the seeded certs local to this node; the
                         // real network never delivered them to the others.
@@ -623,10 +688,9 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             }
 
             let tx = event_tx.clone();
-            let generation = generations[i];
             let (cancel_tx, cancel_rx) = oneshot::channel();
-            cancels.insert(i, cancel_tx);
-            node_handles.push(Some(tokio::spawn(run_node(
+            self.cancels.insert(i, cancel_tx);
+            self.node_tasks.push(Some(tokio::spawn(run_node(
                 coord,
                 external_rx,
                 self.node_storages[i].clone(),
@@ -635,6 +699,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                 generation,
                 external_events_tx,
                 cancel_rx,
+                trace,
             ))));
         }
 
@@ -686,17 +751,8 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                         );
                         match &change.action {
                             NodeAction::Restart | NodeAction::RestartAt(_) | NodeAction::Start => {
-                                if let Some(tx) = cancels.remove(&change.idx) {
-                                    let (a, b) = oneshot::channel();
-                                    if tx.send(a).is_ok() {
-                                        let _ = b.await;
-                                    }
-                                }
-                                // Kill existing task if any.
-                                if let Some(handle) = node_handles[change.idx].take() {
-                                    handle.abort();
-                                    let _ = handle.await;
-                                }
+                                // Stop the existing task, if any.
+                                self.stop_node(change.idx).await;
                                 if let NodeAction::RestartAt(addr) = &change.action {
                                     parties[change.idx].2 = addr.clone();
                                 }
@@ -751,9 +807,10 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                 generations[change.idx] += 1;
                                 let tx = event_tx.clone();
                                 let generation = generations[change.idx];
+                                let trace = self.recorder_for(change.idx, generation, &coord);
                                 let (cancel_tx, cancel_rx) = oneshot::channel();
-                                cancels.insert(change.idx, cancel_tx);
-                                node_handles[change.idx] = Some(tokio::spawn(run_node(
+                                self.cancels.insert(change.idx, cancel_tx);
+                                self.node_tasks[change.idx] = Some(tokio::spawn(run_node(
                                     coord,
                                     external_rx,
                                     self.node_storages[change.idx].clone(),
@@ -762,23 +819,13 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                     generation,
                                     external_events_tx,
                                     cancel_rx,
+                                    trace,
                                 )));
                                 currently_down.remove(&change.idx);
                                 node_commits[change.idx] = BTreeMap::new();
                             },
                             NodeAction::Shutdown => {
-                                // Stop the coordinator gracefully so it closes
-                                // its cliquenet listener and flushes storage.
-                                if let Some(tx) = cancels.remove(&change.idx) {
-                                    let (a, b) = oneshot::channel();
-                                    if tx.send(a).is_ok() {
-                                        let _ = b.await;
-                                    }
-                                }
-                                if let Some(handle) = node_handles[change.idx].take() {
-                                    handle.abort();
-                                    let _ = handle.await;
-                                }
+                                self.stop_node(change.idx).await;
                                 // Stale events queued by the stopped task are
                                 // ignored from here on.
                                 generations[change.idx] += 1;
@@ -833,6 +880,66 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             self.target_decisions,
             &currently_down,
         )
+    }
+
+    /// The recorder of start `generation` of node `idx`, which runs `coord`.
+    ///
+    /// A node that resumed from storage is marked as restarted: its steps do
+    /// not show what it did before the restart, so a checker checks only the
+    /// rules that do not read what the node owes.
+    fn recorder_for(
+        &self,
+        idx: usize,
+        generation: u64,
+        coord: &Coordinator<T, TestStorage<T>>,
+    ) -> trace::Recorder {
+        let label = format!("{}-node{idx}-gen{generation}", self.test_label);
+        let mut trace = match &self.trace_dir {
+            Some(dir) => trace::Recorder::in_dir(dir, &label)
+                .unwrap_or_else(|err| panic!("cannot create {}: {err}", dir.display())),
+            // A run whose committees change across epochs is left out of the
+            // suite's recording. Under slow timing the Lean checker reports
+            // votes owed at such a boundary that the nodes did not cast, also
+            // by a node outside the new committee: an open question for the
+            // specification, and until it is settled a check that fails at
+            // random. A test that names a trace directory still records.
+            None if self.stake_table_schedule.is_some() => trace::Recorder::writing_to(None),
+            None => trace::Recorder::new(&label),
+        };
+        let consensus = coord.consensus();
+        let barred = consensus.restart_barred_view();
+        if trace.recording() && barred > ViewNumber::genesis() {
+            record_preamble(&mut trace, consensus);
+            trace.restarted(barred);
+        }
+        trace
+    }
+
+    /// Stop node `idx` if it runs, and keep its recorder to write when the
+    /// runner drops.
+    async fn stop_node(&mut self, idx: usize) {
+        // Gracefully, so it closes its cliquenet listener and flushes storage.
+        if let Some(tx) = self.cancels.remove(&idx) {
+            let (a, b) = oneshot::channel();
+            if tx.send(a).is_ok() {
+                let _ = b.await;
+            }
+        }
+        if let Some(handle) = self.node_tasks.get_mut(idx).and_then(Option::take) {
+            handle.abort();
+            // A task aborted before it stopped has dropped its recorder, and
+            // the drop wrote the trace.
+            if let Ok(trace) = handle.await {
+                self.stopped_traces.push(trace);
+            }
+        }
+    }
+
+    /// Stop every node, keeping its recorder.
+    async fn stop_nodes(&mut self) {
+        for idx in 0..self.node_tasks.len() {
+            self.stop_node(idx).await;
+        }
     }
 
     /// Verify that the collected per-node commits and timeouts are consistent:
@@ -1013,7 +1120,8 @@ async fn run_node<T: RunnerTypes>(
     generation: u64,
     external_events_tx: Sender<ExternalMessage>,
     mut cancel: oneshot::Receiver<oneshot::Sender<()>>,
-) {
+    mut trace: trace::Recorder,
+) -> trace::Recorder {
     let mut commits: BTreeMap<ViewNumber, [u8; 32]> = BTreeMap::new();
     let mut last_view = ViewNumber::genesis();
     let _forward = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -1038,7 +1146,7 @@ async fn run_node<T: RunnerTypes>(
     loop {
         select! {
             i = coord.next_consensus_input() => match i {
-                Ok(input) => coord.apply_consensus(input),
+                Ok(input) => apply_recorded(&mut coord, &mut trace, input),
                 Err(err) if err.severity == Severity::Critical => break,
                 Err(_) => continue,
             },
@@ -1047,7 +1155,7 @@ async fn run_node<T: RunnerTypes>(
                 if let Ok(tx) = x {
                     let _ = tx.send(());
                 }
-                return
+                return trace;
             }
         }
 
@@ -1118,8 +1226,9 @@ async fn run_node<T: RunnerTypes>(
                 && err.severity == Severity::Critical
             {
                 tracing::error!(%err, node = %coord.node_id(), "critical error processing output");
-                return;
+                return trace;
             }
         }
     }
+    trace
 }

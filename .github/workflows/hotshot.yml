@@ -76,9 +76,14 @@ jobs:
           path: target/nextest/*/junit.xml
           retention-days: 1
 
-  # Record a trace of every new-protocol test and check each against the Lean
-  # specification.
+  # Record a trace of every new-protocol test, at 0.7 and at 0.8, and check each
+  # against the Lean specification. The simulator scenarios run at 0.7 only:
+  # their node runs at 0.7 whatever NP_TEST_VERSION says.
   check-new-protocol-traces:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["0.7", "0.8"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -107,13 +112,15 @@ jobs:
           lake-package-directory: lean/new-protocol-diff
           use-github-cache: "false"
 
-      - name: Record and check traces
+      - name: Record and check traces at ${{ matrix.version }}
         run: just test-lean-check
         timeout-minutes: 60
         env:
           RUST_BACKTRACE: full
+          NP_TEST_VERSION: ${{ matrix.version }}
 
       - name: Replay and check simulator scenarios
+        if: matrix.version == '0.7'
         run: just test-lean-scenarios
         timeout-minutes: 30
         env:

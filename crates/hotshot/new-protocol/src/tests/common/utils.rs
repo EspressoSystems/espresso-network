@@ -65,6 +65,7 @@ use crate::{
     cert_verifier::ValidCert,
     client::{ClientLeafFetcherNetwork, CoordinatorClient},
     consensus::{Consensus, ConsensusInput, ConsensusOutput},
+    coordinator::Coordinator,
     helpers::{proposal_commitment, test_timeout_epoch_lock, test_upgrade_lock},
     leader_trace::{LeaderEvent, LeaderTracer, LeaderTracerHandle},
     message::{
@@ -1289,20 +1290,16 @@ impl ConsensusHarness {
         input: ConsensusInput<TestTypes>,
         outbox: &mut Outbox<ConsensusOutput<TestTypes>>,
     ) {
-        self.trace.preamble(
-            self.consensus.public_key(),
-            self.consensus.last_decided_leaf(),
-            self.consensus.cert1_at(ViewNumber::genesis()),
-            self.consensus.epoch_length.get(),
-        );
-        record_leader(&mut self.trace, &self.consensus, &input);
-        record_fallback_anchor(&mut self.trace, &self.consensus);
         let before = outbox.len();
-        let earlier = self.trace.before(&self.consensus, &input);
+        let earlier = begin_step(&mut self.trace, &self.consensus, &input);
         self.consensus.apply(input.clone(), outbox);
-        record_output_leaders(&mut self.trace, &self.consensus, outbox.iter().skip(before));
-        self.trace
-            .record(&self.consensus, earlier, &input, outbox.iter().skip(before));
+        end_step(
+            &mut self.trace,
+            &self.consensus,
+            earlier,
+            &input,
+            outbox.iter().skip(before),
+        );
     }
 }
 
@@ -2240,6 +2237,71 @@ pub(crate) fn build_timeout_cert3_signed_by(
     .expect("assemble timeout certificate")
 }
 
+/// Apply `input` to the coordinator's consensus and record the step. The
+/// outputs stay in the outbox for the caller to process.
+///
+/// The caller drains the outbox after each step, so after the input it holds
+/// exactly what this input drew — which is what a trace step is. An inert
+/// recorder costs nothing here: the input is not cloned.
+pub(crate) fn apply_recorded<T: NodeType>(
+    coord: &mut Coordinator<T, TestStorage<T>>,
+    trace: &mut trace::Recorder,
+    input: ConsensusInput<T>,
+) {
+    if !trace.recording() {
+        coord.apply_consensus(input);
+        return;
+    }
+    let before = begin_step(trace, coord.consensus(), &input);
+    coord.apply_consensus(input.clone());
+    end_step(
+        trace,
+        coord.consensus(),
+        before,
+        &input,
+        coord.outbox().iter(),
+    );
+}
+
+/// What a step for `input` is read against, recorded before consensus takes
+/// it: the identity line, the leader of its view, and the anchor's
+/// certificate the run would otherwise not name.
+pub(crate) fn begin_step<T: NodeType>(
+    trace: &mut trace::Recorder,
+    consensus: &Consensus<T>,
+    input: &ConsensusInput<T>,
+) -> trace::Before {
+    record_preamble(trace, consensus);
+    record_leader(trace, consensus, input);
+    record_fallback_anchor(trace, consensus);
+    trace.before(consensus, input)
+}
+
+/// Write the identity line of `consensus`'s node, once; see
+/// [`trace::Recorder::preamble`].
+pub(crate) fn record_preamble<T: NodeType>(trace: &mut trace::Recorder, consensus: &Consensus<T>) {
+    trace.preamble(
+        consensus.public_key(),
+        consensus.last_decided_leaf(),
+        consensus.cert1_at(ViewNumber::genesis()),
+        consensus.epoch_length.get(),
+    );
+}
+
+/// Record the step `input` drew `outputs` in, with the leaders the outputs
+/// act as.
+pub(crate) fn end_step<'a, T: NodeType>(
+    trace: &mut trace::Recorder,
+    consensus: &Consensus<T>,
+    before: trace::Before,
+    input: &ConsensusInput<T>,
+    outputs: impl IntoIterator<Item = &'a ConsensusOutput<T>>,
+) {
+    let outputs: Vec<_> = outputs.into_iter().collect();
+    record_output_leaders(trace, consensus, outputs.iter().copied());
+    trace.record(consensus, before, input, outputs.into_iter());
+}
+
 /// Name the leader of the view a step is about, for the trace checker.
 ///
 /// Every view has one, and the model takes the schedule as a parameter, so a
@@ -2259,10 +2321,10 @@ pub(crate) fn build_timeout_cert3_signed_by(
 /// the membership does not have leaves consensus unable to claim leadership
 /// either, and the rules, which then find no leader, agree with it. Only reached
 /// while recording, so an ordinary test run is unaffected.
-pub(crate) fn record_leader(
+pub(crate) fn record_leader<T: NodeType>(
     trace: &mut trace::Recorder,
-    consensus: &Consensus<TestTypes>,
-    input: &ConsensusInput<TestTypes>,
+    consensus: &Consensus<T>,
+    input: &ConsensusInput<T>,
 ) {
     // A DRB result is about no view.
     if !trace.recording() || matches!(input, ConsensusInput::DrbResult(..)) {
@@ -2270,7 +2332,7 @@ pub(crate) fn record_leader(
     }
     let view = input.view_number();
     let epoch = input.epoch().unwrap_or_else(|| consensus.current_epoch());
-    trace.leader::<TestTypes>(view, epoch, consensus.leader_of(view, epoch).as_ref());
+    trace.leader::<T>(view, epoch, consensus.leader_of(view, epoch).as_ref());
 }
 
 /// `LeaderTracer` keeping every recorded `(view, event, ts_ns)` in record order.
@@ -2321,9 +2383,9 @@ impl LeaderTracer for RecordingTracer {
 
 /// Give the trace the genesis certificate the harness would seed (see
 /// `seed_genesis`), for a run that never names the anchor's.
-pub(crate) fn record_fallback_anchor(
+pub(crate) fn record_fallback_anchor<T: NodeType>(
     trace: &mut trace::Recorder,
-    consensus: &Consensus<TestTypes>,
+    consensus: &Consensus<T>,
 ) {
     if trace.recording() && consensus.last_decided_view() == ViewNumber::genesis() {
         let leaf = consensus.last_decided_leaf();
@@ -2337,10 +2399,10 @@ pub(crate) fn record_fallback_anchor(
 /// The input in hand names the leader of its own view only. A leader message
 /// is often for the view after it, and at an epoch boundary for an epoch other
 /// than the node's.
-pub(crate) fn record_output_leaders<'a>(
+pub(crate) fn record_output_leaders<'a, T: NodeType>(
     trace: &mut trace::Recorder,
-    consensus: &Consensus<TestTypes>,
-    outputs: impl Iterator<Item = &'a ConsensusOutput<TestTypes>>,
+    consensus: &Consensus<T>,
+    outputs: impl Iterator<Item = &'a ConsensusOutput<T>>,
 ) {
     if !trace.recording() {
         return;
@@ -2354,6 +2416,6 @@ pub(crate) fn record_output_leaders<'a>(
             ConsensusOutput::SendReVote(message) => (message.revote.view, message.revote.epoch),
             _ => continue,
         };
-        trace.leader::<TestTypes>(view, epoch, consensus.leader_of(view, epoch).as_ref());
+        trace.leader::<T>(view, epoch, consensus.leader_of(view, epoch).as_ref());
     }
 }

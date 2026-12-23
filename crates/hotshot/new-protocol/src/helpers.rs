@@ -70,18 +70,37 @@ pub fn validated_state_cert<T: NodeType>(
 /// [`TIMEOUT_EPOCH_VERSION`](versions::TIMEOUT_EPOCH_VERSION) instead, whose
 /// timeout votes and certificates sign their lock: the form the Lean
 /// specification covers. `just test-lean-check` records the tests that way.
+/// `NP_TEST_VERSION=0.8` runs them at
+/// [`SLH_DSA_VERSION`](versions::SLH_DSA_VERSION), which signs as 0.7 does.
 ///
 /// A test of behaviour one version has and another lacks pins its version
 /// ([`pin_test_version`]), and runs at it whatever `NP_TEST_VERSION` says.
+///
+/// # Panics
+///
+/// If `NP_TEST_VERSION` names no version the suite runs at: a mistyped value
+/// would otherwise run the suite at the default, and a check meant for 0.8
+/// would pass having checked nothing at 0.8.
 #[cfg(test)]
 pub fn test_version() -> versions::Version {
     if let Some(version) = PINNED_TEST_VERSION.get() {
         return version;
     }
-    match std::env::var("NP_TEST_VERSION").as_deref() {
-        Ok("0.7") => versions::TIMEOUT_EPOCH_VERSION,
-        _ => versions::NEW_PROTOCOL_VERSION,
+    match std::env::var("NP_TEST_VERSION") {
+        Err(_) => versions::NEW_PROTOCOL_VERSION,
+        Ok(name) => version_named(&name)
+            .unwrap_or_else(|| panic!("NP_TEST_VERSION={name:?}: expected 0.6, 0.7 or 0.8")),
     }
+}
+
+/// The version `NP_TEST_VERSION` names, if it is one the suite runs at: 0.6
+/// to 0.8.
+#[cfg(test)]
+pub(crate) fn version_named(name: &str) -> Option<versions::Version> {
+    let version = versions::parse_version(name).ok()?;
+    (versions::NEW_PROTOCOL_VERSION..=versions::SLH_DSA_VERSION)
+        .contains(&version)
+        .then_some(version)
 }
 
 #[cfg(test)]
@@ -111,4 +130,32 @@ pub fn test_timeout_epoch_lock<T: NodeType>() -> hotshot_types::message::Upgrade
     use versions::{TIMEOUT_EPOCH_VERSION, Upgrade};
 
     hotshot_types::message::UpgradeLock::new(Upgrade::trivial(TIMEOUT_EPOCH_VERSION))
+}
+
+#[cfg(test)]
+mod tests {
+    use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION};
+
+    use super::version_named;
+
+    #[test]
+    fn each_version_the_suite_runs_at_is_named_by_its_number() {
+        assert_eq!(version_named("0.6"), Some(NEW_PROTOCOL_VERSION));
+        assert_eq!(version_named("0.7"), Some(TIMEOUT_EPOCH_VERSION));
+        assert_eq!(version_named("0.8"), Some(SLH_DSA_VERSION));
+    }
+
+    #[test]
+    fn a_version_the_suite_does_not_run_at_names_none() {
+        for name in ["0.5", "0.9", "1.0"] {
+            assert_eq!(version_named(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_exactly_a_version_number_names_none() {
+        for name in ["x", "", " 0.8", "0.8 ", "v0.8"] {
+            assert_eq!(version_named(name), None, "{name:?}");
+        }
+    }
 }
