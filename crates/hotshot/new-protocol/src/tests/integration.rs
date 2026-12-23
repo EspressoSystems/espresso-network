@@ -23,8 +23,8 @@ use super::common::{
     coordinator_builder::build_genesis_cert1,
     harness::TestHarness,
     utils::{
-        TestData, TestView, build_cert1, build_cert2, build_timeout_cert, build_timeout_cert3,
-        build_timeout_cert3_with_lock,
+        TEST_DRB_RESULT, TestData, TestView, build_cert1, build_cert2, build_timeout_cert,
+        build_timeout_cert3, build_timeout_cert3_with_lock,
     },
 };
 use crate::{
@@ -1680,6 +1680,77 @@ async fn test_node_votes_with_computed_drb_in_epoch3() {
     // computed DRB result.
     harness
         .process_until_output(|outputs| count_matching(outputs, is_vote1) > vote_count_before)
+        .await;
+}
+
+/// How long the votes a node holds may take to become a certificate once
+/// their committee is known.
+const HELD_VOTES_WINDOW: Duration = Duration::from_secs(10);
+
+/// Votes of an epoch whose committee the node lacks become a certificate
+/// once it has the committee.
+///
+/// The collector holds such votes and counts them when the DRB result of
+/// their epoch is reported, which only a request for it does. `view` is of
+/// epoch 3, which the harness does not resolve until it is registered.
+async fn assert_held_votes_certify_once_the_committee_is_known(
+    view: &TestView,
+    vote: impl Fn(u64) -> Message<TestTypes, Validated>,
+    is_cert: fn(&ConsensusInput<TestTypes>) -> bool,
+) {
+    let mut harness = TestHarness::new(0).await;
+    assert!(
+        harness
+            .membership()
+            .membership_for_epoch(view.epoch_number)
+            .is_err(),
+        "the node must lack the committee the votes are of"
+    );
+
+    for i in 0..THRESHOLD {
+        harness.message(vote(i));
+    }
+    // What the catchup the request waits for would have fetched. Nothing has
+    // run since the votes were held: the test has not yielded to the runtime.
+    harness
+        .membership()
+        .membership()
+        .register_epoch(view.epoch_number, TEST_DRB_RESULT);
+
+    let cert = next_input_matching(&mut harness, HELD_VOTES_WINDOW, is_cert).await;
+    assert!(
+        cert.is_some(),
+        "the votes held for epoch {} were never counted",
+        view.epoch_number
+    );
+}
+
+/// A vote1 held for its epoch's committee requests the committee.
+#[tokio::test]
+async fn test_vote1_waiting_on_a_committee_requests_it() {
+    let test_data = TestData::new_with_epoch_height(21, EPOCH_HEIGHT).await;
+    let view = &test_data.views[20];
+    assert_held_votes_certify_once_the_committee_is_known(view, |i| view.vote1_input(i), is_cert1)
+        .await;
+}
+
+/// An epoch-root vote1, which has a collector of its own, requests the
+/// committee it is held for as well.
+#[tokio::test]
+async fn test_epoch_root_vote1_waiting_on_a_committee_requests_it() {
+    let test_data = TestData::new_with_epoch_height(25, EPOCH_HEIGHT).await;
+    let view = &test_data.views[24];
+    assert!(view.state_cert.is_some(), "view 25 must be an epoch root");
+    assert_held_votes_certify_once_the_committee_is_known(view, |i| view.vote1_input(i), is_cert1)
+        .await;
+}
+
+/// A vote2 held for its epoch's committee requests the committee.
+#[tokio::test]
+async fn test_vote2_waiting_on_a_committee_requests_it() {
+    let test_data = TestData::new_with_epoch_height(21, EPOCH_HEIGHT).await;
+    let view = &test_data.views[20];
+    assert_held_votes_certify_once_the_committee_is_known(view, |i| view.vote2_input(i), is_cert2)
         .await;
 }
 

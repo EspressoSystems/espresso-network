@@ -11,6 +11,14 @@ message BLSPublicKey {
   string key = 1;
 }
 
+// The key a validator signs consensus messages with. An epoch's validators all sign with keys of
+// one scheme
+message ConsensusPublicKey {
+  // TaggedBase64. The tag names the signature scheme: "BLS_VER_KEY~AAA..." for a BLS key and
+  // "SLH_DSA_SHA2_128F_VER_KEY~AAA..." for an SLH-DSA key
+  string key = 1;
+}
+
 message SchnorrPublicKey {
   // TaggedBase64, e.g. "SCHNORR_VER_KEY~AAA..."
   string key = 1;
@@ -31,10 +39,15 @@ message PeerConnectInfo {
 }
 
 message StakeTableEntry {
-  BLSPublicKey stake_key = 1;
+  // Deprecated: read consensus_key. The same key when that is a BLS key, and absent when it is not
+  BLSPublicKey stake_key = 1 [deprecated = true];
 
   // 0x-prefixed hex quantity, as v1 renders a U256
   string stake_amount = 2;
+
+  // The key the stake table names this validator by, of the scheme the table's epoch signs with.
+  // NodeKeysResponse.consensus_key shares the name but is always the node's own BLS key
+  ConsensusPublicKey consensus_key = 3;
 }
 
 message PeerConfig {
@@ -44,6 +57,11 @@ message PeerConfig {
 
   // Absent for a peer that published no network address
   optional PeerConnectInfo connect_info = 3;
+
+  // The validator's L1 account, 0x-prefixed hex. It stays the same when the validator's consensus
+  // key changes, so follow a validator by it. Absent for a peer that an L1 stake table does not
+  // name, such as one of the node's configuration
+  optional string account = 4;
 }
 
 message ChainConfig {
@@ -241,7 +259,7 @@ message HeaderV4 {
 }
 
 // The header shape introduced in protocol version 0.5, which added leader counts. Also used by
-// 0.6 and 0.7
+// 0.6 through 0.8
 message HeaderV5 {
   ResolvableChainConfig chain_config = 1;
 
@@ -260,11 +278,10 @@ message HeaderV5 {
   // Latest L1 block finalized when the block was proposed, absent when none was
   optional L1BlockInfo l1_finalized = 6;
 
-  // TaggedBase64. `AvidMCommit~` on 0.5 and `AvidmGf2Commit~` on 0.6 and 0.7, which share
-  // this message
+  // TaggedBase64. `AvidMCommit~` on 0.5 and `AvidmGf2Commit~` from 0.6
   string payload_commitment = 7;
 
-  // TaggedBase64 `BUILDER_COMMITMENT~`. Empty on 0.7, whose headers carry none
+  // TaggedBase64 `BUILDER_COMMITMENT~`. Empty from 0.7
   string builder_commitment = 8;
 
   NsTable ns_table = 9;
@@ -299,7 +316,7 @@ message HeaderV5 {
 }
 
 // The arm names the protocol version that produced the header. Versions sharing a shape share a
-// message: 0.2 uses the 0.1 shape and 0.6 and 0.7 the 0.5 shape
+// message. For example, 0.6 through 0.8 use the 0.5 shape
 message HeaderResponse {
   oneof header {
     HeaderV1 v1 = 1;
@@ -309,5 +326,6 @@ message HeaderResponse {
     HeaderV5 v5 = 5;
     HeaderV5 v6 = 6;
     HeaderV5 v7 = 7;
+    HeaderV5 v8 = 8;
   }
 }

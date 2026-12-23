@@ -2008,6 +2008,31 @@ async fn a_child_proposal_completes_and_announces_a_bare_root() {
     );
 }
 
+/// Where certificates are relayed, a node sent the root QC when it locked on
+/// it. The state certificate that arrives later is no reason to send it again.
+#[tokio::test]
+async fn a_relayed_root_is_not_sent_again_once_the_pair_is_complete() {
+    let root = TestData::epoch_root().await;
+    let mut harness = ConsensusHarness::new(0).await;
+    harness.seed_proposals([root.proposal.data.clone()]);
+    harness.apply(root.block_reconstructed_input()).await;
+    harness
+        .apply(ConsensusInput::Certificate1(ValidCert::new(
+            root.cert1.clone(),
+            root.epoch_number,
+        )))
+        .await;
+    assert_eq!(
+        harness.consensus.lock_view(),
+        Some(LockView::of(&root.cert1))
+    );
+    assert_eq!(count_matching(harness.outputs(), is_send_cert1), 1);
+
+    harness.apply(root.cert1_input()).await;
+
+    assert_eq!(count_matching(harness.outputs(), is_send_cert1), 1);
+}
+
 /// Withholding starts at an epoch: the certificates of an earlier one are
 /// relayed as they are without it.
 #[tokio::test]

@@ -8,8 +8,7 @@ use std::{
 };
 
 use alloy::primitives::U256;
-use futures::executor::block_on;
-use hotshot_contract_adapter::light_client::validate_light_client_state_update_certificate;
+use hotshot_contract_adapter::light_client::check_light_client_state_update_certificate;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch::EpochLength,
@@ -289,12 +288,7 @@ impl<T: NodeType> Verifiable<T> for EpochRootCertificate1<T> {
             "certificate data is inconsistent"
         }
         verify_signatures(&self.cert1, stake_table, threshold, upgrade_lock)?;
-        // The check awaits nothing: it is async for the proposal validator.
-        block_on(validate_light_client_state_update_certificate(
-            &self.state_cert,
-            memberships,
-            upgrade_lock,
-        ))?;
+        check_light_client_state_update_certificate(&self.state_cert, memberships, upgrade_lock)?;
         Ok(self)
     }
 }

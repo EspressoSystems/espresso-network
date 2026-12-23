@@ -280,7 +280,7 @@ mod tests {
     };
     use futures::{FutureExt, StreamExt, TryStreamExt, future::join_all};
     use hotshot_contract_adapter::{
-        sol_types::{StakeTableV3::Delegated, StakeTableV4},
+        sol_types::{StakeTableV4, StakeTableV4::Delegated},
         stake_table::StakeTableContractVersion,
     };
     use hotshot_example_types::node_types::TEST_VERSIONS;

@@ -1,5 +1,5 @@
 use anyhow::{Context, anyhow, ensure};
-use committable::Committable;
+use committable::{Commitment, Committable};
 use hotshot_types::{
     data::{Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
@@ -150,12 +150,15 @@ pub const MAX_NEARER_CERT2_TRIES: usize = 2;
 /// still ends it with the leaf `cert2` finalizes: `[expected_height ..= e] ++ [final]`.
 /// `first_part` is such a response and `cert2` finalizes its last leaf. A whole chain is
 /// verified by [`verify_new_protocol_leaf_chain`] and `fetch_part` is not called. For a cut
-/// chain, `cert2` is first checked against the final leaf; then `fetch_part(h)` asks for the
-/// chain from each missing height `h`, at most [`MAX_LEAF_CHAIN_PARTS`] times, and the leaves of
-/// each part that continue the chain below the final leaf are kept. The assembled chain is then
-/// verified as a whole.
+/// chain, `cert2` is first checked against the final leaf, and the first leaves are kept as far as
+/// each links to the one before it. Then `fetch_part(h, parent)` asks for the chain from each
+/// missing height `h`, where `parent` is the commitment of the leaf below `h`, at most
+/// [`MAX_LEAF_CHAIN_PARTS`] times. The leaves of each part that link to the chain below the final
+/// leaf are kept, and a part whose first leaf does not link fails the fetch. A fetcher should check
+/// each answer with [`leaf_chain_continuing`], so that it skips such a part and uses another
+/// answer. The assembled chain is then verified as a whole.
 ///
-/// A part that runs whole from `h` to a leaf below the final leaf comes from a node that holds a
+/// A part that links whole from `h` to a leaf below the final leaf comes from a node that holds a
 /// cert2 for that leaf. Then `fetch_cert2` asks for it, and if the chain so far plus the part
 /// verifies with it, that is the result. Otherwise the part is used as above. This switch is tried
 /// at most [`MAX_NEARER_CERT2_TRIES`] times, because each try verifies the whole chain so far.
@@ -170,7 +173,7 @@ pub async fn verify_new_protocol_leaf_chain_parts<T, F, Fut, C, CFut>(
 ) -> anyhow::Result<Leaf2<T>>
 where
     T: NodeType,
-    F: FnMut(u64) -> Fut,
+    F: FnMut(u64, Commitment<Leaf2<T>>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
     C: FnMut(u64) -> CFut,
     CFut: Future<Output = anyhow::Result<Certificate2<T>>>,
@@ -201,7 +204,7 @@ where
     .await
     .context("cert2 does not finalize the last leaf of the cut leaf chain")?;
 
-    first_part.truncate(run);
+    first_part.truncate(linked_prefix(&first_part));
     let mut chain = first_part;
     if let Some(leaf) = fetch_missing_parts(
         &mut chain,
@@ -221,8 +224,35 @@ where
     verify_new_protocol_leaf_chain(chain, coordinator, expected_height, upgrade_lock, cert2).await
 }
 
+/// `part` if it can continue a chain whose last leaf has the commitment `parent`, at height `next`:
+/// its first leaf is at `next` and names `parent` as its parent, and each later leaf of its run of
+/// consecutive heights names the leaf before it. Leaves after that run, such as the final leaf of a
+/// cut part, are not checked. This catches a part from another fork, not one built to link.
+pub fn leaf_chain_continuing<T: NodeType>(
+    next: u64,
+    parent: Commitment<Leaf2<T>>,
+    part: Vec<Leaf2<T>>,
+) -> anyhow::Result<Vec<Leaf2<T>>> {
+    let first = part
+        .first()
+        .with_context(|| format!("empty leaf chain for height {next}"))?;
+    ensure!(
+        first.height() == next,
+        "leaf chain for height {next} starts at height {}",
+        first.height()
+    );
+    let linked = linked_run(next, parent, &part);
+    ensure!(
+        linked == consecutive_run(&part),
+        "the leaf at height {} of the leaf chain from height {next} does not link to the leaf \
+         below it",
+        next.saturating_add(linked as u64)
+    );
+    Ok(part)
+}
+
 /// Fetches the parts of a cut chain from the height after `chain` up to `final_height`, at most
-/// [`MAX_LEAF_CHAIN_PARTS`] of them, and adds the leaves that continue `chain`. Returns the leaf at
+/// [`MAX_LEAF_CHAIN_PARTS`] of them, and adds the leaves that link to `chain`. Returns the leaf at
 /// `expected_height` when a part names a nearer final leaf the chain verifies with; that is tried
 /// at most [`MAX_NEARER_CERT2_TRIES`] times.
 async fn fetch_missing_parts<T, F, Fut, C, CFut>(
@@ -236,17 +266,17 @@ async fn fetch_missing_parts<T, F, Fut, C, CFut>(
 ) -> anyhow::Result<Option<Leaf2<T>>>
 where
     T: NodeType,
-    F: FnMut(u64) -> Fut,
+    F: FnMut(u64, Commitment<Leaf2<T>>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<Leaf2<T>>>>,
     C: FnMut(u64) -> CFut,
     CFut: Future<Output = anyhow::Result<Certificate2<T>>>,
 {
     let mut parts = 0;
     let mut nearer_tries = 0;
-    while let Some(next) = chain
+    while let Some((next, parent)) = chain
         .last()
-        .and_then(|leaf| leaf.height().checked_add(1))
-        .filter(|&next| next < final_height)
+        .and_then(|leaf| Some((leaf.height().checked_add(1)?, leaf.commit())))
+        .filter(|&(next, _)| next < final_height)
     {
         ensure!(
             parts < MAX_LEAF_CHAIN_PARTS,
@@ -254,11 +284,18 @@ where
              parts"
         );
         parts += 1;
-        let part = fetch_part(next)
+        let part = fetch_part(next, parent)
             .await
             .with_context(|| format!("failed to fetch the leaf chain from height {next}"))?;
+        let linked = linked_run(next, parent, &part);
+        ensure!(
+            linked > 0,
+            "the leaf chain from height {next} does not continue the chain"
+        );
         if nearer_tries < MAX_NEARER_CERT2_TRIES
-            && let Some(nearer) = whole_part_end(&part, next).filter(|&end| end < final_height)
+            && let Some(nearer) = (linked == part.len())
+                .then(|| part[linked - 1].height())
+                .filter(|&end| end < final_height)
         {
             nearer_tries += 1;
             if let Some(leaf) = finish_at_nearer_leaf(
@@ -275,30 +312,13 @@ where
                 return Ok(Some(leaf));
             }
         }
-        extend_run(chain, part, next, final_height)?;
+        chain.extend(
+            part.into_iter()
+                .take(linked)
+                .take_while(|leaf| leaf.height() < final_height),
+        );
     }
     Ok(None)
-}
-
-/// Adds the leaves of `part` that continue `chain` from `next`, below `final_height`.
-fn extend_run<T: NodeType>(
-    chain: &mut Vec<Leaf2<T>>,
-    part: Vec<Leaf2<T>>,
-    next: u64,
-    final_height: u64,
-) -> anyhow::Result<()> {
-    let len = chain.len();
-    chain.extend(
-        part.into_iter()
-            .zip(next..final_height)
-            .take_while(|(leaf, height)| leaf.height() == *height)
-            .map(|(leaf, _)| leaf),
-    );
-    ensure!(
-        chain.len() > len,
-        "the leaf chain from height {next} does not continue the chain"
-    );
-    Ok(())
 }
 
 /// The leaf at `expected_height` when `fetch_cert2` gives a cert2 for the leaf at `nearer`, the
@@ -328,12 +348,25 @@ where
         .ok()
 }
 
-/// The height of the last leaf of `part` when its heights run without a gap from `next`.
-fn whole_part_end<T: NodeType>(part: &[Leaf2<T>], next: u64) -> Option<u64> {
-    let first = part.first()?;
-    (first.height() == next && consecutive_run(part) == part.len())
-        .then(|| part.last().map(Leaf2::height))
-        .flatten()
+/// The number of leading leaves of `leaves` that link to a leaf with the commitment `parent` at
+/// height `next - 1`: each at the next height and naming the leaf before it as its parent.
+fn linked_run<T: NodeType>(next: u64, parent: Commitment<Leaf2<T>>, leaves: &[Leaf2<T>]) -> usize {
+    let mut below = (next, parent);
+    leaves
+        .iter()
+        .take_while(|leaf| {
+            let links = leaf.height() == below.0 && leaf.parent_commitment() == below.1;
+            below = (leaf.height().saturating_add(1), leaf.commit());
+            links
+        })
+        .count()
+}
+
+/// The number of leading leaves of `leaves` that each link to the leaf before them.
+fn linked_prefix<T: NodeType>(leaves: &[Leaf2<T>]) -> usize {
+    leaves.split_first().map_or(0, |(first, rest)| {
+        1 + linked_run(first.height().saturating_add(1), first.commit(), rest)
+    })
 }
 
 /// The number of leading leaves whose heights follow each other.
@@ -1043,11 +1076,70 @@ mod test {
     fn recording<'a>(
         calls: &'a mut Vec<u64>,
         mut serve: impl FnMut(u64) -> Part + 'a,
-    ) -> impl FnMut(u64) -> std::future::Ready<Part> + 'a {
-        move |from| {
+    ) -> impl FnMut(u64, Commitment<Leaf2<TestTypes>>) -> std::future::Ready<Part> + 'a {
+        move |from, _parent| {
             calls.push(from);
             std::future::ready(serve(from))
         }
+    }
+
+    /// The height and the parent a `fetch_part` is asked for.
+    type PartCall = (u64, Commitment<Leaf2<TestTypes>>);
+
+    /// A `fetch_part` that answers with `serve` and records each height and parent it is asked
+    /// for.
+    fn recording_parents<'a>(
+        calls: &'a mut Vec<PartCall>,
+        mut serve: impl FnMut(u64) -> Part + 'a,
+    ) -> impl FnMut(u64, Commitment<Leaf2<TestTypes>>) -> std::future::Ready<Part> + 'a {
+        move |from, parent| {
+            calls.push((from, parent));
+            std::future::ready(serve(from))
+        }
+    }
+
+    /// The heights of `calls`, in order.
+    fn heights_of(calls: &[PartCall]) -> Vec<u64> {
+        calls.iter().map(|(from, _)| *from).collect()
+    }
+
+    /// The calls that ask for the parts of `chain` from `heights`: each height with the commitment
+    /// of the leaf of `chain` below it as the parent.
+    fn calls_with_parents(
+        chain: &[Leaf2<TestTypes>],
+        heights: impl IntoIterator<Item = u64>,
+    ) -> Vec<PartCall> {
+        heights
+            .into_iter()
+            .map(|height| {
+                let parent = Committable::commit(&leaves_at(chain, [height - 1])[0]);
+                (height, parent)
+            })
+            .collect()
+    }
+
+    /// The leaves at `heights` of a valid chain on another fork than [`valid_chain`]: its first
+    /// leaf certifies another parent, so none of its leaves names a leaf of `valid_chain` as its
+    /// parent.
+    fn other_fork(
+        heights: std::ops::RangeInclusive<u64>,
+        quorum1: &Quorum,
+        quorum2: &Quorum,
+        upgrade_lock: &UpgradeLock<TestTypes>,
+    ) -> Vec<Leaf2<TestTypes>> {
+        let (fork, _) = cert2_chain(
+            heights,
+            Commitment::from_raw([8; 32]),
+            quorum1,
+            quorum2,
+            upgrade_lock,
+        );
+        fork
+    }
+
+    /// The commitments of `leaves`, in order.
+    fn commits(leaves: &[Leaf2<TestTypes>]) -> Vec<Commitment<Leaf2<TestTypes>>> {
+        leaves.iter().map(Committable::commit).collect()
     }
 
     type FetchedCert2 = anyhow::Result<Certificate2<TestTypes>>;
@@ -1634,8 +1726,8 @@ mod test {
         }
     }
 
-    /// A nearer final leaf proves only the leaves that link to it: a first leaf that does not link
-    /// to the whole part is still rejected.
+    /// A first leaf that the parts do not link to is rejected: the whole part that names a nearer
+    /// final leaf does not link to it, so the fetch fails before a cert2 is fetched for that leaf.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_leaf_chain_parts_nearer_final_leaf_checks_the_first_leaf() {
         let quorum1 = quorum(0..5);
@@ -1676,12 +1768,13 @@ mod test {
             result.is_err(),
             "a first leaf that does not link to the chain was accepted"
         );
-        assert_eq!(cert2_calls, [5]);
+        assert_eq!(cert2_calls, Vec::<u64>::new());
+        assert_eq!(calls, [3]);
     }
 
-    /// A first leaf that does not link to the chain makes every try to finish at a nearer final
+    /// A nearer cert2 that does not finalize the part makes every try to finish at a nearer final
     /// leaf fail. A cert2 is fetched for at most `MAX_NEARER_CERT2_TRIES` whole parts; the later
-    /// parts are still fetched and kept, and the whole chain is rejected at the end.
+    /// parts are still fetched and kept, and the chain completes at the final leaf.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_leaf_chain_parts_tries_a_nearer_final_leaf_at_most_max_times() {
         // Nine whole parts, from 3, 5, ..., 19, each end below the final leaf at 20.
@@ -1691,37 +1784,27 @@ mod test {
         let upgrade_lock = upgrade_lock();
         let coordinator = coordinator(&quorum1, &quorum2);
         let (chain, cert2) = valid_chain(2..=20, &quorum1, &quorum2, &upgrade_lock);
-        let (forged_chain, _) = cert2_chain(
-            2..=2,
-            Commitment::from_raw([8; 32]),
-            &quorum1,
-            &quorum2,
-            &upgrade_lock,
-        );
-        let forged = forged_chain[0].clone();
-        assert_ne!(Committable::commit(&forged), Committable::commit(&chain[0]));
+        let fork = other_fork(2..=20, &quorum1, &quorum2, &upgrade_lock);
         let part_heights = |from: u64| from..=(from + 1).min(19);
 
         let mut calls = vec![];
         let mut cert2_calls = vec![];
         let result = verify_new_protocol_leaf_chain_parts(
-            vec![forged, leaves_at(&chain, [20])[0].clone()],
+            leaves_at(&chain, [2, 20]),
             &coordinator,
             2,
             &upgrade_lock,
             cert2,
             recording(&mut calls, |from| Ok(leaves_at(&chain, part_heights(from)))),
             recording_cert2(&mut cert2_calls, |height| {
-                let leaf = &leaves_at(&chain, [height])[0];
+                let leaf = &leaves_at(&fork, [height])[0];
                 let signers = quorum_of(epoch_of(height), &quorum1, &quorum2);
                 Ok(finalizing_cert2(leaf, signers, &upgrade_lock))
             }),
         )
         .await;
-        assert!(
-            result.is_err(),
-            "a first leaf that does not link to the chain was accepted"
-        );
+        let leaf = result.unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
         let part_starts: Vec<u64> = (3..20).step_by(2).collect();
         let tried: Vec<u64> = part_starts
             .iter()
@@ -1793,5 +1876,273 @@ mod test {
         assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
         assert_eq!(calls, (3..=19).collect::<Vec<_>>());
         assert_eq!(cert2_calls, Vec::<u64>::new());
+    }
+
+    /// Each part is asked for with the commitment of the last leaf of the chain so far, the leaf
+    /// just below the height asked for, as its parent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_passes_the_parent() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let mut cert2_calls = vec![];
+        let leaf = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 3, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording_parents(&mut calls, |from| Ok(cut_part(&chain, from, 2))),
+            no_cert2(&mut cert2_calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+        assert_eq!(heights_of(&calls), [4, 6, 8]);
+        assert_eq!(calls, calls_with_parents(&chain, [4, 6, 8]));
+    }
+
+    /// A part whose first leaf is at the height asked for, but from another fork, is an error at
+    /// once: no later part is fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_part_from_another_fork_fails_at_once() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let mut cert2_calls = vec![];
+        let result = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| match from {
+                3 => Ok([leaves_at(&fork, [3, 4]), leaves_at(&chain, [9])].concat()),
+                _ => Ok(cut_part(&chain, from, 2)),
+            }),
+            no_cert2(&mut cert2_calls),
+        )
+        .await;
+        assert_eq!(calls, [3]);
+        assert!(result.is_err(), "a part from another fork was accepted");
+    }
+
+    /// A whole part that ends below the final leaf but is from another fork is an error at once:
+    /// no cert2 is fetched for its last leaf, even when one exists, and no later part is fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_unlinked_whole_part_fetches_no_cert2() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=20, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=20, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let mut cert2_calls = vec![];
+        let result = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 20]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording(&mut calls, |from| match from {
+                3 => Ok(leaves_at(&fork, [3, 4, 5])),
+                _ => Ok(cut_part(&chain, from, 2)),
+            }),
+            recording_cert2(&mut cert2_calls, |height| {
+                let leaf = &leaves_at(&fork, [height])[0];
+                let signers = quorum_of(epoch_of(height), &quorum1, &quorum2);
+                Ok(finalizing_cert2(leaf, signers, &upgrade_lock))
+            }),
+        )
+        .await;
+        assert_eq!(cert2_calls, Vec::<u64>::new());
+        assert_eq!(calls, [3]);
+        assert!(
+            result.is_err(),
+            "a whole part from another fork was accepted"
+        );
+    }
+
+    /// A part whose first leaves link but a later leaf of its run is from another fork: only the
+    /// linked leaves are kept, and the next part is asked from the height of that leaf, with the
+    /// last kept leaf as its parent. Good parts then complete the chain.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_keeps_the_linked_leaves_of_a_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=9, &quorum1, &quorum2, &upgrade_lock);
+
+        let mut calls = vec![];
+        let mut cert2_calls = vec![];
+        let result = verify_new_protocol_leaf_chain_parts(
+            leaves_at(&chain, [2, 9]),
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording_parents(&mut calls, |from| match from {
+                3 => Ok([
+                    leaves_at(&chain, [3, 4]),
+                    leaves_at(&fork, [5]),
+                    leaves_at(&chain, [9]),
+                ]
+                .concat()),
+                _ => Ok(cut_part(&chain, from, 2)),
+            }),
+            no_cert2(&mut cert2_calls),
+        )
+        .await;
+        assert_eq!(heights_of(&calls), [3, 5, 7]);
+        assert_eq!(calls, calls_with_parents(&chain, [3, 5, 7]));
+        let leaf = result.unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+    }
+
+    /// The first part of a cut chain is used only as far as its leaves link: from
+    /// `[2, 3, 4', 5, final]`, with 4' from another fork, the first part is asked from 4 with the
+    /// leaf at 3 as its parent, and good parts then complete the chain.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_cuts_the_first_part_at_a_broken_link() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let (chain, cert2) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let first_part = [
+            leaves_at(&chain, [2, 3]),
+            leaves_at(&fork, [4]),
+            leaves_at(&chain, [5, 9]),
+        ]
+        .concat();
+
+        let mut calls = vec![];
+        let mut cert2_calls = vec![];
+        let result = verify_new_protocol_leaf_chain_parts(
+            first_part,
+            &coordinator,
+            2,
+            &upgrade_lock,
+            cert2,
+            recording_parents(&mut calls, |from| Ok(cut_part(&chain, from, 2))),
+            no_cert2(&mut cert2_calls),
+        )
+        .await;
+        assert_eq!(heights_of(&calls), [4, 6, 8]);
+        assert_eq!(calls, calls_with_parents(&chain, [4, 6, 8]));
+        let leaf = result.unwrap();
+        assert_eq!(Committable::commit(&leaf), Committable::commit(&chain[0]));
+    }
+
+    /// A linked cut part, `[next ..= e] ++ [final]`, is returned unchanged. Its final leaf, after
+    /// the height gap, does not name the leaf before it, and that is not checked.
+    #[test]
+    fn test_leaf_chain_continuing_accepts_a_linked_cut_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [2])[0]);
+        let part = leaves_at(&chain, [3, 4, 9]);
+        assert_ne!(part[2].parent_commitment(), Committable::commit(&part[1]));
+
+        let kept = leaf_chain_continuing(3, parent, part.clone()).unwrap();
+        assert_eq!(commits(&kept), commits(&part));
+    }
+
+    /// A linked whole part, with consecutive heights from `next`, is returned unchanged.
+    #[test]
+    fn test_leaf_chain_continuing_accepts_a_linked_whole_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [2])[0]);
+        let part = leaves_at(&chain, 3..=5);
+
+        let kept = leaf_chain_continuing(3, parent, part.clone()).unwrap();
+        assert_eq!(commits(&kept), commits(&part));
+    }
+
+    /// An empty part continues nothing, so it is rejected.
+    #[test]
+    fn test_leaf_chain_continuing_rejects_an_empty_part() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [2])[0]);
+
+        let result = leaf_chain_continuing(3, parent, vec![]);
+        assert!(result.is_err(), "an empty part was accepted");
+    }
+
+    /// A part whose first leaf is not at `next` is rejected, even when that leaf names `parent`.
+    #[test]
+    fn test_leaf_chain_continuing_rejects_a_part_at_another_height() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [3])[0]);
+        let part = leaves_at(&chain, [4, 5, 9]);
+        assert_eq!(part[0].parent_commitment(), parent);
+
+        let result = leaf_chain_continuing(3, parent, part);
+        assert!(result.is_err(), "a part from another height was accepted");
+    }
+
+    /// A part whose first leaf is at `next` but from another fork, so it does not name `parent`,
+    /// is rejected.
+    #[test]
+    fn test_leaf_chain_continuing_rejects_a_first_leaf_from_another_fork() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [2])[0]);
+        let part = [leaves_at(&fork, [3, 4]), leaves_at(&chain, [9])].concat();
+
+        let result = leaf_chain_continuing(3, parent, part);
+        assert!(result.is_err(), "a part from another fork was accepted");
+    }
+
+    /// A part whose first leaves link, but whose consecutive run has a later leaf from another
+    /// fork, is rejected.
+    #[test]
+    fn test_leaf_chain_continuing_rejects_a_later_leaf_from_another_fork() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let fork = other_fork(2..=9, &quorum1, &quorum2, &upgrade_lock);
+        let parent = Committable::commit(&leaves_at(&chain, [2])[0]);
+        let part = [
+            leaves_at(&chain, [3, 4]),
+            leaves_at(&fork, [5]),
+            leaves_at(&chain, [9]),
+        ]
+        .concat();
+
+        let result = leaf_chain_continuing(3, parent, part);
+        assert!(
+            result.is_err(),
+            "a part with a later leaf from another fork was accepted"
+        );
     }
 }

@@ -1547,13 +1547,20 @@ where
                         has_state_vote = vote1.state_vote.is_some(),
                         "recv vote1"
                     );
-                    if is_epoch_root_vote {
+                    let waits_for = if is_epoch_root_vote {
                         // An epoch-root Vote1 MUST carry a state_vote.
                         // Reject otherwise.
                         vote1.state_vote.as_ref()?;
-                        self.epoch_root_collector.accumulate_vote(vote1);
+                        self.epoch_root_collector.accumulate_vote(vote1)
                     } else {
-                        self.vote1_collector.accumulate_vote(vote1.vote);
+                        self.vote1_collector.accumulate_vote(vote1.vote)
+                    };
+                    // The request is what reports the committee's arrival, on
+                    // which the held votes are counted. No relayed certificate
+                    // of an SLH-DSA epoch arrives to make it instead.
+                    if let Some(epoch) = waits_for {
+                        debug!(%node, %sender, %view, %epoch, "vote1 waits for a committee");
+                        self.epoch_manager.request_drb_result(epoch);
                     }
                     None
                 },
@@ -1596,7 +1603,10 @@ where
                         return None;
                     }
                     debug!(%node, %sender, %view, "recv vote2");
-                    self.vote2_collector.accumulate_vote(vote2);
+                    if let Some(epoch) = self.vote2_collector.accumulate_vote(vote2) {
+                        debug!(%node, %sender, %view, %epoch, "vote2 waits for a committee");
+                        self.epoch_manager.request_drb_result(epoch);
+                    }
                     None
                 },
                 ConsensusMessage::Certificate1(certificate1, _key) => {

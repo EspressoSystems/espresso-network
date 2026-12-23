@@ -31,8 +31,8 @@ pub use impls::testing;
 pub use impls::{
     BuilderValidationError, EpochCommittees, EpochCommitteesError, EpochSnapshot, FeeError,
     LcContractFinalizedState, ProposalValidationError, RECENT_STAKE_TABLES_LIMIT,
-    StateValidationError, ValidatorSet, get_l1_deposits, preceding_root_height, retain_accounts,
-    validators_from_l1_events,
+    StateValidationError, ValidatorAccounts, ValidatorSet, get_l1_deposits, preceding_root_height,
+    retain_accounts, validators_from_l1_events,
 };
 pub use nsproof::*;
 pub use txproof::*;
@@ -49,7 +49,7 @@ use vbs::version::StaticVersion;
 // instead we write `with_minor_versions!(some_macro!(args))`.
 macro_rules! with_minor_versions {
     ($m:ident!($($arg:tt),*)) => {
-        $m!($($arg,)* v0_1, v0_2, v0_3, v0_4, v0_5, v0_6, v0_7);
+        $m!($($arg,)* v0_1, v0_2, v0_3, v0_4, v0_5, v0_6, v0_7, v0_8);
     };
 }
 
