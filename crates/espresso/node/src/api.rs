@@ -17,8 +17,8 @@ use async_once_cell::Lazy;
 use async_trait::async_trait;
 use committable::Commitment;
 use data_source::{
-    CatchupDataSource, RequestResponseDataSource, StakeTableDataSource, StateCertDataSource,
-    StateCertFetchingDataSource, SubmitDataSource,
+    CatchupDataSource, RequestResponseDataSource, StakeTableAccounts, StakeTableDataSource,
+    StateCertDataSource, StateCertFetchingDataSource, SubmitDataSource,
 };
 use derivative::Derivative;
 use espresso_api::{
@@ -31,7 +31,7 @@ use espresso_api::{
 };
 use espresso_types::{
     AccountQueryData, AuthenticatedValidatorMap, BlockMerkleTree, ChainId, FeeAccount,
-    FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction,
+    FeeMerkleTree, Leaf2, NodeState, PubKey, Transaction, ValidatorAccounts,
     config::PublicNetworkConfig,
     retain_accounts,
     traits::{EventsPersistenceRead, MembershipPersistence},
@@ -75,8 +75,11 @@ use tokio::{sync::OnceCell, time::timeout};
 use url::Url;
 use vbs::version::Version;
 
-use self::data_source::{
-    HotShotConfigDataSource, NodeKeysDataSource, NodeStateDataSource, StateSignatureDataSource,
+use self::{
+    accounts::{current_participation_accounts, epoch_accounts},
+    data_source::{
+        HotShotConfigDataSource, NodeKeysDataSource, NodeStateDataSource, StateSignatureDataSource,
+    },
 };
 use crate::{
     SeqTypes,
@@ -99,6 +102,7 @@ use crate::{
 #[cfg(any(test, feature = "testing"))]
 use crate::{SequencerApiVersion, SequencerContext};
 
+mod accounts;
 pub mod context;
 pub mod data_source;
 pub mod fs;
@@ -199,16 +203,16 @@ impl<D: Send + Sync> SubmitDataSource for StorageState<D> {
 }
 
 impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table(epoch).await
     }
 
-    /// Get the stake table for the current epoch if not provided
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
+    /// Get the stake table for the current epoch, with its accounts
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         self.as_ref().get_stake_table_current().await
     }
 
@@ -256,6 +260,10 @@ impl<D: Sync> StakeTableDataSource<SeqTypes> for StorageState<D> {
     /// Get all the vote participation for a given epoch
     async fn vote_participation(&self, epoch: EpochNumber) -> HashMap<PubKey, f64> {
         self.as_ref().vote_participation(epoch).await
+    }
+
+    async fn participation_accounts(&self, epoch: Option<EpochNumber>) -> ValidatorAccounts {
+        self.as_ref().participation_accounts(epoch).await
     }
 
     async fn get_all_validators(
@@ -320,11 +328,11 @@ impl TokenDataSource<SeqTypes> for ApiState {
 }
 
 impl StakeTableDataSource<SeqTypes> for ApiState {
-    /// Get the stake table for a given epoch
+    /// Get the stake table for a given epoch, with its accounts
     async fn get_stake_table(
         &self,
         epoch: EpochNumber,
-    ) -> anyhow::Result<Vec<PeerConfig<SeqTypes>>> {
+    ) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
         let handle = self.consensus().await;
         let first_epoch = handle
             .membership_coordinator()
@@ -348,23 +356,36 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
             .await
             .stake_table_for_epoch(epoch)?;
 
-        Ok(mem.stake_table().cloned().collect())
+        // `mem` holds one snapshot of the epoch, so an eviction cannot separate the table from its
+        // accounts.
+        Ok(StakeTableAccounts {
+            table: StakeTableWithEpochNumber {
+                epoch: Some(epoch),
+                stake_table: mem.stake_table().cloned().collect(),
+            },
+            accounts: mem.snapshot().accounts().clone(),
+        })
     }
 
-    /// Get the stake table for the current epoch and return it along with the epoch number
-    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableWithEpochNumber<SeqTypes>> {
-        let epoch = self.consensus().await.current_epoch().await;
-        let stake_table = match epoch {
-            Some(epoch) => self.get_stake_table(epoch).await?,
-            None => self
+    /// Get the stake table for the current epoch, with its accounts
+    async fn get_stake_table_current(&self) -> anyhow::Result<StakeTableAccounts<SeqTypes>> {
+        let Some(epoch) = self.consensus().await.current_epoch().await else {
+            // Before the first epoch the stake table is the configured one.
+            let stake_table = self
                 .genesis_stake_tables()
                 .await
                 .stake_table()
                 .cloned()
-                .collect(),
+                .collect();
+            return Ok(StakeTableAccounts {
+                table: StakeTableWithEpochNumber {
+                    epoch: None,
+                    stake_table,
+                },
+                accounts: ValidatorAccounts::new(),
+            });
         };
-
-        Ok(StakeTableWithEpochNumber { epoch, stake_table })
+        self.get_stake_table(epoch).await
     }
 
     /// Get the DA stake table for a given epoch
@@ -448,6 +469,19 @@ impl StakeTableDataSource<SeqTypes> for ApiState {
     /// Get the vote participation for a given epoch.
     async fn vote_participation(&self, epoch: EpochNumber) -> HashMap<PubKey, f64> {
         self.consensus().await.vote_participation(epoch).await
+    }
+
+    async fn participation_accounts(&self, epoch: Option<EpochNumber>) -> ValidatorAccounts {
+        let consensus = self.consensus().await;
+        let coordinator = consensus.membership_coordinator().await;
+        let membership = coordinator.membership();
+        if let Some(epoch) = epoch {
+            return epoch_accounts(membership, epoch).await;
+        }
+        let Some(current) = consensus.current_epoch().await else {
+            return ValidatorAccounts::new();
+        };
+        current_participation_accounts(current, |epoch| epoch_accounts(membership, epoch)).await
     }
 
     async fn get_all_validators(
@@ -3642,6 +3676,7 @@ mod test {
     };
     use async_lock::Mutex;
     use committable::{Commitment, Committable};
+    use espresso_api::v1::node::StakeTablePeer;
     use espresso_contract_deployer::{
         Contract, Contracts, builder::DeployerArgsBuilder,
         network_config::light_client_genesis_from_stake_table,
@@ -9811,6 +9846,59 @@ mod test {
             }
         }
 
+        // The stake table names the account of each validator, where the validator records are the
+        // only place v1 has it.
+        let account_of: HashMap<&str, &str> = v2_validators
+            .validators
+            .iter()
+            .map(|validator| {
+                let key = validator.stake_table_key.as_ref().unwrap();
+                (key.key.as_str(), validator.account.as_str())
+            })
+            .collect();
+        let v2_table: espresso_api::proto::StakeTableResponse = client
+            .get(&format!("v2/node/stake-table?epoch={epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v2 stake table");
+        assert_eq!(v2_table.stake_table.len(), account_of.len());
+        for peer in &v2_table.stake_table {
+            let entry = peer.stake_table_entry.as_ref().unwrap();
+            let key = entry.consensus_key.as_ref().unwrap().key.as_str();
+            assert_eq!(peer.account.as_deref(), Some(account_of[key]));
+        }
+        // The first epoch runs on the configured stake table, which names no account.
+        let v2_configured: espresso_api::proto::StakeTableResponse = client
+            .get("v2/node/stake-table?epoch=1")
+            .send()
+            .await
+            .expect("failed to get the v2 stake table of the first epoch");
+        assert!(!v2_configured.stake_table.is_empty());
+        for peer in &v2_configured.stake_table {
+            assert_eq!(peer.account, None);
+        }
+        // v1 names the same accounts, beside the fields a peer always had.
+        let v1_table: Vec<StakeTablePeer> = client
+            .get(&format!("node/stake-table/{epoch}"))
+            .send()
+            .await
+            .expect("failed to get the v1 stake table");
+        assert_eq!(v1_table.len(), account_of.len());
+        for peer in &v1_table {
+            let key = peer.peer.stake_table_entry.stake_key.to_string();
+            let account = peer.account.map(|account| format!("{account:#x}"));
+            assert_eq!(account.as_deref(), Some(account_of[key.as_str()]));
+        }
+        let v1_configured: Vec<StakeTablePeer> = client
+            .get("node/stake-table/1")
+            .send()
+            .await
+            .expect("failed to get the v1 stake table of the first epoch");
+        assert!(!v1_configured.is_empty());
+        for peer in &v1_configured {
+            assert_eq!(peer.account, None);
+        }
+
         let v1_page: serde_json::Value = client
             .get(&format!("node/all-validators/{epoch}/0/1000"))
             .send()
@@ -9899,8 +9987,29 @@ mod test {
         let v1_proposals = v1_proposals.as_object().unwrap();
         assert_eq!(v2_proposals.participation.len(), v1_proposals.len());
         for entry in &v2_proposals.participation {
-            let key = &entry.key.as_ref().unwrap().key;
+            let key = &entry.consensus_key.as_ref().unwrap().key;
             assert_eq!(entry.participation, v1_proposals[key].as_f64().unwrap());
+            assert_eq!(entry.account.as_deref(), Some(account_of[key.as_str()]));
+        }
+
+        // An epoch has no vote participation until one of its views is decided.
+        let mut attempts = 0;
+        let v2_votes = loop {
+            let votes: espresso_api::proto::ParticipationResponse = client
+                .get(&format!("v2/node/participation/vote?epoch={epoch}"))
+                .send()
+                .await
+                .expect("failed to get v2 vote participation");
+            if !votes.participation.is_empty() {
+                break votes;
+            }
+            attempts += 1;
+            assert!(attempts < 30, "no vote participation in epoch {epoch}");
+            sleep(Duration::from_secs(1)).await;
+        };
+        for entry in &v2_votes.participation {
+            let key = entry.consensus_key.as_ref().unwrap().key.as_str();
+            assert_eq!(entry.account.as_deref(), Some(account_of[key]));
         }
 
         Ok(())
@@ -10462,8 +10571,14 @@ mod test {
             for (v1_peer, v2_peer) in v1_peers.iter().zip(&v2_table.stake_table) {
                 let v1_entry = &v1_peer["stake_table_entry"];
                 let v2_entry = v2_peer.stake_table_entry.as_ref().unwrap();
+                #[expect(deprecated, reason = "a BLS epoch still serves the BLS-typed key")]
+                let stake_key = &v2_entry.stake_key;
                 assert_eq!(
-                    v2_entry.stake_key.as_ref().unwrap().key,
+                    stake_key.as_ref().unwrap().key,
+                    v1_entry["stake_key"].as_str().unwrap()
+                );
+                assert_eq!(
+                    v2_entry.consensus_key.as_ref().unwrap().key,
                     v1_entry["stake_key"].as_str().unwrap()
                 );
                 assert_eq!(
@@ -10474,6 +10589,7 @@ mod test {
                     v2_peer.state_ver_key.as_ref().unwrap().key,
                     v1_peer["state_ver_key"].as_str().unwrap()
                 );
+                assert_eq!(v2_peer.account.as_deref(), v1_peer["account"].as_str());
                 match (&v2_peer.connect_info, v1_peer["connect_info"].as_object()) {
                     (Some(v2_info), Some(v1_info)) => {
                         assert_eq!(v2_info.p2p_addr, v1_info["p2p_addr"].as_str().unwrap());
@@ -10692,7 +10808,12 @@ mod test {
                 let v2_map: std::collections::BTreeMap<String, f64> = v2
                     .participation
                     .iter()
-                    .map(|entry| (entry.key.as_ref().unwrap().key.clone(), entry.participation))
+                    .map(|entry| {
+                        (
+                            entry.consensus_key.as_ref().unwrap().key.clone(),
+                            entry.participation,
+                        )
+                    })
                     .collect();
                 if v1 == v2_map {
                     break (v1, v2);
@@ -10705,7 +10826,7 @@ mod test {
         let keys: Vec<_> = v2_votes
             .participation
             .iter()
-            .map(|entry| &entry.key.as_ref().unwrap().key)
+            .map(|entry| &entry.consensus_key.as_ref().unwrap().key)
             .collect();
         assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "{keys:?}");
 
@@ -11752,7 +11873,7 @@ mod test {
         let v2_peer = &v2_hotshot.known_nodes_with_stake[0];
         let v2_entry = v2_peer.stake_table_entry.as_ref().unwrap();
         assert_eq!(
-            v2_entry.stake_key.as_ref().unwrap().key,
+            v2_entry.consensus_key.as_ref().unwrap().key,
             v1_peer.stake_table_entry.stake_key.to_string()
         );
         assert_eq!(

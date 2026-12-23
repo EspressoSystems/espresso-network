@@ -16,23 +16,33 @@ use espresso_safe_tx_builder::FunctionInfo;
 use hotshot_contract_adapter::{
     evm::DecodeRevert,
     sol_types::{
+        EdOnBN254PointSol,
         EspToken::{EspTokenErrors, approveCall, transferCall},
         G1PointSol,
         RewardClaim::{RewardClaimErrors, claimRewardsCall},
-        StakeTableV3::{
-            StakeTableV3Errors, claimValidatorExitCall, claimWithdrawalCall, delegateCall,
+        StakeTableV3::StakeTableV3Errors,
+        StakeTableV4::{
+            StakeTableV4Errors, claimValidatorExitCall, claimWithdrawalCall, delegateCall,
             deregisterValidatorCall, registerValidatorCall, registerValidatorV2Call,
-            registerValidatorV3Call, undelegateCall, updateCommissionCall, updateConsensusKeysCall,
-            updateConsensusKeysV2Call, updateMetadataUriCall, updateNetworkConfigCall,
-            updateP2pAddrCall, updateX25519KeyCall,
+            registerValidatorV3Call, registerValidatorV4Call, undelegateCall, updateCommissionCall,
+            updateConsensusKeysCall, updateConsensusKeysV2Call, updateConsensusKeysV4Call,
+            updateMetadataUriCall, updateNetworkConfigCall, updateP2pAddrCall, updateSlhDsaKeyCall,
+            updateX25519KeyCall,
         },
     },
     stake_table::{StakeTableContractVersion, StateSignatureSol},
 };
-use hotshot_types::{addr::NetAddr, x25519};
+use hotshot_types::{
+    addr::NetAddr,
+    light_client::{StateSignature, StateVerKey},
+    x25519,
+};
 
 use crate::{
-    metadata::MetadataUri, output::format_esp, parse::Commission, signature::NodeSignatures,
+    metadata::MetadataUri,
+    output::format_esp,
+    parse::Commission,
+    signature::{NodeSignatures, SlhDsaProof},
 };
 
 #[derive(Clone)]
@@ -80,6 +90,29 @@ pub enum Transaction {
         stake_table: Address,
         payload: NodeSignatures,
         version: StakeTableContractVersion,
+    },
+    /// Register on StakeTable V4, which takes an SLH-DSA key and no BLS key.
+    RegisterValidatorV4 {
+        stake_table: Address,
+        commission: Commission,
+        metadata_uri: MetadataUri,
+        schnorr_vk: StateVerKey,
+        schnorr_signature: StateSignature,
+        x25519_key: x25519::PublicKey,
+        p2p_addr: NetAddr,
+        slh_dsa: SlhDsaProof,
+    },
+    /// Rotate the Schnorr key and the SLH-DSA key on StakeTable V4, which keeps the BLS key.
+    UpdateConsensusKeysV4 {
+        stake_table: Address,
+        schnorr_vk: StateVerKey,
+        schnorr_signature: StateSignature,
+        slh_dsa: SlhDsaProof,
+    },
+    /// Set or replace the SLH-DSA key on StakeTable V4.
+    UpdateSlhDsaKey {
+        stake_table: Address,
+        slh_dsa: SlhDsaProof,
     },
     DeregisterValidator {
         stake_table: Address,
@@ -251,32 +284,36 @@ impl Transaction {
                         None,
                     )
                 },
+                // V4 deprecates `registerValidatorV3`, so its binding has no parameter names; the
+                // calldata is the same as V3's.
                 StakeTableContractVersion::V3 => (
                     stake_table,
-                    registerValidatorV3Call {
-                        blsVK: payload.bls_vk.into(),
-                        schnorrVK: payload.schnorr_vk.into(),
-                        blsSig: G1PointSol::from(payload.bls_signature).into(),
-                        schnorrSig: StateSignatureSol::from(payload.schnorr_signature).into(),
-                        commission: commission.to_evm(),
-                        metadataUri: metadata_uri.to_string(),
-                        x25519Key: FixedBytes(
+                    registerValidatorV3Call::from((
+                        payload.bls_vk.into(),
+                        payload.schnorr_vk.into(),
+                        G1PointSol::from(payload.bls_signature).into(),
+                        StateSignatureSol::from(payload.schnorr_signature).into(),
+                        commission.to_evm(),
+                        metadata_uri.to_string(),
+                        FixedBytes(
                             x25519_key
                                 .context("V3 registration requires --x25519-key")?
                                 .as_bytes(),
                         ),
-                        p2pAddr: p2p_addr
+                        p2p_addr
                             .context("V3 registration requires --p2p-addr")?
                             .to_string(),
-                    }
+                    ))
                     .abi_encode()
                     .into(),
                     None,
                 ),
-                // `registerValidatorV3` reverts on V4, and `registerValidatorV4` needs an SLH-DSA
-                // key that this command does not take yet.
+                // `registerValidatorV3` reverts on V4.
                 StakeTableContractVersion::V4 => {
-                    bail!("registering a validator on StakeTable V4 is not supported yet")
+                    bail!(
+                        "StakeTable V4 registration needs an SLH-DSA key: use register-validator \
+                         --slh-dsa-private-key"
+                    )
                 },
             },
             Self::UpdateConsensusKeys {
@@ -307,11 +344,75 @@ impl Transaction {
                     .into(),
                     None,
                 ),
-                // `updateConsensusKeysV2` reverts on V4, and `updateConsensusKeysV4` needs an
-                // SLH-DSA key that this command does not take yet.
+                // `updateConsensusKeysV2` reverts on V4.
                 StakeTableContractVersion::V4 => {
-                    bail!("updating consensus keys on StakeTable V4 is not supported yet")
+                    bail!(
+                        "StakeTable V4 key updates need an SLH-DSA key: use update-consensus-keys \
+                         --slh-dsa-private-key, or update-slh-dsa-key"
+                    )
                 },
+            },
+            Self::RegisterValidatorV4 {
+                stake_table,
+                commission,
+                metadata_uri,
+                schnorr_vk,
+                schnorr_signature,
+                x25519_key,
+                p2p_addr,
+                slh_dsa,
+            } => (
+                stake_table,
+                registerValidatorV4Call {
+                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk),
+                    schnorrSig: StateSignatureSol::from(schnorr_signature).into(),
+                    commission: commission.to_evm(),
+                    metadataUri: metadata_uri.to_string(),
+                    x25519Key: FixedBytes(x25519_key.as_bytes()),
+                    p2pAddr: p2p_addr.to_string(),
+                    slhDsaVK: slh_dsa_vk_word(&slh_dsa)?,
+                    slhDsaSig: slh_dsa_sig_bytes(&slh_dsa),
+                }
+                .abi_encode()
+                .into(),
+                None,
+            ),
+            Self::UpdateConsensusKeysV4 {
+                stake_table,
+                schnorr_vk,
+                schnorr_signature,
+                slh_dsa,
+            } => (
+                stake_table,
+                updateConsensusKeysV4Call {
+                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk),
+                    schnorrSig: StateSignatureSol::from(schnorr_signature).into(),
+                    slhDsaVK: slh_dsa_vk_word(&slh_dsa)?,
+                    slhDsaSig: slh_dsa_sig_bytes(&slh_dsa),
+                }
+                .abi_encode()
+                .into(),
+                None,
+            ),
+            Self::UpdateSlhDsaKey {
+                stake_table,
+                slh_dsa,
+            } => {
+                let slh_dsa_vk = slh_dsa_vk_word(&slh_dsa)?;
+                let slh_dsa_sig = slh_dsa_sig_bytes(&slh_dsa);
+                (
+                    stake_table,
+                    updateSlhDsaKeyCall {
+                        slhDsaVK: slh_dsa_vk,
+                        slhDsaSig: slh_dsa_sig.clone(),
+                    }
+                    .abi_encode()
+                    .into(),
+                    Some(FunctionInfo {
+                        signature: "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig)".to_string(),
+                        args: vec![slh_dsa_vk.to_string(), slh_dsa_sig.to_string()],
+                    }),
+                )
             },
             Self::DeregisterValidator { stake_table } => (
                 stake_table,
@@ -459,6 +560,21 @@ impl Transaction {
             Self::UpdateConsensusKeys { payload, .. } => {
                 format!("Update consensus keys for {}", payload.address)
             },
+            Self::RegisterValidatorV4 {
+                commission,
+                slh_dsa,
+                ..
+            } => format!(
+                "Register validator with {} commission and SLH-DSA key {}",
+                commission, slh_dsa.slh_dsa_vk
+            ),
+            Self::UpdateConsensusKeysV4 { slh_dsa, .. } => format!(
+                "Update the Schnorr key and set SLH-DSA key {}",
+                slh_dsa.slh_dsa_vk
+            ),
+            Self::UpdateSlhDsaKey { slh_dsa, .. } => {
+                format!("Set SLH-DSA key to {}", slh_dsa.slh_dsa_vk)
+            },
             Self::DeregisterValidator { .. } => "Deregister validator".to_string(),
             Self::UpdateCommission { new_commission, .. } => {
                 format!("Update commission to {}", new_commission)
@@ -499,10 +615,13 @@ impl Transaction {
             use hotshot_contract_adapter::sol_types::StakeTableV3;
             let st = StakeTableV3::new(*stake_table, provider);
             let version: StakeTableContractVersion = st.getVersion().call().await?.try_into()?;
-            if matches!(
-                version,
-                StakeTableContractVersion::V2 | StakeTableContractVersion::V3
-            ) {
+            let has_minimum = match version {
+                StakeTableContractVersion::V1 => false,
+                StakeTableContractVersion::V2
+                | StakeTableContractVersion::V3
+                | StakeTableContractVersion::V4 => true,
+            };
+            if has_minimum {
                 let min_amount = st.minDelegateAmount().call().await?;
                 if amount < &min_amount {
                     bail!(
@@ -534,6 +653,9 @@ impl Transaction {
             | Self::UpdateNetworkConfig { .. }
             | Self::UpdateX25519Key { .. }
             | Self::UpdateP2pAddr { .. } => result.maybe_decode_revert::<StakeTableV3Errors>(),
+            Self::RegisterValidatorV4 { .. }
+            | Self::UpdateConsensusKeysV4 { .. }
+            | Self::UpdateSlhDsaKey { .. } => result.maybe_decode_revert::<StakeTableV4Errors>(),
         }
     }
 
@@ -560,9 +682,19 @@ impl Transaction {
     }
 }
 
+/// The SLH-DSA key as the `bytes32` StakeTableV4 takes.
+fn slh_dsa_vk_word(slh_dsa: &SlhDsaProof) -> Result<FixedBytes<32>> {
+    Ok(FixedBytes(slh_dsa.key_bytes()?.into()))
+}
+
+fn slh_dsa_sig_bytes(slh_dsa: &SlhDsaProof) -> Bytes {
+    Bytes::copy_from_slice(slh_dsa.slh_dsa_signature.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use alloy::{json_abi::Function, sol_types::SolCall};
+    use hotshot_contract_adapter::sol_types::StakeTableV4::updateSlhDsaKeyCall;
 
     use super::*;
 
@@ -616,6 +748,10 @@ mod tests {
                 updateX25519KeyCall::SELECTOR,
             ),
             ("updateP2pAddr(string p2pAddr)", updateP2pAddrCall::SELECTOR),
+            (
+                "updateSlhDsaKey(bytes32 slhDsaVK, bytes slhDsaSig)",
+                updateSlhDsaKeyCall::SELECTOR,
+            ),
         ];
 
         for (named_sig, expected_selector) in cases {

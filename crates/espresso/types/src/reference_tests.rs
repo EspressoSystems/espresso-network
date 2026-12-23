@@ -29,7 +29,7 @@ use committable::Committable;
 use espresso_types::{StateCertQueryDataV1, StateCertQueryDataV2};
 use espresso_utils::commitment_to_u256;
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{ValidatorExitV2, ValidatorRegisteredV3},
+    sol_types::StakeTableV4::{ValidatorExitV2, ValidatorRegisteredV3},
     stake_table::SlhDsaKeyBytes,
 };
 use hotshot_query_service::availability::{

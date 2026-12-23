@@ -1841,5 +1841,158 @@
       ]
     },
     "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Hint": {
+          "epoch": 1,
+          "kind": "Certificate2",
+          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "view": 0
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Request": {
+          "epoch": 1,
+          "kind": "Certificate2",
+          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "view": 0
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Response": {
+          "Certificate2": {
+            "_pd": null,
+            "data": {
+              "block_number": 0,
+              "epoch": 1,
+              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+            },
+            "signatures": [
+              "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+              {
+                "bits": 1,
+                "data": [
+                  1
+                ],
+                "head": {
+                  "index": 0,
+                  "width": 64
+                },
+                "order": "bitvec::order::Lsb0"
+              }
+            ],
+            "view_number": 0,
+            "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+          }
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Hint": {
+          "epoch": 1,
+          "kind": "Certificate1",
+          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "view": 0
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Response": {
+          "Certificate1": {
+            "_pd": null,
+            "data": {
+              "block_number": 0,
+              "epoch": 1,
+              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+            },
+            "signatures": [
+              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              {
+                "bits": 1,
+                "data": [
+                  1
+                ],
+                "head": {
+                  "index": 0,
+                  "width": 64
+                },
+                "order": "bitvec::order::Lsb0"
+              }
+            ],
+            "view_number": 0,
+            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+          }
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
+  },
+  {
+    "message_type": {
+      "CertificateFetch": {
+        "Response": {
+          "EpochRootCertificate1": {
+            "cert1": {
+              "_pd": null,
+              "data": {
+                "block_number": 0,
+                "epoch": 1,
+                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              },
+              "signatures": [
+                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                {
+                  "bits": 1,
+                  "data": [
+                    1
+                  ],
+                  "head": {
+                    "index": 0,
+                    "width": 64
+                  },
+                  "order": "bitvec::order::Lsb0"
+                }
+              ],
+              "view_number": 0,
+              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            },
+            "state_cert": {
+              "auth_root": "0xd397b3b043d87fcd6fad1291ff0bfd16401c274896d8c63a923727f077b8e0b5",
+              "epoch": 1,
+              "light_client_state": "LIGHT_CLIENT_STATE~AAAAAAAAAAAAAAAAAAAAAEgFs_tzuTettbq8h9wQqBAxPIuTUYy5pc7H5qct7TUE8Q",
+              "next_stake_table_state": "STAKE_TABLE_STATE~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8",
+              "signatures": [
+                [
+                  "SCHNORR_VER_KEY~lJqDaVZyM0hWP2Br52IX5FeE-dCAIC-dPX7bL5-qUx-vjbunwe-ENOeZxj6FuOyvDCFzoGeP7yZ0fM995qF-CRE",
+                  "SCHNORR_SIG~23qKWQ1avYB5sQiMmfjI8estQkrQgf4AL1QhdH0iSQMaShxFS4RTHcrsAj9MS2jrTuu1CEA_3Y6TtNSbtUaxDdq9qFKKS0QsWBykd9Ca-WvyfLOhZ7ha5KYqIgnl5TUpsA",
+                  "SCHNORR_SIG~BFeVK0d0jcJsifBdCQakX8sp-TIu1qsVBvT4N7WCugXMrhMWklesU6qVkHtj86sBtN_IVMd-4gzr3hKK_0jWKEc-aMvn6mTl5gOarO5GIslMnKGGg_a9M9VxoLjLbf8fyw"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    "sender": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
   }
 ]

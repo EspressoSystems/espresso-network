@@ -67,6 +67,9 @@ pub const RECENT_STAKE_TABLES_LIMIT: u64 = 20;
 /// bounds a walk as a whole.
 const DEFAULT_STORAGE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The L1 account of each validator, by the key a stake table names it by.
+pub type ValidatorAccounts = HashMap<PubKey, Address>;
+
 /// Type to describe DA and Stake memberships.
 #[derive(Clone, Debug)]
 pub struct EpochCommittees {
@@ -1859,6 +1862,13 @@ impl EpochSnapshot {
 
     pub fn validators(&self) -> &AuthenticatedValidatorMap {
         &self.inner.committee.validators
+    }
+
+    /// The L1 account of each validator, by the key this epoch's stake table names it by.
+    ///
+    /// Empty for a stake table that was configured and not selected from L1.
+    pub fn accounts(&self) -> &ValidatorAccounts {
+        &self.inner.committee.address_mapping
     }
 }
 
@@ -4542,7 +4552,7 @@ mod tests {
             (
                 (1, 1),
                 crate::v0_3::StakeTableEvent::Delegate(
-                    hotshot_contract_adapter::sol_types::StakeTableV3::Delegated {
+                    hotshot_contract_adapter::sol_types::StakeTableV4::Delegated {
                         delegator: Address::ZERO,
                         validator: validator.account,
                         amount: U256::from(100),

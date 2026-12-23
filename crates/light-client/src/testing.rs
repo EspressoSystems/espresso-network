@@ -18,7 +18,7 @@ use espresso_types::{
     StakeTableHash, StakeTableState, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent},
 };
-use hotshot_contract_adapter::sol_types::StakeTableV3::{
+use hotshot_contract_adapter::sol_types::StakeTableV4::{
     Delegated, P2pAddrUpdated, ValidatorRegistered, X25519KeyUpdated,
 };
 use hotshot_query_service_types::{
@@ -491,6 +491,8 @@ struct InnerTestClient {
     /// Whether validators register a network key and address, as selection asks for from
     /// `NEW_PROTOCOL_VERSION` on.
     network_info: bool,
+    /// Whether `cert2` serves the `Certificate2`s in `cert2s`, rather than reporting none.
+    serve_cert2s: bool,
 }
 
 impl InnerTestClient {
@@ -744,24 +746,7 @@ impl InnerTestClient {
                     epoch,
                     block_number: i as u64,
                 };
-                let vote2_data_comm = VersionedVoteData::new_infallible(
-                    vote2_data.clone(),
-                    view_number,
-                    &UpgradeLock::<SeqTypes>::new(upgrade),
-                )
-                .commit();
-                let cert2_sigs = quorum
-                    .iter()
-                    .map(|key| PubKey::sign(key, vote2_data_comm.as_ref(), SchemeId::Bls).unwrap())
-                    .enumerate()
-                    .collect::<BTreeMap<_, _>>();
-                let cert2_assembled = PubKey::assemble(&pp, &cert2_sigs).unwrap();
-                let cert2 = Certificate2::<SeqTypes>::create_signed_certificate(
-                    vote2_data_comm,
-                    vote2_data,
-                    cert2_assembled,
-                    view_number,
-                );
+                let cert2 = self.sign_cert2(vote2_data, view_number);
                 self.cert2s.insert(i, cert2);
             }
 
@@ -775,6 +760,41 @@ impl InnerTestClient {
         }
 
         self.leaves[height].clone()
+    }
+
+    /// A `Certificate2` over `data`, signed by the whole quorum of `data.epoch`.
+    fn sign_cert2(
+        &mut self,
+        data: Vote2Data<SeqTypes>,
+        view_number: ViewNumber,
+    ) -> Certificate2<SeqTypes> {
+        let upgrade = Upgrade::trivial(self.version_at(data.block_number));
+        let (keys, validators): (Vec<_>, Vec<_>) =
+            self.quorum_for_epoch(*data.epoch).iter().cloned().unzip();
+        let mut entries = vec![];
+        let mut total_stake = U256::ZERO;
+        for validator in &validators {
+            entries.push(StakeTableEntry {
+                stake_key: validator.stake_table_key.unwrap().into(),
+                stake_amount: validator.stake,
+            });
+            total_stake += validator.stake;
+        }
+        let pp = PubKey::public_parameter(&entries, supermajority_threshold(total_stake));
+
+        let data_comm = VersionedVoteData::new_infallible(
+            data.clone(),
+            view_number,
+            &UpgradeLock::<SeqTypes>::new(upgrade),
+        )
+        .commit();
+        let sigs = keys
+            .iter()
+            .map(|key| PubKey::sign(key, data_comm.as_ref(), SchemeId::Bls).unwrap())
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        let signature = PubKey::assemble(&pp, &sigs).unwrap();
+        Certificate2::<SeqTypes>::create_signed_certificate(data_comm, data, signature, view_number)
     }
 
     fn leaf_height(&self, req: LeafRequest) -> Result<usize> {
@@ -964,6 +984,11 @@ impl TestClient {
         inner.fail_header_proofs = true;
     }
 
+    /// Serve `Certificate2`s from `cert2`, like a server that stores them. Off by default.
+    pub async fn serve_cert2s(&self) {
+        self.inner.lock().await.serve_cert2s = true;
+    }
+
     /// Have validators register a network key and address. Call it before anything asks
     /// for a quorum.
     pub async fn register_network_info(&self) {
@@ -997,6 +1022,35 @@ impl TestClient {
         let mut inner = self.inner.lock().await;
         inner.leaf(height, self.epoch_height, None).await;
         inner.cert2s.remove(&height);
+    }
+
+    /// Replace the `Certificate2` finalizing the leaf at `height` with one that claims `epoch`
+    /// and is validly signed by that epoch's quorum.
+    pub async fn sign_cert2_with_epoch(&self, height: usize, epoch: EpochNumber) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        let cert2 = inner.cert2s[&height].clone();
+        let data = Vote2Data {
+            epoch,
+            ..cert2.data
+        };
+        let cert2 = inner.sign_cert2(data, cert2.view_number);
+        inner.cert2s.insert(height, cert2);
+    }
+
+    /// Add a `Certificate2` finalizing the leaf at `height`, signed by its epoch's quorum, even
+    /// where the leaf's version is below `NEW_PROTOCOL_VERSION` and no honest node signs one.
+    pub async fn sign_cert2_for_leaf(&self, height: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(height, self.epoch_height, None).await;
+        let leaf = inner.leaves[height].leaf().clone();
+        let data = Vote2Data {
+            leaf_commit: leaf.commit(),
+            epoch: EpochNumber::new(epoch_from_block_number(height as u64, self.epoch_height)),
+            block_number: height as u64,
+        };
+        let cert2 = inner.sign_cert2(data, leaf.view_number());
+        inner.cert2s.insert(height, cert2);
     }
 }
 
@@ -1333,8 +1387,13 @@ impl Client for TestClient {
         Ok(proofs)
     }
 
-    async fn cert2(&self, _height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
-        Ok(None)
+    async fn cert2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
+        let mut inner = self.inner.lock().await;
+        if !inner.serve_cert2s {
+            return Ok(None);
+        }
+        inner.leaf(height as usize, self.epoch_height, None).await;
+        Ok(inner.cert2s.get(&(height as usize)).cloned())
     }
 }
 
