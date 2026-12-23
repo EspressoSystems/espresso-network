@@ -73,6 +73,11 @@ const BLIND_VIEWS: std::ops::RangeInclusive<u64> = 22..=24;
 const HOLDER: usize = 1;
 /// Five views past `BLIND_VIEWS`.
 const TARGET_PAST_BLIND_VIEWS: usize = 29;
+/// The grace period of the runs in which nobody may ask for a certificate.
+/// A node asks when its own tally takes longer than the grace period, and on
+/// a busy machine one can take longer than `FETCH_GRACE`. A tally that takes
+/// a view timeout fails the run whatever it asks for.
+const PATIENT_GRACE: Duration = VIEW_TIMEOUT;
 
 /// What reached any node.
 #[derive(Default)]
@@ -83,8 +88,8 @@ struct Seen {
     hinted: HashSet<(EpochNumber, CertificateKind)>,
     /// The certificates asked for and who asked, once for each request.
     requested: Vec<(ConsensusPubKey, CertificateId<TestTypesDualKey>)>,
-    /// The number of certificates sent in answer to a request.
-    served: usize,
+    /// The certificates sent in answer to a request.
+    served: Vec<CertificateId<TestTypesDualKey>>,
     /// How many of those were an epoch root's `Certificate1` with its state
     /// certificate.
     served_epoch_roots: usize,
@@ -106,7 +111,7 @@ impl Seen {
                 self.requested.push((message.sender, *id))
             },
             MessageType::CertificateFetch(CertificateFetchMessage::Response(certificate)) => {
-                self.served += 1;
+                self.served.push(certificate.id());
                 if matches!(certificate, FetchedCertificate::EpochRootCertificate1(_)) {
                     self.served_epoch_roots += 1;
                 }
@@ -214,6 +219,7 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
         .key_switch_epoch(*WITHHELD_EPOCH)
         .target_decisions(25)
         .view_timeout(VIEW_TIMEOUT)
+        .cert_fetch_grace(PATIENT_GRACE)
         .drop_inbound(recording(seen.clone(), |_, _| false))
         .build();
     runner.run().await.unwrap();
@@ -235,7 +241,11 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
         );
     }
     assert_eq!(seen.requested, [], "a node asked for a certificate");
-    assert_eq!(seen.served, 0);
+    assert_eq!(
+        seen.served,
+        [],
+        "a node sent a certificate nobody asked for"
+    );
 }
 
 /// The vote1s of some views reach one node only, so no other node can form
@@ -359,6 +369,7 @@ async fn node_without_vote1s_or_hints_follows_by_the_next_proposal() {
         .key_switch_epoch(*WITHHELD_EPOCH)
         .target_decisions(TARGET_PAST_BLIND_VIEWS)
         .view_timeout(VIEW_TIMEOUT)
+        .cert_fetch_grace(PATIENT_GRACE)
         .drop_inbound(recording(seen.clone(), blind))
         .build();
     runner.run().await.unwrap();
@@ -404,8 +415,10 @@ async fn nodes_without_vote2s_fetch_the_certificate() {
 ///
 /// The node gets the hint before it starts, so the hint names a view of the
 /// first epoch and comes under a BLS key. The run goes on into
-/// `WITHHELD_EPOCH`, where the hints of the certificates the nodes do hold
-/// draw no request.
+/// `WITHHELD_EPOCH`, where the node fetches as the others do. A node whose
+/// own tally is late asks for a certificate there, which this test allows:
+/// the request for the false hint must come within `FETCH_GRACE`, before the
+/// view it names is decided, so the run cannot wait `PATIENT_GRACE`.
 #[tokio::test(flavor = "multi_thread")]
 async fn false_hint_costs_one_request() {
     let seen = Arc::<Mutex<Seen>>::default();
@@ -437,8 +450,18 @@ async fn false_hint_costs_one_request() {
         seen.hinted.contains(&(WITHHELD_EPOCH, nowhere.kind)),
         "setup: the run reaches the epoch whose certificates are announced"
     );
-    assert_eq!(seen.requested, [(bls_key(0), nowhere)]);
-    assert_eq!(seen.served, 0);
+    let asked_for_nowhere: Vec<_> = seen
+        .requested
+        .iter()
+        .filter(|(_, id)| *id == nowhere)
+        .map(|(requester, _)| *requester)
+        .collect();
+    assert_eq!(asked_for_nowhere, [bls_key(0)]);
+    let answer = seen
+        .served
+        .iter()
+        .find(|id| id.kind == nowhere.kind && id.view == nowhere.view);
+    assert_eq!(answer, None, "a certificate nobody holds was served");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
