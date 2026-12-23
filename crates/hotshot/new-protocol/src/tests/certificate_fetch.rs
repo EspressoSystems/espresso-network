@@ -58,6 +58,21 @@ fn parked() -> Certificate2<TestTypes> {
     Certificate2::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData)
 }
 
+/// The `Certificate1` of an epoch root of epoch 3 and its state certificate,
+/// which the verifier holds as it holds [`parked`].
+fn parked_root() -> EpochRootCertificate1<TestTypes> {
+    let data = QuorumData2 {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: Some(EpochNumber::new(3)),
+        block_number: Some(25),
+    };
+    let view = ViewNumber::new(5);
+    EpochRootCertificate1 {
+        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
+        state_cert: LightClientStateUpdateCertificateV2::genesis(),
+    }
+}
+
 /// An answer that comes after the peer's deadline still reaches consensus.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_answer_reaches_consensus() {
@@ -185,24 +200,47 @@ async fn a_held_copy_awaits_its_stake_table_until_it_is_loaded() {
     assert_eq!(wanted(&harness), Wanted::Verifying);
 }
 
-/// The same holds for the `Certificate1` of an epoch root, which waits with
-/// its state certificate in a verifier of its own.
+/// The `Certificate1` of an epoch root awaits its stake table in either of
+/// its verifiers: a relayed copy in one, and a fetched copy, which comes with
+/// its state certificate, in the other.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
-    let data = QuorumData2 {
-        leaf_commit: Commitment::from_raw([7; 32]),
-        epoch: Some(EpochNumber::new(3)),
-        block_number: Some(25),
-    };
-    let view = ViewNumber::new(5);
-    let parked = EpochRootCertificate1 {
-        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
-        state_cert: LightClientStateUpdateCertificateV2::genesis(),
+async fn held_copies_of_a_root_certificate1_await_its_stake_table() {
+    let root = parked_root();
+    let cert1 = root.cert1.clone();
+    let answer = FetchedCertificate::EpochRootCertificate1(Box::new(root));
+    let id = answer.id();
+    let mut harness = TestHarness::new(0).await;
+    let wanted = |harness: &TestHarness| {
+        harness
+            .coordinator()
+            .wanted_for_fetch(id.kind, id.view, id.epoch)
     };
 
-    assert!(
-        heard_after_answering(FetchedCertificate::EpochRootCertificate1(Box::new(parked))).await
-    );
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.process_for(2 * FETCH_GRACE).await;
+    assert_eq!(wanted(&harness), Wanted::Yes);
+    harness.message(from_peer(CertificateFetchMessage::Response(answer)));
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable, "fetched");
+
+    harness.message(Message::<TestTypes, Validated> {
+        sender: peer(),
+        message_type: MessageType::Consensus(ConsensusMessage::Certificate1(cert1, peer())),
+    });
+    assert_eq!(wanted(&harness), Wanted::AwaitingStakeTable, "and relayed");
+
+    harness
+        .membership()
+        .membership()
+        .register_epoch(id.epoch, TEST_DRB_RESULT);
+    assert_eq!(wanted(&harness), Wanted::Verifying);
+}
+
+/// A peer whose epoch root answer awaits its stake table is still heard too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
+    let parked = Box::new(parked_root());
+
+    assert!(heard_after_answering(FetchedCertificate::EpochRootCertificate1(parked)).await);
 }
 
 /// A peer whose answer the verifier rejects is silenced: the node does not
