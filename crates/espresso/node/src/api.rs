@@ -6255,13 +6255,19 @@ mod test {
                 register_signing_keys(&self.network.cfg, stake_table, registering).await
             }
 
-            /// With validator records but no SLH-DSA key on them, no node decided the upgrade
-            /// although its window has been open since the first view.
+            /// With validator records but no SLH-DSA key on them, no upgrade certificate was
+            /// carried or decided although the window has been open since the first view. What
+            /// holds it back here is that leaders do not propose; that votes without a registered
+            /// key do not count is tested in `hotshot-new-protocol` (`dual_upgrade.rs`).
             async fn assert_no_upgrade_without_keys(&self) {
                 let validators = self.validators(FIRST_EPOCH_WITH_RECORDS).await;
                 assert_eq!(validators.len(), NUM_NODES);
                 for (account, validator) in &validators {
                     assert_eq!(validator.slh_dsa_key, None, "validator {account}");
+                }
+                for leaf in &self.decided {
+                    let certificate = leaf.leaf().upgrade_certificate();
+                    assert!(certificate.is_none(), "block {}", leaf.height());
                 }
                 for node in self.nodes() {
                     assert!(node.upgrade_lock().decided_upgrade_cert().is_none());
@@ -6297,6 +6303,8 @@ mod test {
             /// and each of its signers has its node's SLH-DSA key on its validator record in the
             /// epoch of the votes. A node outside `registering` is not a signer.
             async fn assert_upgraded_on_dual_votes(&self, registering: &[usize]) {
+                // The first decided carrier decides the upgrade: nodes let the earliest one win,
+                // and reject a proposal that carries a certificate past its `decide_by`.
                 let carrier = self
                     .decided
                     .iter()
@@ -6363,8 +6371,8 @@ mod test {
                 assert!(members.iter().all(|key| key.scheme() == SchemeId::SlhDsa));
             }
 
-            /// A block's certificates are of the scheme of its epoch: BLS below `signing_epoch`
-            /// and SLH-DSA from it on.
+            /// Certificates are of the scheme of their block's epoch, BLS below `signing_epoch`
+            /// and SLH-DSA from it on: the QC of every leaf and the cert2 that ends each epoch.
             async fn assert_certificates_change_at(&self, signing_epoch: u64) {
                 for leaf in &self.decided[1..] {
                     let expected = if epoch_of(leaf) < signing_epoch {
@@ -6375,10 +6383,12 @@ mod test {
                     let height = leaf.height();
                     assert_eq!(scheme_of(&leaf.qc().signatures), expected, "block {height}");
                 }
-                for (epoch, expected) in [
-                    (signing_epoch - 1, SchemeId::Bls),
-                    (signing_epoch, SchemeId::SlhDsa),
-                ] {
+                for epoch in 1..=signing_epoch {
+                    let expected = if epoch < signing_epoch {
+                        SchemeId::Bls
+                    } else {
+                        SchemeId::SlhDsa
+                    };
                     let height = epoch * EPOCH_HEIGHT;
                     let cert2 = self
                         .client
