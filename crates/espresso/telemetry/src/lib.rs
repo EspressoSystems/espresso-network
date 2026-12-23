@@ -12,8 +12,8 @@ use prometheus::proto::{LabelPair, MetricFamily, MetricType};
 use prost::Message;
 use remote_write::{Label, Sample, TimeSeries, WriteRequest};
 pub use token::{
-    Token, TokenParseError, TokenVerifyError, UnauthenticatedToken, load_bls_signing_key,
-    parse_bls_signing_key,
+    SigningKey, Token, TokenParseError, TokenVerifyError, UnauthenticatedToken,
+    load_bls_signing_key, parse_bls_signing_key,
 };
 
 const NAME_LABEL: &str = "__name__";

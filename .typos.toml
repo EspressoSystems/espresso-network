@@ -25,6 +25,8 @@ extend-exclude = [
   "data/genesis/staging-new.toml",
   "data/genesis/demo-da-committees.toml",
   "tests/proof_of_stake.rs",
+  "crates/espresso/telemetry/tests/token_vectors.rs",
+  "crates/espresso/telemetry/tests/vectors",
 ]
 
 [default.extend-words]
