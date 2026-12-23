@@ -111,6 +111,10 @@ pub(crate) fn is_cert1(input: &ConsensusInput<TestTypes>) -> bool {
     )
 }
 
+pub(crate) fn is_epoch_root_certificates(input: &ConsensusInput<TestTypes>) -> bool {
+    matches!(input, ConsensusInput::EpochRootCertificates { .. })
+}
+
 pub(crate) fn is_cert2(input: &ConsensusInput<TestTypes>) -> bool {
     matches!(input, ConsensusInput::Certificate2(_))
 }

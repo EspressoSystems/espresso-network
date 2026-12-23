@@ -167,6 +167,17 @@ pub async fn validate_light_client_state_update_certificate<TYPES: NodeType>(
     membership_coordinator: &EpochMembershipCoordinator<TYPES>,
     upgrade_lock: &UpgradeLock<TYPES>,
 ) -> Result<()> {
+    check_light_client_state_update_certificate(state_cert, membership_coordinator, upgrade_lock)
+}
+
+/// [`validate_light_client_state_update_certificate`], for a caller that is
+/// not async: the check reads the epoch's stake table from memory and awaits
+/// nothing.
+pub fn check_light_client_state_update_certificate<TYPES: NodeType>(
+    state_cert: &LightClientStateUpdateCertificateV2<TYPES>,
+    membership_coordinator: &EpochMembershipCoordinator<TYPES>,
+    upgrade_lock: &UpgradeLock<TYPES>,
+) -> Result<()> {
     tracing::debug!("Validating light client state update certificate");
 
     let epoch_membership = membership_coordinator.membership_for_epoch(state_cert.epoch)?;

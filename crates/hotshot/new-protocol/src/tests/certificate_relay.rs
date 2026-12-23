@@ -37,7 +37,9 @@ use hotshot_types::{
 use crate::{
     message::{
         ConsensusMessage, Message, MessageType, Unchecked,
-        certificate::{CertificateFetchMessage, CertificateId, CertificateKind},
+        certificate::{
+            CertificateFetchMessage, CertificateId, CertificateKind, FetchedCertificate,
+        },
     },
     tests::common::runner::{DropInbound, TestRunner},
 };
@@ -65,6 +67,9 @@ struct Seen {
     requested: Vec<(BLSPubKey, CertificateId<TestTypes>)>,
     /// The number of certificates sent in answer to a request.
     served: usize,
+    /// How many of those were an epoch root's `Certificate1` with its state
+    /// certificate.
+    served_epoch_roots: usize,
     /// Who proposed in each view.
     proposers: BTreeMap<ViewNumber, BLSPubKey>,
     /// The nodes whose vote2 of a view arrived before any proposal of a
@@ -82,7 +87,12 @@ impl Seen {
             MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
                 self.requested.push((message.sender, *id))
             },
-            MessageType::CertificateFetch(CertificateFetchMessage::Response(_)) => self.served += 1,
+            MessageType::CertificateFetch(CertificateFetchMessage::Response(certificate)) => {
+                self.served += 1;
+                if matches!(certificate, FetchedCertificate::EpochRootCertificate1(_)) {
+                    self.served_epoch_roots += 1;
+                }
+            },
             _ => {},
         }
     }
@@ -237,6 +247,60 @@ async fn nodes_without_vote1s_fetch_the_certificate() {
             "setup: the node that had the vote1s leads the view after {view}"
         );
     }
+}
+
+/// The vote1s of an epoch's root block reach one node only. The others fetch
+/// its `Certificate1` together with the light-client state certificate the
+/// next block carries, so the leader of the next view, which had to fetch,
+/// proposes on the root without a timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_without_root_vote1s_fetch_its_state_certificate() {
+    const EPOCH_HEIGHT: u64 = 10;
+    /// The root of the first epoch, five blocks before its last, and the view
+    /// it is proposed in.
+    const ROOT: u64 = 5;
+
+    let seen = Arc::<Mutex<Seen>>::default();
+    let blind = |node, message: &Message<TestTypes, Unchecked>| {
+        node != HOLDER
+            && matches!(
+                &message.message_type,
+                MessageType::Consensus(ConsensusMessage::Vote1(vote))
+                    if *vote.view_number() == ROOT
+            )
+    };
+
+    let mut runner = TestRunner::builder()
+        .num_nodes(NUM_NODES)
+        .epoch_height(EPOCH_HEIGHT)
+        .target_decisions(12)
+        .view_timeout(VIEW_TIMEOUT)
+        .withhold_certificates_from(EpochNumber::genesis())
+        .drop_inbound(recording(seen.clone(), blind))
+        .build();
+    runner.run().await.unwrap();
+    assert_no_timeouts(&runner);
+
+    let seen = seen.lock().unwrap();
+    let root = ViewNumber::new(ROOT);
+    let mut others: BTreeSet<_> = (0..NUM_NODES).map(node_key).collect();
+    others.remove(&node_key(HOLDER));
+    let fetched_by: BTreeSet<_> = seen
+        .requested
+        .iter()
+        .filter(|(_, id)| id.kind == CertificateKind::Certificate1 && id.view == root)
+        .map(|(requester, _)| *requester)
+        .collect();
+    assert_eq!(fetched_by, others, "who asked for the root's Certificate1");
+    assert!(
+        seen.served_epoch_roots >= others.len(),
+        "{} answers carried the state certificate",
+        seen.served_epoch_roots
+    );
+    assert!(
+        others.contains(&seen.proposers[&(root + 1)]),
+        "setup: the node that had the vote1s leads the view after the root"
+    );
 }
 
 /// A node that receives neither the vote1s of a view nor the hints for its

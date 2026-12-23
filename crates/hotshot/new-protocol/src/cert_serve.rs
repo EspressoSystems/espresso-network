@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, HashSet};
 
 use hotshot_types::{
     data::ViewNumber,
-    simple_certificate::{Certificate1, Certificate2},
+    simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
     traits::node_implementation::NodeType,
 };
 
 use crate::{
     consensus::Consensus,
-    helpers::ViewEpoch,
-    message::certificate::{CertificateId, CertificateKind, FetchedCertificate},
+    helpers::{ViewEpoch, certifies_epoch_root},
+    message::certificate::{
+        CertificateId, CertificateKind, EpochRootCertificate1, FetchedCertificate,
+    },
 };
 
 /// The serving half of certificate fetching.
@@ -37,6 +39,10 @@ impl<T: NodeType> CertificateServer<T> {
     /// None if this node does not hold the certificate, or has sent it to
     /// `requester` before. Nothing is recorded for a certificate this node
     /// does not hold, so what is kept is bounded by what consensus retains.
+    ///
+    /// The `Certificate1` of an epoch root is sent with its state certificate,
+    /// and not at all while this node lacks that: a requester drops it alone,
+    /// and the peer can still be served once the state certificate arrives.
     pub fn response(
         &mut self,
         id: &CertificateId<T>,
@@ -63,16 +69,26 @@ impl<T: NodeType> CertificateServer<T> {
 enum Held<'a, T: NodeType> {
     Certificate1(&'a Certificate1<T>),
     Certificate2(&'a Certificate2<T>),
+    EpochRootCertificate1(
+        &'a Certificate1<T>,
+        &'a LightClientStateUpdateCertificateV2<T>,
+    ),
 }
 
 impl<'a, T: NodeType> Held<'a, T> {
     /// The certificate `id` names, if consensus holds it.
     fn of(id: &CertificateId<T>, consensus: &'a Consensus<T>) -> Option<Self> {
         match id.kind {
-            CertificateKind::Certificate1 => consensus
-                .cert1_in(id.view, id.epoch)
-                .filter(|cert1| cert1.data.leaf_commit == id.leaf_commit)
-                .map(Self::Certificate1),
+            CertificateKind::Certificate1 => {
+                let cert1 = consensus
+                    .cert1_in(id.view, id.epoch)
+                    .filter(|cert1| cert1.data.leaf_commit == id.leaf_commit)?;
+                if !certifies_epoch_root(cert1, consensus.epoch_length) {
+                    return Some(Self::Certificate1(cert1));
+                }
+                let state_cert = consensus.state_cert_of(cert1)?;
+                Some(Self::EpochRootCertificate1(cert1, state_cert))
+            },
             CertificateKind::Certificate2 => consensus
                 .cert2_in(id.view, id.epoch)
                 .filter(|cert2| cert2.data.leaf_commit == id.leaf_commit)
@@ -84,6 +100,12 @@ impl<'a, T: NodeType> Held<'a, T> {
         match self {
             Self::Certificate1(cert1) => FetchedCertificate::Certificate1(cert1.clone()),
             Self::Certificate2(cert2) => FetchedCertificate::Certificate2(cert2.clone()),
+            Self::EpochRootCertificate1(cert1, state_cert) => {
+                FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+                    cert1: cert1.clone(),
+                    state_cert: state_cert.clone(),
+                }))
+            },
         }
     }
 }
@@ -98,8 +120,10 @@ mod tests {
 
     use super::CertificateServer;
     use crate::{
-        message::certificate::{CertificateId, FetchedCertificate},
-        tests::common::utils::{ConsensusHarness, TestData, TestView},
+        cert_verifier::ValidCert,
+        consensus::ConsensusInput,
+        message::certificate::{CertificateId, EpochRootCertificate1, FetchedCertificate},
+        tests::common::utils::{ConsensusHarness, TestData, TestView, build_state_cert_for_test},
     };
 
     fn key(index: u64) -> BLSPubKey {
@@ -161,6 +185,57 @@ mod tests {
             server
                 .response(&cert2, &key(1), &harness.consensus)
                 .is_none()
+        );
+    }
+
+    /// The `Certificate1` of an epoch root is sent with its state certificate.
+    #[tokio::test]
+    async fn an_epoch_root_certificate1_is_served_with_its_state_certificate() {
+        let root = TestData::epoch_root().await;
+        let mut harness = ConsensusHarness::new(0).await;
+        harness.apply(root.cert1_input()).await;
+        let id = CertificateId::of_certificate1(&root.cert1);
+
+        assert_eq!(
+            CertificateServer::default().response(&id, &key(1), &harness.consensus),
+            Some(FetchedCertificate::EpochRootCertificate1(Box::new(
+                EpochRootCertificate1 {
+                    cert1: root.cert1,
+                    state_cert: root.state_cert.unwrap(),
+                }
+            )))
+        );
+    }
+
+    /// A node that holds the `Certificate1` of an epoch root without its state
+    /// certificate, or with one of another view, answers nothing and records
+    /// nothing, so the peer is served once the state certificate arrives.
+    #[tokio::test]
+    async fn an_epoch_root_certificate1_is_not_served_without_its_state_certificate() {
+        let root = TestData::epoch_root().await;
+        let mut harness = ConsensusHarness::new(0).await;
+        let cert1 = ValidCert::new(root.cert1.clone(), root.epoch_number);
+        harness.apply(ConsensusInput::Certificate1(cert1)).await;
+        let id = CertificateId::of_certificate1(&root.cert1);
+        let mut server = CertificateServer::default();
+
+        assert!(server.response(&id, &key(1), &harness.consensus).is_none());
+        let state_cert = root.state_cert.clone().unwrap();
+        let of_another_view = build_state_cert_for_test(
+            &root.proposal.data.block_header,
+            root.view_number + 1,
+            root.epoch_number,
+            &state_cert.next_stake_table_state,
+            state_cert.signatures.len() as u64,
+        );
+        harness.consensus.seed_state_cert(of_another_view);
+        assert!(server.response(&id, &key(1), &harness.consensus).is_none());
+        assert!(server.served.is_empty());
+
+        harness.apply(root.cert1_input()).await;
+        assert!(
+            server.response(&id, &key(1), &harness.consensus).is_some(),
+            "the refused requests did not use up the peer's answer"
         );
     }
 
