@@ -281,16 +281,29 @@ impl Drop for Ed448PrivKey {
 
 /// The canonical encodings of the points of order 1, 2 and 4: (0, 1), (0, -1), (1, 0) and
 /// (-1, 0). RFC 8032 decodes no other encoding of them.
-const SMALL_ORDER_KEYS: [[u8; Ed448PubKey::LEN]; 4] = {
+const SMALL_ORDER_KEYS: [[u8; Ed448PubKey::LEN]; 4] =
+    [IDENTITY, ORDER_TWO, ORDER_FOUR[0], ORDER_FOUR[1]];
+
+/// The identity, (0, 1): y = 1.
+const IDENTITY: [u8; Ed448PubKey::LEN] = {
     let mut identity = [0; Ed448PubKey::LEN];
     identity[0] = 1;
-    // y = p - 1, where p = 2^448 - 2^224 - 1.
+    identity
+};
+
+/// The point of order 2, (0, -1): y = p - 1, where p = 2^448 - 2^224 - 1.
+const ORDER_TWO: [u8; Ed448PubKey::LEN] = {
     let mut minus_one = [0xff; Ed448PubKey::LEN];
     minus_one[0] = 0xfe;
     minus_one[28] = 0xfe;
     minus_one[56] = 0;
-    // y = 0, and the sign bit says that x = 1 is odd.
+    minus_one
+};
+
+/// The points of order 4, (1, 0) and (-1, 0): y = 0, and the sign bit says whether x is 1,
+/// which is odd, or -1, which is even.
+const ORDER_FOUR: [[u8; Ed448PubKey::LEN]; 2] = {
     let mut x_is_one = [0; Ed448PubKey::LEN];
     x_is_one[56] = 0x80;
-    [identity, minus_one, x_is_one, [0; Ed448PubKey::LEN]]
+    [x_is_one, [0; Ed448PubKey::LEN]]
 };
