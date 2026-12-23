@@ -56,6 +56,7 @@ pub(crate) async fn run(
     let client = match Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
+        .redirect(credentials.redirect_policy())
         .build()
     {
         Ok(c) => c,

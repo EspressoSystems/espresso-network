@@ -524,16 +524,32 @@ fn bls_signature_bytes(signature: &Signature) -> Vec<u8> {
     bytes
 }
 
+/// The decoder ignores bytes after the key, so any other text for the same key is refused here. A
+/// verifier can then compare a token's key with a known one, and count by it, as text.
 fn parse_bls_key(tagged: &str) -> Result<VerKey, TokenParseError> {
-    TaggedBase64::parse(tagged)
+    let invalid = || TokenParseError::InvalidPayload("invalid BLS public key".into());
+    let key: VerKey = TaggedBase64::parse(tagged)
         .map_err(|e| TokenParseError::InvalidPayload(e.to_string()))?
         .try_into()
-        .map_err(|_| TokenParseError::InvalidPayload("invalid BLS public key".into()))
+        .map_err(|_| invalid())?;
+    if TaggedBase64::from(&key).to_string() != tagged {
+        return Err(invalid());
+    }
+    Ok(key)
 }
 
+/// The decoder ignores bytes after the signature, so they are refused here. With them, anyone
+/// could write one signed token as many texts.
 fn parse_bls_signature(bytes: &[u8]) -> Result<Signature, TokenParseError> {
-    Signature::deserialize_compressed(bytes)
-        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))
+    let mut unread = bytes;
+    let signature = Signature::deserialize_compressed(&mut unread)
+        .map_err(|e| TokenParseError::InvalidSignature(e.to_string()))?;
+    if !unread.is_empty() {
+        return Err(TokenParseError::InvalidSignature(
+            "bytes after the BLS signature".into(),
+        ));
+    }
+    Ok(signature)
 }
 
 fn parse_slh_dsa_key(tagged: &str) -> Result<SlhDsaPubKey, TokenParseError> {
@@ -658,6 +674,13 @@ mod tests {
 
     fn bls_pubkey_str(sk: &SignKey) -> String {
         TaggedBase64::from(&VerKey::from(sk)).to_string()
+    }
+
+    /// Another text for the public key of `sk`: its bytes and one more, under a valid checksum.
+    fn bls_pubkey_with_trailing_byte(sk: &SignKey) -> String {
+        let key = TaggedBase64::from(&VerKey::from(sk));
+        let padded = [key.as_ref(), &[0]].concat();
+        TaggedBase64::new(&key.tag(), &padded).unwrap().to_string()
     }
 
     /// The signature bytes of an encoded token.
@@ -830,6 +853,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_key_token_with_trailing_bytes_is_rejected() {
+        let (bls, slh_dsa) = (gen_signing_key(), gen_slh_dsa_key());
+        let sub = slh_dsa.public_key().to_string();
+
+        let payload = claims(sub.clone(), Some(bls_pubkey_str(&bls)));
+        let token = forge_both(&payload, &slh_dsa, &bls);
+        let (signing_input, _) = token.rsplit_once('.').unwrap();
+        let padded = [signature_of(&token), vec![0]].concat();
+        assert!(matches!(
+            UnauthenticatedToken::parse(&format!("{signing_input}.{}", B64.encode(padded))),
+            Err(TokenParseError::InvalidSignature(_))
+        ));
+
+        let payload = claims(sub, Some(bls_pubkey_with_trailing_byte(&bls)));
+        assert!(matches!(
+            UnauthenticatedToken::parse(&forge_both(&payload, &slh_dsa, &bls)),
+            Err(TokenParseError::InvalidPayload(_))
+        ));
+    }
+
     fn authenticate(jwt: &str) -> anyhow::Result<Token> {
         Ok(UnauthenticatedToken::parse(jwt)?.verify(60)?)
     }
@@ -957,15 +1001,42 @@ mod tests {
             Err(TokenParseError::InvalidSignature(_))
         ));
 
-        // The start of an SLH-DSA signature may decode as a curve point, which then fails to
-        // verify.
+        // Its start may decode as a curve point, and the bytes after it are refused.
         let long = forge(
             "BLS-BN254",
             TYP,
             bls_pubkey_str(&bls),
             &signature_of(&slh_dsa_token),
         );
-        authenticate(&long).unwrap_err();
+        assert!(matches!(
+            UnauthenticatedToken::parse(&long),
+            Err(TokenParseError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn bls_signature_with_trailing_bytes_is_rejected() {
+        let sk = gen_signing_key();
+        let encoded = UnauthenticatedToken::generate(&sk).unwrap().encode();
+        let (signing_input, _) = encoded.rsplit_once('.').unwrap();
+        let padded = [signature_of(&encoded), vec![0]].concat();
+
+        assert!(matches!(
+            UnauthenticatedToken::parse(&format!("{signing_input}.{}", B64.encode(padded))),
+            Err(TokenParseError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn bls_key_with_trailing_bytes_is_rejected() {
+        let sk = gen_signing_key();
+        let signature = signature_of(&UnauthenticatedToken::generate(&sk).unwrap().encode());
+        let sub = bls_pubkey_with_trailing_byte(&sk);
+
+        assert!(matches!(
+            UnauthenticatedToken::parse(&forge("BLS-BN254", TYP, sub, &signature)),
+            Err(TokenParseError::InvalidPayload(_))
+        ));
     }
 
     #[test]

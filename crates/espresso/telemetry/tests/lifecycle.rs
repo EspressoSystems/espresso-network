@@ -109,6 +109,30 @@ async fn start_mock_otlp_with_failures(port: u16, fail_n: usize) -> Captured {
     captured
 }
 
+/// Answers every request with a 307 to the same path on `target`.
+async fn start_redirect(port: u16, target: u16) -> Captured {
+    let captured = Captured::default();
+    let app = Router::new()
+        .fallback(
+            move |State(s): State<Captured>, req: axum::http::Request<axum::body::Body>| async move {
+                let (parts, _) = req.into_parts();
+                let path = parts.uri.path().to_owned();
+                let location = format!("http://127.0.0.1:{target}{path}");
+                s.requests
+                    .lock()
+                    .unwrap()
+                    .push((path, parts.headers, Vec::new()));
+                axum::response::Redirect::temporary(&location)
+            },
+        )
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    captured
+}
+
 fn make_staking_key() -> SignKey {
     BLSOverBN254CurveSignatureScheme::key_gen(&(), &mut rand::thread_rng())
         .unwrap()
@@ -353,6 +377,49 @@ async fn node_with_both_keys_keeps_its_bls_instance_id() {
                     .any(|label| label.name == "instance" && label.value == instance)
             })
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_in_the_body_does_not_follow_a_redirect() {
+    let (port, target_port) = (reserve_port(), reserve_port());
+    let redirected_to = start_mock_otlp(target_port).await;
+    let redirecting = start_redirect(port, target_port).await;
+    let endpoint: Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let registry = Arc::new(prometheus::Registry::new());
+    let (handle, _warnings) = init(
+        &telemetry_opts(1),
+        &key,
+        None,
+        None,
+        &endpoint,
+        Some(registry),
+    )
+    .expect("init succeeds");
+    let handle = handle.expect("telemetry enabled returns handle");
+
+    let subscriber = build_subscriber(std::io::sink, handle.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("redirect marker");
+    });
+    // Both signals are flushed, and their responses handled, before this returns.
+    handle.shutdown();
+
+    let paths: Vec<_> = redirecting
+        .snapshot()
+        .into_iter()
+        .map(|(p, ..)| p)
+        .collect();
+    for path in ["/v1/logs", "/api/v1/write"] {
+        assert!(paths.iter().any(|p| p == path), "no request to {path}");
+    }
+    let leaked: Vec<_> = redirected_to
+        .snapshot()
+        .into_iter()
+        .map(|(p, ..)| p)
+        .collect();
+    assert!(leaked.is_empty(), "the token was sent on to {leaked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
