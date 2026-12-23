@@ -2449,6 +2449,16 @@ mod test {
             assert_eq!(classify(unrelated_records()), SlhDsaKeyOnL1::NoRecord);
         }
 
+        /// The upgrade vote finds the node's SLH-DSA key through its BLS key, so a record that
+        /// names another BLS key is not the node's record, even when it holds the node's SLH-DSA
+        /// key.
+        #[test]
+        fn record_with_another_bls_key_holding_the_node_slh_dsa_key_is_no_record() {
+            let other = record(account(1), Some(other_bls_key(1)), Some(node_slh_dsa_key()));
+
+            assert_eq!(classify([other]), SlhDsaKeyOnL1::NoRecord);
+        }
+
         #[test]
         fn records_of_other_keys_do_not_change_the_result() {
             let cases = [
