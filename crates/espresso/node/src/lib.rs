@@ -911,7 +911,11 @@ pub(crate) async fn slh_dsa_key_check(
 fn log_slh_dsa_key_on_l1(outcome: &SlhDsaKeyOnL1) {
     match outcome {
         SlhDsaKeyOnL1::Registered { account } => {
-            tracing::info!(%account, "this node's SLH-DSA key is registered on L1")
+            tracing::info!(
+                %account,
+                "this node's SLH-DSA key is registered on L1. It counts for the upgrade vote from \
+                 the first stake table selected after its registration, two to three epochs later"
+            )
         },
         SlhDsaKeyOnL1::NoRecord => tracing::info!(
             "no validator record on L1 names this node's BLS key, and none without a BLS key \
@@ -921,8 +925,9 @@ fn log_slh_dsa_key_on_l1(outcome: &SlhDsaKeyOnL1) {
             %account,
             "The validator's record on L1 holds no SLH-DSA key. Until it does, this node cannot \
              vote for the upgrade to protocol {SLH_DSA_VERSION}, and stake tables selected at that \
-             version leave the validator out. To fix, register this node's key: `staking-cli \
-             update-slh-dsa-key --slh-dsa-private-key <this node's \
+             version leave the validator out. A key counts for the vote only two to three epochs \
+             after its registration, so register it early. To fix, register this node's key: \
+             `staking-cli update-slh-dsa-key --slh-dsa-private-key <this node's \
              ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY>`, or with `--espresso-mnemonic <mnemonic> \
              --espresso-key-index <index>` for a node that derives its keys from a mnemonic."
         ),
