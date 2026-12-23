@@ -155,7 +155,7 @@
 <a href=#155 id=155 data-nosnippet>155</a>        <span class="kw">match </span>version {
 <a href=#156 id=156 data-nosnippet>156</a>            StakeTableContractVersion::V1 =&gt; {
 <a href=#157 id=157 data-nosnippet>157</a>                <span class="kw">let </span>event = receipt
-<a href=#158 id=158 data-nosnippet>158</a>                    .decoded_log::&lt;StakeTableV3::ValidatorRegistered&gt;()
+<a href=#158 id=158 data-nosnippet>158</a>                    .decoded_log::&lt;StakeTableV4::ValidatorRegistered&gt;()
 <a href=#159 id=159 data-nosnippet>159</a>                    .unwrap();
 <a href=#160 id=160 data-nosnippet>160</a>                <span class="macro">assert_eq!</span>(event.account, validator_address);
 <a href=#161 id=161 data-nosnippet>161</a>                <span class="macro">assert_eq!</span>(event.commission, system.commission.to_evm());
@@ -164,7 +164,7 @@
 <a href=#164 id=164 data-nosnippet>164</a>            },
 <a href=#165 id=165 data-nosnippet>165</a>            StakeTableContractVersion::V2 =&gt; {
 <a href=#166 id=166 data-nosnippet>166</a>                <span class="kw">let </span>event = receipt
-<a href=#167 id=167 data-nosnippet>167</a>                    .decoded_log::&lt;StakeTableV3::ValidatorRegisteredV2&gt;()
+<a href=#167 id=167 data-nosnippet>167</a>                    .decoded_log::&lt;StakeTableV4::ValidatorRegisteredV2&gt;()
 <a href=#168 id=168 data-nosnippet>168</a>                    .unwrap();
 <a href=#169 id=169 data-nosnippet>169</a>                <span class="macro">assert_eq!</span>(event.account, validator_address);
 <a href=#170 id=170 data-nosnippet>170</a>                <span class="macro">assert_eq!</span>(event.commission, system.commission.to_evm());
@@ -175,7 +175,7 @@
 <a href=#175 id=175 data-nosnippet>175</a>            },
 <a href=#176 id=176 data-nosnippet>176</a>            StakeTableContractVersion::V3 =&gt; {
 <a href=#177 id=177 data-nosnippet>177</a>                <span class="kw">let </span>event = receipt
-<a href=#178 id=178 data-nosnippet>178</a>                    .decoded_log::&lt;StakeTableV3::ValidatorRegisteredV3&gt;()
+<a href=#178 id=178 data-nosnippet>178</a>                    .decoded_log::&lt;StakeTableV4::ValidatorRegisteredV3&gt;()
 <a href=#179 id=179 data-nosnippet>179</a>                    .unwrap();
 <a href=#180 id=180 data-nosnippet>180</a>                <span class="macro">assert_eq!</span>(event.account, validator_address);
 <a href=#181 id=181 data-nosnippet>181</a>                <span class="macro">assert_eq!</span>(event.commission, system.commission.to_evm());
@@ -229,7 +229,7 @@
 <a href=#229 id=229 data-nosnippet>229</a>        <span class="kw">match </span>version {
 <a href=#230 id=230 data-nosnippet>230</a>            StakeTableContractVersion::V1 =&gt; {
 <a href=#231 id=231 data-nosnippet>231</a>                <span class="kw">let </span>event = receipt
-<a href=#232 id=232 data-nosnippet>232</a>                    .decoded_log::&lt;StakeTableV3::ValidatorExit&gt;()
+<a href=#232 id=232 data-nosnippet>232</a>                    .decoded_log::&lt;StakeTableV4::ValidatorExit&gt;()
 <a href=#233 id=233 data-nosnippet>233</a>                    .unwrap();
 <a href=#234 id=234 data-nosnippet>234</a>                <span class="macro">assert_eq!</span>(event.validator, system.deployer_address);
 <a href=#235 id=235 data-nosnippet>235</a>            },
@@ -237,7 +237,7 @@
 <a href=#237 id=237 data-nosnippet>237</a>            | StakeTableContractVersion::V3
 <a href=#238 id=238 data-nosnippet>238</a>            | StakeTableContractVersion::V4 =&gt; {
 <a href=#239 id=239 data-nosnippet>239</a>                <span class="kw">let </span>event = receipt
-<a href=#240 id=240 data-nosnippet>240</a>                    .decoded_log::&lt;StakeTableV3::ValidatorExitV2&gt;()
+<a href=#240 id=240 data-nosnippet>240</a>                    .decoded_log::&lt;StakeTableV4::ValidatorExitV2&gt;()
 <a href=#241 id=241 data-nosnippet>241</a>                    .unwrap();
 <a href=#242 id=242 data-nosnippet>242</a>                <span class="macro">assert_eq!</span>(event.validator, system.deployer_address);
 <a href=#243 id=243 data-nosnippet>243</a>                <span class="kw">let </span>block = system
@@ -273,7 +273,7 @@
 <a href=#273 id=273 data-nosnippet>273</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#274 id=274 data-nosnippet>274</a>
 <a href=#275 id=275 data-nosnippet>275</a>        <span class="kw">let </span>event = receipt
-<a href=#276 id=276 data-nosnippet>276</a>            .decoded_log::&lt;StakeTableV3::ConsensusKeysUpdatedV2&gt;()
+<a href=#276 id=276 data-nosnippet>276</a>            .decoded_log::&lt;StakeTableV4::ConsensusKeysUpdatedV2&gt;()
 <a href=#277 id=277 data-nosnippet>277</a>            .unwrap();
 <a href=#278 id=278 data-nosnippet>278</a>        <span class="macro">assert_eq!</span>(event.account, system.deployer_address);
 <a href=#279 id=279 data-nosnippet>279</a>
@@ -356,7 +356,7 @@
 <a href=#356 id=356 data-nosnippet>356</a>        </span><span class="kw">let </span>schnorr_sig_other_key =
 <a href=#357 id=357 data-nosnippet>357</a>            StateSignatureSol::from(sign_address_schnorr(<span class="kw-2">&amp;</span>other_keys.state, validator_address));
 <a href=#358 id=358 data-nosnippet>358</a>
-<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span>stake_table = StakeTableV3::new(system.stake_table, provider);
+<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span>stake_table = StakeTableV4::new(system.stake_table, provider);
 <a href=#360 id=360 data-nosnippet>360</a>
 <a href=#361 id=361 data-nosnippet>361</a>        <span class="comment">// register a validator with the schnorr sig from another key
 <a href=#362 id=362 data-nosnippet>362</a>        </span><span class="kw">let </span>receipt = stake_table
@@ -414,7 +414,7 @@
 <a href=#414 id=414 data-nosnippet>414</a>            StateSignatureSol::from(sign_address_schnorr(<span class="kw-2">&amp;</span>other_keys.state, validator_address))
 <a href=#415 id=415 data-nosnippet>415</a>                .into();
 <a href=#416 id=416 data-nosnippet>416</a>
-<a href=#417 id=417 data-nosnippet>417</a>        <span class="kw">let </span>stake_table = StakeTableV3::new(system.stake_table, system.provider);
+<a href=#417 id=417 data-nosnippet>417</a>        <span class="kw">let </span>stake_table = StakeTableV4::new(system.stake_table, system.provider);
 <a href=#418 id=418 data-nosnippet>418</a>
 <a href=#419 id=419 data-nosnippet>419</a>        <span class="comment">// update consensus keys with the schnorr sig from another key
 <a href=#420 id=420 data-nosnippet>420</a>        </span><span class="kw">let </span>receipt = stake_table
@@ -481,7 +481,7 @@
 <a href=#481 id=481 data-nosnippet>481</a>        <span class="kw">let </span>schnorr_sig = sign_address_schnorr(<span class="kw-2">&amp;</span>new_keys.state, validator);
 <a href=#482 id=482 data-nosnippet>482</a>        <span class="kw">let </span>receipt = stake_table
 <a href=#483 id=483 data-nosnippet>483</a>            .updateConsensusKeysV4(
-<a href=#484 id=484 data-nosnippet>484</a>                EdOnBN254PointSol::from(new_keys.state.ver_key()).into(),
+<a href=#484 id=484 data-nosnippet>484</a>                EdOnBN254PointSol::from(new_keys.state.ver_key()),
 <a href=#485 id=485 data-nosnippet>485</a>                StateSignatureSol::from(schnorr_sig).into(),
 <a href=#486 id=486 data-nosnippet>486</a>                slh_dsa_vk(<span class="kw-2">&amp;</span>rotated_key),
 <a href=#487 id=487 data-nosnippet>487</a>                slh_dsa_proof(<span class="kw-2">&amp;</span>rotated_key, validator),
@@ -544,7 +544,7 @@
 <a href=#544 id=544 data-nosnippet>544</a>        <span class="kw">let </span>schnorr_sig = sign_address_schnorr(<span class="kw-2">&amp;</span>keys.state, validator);
 <a href=#545 id=545 data-nosnippet>545</a>        StakeTableV4::new(system.stake_table, provider)
 <a href=#546 id=546 data-nosnippet>546</a>            .registerValidatorV4(
-<a href=#547 id=547 data-nosnippet>547</a>                EdOnBN254PointSol::from(keys.state.ver_key()).into(),
+<a href=#547 id=547 data-nosnippet>547</a>                EdOnBN254PointSol::from(keys.state.ver_key()),
 <a href=#548 id=548 data-nosnippet>548</a>                StateSignatureSol::from(schnorr_sig).into(),
 <a href=#549 id=549 data-nosnippet>549</a>                Commission::try_from(<span class="string">"12.34"</span>)<span class="question-mark">?</span>.to_evm(),
 <a href=#550 id=550 data-nosnippet>550</a>                <span class="string">"https://example.com/metadata"</span>.to_string(),

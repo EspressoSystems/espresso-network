@@ -6671,143 +6671,141 @@
 <a href=#6671 id=6671 data-nosnippet>6671</a>    </span><span class="attr">#[test]
 <a href=#6672 id=6672 data-nosnippet>6672</a>    </span><span class="kw">fn </span>stake_table_events_carry_every_v1_field() {
 <a href=#6673 id=6673 data-nosnippet>6673</a>        <span class="kw">use </span>espresso_types::{testing::TestValidator, v0_3::StakeTableEvent};
-<a href=#6674 id=6674 data-nosnippet>6674</a>        <span class="kw">use </span>hotshot_contract_adapter::sol_types::{
-<a href=#6675 id=6675 data-nosnippet>6675</a>            StakeTableV3::{
-<a href=#6676 id=6676 data-nosnippet>6676</a>                CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
-<a href=#6677 id=6677 data-nosnippet>6677</a>            },
-<a href=#6678 id=6678 data-nosnippet>6678</a>            StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
-<a href=#6679 id=6679 data-nosnippet>6679</a>        };
-<a href=#6680 id=6680 data-nosnippet>6680</a>
-<a href=#6681 id=6681 data-nosnippet>6681</a>        <span class="kw">let </span>validator = TestValidator::random();
-<a href=#6682 id=6682 data-nosnippet>6682</a>        <span class="kw">let </span>delegator = Address::repeat_byte(<span class="number">7</span>);
-<a href=#6683 id=6683 data-nosnippet>6683</a>        <span class="comment">// The length the contract requires. Nothing here verifies it.
-<a href=#6684 id=6684 data-nosnippet>6684</a>        </span><span class="kw">let </span>slh_dsa_sig = alloy::primitives::Bytes::from(<span class="macro">vec!</span>[<span class="number">0xab</span>; <span class="number">17_088</span>]);
-<a href=#6685 id=6685 data-nosnippet>6685</a>        <span class="kw">let </span>events = [
-<a href=#6686 id=6686 data-nosnippet>6686</a>            StakeTableEvent::Register((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6687 id=6687 data-nosnippet>6687</a>            StakeTableEvent::RegisterV2((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6688 id=6688 data-nosnippet>6688</a>            StakeTableEvent::RegisterV3((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6689 id=6689 data-nosnippet>6689</a>            StakeTableEvent::Deregister((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6690 id=6690 data-nosnippet>6690</a>            StakeTableEvent::DeregisterV2(ValidatorExitV2 {
-<a href=#6691 id=6691 data-nosnippet>6691</a>                validator: validator.account,
-<a href=#6692 id=6692 data-nosnippet>6692</a>                unlocksAt: U256::from(<span class="number">1_700_000_000u64</span>),
-<a href=#6693 id=6693 data-nosnippet>6693</a>            }),
-<a href=#6694 id=6694 data-nosnippet>6694</a>            StakeTableEvent::Delegate(Delegated {
-<a href=#6695 id=6695 data-nosnippet>6695</a>                delegator,
-<a href=#6696 id=6696 data-nosnippet>6696</a>                validator: validator.account,
-<a href=#6697 id=6697 data-nosnippet>6697</a>                amount: U256::from(<span class="number">10u64</span>).pow(U256::from(<span class="number">20u64</span>)),
-<a href=#6698 id=6698 data-nosnippet>6698</a>            }),
-<a href=#6699 id=6699 data-nosnippet>6699</a>            StakeTableEvent::Undelegate(Undelegated {
-<a href=#6700 id=6700 data-nosnippet>6700</a>                delegator,
-<a href=#6701 id=6701 data-nosnippet>6701</a>                validator: validator.account,
-<a href=#6702 id=6702 data-nosnippet>6702</a>                amount: U256::from(<span class="number">12_345u64</span>),
-<a href=#6703 id=6703 data-nosnippet>6703</a>            }),
-<a href=#6704 id=6704 data-nosnippet>6704</a>            StakeTableEvent::UndelegateV2(UndelegatedV2 {
-<a href=#6705 id=6705 data-nosnippet>6705</a>                delegator,
-<a href=#6706 id=6706 data-nosnippet>6706</a>                validator: validator.account,
-<a href=#6707 id=6707 data-nosnippet>6707</a>                undelegationId: <span class="number">7</span>,
-<a href=#6708 id=6708 data-nosnippet>6708</a>                amount: U256::from(<span class="number">54_321u64</span>),
-<a href=#6709 id=6709 data-nosnippet>6709</a>                unlocksAt: U256::from(<span class="number">1_700_000_001u64</span>),
-<a href=#6710 id=6710 data-nosnippet>6710</a>            }),
-<a href=#6711 id=6711 data-nosnippet>6711</a>            StakeTableEvent::KeyUpdate((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6712 id=6712 data-nosnippet>6712</a>            StakeTableEvent::KeyUpdateV2((<span class="kw-2">&amp;</span>validator).into()),
-<a href=#6713 id=6713 data-nosnippet>6713</a>            StakeTableEvent::CommissionUpdate(CommissionUpdated {
-<a href=#6714 id=6714 data-nosnippet>6714</a>                validator: validator.account,
-<a href=#6715 id=6715 data-nosnippet>6715</a>                timestamp: U256::from(<span class="number">1_700_000_002u64</span>),
-<a href=#6716 id=6716 data-nosnippet>6716</a>                oldCommission: <span class="number">100</span>,
-<a href=#6717 id=6717 data-nosnippet>6717</a>                newCommission: <span class="number">250</span>,
-<a href=#6718 id=6718 data-nosnippet>6718</a>            }),
-<a href=#6719 id=6719 data-nosnippet>6719</a>            validator.x25519_update([<span class="number">9</span>; <span class="number">32</span>]),
-<a href=#6720 id=6720 data-nosnippet>6720</a>            validator.p2p_update(<span class="string">"10.0.0.1:9000"</span>),
-<a href=#6721 id=6721 data-nosnippet>6721</a>            StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
-<a href=#6722 id=6722 data-nosnippet>6722</a>                account: validator.account,
-<a href=#6723 id=6723 data-nosnippet>6723</a>                schnorrVK: validator.schnorr_vk.into(),
-<a href=#6724 id=6724 data-nosnippet>6724</a>                commission: <span class="number">250</span>,
-<a href=#6725 id=6725 data-nosnippet>6725</a>                schnorrSig: validator.schnorr_sig.clone(),
-<a href=#6726 id=6726 data-nosnippet>6726</a>                metadataUri: <span class="string">"https://example.com"</span>.to_string(),
-<a href=#6727 id=6727 data-nosnippet>6727</a>                x25519Key: [<span class="number">9</span>; <span class="number">32</span>].into(),
-<a href=#6728 id=6728 data-nosnippet>6728</a>                p2pAddr: <span class="string">"10.0.0.1:9000"</span>.to_string(),
-<a href=#6729 id=6729 data-nosnippet>6729</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
-<a href=#6730 id=6730 data-nosnippet>6730</a>                slhDsaSig: slh_dsa_sig.clone(),
-<a href=#6731 id=6731 data-nosnippet>6731</a>            }),
-<a href=#6732 id=6732 data-nosnippet>6732</a>            StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
-<a href=#6733 id=6733 data-nosnippet>6733</a>                validator: validator.account,
-<a href=#6734 id=6734 data-nosnippet>6734</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
-<a href=#6735 id=6735 data-nosnippet>6735</a>                slhDsaSig: slh_dsa_sig.clone(),
-<a href=#6736 id=6736 data-nosnippet>6736</a>            }),
-<a href=#6737 id=6737 data-nosnippet>6737</a>            StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
-<a href=#6738 id=6738 data-nosnippet>6738</a>                account: validator.account,
-<a href=#6739 id=6739 data-nosnippet>6739</a>                schnorrVK: validator.schnorr_vk.into(),
-<a href=#6740 id=6740 data-nosnippet>6740</a>                schnorrSig: validator.schnorr_sig.clone(),
-<a href=#6741 id=6741 data-nosnippet>6741</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
-<a href=#6742 id=6742 data-nosnippet>6742</a>                slhDsaSig: slh_dsa_sig,
-<a href=#6743 id=6743 data-nosnippet>6743</a>            }),
-<a href=#6744 id=6744 data-nosnippet>6744</a>        ];
-<a href=#6745 id=6745 data-nosnippet>6745</a>        <span class="kw">for </span>event <span class="kw">in </span><span class="kw-2">&amp;</span>events {
-<a href=#6746 id=6746 data-nosnippet>6746</a>            <span class="kw">let </span>v1 = serde_json::to_value(event).unwrap();
-<a href=#6747 id=6747 data-nosnippet>6747</a>            <span class="kw">let </span>(variant, v1) = v1.as_object().unwrap().iter().next().unwrap();
-<a href=#6748 id=6748 data-nosnippet>6748</a>            <span class="kw">let </span>v2 = serde_json::to_value(proto::StakeTableEvent::from(event)).unwrap();
-<a href=#6749 id=6749 data-nosnippet>6749</a>            <span class="kw">let </span>v2 = v2.as_object().unwrap().values().next().unwrap();
-<a href=#6750 id=6750 data-nosnippet>6750</a>            assert_same_event_value(variant, v1, v2);
-<a href=#6751 id=6751 data-nosnippet>6751</a>        }
-<a href=#6752 id=6752 data-nosnippet>6752</a>    }
-<a href=#6753 id=6753 data-nosnippet>6753</a>
-<a href=#6754 id=6754 data-nosnippet>6754</a>    <span class="doccomment">/// protoJSON omits a zero value, so a field v2 leaves out must be zero on v1.
-<a href=#6755 id=6755 data-nosnippet>6755</a>    </span><span class="kw">fn </span>assert_same_event_value(path: <span class="kw-2">&amp;</span>str, v1: <span class="kw-2">&amp;</span>serde_json::Value, v2: <span class="kw-2">&amp;</span>serde_json::Value) {
-<a href=#6756 id=6756 data-nosnippet>6756</a>        <span class="kw">use </span>serde_json::Value;
-<a href=#6757 id=6757 data-nosnippet>6757</a>
-<a href=#6758 id=6758 data-nosnippet>6758</a>        <span class="kw">let </span>normalize = |key: <span class="kw-2">&amp;</span>str| key.replace(<span class="string">'_'</span>, <span class="string">""</span>).to_lowercase();
-<a href=#6759 id=6759 data-nosnippet>6759</a>        <span class="kw">match </span>(v1, v2) {
-<a href=#6760 id=6760 data-nosnippet>6760</a>            (Value::Object(v1), Value::Object(v2)) =&gt; {
-<a href=#6761 id=6761 data-nosnippet>6761</a>                <span class="kw">let </span>v2: HashMap&lt;String, <span class="kw-2">&amp;</span>Value&gt; = v2
-<a href=#6762 id=6762 data-nosnippet>6762</a>                    .iter()
-<a href=#6763 id=6763 data-nosnippet>6763</a>                    .map(|(key, value)| (normalize(key), value))
-<a href=#6764 id=6764 data-nosnippet>6764</a>                    .collect();
-<a href=#6765 id=6765 data-nosnippet>6765</a>                <span class="macro">assert!</span>(
-<a href=#6766 id=6766 data-nosnippet>6766</a>                    v2.keys()
-<a href=#6767 id=6767 data-nosnippet>6767</a>                        .all(|key| v1.keys().any(|v1_key| normalize(v1_key) == <span class="kw-2">*</span>key)),
-<a href=#6768 id=6768 data-nosnippet>6768</a>                    <span class="string">"{path}: v2 has a field v1 does not"
-<a href=#6769 id=6769 data-nosnippet>6769</a>                </span>);
-<a href=#6770 id=6770 data-nosnippet>6770</a>                <span class="kw">for </span>(key, v1_value) <span class="kw">in </span>v1 {
-<a href=#6771 id=6771 data-nosnippet>6771</a>                    <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{path}.{key}"</span>);
-<a href=#6772 id=6772 data-nosnippet>6772</a>                    <span class="kw">match </span>v2.get(<span class="kw-2">&amp;</span>normalize(key)) {
-<a href=#6773 id=6773 data-nosnippet>6773</a>                        <span class="prelude-val">Some</span>(v2_value) =&gt; assert_same_event_value(<span class="kw-2">&amp;</span>path, v1_value, v2_value),
-<a href=#6774 id=6774 data-nosnippet>6774</a>                        <span class="prelude-val">None </span>=&gt; <span class="macro">assert!</span>(
-<a href=#6775 id=6775 data-nosnippet>6775</a>                            is_zero(v1_value),
-<a href=#6776 id=6776 data-nosnippet>6776</a>                            <span class="string">"{path}: v1 has {v1_value}, which v2 does not carry"
-<a href=#6777 id=6777 data-nosnippet>6777</a>                        </span>),
-<a href=#6778 id=6778 data-nosnippet>6778</a>                    }
-<a href=#6779 id=6779 data-nosnippet>6779</a>                }
-<a href=#6780 id=6780 data-nosnippet>6780</a>            },
-<a href=#6781 id=6781 data-nosnippet>6781</a>            (Value::Number(v1), Value::Number(v2)) =&gt; <span class="macro">assert_eq!</span>(v1, v2, <span class="string">"{path}"</span>),
-<a href=#6782 id=6782 data-nosnippet>6782</a>            (Value::Number(v1), Value::String(v2)) =&gt; <span class="macro">assert_eq!</span>(v1.to_string(), <span class="kw-2">*</span>v2, <span class="string">"{path}"</span>),
-<a href=#6783 id=6783 data-nosnippet>6783</a>            (Value::String(v1), Value::String(v2)) =&gt; {
-<a href=#6784 id=6784 data-nosnippet>6784</a>                <span class="kw">let </span>same = v1.eq_ignore_ascii_case(v2)
-<a href=#6785 id=6785 data-nosnippet>6785</a>                    || hex_quantity(v1).is_some_and(|v1| v2.parse::&lt;U256&gt;().ok() == <span class="prelude-val">Some</span>(v1))
-<a href=#6786 id=6786 data-nosnippet>6786</a>                    || hex_bytes(v1).is_some_and(|v1| {
-<a href=#6787 id=6787 data-nosnippet>6787</a>                        base64::engine::general_purpose::STANDARD.decode(v2).ok() == <span class="prelude-val">Some</span>(v1)
-<a href=#6788 id=6788 data-nosnippet>6788</a>                    });
-<a href=#6789 id=6789 data-nosnippet>6789</a>                <span class="macro">assert!</span>(same, <span class="string">"{path}: v1 {v1:?}, v2 {v2:?}"</span>);
-<a href=#6790 id=6790 data-nosnippet>6790</a>            },
-<a href=#6791 id=6791 data-nosnippet>6791</a>            <span class="kw">_ </span>=&gt; <span class="macro">panic!</span>(<span class="string">"{path}: v1 {v1}, v2 {v2}"</span>),
-<a href=#6792 id=6792 data-nosnippet>6792</a>        }
-<a href=#6793 id=6793 data-nosnippet>6793</a>    }
-<a href=#6794 id=6794 data-nosnippet>6794</a>
-<a href=#6795 id=6795 data-nosnippet>6795</a>    <span class="kw">fn </span>is_zero(value: <span class="kw-2">&amp;</span>serde_json::Value) -&gt; bool {
-<a href=#6796 id=6796 data-nosnippet>6796</a>        <span class="kw">match </span>value {
-<a href=#6797 id=6797 data-nosnippet>6797</a>            serde_json::Value::Number(number) =&gt; number.as_u64() == <span class="prelude-val">Some</span>(<span class="number">0</span>),
-<a href=#6798 id=6798 data-nosnippet>6798</a>            serde_json::Value::String(string) =&gt; {
-<a href=#6799 id=6799 data-nosnippet>6799</a>                string.is_empty() || hex_quantity(string) == <span class="prelude-val">Some</span>(U256::ZERO)
-<a href=#6800 id=6800 data-nosnippet>6800</a>            },
-<a href=#6801 id=6801 data-nosnippet>6801</a>            <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
-<a href=#6802 id=6802 data-nosnippet>6802</a>        }
-<a href=#6803 id=6803 data-nosnippet>6803</a>    }
-<a href=#6804 id=6804 data-nosnippet>6804</a>
-<a href=#6805 id=6805 data-nosnippet>6805</a>    <span class="kw">fn </span>hex_quantity(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;U256&gt; {
-<a href=#6806 id=6806 data-nosnippet>6806</a>        U256::from_str_radix(value.strip_prefix(<span class="string">"0x"</span>)<span class="question-mark">?</span>, <span class="number">16</span>).ok()
-<a href=#6807 id=6807 data-nosnippet>6807</a>    }
-<a href=#6808 id=6808 data-nosnippet>6808</a>
-<a href=#6809 id=6809 data-nosnippet>6809</a>    <span class="kw">fn </span>hex_bytes(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt; {
-<a href=#6810 id=6810 data-nosnippet>6810</a>        alloy::hex::decode(value.strip_prefix(<span class="string">"0x"</span>)<span class="question-mark">?</span>).ok()
-<a href=#6811 id=6811 data-nosnippet>6811</a>    }
-<a href=#6812 id=6812 data-nosnippet>6812</a>}
+<a href=#6674 id=6674 data-nosnippet>6674</a>        <span class="kw">use </span>hotshot_contract_adapter::sol_types::StakeTableV4::{
+<a href=#6675 id=6675 data-nosnippet>6675</a>            CommissionUpdated, ConsensusKeysUpdatedV4, Delegated, SlhDsaKeyUpdated, Undelegated,
+<a href=#6676 id=6676 data-nosnippet>6676</a>            UndelegatedV2, ValidatorExitV2, ValidatorRegisteredV4,
+<a href=#6677 id=6677 data-nosnippet>6677</a>        };
+<a href=#6678 id=6678 data-nosnippet>6678</a>
+<a href=#6679 id=6679 data-nosnippet>6679</a>        <span class="kw">let </span>validator = TestValidator::random();
+<a href=#6680 id=6680 data-nosnippet>6680</a>        <span class="kw">let </span>delegator = Address::repeat_byte(<span class="number">7</span>);
+<a href=#6681 id=6681 data-nosnippet>6681</a>        <span class="comment">// The length the contract requires. Nothing here verifies it.
+<a href=#6682 id=6682 data-nosnippet>6682</a>        </span><span class="kw">let </span>slh_dsa_sig = alloy::primitives::Bytes::from(<span class="macro">vec!</span>[<span class="number">0xab</span>; <span class="number">17_088</span>]);
+<a href=#6683 id=6683 data-nosnippet>6683</a>        <span class="kw">let </span>events = [
+<a href=#6684 id=6684 data-nosnippet>6684</a>            StakeTableEvent::Register((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6685 id=6685 data-nosnippet>6685</a>            StakeTableEvent::RegisterV2((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6686 id=6686 data-nosnippet>6686</a>            StakeTableEvent::RegisterV3((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6687 id=6687 data-nosnippet>6687</a>            StakeTableEvent::Deregister((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6688 id=6688 data-nosnippet>6688</a>            StakeTableEvent::DeregisterV2(ValidatorExitV2 {
+<a href=#6689 id=6689 data-nosnippet>6689</a>                validator: validator.account,
+<a href=#6690 id=6690 data-nosnippet>6690</a>                unlocksAt: U256::from(<span class="number">1_700_000_000u64</span>),
+<a href=#6691 id=6691 data-nosnippet>6691</a>            }),
+<a href=#6692 id=6692 data-nosnippet>6692</a>            StakeTableEvent::Delegate(Delegated {
+<a href=#6693 id=6693 data-nosnippet>6693</a>                delegator,
+<a href=#6694 id=6694 data-nosnippet>6694</a>                validator: validator.account,
+<a href=#6695 id=6695 data-nosnippet>6695</a>                amount: U256::from(<span class="number">10u64</span>).pow(U256::from(<span class="number">20u64</span>)),
+<a href=#6696 id=6696 data-nosnippet>6696</a>            }),
+<a href=#6697 id=6697 data-nosnippet>6697</a>            StakeTableEvent::Undelegate(Undelegated {
+<a href=#6698 id=6698 data-nosnippet>6698</a>                delegator,
+<a href=#6699 id=6699 data-nosnippet>6699</a>                validator: validator.account,
+<a href=#6700 id=6700 data-nosnippet>6700</a>                amount: U256::from(<span class="number">12_345u64</span>),
+<a href=#6701 id=6701 data-nosnippet>6701</a>            }),
+<a href=#6702 id=6702 data-nosnippet>6702</a>            StakeTableEvent::UndelegateV2(UndelegatedV2 {
+<a href=#6703 id=6703 data-nosnippet>6703</a>                delegator,
+<a href=#6704 id=6704 data-nosnippet>6704</a>                validator: validator.account,
+<a href=#6705 id=6705 data-nosnippet>6705</a>                undelegationId: <span class="number">7</span>,
+<a href=#6706 id=6706 data-nosnippet>6706</a>                amount: U256::from(<span class="number">54_321u64</span>),
+<a href=#6707 id=6707 data-nosnippet>6707</a>                unlocksAt: U256::from(<span class="number">1_700_000_001u64</span>),
+<a href=#6708 id=6708 data-nosnippet>6708</a>            }),
+<a href=#6709 id=6709 data-nosnippet>6709</a>            StakeTableEvent::KeyUpdate((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6710 id=6710 data-nosnippet>6710</a>            StakeTableEvent::KeyUpdateV2((<span class="kw-2">&amp;</span>validator).into()),
+<a href=#6711 id=6711 data-nosnippet>6711</a>            StakeTableEvent::CommissionUpdate(CommissionUpdated {
+<a href=#6712 id=6712 data-nosnippet>6712</a>                validator: validator.account,
+<a href=#6713 id=6713 data-nosnippet>6713</a>                timestamp: U256::from(<span class="number">1_700_000_002u64</span>),
+<a href=#6714 id=6714 data-nosnippet>6714</a>                oldCommission: <span class="number">100</span>,
+<a href=#6715 id=6715 data-nosnippet>6715</a>                newCommission: <span class="number">250</span>,
+<a href=#6716 id=6716 data-nosnippet>6716</a>            }),
+<a href=#6717 id=6717 data-nosnippet>6717</a>            validator.x25519_update([<span class="number">9</span>; <span class="number">32</span>]),
+<a href=#6718 id=6718 data-nosnippet>6718</a>            validator.p2p_update(<span class="string">"10.0.0.1:9000"</span>),
+<a href=#6719 id=6719 data-nosnippet>6719</a>            StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
+<a href=#6720 id=6720 data-nosnippet>6720</a>                account: validator.account,
+<a href=#6721 id=6721 data-nosnippet>6721</a>                schnorrVK: validator.schnorr_vk,
+<a href=#6722 id=6722 data-nosnippet>6722</a>                commission: <span class="number">250</span>,
+<a href=#6723 id=6723 data-nosnippet>6723</a>                schnorrSig: validator.schnorr_sig.clone(),
+<a href=#6724 id=6724 data-nosnippet>6724</a>                metadataUri: <span class="string">"https://example.com"</span>.to_string(),
+<a href=#6725 id=6725 data-nosnippet>6725</a>                x25519Key: [<span class="number">9</span>; <span class="number">32</span>].into(),
+<a href=#6726 id=6726 data-nosnippet>6726</a>                p2pAddr: <span class="string">"10.0.0.1:9000"</span>.to_string(),
+<a href=#6727 id=6727 data-nosnippet>6727</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
+<a href=#6728 id=6728 data-nosnippet>6728</a>                slhDsaSig: slh_dsa_sig.clone(),
+<a href=#6729 id=6729 data-nosnippet>6729</a>            }),
+<a href=#6730 id=6730 data-nosnippet>6730</a>            StakeTableEvent::SlhDsaKeyUpdate(SlhDsaKeyUpdated {
+<a href=#6731 id=6731 data-nosnippet>6731</a>                validator: validator.account,
+<a href=#6732 id=6732 data-nosnippet>6732</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
+<a href=#6733 id=6733 data-nosnippet>6733</a>                slhDsaSig: slh_dsa_sig.clone(),
+<a href=#6734 id=6734 data-nosnippet>6734</a>            }),
+<a href=#6735 id=6735 data-nosnippet>6735</a>            StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
+<a href=#6736 id=6736 data-nosnippet>6736</a>                account: validator.account,
+<a href=#6737 id=6737 data-nosnippet>6737</a>                schnorrVK: validator.schnorr_vk,
+<a href=#6738 id=6738 data-nosnippet>6738</a>                schnorrSig: validator.schnorr_sig.clone(),
+<a href=#6739 id=6739 data-nosnippet>6739</a>                slhDsaVK: [<span class="number">5</span>; <span class="number">32</span>].into(),
+<a href=#6740 id=6740 data-nosnippet>6740</a>                slhDsaSig: slh_dsa_sig,
+<a href=#6741 id=6741 data-nosnippet>6741</a>            }),
+<a href=#6742 id=6742 data-nosnippet>6742</a>        ];
+<a href=#6743 id=6743 data-nosnippet>6743</a>        <span class="kw">for </span>event <span class="kw">in </span><span class="kw-2">&amp;</span>events {
+<a href=#6744 id=6744 data-nosnippet>6744</a>            <span class="kw">let </span>v1 = serde_json::to_value(event).unwrap();
+<a href=#6745 id=6745 data-nosnippet>6745</a>            <span class="kw">let </span>(variant, v1) = v1.as_object().unwrap().iter().next().unwrap();
+<a href=#6746 id=6746 data-nosnippet>6746</a>            <span class="kw">let </span>v2 = serde_json::to_value(proto::StakeTableEvent::from(event)).unwrap();
+<a href=#6747 id=6747 data-nosnippet>6747</a>            <span class="kw">let </span>v2 = v2.as_object().unwrap().values().next().unwrap();
+<a href=#6748 id=6748 data-nosnippet>6748</a>            assert_same_event_value(variant, v1, v2);
+<a href=#6749 id=6749 data-nosnippet>6749</a>        }
+<a href=#6750 id=6750 data-nosnippet>6750</a>    }
+<a href=#6751 id=6751 data-nosnippet>6751</a>
+<a href=#6752 id=6752 data-nosnippet>6752</a>    <span class="doccomment">/// protoJSON omits a zero value, so a field v2 leaves out must be zero on v1.
+<a href=#6753 id=6753 data-nosnippet>6753</a>    </span><span class="kw">fn </span>assert_same_event_value(path: <span class="kw-2">&amp;</span>str, v1: <span class="kw-2">&amp;</span>serde_json::Value, v2: <span class="kw-2">&amp;</span>serde_json::Value) {
+<a href=#6754 id=6754 data-nosnippet>6754</a>        <span class="kw">use </span>serde_json::Value;
+<a href=#6755 id=6755 data-nosnippet>6755</a>
+<a href=#6756 id=6756 data-nosnippet>6756</a>        <span class="kw">let </span>normalize = |key: <span class="kw-2">&amp;</span>str| key.replace(<span class="string">'_'</span>, <span class="string">""</span>).to_lowercase();
+<a href=#6757 id=6757 data-nosnippet>6757</a>        <span class="kw">match </span>(v1, v2) {
+<a href=#6758 id=6758 data-nosnippet>6758</a>            (Value::Object(v1), Value::Object(v2)) =&gt; {
+<a href=#6759 id=6759 data-nosnippet>6759</a>                <span class="kw">let </span>v2: HashMap&lt;String, <span class="kw-2">&amp;</span>Value&gt; = v2
+<a href=#6760 id=6760 data-nosnippet>6760</a>                    .iter()
+<a href=#6761 id=6761 data-nosnippet>6761</a>                    .map(|(key, value)| (normalize(key), value))
+<a href=#6762 id=6762 data-nosnippet>6762</a>                    .collect();
+<a href=#6763 id=6763 data-nosnippet>6763</a>                <span class="macro">assert!</span>(
+<a href=#6764 id=6764 data-nosnippet>6764</a>                    v2.keys()
+<a href=#6765 id=6765 data-nosnippet>6765</a>                        .all(|key| v1.keys().any(|v1_key| normalize(v1_key) == <span class="kw-2">*</span>key)),
+<a href=#6766 id=6766 data-nosnippet>6766</a>                    <span class="string">"{path}: v2 has a field v1 does not"
+<a href=#6767 id=6767 data-nosnippet>6767</a>                </span>);
+<a href=#6768 id=6768 data-nosnippet>6768</a>                <span class="kw">for </span>(key, v1_value) <span class="kw">in </span>v1 {
+<a href=#6769 id=6769 data-nosnippet>6769</a>                    <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{path}.{key}"</span>);
+<a href=#6770 id=6770 data-nosnippet>6770</a>                    <span class="kw">match </span>v2.get(<span class="kw-2">&amp;</span>normalize(key)) {
+<a href=#6771 id=6771 data-nosnippet>6771</a>                        <span class="prelude-val">Some</span>(v2_value) =&gt; assert_same_event_value(<span class="kw-2">&amp;</span>path, v1_value, v2_value),
+<a href=#6772 id=6772 data-nosnippet>6772</a>                        <span class="prelude-val">None </span>=&gt; <span class="macro">assert!</span>(
+<a href=#6773 id=6773 data-nosnippet>6773</a>                            is_zero(v1_value),
+<a href=#6774 id=6774 data-nosnippet>6774</a>                            <span class="string">"{path}: v1 has {v1_value}, which v2 does not carry"
+<a href=#6775 id=6775 data-nosnippet>6775</a>                        </span>),
+<a href=#6776 id=6776 data-nosnippet>6776</a>                    }
+<a href=#6777 id=6777 data-nosnippet>6777</a>                }
+<a href=#6778 id=6778 data-nosnippet>6778</a>            },
+<a href=#6779 id=6779 data-nosnippet>6779</a>            (Value::Number(v1), Value::Number(v2)) =&gt; <span class="macro">assert_eq!</span>(v1, v2, <span class="string">"{path}"</span>),
+<a href=#6780 id=6780 data-nosnippet>6780</a>            (Value::Number(v1), Value::String(v2)) =&gt; <span class="macro">assert_eq!</span>(v1.to_string(), <span class="kw-2">*</span>v2, <span class="string">"{path}"</span>),
+<a href=#6781 id=6781 data-nosnippet>6781</a>            (Value::String(v1), Value::String(v2)) =&gt; {
+<a href=#6782 id=6782 data-nosnippet>6782</a>                <span class="kw">let </span>same = v1.eq_ignore_ascii_case(v2)
+<a href=#6783 id=6783 data-nosnippet>6783</a>                    || hex_quantity(v1).is_some_and(|v1| v2.parse::&lt;U256&gt;().ok() == <span class="prelude-val">Some</span>(v1))
+<a href=#6784 id=6784 data-nosnippet>6784</a>                    || hex_bytes(v1).is_some_and(|v1| {
+<a href=#6785 id=6785 data-nosnippet>6785</a>                        base64::engine::general_purpose::STANDARD.decode(v2).ok() == <span class="prelude-val">Some</span>(v1)
+<a href=#6786 id=6786 data-nosnippet>6786</a>                    });
+<a href=#6787 id=6787 data-nosnippet>6787</a>                <span class="macro">assert!</span>(same, <span class="string">"{path}: v1 {v1:?}, v2 {v2:?}"</span>);
+<a href=#6788 id=6788 data-nosnippet>6788</a>            },
+<a href=#6789 id=6789 data-nosnippet>6789</a>            <span class="kw">_ </span>=&gt; <span class="macro">panic!</span>(<span class="string">"{path}: v1 {v1}, v2 {v2}"</span>),
+<a href=#6790 id=6790 data-nosnippet>6790</a>        }
+<a href=#6791 id=6791 data-nosnippet>6791</a>    }
+<a href=#6792 id=6792 data-nosnippet>6792</a>
+<a href=#6793 id=6793 data-nosnippet>6793</a>    <span class="kw">fn </span>is_zero(value: <span class="kw-2">&amp;</span>serde_json::Value) -&gt; bool {
+<a href=#6794 id=6794 data-nosnippet>6794</a>        <span class="kw">match </span>value {
+<a href=#6795 id=6795 data-nosnippet>6795</a>            serde_json::Value::Number(number) =&gt; number.as_u64() == <span class="prelude-val">Some</span>(<span class="number">0</span>),
+<a href=#6796 id=6796 data-nosnippet>6796</a>            serde_json::Value::String(string) =&gt; {
+<a href=#6797 id=6797 data-nosnippet>6797</a>                string.is_empty() || hex_quantity(string) == <span class="prelude-val">Some</span>(U256::ZERO)
+<a href=#6798 id=6798 data-nosnippet>6798</a>            },
+<a href=#6799 id=6799 data-nosnippet>6799</a>            <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#6800 id=6800 data-nosnippet>6800</a>        }
+<a href=#6801 id=6801 data-nosnippet>6801</a>    }
+<a href=#6802 id=6802 data-nosnippet>6802</a>
+<a href=#6803 id=6803 data-nosnippet>6803</a>    <span class="kw">fn </span>hex_quantity(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;U256&gt; {
+<a href=#6804 id=6804 data-nosnippet>6804</a>        U256::from_str_radix(value.strip_prefix(<span class="string">"0x"</span>)<span class="question-mark">?</span>, <span class="number">16</span>).ok()
+<a href=#6805 id=6805 data-nosnippet>6805</a>    }
+<a href=#6806 id=6806 data-nosnippet>6806</a>
+<a href=#6807 id=6807 data-nosnippet>6807</a>    <span class="kw">fn </span>hex_bytes(value: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt; {
+<a href=#6808 id=6808 data-nosnippet>6808</a>        alloy::hex::decode(value.strip_prefix(<span class="string">"0x"</span>)<span class="question-mark">?</span>).ok()
+<a href=#6809 id=6809 data-nosnippet>6809</a>    }
+<a href=#6810 id=6810 data-nosnippet>6810</a>}
 </code></pre></div></section></main></body></html>
