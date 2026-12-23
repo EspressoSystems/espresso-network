@@ -522,7 +522,7 @@ pub(crate) struct Registration {
     authenticated: bool,
     pub(crate) consensus_public_key: Option<BLSPubKey>,
     state_public_key: Option<StateVerKey>,
-    slh_dsa_public_key: Option<SlhDsaPubKey>,
+    pub(crate) slh_dsa_public_key: Option<SlhDsaPubKey>,
     x25519_public_key: Option<x25519::PublicKey>,
     p2p_addr: Option<NetAddr>,
     metadata_uri: Option<String>,
