@@ -852,7 +852,8 @@ async fn check_slh_dsa_key_on_l1(
 /// What the L1 stake table records for the node's SLH-DSA key.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SlhDsaKeyOnL1 {
-    /// No validator record names the node's BLS key or its SLH-DSA key.
+    /// No validator record names the node's BLS key, and no record without a BLS key holds its
+    /// SLH-DSA key.
     NoRecord,
     /// The node's validator record holds the node's SLH-DSA key.
     Registered { account: Address },
@@ -913,8 +914,8 @@ fn log_slh_dsa_key_on_l1(outcome: &SlhDsaKeyOnL1) {
             tracing::info!(%account, "this node's SLH-DSA key is registered on L1")
         },
         SlhDsaKeyOnL1::NoRecord => tracing::info!(
-            "no validator record on L1 names this node's BLS key or SLH-DSA key; not checking its \
-             SLH-DSA key"
+            "no validator record on L1 names this node's BLS key, and none without a BLS key \
+             holds its SLH-DSA key; not checking its SLH-DSA key"
         ),
         SlhDsaKeyOnL1::Missing { account } => tracing::warn!(
             %account,
@@ -956,8 +957,10 @@ async fn finalized_registered_validators(
     Ok(validators)
 }
 
-/// Find the node's record in `validators`: the record that names its BLS key, or else the record
-/// that holds its SLH-DSA key (a validator registered on StakeTableV4 without a BLS key).
+/// Find the node's record in `validators`: the record that names its BLS key, or else a record
+/// without a BLS key that holds its SLH-DSA key (a validator registered on StakeTableV4). A record
+/// that names another BLS key is not the node's: the upgrade vote finds the node's SLH-DSA key
+/// through its BLS key.
 pub(crate) fn slh_dsa_key_on_l1(
     validators: &RegisteredValidatorMap,
     bls_key: &BLSPubKey,
@@ -981,7 +984,10 @@ pub(crate) fn slh_dsa_key_on_l1(
     }
     validators
         .values()
-        .find(|v| v.slh_dsa_key.map(SlhDsaPubKey::from).as_ref() == Some(slh_dsa_key))
+        .find(|v| {
+            v.stake_table_key.is_none()
+                && v.slh_dsa_key.map(SlhDsaPubKey::from).as_ref() == Some(slh_dsa_key)
+        })
         .map_or(SlhDsaKeyOnL1::NoRecord, |v| SlhDsaKeyOnL1::Registered {
             account: v.account,
         })
