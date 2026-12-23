@@ -18,7 +18,7 @@ use espresso_types::{
     StakeTableHash, StakeTableState, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent},
 };
-use hotshot_contract_adapter::sol_types::StakeTableV3::{
+use hotshot_contract_adapter::sol_types::StakeTableV4::{
     Delegated, P2pAddrUpdated, ValidatorRegistered, X25519KeyUpdated,
 };
 use hotshot_query_service_types::{

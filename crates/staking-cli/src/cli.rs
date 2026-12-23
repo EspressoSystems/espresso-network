@@ -18,7 +18,6 @@ use hotshot_contract_adapter::{
         EspToken::{self, EspTokenEvents},
         G2PointSol,
         RewardClaim::RewardClaimEvents,
-        StakeTableV3::StakeTableV3Events,
         StakeTableV4::StakeTableV4Events,
     },
     stake_table::SlhDsaKeyBytes,
@@ -155,15 +154,69 @@ fn display_schnorr_vk(vk: hotshot_contract_adapter::sol_types::EdOnBN254PointSol
         .unwrap_or_else(|_| "<invalid>".to_string())
 }
 
-/// The events only StakeTableV4 emits; the others decode as V3 events first. The signatures are
-/// left out: an SLH-DSA signature is 17,088 bytes.
-fn display_v4_event(event: &StakeTableV4Events) {
+/// The signatures of the V4 events are left out: an SLH-DSA signature is 17,088 bytes.
+fn display_stake_table_event(event: &StakeTableV4Events) {
     match event {
+        StakeTableV4Events::ValidatorRegistered(e) => output_success(format!(
+            "event: ValidatorRegistered {{ account: {}, blsVk: {}, schnorrVk: {}, commission: {} \
+             }}",
+            e.account,
+            display_bls_vk(e.blsVk),
+            display_schnorr_vk(e.schnorrVk),
+            e.commission
+        )),
+        StakeTableV4Events::ValidatorRegisteredV2(e) => output_success(format!(
+            "event: ValidatorRegisteredV2 {{ account: {}, blsVK: {}, schnorrVK: {}, commission: \
+             {}, metadataUri: {} }}",
+            e.account,
+            display_bls_vk(e.blsVK),
+            display_schnorr_vk(e.schnorrVK),
+            e.commission,
+            e.metadataUri
+        )),
+        StakeTableV4Events::ValidatorRegisteredV3(e) => output_success(format!(
+            "event: ValidatorRegisteredV3 {{ account: {}, commission: {}, metadataUri: {}, \
+             x25519Key: {}, p2pAddr: {} }}",
+            e.account, e.commission, e.metadataUri, e.x25519Key, e.p2pAddr
+        )),
+        StakeTableV4Events::Delegated(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::Undelegated(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::UndelegatedV2(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::ValidatorExit(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::ValidatorExitV2(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::ConsensusKeysUpdated(e) => output_success(format!(
+            "event: ConsensusKeysUpdated {{ account: {}, blsVK: {}, schnorrVK: {} }}",
+            e.account,
+            display_bls_vk(e.blsVK),
+            display_schnorr_vk(e.schnorrVK)
+        )),
+        StakeTableV4Events::ConsensusKeysUpdatedV2(e) => output_success(format!(
+            "event: ConsensusKeysUpdatedV2 {{ account: {}, blsVK: {}, schnorrVK: {} }}",
+            e.account,
+            display_bls_vk(e.blsVK),
+            display_schnorr_vk(e.schnorrVK)
+        )),
+        StakeTableV4Events::CommissionUpdated(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::MetadataUriUpdated(e) => output_success(format!(
+            "event: MetadataUriUpdated {{ validator: {}, metadataUri: {} }}",
+            e.validator, e.metadataUri
+        )),
+        StakeTableV4Events::X25519KeyUpdated(e) => output_success(format!(
+            "event: X25519KeyUpdated {{ validator: {}, x25519Key: {} }}",
+            e.validator, e.x25519Key
+        )),
+        StakeTableV4Events::P2pAddrUpdated(e) => output_success(format!(
+            "event: P2pAddrUpdated {{ validator: {}, p2pAddr: {} }}",
+            e.validator, e.p2pAddr
+        )),
+        StakeTableV4Events::Withdrawal(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::WithdrawalClaimed(e) => output_success(format!("event: {e:?}")),
+        StakeTableV4Events::ValidatorExitClaimed(e) => output_success(format!("event: {e:?}")),
         StakeTableV4Events::ValidatorRegisteredV4(e) => output_success(format!(
             "event: ValidatorRegisteredV4 {{ account: {}, schnorrVK: {}, commission: {}, \
              metadataUri: {}, x25519Key: {}, p2pAddr: {}, slhDsaVK: {} }}",
             e.account,
-            display_schnorr_vk(e.schnorrVK.clone().into()),
+            display_schnorr_vk(e.schnorrVK),
             e.commission,
             e.metadataUri,
             e.x25519Key,
@@ -173,7 +226,7 @@ fn display_v4_event(event: &StakeTableV4Events) {
         StakeTableV4Events::ConsensusKeysUpdatedV4(e) => output_success(format!(
             "event: ConsensusKeysUpdatedV4 {{ account: {}, schnorrVK: {}, slhDsaVK: {} }}",
             e.account,
-            display_schnorr_vk(e.schnorrVK.clone().into()),
+            display_schnorr_vk(e.schnorrVK),
             display_slh_dsa_vk(e.slhDsaVK)
         )),
         StakeTableV4Events::SlhDsaKeyUpdated(e) => output_success(format!(
@@ -181,7 +234,20 @@ fn display_v4_event(event: &StakeTableV4Events) {
             e.validator,
             display_slh_dsa_vk(e.slhDsaVK)
         )),
-        _ => {},
+        // Events we intentionally don't display. Kept exhaustive so that
+        // future additions to `StakeTableV4Events` flag this match at compile time.
+        StakeTableV4Events::Initialized(_)
+        | StakeTableV4Events::OwnershipTransferred(_)
+        | StakeTableV4Events::Paused(_)
+        | StakeTableV4Events::Unpaused(_)
+        | StakeTableV4Events::Upgraded(_)
+        | StakeTableV4Events::RoleAdminChanged(_)
+        | StakeTableV4Events::RoleGranted(_)
+        | StakeTableV4Events::RoleRevoked(_)
+        | StakeTableV4Events::MaxCommissionIncreaseUpdated(_)
+        | StakeTableV4Events::MinCommissionUpdateIntervalUpdated(_)
+        | StakeTableV4Events::ExitEscrowPeriodUpdated(_)
+        | StakeTableV4Events::MinDelegateAmountUpdated(_) => {},
     }
 }
 
@@ -193,82 +259,8 @@ fn display_slh_dsa_vk(vk: FixedBytes<32>) -> String {
 // foundry. We instead format those types nicely with tagged base64.
 fn decode_and_display_logs(logs: &[Log]) {
     for log in logs {
-        if let Ok(decoded) = StakeTableV3Events::decode_log(log.as_ref()) {
-            match &decoded.data {
-                StakeTableV3Events::ValidatorRegistered(e) => output_success(format!(
-                    "event: ValidatorRegistered {{ account: {}, blsVk: {}, schnorrVk: {}, \
-                     commission: {} }}",
-                    e.account,
-                    display_bls_vk(e.blsVk),
-                    display_schnorr_vk(e.schnorrVk),
-                    e.commission
-                )),
-                StakeTableV3Events::ValidatorRegisteredV2(e) => output_success(format!(
-                    "event: ValidatorRegisteredV2 {{ account: {}, blsVK: {}, schnorrVK: {}, \
-                     commission: {}, metadataUri: {} }}",
-                    e.account,
-                    display_bls_vk(e.blsVK),
-                    display_schnorr_vk(e.schnorrVK),
-                    e.commission,
-                    e.metadataUri
-                )),
-                StakeTableV3Events::ValidatorRegisteredV3(e) => output_success(format!(
-                    "event: ValidatorRegisteredV3 {{ account: {}, commission: {}, metadataUri: \
-                     {}, x25519Key: {}, p2pAddr: {} }}",
-                    e.account, e.commission, e.metadataUri, e.x25519Key, e.p2pAddr
-                )),
-                StakeTableV3Events::Delegated(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::Undelegated(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::UndelegatedV2(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::ValidatorExit(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::ValidatorExitV2(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::ConsensusKeysUpdated(e) => output_success(format!(
-                    "event: ConsensusKeysUpdated {{ account: {}, blsVK: {}, schnorrVK: {} }}",
-                    e.account,
-                    display_bls_vk(e.blsVK),
-                    display_schnorr_vk(e.schnorrVK)
-                )),
-                StakeTableV3Events::ConsensusKeysUpdatedV2(e) => output_success(format!(
-                    "event: ConsensusKeysUpdatedV2 {{ account: {}, blsVK: {}, schnorrVK: {} }}",
-                    e.account,
-                    display_bls_vk(e.blsVK),
-                    display_schnorr_vk(e.schnorrVK)
-                )),
-                StakeTableV3Events::CommissionUpdated(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::MetadataUriUpdated(e) => output_success(format!(
-                    "event: MetadataUriUpdated {{ validator: {}, metadataUri: {} }}",
-                    e.validator, e.metadataUri
-                )),
-                StakeTableV3Events::X25519KeyUpdated(e) => output_success(format!(
-                    "event: X25519KeyUpdated {{ validator: {}, x25519Key: {} }}",
-                    e.validator, e.x25519Key
-                )),
-                StakeTableV3Events::P2pAddrUpdated(e) => output_success(format!(
-                    "event: P2pAddrUpdated {{ validator: {}, p2pAddr: {} }}",
-                    e.validator, e.p2pAddr
-                )),
-                StakeTableV3Events::Withdrawal(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::WithdrawalClaimed(e) => output_success(format!("event: {e:?}")),
-                StakeTableV3Events::ValidatorExitClaimed(e) => {
-                    output_success(format!("event: {e:?}"))
-                },
-                // Events we intentionally don't display. Kept exhaustive so that
-                // future additions to `StakeTableV3Events` flag this match at compile time.
-                StakeTableV3Events::Initialized(_)
-                | StakeTableV3Events::OwnershipTransferred(_)
-                | StakeTableV3Events::Paused(_)
-                | StakeTableV3Events::Unpaused(_)
-                | StakeTableV3Events::Upgraded(_)
-                | StakeTableV3Events::RoleAdminChanged(_)
-                | StakeTableV3Events::RoleGranted(_)
-                | StakeTableV3Events::RoleRevoked(_)
-                | StakeTableV3Events::MaxCommissionIncreaseUpdated(_)
-                | StakeTableV3Events::MinCommissionUpdateIntervalUpdated(_)
-                | StakeTableV3Events::ExitEscrowPeriodUpdated(_)
-                | StakeTableV3Events::MinDelegateAmountUpdated(_) => {},
-            }
-        } else if let Ok(decoded) = StakeTableV4Events::decode_log(log.as_ref()) {
-            display_v4_event(&decoded.data);
+        if let Ok(decoded) = StakeTableV4Events::decode_log(log.as_ref()) {
+            display_stake_table_event(&decoded.data);
         } else if let Ok(decoded) = EspTokenEvents::decode_log(log.as_ref()) {
             match &decoded.data {
                 EspTokenEvents::Transfer(e) => output_success(format!("event: {e:?}")),

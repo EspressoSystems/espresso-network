@@ -870,7 +870,7 @@ async fn test_stake_table_entry_register_validator_v4_bad_slh_dsa_proof() -> Res
     let (schnorr_vk, schnorr_sig) = schnorr_proof(&system, &system.state_key_pair);
     let receipt = StakeTableV4::new(system.stake_table, &system.provider)
         .registerValidatorV4(
-            schnorr_vk.into(),
+            schnorr_vk,
             schnorr_sig,
             1234,
             METADATA_URI.to_string(),
@@ -954,7 +954,7 @@ async fn test_stake_table_entry_update_consensus_keys_v4_bad_slh_dsa_proof() -> 
     let provider = wallet_provider(&system);
     let receipt = StakeTableV4::new(system.stake_table, &provider)
         .updateConsensusKeysV4(
-            schnorr_vk.into(),
+            schnorr_vk,
             schnorr_sig,
             slh_dsa_vk_word(&other_key),
             bad_slh_dsa_sig(),
@@ -1047,7 +1047,7 @@ fn registered_event(
 ) -> StakeTableV4::ValidatorRegisteredV4 {
     StakeTableV4::ValidatorRegisteredV4 {
         account,
-        schnorrVK: call.schnorrVK.clone(),
+        schnorrVK: call.schnorrVK,
         commission: call.commission,
         schnorrSig: call.schnorrSig.clone(),
         metadataUri: call.metadataUri.clone(),
@@ -1065,7 +1065,7 @@ fn keys_updated_event(
 ) -> StakeTableV4::ConsensusKeysUpdatedV4 {
     StakeTableV4::ConsensusKeysUpdatedV4 {
         account,
-        schnorrVK: call.schnorrVK.clone(),
+        schnorrVK: call.schnorrVK,
         schnorrSig: call.schnorrSig.clone(),
         slhDsaVK: call.slhDsaVK,
         slhDsaSig: call.slhDsaSig.clone(),
