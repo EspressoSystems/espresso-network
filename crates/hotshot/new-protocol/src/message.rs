@@ -1,3 +1,4 @@
+pub mod certificate;
 pub mod fetch;
 pub mod payload;
 
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     helpers::proposal_commitment,
-    message::payload::PayloadFetchMessage,
+    message::{certificate::CertificateFetchMessage, payload::PayloadFetchMessage},
     proposal::{
         MalformedProposal, epoch_matches_height, justify_qc_matches_parent,
         state_cert_matches_parent, view_change_evidence_matches_parent,
@@ -853,6 +854,8 @@ pub enum MessageType<T: NodeType, S> {
     ProposalFetch(ProposalFetchMessage<T>),
     External(#[serde(with = "serde_bytes")] Vec<u8>),
     PayloadFetch(PayloadFetchMessage),
+    // Only append new variants: bincode tags variants by index.
+    CertificateFetch(CertificateFetchMessage<T>),
 }
 
 impl<T: NodeType, S> MessageType<T, S> {
@@ -864,6 +867,7 @@ impl<T: NodeType, S> MessageType<T, S> {
             Self::ProposalFetch(r) => MessageType::ProposalFetch(r),
             Self::External(v) => MessageType::External(v),
             Self::PayloadFetch(r) => MessageType::PayloadFetch(r),
+            Self::CertificateFetch(m) => MessageType::CertificateFetch(m),
         }
     }
 }
@@ -877,6 +881,7 @@ impl<T: NodeType, S> HasEpoch for MessageType<T, S> {
             Self::Consensus(message) => message.epoch(),
             Self::Block(BlockMessage::DedupManifest(manifest)) => Some(manifest.epoch),
             Self::ProposalFetch(ProposalFetchMessage::Response(proposal)) => proposal.data.epoch(),
+            Self::CertificateFetch(message) => message.epoch(),
             Self::Block(BlockMessage::Transactions(_))
             | Self::ProposalFetch(ProposalFetchMessage::Request(_))
             | Self::External(_)
@@ -920,6 +925,7 @@ impl<T: NodeType, S> HasViewNumber for Message<T, S> {
             MessageType::ProposalFetch(message) => message.view_number(),
             MessageType::External(_) => ViewNumber::new(1), // TODO: This can become a problem
             MessageType::PayloadFetch(message) => message.view_number(),
+            MessageType::CertificateFetch(message) => message.view_number(),
         }
     }
 }

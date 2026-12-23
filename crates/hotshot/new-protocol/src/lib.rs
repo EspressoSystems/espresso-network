@@ -1,4 +1,6 @@
 pub mod block;
+pub mod cert_fetch;
+pub mod cert_serve;
 pub mod cert_verifier;
 pub mod client;
 pub mod consensus;

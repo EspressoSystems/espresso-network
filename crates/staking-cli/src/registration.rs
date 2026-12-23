@@ -155,7 +155,7 @@ mod test {
         match version {
             StakeTableContractVersion::V1 => {
                 let event = receipt
-                    .decoded_log::<StakeTableV3::ValidatorRegistered>()
+                    .decoded_log::<StakeTableV4::ValidatorRegistered>()
                     .unwrap();
                 assert_eq!(event.account, validator_address);
                 assert_eq!(event.commission, system.commission.to_evm());
@@ -164,7 +164,7 @@ mod test {
             },
             StakeTableContractVersion::V2 => {
                 let event = receipt
-                    .decoded_log::<StakeTableV3::ValidatorRegisteredV2>()
+                    .decoded_log::<StakeTableV4::ValidatorRegisteredV2>()
                     .unwrap();
                 assert_eq!(event.account, validator_address);
                 assert_eq!(event.commission, system.commission.to_evm());
@@ -175,7 +175,7 @@ mod test {
             },
             StakeTableContractVersion::V3 => {
                 let event = receipt
-                    .decoded_log::<StakeTableV3::ValidatorRegisteredV3>()
+                    .decoded_log::<StakeTableV4::ValidatorRegisteredV3>()
                     .unwrap();
                 assert_eq!(event.account, validator_address);
                 assert_eq!(event.commission, system.commission.to_evm());
@@ -229,7 +229,7 @@ mod test {
         match version {
             StakeTableContractVersion::V1 => {
                 let event = receipt
-                    .decoded_log::<StakeTableV3::ValidatorExit>()
+                    .decoded_log::<StakeTableV4::ValidatorExit>()
                     .unwrap();
                 assert_eq!(event.validator, system.deployer_address);
             },
@@ -237,7 +237,7 @@ mod test {
             | StakeTableContractVersion::V3
             | StakeTableContractVersion::V4 => {
                 let event = receipt
-                    .decoded_log::<StakeTableV3::ValidatorExitV2>()
+                    .decoded_log::<StakeTableV4::ValidatorExitV2>()
                     .unwrap();
                 assert_eq!(event.validator, system.deployer_address);
                 let block = system
@@ -273,7 +273,7 @@ mod test {
         .await?;
 
         let event = receipt
-            .decoded_log::<StakeTableV3::ConsensusKeysUpdatedV2>()
+            .decoded_log::<StakeTableV4::ConsensusKeysUpdatedV2>()
             .unwrap();
         assert_eq!(event.account, system.deployer_address);
 
@@ -356,7 +356,7 @@ mod test {
         let schnorr_sig_other_key =
             StateSignatureSol::from(sign_address_schnorr(&other_keys.state, validator_address));
 
-        let stake_table = StakeTableV3::new(system.stake_table, provider);
+        let stake_table = StakeTableV4::new(system.stake_table, provider);
 
         // register a validator with the schnorr sig from another key
         let receipt = stake_table
@@ -414,7 +414,7 @@ mod test {
             StateSignatureSol::from(sign_address_schnorr(&other_keys.state, validator_address))
                 .into();
 
-        let stake_table = StakeTableV3::new(system.stake_table, system.provider);
+        let stake_table = StakeTableV4::new(system.stake_table, system.provider);
 
         // update consensus keys with the schnorr sig from another key
         let receipt = stake_table
@@ -481,7 +481,7 @@ mod test {
         let schnorr_sig = sign_address_schnorr(&new_keys.state, validator);
         let receipt = stake_table
             .updateConsensusKeysV4(
-                EdOnBN254PointSol::from(new_keys.state.ver_key()).into(),
+                EdOnBN254PointSol::from(new_keys.state.ver_key()),
                 StateSignatureSol::from(schnorr_sig).into(),
                 slh_dsa_vk(&rotated_key),
                 slh_dsa_proof(&rotated_key, validator),
@@ -544,7 +544,7 @@ mod test {
         let schnorr_sig = sign_address_schnorr(&keys.state, validator);
         StakeTableV4::new(system.stake_table, provider)
             .registerValidatorV4(
-                EdOnBN254PointSol::from(keys.state.ver_key()).into(),
+                EdOnBN254PointSol::from(keys.state.ver_key()),
                 StateSignatureSol::from(schnorr_sig).into(),
                 Commission::try_from("12.34")?.to_evm(),
                 "https://example.com/metadata".to_string(),

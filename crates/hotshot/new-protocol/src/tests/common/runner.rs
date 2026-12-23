@@ -18,6 +18,7 @@ use hotshot_types::{
     PeerConnectInfo,
     addr::NetAddr,
     data::{EpochNumber, ViewNumber},
+    epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     simple_certificate::TimeoutEvidence,
     simple_vote::HasEpoch,
@@ -42,7 +43,7 @@ use crate::{
     consensus::{ConsensusInput, ConsensusOutput},
     coordinator::{Coordinator, error::Severity},
     message::{ConsensusMessage, Message, MessageType, OpaqueMessage, Unchecked},
-    network::Cliquenet,
+    network::{Cliquenet, Inbound},
     tests::common::{
         coordinator_builder::{UpgradeSetup, build_test_coordinator},
         runner_types::{MembershipSetup, NodeKeys, NodeMembership, RunnerTypes},
@@ -56,9 +57,8 @@ pub type DropInbound<T = TestTypes> =
     std::sync::Arc<dyn Fn(usize, &Message<T, Unchecked>) -> bool + Send + Sync>;
 
 /// Extra setup of every node's membership, run on it once it is built.
-pub type MembershipHook<T = TestTypes> = std::sync::Arc<
-    dyn Fn(&<T as hotshot_types::traits::node_implementation::NodeType>::Membership) + Send + Sync,
->;
+pub type MembershipHook<T = TestTypes> =
+    std::sync::Arc<dyn Fn(usize, &EpochMembershipCoordinator<T>) + Send + Sync>;
 
 /// Action to apply to a node at a specific view.
 #[derive(Clone, Debug)]
@@ -151,8 +151,7 @@ pub struct NetworkRunner<T: RunnerTypes> {
     stake_table_schedule: Option<StakeTableSchedule>,
 
     /// The epoch from which a dual-key network names validators by their
-    /// SLH-DSA keys. Required for `TestTypesDualKey`; must be unset for
-    /// `TestTypes`.
+    /// SLH-DSA keys. Without an override, dual-key nodes follow decided root versions.
     key_switch_epoch: Option<u64>,
 
     /// Pairs of nodes that cannot connect to each other: both sides get an
@@ -201,6 +200,11 @@ pub struct NetworkRunner<T: RunnerTypes> {
     /// certs are not forwarded, so only the seeded nodes know them).
     #[builder(default)]
     initial_timeout_certs: BTreeMap<usize, Vec<TimeoutEvidence<T>>>,
+
+    /// Messages specific nodes receive before they start, each as from the
+    /// sender it names: what no node of the run would send.
+    #[builder(default)]
+    initial_messages: BTreeMap<usize, Vec<Message<T, Unchecked>>>,
 
     /// Unique transactions submitted while the network runs, round-robin over the live nodes.
     #[builder(default)]
@@ -457,8 +461,8 @@ impl<T: RunnerTypes> NetworkRunner<T> {
     /// Build a node's membership, honoring the stake table schedule if set.
     fn make_membership(
         &self,
+        idx: usize,
         public_key: T::SignatureKey,
-        storage: TestStorage<T>,
         connect_infos: &[PeerConnectInfo],
     ) -> NodeMembership<T> {
         let setup = MembershipSetup {
@@ -468,9 +472,9 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             connect_infos,
             key_switch_epoch: self.key_switch_epoch.map(EpochNumber::new),
         };
-        let membership = T::membership(&setup, public_key, storage);
+        let membership = T::membership(&setup, public_key, self.node_storages[idx].clone());
         if let Some(hook) = &self.membership_hook {
-            hook(membership.0.membership());
+            hook(idx, &membership.0);
         }
         membership
     }
@@ -487,17 +491,6 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             self.stake_table_schedule.is_none() || self.blocked_pairs.is_empty(),
             "stake table schedules are incompatible with blocked_pairs: scheduled connect infos \
              are applied at epoch changes and would heal the partition"
-        );
-        assert!(
-            self.key_switch_epoch.is_none() || self.blocked_pairs.is_empty(),
-            "a dual-key network is incompatible with blocked_pairs: every validator's connect \
-             info carries its real address, so the first epoch change would heal the partition"
-        );
-        assert!(
-            self.key_switch_epoch.is_none() || !self.moves_a_node(),
-            "a dual-key network is incompatible with NodeAction::RestartAt: every validator's \
-             connect info keeps its first address, so a moved node is unreachable under its \
-             SLH-DSA key"
         );
         assert!(
             self.key_switch_epoch.is_none_or(|epoch| epoch >= 3),
@@ -534,6 +527,18 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                 (keypair, keys, addr)
             })
             .collect::<Vec<_>>();
+        let dual_key = parties.iter().any(|(_, keys, _)| keys.all_keys.len() > 1);
+        assert!(
+            !dual_key || self.blocked_pairs.is_empty(),
+            "a dual-key network is incompatible with blocked_pairs: every validator's connect \
+             info carries its real address, so the first epoch change would heal the partition"
+        );
+        assert!(
+            !dual_key || !self.moves_a_node(),
+            "a dual-key network is incompatible with NodeAction::RestartAt: every validator's \
+             connect info keeps its first address, so a moved node is unreachable under its \
+             SLH-DSA key"
+        );
         let connect_infos: Vec<PeerConnectInfo> = parties
             .iter()
             .map(|(kp, _, addr)| PeerConnectInfo {
@@ -573,7 +578,7 @@ impl<T: RunnerTypes> NetworkRunner<T> {
             .await;
 
             let (membership, storage, client, external_events_tx) =
-                self.make_membership(public_key, self.node_storages[i].clone(), &connect_infos);
+                self.make_membership(i, public_key, &connect_infos);
             clients.push(client.handle().clone());
 
             let (external_tx, external_rx) = mpsc::unbounded_channel();
@@ -608,6 +613,12 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                         }
                         let _ = coord.process_consensus_output(output);
                     }
+                }
+            }
+
+            for message in self.initial_messages.get(&i).into_iter().flatten() {
+                if let Some(input) = coord.on_network_message(Inbound::named(message.clone())) {
+                    coord.apply_consensus(input);
                 }
             }
 
@@ -713,8 +724,8 @@ impl<T: RunnerTypes> NetworkRunner<T> {
                                 .await;
                                 let (membership, storage, client, external_events_tx) = self
                                     .make_membership(
+                                        change.idx,
                                         parties[change.idx].1.genesis_key.clone(),
-                                        self.node_storages[change.idx].clone(),
                                         &connect_infos,
                                     );
                                 let (external_tx, external_rx) = mpsc::unbounded_channel();
