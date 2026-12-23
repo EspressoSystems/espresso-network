@@ -8,6 +8,7 @@ use std::{
 };
 
 use alloy::primitives::U256;
+use hotshot_contract_adapter::light_client::check_light_client_state_update_certificate;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     epoch::EpochLength,
@@ -15,7 +16,7 @@ use hotshot_types::{
     message::UpgradeLock,
     simple_certificate::{
         Certificate1, Certificate2, SimpleCertificate, Threshold, TimeoutCertificate2,
-        TimeoutCertificate3, UpgradeCertificate2,
+        TimeoutCertificate3, UpgradeCertificate2, check_qc_state_cert_correspondence,
     },
     simple_vote::{
         HasEpoch, LockView, QuorumData2, TimeoutData2, TimeoutLock, Vote2Data, Voteable,
@@ -33,7 +34,9 @@ use tracing::{error, warn};
 
 use crate::{
     helpers::ViewEpoch,
-    message::{EpochChangeMessage, ReVoteMessage, Unchecked, Validated},
+    message::{
+        EpochChangeMessage, ReVoteMessage, Unchecked, Validated, certificate::EpochRootCertificate1,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -252,6 +255,41 @@ impl<T: NodeType> Verifiable<T> for EpochChangeMessage<T, Unchecked> {
         verify_signatures(&self.cert1, stake_table, threshold, upgrade_lock)?;
         verify_signatures(&self.cert2, stake_table, threshold, upgrade_lock)?;
         Ok(self.into_validated())
+    }
+}
+
+impl<T: NodeType> Verifiable<T> for EpochRootCertificate1<T> {
+    type Key = ViewEpoch;
+    type Output = Self;
+
+    fn key(&self) -> Option<ViewEpoch> {
+        Some(ViewEpoch(self.view_number(), self.epoch()?))
+    }
+
+    /// The `Certificate1` as a relayed one is checked, and the state
+    /// certificate as one a proposal carries is: it must be of the block the
+    /// `Certificate1` certifies, at its view and of its epoch, and signed by
+    /// a quorum of that epoch's state keys. The correspondence is checked
+    /// first, so no other epoch's committee is read.
+    fn check(
+        self,
+        stake_table: &[<T::SignatureKey as SignatureKey>::StakeTableEntry],
+        threshold: U256,
+        epoch_length: EpochLength,
+        upgrade_lock: &UpgradeLock<T>,
+        memberships: &EpochMembershipCoordinator<T>,
+    ) -> Result<Self> {
+        ensure! {
+            check_qc_state_cert_correspondence(&self.cert1, &self.state_cert, epoch_length),
+            "state certificate does not correspond to the certificate"
+        }
+        ensure! {
+            self.cert1.data.is_well_formed(epoch_length),
+            "certificate data is inconsistent"
+        }
+        verify_signatures(&self.cert1, stake_table, threshold, upgrade_lock)?;
+        check_light_client_state_update_certificate(&self.state_cert, memberships, upgrade_lock)?;
+        Ok(self)
     }
 }
 
@@ -511,6 +549,14 @@ impl<T: NodeType, C: Verifiable<T> + Send + 'static> CertVerifier<T, C> {
             .flatten()
             .filter_map(|(sender, cert)| self.verify(sender, cert))
             .collect()
+    }
+
+    /// Whether an item of `key` is being checked or waits to be: behind
+    /// another sender's, or for the stake table of its epoch.
+    pub fn is_pending(&self, key: C::Key) -> bool {
+        self.tasks.contains_key(&key)
+            || self.pending_task.contains_key(&key)
+            || self.pending_membership.contains_key(&key)
     }
 
     pub async fn next(&mut self) -> Option<ValidCert<C::Output>> {
@@ -846,6 +892,8 @@ where
 pub struct CertVerifiers<T: NodeType> {
     pub cert1: CertVerifier<T, Certificate1<T>>,
     pub cert2: CertVerifier<T, Certificate2<T>>,
+    /// Fetched `Certificate1`s of epoch roots, with their state certificates.
+    pub epoch_root: CertVerifier<T, EpochRootCertificate1<T>>,
     pub timeout: CertBySenderVerifier<T, TimeoutCertificate2<T>>,
     pub timeout3: CertBySenderVerifier<T, TimeoutCertificate3<T>>,
     pub advance: CertBySenderVerifier<T, Certificate1<T>>,
@@ -858,6 +906,7 @@ impl<T: NodeType> CertVerifiers<T> {
         Self {
             cert1: CertVerifier::new(membership.clone(), upgrade_lock.clone()),
             cert2: CertVerifier::new(membership.clone(), upgrade_lock.clone()),
+            epoch_root: CertVerifier::new(membership.clone(), upgrade_lock.clone()),
             timeout: CertBySenderVerifier::new(
                 membership.clone(),
                 upgrade_lock.clone(),
@@ -888,6 +937,9 @@ impl<T: NodeType> CertVerifiers<T> {
         for epoch in self.cert2.retry_pending() {
             request(epoch);
         }
+        for epoch in self.epoch_root.retry_pending() {
+            request(epoch);
+        }
         for epoch in self.timeout.retry_pending() {
             request(epoch);
         }
@@ -908,6 +960,7 @@ impl<T: NodeType> CertVerifiers<T> {
     pub fn gc(&mut self, view: ViewNumber, epoch: EpochNumber) {
         self.cert1.gc(ViewEpoch::start(view));
         self.cert2.gc(ViewEpoch::start(view));
+        self.epoch_root.gc(ViewEpoch::start(view));
         self.timeout.gc(view);
         self.timeout3.gc(view);
         self.advance.gc(view);
@@ -919,6 +972,7 @@ impl<T: NodeType> CertVerifiers<T> {
         self.cert1
             .num_invalid_certs()
             .saturating_add(self.cert2.num_invalid_certs())
+            .saturating_add(self.epoch_root.num_invalid_certs())
             .saturating_add(self.timeout.num_invalid_certs())
             .saturating_add(self.timeout3.num_invalid_certs())
             .saturating_add(self.advance.num_invalid_certs())
@@ -932,7 +986,7 @@ mod tests {
     use std::marker::PhantomData;
 
     use committable::Committable;
-    use hotshot_example_types::node_types::TestTypes;
+    use hotshot_example_types::{block_types::TestBlockHeader, node_types::TestTypes};
     use hotshot_types::{
         data::{EpochNumber, ViewNumber},
         signature_key::BLSPubKey,
@@ -942,12 +996,13 @@ mod tests {
         vote::HasViewNumber,
     };
 
-    use super::{CertBySenderVerifier, Completion, CompletionKey};
+    use super::{CertBySenderVerifier, CertVerifier, Completion, CompletionKey, ValidCert};
     use crate::{
-        helpers::{test_timeout_epoch_lock, test_upgrade_lock},
+        helpers::{ViewEpoch, test_timeout_epoch_lock, test_upgrade_lock},
+        message::certificate::EpochRootCertificate1,
         tests::common::utils::{
-            TEST_DRB_RESULT, build_cert1, build_timeout_cert, build_timeout_cert3_with_lock,
-            mock_membership,
+            TEST_DRB_RESULT, TestData, build_cert1, build_state_cert_for_test, build_timeout_cert,
+            build_timeout_cert3_with_lock, mock_membership,
         },
     };
 
@@ -1088,6 +1143,120 @@ mod tests {
             .await
             .expect("verified once the lock's committee is known");
         assert_eq!(valid.into_cert(), tc);
+    }
+
+    /// A certificate is pending while it waits for the stake table of its
+    /// epoch and while it is checked, and no longer once it is verified or
+    /// rejected.
+    #[tokio::test]
+    async fn a_certificate_is_pending_until_verified_or_rejected() {
+        let epoch = EpochNumber::new(3);
+        let known = mock_membership();
+        known.membership().register_epoch(epoch, TEST_DRB_RESULT);
+        let membership = known.membership_for_epoch(epoch).unwrap();
+        let (pk, sk) = BLSPubKey::generated_from_seed_indexed([0u8; 32], 0);
+        let cert = |block: u64| {
+            let leaf = committable::RawCommitmentBuilder::new("leaf")
+                .u64(block)
+                .finalize();
+            build_cert1(leaf, epoch, block, &membership, ViewNumber::new(block), &sk)
+        };
+        let (valid, mut invalid) = (cert(21), cert(22));
+        invalid.signatures = cert(23).signatures;
+        let key = |cert: &super::Certificate1<TestTypes>| ViewEpoch(cert.view_number(), epoch);
+
+        let coordinator = mock_membership();
+        let mut verifier = super::CertVerifier::<TestTypes, super::Certificate1<TestTypes>>::new(
+            coordinator.clone(),
+            test_upgrade_lock(),
+        );
+        assert_eq!(verifier.verify(pk, valid.clone()), Some(epoch));
+        assert_eq!(verifier.verify(pk, invalid.clone()), Some(epoch));
+        let both_pending = |verifier: &super::CertVerifier<_, _>| {
+            verifier.is_pending(key(&valid)) && verifier.is_pending(key(&invalid))
+        };
+        assert!(both_pending(&verifier), "waiting for the stake table");
+
+        coordinator
+            .membership()
+            .register_epoch(epoch, TEST_DRB_RESULT);
+        assert!(verifier.retry_pending().is_empty());
+        assert!(both_pending(&verifier), "being checked");
+
+        let verified = verifier.next().await.map(|cert| cert.into_cert());
+        assert_eq!(verified.as_ref(), Some(&valid));
+        assert!(!verifier.is_pending(key(&valid)), "verified");
+        assert!(verifier.next().await.is_none());
+        assert!(!verifier.is_pending(key(&invalid)), "rejected");
+        assert_eq!(verifier.num_invalid_certs(), 1);
+    }
+
+    // ==================== Epoch roots ====================
+
+    type EpochRoot = EpochRootCertificate1<TestTypes>;
+
+    /// The `Certificate1` of an epoch root and its state certificate, as a
+    /// peer that holds them sends them, and the header of the root block.
+    async fn epoch_root() -> (EpochRoot, TestBlockHeader) {
+        let root = TestData::epoch_root().await;
+        let pair = EpochRootCertificate1 {
+            cert1: root.cert1,
+            state_cert: root.state_cert.unwrap(),
+        };
+        (pair, root.proposal.data.block_header)
+    }
+
+    /// Verify `root` as one peer's answer, and return what the verifier
+    /// yields.
+    async fn verify_epoch_root(root: EpochRoot) -> Option<EpochRoot> {
+        let mut verifier = CertVerifier::new(mock_membership(), test_upgrade_lock());
+        assert!(verifier.verify(sender(1), root).is_none());
+        verifier.next().await.map(ValidCert::into_cert)
+    }
+
+    /// The `Certificate1` of an epoch root is verified with its state
+    /// certificate, and the two come out together.
+    #[tokio::test]
+    async fn an_epoch_root_certificate1_verifies_with_its_state_certificate() {
+        let (root, _) = epoch_root().await;
+
+        assert_eq!(verify_epoch_root(root.clone()).await, Some(root));
+    }
+
+    /// The pair is rejected if either half is not what a peer that formed
+    /// them holds: a state certificate of another view, though signed by a
+    /// quorum, one a signer short of a quorum, or one with a signature of
+    /// another key; or a `Certificate1` without signatures.
+    #[tokio::test]
+    async fn an_epoch_root_certificate1_with_a_bad_half_is_rejected() {
+        let (root, block_header) = epoch_root().await;
+        let state_cert = &root.state_cert;
+
+        let mut of_another_view = root.clone();
+        of_another_view.state_cert = build_state_cert_for_test(
+            &block_header,
+            root.cert1.view_number + 1,
+            state_cert.epoch,
+            &state_cert.next_stake_table_state,
+            state_cert.signatures.len() as u64,
+        );
+        let mut short_of_a_quorum = root.clone();
+        short_of_a_quorum.state_cert.signatures.pop();
+        let mut forged = root.clone();
+        let (_, other_v3, other_v2) = state_cert.signatures[1].clone();
+        forged.state_cert.signatures[0].1 = other_v3;
+        forged.state_cert.signatures[0].2 = other_v2;
+        let mut unsigned = root.clone();
+        unsigned.cert1.signatures = None;
+
+        for (case, bad) in [
+            ("a state certificate of another view", of_another_view),
+            ("a state certificate short of a quorum", short_of_a_quorum),
+            ("a forged state signature", forged),
+            ("an unsigned Certificate1", unsigned),
+        ] {
+            assert_eq!(verify_epoch_root(bad).await, None, "{case} is accepted");
+        }
     }
 
     // ==================== Parking ====================

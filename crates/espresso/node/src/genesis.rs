@@ -18,7 +18,7 @@ use hotshot_types::{
 use serde::{Deserialize, Serialize, Serializer};
 use url::Url;
 use vbs::version::Version;
-use versions::{DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION};
+use versions::{DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION, MAX_SUPPORTED_VERSION};
 
 /// A location from which to load the genesis file.
 ///
@@ -170,6 +170,11 @@ impl Genesis {
         );
 
         let version = max(self.base_version, self.upgrade_version);
+        ensure!(
+            version <= MAX_SUPPORTED_VERSION,
+            "genesis configures protocol {version}, but this binary supports up to \
+             {MAX_SUPPORTED_VERSION}"
+        );
 
         if version >= EPOCH_VERSION {
             self.epoch_height
@@ -1254,6 +1259,43 @@ mod test {
         };
 
         assert_eq!(*genesis_upgrade, upgrade);
+    }
+
+    #[test]
+    fn demo_signing_upgrade_preserves_chain_config() {
+        let genesis = Genesis::from_toml(include_str!(
+            "../../../../data/genesis/demo-signing-upgrade.toml"
+        ))
+        .unwrap();
+        assert_eq!(genesis.base_version, versions::version(0, 7));
+        assert_eq!(genesis.upgrade_version, versions::SLH_DSA_VERSION);
+        let upgrade = &genesis.upgrades[&genesis.upgrade_version];
+        assert_eq!(upgrade.upgrade_type, UpgradeType::SlhDsa {});
+        assert_eq!(upgrade.upgrade_type.chain_config(), None);
+        assert_eq!(
+            genesis.block_sizes(),
+            [(genesis.base_version, *genesis.chain_config.max_block_size)].into()
+        );
+        assert_eq!(genesis.max_base_fee(), genesis.chain_config.base_fee);
+        let round_trip = Genesis::from_toml(&toml::to_string(&genesis).unwrap()).unwrap();
+        assert_eq!(round_trip.upgrades, genesis.upgrades);
+    }
+
+    #[test]
+    fn signing_release_rejects_a_future_upgrade_target() {
+        let mut genesis = Genesis::from_toml(include_str!(
+            "../../../../data/genesis/demo-signing-upgrade.toml"
+        ))
+        .unwrap();
+        genesis.upgrade_version =
+            versions::version(MAX_SUPPORTED_VERSION.major, MAX_SUPPORTED_VERSION.minor + 1);
+        let error = genesis.validate().unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "this binary supports up to {MAX_SUPPORTED_VERSION}"
+            )),
+            "{error}"
+        );
     }
 
     #[test]

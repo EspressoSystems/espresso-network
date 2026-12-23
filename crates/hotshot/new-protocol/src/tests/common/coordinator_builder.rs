@@ -32,6 +32,7 @@ use super::{
 };
 use crate::{
     block::{BlockBuilder, BlockBuilderConfig},
+    cert_fetch::CertificateFetcher,
     cert_verifier::CertVerifiers,
     client::CoordinatorClient,
     consensus::Consensus,
@@ -76,8 +77,8 @@ pub async fn build_test_coordinator<T: RunnerTypes>(
     client: CoordinatorClient<T>,
     epoch_height: u64,
     view_timeout: Duration,
+    cert_fetch_grace: Duration,
     upgrade: UpgradeSetup<T>,
-    withhold_certificates_from: Option<EpochNumber>,
     external_tx: mpsc::UnboundedSender<OpaqueMessage<T::SignatureKey>>,
 ) -> Coordinator<T, TestStorage<T>> {
     let state_key_pair = StateKeyPair::generate_from_seed_indexed([0u8; 32], node_index);
@@ -119,9 +120,6 @@ pub async fn build_test_coordinator<T: RunnerTypes>(
         initial_leaf,
         epoch_length(epoch_height),
     );
-    if let Some(epoch) = withhold_certificates_from {
-        consensus.withhold_certificates_from(epoch);
-    }
 
     let vid_disperser = VidDisperser::new(
         membership.clone(),
@@ -290,6 +288,7 @@ pub async fn build_test_coordinator<T: RunnerTypes>(
             Signer::new(private_key.clone(), membership.clone()),
         ))
         .cert_verifiers(CertVerifiers::new(membership.clone(), upgrade_lock.clone()))
+        .cert_fetcher(CertificateFetcher::with_grace(cert_fetch_grace))
         .vid_disperser(vid_disperser)
         .vid_reconstructor(vid_reconstructor)
         .epoch_manager(epoch_manager)
