@@ -239,8 +239,8 @@ fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
 pub(crate) enum CertificateRelay {
     /// Broadcast it once, for the peers that missed its votes.
     Broadcast,
-    /// Do not send it: the peers assemble it from the votes they received. A
-    /// `Certificate2` is announced instead, for the peers that could not.
+    /// Do not send it: the peers assemble it from the votes they received. It
+    /// is announced instead, for the peers that could not.
     Withheld,
 }
 
@@ -742,11 +742,10 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
             },
-            // TODO: once part of the timeout has passed without a proposal,
-            // send the certificate to the leader of the view after it. Until
-            // then a leader that could not form it proposes only after its own
-            // timeout, when a peer answers its timeout vote with the certificate.
-            CertificateRelay::Withheld => {},
+            CertificateRelay::Withheld => {
+                let id = CertificateId::of_certificate1(cert1);
+                outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+            },
         }
     }
 
@@ -908,6 +907,15 @@ impl<T: NodeType> Consensus<T> {
             .map(|(_, c)| c)
     }
 
+    /// The `Certificate1` this node holds at `view` of `epoch`.
+    pub(crate) fn cert1_in(
+        &self,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Option<&Certificate1<T>> {
+        self.certs1.get(&ViewEpoch(view, epoch))
+    }
+
     /// The `Certificate2` this node holds at `view` of `epoch`.
     pub(crate) fn cert2_in(
         &self,
@@ -915,6 +923,25 @@ impl<T: NodeType> Consensus<T> {
         epoch: EpochNumber,
     ) -> Option<&Certificate2<T>> {
         self.certs2.get(&ViewEpoch(view, epoch))
+    }
+
+    /// Whether the `Certificate1` at `view` of `epoch` would still serve this
+    /// node: it does not hold it, and the view is neither decided nor past
+    /// deciding.
+    ///
+    /// At or below the decide floor a `Certificate1` is dropped unread. One
+    /// the node holds it has acted on, and acts on again when the proposal or
+    /// the block it waits for arrives. One it lacks lets it vote2 and lock at
+    /// the view, propose on the block and decide it, until the view is
+    /// decided: from then on the vote2 is refused, and all that is left of the
+    /// above is to lock on a block that is final already.
+    ///
+    /// An epoch's last block is the one decided block whose own certificate
+    /// is still needed, by the first block of the next epoch, when the node
+    /// decided it with a re-vote's certificates instead. It is not fetched
+    /// either: the epoch change and that first block both carry it.
+    pub(crate) fn wants_cert1(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
+        !self.decided_or_past(view) && !self.certs1.contains_key(&ViewEpoch(view, epoch))
     }
 
     /// Whether the `Certificate2` at `view` of `epoch` would still serve this

@@ -506,6 +506,8 @@ async fn reference_new_protocol_messages(
         CertificateFetchMessage::Hint(CertificateId::of_certificate2(&cert2)),
         CertificateFetchMessage::Request(CertificateId::of_certificate2(&cert2)),
         CertificateFetchMessage::Response(FetchedCertificate::Certificate2(cert2.clone())),
+        CertificateFetchMessage::Hint(CertificateId::of_certificate1(&cert1)),
+        CertificateFetchMessage::Response(FetchedCertificate::Certificate1(cert1.clone())),
     ];
     let timeout_data = TimeoutData2 {
         view,
