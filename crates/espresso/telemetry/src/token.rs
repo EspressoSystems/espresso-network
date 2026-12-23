@@ -815,6 +815,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_key_token_with_trailing_bytes_is_rejected() {
+        let (bls, slh_dsa) = (gen_signing_key(), gen_slh_dsa_key());
+        let sub = slh_dsa.public_key().to_string();
+
+        let payload = claims(sub.clone(), Some(bls_pubkey_str(&bls)));
+        let token = forge_both(&payload, &slh_dsa, &bls);
+        let (signing_input, _) = token.rsplit_once('.').unwrap();
+        let padded = [signature_of(&token), vec![0]].concat();
+        assert!(matches!(
+            UnauthenticatedToken::parse(&format!("{signing_input}.{}", B64.encode(padded))),
+            Err(TokenParseError::InvalidSignature(_))
+        ));
+
+        let payload = claims(sub, Some(bls_pubkey_with_trailing_byte(&bls)));
+        assert!(matches!(
+            UnauthenticatedToken::parse(&forge_both(&payload, &slh_dsa, &bls)),
+            Err(TokenParseError::InvalidPayload(_))
+        ));
+    }
+
     fn authenticate(jwt: &str) -> anyhow::Result<Token> {
         Ok(UnauthenticatedToken::parse(jwt)?.verify(60)?)
     }
