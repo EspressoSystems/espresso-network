@@ -783,172 +783,173 @@
 <a href=#783 id=783 data-nosnippet>783</a>
 <a href=#784 id=784 data-nosnippet>784</a>    <span class="doccomment">/// Holds the stake tables that following from `height` needs, waiting until `deadline`. Far
 <a href=#785 id=785 data-nosnippet>785</a>    /// behind, the coordinator seeds. A failure or timeout is not an error while the table is
-<a href=#786 id=786 data-nosnippet>786</a>    /// held: the DRB step after the install can fail or run long, and a follower supplies DRB
-<a href=#787 id=787 data-nosnippet>787</a>    /// results itself from the next transition block on.
-<a href=#788 id=788 data-nosnippet>788</a>    </span><span class="kw">async fn </span>require_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, height: u64, deadline: Instant) -&gt; anyhow::Result&lt;()&gt; {
-<a href=#789 id=789 data-nosnippet>789</a>        <span class="kw">let </span>needed = needed_stake_table_epoch(height, <span class="self">self</span>.epoch_height);
-<a href=#790 id=790 data-nosnippet>790</a>        <span class="kw">if </span>needed &lt;= <span class="self">self</span>.coordinator.membership().first_epoch() + <span class="number">1 </span>{
-<a href=#791 id=791 data-nosnippet>791</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(());
-<a href=#792 id=792 data-nosnippet>792</a>        }
-<a href=#793 id=793 data-nosnippet>793</a>        <span class="kw">let </span>outcome =
-<a href=#794 id=794 data-nosnippet>794</a>            <span class="kw">match </span>timeout_at(deadline, <span class="self">self</span>.coordinator.wait_for_stake_table(needed)).<span class="kw">await </span>{
-<a href=#795 id=795 data-nosnippet>795</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(<span class="kw">_</span>)) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(()),
-<a href=#796 id=796 data-nosnippet>796</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(err)) =&gt; <span class="macro">format!</span>(<span class="string">"failed: {err}"</span>),
-<a href=#797 id=797 data-nosnippet>797</a>                <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="string">"timed out"</span>.to_string(),
-<a href=#798 id=798 data-nosnippet>798</a>            };
-<a href=#799 id=799 data-nosnippet>799</a>        <span class="macro">ensure!</span>(
-<a href=#800 id=800 data-nosnippet>800</a>            <span class="self">self</span>.has_stake_table(needed),
-<a href=#801 id=801 data-nosnippet>801</a>            <span class="string">"the catchup to the stake table of epoch {needed} {outcome}"
-<a href=#802 id=802 data-nosnippet>802</a>        </span>);
-<a href=#803 id=803 data-nosnippet>803</a>        <span class="prelude-val">Ok</span>(())
-<a href=#804 id=804 data-nosnippet>804</a>    }
-<a href=#805 id=805 data-nosnippet>805</a>
-<a href=#806 id=806 data-nosnippet>806</a>    <span class="kw">fn </span>has_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
-<a href=#807 id=807 data-nosnippet>807</a>        <span class="self">self</span>.coordinator.membership().snapshot(epoch).is_some()
-<a href=#808 id=808 data-nosnippet>808</a>    }
-<a href=#809 id=809 data-nosnippet>809</a>
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="kw">fn </span>has_drb(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
-<a href=#811 id=811 data-nosnippet>811</a>        <span class="self">self</span>.coordinator
-<a href=#812 id=812 data-nosnippet>812</a>            .membership()
-<a href=#813 id=813 data-nosnippet>813</a>            .snapshot(epoch)
-<a href=#814 id=814 data-nosnippet>814</a>            .is_some_and(|snapshot| snapshot.has_drb())
-<a href=#815 id=815 data-nosnippet>815</a>    }
-<a href=#816 id=816 data-nosnippet>816</a>
-<a href=#817 id=817 data-nosnippet>817</a>    <span class="doccomment">/// Keep the resolved chain config current, so `submit` enforces the right block size.
-<a href=#818 id=818 data-nosnippet>818</a>    </span><span class="kw">async fn </span>track_chain_config(<span class="kw-2">&amp;</span><span class="self">self</span>, header: <span class="kw-2">&amp;</span>Header) {
-<a href=#819 id=819 data-nosnippet>819</a>        <span class="kw">let </span>resolvable = header.chain_config();
-<a href=#820 id=820 data-nosnippet>820</a>        <span class="kw">if </span>resolvable.commit() == <span class="self">self</span>.chain_config.read().<span class="kw">await</span>.commit() {
-<a href=#821 id=821 data-nosnippet>821</a>            <span class="kw">return</span>;
-<a href=#822 id=822 data-nosnippet>822</a>        }
-<a href=#823 id=823 data-nosnippet>823</a>        <span class="kw">let </span>resolved = <span class="kw">match </span>resolvable.resolve() {
-<a href=#824 id=824 data-nosnippet>824</a>            <span class="prelude-val">Some</span>(chain_config) =&gt; <span class="prelude-val">Ok</span>(chain_config),
-<a href=#825 id=825 data-nosnippet>825</a>            <span class="prelude-val">None </span>=&gt; {
-<a href=#826 id=826 data-nosnippet>826</a>                <span class="self">self</span>.state_catchup
-<a href=#827 id=827 data-nosnippet>827</a>                    .fetch_chain_config(resolvable.commit())
-<a href=#828 id=828 data-nosnippet>828</a>                    .<span class="kw">await
-<a href=#829 id=829 data-nosnippet>829</a>            </span>},
-<a href=#830 id=830 data-nosnippet>830</a>        };
-<a href=#831 id=831 data-nosnippet>831</a>        <span class="kw">match </span>resolved {
-<a href=#832 id=832 data-nosnippet>832</a>            <span class="prelude-val">Ok</span>(chain_config) =&gt; <span class="kw-2">*</span><span class="self">self</span>.chain_config.write().<span class="kw">await </span>= chain_config,
-<a href=#833 id=833 data-nosnippet>833</a>            <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">tracing::warn!</span>(
-<a href=#834 id=834 data-nosnippet>834</a>                height = header.height(),
-<a href=#835 id=835 data-nosnippet>835</a>                <span class="string">"cannot resolve the chain config: {err:#}"
-<a href=#836 id=836 data-nosnippet>836</a>            </span>),
-<a href=#837 id=837 data-nosnippet>837</a>        }
-<a href=#838 id=838 data-nosnippet>838</a>    }
-<a href=#839 id=839 data-nosnippet>839</a>}
-<a href=#840 id=840 data-nosnippet>840</a>
-<a href=#841 id=841 data-nosnippet>841</a><span class="doccomment">/// The newest stake table following from `height` needs: the next epoch's and, once the epoch's
-<a href=#842 id=842 data-nosnippet>842</a>/// root block lies below `height`, the one after.
-<a href=#843 id=843 data-nosnippet>843</a></span><span class="kw">fn </span>needed_stake_table_epoch(height: u64, epoch_height: u64) -&gt; EpochNumber {
-<a href=#844 id=844 data-nosnippet>844</a>    <span class="kw">let </span>epoch = epoch_from_block_number(height, epoch_height);
-<a href=#845 id=845 data-nosnippet>845</a>    <span class="kw">let </span>root_skipped = root_block_in_epoch(epoch, epoch_height) &lt; height;
-<a href=#846 id=846 data-nosnippet>846</a>    EpochNumber::new(epoch + <span class="number">1 </span>+ u64::from(root_skipped))
-<a href=#847 id=847 data-nosnippet>847</a>}
-<a href=#848 id=848 data-nosnippet>848</a>
-<a href=#849 id=849 data-nosnippet>849</a><span class="attr">#[async_trait]
-<a href=#850 id=850 data-nosnippet>850</a></span><span class="kw">impl </span>ChainSource <span class="kw">for </span>NodeLightClient {
-<a href=#851 id=851 data-nosnippet>851</a>    <span class="kw">async fn </span>block_height(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; anyhow::Result&lt;u64&gt; {
-<a href=#852 id=852 data-nosnippet>852</a>        <span class="prelude-val">Ok</span>(NodeLightClient::block_height(<span class="self">self</span>).<span class="kw">await</span><span class="question-mark">?</span>)
-<a href=#853 id=853 data-nosnippet>853</a>    }
-<a href=#854 id=854 data-nosnippet>854</a>
-<a href=#855 id=855 data-nosnippet>855</a>    <span class="doccomment">/// One finality proof and one payload proof request cover the whole range.
-<a href=#856 id=856 data-nosnippet>856</a>    </span><span class="kw">async fn </span>fetch_range(<span class="kw-2">&amp;</span><span class="self">self</span>, from: u64, to: u64) -&gt; anyhow::Result&lt;Vec&lt;VerifiedBlock&gt;&gt; {
-<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">let </span>(from, to) = (from <span class="kw">as </span>usize, to <span class="kw">as </span>usize);
-<a href=#858 id=858 data-nosnippet>858</a>        <span class="kw">let </span>leaves = <span class="self">self
-<a href=#859 id=859 data-nosnippet>859</a>            </span>.fetch_leaves_in_range(from, to)
-<a href=#860 id=860 data-nosnippet>860</a>            .<span class="kw">await
-<a href=#861 id=861 data-nosnippet>861</a>            </span>.context(<span class="string">"fetching leaves"</span>)<span class="question-mark">?</span>;
-<a href=#862 id=862 data-nosnippet>862</a>        <span class="kw">let </span>blocks = <span class="self">self
-<a href=#863 id=863 data-nosnippet>863</a>            </span>.fetch_blocks_and_vid_common_in_range(from, to)
-<a href=#864 id=864 data-nosnippet>864</a>            .<span class="kw">await
-<a href=#865 id=865 data-nosnippet>865</a>            </span>.context(<span class="string">"fetching payloads"</span>)<span class="question-mark">?</span>;
-<a href=#866 id=866 data-nosnippet>866</a>        <span class="macro">ensure!</span>(
-<a href=#867 id=867 data-nosnippet>867</a>            leaves.len() == to - from &amp;&amp; blocks.len() == to - from,
-<a href=#868 id=868 data-nosnippet>868</a>            <span class="string">"the light client returned {} leaves and {} payloads for {} blocks"</span>,
-<a href=#869 id=869 data-nosnippet>869</a>            leaves.len(),
-<a href=#870 id=870 data-nosnippet>870</a>            blocks.len(),
-<a href=#871 id=871 data-nosnippet>871</a>            to - from
-<a href=#872 id=872 data-nosnippet>872</a>        );
-<a href=#873 id=873 data-nosnippet>873</a>        <span class="prelude-val">Ok</span>(leaves
-<a href=#874 id=874 data-nosnippet>874</a>            .into_iter()
-<a href=#875 id=875 data-nosnippet>875</a>            .zip(blocks)
-<a href=#876 id=876 data-nosnippet>876</a>            .map(|(leaf, (block, vid_common))| VerifiedBlock {
-<a href=#877 id=877 data-nosnippet>877</a>                leaf,
-<a href=#878 id=878 data-nosnippet>878</a>                block,
-<a href=#879 id=879 data-nosnippet>879</a>                vid_common,
-<a href=#880 id=880 data-nosnippet>880</a>            })
-<a href=#881 id=881 data-nosnippet>881</a>            .collect())
-<a href=#882 id=882 data-nosnippet>882</a>    }
-<a href=#883 id=883 data-nosnippet>883</a>
-<a href=#884 id=884 data-nosnippet>884</a>    <span class="kw">async fn </span>fetch_cert2(<span class="kw-2">&amp;</span><span class="self">self</span>, header: <span class="kw-2">&amp;</span>Header) -&gt; anyhow::Result&lt;<span class="prelude-ty">Option</span>&lt;Certificate2&lt;SeqTypes&gt;&gt;&gt; {
-<a href=#885 id=885 data-nosnippet>885</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.fetch_certificate2_for_header(header).<span class="kw">await</span><span class="question-mark">?</span>)
-<a href=#886 id=886 data-nosnippet>886</a>    }
-<a href=#887 id=887 data-nosnippet>887</a>}
-<a href=#888 id=888 data-nosnippet>888</a>
-<a href=#889 id=889 data-nosnippet>889</a><span class="kw">async fn </span>connect_light_client(
-<a href=#890 id=890 data-nosnippet>890</a>    options: <span class="kw-2">&amp;</span>FollowerOptions,
-<a href=#891 id=891 data-nosnippet>891</a>    upstreams: <span class="kw-2">&amp;</span>[Url],
-<a href=#892 id=892 data-nosnippet>892</a>    network_config: <span class="kw-2">&amp;</span>NetworkConfig&lt;SeqTypes&gt;,
-<a href=#893 id=893 data-nosnippet>893</a>    chain_id: ChainId,
-<a href=#894 id=894 data-nosnippet>894</a>    config_fetched: bool,
-<a href=#895 id=895 data-nosnippet>895</a>    metrics: LightClientMetrics,
-<a href=#896 id=896 data-nosnippet>896</a>) -&gt; anyhow::Result&lt;NodeLightClient&gt; {
-<a href=#897 id=897 data-nosnippet>897</a>    <span class="kw">let </span>db = options
-<a href=#898 id=898 data-nosnippet>898</a>        .light_client_db
-<a href=#899 id=899 data-nosnippet>899</a>        .clone()
-<a href=#900 id=900 data-nosnippet>900</a>        .connect()
-<a href=#901 id=901 data-nosnippet>901</a>        .<span class="kw">await
-<a href=#902 id=902 data-nosnippet>902</a>        </span>.context(<span class="string">"opening the light client database"</span>)<span class="question-mark">?</span>;
-<a href=#903 id=903 data-nosnippet>903</a>    <span class="kw">let </span>client = FallbackClient::new(
-<a href=#904 id=904 data-nosnippet>904</a>        upstreams
-<a href=#905 id=905 data-nosnippet>905</a>            .iter()
-<a href=#906 id=906 data-nosnippet>906</a>            .cloned()
-<a href=#907 id=907 data-nosnippet>907</a>            .map(QueryServiceClient::new)
-<a href=#908 id=908 data-nosnippet>908</a>            .collect(),
-<a href=#909 id=909 data-nosnippet>909</a>    )<span class="question-mark">?</span>;
-<a href=#910 id=910 data-nosnippet>910</a>    <span class="kw">let </span>genesis = <span class="kw">match </span>options.light_client_genesis.clone() {
-<a href=#911 id=911 data-nosnippet>911</a>        <span class="prelude-val">Some</span>(genesis) =&gt; genesis,
-<a href=#912 id=912 data-nosnippet>912</a>        <span class="prelude-val">None </span>=&gt; {
-<a href=#913 id=913 data-nosnippet>913</a>            <span class="kw">if </span>config_fetched {
-<a href=#914 id=914 data-nosnippet>914</a>                <span class="macro">tracing::warn!</span>(
-<a href=#915 id=915 data-nosnippet>915</a>                    <span class="string">"deriving the light client's root of trust from a network config fetched from \
-<a href=#916 id=916 data-nosnippet>916</a>                     peers; pin a light client genesis unless those peers are trusted"
-<a href=#917 id=917 data-nosnippet>917</a>                </span>);
-<a href=#918 id=918 data-nosnippet>918</a>            }
-<a href=#919 id=919 data-nosnippet>919</a>            light_client_genesis(network_config, chain_id)
-<a href=#920 id=920 data-nosnippet>920</a>        },
-<a href=#921 id=921 data-nosnippet>921</a>    };
-<a href=#922 id=922 data-nosnippet>922</a>    <span class="prelude-val">Ok</span>(
-<a href=#923 id=923 data-nosnippet>923</a>        LightClient::from_genesis_with_options(db, client, genesis, options.light_client.clone())
-<a href=#924 id=924 data-nosnippet>924</a>            .with_metrics(metrics),
-<a href=#925 id=925 data-nosnippet>925</a>    )
-<a href=#926 id=926 data-nosnippet>926</a>}
-<a href=#927 id=927 data-nosnippet>927</a>
-<a href=#928 id=928 data-nosnippet>928</a><span class="attr">#[cfg(test)]
-<a href=#929 id=929 data-nosnippet>929</a></span><span class="kw">mod </span>tests {
-<a href=#930 id=930 data-nosnippet>930</a>    <span class="kw">use </span>rstest::rstest;
-<a href=#931 id=931 data-nosnippet>931</a>
-<a href=#932 id=932 data-nosnippet>932</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#933 id=933 data-nosnippet>933</a>
-<a href=#934 id=934 data-nosnippet>934</a>    <span class="kw">const </span>EPOCH_HEIGHT: u64 = <span class="number">100</span>;
-<a href=#935 id=935 data-nosnippet>935</a>
-<a href=#936 id=936 data-nosnippet>936</a>    <span class="attr">#[rstest]
-<a href=#937 id=937 data-nosnippet>937</a>    </span><span class="comment">// Epoch 1 spans blocks 1..=100 and its root block is 95.
-<a href=#938 id=938 data-nosnippet>938</a>    </span><span class="attr">#[case::genesis(<span class="number">0</span>, <span class="number">2</span>)]
-<a href=#939 id=939 data-nosnippet>939</a>    #[case::first_epoch_root(<span class="number">95</span>, <span class="number">2</span>)]
-<a href=#940 id=940 data-nosnippet>940</a>    #[case::first_epoch_after_root(<span class="number">96</span>, <span class="number">3</span>)]
-<a href=#941 id=941 data-nosnippet>941</a>    </span><span class="comment">// Epoch 2 spans blocks 101..=200 and its root block is 195.
-<a href=#942 id=942 data-nosnippet>942</a>    </span><span class="attr">#[case::before_root(<span class="number">194</span>, <span class="number">3</span>)]
-<a href=#943 id=943 data-nosnippet>943</a>    #[case::root(<span class="number">195</span>, <span class="number">3</span>)]
-<a href=#944 id=944 data-nosnippet>944</a>    #[case::after_root(<span class="number">196</span>, <span class="number">4</span>)]
-<a href=#945 id=945 data-nosnippet>945</a>    #[case::last_block_of_epoch(<span class="number">200</span>, <span class="number">4</span>)]
-<a href=#946 id=946 data-nosnippet>946</a>    #[case::first_block_of_next_epoch(<span class="number">201</span>, <span class="number">4</span>)]
-<a href=#947 id=947 data-nosnippet>947</a>    </span><span class="kw">fn </span>needed_epoch_at_height(<span class="attr">#[case] </span>height: u64, <span class="attr">#[case] </span>expected: u64) {
-<a href=#948 id=948 data-nosnippet>948</a>        <span class="macro">assert_eq!</span>(
-<a href=#949 id=949 data-nosnippet>949</a>            needed_stake_table_epoch(height, EPOCH_HEIGHT),
-<a href=#950 id=950 data-nosnippet>950</a>            EpochNumber::new(expected)
-<a href=#951 id=951 data-nosnippet>951</a>        );
-<a href=#952 id=952 data-nosnippet>952</a>    }
-<a href=#953 id=953 data-nosnippet>953</a>}
+<a href=#786 id=786 data-nosnippet>786</a>    /// held: the walk runs on in its own task and can install the table as the wait ends. The
+<a href=#787 id=787 data-nosnippet>787</a>    /// wait is for the table alone; a follower supplies DRB results itself from the next
+<a href=#788 id=788 data-nosnippet>788</a>    /// transition block on.
+<a href=#789 id=789 data-nosnippet>789</a>    </span><span class="kw">async fn </span>require_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, height: u64, deadline: Instant) -&gt; anyhow::Result&lt;()&gt; {
+<a href=#790 id=790 data-nosnippet>790</a>        <span class="kw">let </span>needed = needed_stake_table_epoch(height, <span class="self">self</span>.epoch_height);
+<a href=#791 id=791 data-nosnippet>791</a>        <span class="kw">if </span>needed &lt;= <span class="self">self</span>.coordinator.membership().first_epoch() + <span class="number">1 </span>{
+<a href=#792 id=792 data-nosnippet>792</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(());
+<a href=#793 id=793 data-nosnippet>793</a>        }
+<a href=#794 id=794 data-nosnippet>794</a>        <span class="kw">let </span>outcome =
+<a href=#795 id=795 data-nosnippet>795</a>            <span class="kw">match </span>timeout_at(deadline, <span class="self">self</span>.coordinator.wait_for_stake_table(needed)).<span class="kw">await </span>{
+<a href=#796 id=796 data-nosnippet>796</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Ok</span>(<span class="kw">_</span>)) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(()),
+<a href=#797 id=797 data-nosnippet>797</a>                <span class="prelude-val">Ok</span>(<span class="prelude-val">Err</span>(err)) =&gt; <span class="macro">format!</span>(<span class="string">"failed: {err}"</span>),
+<a href=#798 id=798 data-nosnippet>798</a>                <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="string">"timed out"</span>.to_string(),
+<a href=#799 id=799 data-nosnippet>799</a>            };
+<a href=#800 id=800 data-nosnippet>800</a>        <span class="macro">ensure!</span>(
+<a href=#801 id=801 data-nosnippet>801</a>            <span class="self">self</span>.has_stake_table(needed),
+<a href=#802 id=802 data-nosnippet>802</a>            <span class="string">"the catchup to the stake table of epoch {needed} {outcome}"
+<a href=#803 id=803 data-nosnippet>803</a>        </span>);
+<a href=#804 id=804 data-nosnippet>804</a>        <span class="prelude-val">Ok</span>(())
+<a href=#805 id=805 data-nosnippet>805</a>    }
+<a href=#806 id=806 data-nosnippet>806</a>
+<a href=#807 id=807 data-nosnippet>807</a>    <span class="kw">fn </span>has_stake_table(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
+<a href=#808 id=808 data-nosnippet>808</a>        <span class="self">self</span>.coordinator.membership().snapshot(epoch).is_some()
+<a href=#809 id=809 data-nosnippet>809</a>    }
+<a href=#810 id=810 data-nosnippet>810</a>
+<a href=#811 id=811 data-nosnippet>811</a>    <span class="kw">fn </span>has_drb(<span class="kw-2">&amp;</span><span class="self">self</span>, epoch: EpochNumber) -&gt; bool {
+<a href=#812 id=812 data-nosnippet>812</a>        <span class="self">self</span>.coordinator
+<a href=#813 id=813 data-nosnippet>813</a>            .membership()
+<a href=#814 id=814 data-nosnippet>814</a>            .snapshot(epoch)
+<a href=#815 id=815 data-nosnippet>815</a>            .is_some_and(|snapshot| snapshot.has_drb())
+<a href=#816 id=816 data-nosnippet>816</a>    }
+<a href=#817 id=817 data-nosnippet>817</a>
+<a href=#818 id=818 data-nosnippet>818</a>    <span class="doccomment">/// Keep the resolved chain config current, so `submit` enforces the right block size.
+<a href=#819 id=819 data-nosnippet>819</a>    </span><span class="kw">async fn </span>track_chain_config(<span class="kw-2">&amp;</span><span class="self">self</span>, header: <span class="kw-2">&amp;</span>Header) {
+<a href=#820 id=820 data-nosnippet>820</a>        <span class="kw">let </span>resolvable = header.chain_config();
+<a href=#821 id=821 data-nosnippet>821</a>        <span class="kw">if </span>resolvable.commit() == <span class="self">self</span>.chain_config.read().<span class="kw">await</span>.commit() {
+<a href=#822 id=822 data-nosnippet>822</a>            <span class="kw">return</span>;
+<a href=#823 id=823 data-nosnippet>823</a>        }
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="kw">let </span>resolved = <span class="kw">match </span>resolvable.resolve() {
+<a href=#825 id=825 data-nosnippet>825</a>            <span class="prelude-val">Some</span>(chain_config) =&gt; <span class="prelude-val">Ok</span>(chain_config),
+<a href=#826 id=826 data-nosnippet>826</a>            <span class="prelude-val">None </span>=&gt; {
+<a href=#827 id=827 data-nosnippet>827</a>                <span class="self">self</span>.state_catchup
+<a href=#828 id=828 data-nosnippet>828</a>                    .fetch_chain_config(resolvable.commit())
+<a href=#829 id=829 data-nosnippet>829</a>                    .<span class="kw">await
+<a href=#830 id=830 data-nosnippet>830</a>            </span>},
+<a href=#831 id=831 data-nosnippet>831</a>        };
+<a href=#832 id=832 data-nosnippet>832</a>        <span class="kw">match </span>resolved {
+<a href=#833 id=833 data-nosnippet>833</a>            <span class="prelude-val">Ok</span>(chain_config) =&gt; <span class="kw-2">*</span><span class="self">self</span>.chain_config.write().<span class="kw">await </span>= chain_config,
+<a href=#834 id=834 data-nosnippet>834</a>            <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">tracing::warn!</span>(
+<a href=#835 id=835 data-nosnippet>835</a>                height = header.height(),
+<a href=#836 id=836 data-nosnippet>836</a>                <span class="string">"cannot resolve the chain config: {err:#}"
+<a href=#837 id=837 data-nosnippet>837</a>            </span>),
+<a href=#838 id=838 data-nosnippet>838</a>        }
+<a href=#839 id=839 data-nosnippet>839</a>    }
+<a href=#840 id=840 data-nosnippet>840</a>}
+<a href=#841 id=841 data-nosnippet>841</a>
+<a href=#842 id=842 data-nosnippet>842</a><span class="doccomment">/// The newest stake table following from `height` needs: the next epoch's and, once the epoch's
+<a href=#843 id=843 data-nosnippet>843</a>/// root block lies below `height`, the one after.
+<a href=#844 id=844 data-nosnippet>844</a></span><span class="kw">fn </span>needed_stake_table_epoch(height: u64, epoch_height: u64) -&gt; EpochNumber {
+<a href=#845 id=845 data-nosnippet>845</a>    <span class="kw">let </span>epoch = epoch_from_block_number(height, epoch_height);
+<a href=#846 id=846 data-nosnippet>846</a>    <span class="kw">let </span>root_skipped = root_block_in_epoch(epoch, epoch_height) &lt; height;
+<a href=#847 id=847 data-nosnippet>847</a>    EpochNumber::new(epoch + <span class="number">1 </span>+ u64::from(root_skipped))
+<a href=#848 id=848 data-nosnippet>848</a>}
+<a href=#849 id=849 data-nosnippet>849</a>
+<a href=#850 id=850 data-nosnippet>850</a><span class="attr">#[async_trait]
+<a href=#851 id=851 data-nosnippet>851</a></span><span class="kw">impl </span>ChainSource <span class="kw">for </span>NodeLightClient {
+<a href=#852 id=852 data-nosnippet>852</a>    <span class="kw">async fn </span>block_height(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; anyhow::Result&lt;u64&gt; {
+<a href=#853 id=853 data-nosnippet>853</a>        <span class="prelude-val">Ok</span>(NodeLightClient::block_height(<span class="self">self</span>).<span class="kw">await</span><span class="question-mark">?</span>)
+<a href=#854 id=854 data-nosnippet>854</a>    }
+<a href=#855 id=855 data-nosnippet>855</a>
+<a href=#856 id=856 data-nosnippet>856</a>    <span class="doccomment">/// One finality proof and one payload proof request cover the whole range.
+<a href=#857 id=857 data-nosnippet>857</a>    </span><span class="kw">async fn </span>fetch_range(<span class="kw-2">&amp;</span><span class="self">self</span>, from: u64, to: u64) -&gt; anyhow::Result&lt;Vec&lt;VerifiedBlock&gt;&gt; {
+<a href=#858 id=858 data-nosnippet>858</a>        <span class="kw">let </span>(from, to) = (from <span class="kw">as </span>usize, to <span class="kw">as </span>usize);
+<a href=#859 id=859 data-nosnippet>859</a>        <span class="kw">let </span>leaves = <span class="self">self
+<a href=#860 id=860 data-nosnippet>860</a>            </span>.fetch_leaves_in_range(from, to)
+<a href=#861 id=861 data-nosnippet>861</a>            .<span class="kw">await
+<a href=#862 id=862 data-nosnippet>862</a>            </span>.context(<span class="string">"fetching leaves"</span>)<span class="question-mark">?</span>;
+<a href=#863 id=863 data-nosnippet>863</a>        <span class="kw">let </span>blocks = <span class="self">self
+<a href=#864 id=864 data-nosnippet>864</a>            </span>.fetch_blocks_and_vid_common_in_range(from, to)
+<a href=#865 id=865 data-nosnippet>865</a>            .<span class="kw">await
+<a href=#866 id=866 data-nosnippet>866</a>            </span>.context(<span class="string">"fetching payloads"</span>)<span class="question-mark">?</span>;
+<a href=#867 id=867 data-nosnippet>867</a>        <span class="macro">ensure!</span>(
+<a href=#868 id=868 data-nosnippet>868</a>            leaves.len() == to - from &amp;&amp; blocks.len() == to - from,
+<a href=#869 id=869 data-nosnippet>869</a>            <span class="string">"the light client returned {} leaves and {} payloads for {} blocks"</span>,
+<a href=#870 id=870 data-nosnippet>870</a>            leaves.len(),
+<a href=#871 id=871 data-nosnippet>871</a>            blocks.len(),
+<a href=#872 id=872 data-nosnippet>872</a>            to - from
+<a href=#873 id=873 data-nosnippet>873</a>        );
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="prelude-val">Ok</span>(leaves
+<a href=#875 id=875 data-nosnippet>875</a>            .into_iter()
+<a href=#876 id=876 data-nosnippet>876</a>            .zip(blocks)
+<a href=#877 id=877 data-nosnippet>877</a>            .map(|(leaf, (block, vid_common))| VerifiedBlock {
+<a href=#878 id=878 data-nosnippet>878</a>                leaf,
+<a href=#879 id=879 data-nosnippet>879</a>                block,
+<a href=#880 id=880 data-nosnippet>880</a>                vid_common,
+<a href=#881 id=881 data-nosnippet>881</a>            })
+<a href=#882 id=882 data-nosnippet>882</a>            .collect())
+<a href=#883 id=883 data-nosnippet>883</a>    }
+<a href=#884 id=884 data-nosnippet>884</a>
+<a href=#885 id=885 data-nosnippet>885</a>    <span class="kw">async fn </span>fetch_cert2(<span class="kw-2">&amp;</span><span class="self">self</span>, header: <span class="kw-2">&amp;</span>Header) -&gt; anyhow::Result&lt;<span class="prelude-ty">Option</span>&lt;Certificate2&lt;SeqTypes&gt;&gt;&gt; {
+<a href=#886 id=886 data-nosnippet>886</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.fetch_certificate2_for_header(header).<span class="kw">await</span><span class="question-mark">?</span>)
+<a href=#887 id=887 data-nosnippet>887</a>    }
+<a href=#888 id=888 data-nosnippet>888</a>}
+<a href=#889 id=889 data-nosnippet>889</a>
+<a href=#890 id=890 data-nosnippet>890</a><span class="kw">async fn </span>connect_light_client(
+<a href=#891 id=891 data-nosnippet>891</a>    options: <span class="kw-2">&amp;</span>FollowerOptions,
+<a href=#892 id=892 data-nosnippet>892</a>    upstreams: <span class="kw-2">&amp;</span>[Url],
+<a href=#893 id=893 data-nosnippet>893</a>    network_config: <span class="kw-2">&amp;</span>NetworkConfig&lt;SeqTypes&gt;,
+<a href=#894 id=894 data-nosnippet>894</a>    chain_id: ChainId,
+<a href=#895 id=895 data-nosnippet>895</a>    config_fetched: bool,
+<a href=#896 id=896 data-nosnippet>896</a>    metrics: LightClientMetrics,
+<a href=#897 id=897 data-nosnippet>897</a>) -&gt; anyhow::Result&lt;NodeLightClient&gt; {
+<a href=#898 id=898 data-nosnippet>898</a>    <span class="kw">let </span>db = options
+<a href=#899 id=899 data-nosnippet>899</a>        .light_client_db
+<a href=#900 id=900 data-nosnippet>900</a>        .clone()
+<a href=#901 id=901 data-nosnippet>901</a>        .connect()
+<a href=#902 id=902 data-nosnippet>902</a>        .<span class="kw">await
+<a href=#903 id=903 data-nosnippet>903</a>        </span>.context(<span class="string">"opening the light client database"</span>)<span class="question-mark">?</span>;
+<a href=#904 id=904 data-nosnippet>904</a>    <span class="kw">let </span>client = FallbackClient::new(
+<a href=#905 id=905 data-nosnippet>905</a>        upstreams
+<a href=#906 id=906 data-nosnippet>906</a>            .iter()
+<a href=#907 id=907 data-nosnippet>907</a>            .cloned()
+<a href=#908 id=908 data-nosnippet>908</a>            .map(QueryServiceClient::new)
+<a href=#909 id=909 data-nosnippet>909</a>            .collect(),
+<a href=#910 id=910 data-nosnippet>910</a>    )<span class="question-mark">?</span>;
+<a href=#911 id=911 data-nosnippet>911</a>    <span class="kw">let </span>genesis = <span class="kw">match </span>options.light_client_genesis.clone() {
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="prelude-val">Some</span>(genesis) =&gt; genesis,
+<a href=#913 id=913 data-nosnippet>913</a>        <span class="prelude-val">None </span>=&gt; {
+<a href=#914 id=914 data-nosnippet>914</a>            <span class="kw">if </span>config_fetched {
+<a href=#915 id=915 data-nosnippet>915</a>                <span class="macro">tracing::warn!</span>(
+<a href=#916 id=916 data-nosnippet>916</a>                    <span class="string">"deriving the light client's root of trust from a network config fetched from \
+<a href=#917 id=917 data-nosnippet>917</a>                     peers; pin a light client genesis unless those peers are trusted"
+<a href=#918 id=918 data-nosnippet>918</a>                </span>);
+<a href=#919 id=919 data-nosnippet>919</a>            }
+<a href=#920 id=920 data-nosnippet>920</a>            light_client_genesis(network_config, chain_id)
+<a href=#921 id=921 data-nosnippet>921</a>        },
+<a href=#922 id=922 data-nosnippet>922</a>    };
+<a href=#923 id=923 data-nosnippet>923</a>    <span class="prelude-val">Ok</span>(
+<a href=#924 id=924 data-nosnippet>924</a>        LightClient::from_genesis_with_options(db, client, genesis, options.light_client.clone())
+<a href=#925 id=925 data-nosnippet>925</a>            .with_metrics(metrics),
+<a href=#926 id=926 data-nosnippet>926</a>    )
+<a href=#927 id=927 data-nosnippet>927</a>}
+<a href=#928 id=928 data-nosnippet>928</a>
+<a href=#929 id=929 data-nosnippet>929</a><span class="attr">#[cfg(test)]
+<a href=#930 id=930 data-nosnippet>930</a></span><span class="kw">mod </span>tests {
+<a href=#931 id=931 data-nosnippet>931</a>    <span class="kw">use </span>rstest::rstest;
+<a href=#932 id=932 data-nosnippet>932</a>
+<a href=#933 id=933 data-nosnippet>933</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#934 id=934 data-nosnippet>934</a>
+<a href=#935 id=935 data-nosnippet>935</a>    <span class="kw">const </span>EPOCH_HEIGHT: u64 = <span class="number">100</span>;
+<a href=#936 id=936 data-nosnippet>936</a>
+<a href=#937 id=937 data-nosnippet>937</a>    <span class="attr">#[rstest]
+<a href=#938 id=938 data-nosnippet>938</a>    </span><span class="comment">// Epoch 1 spans blocks 1..=100 and its root block is 95.
+<a href=#939 id=939 data-nosnippet>939</a>    </span><span class="attr">#[case::genesis(<span class="number">0</span>, <span class="number">2</span>)]
+<a href=#940 id=940 data-nosnippet>940</a>    #[case::first_epoch_root(<span class="number">95</span>, <span class="number">2</span>)]
+<a href=#941 id=941 data-nosnippet>941</a>    #[case::first_epoch_after_root(<span class="number">96</span>, <span class="number">3</span>)]
+<a href=#942 id=942 data-nosnippet>942</a>    </span><span class="comment">// Epoch 2 spans blocks 101..=200 and its root block is 195.
+<a href=#943 id=943 data-nosnippet>943</a>    </span><span class="attr">#[case::before_root(<span class="number">194</span>, <span class="number">3</span>)]
+<a href=#944 id=944 data-nosnippet>944</a>    #[case::root(<span class="number">195</span>, <span class="number">3</span>)]
+<a href=#945 id=945 data-nosnippet>945</a>    #[case::after_root(<span class="number">196</span>, <span class="number">4</span>)]
+<a href=#946 id=946 data-nosnippet>946</a>    #[case::last_block_of_epoch(<span class="number">200</span>, <span class="number">4</span>)]
+<a href=#947 id=947 data-nosnippet>947</a>    #[case::first_block_of_next_epoch(<span class="number">201</span>, <span class="number">4</span>)]
+<a href=#948 id=948 data-nosnippet>948</a>    </span><span class="kw">fn </span>needed_epoch_at_height(<span class="attr">#[case] </span>height: u64, <span class="attr">#[case] </span>expected: u64) {
+<a href=#949 id=949 data-nosnippet>949</a>        <span class="macro">assert_eq!</span>(
+<a href=#950 id=950 data-nosnippet>950</a>            needed_stake_table_epoch(height, EPOCH_HEIGHT),
+<a href=#951 id=951 data-nosnippet>951</a>            EpochNumber::new(expected)
+<a href=#952 id=952 data-nosnippet>952</a>        );
+<a href=#953 id=953 data-nosnippet>953</a>    }
+<a href=#954 id=954 data-nosnippet>954</a>}
 </code></pre></div></section></main></body></html>

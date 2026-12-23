@@ -5093,337 +5093,372 @@
 <a href=#5093 id=5093 data-nosnippet>5093</a>        <span class="macro">assert!</span>(snapshot.inner.committee.header.is_some());
 <a href=#5094 id=5094 data-nosnippet>5094</a>    }
 <a href=#5095 id=5095 data-nosnippet>5095</a>
-<a href=#5096 id=5096 data-nosnippet>5096</a>    <span class="doccomment">/// A prune below the cutoff keeps a table until the table above it is held, which is when it
-<a href=#5097 id=5097 data-nosnippet>5097</a>    /// is stored, however far another install stream is ahead.
-<a href=#5098 id=5098 data-nosnippet>5098</a>    </span><span class="attr">#[test]
-<a href=#5099 id=5099 data-nosnippet>5099</a>    </span><span class="kw">fn </span>prune_below_cutoff_keeps_tables_not_yet_stored() {
-<a href=#5100 id=5100 data-nosnippet>5100</a>        <span class="kw">let </span>committees = build_committees(<span class="number">4</span>);
-<a href=#5101 id=5101 data-nosnippet>5101</a>        <span class="kw">let </span><span class="kw-2">mut </span>inner = committees.inner.write();
-<a href=#5102 id=5102 data-nosnippet>5102</a>        inner.first_epoch = EpochNumber::new(<span class="number">1</span>);
-<a href=#5103 id=5103 data-nosnippet>5103</a>        inner.prune_cutoff = EpochNumber::new(<span class="number">200</span>);
-<a href=#5104 id=5104 data-nosnippet>5104</a>        <span class="kw">let </span>template = inner
-<a href=#5105 id=5105 data-nosnippet>5105</a>            .epoch_committee(EpochNumber::genesis())
-<a href=#5106 id=5106 data-nosnippet>5106</a>            .expect(<span class="string">"genesis committee exists"</span>)
-<a href=#5107 id=5107 data-nosnippet>5107</a>            .clone();
-<a href=#5108 id=5108 data-nosnippet>5108</a>
-<a href=#5109 id=5109 data-nosnippet>5109</a>        <span class="kw">for </span>added <span class="kw">in </span>[<span class="number">100</span>, <span class="number">130</span>] {
-<a href=#5110 id=5110 data-nosnippet>5110</a>            inner.put_epoch_committee(EpochNumber::new(added), template.clone());
-<a href=#5111 id=5111 data-nosnippet>5111</a>            inner.prune_epochs(EpochNumber::new(added));
-<a href=#5112 id=5112 data-nosnippet>5112</a>        }
-<a href=#5113 id=5113 data-nosnippet>5113</a>        <span class="macro">assert!</span>(inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">100</span>)));
-<a href=#5114 id=5114 data-nosnippet>5114</a>
-<a href=#5115 id=5115 data-nosnippet>5115</a>        inner.put_epoch_committee(EpochNumber::new(<span class="number">101</span>), template);
-<a href=#5116 id=5116 data-nosnippet>5116</a>        inner.prune_epochs(EpochNumber::new(<span class="number">131</span>));
-<a href=#5117 id=5117 data-nosnippet>5117</a>        <span class="macro">assert!</span>(!inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">100</span>)));
-<a href=#5118 id=5118 data-nosnippet>5118</a>        <span class="macro">assert!</span>(inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">101</span>)));
-<a href=#5119 id=5119 data-nosnippet>5119</a>    }
-<a href=#5120 id=5120 data-nosnippet>5120</a>
-<a href=#5121 id=5121 data-nosnippet>5121</a>    <span class="doccomment">/// Requests epoch 25 with a seed hook that records `(target, start)` and fails. Returns the
-<a href=#5122 id=5122 data-nosnippet>5122</a>    /// recorded calls and the storage loads made by the catchup before the hook ran.
-<a href=#5123 id=5123 data-nosnippet>5123</a>    </span><span class="kw">async fn </span>catchup_seed_calls(setup: <span class="kw-2">&amp;</span>StalledInstall) -&gt; (Vec&lt;(u64, u64)&gt;, usize) {
-<a href=#5124 id=5124 data-nosnippet>5124</a>        <span class="kw">let </span>calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-<a href=#5125 id=5125 data-nosnippet>5125</a>        <span class="kw">let </span>hook_calls = Arc::clone(<span class="kw-2">&amp;</span>calls);
-<a href=#5126 id=5126 data-nosnippet>5126</a>        <span class="kw">let </span>loads_before = setup.load_stake_calls.load(Ordering::SeqCst);
-<a href=#5127 id=5127 data-nosnippet>5127</a>        <span class="kw">let </span>loads_at_hook = Arc::new(AtomicUsize::new(<span class="number">0</span>));
-<a href=#5128 id=5128 data-nosnippet>5128</a>        <span class="kw">let </span>(hook_loads, hook_total) = (
-<a href=#5129 id=5129 data-nosnippet>5129</a>            Arc::clone(<span class="kw-2">&amp;</span>loads_at_hook),
-<a href=#5130 id=5130 data-nosnippet>5130</a>            Arc::clone(<span class="kw-2">&amp;</span>setup.load_stake_calls),
-<a href=#5131 id=5131 data-nosnippet>5131</a>        );
-<a href=#5132 id=5132 data-nosnippet>5132</a>        setup
-<a href=#5133 id=5133 data-nosnippet>5133</a>            .coordinator
-<a href=#5134 id=5134 data-nosnippet>5134</a>            .set_catchup_seed(Arc::new(<span class="kw">move </span>|target, start, _coordinator| {
-<a href=#5135 id=5135 data-nosnippet>5135</a>                hook_loads.store(
-<a href=#5136 id=5136 data-nosnippet>5136</a>                    hook_total.load(Ordering::SeqCst) - loads_before,
-<a href=#5137 id=5137 data-nosnippet>5137</a>                    Ordering::SeqCst,
-<a href=#5138 id=5138 data-nosnippet>5138</a>                );
-<a href=#5139 id=5139 data-nosnippet>5139</a>                hook_calls.lock().push((<span class="kw-2">*</span>target, <span class="kw-2">*</span>start));
-<a href=#5140 id=5140 data-nosnippet>5140</a>                Box::pin(<span class="kw">async </span>{ <span class="prelude-val">Err</span>(<span class="macro">anyhow::anyhow!</span>(<span class="string">"no seed in this test"</span>)) })
-<a href=#5141 id=5141 data-nosnippet>5141</a>            }));
-<a href=#5142 id=5142 data-nosnippet>5142</a>
-<a href=#5143 id=5143 data-nosnippet>5143</a>        <span class="kw">let _ </span>= setup
-<a href=#5144 id=5144 data-nosnippet>5144</a>            .coordinator
-<a href=#5145 id=5145 data-nosnippet>5145</a>            .stake_table_for_epoch(EpochNumber::new(<span class="number">25</span>));
-<a href=#5146 id=5146 data-nosnippet>5146</a>        tokio::time::timeout(Duration::from_secs(<span class="number">10</span>), <span class="kw">async </span>{
-<a href=#5147 id=5147 data-nosnippet>5147</a>            <span class="kw">while </span>calls.lock().is_empty() {
-<a href=#5148 id=5148 data-nosnippet>5148</a>                tokio::time::sleep(Duration::from_millis(<span class="number">10</span>)).<span class="kw">await</span>;
-<a href=#5149 id=5149 data-nosnippet>5149</a>            }
-<a href=#5150 id=5150 data-nosnippet>5150</a>        })
-<a href=#5151 id=5151 data-nosnippet>5151</a>        .<span class="kw">await
-<a href=#5152 id=5152 data-nosnippet>5152</a>        </span>.expect(<span class="string">"the catchup did not call the seed hook within 10 s"</span>);
-<a href=#5153 id=5153 data-nosnippet>5153</a>
-<a href=#5154 id=5154 data-nosnippet>5154</a>        (calls.lock().clone(), loads_at_hook.load(Ordering::SeqCst))
-<a href=#5155 id=5155 data-nosnippet>5155</a>    }
-<a href=#5156 id=5156 data-nosnippet>5156</a>
-<a href=#5157 id=5157 data-nosnippet>5157</a>    <span class="doccomment">/// After a batch that completed on retry, the next catchup finds the held pair and calls the
-<a href=#5158 id=5158 data-nosnippet>5158</a>    /// seed with its top, without reading storage.
-<a href=#5159 id=5159 data-nosnippet>5159</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
-<a href=#5160 id=5160 data-nosnippet>5160</a>    </span><span class="kw">async fn </span>catchup_after_retried_batch_starts_at_held_pair_ok() {
-<a href=#5161 id=5161 data-nosnippet>5161</a>        <span class="kw">let </span>setup = stalled_install_setup(Duration::from_millis(<span class="number">500</span>)).<span class="kw">await</span>;
-<a href=#5162 id=5162 data-nosnippet>5162</a>        install_stalled_root(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>;
-<a href=#5163 id=5163 data-nosnippet>5163</a>        setup.stall_store_stake.store(<span class="bool-val">false</span>, Ordering::SeqCst);
-<a href=#5164 id=5164 data-nosnippet>5164</a>        install_setup_root(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>.unwrap();
-<a href=#5165 id=5165 data-nosnippet>5165</a>
-<a href=#5166 id=5166 data-nosnippet>5166</a>        <span class="kw">let </span>(calls, loads) = catchup_seed_calls(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>;
-<a href=#5167 id=5167 data-nosnippet>5167</a>
-<a href=#5168 id=5168 data-nosnippet>5168</a>        <span class="macro">assert_eq!</span>(calls, <span class="macro">vec!</span>[(<span class="number">25</span>, <span class="number">21</span>)]);
-<a href=#5169 id=5169 data-nosnippet>5169</a>        <span class="macro">assert_eq!</span>(loads, <span class="number">0</span>, <span class="string">"a pair held in memory needs no storage load"</span>);
-<a href=#5170 id=5170 data-nosnippet>5170</a>    }
-<a href=#5171 id=5171 data-nosnippet>5171</a>
-<a href=#5172 id=5172 data-nosnippet>5172</a>    <span class="doccomment">/// A successful batch sets the block reward of every table, prunes old epochs and keeps the
-<a href=#5173 id=5173 data-nosnippet>5173</a>    /// window.
-<a href=#5174 id=5174 data-nosnippet>5174</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
-<a href=#5175 id=5175 data-nosnippet>5175</a>    </span><span class="kw">async fn </span>install_epoch_roots_success_sets_rewards_and_prunes() {
-<a href=#5176 id=5176 data-nosnippet>5176</a>        <span class="kw">let </span>(committees, coordinator) = seed_window_setup(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
-<a href=#5177 id=5177 data-nosnippet>5177</a>        put_prefilled(<span class="kw-2">&amp;</span>committees, <span class="number">5</span>, <span class="prelude-val">Some</span>(StakeTableState::default().commit()));
-<a href=#5178 id=5178 data-nosnippet>5178</a>        <span class="kw">let </span>(preceding, roots) = seed_window_roots(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
-<a href=#5179 id=5179 data-nosnippet>5179</a>
-<a href=#5180 id=5180 data-nosnippet>5180</a>        committees
-<a href=#5181 id=5181 data-nosnippet>5181</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), roots, <span class="kw-2">&amp;</span>coordinator)
-<a href=#5182 id=5182 data-nosnippet>5182</a>            .<span class="kw">await
-<a href=#5183 id=5183 data-nosnippet>5183</a>            </span>.unwrap();
-<a href=#5184 id=5184 data-nosnippet>5184</a>
-<a href=#5185 id=5185 data-nosnippet>5185</a>        <span class="kw">let </span>inner = committees.inner.read();
-<a href=#5186 id=5186 data-nosnippet>5186</a>        <span class="macro">assert_eq!</span>(
-<a href=#5187 id=5187 data-nosnippet>5187</a>            inner.prune_cutoff,
-<a href=#5188 id=5188 data-nosnippet>5188</a>            EpochNumber::new(<span class="number">64 </span>- RECENT_STAKE_TABLES_LIMIT)
-<a href=#5189 id=5189 data-nosnippet>5189</a>        );
-<a href=#5190 id=5190 data-nosnippet>5190</a>        <span class="macro">assert!</span>(inner.epoch_committee(EpochNumber::new(<span class="number">5</span>)).is_none());
-<a href=#5191 id=5191 data-nosnippet>5191</a>        <span class="kw">for </span>epoch <span class="kw">in </span><span class="number">60</span>..=<span class="number">64 </span>{
-<a href=#5192 id=5192 data-nosnippet>5192</a>            <span class="kw">let </span>committee = inner.epoch_committee(EpochNumber::new(epoch)).unwrap();
-<a href=#5193 id=5193 data-nosnippet>5193</a>            <span class="macro">assert!</span>(
-<a href=#5194 id=5194 data-nosnippet>5194</a>                committee.block_reward.is_some(),
-<a href=#5195 id=5195 data-nosnippet>5195</a>                <span class="string">"no block reward for epoch {epoch}"
-<a href=#5196 id=5196 data-nosnippet>5196</a>            </span>);
-<a href=#5197 id=5197 data-nosnippet>5197</a>        }
-<a href=#5198 id=5198 data-nosnippet>5198</a>    }
-<a href=#5199 id=5199 data-nosnippet>5199</a>
-<a href=#5200 id=5200 data-nosnippet>5200</a>    <span class="doccomment">/// A window installed below `prune_cutoff` is not evicted by its own batch, and the epochs
-<a href=#5201 id=5201 data-nosnippet>5201</a>    /// above it stay.
-<a href=#5202 id=5202 data-nosnippet>5202</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
-<a href=#5203 id=5203 data-nosnippet>5203</a>    </span><span class="kw">async fn </span>install_epoch_roots_below_prune_cutoff_keeps_window() {
-<a href=#5204 id=5204 data-nosnippet>5204</a>        <span class="kw">let </span>(committees, coordinator) = seed_window_setup(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
-<a href=#5205 id=5205 data-nosnippet>5205</a>        put_prefilled(<span class="kw-2">&amp;</span>committees, <span class="number">100</span>, <span class="prelude-val">Some</span>(StakeTableState::default().commit()));
-<a href=#5206 id=5206 data-nosnippet>5206</a>        committees.inner.write().prune_cutoff = EpochNumber::new(<span class="number">100 </span>- RECENT_STAKE_TABLES_LIMIT);
-<a href=#5207 id=5207 data-nosnippet>5207</a>        <span class="kw">let </span>(preceding, roots) = seed_window_roots(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
-<a href=#5208 id=5208 data-nosnippet>5208</a>
-<a href=#5209 id=5209 data-nosnippet>5209</a>        committees
-<a href=#5210 id=5210 data-nosnippet>5210</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), roots, <span class="kw-2">&amp;</span>coordinator)
-<a href=#5211 id=5211 data-nosnippet>5211</a>            .<span class="kw">await
-<a href=#5212 id=5212 data-nosnippet>5212</a>            </span>.unwrap();
-<a href=#5213 id=5213 data-nosnippet>5213</a>
-<a href=#5214 id=5214 data-nosnippet>5214</a>        <span class="kw">let </span>inner = committees.inner.read();
-<a href=#5215 id=5215 data-nosnippet>5215</a>        <span class="kw">for </span>epoch <span class="kw">in </span>(<span class="number">60</span>..=<span class="number">64</span>).chain([<span class="number">100</span>]) {
-<a href=#5216 id=5216 data-nosnippet>5216</a>            <span class="macro">assert!</span>(
-<a href=#5217 id=5217 data-nosnippet>5217</a>                inner.epoch_committee(EpochNumber::new(epoch)).is_some(),
-<a href=#5218 id=5218 data-nosnippet>5218</a>                <span class="string">"epoch {epoch} was evicted"
-<a href=#5219 id=5219 data-nosnippet>5219</a>            </span>);
-<a href=#5220 id=5220 data-nosnippet>5220</a>        }
+<a href=#5096 id=5096 data-nosnippet>5096</a>    <span class="doccomment">/// `wait_for_stake_table` returns a stored table whose DRB result cannot be acquired: storage
+<a href=#5097 id=5097 data-nosnippet>5097</a>    /// holds none for epoch 8, no peer serves one, and the coordinator has no difficulty selector
+<a href=#5098 id=5098 data-nosnippet>5098</a>    /// to compute one with.
+<a href=#5099 id=5099 data-nosnippet>5099</a>    </span><span class="attr">#[tokio::test]
+<a href=#5100 id=5100 data-nosnippet>5100</a>    </span><span class="kw">async fn </span>wait_for_stake_table_does_not_wait_for_the_drb() {
+<a href=#5101 id=5101 data-nosnippet>5101</a>        <span class="kw">use </span>hotshot_types::epoch_membership::ResidentEpochReadiness;
+<a href=#5102 id=5102 data-nosnippet>5102</a>
+<a href=#5103 id=5103 data-nosnippet>5103</a>        <span class="kw">let </span>store = MockStakeStore {
+<a href=#5104 id=5104 data-nosnippet>5104</a>            header: build_epoch_root_header().<span class="kw">await</span>,
+<a href=#5105 id=5105 data-nosnippet>5105</a>            stored_headers: Default::default(),
+<a href=#5106 id=5106 data-nosnippet>5106</a>            fail_next_store: Default::default(),
+<a href=#5107 id=5107 data-nosnippet>5107</a>        };
+<a href=#5108 id=5108 data-nosnippet>5108</a>        <span class="kw">let </span>fetcher = Fetcher::new(
+<a href=#5109 id=5109 data-nosnippet>5109</a>            Arc::new(<span class="kw">crate</span>::mock::MockStateCatchup::default()),
+<a href=#5110 id=5110 data-nosnippet>5110</a>            Arc::new(AsyncMutex::new(store)),
+<a href=#5111 id=5111 data-nosnippet>5111</a>            <span class="kw">crate</span>::L1Client::new(<span class="macro">vec!</span>[<span class="string">"http://localhost:3331"</span>.parse().unwrap()])
+<a href=#5112 id=5112 data-nosnippet>5112</a>                .expect(<span class="string">"Failed to create L1 client"</span>),
+<a href=#5113 id=5113 data-nosnippet>5113</a>            <span class="kw">crate</span>::ChainConfig::default(),
+<a href=#5114 id=5114 data-nosnippet>5114</a>        );
+<a href=#5115 id=5115 data-nosnippet>5115</a>        <span class="comment">// Epochs 6 and 7 are seeded, so the walk to epoch 8 is one storage read.
+<a href=#5116 id=5116 data-nosnippet>5116</a>        </span><span class="kw">let </span>committees = build_committees_with_fetcher(<span class="number">4</span>, fetcher, EpochNumber::new(<span class="number">6</span>));
+<a href=#5117 id=5117 data-nosnippet>5117</a>        <span class="kw">let </span>coordinator = coordinator_for(committees);
+<a href=#5118 id=5118 data-nosnippet>5118</a>        <span class="kw">let </span>epoch = EpochNumber::new(<span class="number">8</span>);
+<a href=#5119 id=5119 data-nosnippet>5119</a>
+<a href=#5120 id=5120 data-nosnippet>5120</a>        coordinator
+<a href=#5121 id=5121 data-nosnippet>5121</a>            .wait_for_stake_table(epoch)
+<a href=#5122 id=5122 data-nosnippet>5122</a>            .<span class="kw">await
+<a href=#5123 id=5123 data-nosnippet>5123</a>            </span>.expect(<span class="string">"the stake table of epoch 8 is stored"</span>);
+<a href=#5124 id=5124 data-nosnippet>5124</a>
+<a href=#5125 id=5125 data-nosnippet>5125</a>        <span class="macro">assert_eq!</span>(
+<a href=#5126 id=5126 data-nosnippet>5126</a>            coordinator.resident_readiness(epoch),
+<a href=#5127 id=5127 data-nosnippet>5127</a>            ResidentEpochReadiness::StakeTable
+<a href=#5128 id=5128 data-nosnippet>5128</a>        );
+<a href=#5129 id=5129 data-nosnippet>5129</a>    }
+<a href=#5130 id=5130 data-nosnippet>5130</a>
+<a href=#5131 id=5131 data-nosnippet>5131</a>    <span class="doccomment">/// A prune below the cutoff keeps a table until the table above it is held, which is when it
+<a href=#5132 id=5132 data-nosnippet>5132</a>    /// is stored, however far another install stream is ahead.
+<a href=#5133 id=5133 data-nosnippet>5133</a>    </span><span class="attr">#[test]
+<a href=#5134 id=5134 data-nosnippet>5134</a>    </span><span class="kw">fn </span>prune_below_cutoff_keeps_tables_not_yet_stored() {
+<a href=#5135 id=5135 data-nosnippet>5135</a>        <span class="kw">let </span>committees = build_committees(<span class="number">4</span>);
+<a href=#5136 id=5136 data-nosnippet>5136</a>        <span class="kw">let </span><span class="kw-2">mut </span>inner = committees.inner.write();
+<a href=#5137 id=5137 data-nosnippet>5137</a>        inner.first_epoch = EpochNumber::new(<span class="number">1</span>);
+<a href=#5138 id=5138 data-nosnippet>5138</a>        inner.prune_cutoff = EpochNumber::new(<span class="number">200</span>);
+<a href=#5139 id=5139 data-nosnippet>5139</a>        <span class="kw">let </span>template = inner
+<a href=#5140 id=5140 data-nosnippet>5140</a>            .epoch_committee(EpochNumber::genesis())
+<a href=#5141 id=5141 data-nosnippet>5141</a>            .expect(<span class="string">"genesis committee exists"</span>)
+<a href=#5142 id=5142 data-nosnippet>5142</a>            .clone();
+<a href=#5143 id=5143 data-nosnippet>5143</a>
+<a href=#5144 id=5144 data-nosnippet>5144</a>        <span class="kw">for </span>added <span class="kw">in </span>[<span class="number">100</span>, <span class="number">130</span>] {
+<a href=#5145 id=5145 data-nosnippet>5145</a>            inner.put_epoch_committee(EpochNumber::new(added), template.clone());
+<a href=#5146 id=5146 data-nosnippet>5146</a>            inner.prune_epochs(EpochNumber::new(added));
+<a href=#5147 id=5147 data-nosnippet>5147</a>        }
+<a href=#5148 id=5148 data-nosnippet>5148</a>        <span class="macro">assert!</span>(inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">100</span>)));
+<a href=#5149 id=5149 data-nosnippet>5149</a>
+<a href=#5150 id=5150 data-nosnippet>5150</a>        inner.put_epoch_committee(EpochNumber::new(<span class="number">101</span>), template);
+<a href=#5151 id=5151 data-nosnippet>5151</a>        inner.prune_epochs(EpochNumber::new(<span class="number">131</span>));
+<a href=#5152 id=5152 data-nosnippet>5152</a>        <span class="macro">assert!</span>(!inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">100</span>)));
+<a href=#5153 id=5153 data-nosnippet>5153</a>        <span class="macro">assert!</span>(inner.snapshots.contains_key(<span class="kw-2">&amp;</span>EpochNumber::new(<span class="number">101</span>)));
+<a href=#5154 id=5154 data-nosnippet>5154</a>    }
+<a href=#5155 id=5155 data-nosnippet>5155</a>
+<a href=#5156 id=5156 data-nosnippet>5156</a>    <span class="doccomment">/// Requests epoch 25 with a seed hook that records `(target, start)` and fails. Returns the
+<a href=#5157 id=5157 data-nosnippet>5157</a>    /// recorded calls and the storage loads made by the catchup before the hook ran.
+<a href=#5158 id=5158 data-nosnippet>5158</a>    </span><span class="kw">async fn </span>catchup_seed_calls(setup: <span class="kw-2">&amp;</span>StalledInstall) -&gt; (Vec&lt;(u64, u64)&gt;, usize) {
+<a href=#5159 id=5159 data-nosnippet>5159</a>        <span class="kw">let </span>calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+<a href=#5160 id=5160 data-nosnippet>5160</a>        <span class="kw">let </span>hook_calls = Arc::clone(<span class="kw-2">&amp;</span>calls);
+<a href=#5161 id=5161 data-nosnippet>5161</a>        <span class="kw">let </span>loads_before = setup.load_stake_calls.load(Ordering::SeqCst);
+<a href=#5162 id=5162 data-nosnippet>5162</a>        <span class="kw">let </span>loads_at_hook = Arc::new(AtomicUsize::new(<span class="number">0</span>));
+<a href=#5163 id=5163 data-nosnippet>5163</a>        <span class="kw">let </span>(hook_loads, hook_total) = (
+<a href=#5164 id=5164 data-nosnippet>5164</a>            Arc::clone(<span class="kw-2">&amp;</span>loads_at_hook),
+<a href=#5165 id=5165 data-nosnippet>5165</a>            Arc::clone(<span class="kw-2">&amp;</span>setup.load_stake_calls),
+<a href=#5166 id=5166 data-nosnippet>5166</a>        );
+<a href=#5167 id=5167 data-nosnippet>5167</a>        setup
+<a href=#5168 id=5168 data-nosnippet>5168</a>            .coordinator
+<a href=#5169 id=5169 data-nosnippet>5169</a>            .set_catchup_seed(Arc::new(<span class="kw">move </span>|target, start, _coordinator| {
+<a href=#5170 id=5170 data-nosnippet>5170</a>                hook_loads.store(
+<a href=#5171 id=5171 data-nosnippet>5171</a>                    hook_total.load(Ordering::SeqCst) - loads_before,
+<a href=#5172 id=5172 data-nosnippet>5172</a>                    Ordering::SeqCst,
+<a href=#5173 id=5173 data-nosnippet>5173</a>                );
+<a href=#5174 id=5174 data-nosnippet>5174</a>                hook_calls.lock().push((<span class="kw-2">*</span>target, <span class="kw-2">*</span>start));
+<a href=#5175 id=5175 data-nosnippet>5175</a>                Box::pin(<span class="kw">async </span>{ <span class="prelude-val">Err</span>(<span class="macro">anyhow::anyhow!</span>(<span class="string">"no seed in this test"</span>)) })
+<a href=#5176 id=5176 data-nosnippet>5176</a>            }));
+<a href=#5177 id=5177 data-nosnippet>5177</a>
+<a href=#5178 id=5178 data-nosnippet>5178</a>        <span class="kw">let _ </span>= setup
+<a href=#5179 id=5179 data-nosnippet>5179</a>            .coordinator
+<a href=#5180 id=5180 data-nosnippet>5180</a>            .stake_table_for_epoch(EpochNumber::new(<span class="number">25</span>));
+<a href=#5181 id=5181 data-nosnippet>5181</a>        tokio::time::timeout(Duration::from_secs(<span class="number">10</span>), <span class="kw">async </span>{
+<a href=#5182 id=5182 data-nosnippet>5182</a>            <span class="kw">while </span>calls.lock().is_empty() {
+<a href=#5183 id=5183 data-nosnippet>5183</a>                tokio::time::sleep(Duration::from_millis(<span class="number">10</span>)).<span class="kw">await</span>;
+<a href=#5184 id=5184 data-nosnippet>5184</a>            }
+<a href=#5185 id=5185 data-nosnippet>5185</a>        })
+<a href=#5186 id=5186 data-nosnippet>5186</a>        .<span class="kw">await
+<a href=#5187 id=5187 data-nosnippet>5187</a>        </span>.expect(<span class="string">"the catchup did not call the seed hook within 10 s"</span>);
+<a href=#5188 id=5188 data-nosnippet>5188</a>
+<a href=#5189 id=5189 data-nosnippet>5189</a>        (calls.lock().clone(), loads_at_hook.load(Ordering::SeqCst))
+<a href=#5190 id=5190 data-nosnippet>5190</a>    }
+<a href=#5191 id=5191 data-nosnippet>5191</a>
+<a href=#5192 id=5192 data-nosnippet>5192</a>    <span class="doccomment">/// After a batch that completed on retry, the next catchup finds the held pair and calls the
+<a href=#5193 id=5193 data-nosnippet>5193</a>    /// seed with its top, without reading storage.
+<a href=#5194 id=5194 data-nosnippet>5194</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
+<a href=#5195 id=5195 data-nosnippet>5195</a>    </span><span class="kw">async fn </span>catchup_after_retried_batch_starts_at_held_pair_ok() {
+<a href=#5196 id=5196 data-nosnippet>5196</a>        <span class="kw">let </span>setup = stalled_install_setup(Duration::from_millis(<span class="number">500</span>)).<span class="kw">await</span>;
+<a href=#5197 id=5197 data-nosnippet>5197</a>        install_stalled_root(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>;
+<a href=#5198 id=5198 data-nosnippet>5198</a>        setup.stall_store_stake.store(<span class="bool-val">false</span>, Ordering::SeqCst);
+<a href=#5199 id=5199 data-nosnippet>5199</a>        install_setup_root(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>.unwrap();
+<a href=#5200 id=5200 data-nosnippet>5200</a>
+<a href=#5201 id=5201 data-nosnippet>5201</a>        <span class="kw">let </span>(calls, loads) = catchup_seed_calls(<span class="kw-2">&amp;</span>setup).<span class="kw">await</span>;
+<a href=#5202 id=5202 data-nosnippet>5202</a>
+<a href=#5203 id=5203 data-nosnippet>5203</a>        <span class="macro">assert_eq!</span>(calls, <span class="macro">vec!</span>[(<span class="number">25</span>, <span class="number">21</span>)]);
+<a href=#5204 id=5204 data-nosnippet>5204</a>        <span class="macro">assert_eq!</span>(loads, <span class="number">0</span>, <span class="string">"a pair held in memory needs no storage load"</span>);
+<a href=#5205 id=5205 data-nosnippet>5205</a>    }
+<a href=#5206 id=5206 data-nosnippet>5206</a>
+<a href=#5207 id=5207 data-nosnippet>5207</a>    <span class="doccomment">/// A successful batch sets the block reward of every table, prunes old epochs and keeps the
+<a href=#5208 id=5208 data-nosnippet>5208</a>    /// window.
+<a href=#5209 id=5209 data-nosnippet>5209</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
+<a href=#5210 id=5210 data-nosnippet>5210</a>    </span><span class="kw">async fn </span>install_epoch_roots_success_sets_rewards_and_prunes() {
+<a href=#5211 id=5211 data-nosnippet>5211</a>        <span class="kw">let </span>(committees, coordinator) = seed_window_setup(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
+<a href=#5212 id=5212 data-nosnippet>5212</a>        put_prefilled(<span class="kw-2">&amp;</span>committees, <span class="number">5</span>, <span class="prelude-val">Some</span>(StakeTableState::default().commit()));
+<a href=#5213 id=5213 data-nosnippet>5213</a>        <span class="kw">let </span>(preceding, roots) = seed_window_roots(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
+<a href=#5214 id=5214 data-nosnippet>5214</a>
+<a href=#5215 id=5215 data-nosnippet>5215</a>        committees
+<a href=#5216 id=5216 data-nosnippet>5216</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), roots, <span class="kw-2">&amp;</span>coordinator)
+<a href=#5217 id=5217 data-nosnippet>5217</a>            .<span class="kw">await
+<a href=#5218 id=5218 data-nosnippet>5218</a>            </span>.unwrap();
+<a href=#5219 id=5219 data-nosnippet>5219</a>
+<a href=#5220 id=5220 data-nosnippet>5220</a>        <span class="kw">let </span>inner = committees.inner.read();
 <a href=#5221 id=5221 data-nosnippet>5221</a>        <span class="macro">assert_eq!</span>(
 <a href=#5222 id=5222 data-nosnippet>5222</a>            inner.prune_cutoff,
-<a href=#5223 id=5223 data-nosnippet>5223</a>            EpochNumber::new(<span class="number">100 </span>- RECENT_STAKE_TABLES_LIMIT)
+<a href=#5223 id=5223 data-nosnippet>5223</a>            EpochNumber::new(<span class="number">64 </span>- RECENT_STAKE_TABLES_LIMIT)
 <a href=#5224 id=5224 data-nosnippet>5224</a>        );
-<a href=#5225 id=5225 data-nosnippet>5225</a>    }
-<a href=#5226 id=5226 data-nosnippet>5226</a>
-<a href=#5227 id=5227 data-nosnippet>5227</a>    <span class="doccomment">/// The block reward of a seeded table equals the one the walk computes for it.
-<a href=#5228 id=5228 data-nosnippet>5228</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
-<a href=#5229 id=5229 data-nosnippet>5229</a>    </span><span class="kw">async fn </span>seeded_block_reward_equals_walked_block_reward() {
-<a href=#5230 id=5230 data-nosnippet>5230</a>        <span class="kw">let </span>epoch = <span class="number">30</span>;
-<a href=#5231 id=5231 data-nosnippet>5231</a>        <span class="comment">// Differs from the 2 s the reward assumes, so the preceding root's timestamp matters.
-<a href=#5232 id=5232 data-nosnippet>5232</a>        </span><span class="kw">let </span>(preceding, <span class="kw-2">mut </span>roots) = seed_window_roots_spaced(epoch, epoch, <span class="number">3_000</span>).<span class="kw">await</span>;
-<a href=#5233 id=5233 data-nosnippet>5233</a>        <span class="kw">let </span>root = roots.remove(<span class="number">0</span>);
+<a href=#5225 id=5225 data-nosnippet>5225</a>        <span class="macro">assert!</span>(inner.epoch_committee(EpochNumber::new(<span class="number">5</span>)).is_none());
+<a href=#5226 id=5226 data-nosnippet>5226</a>        <span class="kw">for </span>epoch <span class="kw">in </span><span class="number">60</span>..=<span class="number">64 </span>{
+<a href=#5227 id=5227 data-nosnippet>5227</a>            <span class="kw">let </span>committee = inner.epoch_committee(EpochNumber::new(epoch)).unwrap();
+<a href=#5228 id=5228 data-nosnippet>5228</a>            <span class="macro">assert!</span>(
+<a href=#5229 id=5229 data-nosnippet>5229</a>                committee.block_reward.is_some(),
+<a href=#5230 id=5230 data-nosnippet>5230</a>                <span class="string">"no block reward for epoch {epoch}"
+<a href=#5231 id=5231 data-nosnippet>5231</a>            </span>);
+<a href=#5232 id=5232 data-nosnippet>5232</a>        }
+<a href=#5233 id=5233 data-nosnippet>5233</a>    }
 <a href=#5234 id=5234 data-nosnippet>5234</a>
-<a href=#5235 id=5235 data-nosnippet>5235</a>        <span class="kw">let </span>(walked, walked_coordinator) = seed_window_setup(epoch, epoch).<span class="kw">await</span>;
-<a href=#5236 id=5236 data-nosnippet>5236</a>        put_prefilled(
-<a href=#5237 id=5237 data-nosnippet>5237</a>            <span class="kw-2">&amp;</span>walked,
-<a href=#5238 id=5238 data-nosnippet>5238</a>            epoch - <span class="number">3</span>,
-<a href=#5239 id=5239 data-nosnippet>5239</a>            <span class="prelude-val">Some</span>(StakeTableState::default().commit()),
-<a href=#5240 id=5240 data-nosnippet>5240</a>        );
-<a href=#5241 id=5241 data-nosnippet>5241</a>        put_committee_with_header(
-<a href=#5242 id=5242 data-nosnippet>5242</a>            <span class="kw-2">&amp;</span>walked,
-<a href=#5243 id=5243 data-nosnippet>5243</a>            epoch - <span class="number">1</span>,
-<a href=#5244 id=5244 data-nosnippet>5244</a>            <span class="prelude-val">Some</span>(StakeTableState::default().commit()),
-<a href=#5245 id=5245 data-nosnippet>5245</a>            <span class="prelude-val">Some</span>(RewardAmount::default()),
-<a href=#5246 id=5246 data-nosnippet>5246</a>            <span class="prelude-val">Some</span>(preceding.clone()),
-<a href=#5247 id=5247 data-nosnippet>5247</a>        );
-<a href=#5248 id=5248 data-nosnippet>5248</a>        walked
-<a href=#5249 id=5249 data-nosnippet>5249</a>            .add_epoch_root(root.clone(), <span class="kw-2">&amp;</span>walked_coordinator)
-<a href=#5250 id=5250 data-nosnippet>5250</a>            .<span class="kw">await
-<a href=#5251 id=5251 data-nosnippet>5251</a>            </span>.unwrap();
-<a href=#5252 id=5252 data-nosnippet>5252</a>
-<a href=#5253 id=5253 data-nosnippet>5253</a>        <span class="kw">let </span>(seeded, seeded_coordinator) = seed_window_setup(epoch, epoch).<span class="kw">await</span>;
-<a href=#5254 id=5254 data-nosnippet>5254</a>        seeded
-<a href=#5255 id=5255 data-nosnippet>5255</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), <span class="macro">vec!</span>[root], <span class="kw-2">&amp;</span>seeded_coordinator)
-<a href=#5256 id=5256 data-nosnippet>5256</a>            .<span class="kw">await
-<a href=#5257 id=5257 data-nosnippet>5257</a>            </span>.unwrap();
-<a href=#5258 id=5258 data-nosnippet>5258</a>
-<a href=#5259 id=5259 data-nosnippet>5259</a>        <span class="kw">let </span>walked_reward = walked.epoch_block_reward(EpochNumber::new(epoch));
-<a href=#5260 id=5260 data-nosnippet>5260</a>        <span class="macro">assert!</span>(walked_reward.is_some());
-<a href=#5261 id=5261 data-nosnippet>5261</a>        <span class="macro">assert_eq!</span>(
-<a href=#5262 id=5262 data-nosnippet>5262</a>            seeded.epoch_block_reward(EpochNumber::new(epoch)),
-<a href=#5263 id=5263 data-nosnippet>5263</a>            walked_reward
-<a href=#5264 id=5264 data-nosnippet>5264</a>        );
-<a href=#5265 id=5265 data-nosnippet>5265</a>    }
-<a href=#5266 id=5266 data-nosnippet>5266</a>
-<a href=#5267 id=5267 data-nosnippet>5267</a>    <span class="doccomment">/// A node holds a key of each scheme, and each epoch names its members by the keys of one
-<a href=#5268 id=5268 data-nosnippet>5268</a>    /// scheme: `latest_account_for` takes the newest epoch that names the node by either key.
-<a href=#5269 id=5269 data-nosnippet>5269</a>    </span><span class="kw">mod </span>latest_account_for {
-<a href=#5270 id=5270 data-nosnippet>5270</a>        <span class="kw">use </span>hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
-<a href=#5271 id=5271 data-nosnippet>5271</a>        <span class="kw">use </span>hotshot_types::{
-<a href=#5272 id=5272 data-nosnippet>5272</a>            light_client::StateVerKey, slh_dsa::SlhDsaPubKey,
-<a href=#5273 id=5273 data-nosnippet>5273</a>            traits::signature_key::StateSignatureKey,
-<a href=#5274 id=5274 data-nosnippet>5274</a>        };
-<a href=#5275 id=5275 data-nosnippet>5275</a>
-<a href=#5276 id=5276 data-nosnippet>5276</a>        <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#5277 id=5277 data-nosnippet>5277</a>        <span class="kw">use </span><span class="kw">crate</span>::v0_3::{IndexedStake, RegisteredValidator};
-<a href=#5278 id=5278 data-nosnippet>5278</a>
-<a href=#5279 id=5279 data-nosnippet>5279</a>        <span class="doccomment">/// The older stored epoch, whose table names its members by BLS key.
-<a href=#5280 id=5280 data-nosnippet>5280</a>        </span><span class="kw">const </span>BLS_EPOCH: EpochNumber = EpochNumber::new(<span class="number">3</span>);
-<a href=#5281 id=5281 data-nosnippet>5281</a>        <span class="doccomment">/// The newer stored epoch, whose table names its members by SLH-DSA key.
-<a href=#5282 id=5282 data-nosnippet>5282</a>        </span><span class="kw">const </span>SLH_DSA_EPOCH: EpochNumber = EpochNumber::new(<span class="number">4</span>);
-<a href=#5283 id=5283 data-nosnippet>5283</a>
-<a href=#5284 id=5284 data-nosnippet>5284</a>        <span class="doccomment">/// The key seed of the node under test.
-<a href=#5285 id=5285 data-nosnippet>5285</a>        </span><span class="kw">const </span>NODE: u8 = <span class="number">7</span>;
-<a href=#5286 id=5286 data-nosnippet>5286</a>
-<a href=#5287 id=5287 data-nosnippet>5287</a>        <span class="attr">#[tokio::test]
-<a href=#5288 id=5288 data-nosnippet>5288</a>        </span><span class="kw">async fn </span>newest_epoch_wins_whatever_the_order_of_the_keys() {
-<a href=#5289 id=5289 data-nosnippet>5289</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
-<a href=#5290 id=5290 data-nosnippet>5290</a>            <span class="kw">let </span>older = Address::repeat_byte(<span class="number">0xa1</span>);
-<a href=#5291 id=5291 data-nosnippet>5291</a>            <span class="kw">let </span>newer = Address::repeat_byte(<span class="number">0xa2</span>);
-<a href=#5292 id=5292 data-nosnippet>5292</a>            <span class="comment">// Each epoch names the node by its key of the epoch's scheme only.
-<a href=#5293 id=5293 data-nosnippet>5293</a>            </span><span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]), <span class="prelude-val">Some</span>(older));
-<a href=#5294 id=5294 data-nosnippet>5294</a>            <span class="macro">assert_eq!</span>(
-<a href=#5295 id=5295 data-nosnippet>5295</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE)]),
-<a href=#5296 id=5296 data-nosnippet>5296</a>                <span class="prelude-val">Some</span>(newer)
-<a href=#5297 id=5297 data-nosnippet>5297</a>            );
-<a href=#5298 id=5298 data-nosnippet>5298</a>
-<a href=#5299 id=5299 data-nosnippet>5299</a>            <span class="macro">assert_eq!</span>(
-<a href=#5300 id=5300 data-nosnippet>5300</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE), bls_key(NODE)]),
-<a href=#5301 id=5301 data-nosnippet>5301</a>                <span class="prelude-val">Some</span>(newer),
-<a href=#5302 id=5302 data-nosnippet>5302</a>                <span class="string">"SLH-DSA key first"
-<a href=#5303 id=5303 data-nosnippet>5303</a>            </span>);
-<a href=#5304 id=5304 data-nosnippet>5304</a>            <span class="macro">assert_eq!</span>(
-<a href=#5305 id=5305 data-nosnippet>5305</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE), slh_dsa_key(NODE)]),
-<a href=#5306 id=5306 data-nosnippet>5306</a>                <span class="prelude-val">Some</span>(newer),
-<a href=#5307 id=5307 data-nosnippet>5307</a>                <span class="string">"BLS key first"
-<a href=#5308 id=5308 data-nosnippet>5308</a>            </span>);
-<a href=#5309 id=5309 data-nosnippet>5309</a>        }
+<a href=#5235 id=5235 data-nosnippet>5235</a>    <span class="doccomment">/// A window installed below `prune_cutoff` is not evicted by its own batch, and the epochs
+<a href=#5236 id=5236 data-nosnippet>5236</a>    /// above it stay.
+<a href=#5237 id=5237 data-nosnippet>5237</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
+<a href=#5238 id=5238 data-nosnippet>5238</a>    </span><span class="kw">async fn </span>install_epoch_roots_below_prune_cutoff_keeps_window() {
+<a href=#5239 id=5239 data-nosnippet>5239</a>        <span class="kw">let </span>(committees, coordinator) = seed_window_setup(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
+<a href=#5240 id=5240 data-nosnippet>5240</a>        put_prefilled(<span class="kw-2">&amp;</span>committees, <span class="number">100</span>, <span class="prelude-val">Some</span>(StakeTableState::default().commit()));
+<a href=#5241 id=5241 data-nosnippet>5241</a>        committees.inner.write().prune_cutoff = EpochNumber::new(<span class="number">100 </span>- RECENT_STAKE_TABLES_LIMIT);
+<a href=#5242 id=5242 data-nosnippet>5242</a>        <span class="kw">let </span>(preceding, roots) = seed_window_roots(<span class="number">60</span>, <span class="number">64</span>).<span class="kw">await</span>;
+<a href=#5243 id=5243 data-nosnippet>5243</a>
+<a href=#5244 id=5244 data-nosnippet>5244</a>        committees
+<a href=#5245 id=5245 data-nosnippet>5245</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), roots, <span class="kw-2">&amp;</span>coordinator)
+<a href=#5246 id=5246 data-nosnippet>5246</a>            .<span class="kw">await
+<a href=#5247 id=5247 data-nosnippet>5247</a>            </span>.unwrap();
+<a href=#5248 id=5248 data-nosnippet>5248</a>
+<a href=#5249 id=5249 data-nosnippet>5249</a>        <span class="kw">let </span>inner = committees.inner.read();
+<a href=#5250 id=5250 data-nosnippet>5250</a>        <span class="kw">for </span>epoch <span class="kw">in </span>(<span class="number">60</span>..=<span class="number">64</span>).chain([<span class="number">100</span>]) {
+<a href=#5251 id=5251 data-nosnippet>5251</a>            <span class="macro">assert!</span>(
+<a href=#5252 id=5252 data-nosnippet>5252</a>                inner.epoch_committee(EpochNumber::new(epoch)).is_some(),
+<a href=#5253 id=5253 data-nosnippet>5253</a>                <span class="string">"epoch {epoch} was evicted"
+<a href=#5254 id=5254 data-nosnippet>5254</a>            </span>);
+<a href=#5255 id=5255 data-nosnippet>5255</a>        }
+<a href=#5256 id=5256 data-nosnippet>5256</a>        <span class="macro">assert_eq!</span>(
+<a href=#5257 id=5257 data-nosnippet>5257</a>            inner.prune_cutoff,
+<a href=#5258 id=5258 data-nosnippet>5258</a>            EpochNumber::new(<span class="number">100 </span>- RECENT_STAKE_TABLES_LIMIT)
+<a href=#5259 id=5259 data-nosnippet>5259</a>        );
+<a href=#5260 id=5260 data-nosnippet>5260</a>    }
+<a href=#5261 id=5261 data-nosnippet>5261</a>
+<a href=#5262 id=5262 data-nosnippet>5262</a>    <span class="doccomment">/// The block reward of a seeded table equals the one the walk computes for it.
+<a href=#5263 id=5263 data-nosnippet>5263</a>    </span><span class="attr">#[tokio::test(flavor = <span class="string">"multi_thread"</span>, worker_threads = <span class="number">2</span>)]
+<a href=#5264 id=5264 data-nosnippet>5264</a>    </span><span class="kw">async fn </span>seeded_block_reward_equals_walked_block_reward() {
+<a href=#5265 id=5265 data-nosnippet>5265</a>        <span class="kw">let </span>epoch = <span class="number">30</span>;
+<a href=#5266 id=5266 data-nosnippet>5266</a>        <span class="comment">// Differs from the 2 s the reward assumes, so the preceding root's timestamp matters.
+<a href=#5267 id=5267 data-nosnippet>5267</a>        </span><span class="kw">let </span>(preceding, <span class="kw-2">mut </span>roots) = seed_window_roots_spaced(epoch, epoch, <span class="number">3_000</span>).<span class="kw">await</span>;
+<a href=#5268 id=5268 data-nosnippet>5268</a>        <span class="kw">let </span>root = roots.remove(<span class="number">0</span>);
+<a href=#5269 id=5269 data-nosnippet>5269</a>
+<a href=#5270 id=5270 data-nosnippet>5270</a>        <span class="kw">let </span>(walked, walked_coordinator) = seed_window_setup(epoch, epoch).<span class="kw">await</span>;
+<a href=#5271 id=5271 data-nosnippet>5271</a>        put_prefilled(
+<a href=#5272 id=5272 data-nosnippet>5272</a>            <span class="kw-2">&amp;</span>walked,
+<a href=#5273 id=5273 data-nosnippet>5273</a>            epoch - <span class="number">3</span>,
+<a href=#5274 id=5274 data-nosnippet>5274</a>            <span class="prelude-val">Some</span>(StakeTableState::default().commit()),
+<a href=#5275 id=5275 data-nosnippet>5275</a>        );
+<a href=#5276 id=5276 data-nosnippet>5276</a>        put_committee_with_header(
+<a href=#5277 id=5277 data-nosnippet>5277</a>            <span class="kw-2">&amp;</span>walked,
+<a href=#5278 id=5278 data-nosnippet>5278</a>            epoch - <span class="number">1</span>,
+<a href=#5279 id=5279 data-nosnippet>5279</a>            <span class="prelude-val">Some</span>(StakeTableState::default().commit()),
+<a href=#5280 id=5280 data-nosnippet>5280</a>            <span class="prelude-val">Some</span>(RewardAmount::default()),
+<a href=#5281 id=5281 data-nosnippet>5281</a>            <span class="prelude-val">Some</span>(preceding.clone()),
+<a href=#5282 id=5282 data-nosnippet>5282</a>        );
+<a href=#5283 id=5283 data-nosnippet>5283</a>        walked
+<a href=#5284 id=5284 data-nosnippet>5284</a>            .add_epoch_root(root.clone(), <span class="kw-2">&amp;</span>walked_coordinator)
+<a href=#5285 id=5285 data-nosnippet>5285</a>            .<span class="kw">await
+<a href=#5286 id=5286 data-nosnippet>5286</a>            </span>.unwrap();
+<a href=#5287 id=5287 data-nosnippet>5287</a>
+<a href=#5288 id=5288 data-nosnippet>5288</a>        <span class="kw">let </span>(seeded, seeded_coordinator) = seed_window_setup(epoch, epoch).<span class="kw">await</span>;
+<a href=#5289 id=5289 data-nosnippet>5289</a>        seeded
+<a href=#5290 id=5290 data-nosnippet>5290</a>            .install_epoch_roots(<span class="prelude-val">Some</span>(preceding), <span class="macro">vec!</span>[root], <span class="kw-2">&amp;</span>seeded_coordinator)
+<a href=#5291 id=5291 data-nosnippet>5291</a>            .<span class="kw">await
+<a href=#5292 id=5292 data-nosnippet>5292</a>            </span>.unwrap();
+<a href=#5293 id=5293 data-nosnippet>5293</a>
+<a href=#5294 id=5294 data-nosnippet>5294</a>        <span class="kw">let </span>walked_reward = walked.epoch_block_reward(EpochNumber::new(epoch));
+<a href=#5295 id=5295 data-nosnippet>5295</a>        <span class="macro">assert!</span>(walked_reward.is_some());
+<a href=#5296 id=5296 data-nosnippet>5296</a>        <span class="macro">assert_eq!</span>(
+<a href=#5297 id=5297 data-nosnippet>5297</a>            seeded.epoch_block_reward(EpochNumber::new(epoch)),
+<a href=#5298 id=5298 data-nosnippet>5298</a>            walked_reward
+<a href=#5299 id=5299 data-nosnippet>5299</a>        );
+<a href=#5300 id=5300 data-nosnippet>5300</a>    }
+<a href=#5301 id=5301 data-nosnippet>5301</a>
+<a href=#5302 id=5302 data-nosnippet>5302</a>    <span class="doccomment">/// A node holds a key of each scheme, and each epoch names its members by the keys of one
+<a href=#5303 id=5303 data-nosnippet>5303</a>    /// scheme: `latest_account_for` takes the newest epoch that names the node by either key.
+<a href=#5304 id=5304 data-nosnippet>5304</a>    </span><span class="kw">mod </span>latest_account_for {
+<a href=#5305 id=5305 data-nosnippet>5305</a>        <span class="kw">use </span>hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+<a href=#5306 id=5306 data-nosnippet>5306</a>        <span class="kw">use </span>hotshot_types::{
+<a href=#5307 id=5307 data-nosnippet>5307</a>            light_client::StateVerKey, slh_dsa::SlhDsaPubKey,
+<a href=#5308 id=5308 data-nosnippet>5308</a>            traits::signature_key::StateSignatureKey,
+<a href=#5309 id=5309 data-nosnippet>5309</a>        };
 <a href=#5310 id=5310 data-nosnippet>5310</a>
-<a href=#5311 id=5311 data-nosnippet>5311</a>        <span class="attr">#[tokio::test]
-<a href=#5312 id=5312 data-nosnippet>5312</a>        </span><span class="kw">async fn </span>older_bls_epoch_finds_a_node_the_newer_epoch_does_not_name() {
-<a href=#5313 id=5313 data-nosnippet>5313</a>            <span class="kw">let </span>committees = committees_with_stored(<span class="macro">vec!</span>[
-<a href=#5314 id=5314 data-nosnippet>5314</a>                stored(
-<a href=#5315 id=5315 data-nosnippet>5315</a>                    BLS_EPOCH,
-<a href=#5316 id=5316 data-nosnippet>5316</a>                    [validator(<span class="number">0xa1</span>, NODE), validator(<span class="number">0xb1</span>, <span class="number">8</span>)],
-<a href=#5317 id=5317 data-nosnippet>5317</a>                    SchemeId::Bls,
-<a href=#5318 id=5318 data-nosnippet>5318</a>                ),
-<a href=#5319 id=5319 data-nosnippet>5319</a>                stored(
-<a href=#5320 id=5320 data-nosnippet>5320</a>                    SLH_DSA_EPOCH,
-<a href=#5321 id=5321 data-nosnippet>5321</a>                    [validator(<span class="number">0xb2</span>, <span class="number">8</span>), validator(<span class="number">0xc2</span>, <span class="number">9</span>)],
-<a href=#5322 id=5322 data-nosnippet>5322</a>                    SchemeId::SlhDsa,
-<a href=#5323 id=5323 data-nosnippet>5323</a>                ),
-<a href=#5324 id=5324 data-nosnippet>5324</a>            ])
-<a href=#5325 id=5325 data-nosnippet>5325</a>            .<span class="kw">await</span>;
-<a href=#5326 id=5326 data-nosnippet>5326</a>            <span class="kw">let </span>older = Address::repeat_byte(<span class="number">0xa1</span>);
-<a href=#5327 id=5327 data-nosnippet>5327</a>            <span class="macro">assert!</span>(
-<a href=#5328 id=5328 data-nosnippet>5328</a>                committees.snapshot(SLH_DSA_EPOCH).is_some(),
-<a href=#5329 id=5329 data-nosnippet>5329</a>                <span class="string">"the SLH-DSA epoch was not loaded"
-<a href=#5330 id=5330 data-nosnippet>5330</a>            </span>);
-<a href=#5331 id=5331 data-nosnippet>5331</a>
-<a href=#5332 id=5332 data-nosnippet>5332</a>            <span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]), <span class="prelude-val">Some</span>(older));
-<a href=#5333 id=5333 data-nosnippet>5333</a>            <span class="macro">assert_eq!</span>(
-<a href=#5334 id=5334 data-nosnippet>5334</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE), bls_key(NODE)]),
-<a href=#5335 id=5335 data-nosnippet>5335</a>                <span class="prelude-val">Some</span>(older)
-<a href=#5336 id=5336 data-nosnippet>5336</a>            );
-<a href=#5337 id=5337 data-nosnippet>5337</a>        }
-<a href=#5338 id=5338 data-nosnippet>5338</a>
-<a href=#5339 id=5339 data-nosnippet>5339</a>        <span class="attr">#[tokio::test]
-<a href=#5340 id=5340 data-nosnippet>5340</a>        </span><span class="kw">async fn </span>keys_no_loaded_epoch_names_give_none() {
-<a href=#5341 id=5341 data-nosnippet>5341</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
-<a href=#5342 id=5342 data-nosnippet>5342</a>            <span class="kw">let </span>unnamed = <span class="number">99</span>;
-<a href=#5343 id=5343 data-nosnippet>5343</a>            <span class="macro">assert!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]).is_some());
-<a href=#5344 id=5344 data-nosnippet>5344</a>
-<a href=#5345 id=5345 data-nosnippet>5345</a>            <span class="macro">assert_eq!</span>(
-<a href=#5346 id=5346 data-nosnippet>5346</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(unnamed), slh_dsa_key(unnamed)]),
-<a href=#5347 id=5347 data-nosnippet>5347</a>                <span class="prelude-val">None
-<a href=#5348 id=5348 data-nosnippet>5348</a>            </span>);
-<a href=#5349 id=5349 data-nosnippet>5349</a>        }
-<a href=#5350 id=5350 data-nosnippet>5350</a>
-<a href=#5351 id=5351 data-nosnippet>5351</a>        <span class="attr">#[tokio::test]
-<a href=#5352 id=5352 data-nosnippet>5352</a>        </span><span class="kw">async fn </span>no_keys_give_none() {
-<a href=#5353 id=5353 data-nosnippet>5353</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
-<a href=#5354 id=5354 data-nosnippet>5354</a>            <span class="macro">assert!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]).is_some());
-<a href=#5355 id=5355 data-nosnippet>5355</a>
-<a href=#5356 id=5356 data-nosnippet>5356</a>            <span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[]), <span class="prelude-val">None</span>);
-<a href=#5357 id=5357 data-nosnippet>5357</a>        }
-<a href=#5358 id=5358 data-nosnippet>5358</a>
-<a href=#5359 id=5359 data-nosnippet>5359</a>        <span class="doccomment">/// The BLS epoch names the node by its BLS key under the account `0xa1..`, the newer
-<a href=#5360 id=5360 data-nosnippet>5360</a>        /// SLH-DSA epoch by its SLH-DSA key under the account `0xa2..`.
-<a href=#5361 id=5361 data-nosnippet>5361</a>        </span><span class="kw">fn </span>two_epochs_naming_the_node() -&gt; Vec&lt;IndexedStake&gt; {
-<a href=#5362 id=5362 data-nosnippet>5362</a>            <span class="macro">vec!</span>[
-<a href=#5363 id=5363 data-nosnippet>5363</a>                stored(
-<a href=#5364 id=5364 data-nosnippet>5364</a>                    BLS_EPOCH,
-<a href=#5365 id=5365 data-nosnippet>5365</a>                    [validator(<span class="number">0xa1</span>, NODE), validator(<span class="number">0xb1</span>, <span class="number">8</span>)],
-<a href=#5366 id=5366 data-nosnippet>5366</a>                    SchemeId::Bls,
-<a href=#5367 id=5367 data-nosnippet>5367</a>                ),
-<a href=#5368 id=5368 data-nosnippet>5368</a>                stored(
-<a href=#5369 id=5369 data-nosnippet>5369</a>                    SLH_DSA_EPOCH,
-<a href=#5370 id=5370 data-nosnippet>5370</a>                    [validator(<span class="number">0xa2</span>, NODE), validator(<span class="number">0xb2</span>, <span class="number">8</span>)],
-<a href=#5371 id=5371 data-nosnippet>5371</a>                    SchemeId::SlhDsa,
-<a href=#5372 id=5372 data-nosnippet>5372</a>                ),
-<a href=#5373 id=5373 data-nosnippet>5373</a>            ]
-<a href=#5374 id=5374 data-nosnippet>5374</a>        }
-<a href=#5375 id=5375 data-nosnippet>5375</a>
-<a href=#5376 id=5376 data-nosnippet>5376</a>        <span class="doccomment">/// The membership of a chain whose epochs start at 1, after it reloads `stakes` from
-<a href=#5377 id=5377 data-nosnippet>5377</a>        /// storage.
-<a href=#5378 id=5378 data-nosnippet>5378</a>        </span><span class="kw">async fn </span>committees_with_stored(stakes: Vec&lt;IndexedStake&gt;) -&gt; EpochCommittees {
-<a href=#5379 id=5379 data-nosnippet>5379</a>            <span class="kw">let </span><span class="kw-2">mut </span>committees =
-<a href=#5380 id=5380 data-nosnippet>5380</a>                committees_from_first_epoch(EpochNumber::new(<span class="number">1</span>), fetcher_with_latest_stake(stakes));
-<a href=#5381 id=5381 data-nosnippet>5381</a>            committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).<span class="kw">await</span>;
-<a href=#5382 id=5382 data-nosnippet>5382</a>            committees
-<a href=#5383 id=5383 data-nosnippet>5383</a>        }
-<a href=#5384 id=5384 data-nosnippet>5384</a>
-<a href=#5385 id=5385 data-nosnippet>5385</a>        <span class="kw">fn </span>stored&lt;<span class="kw">const </span>N: usize&gt;(
-<a href=#5386 id=5386 data-nosnippet>5386</a>            epoch: EpochNumber,
-<a href=#5387 id=5387 data-nosnippet>5387</a>            validators: [AuthenticatedValidator&lt;BLSPubKey&gt;; N],
-<a href=#5388 id=5388 data-nosnippet>5388</a>            scheme: SchemeId,
-<a href=#5389 id=5389 data-nosnippet>5389</a>        ) -&gt; IndexedStake {
-<a href=#5390 id=5390 data-nosnippet>5390</a>            <span class="kw">let </span>table: AuthenticatedValidatorMap =
-<a href=#5391 id=5391 data-nosnippet>5391</a>                validators.into_iter().map(|v| (v.account, v)).collect();
-<a href=#5392 id=5392 data-nosnippet>5392</a>            (epoch, (table, <span class="prelude-val">None</span>), <span class="prelude-val">None</span>, scheme)
-<a href=#5393 id=5393 data-nosnippet>5393</a>        }
-<a href=#5394 id=5394 data-nosnippet>5394</a>
-<a href=#5395 id=5395 data-nosnippet>5395</a>        <span class="doccomment">/// A validator under the account of `account`, with the BLS key and the SLH-DSA key of
-<a href=#5396 id=5396 data-nosnippet>5396</a>        /// `key_seed`.
-<a href=#5397 id=5397 data-nosnippet>5397</a>        </span><span class="kw">fn </span>validator(account: u8, key_seed: u8) -&gt; AuthenticatedValidator&lt;BLSPubKey&gt; {
-<a href=#5398 id=5398 data-nosnippet>5398</a>            RegisteredValidator {
-<a href=#5399 id=5399 data-nosnippet>5399</a>                account: Address::repeat_byte(account),
-<a href=#5400 id=5400 data-nosnippet>5400</a>                stake_table_key: <span class="prelude-val">Some</span>(BLSPubKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>),
-<a href=#5401 id=5401 data-nosnippet>5401</a>                state_ver_key: <span class="prelude-val">Some</span>(StateVerKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>),
-<a href=#5402 id=5402 data-nosnippet>5402</a>                stake: U256::from(<span class="number">1000</span>),
-<a href=#5403 id=5403 data-nosnippet>5403</a>                commission: <span class="number">500</span>,
-<a href=#5404 id=5404 data-nosnippet>5404</a>                delegators: Default::default(),
-<a href=#5405 id=5405 data-nosnippet>5405</a>                authenticated: <span class="bool-val">true</span>,
-<a href=#5406 id=5406 data-nosnippet>5406</a>                x25519_key: <span class="prelude-val">None</span>,
-<a href=#5407 id=5407 data-nosnippet>5407</a>                p2p_addr: <span class="prelude-val">None</span>,
-<a href=#5408 id=5408 data-nosnippet>5408</a>                slh_dsa_key: <span class="prelude-val">Some</span>(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
-<a href=#5409 id=5409 data-nosnippet>5409</a>            }
-<a href=#5410 id=5410 data-nosnippet>5410</a>            .try_into()
-<a href=#5411 id=5411 data-nosnippet>5411</a>            .expect(<span class="string">"an authenticated validator with keys"</span>)
-<a href=#5412 id=5412 data-nosnippet>5412</a>        }
-<a href=#5413 id=5413 data-nosnippet>5413</a>
-<a href=#5414 id=5414 data-nosnippet>5414</a>        <span class="kw">fn </span>bls_key(key_seed: u8) -&gt; PubKey {
-<a href=#5415 id=5415 data-nosnippet>5415</a>            PubKey::Bls(BLSPubKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>)
-<a href=#5416 id=5416 data-nosnippet>5416</a>        }
-<a href=#5417 id=5417 data-nosnippet>5417</a>
-<a href=#5418 id=5418 data-nosnippet>5418</a>        <span class="kw">fn </span>slh_dsa_key(key_seed: u8) -&gt; PubKey {
-<a href=#5419 id=5419 data-nosnippet>5419</a>            PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap())
-<a href=#5420 id=5420 data-nosnippet>5420</a>        }
-<a href=#5421 id=5421 data-nosnippet>5421</a>
-<a href=#5422 id=5422 data-nosnippet>5422</a>        <span class="kw">fn </span>slh_dsa_bytes(key_seed: u8) -&gt; [u8; <span class="number">32</span>] {
-<a href=#5423 id=5423 data-nosnippet>5423</a>            <span class="kw">let </span><span class="kw-2">mut </span>bytes = [key_seed; <span class="number">32</span>];
-<a href=#5424 id=5424 data-nosnippet>5424</a>            bytes[<span class="number">31</span>] = <span class="number">0x5a</span>;
-<a href=#5425 id=5425 data-nosnippet>5425</a>            bytes
-<a href=#5426 id=5426 data-nosnippet>5426</a>        }
-<a href=#5427 id=5427 data-nosnippet>5427</a>    }
-<a href=#5428 id=5428 data-nosnippet>5428</a>}
+<a href=#5311 id=5311 data-nosnippet>5311</a>        <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#5312 id=5312 data-nosnippet>5312</a>        <span class="kw">use </span><span class="kw">crate</span>::v0_3::{IndexedStake, RegisteredValidator};
+<a href=#5313 id=5313 data-nosnippet>5313</a>
+<a href=#5314 id=5314 data-nosnippet>5314</a>        <span class="doccomment">/// The older stored epoch, whose table names its members by BLS key.
+<a href=#5315 id=5315 data-nosnippet>5315</a>        </span><span class="kw">const </span>BLS_EPOCH: EpochNumber = EpochNumber::new(<span class="number">3</span>);
+<a href=#5316 id=5316 data-nosnippet>5316</a>        <span class="doccomment">/// The newer stored epoch, whose table names its members by SLH-DSA key.
+<a href=#5317 id=5317 data-nosnippet>5317</a>        </span><span class="kw">const </span>SLH_DSA_EPOCH: EpochNumber = EpochNumber::new(<span class="number">4</span>);
+<a href=#5318 id=5318 data-nosnippet>5318</a>
+<a href=#5319 id=5319 data-nosnippet>5319</a>        <span class="doccomment">/// The key seed of the node under test.
+<a href=#5320 id=5320 data-nosnippet>5320</a>        </span><span class="kw">const </span>NODE: u8 = <span class="number">7</span>;
+<a href=#5321 id=5321 data-nosnippet>5321</a>
+<a href=#5322 id=5322 data-nosnippet>5322</a>        <span class="attr">#[tokio::test]
+<a href=#5323 id=5323 data-nosnippet>5323</a>        </span><span class="kw">async fn </span>newest_epoch_wins_whatever_the_order_of_the_keys() {
+<a href=#5324 id=5324 data-nosnippet>5324</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
+<a href=#5325 id=5325 data-nosnippet>5325</a>            <span class="kw">let </span>older = Address::repeat_byte(<span class="number">0xa1</span>);
+<a href=#5326 id=5326 data-nosnippet>5326</a>            <span class="kw">let </span>newer = Address::repeat_byte(<span class="number">0xa2</span>);
+<a href=#5327 id=5327 data-nosnippet>5327</a>            <span class="comment">// Each epoch names the node by its key of the epoch's scheme only.
+<a href=#5328 id=5328 data-nosnippet>5328</a>            </span><span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]), <span class="prelude-val">Some</span>(older));
+<a href=#5329 id=5329 data-nosnippet>5329</a>            <span class="macro">assert_eq!</span>(
+<a href=#5330 id=5330 data-nosnippet>5330</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE)]),
+<a href=#5331 id=5331 data-nosnippet>5331</a>                <span class="prelude-val">Some</span>(newer)
+<a href=#5332 id=5332 data-nosnippet>5332</a>            );
+<a href=#5333 id=5333 data-nosnippet>5333</a>
+<a href=#5334 id=5334 data-nosnippet>5334</a>            <span class="macro">assert_eq!</span>(
+<a href=#5335 id=5335 data-nosnippet>5335</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE), bls_key(NODE)]),
+<a href=#5336 id=5336 data-nosnippet>5336</a>                <span class="prelude-val">Some</span>(newer),
+<a href=#5337 id=5337 data-nosnippet>5337</a>                <span class="string">"SLH-DSA key first"
+<a href=#5338 id=5338 data-nosnippet>5338</a>            </span>);
+<a href=#5339 id=5339 data-nosnippet>5339</a>            <span class="macro">assert_eq!</span>(
+<a href=#5340 id=5340 data-nosnippet>5340</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE), slh_dsa_key(NODE)]),
+<a href=#5341 id=5341 data-nosnippet>5341</a>                <span class="prelude-val">Some</span>(newer),
+<a href=#5342 id=5342 data-nosnippet>5342</a>                <span class="string">"BLS key first"
+<a href=#5343 id=5343 data-nosnippet>5343</a>            </span>);
+<a href=#5344 id=5344 data-nosnippet>5344</a>        }
+<a href=#5345 id=5345 data-nosnippet>5345</a>
+<a href=#5346 id=5346 data-nosnippet>5346</a>        <span class="attr">#[tokio::test]
+<a href=#5347 id=5347 data-nosnippet>5347</a>        </span><span class="kw">async fn </span>older_bls_epoch_finds_a_node_the_newer_epoch_does_not_name() {
+<a href=#5348 id=5348 data-nosnippet>5348</a>            <span class="kw">let </span>committees = committees_with_stored(<span class="macro">vec!</span>[
+<a href=#5349 id=5349 data-nosnippet>5349</a>                stored(
+<a href=#5350 id=5350 data-nosnippet>5350</a>                    BLS_EPOCH,
+<a href=#5351 id=5351 data-nosnippet>5351</a>                    [validator(<span class="number">0xa1</span>, NODE), validator(<span class="number">0xb1</span>, <span class="number">8</span>)],
+<a href=#5352 id=5352 data-nosnippet>5352</a>                    SchemeId::Bls,
+<a href=#5353 id=5353 data-nosnippet>5353</a>                ),
+<a href=#5354 id=5354 data-nosnippet>5354</a>                stored(
+<a href=#5355 id=5355 data-nosnippet>5355</a>                    SLH_DSA_EPOCH,
+<a href=#5356 id=5356 data-nosnippet>5356</a>                    [validator(<span class="number">0xb2</span>, <span class="number">8</span>), validator(<span class="number">0xc2</span>, <span class="number">9</span>)],
+<a href=#5357 id=5357 data-nosnippet>5357</a>                    SchemeId::SlhDsa,
+<a href=#5358 id=5358 data-nosnippet>5358</a>                ),
+<a href=#5359 id=5359 data-nosnippet>5359</a>            ])
+<a href=#5360 id=5360 data-nosnippet>5360</a>            .<span class="kw">await</span>;
+<a href=#5361 id=5361 data-nosnippet>5361</a>            <span class="kw">let </span>older = Address::repeat_byte(<span class="number">0xa1</span>);
+<a href=#5362 id=5362 data-nosnippet>5362</a>            <span class="macro">assert!</span>(
+<a href=#5363 id=5363 data-nosnippet>5363</a>                committees.snapshot(SLH_DSA_EPOCH).is_some(),
+<a href=#5364 id=5364 data-nosnippet>5364</a>                <span class="string">"the SLH-DSA epoch was not loaded"
+<a href=#5365 id=5365 data-nosnippet>5365</a>            </span>);
+<a href=#5366 id=5366 data-nosnippet>5366</a>
+<a href=#5367 id=5367 data-nosnippet>5367</a>            <span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]), <span class="prelude-val">Some</span>(older));
+<a href=#5368 id=5368 data-nosnippet>5368</a>            <span class="macro">assert_eq!</span>(
+<a href=#5369 id=5369 data-nosnippet>5369</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[slh_dsa_key(NODE), bls_key(NODE)]),
+<a href=#5370 id=5370 data-nosnippet>5370</a>                <span class="prelude-val">Some</span>(older)
+<a href=#5371 id=5371 data-nosnippet>5371</a>            );
+<a href=#5372 id=5372 data-nosnippet>5372</a>        }
+<a href=#5373 id=5373 data-nosnippet>5373</a>
+<a href=#5374 id=5374 data-nosnippet>5374</a>        <span class="attr">#[tokio::test]
+<a href=#5375 id=5375 data-nosnippet>5375</a>        </span><span class="kw">async fn </span>keys_no_loaded_epoch_names_give_none() {
+<a href=#5376 id=5376 data-nosnippet>5376</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
+<a href=#5377 id=5377 data-nosnippet>5377</a>            <span class="kw">let </span>unnamed = <span class="number">99</span>;
+<a href=#5378 id=5378 data-nosnippet>5378</a>            <span class="macro">assert!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]).is_some());
+<a href=#5379 id=5379 data-nosnippet>5379</a>
+<a href=#5380 id=5380 data-nosnippet>5380</a>            <span class="macro">assert_eq!</span>(
+<a href=#5381 id=5381 data-nosnippet>5381</a>                committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(unnamed), slh_dsa_key(unnamed)]),
+<a href=#5382 id=5382 data-nosnippet>5382</a>                <span class="prelude-val">None
+<a href=#5383 id=5383 data-nosnippet>5383</a>            </span>);
+<a href=#5384 id=5384 data-nosnippet>5384</a>        }
+<a href=#5385 id=5385 data-nosnippet>5385</a>
+<a href=#5386 id=5386 data-nosnippet>5386</a>        <span class="attr">#[tokio::test]
+<a href=#5387 id=5387 data-nosnippet>5387</a>        </span><span class="kw">async fn </span>no_keys_give_none() {
+<a href=#5388 id=5388 data-nosnippet>5388</a>            <span class="kw">let </span>committees = committees_with_stored(two_epochs_naming_the_node()).<span class="kw">await</span>;
+<a href=#5389 id=5389 data-nosnippet>5389</a>            <span class="macro">assert!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[bls_key(NODE)]).is_some());
+<a href=#5390 id=5390 data-nosnippet>5390</a>
+<a href=#5391 id=5391 data-nosnippet>5391</a>            <span class="macro">assert_eq!</span>(committees.latest_account_for(<span class="kw-2">&amp;</span>[]), <span class="prelude-val">None</span>);
+<a href=#5392 id=5392 data-nosnippet>5392</a>        }
+<a href=#5393 id=5393 data-nosnippet>5393</a>
+<a href=#5394 id=5394 data-nosnippet>5394</a>        <span class="doccomment">/// The BLS epoch names the node by its BLS key under the account `0xa1..`, the newer
+<a href=#5395 id=5395 data-nosnippet>5395</a>        /// SLH-DSA epoch by its SLH-DSA key under the account `0xa2..`.
+<a href=#5396 id=5396 data-nosnippet>5396</a>        </span><span class="kw">fn </span>two_epochs_naming_the_node() -&gt; Vec&lt;IndexedStake&gt; {
+<a href=#5397 id=5397 data-nosnippet>5397</a>            <span class="macro">vec!</span>[
+<a href=#5398 id=5398 data-nosnippet>5398</a>                stored(
+<a href=#5399 id=5399 data-nosnippet>5399</a>                    BLS_EPOCH,
+<a href=#5400 id=5400 data-nosnippet>5400</a>                    [validator(<span class="number">0xa1</span>, NODE), validator(<span class="number">0xb1</span>, <span class="number">8</span>)],
+<a href=#5401 id=5401 data-nosnippet>5401</a>                    SchemeId::Bls,
+<a href=#5402 id=5402 data-nosnippet>5402</a>                ),
+<a href=#5403 id=5403 data-nosnippet>5403</a>                stored(
+<a href=#5404 id=5404 data-nosnippet>5404</a>                    SLH_DSA_EPOCH,
+<a href=#5405 id=5405 data-nosnippet>5405</a>                    [validator(<span class="number">0xa2</span>, NODE), validator(<span class="number">0xb2</span>, <span class="number">8</span>)],
+<a href=#5406 id=5406 data-nosnippet>5406</a>                    SchemeId::SlhDsa,
+<a href=#5407 id=5407 data-nosnippet>5407</a>                ),
+<a href=#5408 id=5408 data-nosnippet>5408</a>            ]
+<a href=#5409 id=5409 data-nosnippet>5409</a>        }
+<a href=#5410 id=5410 data-nosnippet>5410</a>
+<a href=#5411 id=5411 data-nosnippet>5411</a>        <span class="doccomment">/// The membership of a chain whose epochs start at 1, after it reloads `stakes` from
+<a href=#5412 id=5412 data-nosnippet>5412</a>        /// storage.
+<a href=#5413 id=5413 data-nosnippet>5413</a>        </span><span class="kw">async fn </span>committees_with_stored(stakes: Vec&lt;IndexedStake&gt;) -&gt; EpochCommittees {
+<a href=#5414 id=5414 data-nosnippet>5414</a>            <span class="kw">let </span><span class="kw-2">mut </span>committees =
+<a href=#5415 id=5415 data-nosnippet>5415</a>                committees_from_first_epoch(EpochNumber::new(<span class="number">1</span>), fetcher_with_latest_stake(stakes));
+<a href=#5416 id=5416 data-nosnippet>5416</a>            committees.reload_stake(RECENT_STAKE_TABLES_LIMIT).<span class="kw">await</span>;
+<a href=#5417 id=5417 data-nosnippet>5417</a>            committees
+<a href=#5418 id=5418 data-nosnippet>5418</a>        }
+<a href=#5419 id=5419 data-nosnippet>5419</a>
+<a href=#5420 id=5420 data-nosnippet>5420</a>        <span class="kw">fn </span>stored&lt;<span class="kw">const </span>N: usize&gt;(
+<a href=#5421 id=5421 data-nosnippet>5421</a>            epoch: EpochNumber,
+<a href=#5422 id=5422 data-nosnippet>5422</a>            validators: [AuthenticatedValidator&lt;BLSPubKey&gt;; N],
+<a href=#5423 id=5423 data-nosnippet>5423</a>            scheme: SchemeId,
+<a href=#5424 id=5424 data-nosnippet>5424</a>        ) -&gt; IndexedStake {
+<a href=#5425 id=5425 data-nosnippet>5425</a>            <span class="kw">let </span>table: AuthenticatedValidatorMap =
+<a href=#5426 id=5426 data-nosnippet>5426</a>                validators.into_iter().map(|v| (v.account, v)).collect();
+<a href=#5427 id=5427 data-nosnippet>5427</a>            (epoch, (table, <span class="prelude-val">None</span>), <span class="prelude-val">None</span>, scheme)
+<a href=#5428 id=5428 data-nosnippet>5428</a>        }
+<a href=#5429 id=5429 data-nosnippet>5429</a>
+<a href=#5430 id=5430 data-nosnippet>5430</a>        <span class="doccomment">/// A validator under the account of `account`, with the BLS key and the SLH-DSA key of
+<a href=#5431 id=5431 data-nosnippet>5431</a>        /// `key_seed`.
+<a href=#5432 id=5432 data-nosnippet>5432</a>        </span><span class="kw">fn </span>validator(account: u8, key_seed: u8) -&gt; AuthenticatedValidator&lt;BLSPubKey&gt; {
+<a href=#5433 id=5433 data-nosnippet>5433</a>            RegisteredValidator {
+<a href=#5434 id=5434 data-nosnippet>5434</a>                account: Address::repeat_byte(account),
+<a href=#5435 id=5435 data-nosnippet>5435</a>                stake_table_key: <span class="prelude-val">Some</span>(BLSPubKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>),
+<a href=#5436 id=5436 data-nosnippet>5436</a>                state_ver_key: <span class="prelude-val">Some</span>(StateVerKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>),
+<a href=#5437 id=5437 data-nosnippet>5437</a>                stake: U256::from(<span class="number">1000</span>),
+<a href=#5438 id=5438 data-nosnippet>5438</a>                commission: <span class="number">500</span>,
+<a href=#5439 id=5439 data-nosnippet>5439</a>                delegators: Default::default(),
+<a href=#5440 id=5440 data-nosnippet>5440</a>                authenticated: <span class="bool-val">true</span>,
+<a href=#5441 id=5441 data-nosnippet>5441</a>                x25519_key: <span class="prelude-val">None</span>,
+<a href=#5442 id=5442 data-nosnippet>5442</a>                p2p_addr: <span class="prelude-val">None</span>,
+<a href=#5443 id=5443 data-nosnippet>5443</a>                slh_dsa_key: <span class="prelude-val">Some</span>(SlhDsaKeyBytes::from(slh_dsa_bytes(key_seed))),
+<a href=#5444 id=5444 data-nosnippet>5444</a>            }
+<a href=#5445 id=5445 data-nosnippet>5445</a>            .try_into()
+<a href=#5446 id=5446 data-nosnippet>5446</a>            .expect(<span class="string">"an authenticated validator with keys"</span>)
+<a href=#5447 id=5447 data-nosnippet>5447</a>        }
+<a href=#5448 id=5448 data-nosnippet>5448</a>
+<a href=#5449 id=5449 data-nosnippet>5449</a>        <span class="kw">fn </span>bls_key(key_seed: u8) -&gt; PubKey {
+<a href=#5450 id=5450 data-nosnippet>5450</a>            PubKey::Bls(BLSPubKey::generated_from_seed_indexed([key_seed; <span class="number">32</span>], <span class="number">0</span>).<span class="number">0</span>)
+<a href=#5451 id=5451 data-nosnippet>5451</a>        }
+<a href=#5452 id=5452 data-nosnippet>5452</a>
+<a href=#5453 id=5453 data-nosnippet>5453</a>        <span class="kw">fn </span>slh_dsa_key(key_seed: u8) -&gt; PubKey {
+<a href=#5454 id=5454 data-nosnippet>5454</a>            PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_dsa_bytes(key_seed).as_slice()).unwrap())
+<a href=#5455 id=5455 data-nosnippet>5455</a>        }
+<a href=#5456 id=5456 data-nosnippet>5456</a>
+<a href=#5457 id=5457 data-nosnippet>5457</a>        <span class="kw">fn </span>slh_dsa_bytes(key_seed: u8) -&gt; [u8; <span class="number">32</span>] {
+<a href=#5458 id=5458 data-nosnippet>5458</a>            <span class="kw">let </span><span class="kw-2">mut </span>bytes = [key_seed; <span class="number">32</span>];
+<a href=#5459 id=5459 data-nosnippet>5459</a>            bytes[<span class="number">31</span>] = <span class="number">0x5a</span>;
+<a href=#5460 id=5460 data-nosnippet>5460</a>            bytes
+<a href=#5461 id=5461 data-nosnippet>5461</a>        }
+<a href=#5462 id=5462 data-nosnippet>5462</a>    }
+<a href=#5463 id=5463 data-nosnippet>5463</a>}
 </code></pre></div></section></main></body></html>
