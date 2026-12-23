@@ -8,7 +8,7 @@ features they need explicitly in their manifests.
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | espresso-types              | `node`        | L1 client, persistence traits, Fetcher L1 methods, block proposal, full alloy                                                           |
 | hotshot-metrics             | `prometheus`  | the Prometheus backend (`PrometheusMetrics`); the `Metrics` traits and `NoMetrics` stay                                                 |
-| hotshot-types               | `openssl`     | SLH-DSA and Ed448 key generation, signing and verification through OpenSSL; without it `fips205` verifies SLH-DSA; the types stay       |
+| hotshot-types               | `openssl`     | SLH-DSA and Ed448 key generation, signing and verification through OpenSSL; without it `fips205` and `crrl` verify; the types stay      |
 | hotshot-query-service-types | `sqlx`, `web` | sql storage types; events-service error conversion and `http_client::ClientError` impl (error types stay unconditional via disco-types) |
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
@@ -68,9 +68,20 @@ const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 ## Footguns: Ed448 without `openssl`
 
-The same feature gates Ed448 in `hotshot_types::ed448`. Without it, keys and signatures still parse, compare and
-serialize, but `Ed448PubKey::verify` and `Ed448PrivKey::sign` return `Error::Unsupported`, and so does parsing a secret
-key, which derives its public key. Key generation is compiled out. A zkVM build cannot check Ed448 signatures yet.
+The same feature gates Ed448 in `hotshot_types::ed448`. Without it, `Ed448PubKey::verify` verifies with the `crrl`
+crate, which is plain Rust, so a zkVM build checks Ed448 signatures. `Ed448PrivKey::sign` returns `Error::Unsupported`,
+and so does parsing a secret key, which derives its public key. Key generation is compiled out.
+
+As for SLH-DSA, a zkVM light client matches the nodes only while `crrl` and OpenSSL agree on every input. Both check the
+cofactored equation of RFC 8032, but crrl decodes the two points with x = 0 (the identity and the point of order 2),
+which OpenSSL's decoder refuses: `ed448/pure.rs` refuses those two encodings, as a key and as R, before it calls crrl.
+The tests in `crates/hotshot/types/src/ed448/tests.rs` run both backends on crafted inputs on which two RFC 8032
+verifiers can disagree (torsion in R or in the key, small-order points, non-canonical encodings, S not below L), on
+random corruptions, and against crrl's own signing. That is evidence, not a proof.
+
+`crrl` is a dependency in every build, pinned to one version, with only its `ed448` feature: an upgrade must pass those
+tests again. It pulls `sha2` and `sha3` with their `std` feature, which the SP1 target provides. `SUPPORTED` above
+covers Ed448 too: a node built without the feature would verify with `crrl` where the rest of the network uses OpenSSL.
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses

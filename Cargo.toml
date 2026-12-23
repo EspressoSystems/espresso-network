@@ -165,6 +165,9 @@ committable = { git = "https://github.com/EspressoSystems/commit.git", features 
     "ark-serialize",
 ] }
 criterion = "0.8.1"
+# Ed448 verification for builds without OpenSSL. Pinned: its agreement with OpenSSL is tested
+# for this version. Only the `ed448` feature, so the crate's other curves are not compiled.
+crrl = { version = "=0.9.0", default-features = false, features = ["ed448"] }
 csv = "1"
 custom_debug = "0.6"
 dashmap = "6"

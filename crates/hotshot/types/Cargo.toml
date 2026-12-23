@@ -14,7 +14,7 @@ path = "bin/mnemonic.rs"
 gpu-vid = ["jf-advz/gpu-vid"]
 # SLH-DSA and Ed448 signing and verification through OpenSSL; leave off for
 # constrained targets (e.g. SP1 zkVM), where OpenSSL does not build. Without it
-# `fips205` verifies SLH-DSA, Ed448 does not verify, and nothing signs.
+# `fips205` verifies SLH-DSA, `crrl` verifies Ed448, and nothing signs.
 openssl = ["dep:foreign-types", "dep:openssl", "dep:openssl-sys"]
 rlp = ["alloy-primitives/rlp", "alloy-rlp"]
 test-srs = ["jf-advz/test-srs"]
@@ -36,6 +36,9 @@ bs58 = { workspace = true }
 clap = { workspace = true }
 cliquenet-types = { workspace = true }
 committable = { workspace = true }
+# Ed448 verification for builds without `openssl`. The workspace entry pins the
+# version and turns on only the `ed448` feature.
+crrl = { workspace = true }
 derive_more = { workspace = true }
 digest = { workspace = true }
 displaydoc = { workspace = true }
