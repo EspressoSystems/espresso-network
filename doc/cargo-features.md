@@ -13,6 +13,7 @@ features they need explicitly in their manifests.
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
 
+- `light-client/client` enables `hotshot-types/openssl` for native SLH-DSA certificate verification.
 - `espresso-types/testing` implies `node`. `light-client/testing` implies `client` but not `rlp`.
   `espresso-utils/testing` implies nothing; request `full` alongside it where needed.
 - Types, serde, `Committable` impls, the `SeqTypes: NodeType` impl and pure validation compile without `node`.

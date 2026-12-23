@@ -48,6 +48,7 @@ where
 
 struct Inner<T: NodeType, S> {
     table: S,
+    signing_quorum: Option<Vec<PeerConfig<T>>>,
     /// The SLH-DSA key registered for each validator, by its BLS key, for every epoch.
     registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     first_epoch: EpochNumber,
@@ -91,6 +92,7 @@ where
                     quorum_members.into_iter().map(Into::into).collect(),
                     da_members.into_iter().map(Into::into).collect(),
                 ),
+                signing_quorum: None,
                 registered_keys: Arc::default(),
                 first_epoch,
                 epochs: HashSet::new(),
@@ -130,6 +132,12 @@ where
             *first_epoch,
             committee.into_iter().map(Into::into).collect(),
         );
+    }
+
+    /// The registered validators named by their SLH-DSA keys, for roots at the signing version.
+    #[cfg(feature = "openssl")]
+    pub(crate) fn set_signing_quorum(&self, quorum: Vec<PeerConfig<T>>) {
+        self.inner.write().signing_quorum = Some(quorum);
     }
 
     /// Record `slh_dsa_key` as the SLH-DSA key registered for the validator that
@@ -247,6 +255,12 @@ where
         let epoch = epoch_from_block_number(hdr.block_number(), *self.epoch_height) + 2;
 
         let mut inner = self.inner.write();
+        if hdr.version() >= versions::SLH_DSA_VERSION
+            && let Some(quorum) = &inner.signing_quorum
+        {
+            let entries = quorum.iter().cloned().map(Into::into).collect();
+            inner.table.add_quorum_committee(epoch, entries);
+        }
         inner.epochs.insert(EpochNumber::new(epoch));
         inner.table.add_epoch_root(epoch);
 
