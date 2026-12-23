@@ -20,6 +20,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    ops::RangeInclusive,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -66,10 +67,15 @@ const WITHHELD_EPOCH: EpochNumber = EpochNumber::new(3);
 const BLIND_NODE: usize = 1;
 /// Views whose votes do not reach every node: those of `WITHHELD_EPOCH`
 /// between its first and its root.
-const BLIND_VIEWS: std::ops::RangeInclusive<u64> = 22..=24;
-/// The only node that receives the votes of `BLIND_VIEWS`, where the others
-/// have to fetch the certificate. It leads none of the views that follow one
-/// of them, so each of those is led by a node that had to fetch.
+const BLIND_VIEWS: RangeInclusive<u64> = 22..=24;
+/// The first view of `WITHHELD_EPOCH`: the first whose certificates are
+/// announced and not relayed, and whose hints and requests come under
+/// SLH-DSA keys.
+const SWITCH_VIEW: u64 = (WITHHELD_EPOCH.u64() - 1) * EPOCH_HEIGHT + 1;
+/// The only node that receives the votes of `BLIND_VIEWS` or of
+/// `SWITCH_VIEW`, where the others have to fetch the certificate. It leads
+/// none of the views that follow one of them, so each of those is led by a
+/// node that had to fetch.
 const HOLDER: usize = 1;
 /// Five views past `BLIND_VIEWS`.
 const TARGET_PAST_BLIND_VIEWS: usize = 29;
@@ -157,18 +163,22 @@ fn recording(
 }
 
 fn is_blind_vote1(message: &WireMessage) -> bool {
+    is_vote1_of(&BLIND_VIEWS, message)
+}
+
+fn is_vote1_of(views: &RangeInclusive<u64>, message: &WireMessage) -> bool {
     matches!(
         &message.message_type,
         MessageType::Consensus(ConsensusMessage::Vote1(vote))
-            if BLIND_VIEWS.contains(&vote.view_number())
+            if views.contains(&vote.view_number())
     )
 }
 
-fn is_blind_vote2(message: &WireMessage) -> bool {
+fn is_vote2_of(views: &RangeInclusive<u64>, message: &WireMessage) -> bool {
     matches!(
         &message.message_type,
         MessageType::Consensus(ConsensusMessage::Vote2(vote))
-            if BLIND_VIEWS.contains(&vote.view_number())
+            if views.contains(&vote.view_number())
     )
 }
 
@@ -254,8 +264,26 @@ async fn certificates_are_relayed_until_the_withheld_epoch() {
 /// node that had the votes, proposes on the block without a timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_without_vote1s_fetch_the_certificate() {
+    fetch_the_certificate1s_of(BLIND_VIEWS).await;
+}
+
+/// The same at the first view of `WITHHELD_EPOCH`. The certificate of the
+/// view before it was relayed under BLS keys, and this is the first that a
+/// node has to ask for, of a peer it knows by its SLH-DSA key only from this
+/// epoch on.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_without_vote1s_fetch_the_first_withheld_certificate() {
+    fetch_the_certificate1s_of(SWITCH_VIEW..=SWITCH_VIEW).await;
+}
+
+/// Run with the vote1s of `views` reaching `HOLDER` only, and check that the
+/// others asked for each `Certificate1` under their SLH-DSA keys, in time.
+async fn fetch_the_certificate1s_of(views: RangeInclusive<u64>) {
     let seen = Arc::<Mutex<Seen>>::default();
-    let blind = |node, message: &WireMessage| node != HOLDER && is_blind_vote1(message);
+    let blind = {
+        let views = views.clone();
+        move |node, message: &WireMessage| node != HOLDER && is_vote1_of(&views, message)
+    };
 
     let mut runner = DualKeyRunner::builder()
         .num_nodes(NUM_NODES)
@@ -273,7 +301,7 @@ async fn nodes_without_vote1s_fetch_the_certificate() {
     let everyone: BTreeSet<_> = (0..NUM_NODES).map(slh_dsa_key).collect();
     let mut others = everyone.clone();
     others.remove(&slh_dsa_key(HOLDER));
-    for view in BLIND_VIEWS.map(ViewNumber::new) {
+    for view in views.map(ViewNumber::new) {
         let fetched_by: BTreeSet<_> = seen
             .requested
             .iter()
@@ -385,8 +413,24 @@ async fn node_without_vote1s_or_hints_follows_by_the_next_proposal() {
 /// it, and decides the view with it rather than with a later certificate.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_without_vote2s_fetch_the_certificate() {
+    fetch_the_certificate2s_of(BLIND_VIEWS).await;
+}
+
+/// The same at the first view of `WITHHELD_EPOCH`, as for its `Certificate1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_without_vote2s_fetch_the_first_withheld_certificate() {
+    fetch_the_certificate2s_of(SWITCH_VIEW..=SWITCH_VIEW).await;
+}
+
+/// Run with the vote2s of `views` reaching `HOLDER` only, and check that the
+/// others asked for each `Certificate2` under their SLH-DSA keys and that
+/// every node decided each view with it.
+async fn fetch_the_certificate2s_of(views: RangeInclusive<u64>) {
     let seen = Arc::<Mutex<Seen>>::default();
-    let blind = |node, message: &WireMessage| node != HOLDER && is_blind_vote2(message);
+    let blind = {
+        let views = views.clone();
+        move |node, message: &WireMessage| node != HOLDER && is_vote2_of(&views, message)
+    };
 
     let mut runner = DualKeyRunner::builder()
         .num_nodes(NUM_NODES)
@@ -399,11 +443,27 @@ async fn nodes_without_vote2s_fetch_the_certificate() {
     runner.run().await.unwrap();
     assert_no_timeouts(&runner);
 
-    assert_relayed_until_the_withheld_epoch(&seen.lock().unwrap());
-    // The runner stores the certificate a node decides with under the newest
-    // view decided, so a view decided with a later certificate has none.
-    for (node, storage) in runner.node_storages().iter().enumerate() {
-        for view in BLIND_VIEWS.map(ViewNumber::new) {
+    let requested = {
+        let seen = seen.lock().unwrap();
+        assert_relayed_until_the_withheld_epoch(&seen);
+        seen.requested.clone()
+    };
+    let mut others: BTreeSet<_> = (0..NUM_NODES).map(slh_dsa_key).collect();
+    others.remove(&slh_dsa_key(HOLDER));
+    for view in views.map(ViewNumber::new) {
+        let fetched_by: BTreeSet<_> = requested
+            .iter()
+            .filter(|(_, id)| id.kind == CertificateKind::Certificate2 && id.view == view)
+            .map(|(requester, _)| *requester)
+            .collect();
+        assert_eq!(
+            fetched_by, others,
+            "who asked for the Certificate2 of {view}"
+        );
+        // The runner stores the certificate a node decides with under the
+        // newest view decided, so a view decided with a later certificate
+        // has none.
+        for (node, storage) in runner.node_storages().iter().enumerate() {
             let decided_with = storage.cert2(view).await.map(|cert2| cert2.view_number());
             assert_eq!(decided_with, Some(view), "node {node}");
         }
