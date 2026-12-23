@@ -98,15 +98,11 @@ impl Ed448PubKey {
     /// With the `openssl` feature OpenSSL checks the signature, and without it the `crrl` crate.
     /// The two must give the same verdict on every input.
     pub fn verify(&self, message: &[u8], signature: &Ed448Signature) -> Result<(), Error> {
-        if self.has_small_order() {
-            return Err(Error::InvalidSignature);
-        }
-
         #[cfg(feature = "openssl")]
-        return ossl::verify(self, message, signature);
+        return self.verify_with(ossl::verify, message, signature);
 
         #[cfg(not(feature = "openssl"))]
-        pure::verify(self, message, signature)
+        self.verify_with(pure::verify, message, signature)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -120,6 +116,20 @@ impl Ed448PubKey {
     /// sits here, before the backend, so that every backend refuses the four canonical
     /// encodings. The other encodings of these points do not decode under RFC 8032, so each
     /// backend refuses them itself: OpenSSL and crrl do, and the tests pin it.
+    /// The small-order check, then `backend`: [`Self::verify`] with the backend of either build.
+    /// A build's tests have only one of the two in `verify`, so they call this with the other.
+    fn verify_with(
+        &self,
+        backend: Backend,
+        message: &[u8],
+        signature: &Ed448Signature,
+    ) -> Result<(), Error> {
+        if self.has_small_order() {
+            return Err(Error::InvalidSignature);
+        }
+        backend(self, message, signature)
+    }
+
     fn has_small_order(&self) -> bool {
         SMALL_ORDER_KEYS.contains(&self.0)
     }
@@ -287,6 +297,9 @@ impl Drop for Ed448PrivKey {
 
 /// The canonical encodings of the points of order 1, 2 and 4: (0, 1), (0, -1), (1, 0) and
 /// (-1, 0). RFC 8032 decodes no other encoding of them.
+/// A verifier: `ossl::verify` with the `openssl` feature, `pure::verify` without it.
+type Backend = fn(&Ed448PubKey, &[u8], &Ed448Signature) -> Result<(), Error>;
+
 const SMALL_ORDER_KEYS: [[u8; Ed448PubKey::LEN]; 4] =
     [IDENTITY, ORDER_TWO, ORDER_FOUR[0], ORDER_FOUR[1]];
 
