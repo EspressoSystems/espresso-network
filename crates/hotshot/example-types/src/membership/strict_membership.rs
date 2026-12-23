@@ -1,6 +1,7 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::{self, Debug},
+    hash::Hash,
     sync::Arc,
 };
 
@@ -18,7 +19,7 @@ use hotshot_types::{
         election::{GenesisStakeTables, Membership, MembershipSnapshot, NoStakeTableHash},
         leaf_fetcher_network::LeafFetcherNetwork,
         node_implementation::NodeType,
-        signature_key::StakeTableEntryType,
+        signature_key::{SchemeId, SignatureKey, StakeTableEntryType},
     },
     utils::{epoch_from_block_number, root_block_in_epoch, transition_block_for_epoch},
 };
@@ -47,6 +48,9 @@ where
 
 struct Inner<T: NodeType, S> {
     table: S,
+    signing_quorum: Option<Vec<PeerConfig<T>>>,
+    /// The SLH-DSA key registered for each validator, by its BLS key, for every epoch.
+    registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     first_epoch: EpochNumber,
     epochs: HashSet<EpochNumber>,
     drbs: HashSet<EpochNumber>,
@@ -88,6 +92,8 @@ where
                     quorum_members.into_iter().map(Into::into).collect(),
                     da_members.into_iter().map(Into::into).collect(),
                 ),
+                signing_quorum: None,
+                registered_keys: Arc::default(),
                 first_epoch,
                 epochs: HashSet::new(),
                 drbs: HashSet::new(),
@@ -126,6 +132,23 @@ where
             *first_epoch,
             committee.into_iter().map(Into::into).collect(),
         );
+    }
+
+    /// The registered validators named by their SLH-DSA keys, for roots at the signing version.
+    #[cfg(feature = "openssl")]
+    pub(crate) fn set_signing_quorum(&self, quorum: Vec<PeerConfig<T>>) {
+        self.inner.write().signing_quorum = Some(quorum);
+    }
+
+    /// Record `slh_dsa_key` as the SLH-DSA key registered for the validator that
+    /// `key` names, in every epoch. Test setup only: in the node the key comes
+    /// from the validator's record on L1.
+    ///
+    /// Two BLS keys may register one SLH-DSA key, as a record that claims another
+    /// validator's key does: `registered_bls_key` then gives no BLS key for it.
+    pub fn register_slh_dsa_key(&self, key: T::SignatureKey, slh_dsa_key: T::SignatureKey) {
+        let mut inner = self.inner.write();
+        Arc::make_mut(&mut inner.registered_keys).register(key, slh_dsa_key);
     }
 
     /// Mark `epoch` as having a stake table and DRB result, bypassing the
@@ -183,6 +206,7 @@ where
             inner.first_epoch,
             has_drb,
             inner.table.clone(),
+            Arc::clone(&inner.registered_keys),
         ))
     }
 
@@ -205,6 +229,24 @@ where
         self.inner.read().epochs.iter().max().copied()
     }
 
+    /// Read from the registered epochs on each call, as `add_quorum_committee`
+    /// can change the tables of epochs that are already registered.
+    fn first_slh_dsa_epoch(&self) -> Option<EpochNumber> {
+        let inner = self.inner.read();
+        inner
+            .epochs
+            .iter()
+            .copied()
+            .filter(|epoch| {
+                inner
+                    .table
+                    .stake_table(**epoch)
+                    .first()
+                    .is_some_and(|entry| entry.signature_key.scheme() == SchemeId::SlhDsa)
+            })
+            .min()
+    }
+
     async fn add_epoch_root(
         &self,
         hdr: T::BlockHeader,
@@ -213,6 +255,12 @@ where
         let epoch = epoch_from_block_number(hdr.block_number(), *self.epoch_height) + 2;
 
         let mut inner = self.inner.write();
+        if hdr.version() >= versions::SLH_DSA_VERSION
+            && let Some(quorum) = &inner.signing_quorum
+        {
+            let entries = quorum.iter().cloned().map(Into::into).collect();
+            inner.table.add_quorum_committee(epoch, entries);
+        }
         inner.epochs.insert(EpochNumber::new(epoch));
         inner.table.add_epoch_root(epoch);
 
@@ -337,6 +385,7 @@ where
     committee_keys: Vec<T::SignatureKey>,
     da_committee_keys: Vec<T::SignatureKey>,
     table: S,
+    registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -345,7 +394,13 @@ where
     T: NodeType,
     S: TestStakeTable<T::SignatureKey, T::StateSignatureKey>,
 {
-    fn build(epoch: EpochNumber, first_epoch: EpochNumber, has_drb: bool, table: S) -> Self {
+    fn build(
+        epoch: EpochNumber,
+        first_epoch: EpochNumber,
+        has_drb: bool,
+        table: S,
+        registered_keys: Arc<RegisteredKeys<T::SignatureKey>>,
+    ) -> Self {
         let stake_entries = table.stake_table(*epoch);
         let da_entries = table.da_stake_table(*epoch);
         let committee_keys = stake_entries
@@ -364,6 +419,7 @@ where
             committee_keys,
             da_committee_keys,
             table,
+            registered_keys,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -384,6 +440,7 @@ where
             committee_keys: self.committee_keys.clone(),
             da_committee_keys: self.da_committee_keys.clone(),
             table: self.table.clone(),
+            registered_keys: Arc::clone(&self.registered_keys),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -454,6 +511,27 @@ where
         self.table
             .da_stake(key.clone(), *self.epoch)
             .map(Into::into)
+    }
+
+    /// A key of an SLH-DSA table is the validator's registered SLH-DSA key
+    /// itself; a BLS key is looked up among the keys [`StrictMembership::register_slh_dsa_key`]
+    /// recorded.
+    fn registered_slh_dsa_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::SlhDsa {
+            return Some(key.clone());
+        }
+        self.registered_keys.slh_dsa_key(key).cloned()
+    }
+
+    /// A key of a BLS table is the validator's BLS key itself; an SLH-DSA key is looked up
+    /// among the keys [`StrictMembership::register_slh_dsa_key`] recorded.
+    fn registered_bls_key(&self, key: &T::SignatureKey) -> Option<T::SignatureKey> {
+        self.stake(key)?;
+        if key.scheme() == SchemeId::Bls {
+            return Some(key.clone());
+        }
+        self.registered_keys.bls_key(key).cloned()
     }
 
     fn has_stake(&self, key: &T::SignatureKey) -> bool {
@@ -594,5 +672,55 @@ mod tests {
         >(&quorum, &da);
         add_da_committees(&members);
         assert_genesis_stake_tables(&members, &quorum, &da);
+    }
+}
+
+/// The SLH-DSA key each validator registered, by its BLS key, and the reverse.
+#[derive(Clone, Debug)]
+struct RegisteredKeys<K> {
+    slh_dsa_by_bls: HashMap<K, K>,
+    /// The BLS keys that registered each SLH-DSA key.
+    bls_by_slh_dsa: HashMap<K, HashSet<K>>,
+}
+
+impl<K> Default for RegisteredKeys<K> {
+    fn default() -> Self {
+        Self {
+            slh_dsa_by_bls: HashMap::new(),
+            bls_by_slh_dsa: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> RegisteredKeys<K> {
+    /// Register `slh_dsa_key` for `bls_key`, in place of the key it registered before.
+    fn register(&mut self, bls_key: K, slh_dsa_key: K) {
+        if let Some(old) = self
+            .slh_dsa_by_bls
+            .insert(bls_key.clone(), slh_dsa_key.clone())
+            && let Some(holders) = self.bls_by_slh_dsa.get_mut(&old)
+        {
+            holders.remove(&bls_key);
+            if holders.is_empty() {
+                self.bls_by_slh_dsa.remove(&old);
+            }
+        }
+        self.bls_by_slh_dsa
+            .entry(slh_dsa_key)
+            .or_default()
+            .insert(bls_key);
+    }
+
+    fn slh_dsa_key(&self, bls_key: &K) -> Option<&K> {
+        self.slh_dsa_by_bls.get(bls_key)
+    }
+
+    /// The one BLS key that registered `slh_dsa_key`; `None` when none or several did.
+    fn bls_key(&self, slh_dsa_key: &K) -> Option<&K> {
+        let mut holders = self.bls_by_slh_dsa.get(slh_dsa_key)?.iter();
+        match (holders.next(), holders.next()) {
+            (Some(bls_key), None) => Some(bls_key),
+            _ => None,
+        }
     }
 }

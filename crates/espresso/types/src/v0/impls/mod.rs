@@ -17,7 +17,7 @@ mod transaction;
 pub use committee::StakeTableStoreOutcome;
 pub use committee::{
     EpochCommittees, EpochCommitteesError, EpochSnapshot, RECENT_STAKE_TABLES_LIMIT,
-    fetch_and_calculate_block_reward,
+    ValidatorAccounts, fetch_and_calculate_block_reward,
 };
 pub use fee_info::{FeeError, retain_accounts};
 #[cfg(any(test, feature = "testing"))]

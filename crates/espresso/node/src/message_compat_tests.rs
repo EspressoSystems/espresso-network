@@ -35,6 +35,9 @@ use hotshot_new_protocol::message::{
     EpochChangeMessage, Message as NewProtocolMessage, MessageType, ProposalFetchMessage,
     ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutVoteMessage,
     TimeoutVoteMessage3, TransactionMessage, Unchecked, Validated, Vote1,
+    certificate::{
+        CertificateFetchMessage, CertificateId, EpochRootCertificate1, FetchedCertificate,
+    },
     fetch::{Request, Response},
     payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
 };
@@ -501,6 +504,13 @@ async fn reference_new_protocol_messages(
         )),
         Default::default(),
     );
+    let certificate_fetch_messages = [
+        CertificateFetchMessage::Hint(CertificateId::of_certificate2(&cert2)),
+        CertificateFetchMessage::Request(CertificateId::of_certificate2(&cert2)),
+        CertificateFetchMessage::Response(FetchedCertificate::Certificate2(cert2.clone())),
+        CertificateFetchMessage::Hint(CertificateId::of_certificate1(&cert1)),
+        CertificateFetchMessage::Response(FetchedCertificate::Certificate1(cert1.clone())),
+    ];
     let timeout_data = TimeoutData2 {
         view,
         epoch: Some(epoch),
@@ -660,6 +670,24 @@ async fn reference_new_protocol_messages(
         auth_root,
         signed_state_digest,
     };
+    // The state certificate of that one vote, as the epoch-root tally assembles it.
+    let state_cert = LightClientStateUpdateCertificateV2::<SeqTypes> {
+        epoch,
+        light_client_state,
+        next_stake_table_state,
+        signatures: vec![(
+            state_key_pair.ver_key(),
+            state_vote.signature.clone(),
+            state_vote.v2_signature.clone(),
+        )],
+        auth_root,
+    };
+    let epoch_root_response = CertificateFetchMessage::Response(
+        FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+            cert1: cert1.clone(),
+            state_cert,
+        })),
+    );
 
     // A full VID share, and one fragment of it, produced the way the disperser produces them.
     let vid_share = VidDisperse2::<SeqTypes>::calculate_vid_disperse(
@@ -791,7 +819,9 @@ async fn reference_new_protocol_messages(
             // External payloads bypass this envelope on the wire, so this entry pins only the
             // encoding of the variant itself.
             MessageType::External(vec![1, 2, 3]),
-        ]);
+        ])
+        .chain(certificate_fetch_messages.map(MessageType::CertificateFetch))
+        .chain([MessageType::CertificateFetch(epoch_root_response)]);
 
     message_types
         .map(|message_type| NewProtocolMessage {
@@ -839,6 +869,31 @@ async fn test_v7_new_protocol_message_compat() {
         .collect();
 
     check_reference_messages::<StaticVersion<0, 7>, _, _>(
+        "new_protocol_messages",
+        &messages,
+        &unchecked,
+    );
+}
+
+/// The messages of version 0.8 while its epochs still sign with BLS.
+///
+/// The signing version changes the header and nothing else in a message, so
+/// against v7 the vectors differ in the version, the block header, and each
+/// leaf commitment and signature over it. An SLH-DSA epoch sends the same
+/// messages with the keys, signatures and certificates that
+/// `espresso-types::reference_tests::consensus_signatures` pins.
+#[cfg(any(test, feature = "testing"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_v8_new_protocol_message_compat() {
+    let messages =
+        reference_new_protocol_messages(<StaticVersion<0, 8> as StaticVersionType>::VERSION).await;
+    let unchecked: Vec<NewProtocolMessage<SeqTypes, Unchecked>> = messages
+        .iter()
+        .cloned()
+        .map(NewProtocolMessage::into_unchecked)
+        .collect();
+
+    check_reference_messages::<StaticVersion<0, 8>, _, _>(
         "new_protocol_messages",
         &messages,
         &unchecked,

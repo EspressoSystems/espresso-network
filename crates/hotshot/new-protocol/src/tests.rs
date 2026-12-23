@@ -1,10 +1,13 @@
 pub(crate) mod common;
 
 mod block;
+mod certificate_fetch;
 mod certificate_relay;
 mod cliquenet;
 mod consensus;
 mod decided_vid_shares;
+mod dual_upgrade;
+mod dual_upgrade_network;
 mod epoch_boundary_stall;
 mod epoch_change;
 mod equivocation;
@@ -15,6 +18,7 @@ mod key_switch;
 mod liveness;
 mod message_epoch;
 mod node_key_sites;
+mod peer_map_bls_entry;
 mod proposal;
 mod random;
 mod restarts;
@@ -34,5 +38,6 @@ mod trace_contract;
 mod trace_recorder;
 mod transactions;
 mod transport_sender;
+mod unsigned_requests;
 mod upgrade;
 mod vid;

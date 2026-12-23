@@ -13,6 +13,7 @@ features they need explicitly in their manifests.
 | espresso-utils              | `full`        | node and tooling helpers (clap, tokio, reqwest, ...); the pure `ser` module stays                                                       |
 | light-client                | `client`      | host query client, sqlite storage, query-service provider; `state.rs` and `consensus/` stay                                             |
 
+- `light-client/client` enables `hotshot-types/openssl` for native SLH-DSA certificate verification.
 - `espresso-types/testing` implies `node`. `light-client/testing` implies `client` but not `rlp`.
   `espresso-utils/testing` implies nothing; request `full` alongside it where needed.
 - Types, serde, `Committable` impls, the `SeqTypes: NodeType` impl and pure validation compile without `node`.
@@ -68,5 +69,5 @@ const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 
 The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
 set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
-OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and
-`sqlx`.
+OpenSSL from the system library to the vendored one. In `espresso-node` and `staking-cli` that is `native-tls`, under
+`reqwest` and `sqlx`.

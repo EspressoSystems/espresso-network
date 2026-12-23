@@ -10,7 +10,9 @@ use hotshot_types::{
     consensus_signature::ConsensusSignature,
     light_client::{StateKeyPair, StateSignature, StateVerKey, hash_bytes_to_field},
     signature_key::{BLSKeyPair, BLSPubKey, BLSSignature},
-    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPubKey},
+    slh_dsa::{
+        self, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaPubKey, SlhDsaSignature,
+    },
     traits::signature_key::SignatureKey,
 };
 use jf_signature::{
@@ -22,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     field_to_u256,
-    sol_types::{StakeTableV3, *},
+    sol_types::{StakeTableV3, StakeTableV4, *},
     u256_to_field,
 };
 
@@ -78,6 +80,7 @@ pub enum StakeTableContractVersion {
     V2,
     #[default]
     V3,
+    V4,
 }
 
 fn version_from_major(major: u8) -> anyhow::Result<StakeTableContractVersion> {
@@ -85,6 +88,7 @@ fn version_from_major(major: u8) -> anyhow::Result<StakeTableContractVersion> {
         1 => Ok(StakeTableContractVersion::V1),
         2 => Ok(StakeTableContractVersion::V2),
         3 => Ok(StakeTableContractVersion::V3),
+        4 => Ok(StakeTableContractVersion::V4),
         _ => anyhow::bail!("Unsupported stake table contract version: {major}"),
     }
 }
@@ -180,6 +184,17 @@ pub fn sign_address_schnorr(schnorr_key_pair: &StateKeyPair, address: Address) -
     schnorr_key_pair.sign(&msg, CS_ID_SCHNORR)
 }
 
+/// Sign an Ethereum address with an SLH-DSA key: the proof of possession `StakeTableV4` takes.
+///
+/// Fails with [`slh_dsa::Error::Unsupported`] in a build without the `openssl` feature of
+/// `hotshot-types`.
+pub fn sign_address_slh_dsa(
+    slh_dsa_key: &SlhDsaPrivKey,
+    address: Address,
+) -> Result<SlhDsaSignature, slh_dsa::Error> {
+    slh_dsa_key.sign(&address.abi_encode())
+}
+
 /// Authenticate a Schnorr signature over an Ethereum address
 pub fn authenticate_schnorr_sig(
     schnorr_vk: &StateVerKey,
@@ -204,6 +219,29 @@ pub fn authenticate_bls_sig(
     Ok(())
 }
 
+/// Authenticate an SLH-DSA signature over an Ethereum address
+///
+/// The message is the one the BLS signature signs, under the empty SLH-DSA context.
+/// `StakeTableV4` checks only the length of the signature, so this is the only check of the proof
+/// of possession.
+///
+/// [`StakeTableSolError::SlhDsaInternal`] means that the verifier failed before it checked the
+/// signature. It says nothing about the signature, so a caller must not treat it as a failed
+/// proof.
+///
+/// OpenSSL reports a signature that does not verify as an error, so a failure inside its verify
+/// call cannot be told from one and is [`StakeTableSolError::InvalidSlhDsaSignature`] too.
+pub fn authenticate_slh_dsa_sig(
+    slh_dsa_key: &SlhDsaKeyBytes,
+    address: Address,
+    slh_dsa_sig: &[u8],
+) -> Result<(), StakeTableSolError> {
+    let key = SlhDsaPubKey::from(*slh_dsa_key);
+    let sig = SlhDsaSignature::try_from(slh_dsa_sig)?;
+    key.verify(&address.abi_encode(), &sig)?;
+    Ok(())
+}
+
 fn authenticate_stake_table_validator_event(
     account: Address,
     bls_vk: G2PointSol,
@@ -220,11 +258,32 @@ fn authenticate_stake_table_validator_event(
     };
     authenticate_bls_sig(&bls_vk, account, &bls_sig_jellyfish)?;
 
+    let schnorr_vk = authenticate_schnorr_event(account, schnorr_vk, schnorr_sig)?;
+    Ok((bls_vk, schnorr_vk))
+}
+
+/// Verify the Schnorr signature of an event and return the parsed key.
+fn authenticate_schnorr_event(
+    account: Address,
+    schnorr_vk: EdOnBN254PointSol,
+    schnorr_sig: &[u8],
+) -> Result<StateVerKey, StakeTableSolError> {
     let schnorr_vk = StateVerKey::try_from(schnorr_vk)?;
     let schnorr_sig_jellyfish =
         schnorr::Signature::<EdwardsConfig>::deserialize_compressed(schnorr_sig)?;
     authenticate_schnorr_sig(&schnorr_vk, account, &schnorr_sig_jellyfish)?;
-    Ok((bls_vk, schnorr_vk))
+    Ok(schnorr_vk)
+}
+
+/// Verify the SLH-DSA signature of an event and return the key.
+fn authenticate_slh_dsa_event(
+    account: Address,
+    slh_dsa_vk: FixedBytes<32>,
+    slh_dsa_sig: &[u8],
+) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+    let slh_dsa_key = SlhDsaKeyBytes(slh_dsa_vk);
+    authenticate_slh_dsa_sig(&slh_dsa_key, account, slh_dsa_sig)?;
+    Ok(slh_dsa_key)
 }
 
 /// Errors encountered when processing stake table events
@@ -240,9 +299,28 @@ pub enum StakeTableSolError {
     InvalidBlsKey,
     #[error("Invalid Schnorr key")]
     InvalidSchnorrKey,
+    #[error("SLH-DSA signature invalid: {0}")]
+    InvalidSlhDsaSignature(#[source] slh_dsa::Error),
+    /// The verifier failed before it reached a verdict. Not a statement about any signature.
+    #[error("SLH-DSA verification failed to run: {0}")]
+    SlhDsaInternal(#[source] slh_dsa::Error),
 }
 
-impl StakeTableV3::ValidatorRegisteredV3 {
+impl From<slh_dsa::Error> for StakeTableSolError {
+    fn from(err: slh_dsa::Error) -> Self {
+        match err {
+            // What the bytes of an event decide, the same on every node, unless OpenSSL fails
+            // inside its verify call: it reports that as it reports a bad signature.
+            err @ (slh_dsa::Error::InvalidSignature
+            | slh_dsa::Error::PublicKeyLength { .. }
+            | slh_dsa::Error::SignatureLength { .. }) => Self::InvalidSlhDsaSignature(err),
+            // An OpenSSL failure, or a variant added later: this node alone would drop a key.
+            err => Self::SlhDsaInternal(err),
+        }
+    }
+}
+
+impl StakeTableV4::ValidatorRegisteredV3 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -255,7 +333,7 @@ impl StakeTableV3::ValidatorRegisteredV3 {
     }
 }
 
-impl StakeTableV3::ValidatorRegisteredV2 {
+impl StakeTableV4::ValidatorRegisteredV2 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -268,7 +346,7 @@ impl StakeTableV3::ValidatorRegisteredV2 {
     }
 }
 
-impl StakeTableV3::ConsensusKeysUpdatedV2 {
+impl StakeTableV4::ConsensusKeysUpdatedV2 {
     /// Verify the BLS and Schnorr signatures in the event and return the parsed keys.
     pub fn authenticate(&self) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError> {
         authenticate_stake_table_validator_event(
@@ -278,21 +356,60 @@ impl StakeTableV3::ConsensusKeysUpdatedV2 {
             self.blsSig.into(),
             &self.schnorrSig,
         )
+    }
+}
+
+impl StakeTableV4::ValidatorRegisteredV4 {
+    /// Verify the Schnorr signature in the event and return the parsed key.
+    ///
+    /// The two proofs are checked on their own: a registration with a failed SLH-DSA proof still
+    /// registers the validator, without the SLH-DSA key.
+    pub fn authenticate_schnorr(&self) -> Result<StateVerKey, StakeTableSolError> {
+        authenticate_schnorr_event(self.account, self.schnorrVK, &self.schnorrSig)
+    }
+
+    /// Verify the SLH-DSA signature in the event and return the key.
+    pub fn authenticate_slh_dsa(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::SlhDsaKeyUpdated {
+    /// Verify the SLH-DSA signature in the event and return the key.
+    pub fn authenticate(&self) -> Result<SlhDsaKeyBytes, StakeTableSolError> {
+        authenticate_slh_dsa_event(self.validator, self.slhDsaVK, &self.slhDsaSig)
+    }
+}
+
+impl StakeTableV4::ConsensusKeysUpdatedV4 {
+    /// Verify the Schnorr and SLH-DSA signatures in the event and return the keys.
+    pub fn authenticate(&self) -> Result<(StateVerKey, SlhDsaKeyBytes), StakeTableSolError> {
+        let schnorr_vk =
+            authenticate_schnorr_event(self.account, self.schnorrVK, &self.schnorrSig)?;
+        let slh_dsa_key = authenticate_slh_dsa_event(self.account, self.slhDsaVK, &self.slhDsaSig)?;
+        Ok((schnorr_vk, slh_dsa_key))
     }
 }
 
 #[cfg(test)]
 mod test {
-    use alloy::primitives::{Address, U256};
+    use alloy::primitives::{Address, Bytes, FixedBytes, U256};
     use hotshot_types::{
         light_client::{StateKeyPair, StateVerKey},
         signature_key::{BLSKeyPair, BLSPrivKey, BLSPubKey},
+        slh_dsa::{self, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey},
     };
 
-    use super::{StateSignatureSol, sign_address_bls, sign_address_schnorr};
+    use super::{
+        SlhDsaKeyBytes, StakeTableSolError, StateSignatureSol, authenticate_slh_dsa_sig,
+        sign_address_bls, sign_address_schnorr, sign_address_slh_dsa,
+    };
     use crate::sol_types::{
         EdOnBN254PointSol, G1PointSol, G2PointSol,
-        StakeTableV3::{ConsensusKeysUpdatedV2, ValidatorRegisteredV2},
+        StakeTableV4::{
+            ConsensusKeysUpdatedV2, ConsensusKeysUpdatedV4, SlhDsaKeyUpdated,
+            ValidatorRegisteredV2, ValidatorRegisteredV4,
+        },
     };
 
     fn check_round_trip(pk: BLSPubKey) {
@@ -480,6 +597,468 @@ mod test {
         let vk = StateKeyPair::generate().ver_key();
         let sol: EdOnBN254PointSol = vk.clone().into();
         assert_eq!(StateVerKey::try_from(sol).expect("valid key"), vk);
+    }
+
+    /// The contract checks a proof only by this length, so a consensus parameter set with another
+    /// signature length could not register a key.
+    /// The proof signs what the BLS proof signs: the address as `abi.encode` pads it to a word.
+    #[test]
+    fn test_slh_dsa_proof_signs_the_abi_encoded_address() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let word = [&[0u8; 12][..], address.as_slice()].concat();
+
+        let proof = key.sign(&word).unwrap();
+        authenticate_slh_dsa_sig(&key_bytes(&key), address, proof.as_bytes()).unwrap();
+        let signed = sign_address_slh_dsa(&key, address).unwrap();
+        key.public_key().verify(&word, &signed).unwrap();
+
+        let unpadded = key.sign(address.as_slice()).unwrap();
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            address,
+            unpadded.as_bytes(),
+        ));
+    }
+
+    #[test]
+    fn test_authenticate_slh_dsa_sig() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let proof = slh_dsa_proof(&key, address);
+
+        authenticate_slh_dsa_sig(&key_bytes(&key), address, &proof).unwrap();
+
+        // A proof made for another address.
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            Address::random(),
+            &proof,
+        ));
+
+        // A proof under another key.
+        let other_key = SlhDsaPrivKey::generate().unwrap();
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&other_key),
+            address,
+            &proof,
+        ));
+
+        // A proof with one bit flipped.
+        let mut tampered = proof.to_vec();
+        tampered[0] ^= 0x01;
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(
+            &key_bytes(&key),
+            address,
+            &tampered,
+        ));
+    }
+
+    /// The contract rejects these lengths, so they reach a node only through a bug. They must
+    /// still be an error and not a panic.
+    #[test]
+    fn test_authenticate_slh_dsa_sig_wrong_length_is_err() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let proof = slh_dsa_proof(&key, address);
+
+        let mut too_long = proof.to_vec();
+        too_long.push(0);
+        for wrong_length in [&[][..], &proof[..proof.len() - 1], &too_long[..]] {
+            let result = authenticate_slh_dsa_sig(&key_bytes(&key), address, wrong_length);
+            assert!(
+                matches!(
+                    result,
+                    Err(StakeTableSolError::InvalidSlhDsaSignature(
+                        slh_dsa::Error::SignatureLength { .. }
+                    ))
+                ),
+                "length {}: {result:?}",
+                wrong_length.len()
+            );
+        }
+    }
+
+    /// The contract accepts the all-zero key. It is one more key whose proof fails.
+    #[test]
+    fn test_authenticate_slh_dsa_sig_zero_key_is_err() {
+        let key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+        let zero_key = SlhDsaKeyBytes::from([0u8; 32]);
+
+        let proof = slh_dsa_proof(&key, address);
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(&zero_key, address, &proof));
+
+        let zero_proof = vec![0u8; ConsensusParameterSet::SIGNATURE_LEN];
+        assert_invalid_slh_dsa_sig(authenticate_slh_dsa_sig(&zero_key, address, &zero_proof));
+    }
+
+    /// Only an error that the bytes of an event decide is a failed proof. Any other, such as an
+    /// OpenSSL failure, would drop a key on this node only.
+    #[test]
+    fn test_slh_dsa_internal_error_is_not_an_invalid_signature() {
+        // Stands for an error no verification of an event returns; the test cannot build an
+        // OpenSSL one.
+        assert!(matches!(
+            StakeTableSolError::from(slh_dsa::Error::PublicKeyMismatch),
+            StakeTableSolError::SlhDsaInternal(slh_dsa::Error::PublicKeyMismatch)
+        ));
+        let length = slh_dsa::Error::PublicKeyLength {
+            expected: 32,
+            actual: 0,
+        };
+        assert_invalid_slh_dsa_sig(Err::<(), _>(length.into()));
+        assert_invalid_slh_dsa_sig(Err::<(), _>(slh_dsa::Error::InvalidSignature.into()));
+    }
+
+    #[test]
+    fn test_validator_registered_v4_event_authentication() {
+        let schnorr_key_pair = StateKeyPair::generate();
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = ValidatorRegisteredV4 {
+            account: address,
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()),
+            commission: 1000, // 10%
+            schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
+                .into(),
+            metadataUri: "dummy-meta".to_string(),
+            x25519Key: FixedBytes([1u8; 32]),
+            p2pAddr: "127.0.0.1:8080".to_string(),
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        let schnorr = valid_event.authenticate_schnorr().expect("valid proof");
+        let slh_dsa = valid_event.authenticate_slh_dsa().expect("valid proof");
+        assert_eq!(schnorr, schnorr_key_pair.ver_key());
+        assert_eq!(slh_dsa, key_bytes(&slh_dsa_key));
+
+        // A bad Schnorr proof does not hide a good SLH-DSA proof.
+        let mut bad_schnorr_event = valid_event.clone();
+        bad_schnorr_event.schnorrSig =
+            StateSignatureSol::from(sign_address_schnorr(&StateKeyPair::generate(), address))
+                .into();
+        assert!(matches!(
+            bad_schnorr_event.authenticate_schnorr(),
+            Err(StakeTableSolError::InvalidSchnorrSignature(_))
+        ));
+        assert_eq!(bad_schnorr_event.authenticate_slh_dsa().unwrap(), slh_dsa);
+
+        // A bad SLH-DSA proof does not hide a good Schnorr proof.
+        let mut bad_slh_dsa_event = valid_event.clone();
+        bad_slh_dsa_event.slhDsaSig = slh_dsa_proof(&SlhDsaPrivKey::generate().unwrap(), address);
+        assert_eq!(bad_slh_dsa_event.authenticate_schnorr().unwrap(), schnorr);
+        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate_slh_dsa());
+
+        // Both proofs are bound to the account.
+        let mut other_account_event = valid_event.clone();
+        other_account_event.account = Address::random();
+        assert!(other_account_event.authenticate_schnorr().is_err());
+        assert_invalid_slh_dsa_sig(other_account_event.authenticate_slh_dsa());
+    }
+
+    #[test]
+    fn test_slh_dsa_key_updated_event_authentication() {
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = SlhDsaKeyUpdated {
+            validator: address,
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        assert_eq!(
+            valid_event.authenticate().expect("valid proof"),
+            key_bytes(&slh_dsa_key)
+        );
+
+        let mut other_validator_event = valid_event.clone();
+        other_validator_event.validator = Address::random();
+        assert_invalid_slh_dsa_sig(other_validator_event.authenticate());
+
+        let mut other_key_event = valid_event.clone();
+        other_key_event.slhDsaVK =
+            FixedBytes(key_bytes(&SlhDsaPrivKey::generate().unwrap()).into());
+        assert_invalid_slh_dsa_sig(other_key_event.authenticate());
+
+        let mut zero_key_event = valid_event.clone();
+        zero_key_event.slhDsaVK = FixedBytes::ZERO;
+        assert_invalid_slh_dsa_sig(zero_key_event.authenticate());
+
+        let mut short_sig_event = valid_event.clone();
+        short_sig_event.slhDsaSig = Bytes::copy_from_slice(&valid_event.slhDsaSig[1..]);
+        assert_invalid_slh_dsa_sig(short_sig_event.authenticate());
+    }
+
+    #[test]
+    fn test_consensus_keys_updated_v4_event_authentication() {
+        let schnorr_key_pair = StateKeyPair::generate();
+        let slh_dsa_key = SlhDsaPrivKey::generate().unwrap();
+        let address = Address::random();
+
+        let valid_event = ConsensusKeysUpdatedV4 {
+            account: address,
+            schnorrVK: EdOnBN254PointSol::from(schnorr_key_pair.ver_key()),
+            schnorrSig: StateSignatureSol::from(sign_address_schnorr(&schnorr_key_pair, address))
+                .into(),
+            slhDsaVK: FixedBytes(key_bytes(&slh_dsa_key).into()),
+            slhDsaSig: slh_dsa_proof(&slh_dsa_key, address),
+        };
+        let (schnorr, slh_dsa) = valid_event.authenticate().expect("valid proofs");
+        assert_eq!(schnorr, schnorr_key_pair.ver_key());
+        assert_eq!(slh_dsa, key_bytes(&slh_dsa_key));
+
+        // One good proof does not carry a bad one, in either direction.
+        let mut bad_schnorr_event = valid_event.clone();
+        bad_schnorr_event.schnorrSig =
+            StateSignatureSol::from(sign_address_schnorr(&StateKeyPair::generate(), address))
+                .into();
+        assert!(matches!(
+            bad_schnorr_event.authenticate(),
+            Err(StakeTableSolError::InvalidSchnorrSignature(_))
+        ));
+
+        let mut bad_slh_dsa_event = valid_event.clone();
+        bad_slh_dsa_event.slhDsaSig = slh_dsa_proof(&SlhDsaPrivKey::generate().unwrap(), address);
+        assert_invalid_slh_dsa_sig(bad_slh_dsa_event.authenticate());
+
+        let mut zero_slh_dsa_key_event = valid_event.clone();
+        zero_slh_dsa_key_event.slhDsaVK = FixedBytes::ZERO;
+        assert_invalid_slh_dsa_sig(zero_slh_dsa_key_event.authenticate());
+
+        let mut zero_schnorr_key_event = valid_event.clone();
+        zero_schnorr_key_event.schnorrVK = EdOnBN254PointSol {
+            x: U256::ZERO,
+            y: U256::ZERO,
+        };
+        assert!(matches!(
+            zero_schnorr_key_event.authenticate(),
+            Err(StakeTableSolError::InvalidSchnorrKey)
+        ));
+
+        let mut other_account_event = valid_event.clone();
+        other_account_event.account = Address::random();
+        assert!(other_account_event.authenticate().is_err());
+    }
+
+    fn key_bytes(key: &SlhDsaPrivKey) -> SlhDsaKeyBytes {
+        let bytes: [u8; 32] = key.public_key().as_bytes().try_into().unwrap();
+        bytes.into()
+    }
+
+    fn slh_dsa_proof(key: &SlhDsaPrivKey, address: Address) -> Bytes {
+        let signature = sign_address_slh_dsa(key, address).unwrap();
+        signature.as_bytes().to_vec().into()
+    }
+
+    #[track_caller]
+    fn assert_invalid_slh_dsa_sig<T: std::fmt::Debug>(result: Result<T, StakeTableSolError>) {
+        assert!(
+            matches!(result, Err(StakeTableSolError::InvalidSlhDsaSignature(_))),
+            "{result:?}"
+        );
+    }
+
+    /// The StakeTableV4 copies of the V2 and V3 events with BLS and Schnorr proofs.
+    mod v4_copies_with_bls_proofs {
+        use alloy::primitives::{Address, Bytes, FixedBytes, U256};
+        use hotshot_types::{
+            light_client::{StateKeyPair, StateVerKey},
+            signature_key::{BLSKeyPair, BLSPubKey},
+        };
+
+        use super::super::{
+            StakeTableSolError, StateSignatureSol, sign_address_bls, sign_address_schnorr,
+        };
+        use crate::sol_types::{
+            EdOnBN254PointSol, G1PointSol, G2PointSol, StakeTableV4, stake_table_v4,
+        };
+
+        /// `StakeTableV4::ValidatorRegisteredV2::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_validator_registered_v2_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ValidatorRegisteredV2 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                commission: 1000,
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+                metadataUri: "dummy-meta".to_string(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ValidatorRegisteredV2::authenticate,
+                StakeTableV4::ValidatorRegisteredV2 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV2 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV2 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// `StakeTableV4::ValidatorRegisteredV3::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_validator_registered_v3_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ValidatorRegisteredV3 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                commission: 1000,
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+                metadataUri: "dummy-meta".to_string(),
+                x25519Key: FixedBytes([1u8; 32]),
+                p2pAddr: "127.0.0.1:8080".to_string(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ValidatorRegisteredV3::authenticate,
+                StakeTableV4::ValidatorRegisteredV3 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV3 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ValidatorRegisteredV3 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// `StakeTableV4::ConsensusKeysUpdatedV2::authenticate` returns the keys of valid proofs
+        /// and rejects a bad BLS proof, a bad Schnorr proof and the zero BLS key.
+        #[test]
+        fn test_v4_consensus_keys_updated_v2_authenticates_its_proofs() {
+            let signer = Signer::random();
+            let valid = StakeTableV4::ConsensusKeysUpdatedV2 {
+                account: signer.account,
+                blsVK: signer.bls_vk(),
+                schnorrVK: signer.schnorr_vk(),
+                blsSig: signer.bls_sig(),
+                schnorrSig: signer.schnorr_sig(),
+            };
+            assert_checks_proofs(
+                &signer,
+                StakeTableV4::ConsensusKeysUpdatedV2::authenticate,
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    blsSig: signer.bls_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    schnorrSig: signer.schnorr_sig_of_another_key(),
+                    ..valid.clone()
+                },
+                StakeTableV4::ConsensusKeysUpdatedV2 {
+                    blsVK: zero_g2(),
+                    ..valid.clone()
+                },
+                valid,
+            );
+        }
+
+        /// An account with its key pairs, and the proofs over the account that the contract
+        /// takes.
+        struct Signer {
+            account: Address,
+            bls: BLSKeyPair,
+            schnorr: StateKeyPair,
+        }
+
+        impl Signer {
+            fn random() -> Self {
+                Self {
+                    account: Address::random(),
+                    bls: BLSKeyPair::generate(&mut rand::thread_rng()),
+                    schnorr: StateKeyPair::generate(),
+                }
+            }
+
+            fn keys(&self) -> (BLSPubKey, StateVerKey) {
+                (self.bls.ver_key(), self.schnorr.ver_key())
+            }
+
+            fn bls_vk(&self) -> G2PointSol {
+                G2PointSol::from(self.bls.ver_key())
+            }
+
+            fn schnorr_vk(&self) -> EdOnBN254PointSol {
+                EdOnBN254PointSol::from(self.schnorr.ver_key())
+            }
+
+            fn bls_sig(&self) -> stake_table_v4::BN254::G1Point {
+                G1PointSol::from(sign_address_bls(&self.bls, self.account)).into()
+            }
+
+            fn schnorr_sig(&self) -> Bytes {
+                StateSignatureSol::from(sign_address_schnorr(&self.schnorr, self.account)).into()
+            }
+
+            /// A BLS proof over the account, by another key.
+            fn bls_sig_of_another_key(&self) -> stake_table_v4::BN254::G1Point {
+                let other = BLSKeyPair::generate(&mut rand::thread_rng());
+                G1PointSol::from(sign_address_bls(&other, self.account)).into()
+            }
+
+            /// A Schnorr proof over the account, by another key.
+            fn schnorr_sig_of_another_key(&self) -> Bytes {
+                let other = StateKeyPair::generate();
+                StateSignatureSol::from(sign_address_schnorr(&other, self.account)).into()
+            }
+        }
+
+        fn zero_g2() -> G2PointSol {
+            G2PointSol {
+                x0: U256::ZERO,
+                x1: U256::ZERO,
+                y0: U256::ZERO,
+                y1: U256::ZERO,
+            }
+        }
+
+        #[track_caller]
+        fn assert_checks_proofs<E>(
+            signer: &Signer,
+            authenticate: impl Fn(&E) -> Result<(BLSPubKey, StateVerKey), StakeTableSolError>,
+            bad_bls_sig: E,
+            bad_schnorr_sig: E,
+            zero_bls_key: E,
+            valid: E,
+        ) {
+            assert_eq!(authenticate(&valid).expect("valid proofs"), signer.keys());
+
+            let result = authenticate(&bad_bls_sig);
+            assert!(
+                matches!(result, Err(StakeTableSolError::InvalidBlsSignature)),
+                "{result:?}"
+            );
+
+            let result = authenticate(&bad_schnorr_sig);
+            assert!(
+                matches!(result, Err(StakeTableSolError::InvalidSchnorrSignature(_))),
+                "{result:?}"
+            );
+
+            let result = authenticate(&zero_bls_key);
+            assert!(result.is_err(), "{result:?}");
+        }
     }
 }
 

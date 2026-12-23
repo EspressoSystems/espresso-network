@@ -555,6 +555,16 @@ pub enum EventsPersistenceRead {
     UntilL1Block(u64),
 }
 
+/// What the stored scan of the stake table contract covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventsScan {
+    /// The last L1 block scanned.
+    pub last_l1_block: u64,
+    /// The events every scanned block was searched for, as a
+    /// [`Fetcher::EVENT_SET_VERSION`](crate::v0_3::Fetcher::EVENT_SET_VERSION).
+    pub event_set: u32,
+}
+
 /// Tuple type for stake table data: (validators, block_reward, stake_table_hash, scheme), where
 /// `scheme` is the scheme of the keys that name the validators.
 pub type StakeTuple = (
@@ -602,6 +612,11 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         scheme: SchemeId,
     ) -> anyhow::Result<()>;
 
+    /// Store `events` and move the scan cursor to `l1_finalized`.
+    ///
+    /// The first store of a scan records that it covers the current
+    /// [`Fetcher::EVENT_SET_VERSION`](crate::v0_3::Fetcher::EVENT_SET_VERSION). Later stores
+    /// leave the recorded event set as it is.
     async fn store_events(
         &self,
         l1_finalized: u64,
@@ -615,6 +630,24 @@ pub trait MembershipPersistence: Send + Sync + 'static {
         Option<EventsPersistenceRead>,
         Vec<(EventKey, StakeTableEvent)>,
     )>;
+
+    /// What the stored scan of stake table events covers. None if no scan is stored.
+    async fn load_events_scan(&self) -> anyhow::Result<Option<EventsScan>> {
+        Ok(None)
+    }
+
+    /// Add `events`, fetched again from blocks the scan already covered, and record that the scan
+    /// now covers `event_set`. The scan cursor stays, and so does an event already stored.
+    ///
+    /// The event set is recorded with the events or after them, never before: a call that is
+    /// interrupted leaves the old event set, and the rescan is repeated.
+    async fn store_rescanned_events(
+        &self,
+        _event_set: u32,
+        _events: Vec<(EventKey, StakeTableEvent)>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this storage holds no scan of stake table events")
+    }
 
     /// Delete all stake table events, the L1 block tracker, and the epoch DRB and root data.
     async fn delete_stake_tables(&self) -> anyhow::Result<()>;

@@ -47,12 +47,12 @@ use crate::{
     block::BlockAndHeaderRequest,
     cert_verifier::ValidCert,
     coordinator::{GcScope, VID_RECONSTRUCT_GC_MARGIN},
-    helpers::{ViewEpoch, proposal_commitment, validated_state_cert},
+    helpers::{ViewEpoch, certifies_epoch_root, proposal_commitment, validated_state_cert},
     logging::KeyPrefix,
     message::{
         CatchupEvidence, Certificate1, Certificate2, EpochChangeMessage, Proposal,
         ProposalFetchRequest, ProposalMessage, ReVote, ReVoteMessage, TimeoutBallot, TimeoutVote,
-        Validated, Vote1, Vote2,
+        Validated, Vote1, Vote2, certificate::CertificateId,
     },
     outbox::Outbox,
     state::{StateRequest, StateResponse},
@@ -84,9 +84,8 @@ pub enum ConsensusInput<T: NodeType> {
     ///
     /// Used to help divergent nodes re-converge on restart.
     AdvanceView(ValidCert<Certificate1<T>>),
-    /// Atomic pair emitted by the `EpochRootTally` for epoch-root views:
-    /// a `Certificate1` and its matching `LightClientStateUpdateCertificateV2`.
-    /// Consensus never sees an epoch-root Cert1 without the matching state_cert.
+    /// A `Certificate1` and its matching state certificate, formed locally or
+    /// fetched together. A bare Certificate1 may also arrive through catch-up.
     EpochRootCertificates {
         cert1: ValidCert<Certificate1<T>>,
         state_cert: LightClientStateUpdateCertificateV2<T>,
@@ -133,6 +132,9 @@ pub enum ConsensusOutput<T: NodeType> {
     /// Broadcast a first-obtained Cert2 so peers that could not assemble it
     /// from votes can still decide. Mirrors `SendCertificate1`.
     SendCertificate2(Certificate2<T>),
+    /// Tell the peers that this node holds a certificate it does not relay,
+    /// so that one that could not assemble it from votes can ask for it.
+    SendCertificateHint(CertificateId<T>),
     SendEpochChange(EpochChangeMessage<T, Validated>),
     RequestVidDisperse {
         view: ViewNumber,
@@ -236,7 +238,8 @@ fn cert2_key<T: NodeType>(cert: &Certificate2<T>) -> ViewEpoch {
 pub(crate) enum CertificateRelay {
     /// Broadcast it once, for the peers that missed its votes.
     Broadcast,
-    /// Send nothing: the peers assemble it from the votes they received.
+    /// Do not send it: the peers assemble it from the votes they received. It
+    /// is announced instead, for the peers that could not.
     Withheld,
 }
 
@@ -374,7 +377,7 @@ pub struct Consensus<T: NodeType> {
     signer: Signer<T>,
     state_private_key: <T::StateSignatureKey as StateSignatureKey>::StatePrivateKey,
     stake_table_capacity: usize,
-    state_certs: BTreeMap<EpochNumber, LightClientStateUpdateCertificateV2<T>>,
+    state_certs: BTreeMap<ViewEpoch, LightClientStateUpdateCertificateV2<T>>,
     node_id: KeyPrefix,
     upgrade_lock: UpgradeLock<T>,
 
@@ -738,11 +741,14 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate1(cert1.clone()));
             },
-            // TODO: once part of the timeout has passed without a proposal,
-            // send the certificate to the leader of the view after it. Until
-            // then a leader that could not form it proposes only after its own
-            // timeout, when a peer answers its timeout vote with the certificate.
-            CertificateRelay::Withheld => {},
+            CertificateRelay::Withheld => {
+                if !certifies_epoch_root(cert1, self.epoch_length)
+                    || self.state_cert_of(cert1).is_some()
+                {
+                    let id = CertificateId::of_certificate1(cert1);
+                    outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+                }
+            },
         }
     }
 
@@ -752,9 +758,10 @@ impl<T: NodeType> Consensus<T> {
             CertificateRelay::Broadcast => {
                 outbox.push_back(ConsensusOutput::SendCertificate2(cert2.clone()));
             },
-            // TODO: let a node fetch a `Certificate2` it is missing. Until then
-            // it decides the block only with a later one (`maybe_decide_at`).
-            CertificateRelay::Withheld => {},
+            CertificateRelay::Withheld => {
+                let id = CertificateId::of_certificate2(cert2);
+                outbox.push_back(ConsensusOutput::SendCertificateHint(id));
+            },
         }
     }
 
@@ -767,9 +774,18 @@ impl<T: NodeType> Consensus<T> {
     /// The scheme is the one this node's signer signs its own votes of
     /// `epoch` with, so the two cannot disagree. The signer reads the epoch's
     /// stake table from memory, where the check of the certificate found it.
-    /// Should it be gone since, the scheme reads as BLS and the certificate is
-    /// relayed, as every certificate was before: a relay too many costs
-    /// bandwidth, and one too few leaves a peer that missed the votes waiting.
+    /// Should it be gone since, the signer's scheme for an epoch not in memory
+    /// applies: SLH-DSA from the membership's first SLH-DSA epoch on, so the
+    /// certificate is withheld, as one of a loaded SLH-DSA epoch is. Below that
+    /// epoch, or with no SLH-DSA epoch known, it reads as BLS and the
+    /// certificate is relayed, as every certificate was before: a relay too
+    /// many costs bandwidth, and one too few leaves a peer that missed the
+    /// votes waiting.
+    ///
+    /// An epoch change is exempt, deliberately. Every node that decides the
+    /// last block of an epoch broadcasts its certificates in full, whatever
+    /// their scheme (`maybe_decide_at`): the next committee cannot start
+    /// without them, and they are sent once an epoch rather than every view.
     fn certificate_relay(&self, epoch: EpochNumber) -> CertificateRelay {
         #[cfg(test)]
         if self.unrelayed_from.is_some_and(|first| epoch >= first) {
@@ -861,7 +877,7 @@ impl<T: NodeType> Consensus<T> {
     /// proposing on an epoch-root parent QC right after a restart does not
     /// stall on a missing state_cert.
     pub fn seed_state_cert(&mut self, state_cert: LightClientStateUpdateCertificateV2<T>) {
-        self.state_certs.insert(state_cert.epoch, state_cert);
+        self.insert_state_cert(state_cert);
     }
 
     #[cfg(test)]
@@ -869,7 +885,45 @@ impl<T: NodeType> Consensus<T> {
         &self,
         epoch: EpochNumber,
     ) -> Option<&LightClientStateUpdateCertificateV2<T>> {
-        self.state_certs.get(&epoch)
+        self.state_certs
+            .values()
+            .rev()
+            .find(|cert| cert.epoch == epoch)
+    }
+
+    fn insert_state_cert(&mut self, state_cert: LightClientStateUpdateCertificateV2<T>) {
+        let key = ViewEpoch(state_cert.view_number(), state_cert.epoch);
+        self.state_certs.insert(key, state_cert);
+    }
+
+    /// Keep `state_cert`, and announce the root QC this node locked on while
+    /// it could not serve the pair, now that it can. The certificate may come
+    /// from a fetch, the local tally, or the root's child proposal.
+    ///
+    /// Where certificates are relayed, the QC went out in full at the lock and
+    /// is not sent again.
+    fn hold_state_cert(
+        &mut self,
+        state_cert: LightClientStateUpdateCertificateV2<T>,
+        outbox: &mut Outbox<ConsensusOutput<T>>,
+    ) {
+        let key = ViewEpoch(state_cert.view_number(), state_cert.epoch);
+        let announce = self
+            .certs1
+            .get(&key)
+            .filter(|cert1| {
+                self.certificate_relay(LockView::of(cert1).epoch) == CertificateRelay::Withheld
+                    && self.state_cert_of(cert1).is_none()
+                    && self.locked_cert.as_ref().is_some_and(|locked| {
+                        locked.view_number() == cert1.view_number()
+                            && locked.data.leaf_commit == cert1.data.leaf_commit
+                    })
+            })
+            .cloned();
+        self.insert_state_cert(state_cert);
+        if let Some(cert1) = announce {
+            self.relay_cert1(&cert1, outbox);
+        }
     }
 
     /// The proposal with the highest view below `view`, if any.
@@ -892,6 +946,72 @@ impl<T: NodeType> Consensus<T> {
             .range(ViewEpoch::at_view(view))
             .next_back()
             .map(|(_, c)| c)
+    }
+
+    /// The `Certificate1` this node holds at `view` of `epoch`.
+    pub(crate) fn cert1_in(
+        &self,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Option<&Certificate1<T>> {
+        self.certs1.get(&ViewEpoch(view, epoch))
+    }
+
+    /// The light-client state certificate this node holds for the epoch root
+    /// `cert1` certifies.
+    pub(crate) fn state_cert_of(
+        &self,
+        cert1: &Certificate1<T>,
+    ) -> Option<&LightClientStateUpdateCertificateV2<T>> {
+        let state_cert = self
+            .state_certs
+            .get(&ViewEpoch(cert1.view_number(), cert1.data.epoch?))?;
+        check_qc_state_cert_correspondence(cert1, state_cert, self.epoch_length)
+            .then_some(state_cert)
+    }
+
+    /// The `Certificate2` this node holds at `view` of `epoch`.
+    pub(crate) fn cert2_in(
+        &self,
+        view: ViewNumber,
+        epoch: EpochNumber,
+    ) -> Option<&Certificate2<T>> {
+        self.certs2.get(&ViewEpoch(view, epoch))
+    }
+
+    /// Whether the `Certificate1` at `view` of `epoch` would still serve this
+    /// node. An epoch-root QC remains incomplete until its state certificate
+    /// arrives, including when the root was decided before the pair arrived.
+    ///
+    /// At or below the decide floor a `Certificate1` is dropped unread. One
+    /// the node holds it has acted on, and acts on again when the proposal or
+    /// the block it waits for arrives. One it lacks lets it vote2 and lock at
+    /// the view, propose on the block and decide it, until the view is
+    /// decided: from then on the vote2 is refused, and all that is left of the
+    /// above is to lock on a block that is final already.
+    ///
+    /// An epoch's last block is the one decided block whose own certificate
+    /// is still needed, by the first block of the next epoch, when the node
+    /// decided it with a re-vote's certificates instead. It is not fetched
+    /// either: the epoch change and that first block both carry it.
+    pub(crate) fn wants_cert1(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
+        if view <= self.decide_floor() {
+            return false;
+        }
+        match self.cert1_in(view, epoch) {
+            Some(cert1) => {
+                certifies_epoch_root(cert1, self.epoch_length)
+                    && self.state_cert_of(cert1).is_none()
+            },
+            None => !self.decided_views.contains(&view),
+        }
+    }
+
+    /// Whether the `Certificate2` at `view` of `epoch` would still serve this
+    /// node: it does not hold it, and the view is neither decided nor past
+    /// deciding.
+    pub(crate) fn wants_cert2(&self, view: ViewNumber, epoch: EpochNumber) -> bool {
+        !self.decided_or_past(view) && !self.certs2.contains_key(&ViewEpoch(view, epoch))
     }
 
     /// The highest certificate we hold: the locked QC or the latest timeout
@@ -1021,10 +1141,7 @@ impl<T: NodeType> Consensus<T> {
                     epoch = %state_cert.epoch,
                     "apply: epoch root certificates"
                 );
-                // Store state_cert first so the subsequent Cert1 handler / leader
-                // proposer has it on hand. Atomicity invariant: this pair always
-                // arrives together; Consensus never sees the Cert1 alone.
-                self.state_certs.insert(state_cert.epoch, state_cert);
+                self.hold_state_cert(state_cert, outbox);
                 self.handle_certificate1(cert1, outbox)
             },
             ConsensusInput::TimeoutCertificate(certificate) => {
@@ -1473,7 +1590,7 @@ impl<T: NodeType> Consensus<T> {
                     .retain(|_, (lock, _)| lock.view >= keep_from);
                 let epoch = EpochNumber::new(self.current_epoch.saturating_sub(1));
                 self.drb_results = self.drb_results.split_off(&epoch);
-                self.state_certs = self.state_certs.split_off(&epoch);
+                self.state_certs.retain(|key, _| key.1 >= epoch);
             },
             GcScope::Timeout(view) => {
                 if self.keeps_payload_on_timeout(view) {
@@ -1701,8 +1818,7 @@ impl<T: NodeType> Consensus<T> {
         self.request_parent_proposal_if_missing(&proposal, outbox);
 
         if let Some(state_cert) = validated_state_cert(&proposal, self.epoch_length) {
-            self.state_certs
-                .insert(state_cert.epoch, state_cert.clone());
+            self.hold_state_cert(state_cert.clone(), outbox);
         }
 
         // Request the DRB if we don't have it yet.  A mismatching DRB is
@@ -3071,26 +3187,11 @@ impl<T: NodeType> Consensus<T> {
             None
         };
         // If the parent QC is for an epoch-root block, attach the state_cert.
-        // By the atomicity invariant (enforced by `EpochRootTally`),
-        // if we hold the epoch-root Cert1 then `state_certs` also holds the
-        // matching cert.
-        let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
-        let state_cert = if self.epoch_length.position(parent_block_number).is_root() {
-            let Some(parent_epoch) = parent_cert.data.epoch() else {
-                warn!("epoch-root parent QC has no epoch; cannot propose");
+        let state_cert = if certifies_epoch_root(&parent_cert, self.epoch_length) {
+            let Some(sc) = self.state_cert_of(&parent_cert).cloned() else {
+                warn!(%view, "epoch-root parent QC without matching state_cert; skipping propose");
                 return;
             };
-            let Some(sc) = self.state_certs.get(&parent_epoch).cloned() else {
-                warn!(
-                    %view,
-                    "epoch-root parent QC without state_cert — atomicity invariant broken; skipping propose"
-                );
-                return;
-            };
-            if !check_qc_state_cert_correspondence(&parent_cert, &sc, self.epoch_length) {
-                warn!(%view, "state_cert does not correspond to parent QC; skipping propose");
-                return;
-            }
             Some(sc)
         } else {
             None
@@ -4503,15 +4604,11 @@ impl<T: NodeType> Consensus<T> {
             }
         }
 
-        let parent_block_number = parent_cert.data.block_number.unwrap_or(0);
-        if self.epoch_length.position(parent_block_number).is_root() {
-            match parent_cert.data.epoch() {
-                None => missing.push("parent_cert_epoch"),
-                Some(parent_epoch) => {
-                    if !self.state_certs.contains_key(&parent_epoch) {
-                        missing.push("state_cert");
-                    }
-                },
+        if certifies_epoch_root(parent_cert, self.epoch_length) {
+            if parent_cert.data.epoch().is_none() {
+                missing.push("parent_cert_epoch");
+            } else if self.state_cert_of(parent_cert).is_none() {
+                missing.push("state_cert");
             }
         }
 

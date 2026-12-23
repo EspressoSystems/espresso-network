@@ -119,9 +119,14 @@ espresso-types = { path = ".", features = ["testing"] }
 bitvec = { workspace = true }
 criterion = "0.5"
 espresso-contract-deployer = { workspace = true }
+# The reference tests pin SLH-DSA signatures, which only the deterministic variant repeats, and
+# OpenSSL is wired for the hedged one.
+fips205 = { workspace = true, features = ["default-rng", "slh-dsa-sha2-128f"] }
 fluent-asserter = { workspace = true }
 hotshot-example-types = { workspace = true }
 hotshot-query-service = { workspace = true, features = ["testing"] }
+# Tests sign SLH-DSA proofs of possession. Dev only: the library works without OpenSSL.
+hotshot-types = { workspace = true, features = ["openssl"] }
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }

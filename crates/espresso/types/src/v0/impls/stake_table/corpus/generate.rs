@@ -20,11 +20,10 @@ use ark_serialize::CanonicalSerialize;
 use hotshot_contract_adapter::{
     sol_types::{
         EdOnBN254PointSol, G2PointSol,
-        StakeTableV3::{
+        StakeTableV4::{
             CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
-            P2pAddrUpdated, StakeTableV3Events, Undelegated, UndelegatedV2, ValidatorExit,
-            ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
-            X25519KeyUpdated,
+            P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
+            ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
         },
     },
     stake_table::StakeTableSolError,
@@ -621,14 +620,13 @@ fn committee_case(
         .iter()
         .filter(|((block, _), _)| *block <= up_to)
         .filter_map(|((block, index), event)| {
-            let event = contract_event(event);
             let log = Log {
                 block_number: Some(*block),
                 log_index: Some(*index),
                 ..Default::default()
             };
-            match Fetcher::validate_event(&event, &log) {
-                Ok(true) => Some(Ok((event, log))),
+            match Fetcher::validate_event(event, &log) {
+                Ok(true) => Some(Ok((event.clone(), log))),
                 Ok(false) => None,
                 Err(err) => Some(Err(err)),
             }
@@ -670,32 +668,13 @@ fn committee_case(
     })
 }
 
-/// The contract event a stake table event is read from.
-fn contract_event(event: &StakeTableEvent) -> StakeTableV3Events {
-    match event.clone() {
-        StakeTableEvent::Register(e) => StakeTableV3Events::ValidatorRegistered(e),
-        StakeTableEvent::RegisterV2(e) => StakeTableV3Events::ValidatorRegisteredV2(e),
-        StakeTableEvent::RegisterV3(e) => StakeTableV3Events::ValidatorRegisteredV3(e),
-        StakeTableEvent::Deregister(e) => StakeTableV3Events::ValidatorExit(e),
-        StakeTableEvent::DeregisterV2(e) => StakeTableV3Events::ValidatorExitV2(e),
-        StakeTableEvent::Delegate(e) => StakeTableV3Events::Delegated(e),
-        StakeTableEvent::Undelegate(e) => StakeTableV3Events::Undelegated(e),
-        StakeTableEvent::UndelegateV2(e) => StakeTableV3Events::UndelegatedV2(e),
-        StakeTableEvent::KeyUpdate(e) => StakeTableV3Events::ConsensusKeysUpdated(e),
-        StakeTableEvent::KeyUpdateV2(e) => StakeTableV3Events::ConsensusKeysUpdatedV2(e),
-        StakeTableEvent::CommissionUpdate(e) => StakeTableV3Events::CommissionUpdated(e),
-        StakeTableEvent::X25519KeyUpdate(e) => StakeTableV3Events::X25519KeyUpdated(e),
-        StakeTableEvent::P2pAddrUpdate(e) => StakeTableV3Events::P2pAddrUpdated(e),
-    }
-}
-
 /// Sort logs with these keys in the node.
 fn order_case(keys: Vec<EventKey>) -> Result<Case> {
     let logs: Vec<_> = keys
         .iter()
         .enumerate()
         .map(|(i, &(block, index))| {
-            let event = StakeTableV3Events::Delegated(Delegated {
+            let event = StakeTableEvent::Delegate(Delegated {
                 delegator: Address::ZERO,
                 validator: Address::ZERO,
                 amount: U256::from(i),
@@ -1035,6 +1014,9 @@ fn outcome(
             ExpectedStakeTableError::SchnorrKeyAlreadyUsed(_) => "skipped:schnorrKeyAlreadyUsed",
             ExpectedStakeTableError::InvalidBlsKey => "skipped:invalidBlsKey",
             ExpectedStakeTableError::InvalidSchnorrKey => "skipped:invalidSchnorrKey",
+            // Only StakeTableV4 events give these, and the corpus has none yet.
+            ExpectedStakeTableError::SlhDsaKeyAlreadyUsed(_)
+            | ExpectedStakeTableError::InvalidKeyUpdateProof(_) => return None,
         },
         Err(err) => match err {
             StakeTableError::AlreadyRegistered(_) => "fatal:alreadyRegistered",
@@ -1235,6 +1217,11 @@ fn abstract_event(event: &StakeTableEvent) -> Event {
         StakeTableEvent::P2pAddrUpdate(update) => Event::P2pAddrUpdate {
             validator: address(&update.validator),
             addr: parse_p2p_addr(&update.p2pAddr),
+        },
+        StakeTableEvent::RegisterV4(_)
+        | StakeTableEvent::SlhDsaKeyUpdate(_)
+        | StakeTableEvent::KeyUpdateV4(_) => {
+            unimplemented!("the corpus has no StakeTableV4 events yet")
         },
     }
 }

@@ -10,10 +10,11 @@ use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
 use hotshot_contract_adapter::{
-    sol_types::StakeTableV3::{
-        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated, P2pAddrUpdated,
-        Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2, ValidatorRegistered,
-        ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
+    sol_types::StakeTableV4::{
+        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, ConsensusKeysUpdatedV4,
+        Delegated, P2pAddrUpdated, SlhDsaKeyUpdated, Undelegated, UndelegatedV2, ValidatorExit,
+        ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
+        ValidatorRegisteredV4, X25519KeyUpdated,
     },
     stake_table::SlhDsaKeyBytes,
 };
@@ -65,7 +66,9 @@ pub(crate) fn to_fixed_bytes(value: U256) -> [u8; std::mem::size_of::<U256>()] {
 ///
 /// `stake_table_key` is `None` when the on-chain BLS key is unparsable
 /// (e.g. the Solidity all-zero G2 point); such validators are always
-/// unauthenticated and excluded from the active set.
+/// unauthenticated and excluded from the active set. It is also `None`
+/// for a validator registered through StakeTableV4, which has no BLS key
+/// and may be authenticated.
 /// `state_ver_key` is `None` when the on-chain Schnorr key is unparsable
 /// (e.g. the all-zero EdOnBN254 point); such validators are likewise always
 /// unauthenticated and excluded from the active set.
@@ -84,7 +87,8 @@ pub struct RegisteredValidator<KEY: SignatureKey> {
     pub commission: u16,
     pub delegators: HashMap<Address, U256>,
     /// Whether the validator's registration signature has been verified.
-    /// Contract can verify BLS but only length-check Schnorr.
+    /// Contract can verify BLS but only length-check Schnorr. A StakeTableV4
+    /// registration has no BLS key, so for it this is the Schnorr proof alone.
     pub authenticated: bool,
     /// Public X25519 key for network communication.
     pub x25519_key: Option<x25519::PublicKey>,
@@ -506,6 +510,9 @@ pub type IndexedStake = (
 
 #[derive(Clone, derive_more::derive::Debug)]
 pub struct Fetcher {
+    /// Post-replay validator records supplied by committee tests.
+    #[cfg(all(test, feature = "node"))]
+    pub(crate) replayed_state: Option<Arc<crate::StakeTableState>>,
     /// Peers for catching up the stake table
     #[debug(skip)]
     pub(crate) peers: Arc<dyn StateCatchup>,
@@ -554,6 +561,10 @@ pub enum StakeTableEvent {
     RegisterV3(ValidatorRegisteredV3),
     X25519KeyUpdate(X25519KeyUpdated),
     P2pAddrUpdate(P2pAddrUpdated),
+    // The StakeTableV4 events.
+    RegisterV4(ValidatorRegisteredV4),
+    SlhDsaKeyUpdate(SlhDsaKeyUpdated),
+    KeyUpdateV4(ConsensusKeysUpdatedV4),
 }
 
 #[derive(Debug, Error)]
@@ -590,6 +601,9 @@ pub enum StakeTableError {
     X25519KeyAlreadyUsed(String),
     #[error("Invalid x25519 key: {0}")]
     InvalidX25519Key(String),
+    /// The verifier could not run, so the proof is neither valid nor invalid.
+    #[error("SLH-DSA proof could not be checked: {0}")]
+    SlhDsaProofNotChecked(String),
     #[error("Stake table event decode error {0}")]
     StakeTableEventDecodeError(#[from] alloy::sol_types::Error),
     #[error("Stake table events sorting error: {0}")]
@@ -604,6 +618,11 @@ pub enum ExpectedStakeTableError {
     InvalidBlsKey,
     #[error("Invalid Schnorr key")]
     InvalidSchnorrKey,
+    #[error("SLH-DSA key already used: {0}")]
+    SlhDsaKeyAlreadyUsed(String),
+    /// A proof of possession in a StakeTableV4 key update did not verify.
+    #[error("Key update proof invalid: {0}")]
+    InvalidKeyUpdateProof(String),
 }
 
 #[derive(Debug, Error)]

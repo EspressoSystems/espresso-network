@@ -201,6 +201,35 @@ message ValidatorRegisteredV3 {
   string p2p_addr = 9;
 }
 
+// A registration through StakeTableV4: an SLH-DSA key and its proof of possession, and no BLS key
+message ValidatorRegisteredV4 {
+  // `0x`-prefixed hex
+  string account = 1;
+
+  EdOnBn254Point schnorr_vk = 2;
+
+  // In basis points
+  uint32 commission = 3;
+
+  // The signature bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes schnorr_sig = 4;
+
+  string metadata_uri = 5;
+
+  // The 32 key bytes the contract event carries, base64 in JSON, not the TaggedBase64 form the
+  // node module serves
+  bytes x25519_key = 6;
+
+  string p2p_addr = 7;
+
+  // The 32 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes slh_dsa_vk = 8;
+
+  // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON. The contract
+  // checks only its length, so whoever replays the event verifies it
+  bytes slh_dsa_sig = 9;
+}
+
 message ValidatorExit {
   // `0x`-prefixed hex
   string validator = 1;
@@ -275,6 +304,35 @@ message ConsensusKeysUpdatedV2 {
   bytes schnorr_sig = 5;
 }
 
+// A rotation of the Schnorr key and the SLH-DSA key in one call, through StakeTableV4
+message ConsensusKeysUpdatedV4 {
+  // `0x`-prefixed hex
+  string account = 1;
+
+  EdOnBn254Point schnorr_vk = 2;
+
+  // The signature bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes schnorr_sig = 3;
+
+  // The 32 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes slh_dsa_vk = 4;
+
+  // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON
+  bytes slh_dsa_sig = 5;
+}
+
+// A validator set or replaced its SLH-DSA key
+message SlhDsaKeyUpdated {
+  // `0x`-prefixed hex
+  string validator = 1;
+
+  // The 32 key bytes the contract event carries, base64 in JSON, not TaggedBase64
+  bytes slh_dsa_vk = 2;
+
+  // The proof of possession the contract event carries, 17,088 bytes, base64 in JSON
+  bytes slh_dsa_sig = 3;
+}
+
 message CommissionUpdated {
   // `0x`-prefixed hex
   string validator = 1;
@@ -333,6 +391,12 @@ message StakeTableEvent {
     X25519KeyUpdated x25519_key_update = 12;
 
     P2pAddrUpdated p2p_addr_update = 13;
+
+    ValidatorRegisteredV4 register_v4 = 14;
+
+    SlhDsaKeyUpdated slh_dsa_key_update = 15;
+
+    ConsensusKeysUpdatedV4 key_update_v4 = 16;
   }
 }
 
