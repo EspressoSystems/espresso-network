@@ -2106,6 +2106,80 @@ mod tests {
         );
     }
 
+    /// `n` leaves of [`consecutive_height_chain`], each carrying its payload as a decide's do.
+    async fn chain_with_payloads(n: u64) -> Vec<(Leaf2, QuorumCertificate2<SeqTypes>)> {
+        let mut chain = consecutive_height_chain(n).await;
+        for (leaf, _) in &mut chain {
+            leaf.fill_block_payload_unchecked(Payload::empty().0);
+        }
+        chain
+    }
+
+    /// A decide can outrun the DA write of its block, as on the dev node. The payload the decide
+    /// carries must then reach the consumer, which has no stored DA proposal to read it from.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_decide_delivers_payload_without_da_proposal<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        let chain = chain_with_payloads(3).await;
+        let on_time = &chain[1].0;
+        storage
+            .append_da2(
+                &empty_da_proposal(on_time.view_number()),
+                on_time.block_header().payload_commitment(),
+            )
+            .await
+            .unwrap();
+
+        let consumer = EventCollector::default();
+        decide_range(&storage, &chain, 0..3, &consumer).await;
+
+        let decided = consumer.leaf_chain().await;
+        assert_eq!(decided.len(), chain.len());
+        for info in decided {
+            assert_eq!(
+                info.leaf.block_payload(),
+                Some(Payload::empty().0),
+                "view {:?} decided without its payload",
+                info.leaf.view_number()
+            );
+        }
+    }
+
+    /// A decided leaf whose DA proposal is stored is saved without its payload, so the database
+    /// holds one copy.
+    ///
+    /// sql-only: the fs backend saves a decided leaf as it arrives.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_decided_leaf_saved_without_payload_its_da_proposal_holds<P>(
+        #[case] _p: PhantomData<P>,
+    ) where
+        P: TestablePersistence,
+    {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        let chain = chain_with_payloads(2).await;
+        let newest = &chain[1].0;
+        storage
+            .append_da2(
+                &empty_da_proposal(newest.view_number()),
+                newest.block_header().payload_commitment(),
+            )
+            .await
+            .unwrap();
+
+        decide_range(&storage, &chain, 0..2, &NullEventConsumer).await;
+
+        let (anchor, _) = storage.load_anchor_leaf().await.unwrap().unwrap();
+        assert_eq!(anchor.view_number(), newest.view_number());
+        assert_eq!(anchor.block_payload(), None);
+    }
+
     type DecidedCert2s = BTreeMap<ViewNumber, Option<Certificate2<SeqTypes>>>;
 
     /// Records the cert2 of each new-protocol decide event, keyed by its newest leaf's view.

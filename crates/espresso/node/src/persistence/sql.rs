@@ -310,6 +310,47 @@ impl Persistence {
             .map(|row| ViewNumber::new(row.get::<i64, _>("last_processed_view") as u64)))
     }
 
+    /// The views among `views` with no DA proposal stored, on a node that keeps payloads. A
+    /// decide can outrun the DA write of its block, and the decided leaf is then the only place
+    /// decide processing can read the payload from.
+    ///
+    /// All of `views` if the lookup fails: the leaves must be saved either way.
+    async fn views_without_da_proposal(&self, views: BTreeSet<ViewNumber>) -> BTreeSet<ViewNumber> {
+        if self.consensus_only {
+            return BTreeSet::new();
+        }
+        let (Some(from), Some(to)) = (views.first().copied(), views.last().copied()) else {
+            return views;
+        };
+        let stored = serializable_retry!(self, || async {
+            let rows = self
+                .db
+                .read()
+                .await?
+                .fetch_all(
+                    query("SELECT view FROM da_proposal2 WHERE view >= $1 AND view <= $2")
+                        .bind(from.u64() as i64)
+                        .bind(to.u64() as i64),
+                )
+                .await?;
+            anyhow::Ok(rows)
+        })
+        .await;
+        match stored {
+            Ok(rows) => {
+                let stored = rows
+                    .into_iter()
+                    .map(|row| ViewNumber::new(row.get::<i64, _>("view") as u64))
+                    .collect();
+                views.difference(&stored).copied().collect()
+            },
+            Err(err) => {
+                tracing::warn!(%from, %to, "failed to look up stored DA proposals: {err:#}");
+                views
+            },
+        }
+    }
+
     async fn generate_decide_events(&self, consumer: &impl EventConsumer) -> anyhow::Result<()> {
         let mut last_processed_view: Option<i64> = serializable_retry!(self, || async {
             Ok(self
@@ -969,15 +1010,24 @@ impl SequencerPersistence for Persistence {
                 anyhow::Ok((newest.u64() as i64, data))
             })
             .transpose()?;
+        let saved_with_payload = self
+            .views_without_da_proposal(
+                leaf_chain
+                    .iter()
+                    .map(|(info, _)| info.leaf.view_number())
+                    .collect(),
+            )
+            .await;
         let values = leaf_chain
             .into_iter()
             .map(|(info, cert)| {
-                // The leaf may come with a large payload attached. We don't care about this payload
-                // because we already store it separately, as part of the DA proposal. Storing it
-                // here contributes to load on the DB for no reason, so we remove it before
-                // serializing the leaf.
+                // The leaf may come with a large payload attached. The DA proposal usually stores
+                // it already, and a second copy here would only add load on the DB, so we remove
+                // it before serializing the leaf.
                 let mut leaf = info.leaf.clone();
-                leaf.unfill_block_payload();
+                if !saved_with_payload.contains(&leaf.view_number()) {
+                    leaf.unfill_block_payload();
+                }
 
                 // Keyed by the leaf's view, as everything joined with it is: the certificate of
                 // an epoch's last block may be a re-vote's, at a later view.
