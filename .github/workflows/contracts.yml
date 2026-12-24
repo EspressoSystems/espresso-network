@@ -31,7 +31,7 @@ jobs:
           submodules: recursive
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
 
       - name: Check toolchain versions
         run: nix develop .#contracts --accept-flake-config -c ./scripts/show-toolchain-versions
@@ -91,7 +91,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # NOTE: no rust cache, it doesn't work out of the box our nix env
 
       - name: Check toolchain versions
