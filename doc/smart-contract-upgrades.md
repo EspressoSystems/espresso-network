@@ -13,13 +13,10 @@ Solidity:
 OpenZeppelin's [implementation](https://docs.openzeppelin.com/contracts/4.x/api/proxy#UUPSUpgradeable) for the UUPS
 proxy pattern was used.
 
-At the time of writing, we have two upgradable smart contracts:
+List the upgradable contracts: `grep -rl UUPSUpgradeable contracts/src`. Later versions (`*V2.sol` and up) inherit it.
 
-- LightClient.sol
-- FeeContract.sol
-
-They both use OpenZeppelin's [implementation](https://docs.openzeppelin.com/contracts/4.x/api/proxy#UUPSUpgradeable) for
-the UUPS proxy pattern and is deployed using OpenZeppelin Upgrades library.
+They use OpenZeppelin's [implementation](https://docs.openzeppelin.com/contracts/4.x/api/proxy#UUPSUpgradeable) for
+the UUPS proxy pattern and are deployed using OpenZeppelin Upgrades library.
 
 ## Writing Upgradable Smart Contracts
 

@@ -1,29 +1,19 @@
 # Upgrades
 
-Hotshot protocol supports upgrades through an Upgrade proposal mechanism. The Upgrade proposal is broadcast separately
-from the `QuorumProposal`, typically several views before the upgrade is attempted. The goal is to ensure ample time for
-nodes to receive and prepare for the upgrade process.
-
-Networks running the new protocol (V0_6, fast finality) use their own upgrade sub-protocol
-(`crates/hotshot/new-protocol/src/upgrade.rs`) built from the epoch-bound `UpgradeProposal2`/`UpgradeVote2`/
-`UpgradeCertificate2` types (`UpgradeProposalData2` adds the `epoch` field to the legacy `UpgradeProposalData`) and the
-same genesis TOML configuration described below: the leader of a view inside the proposing window broadcasts the
-`UpgradeProposal2` for its current epoch, every node validates it against the exact data it expects for that view and
-its own epoch and broadcasts an `UpgradeVote2`, each node tallies the votes under the stake table of the epoch they sign
-and assembles the `UpgradeCertificate2` locally (like vote1/vote2), the next leader attaches it to its block proposal,
-and the upgrade is decided when a leaf carrying it finalizes. A `Leaf2` predates the epoch field, so it carries the
-certificate stripped of it (`UpgradeCertificate2::strip_epoch`); the epoch stays bound in the signatures, and validators
-require the attached certificate to bind the carrying proposal's epoch. The new version — and with it the upgrade's
-`ChainConfig` — takes effect at `new_version_first_view`, `FINISH_OFFSET` (20) views after the upgrade proposal's view;
-the carrying leaf must decide within `DECIDE_BY_OFFSET` (10) views. Both constants live in
-`crates/hotshot/new-protocol/src/upgrade.rs`. See
+Upgrades run through the new protocol's upgrade sub-protocol (`crates/hotshot/new-protocol/src/upgrade.rs`) built from
+the epoch-bound `UpgradeProposal2`/`UpgradeVote2`/`UpgradeCertificate2` types (`UpgradeProposalData2` adds the `epoch`
+field to the legacy `UpgradeProposalData`) and the genesis TOML configuration described below: the leader of a view
+inside the proposing window broadcasts the `UpgradeProposal2` for its current epoch, every node validates it against the
+exact data it expects for that view and its own epoch and broadcasts an `UpgradeVote2`, each node tallies the votes
+under the stake table of the epoch they sign and assembles the `UpgradeCertificate2` locally (like vote1/vote2), the
+next leader attaches it to its block proposal, and the upgrade is decided when a leaf carrying it finalizes. A `Leaf2`
+predates the epoch field, so it carries the certificate stripped of it (`UpgradeCertificate2::strip_epoch`); the epoch
+stays bound in the signatures, and validators require the attached certificate to bind the carrying proposal's epoch.
+The new version — and with it the upgrade's `ChainConfig` — takes effect at `new_version_first_view`, `FINISH_OFFSET`
+(20) views after the upgrade proposal's view; the carrying leaf must decide within `DECIDE_BY_OFFSET` (10) views. Both
+constants live in `crates/hotshot/new-protocol/src/upgrade.rs`. See
 [`data/genesis/demo-large-block-upgrade.toml`](../data/genesis/demo-large-block-upgrade.toml) for an example (V0_6 →
 V0_7, raising `max_block_size`).
-
-After enough votes have been collected on the `UpgradeProposal`, an `UpgradeCertificate` is formed. This is attached to
-the next `QuorumProposal`, and any node that receives an `UpgradeCertificate` in this way re-attaches it to its own
-`QuorumProposal` until the network has upgraded, or (in rare cases) we failed to reach consensus on the
-`UpgradeCertificate`.
 
 An upgrade consists of two parts:
 
@@ -49,18 +39,8 @@ upgrade hash:
   different proposals of the same version upgrade, ensuring nodes vote and execute the correct one. It consists of a
   sequence of 32 bytes.
 
-These are defined in [Versions implementation](../types/src/v0/mod.rs) for the Type (`SequencerVersions` in our case).
-
-```rust
-impl Versions for SequencerVersions {
-	type Base = StaticVersion<0, 1>;
-	type Upgrade = StaticVersion<0, 2>;
-	const UPGRADE_HASH: [u8; 32] = [
-		1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-	],
-	..
-}
-```
+The base and upgrade versions are `base_version` and `upgrade_version` in the genesis TOML. The upgrade hash comes from
+`Upgrade::hash` in `crates/versions/src/lib.rs`.
 
 Hotshot provides two modes for upgrades: view-based and time-based.
 
@@ -113,13 +93,6 @@ base_fee = '1 wei'
 max_block_size = '1mb'
 fee_recipient = '0x0000000000000000000000000000000000000000'
 fee_contract = '0xa15bb66138824a1c7167f5e85b957d04dd34e468'
-
-[[upgrade]]
-version = "0.3"
-start_proposing_view = 5
-stop_proposing_view = 15
-
-[upgrade.marketplace]
 ```
 
 In the TOML configuration example above, the `upgrade` section defines an array of tables, each specifying upgrade

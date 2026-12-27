@@ -28,9 +28,11 @@
     - after a timeout, a vote1 checks the parent against the certificate's lock
     - locks are ordered by epoch, then view
   - an epoch's last block without a `Certificate2` is committed by a re-vote (`ReVote`) at a later view; the next
-    epoch's first block names the block's own `Certificate1`, persisted as `boundary_qc2` (migration `V1506`)
+    epoch's first block names the block's own `Certificate1`, persisted as `boundary_qc2` (migration `V1602`)
 - V0_8, `SLH_DSA_VERSION` (also `MAX_SUPPORTED_VERSION`): a versioned header with the V0_7 fields. An epoch whose active
-  set is selected at a root header of this version or later signs consensus messages with SLH-DSA.
+  set is selected at a root header of this version or later signs consensus messages with SLH-DSA. Certificates of such
+  an epoch are not relayed, except at an epoch change: a holder broadcasts a hint and peers fetch the certificate
+  (`crates/hotshot/new-protocol/src/message/certificate.rs`).
 
-What a network runs: `base_version` and `upgrade_version` in `data/genesis/<network>.toml`. Live confirmation is
-`consensus_genesis{base_version,upgrade_version}` from `/v1/status/metrics`, see `doc/agents/live-chains.md`.
+What a network runs: `version` of its latest header, see `doc/agents/live-chains.md`. What this checkout configures for
+it: `base_version` and `upgrade_version` in `data/genesis/<network>.toml`.
