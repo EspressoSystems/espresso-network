@@ -28,13 +28,13 @@ Reads **finalized L1 blocks** only, to avoid reorgs.
 ## Stake table events
 
 `StakeTableEvent` (`crates/espresso/types/src/v0/v0_3/stake_table.rs`) is the full set of `StakeTable` contract
-events that affect consensus membership, including the V2/V3 event variants.
+events that affect consensus membership, including the V2/V3/V4 event variants.
 
-A fetcher polls finalized L1 blocks, validates signatures, builds a `ValidatorMap`; `select_active_validator_set()`
-drops validators below `max_stake / VID_TARGET_TOTAL_STAKE` and truncates to `MAX_VALIDATORS` by descending stake. From
-`CANONICAL_STAKE_TABLE_ORDER_VERSION` on, equal stakes rank by address and the result is listed by address; before, both
-follow registration order.
-Effective from the next epoch boundary.
+A fetcher polls finalized L1 blocks, validates signatures, builds a `RegisteredValidatorMap`;
+`select_active_validator_set()` drops validators below `max_stake / VID_TARGET_TOTAL_STAKE` and truncates to
+`MAX_VALIDATORS` by descending stake. From `CANONICAL_STAKE_TABLE_ORDER_VERSION` on, equal stakes rank by address and
+the result is listed by address; before, both follow registration order.
+The table selected at the root block of epoch `e` is used in epoch `e + 2`.
 
 ## Fast finality
 
@@ -119,10 +119,3 @@ After a seed, the epochs below its window have no stored stake table. The `Stake
 ## Consensus upgrades
 
 Mechanism and configuration: `doc/upgrades.md`.
-
-1. `UpgradeProposal` broadcast several views before the upgrade
-2. Validators vote; enough votes form an `UpgradeCertificate`
-3. Certificate attached to subsequent `QuorumProposal`s until the network upgrades
-
-Configured in the genesis TOML, view-based (`start_proposing_view`, `stop_proposing_view`, `start_voting_view`,
-`stop_voting_view`) or time-based (same fields as Unix timestamps).
