@@ -66,13 +66,14 @@ signs or verifies SLH-DSA asserts it at compile time:
 const _: () = assert!(hotshot_types::slh_dsa::SUPPORTED);
 ```
 
+The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
+set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
+OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and
+`sqlx`.
+
 ## Footguns: Ed448 without `openssl`
 
 The same feature gates Ed448 in `hotshot_types::ed448`. Without it, keys and signatures still parse, compare and
 serialize, but `Ed448PubKey::verify` and `Ed448PrivKey::sign` return `Error::Unsupported`, and so does parsing a secret
 key, which derives its public key. Key generation is compiled out. A zkVM build cannot check Ed448 signatures yet.
-
-The feature builds OpenSSL from source and links it statically: the workspace's `openssl` and `openssl-sys` dependencies
-set `vendored`. A binary has one OpenSSL, so turning the feature on also moves everything else in that binary that uses
-OpenSSL from the system library to the vendored one. In `espresso-node` that is `native-tls`, under `reqwest` and
-`sqlx`.
+`hotshot_types::slh_dsa::SUPPORTED` is the same feature, so the assertion above guards Ed448 too.

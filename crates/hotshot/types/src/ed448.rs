@@ -3,7 +3,8 @@
 //! Keys and signatures hold raw bytes, so they compare, hash and serialize without a
 //! cryptographic library. Key generation, signing, verifying and deriving a public key call
 //! OpenSSL and need the `openssl` feature. Without it those fail with [`Error::Unsupported`], and
-//! keys cannot be generated.
+//! keys cannot be generated. SLH-DSA needs the same feature, so a binary asserts
+//! [`crate::slh_dsa::SUPPORTED`] for Ed448 too.
 //!
 //! Signatures are the pure variant of RFC 8032, not Ed448ph, under the empty context string.
 //! Signing is deterministic: a key gives one signature of a message.
