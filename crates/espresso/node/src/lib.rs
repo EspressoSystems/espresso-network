@@ -26,7 +26,7 @@ pub mod util;
 
 use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Duration};
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_lock::Mutex;
 use catchup::{ParallelStateCatchup, StatePeers};
@@ -36,9 +36,10 @@ use espresso_types::{
     BackoffParams, EpochCommittees, EpochRewardsCalculator, L1ClientOptions, NodeState, PubKey,
     SeqTypes, ValidatedState,
     traits::{EventConsumer, MembershipPersistence},
-    v0::traits::SequencerPersistence,
+    v0::{L1Client, RegisteredValidatorMap, traits::SequencerPersistence},
     v0_1::{ChainId, DECAF_CHAIN_ID, MAINNET_CHAIN_ID},
     v0_3::Fetcher,
+    validators_from_l1_events,
 };
 
 pub(crate) const MAINNET_TELEMETRY_ENDPOINT: &str = "https://telemetry.main.net.espresso.network";
@@ -60,6 +61,7 @@ pub(crate) fn default_telemetry_endpoint(chain_id: ChainId) -> Option<&'static s
 pub use espresso_types::RECENT_STAKE_TABLES_LIMIT;
 use genesis::L1Finalized;
 pub use genesis::{Genesis, GenesisSource};
+use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
 use hotshot_metrics::{Metrics, NoMetrics};
 use hotshot_new_protocol::network::{Cliquenet, message_limit};
 use hotshot_orchestrator::client::{OrchestratorClient, get_complete_config};
@@ -72,7 +74,7 @@ use hotshot_types::{
     light_client::{StateKeyPair, StateSignKey},
     network::NetworkConfig,
     signature_key::{BLSPrivKey, BLSPubKey},
-    slh_dsa::SlhDsaPrivKey,
+    slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey},
     traits::{
         node_implementation::NodeType,
         signature_key::{SchemeId, SignatureKey},
@@ -88,6 +90,7 @@ pub use run::main;
 use tracing::info;
 use url::Url;
 use vbs::version::StaticVersion;
+use versions::SLH_DSA_VERSION;
 
 use crate::request_response::data_source::Storage as RequestResponseStorage;
 
@@ -394,6 +397,12 @@ where
         &instance_state.l1_client,
     )
     .await;
+    tokio::spawn(check_slh_dsa_key_on_l1(
+        coordinator.membership().fetcher().clone(),
+        validator_config.clone(),
+        genesis.chain_config.stake_table_contract,
+        instance_state.l1_client.clone(),
+    ));
 
     // Load saved consensus state from storage. It is loaded once here, both to
     // seed consensus in `SequencerContext::init` below and to tell whether the
@@ -787,33 +796,11 @@ async fn check_cliquenet_info_registered(
     let Some(addr) = stake_table_contract else {
         return;
     };
-    let stake_table =
-        hotshot_contract_adapter::sol_types::StakeTableV3::new(addr, l1_client.provider.clone());
-    let mut major = None;
-    let mut last_err = None;
-    for attempt in 1..=3 {
-        match stake_table.getVersion().call().await {
-            Ok(v) => {
-                major = Some(v.majorVersion);
-                break;
-            },
-            Err(e) => {
-                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), retrying");
-                last_err = Some(e);
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            },
-        }
-    }
-    let Some(major) = major else {
-        tracing::warn!(
-            err = ?last_err,
-            "could not read StakeTable getVersion() after 3 attempts; skipping check"
-        );
+    let Some(major) = stake_table_major_version(addr, l1_client).await else {
+        tracing::warn!("could not read StakeTable getVersion() after 3 attempts; skipping check");
         return;
     };
-    if major < 3 {
+    if major < STAKE_TABLE_V3_MAJOR {
         tracing::info!(
             major,
             "StakeTableV3 not deployed; skipping network-info registration check"
@@ -834,6 +821,210 @@ async fn check_cliquenet_info_registered(
          --out keys.env`), then (2) register it on-chain (`staking-cli update-network-config \
          --x25519-key <ESPRESSO_NODE_PUBLIC_X25519_KEY> --p2p-addr <host:port>`)."
     );
+}
+
+/// At startup, warn when the node's validator record on L1 holds no SLH-DSA key, or another key
+/// than the node's: the node votes for the upgrade to `SLH_DSA_VERSION` only with the key on its
+/// record. It only logs. It runs in a task of its own: its L1 event fetch retries and then panics
+/// on an L1 that does not answer, and that must not hold up startup or end it.
+async fn check_slh_dsa_key_on_l1(
+    fetcher: Fetcher,
+    validator_config: ValidatorConfig<SeqTypes>,
+    stake_table_contract: Option<Address>,
+    l1_client: L1Client,
+) {
+    match slh_dsa_key_check(
+        &fetcher,
+        &validator_config,
+        stake_table_contract,
+        &l1_client,
+    )
+    .await
+    {
+        Ok(outcome) => log_slh_dsa_key_on_l1(&outcome),
+        Err(err @ (SlhDsaCheckSkipped::VersionUnreadable | SlhDsaCheckSkipped::Unreadable(_))) => {
+            tracing::warn!("not checking this node's SLH-DSA key on L1: {err}")
+        },
+        Err(skipped) => tracing::info!("not checking this node's SLH-DSA key on L1: {skipped}"),
+    }
+}
+
+/// What the L1 stake table records for the node's SLH-DSA key.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SlhDsaKeyOnL1 {
+    /// No validator record names the node's BLS key, and no record without a BLS key holds its
+    /// SLH-DSA key.
+    NoRecord,
+    /// The node's validator record holds the node's SLH-DSA key.
+    Registered { account: Address },
+    /// The record that names the node's BLS key holds no SLH-DSA key.
+    Missing { account: Address },
+    /// The record that names the node's BLS key holds another SLH-DSA key.
+    Differs {
+        account: Address,
+        registered: SlhDsaKeyBytes,
+    },
+}
+
+/// Why the startup check of the node's SLH-DSA key did not run.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SlhDsaCheckSkipped {
+    #[error("this node holds no SLH-DSA secret")]
+    NoSecret,
+    #[error("the chain config names no stake table contract")]
+    NoContract,
+    #[error("the stake table contract version could not be read")]
+    VersionUnreadable,
+    #[error("the stake table contract is V{major}; SLH-DSA keys register from V4")]
+    BeforeV4 { major: u8 },
+    #[error("the L1 validator records could not be read: {0:#}")]
+    Unreadable(anyhow::Error),
+}
+
+/// Compare the node's SLH-DSA key with its validator record on L1, as the stake table events up
+/// to the latest finalized block give it.
+pub(crate) async fn slh_dsa_key_check(
+    fetcher: &Fetcher,
+    validator_config: &ValidatorConfig<SeqTypes>,
+    stake_table_contract: Option<Address>,
+    l1_client: &L1Client,
+) -> Result<SlhDsaKeyOnL1, SlhDsaCheckSkipped> {
+    let slh_dsa_key = validator_config
+        .private_key
+        .slh_dsa()
+        .ok_or(SlhDsaCheckSkipped::NoSecret)?
+        .public_key();
+    let addr = stake_table_contract.ok_or(SlhDsaCheckSkipped::NoContract)?;
+    let major = stake_table_major_version(addr, l1_client)
+        .await
+        .ok_or(SlhDsaCheckSkipped::VersionUnreadable)?;
+    if major < STAKE_TABLE_V4_MAJOR {
+        return Err(SlhDsaCheckSkipped::BeforeV4 { major });
+    }
+    let validators = finalized_registered_validators(fetcher, addr, l1_client)
+        .await
+        .map_err(SlhDsaCheckSkipped::Unreadable)?;
+    let bls_key = BLSPubKey::from(validator_config.private_key.bls());
+    Ok(slh_dsa_key_on_l1(&validators, &bls_key, &slh_dsa_key))
+}
+
+fn log_slh_dsa_key_on_l1(outcome: &SlhDsaKeyOnL1) {
+    match outcome {
+        SlhDsaKeyOnL1::Registered { account } => {
+            tracing::info!(
+                %account,
+                "this node's SLH-DSA key is registered on L1. It counts for the upgrade vote from \
+                 the first stake table selected after its registration, two to three epochs later"
+            )
+        },
+        SlhDsaKeyOnL1::NoRecord => tracing::info!(
+            "no validator record on L1 names this node's BLS key, and none without a BLS key \
+             holds its SLH-DSA key; not checking its SLH-DSA key"
+        ),
+        SlhDsaKeyOnL1::Missing { account } => tracing::warn!(
+            %account,
+            "The validator's record on L1 holds no SLH-DSA key. Until it does, this node cannot \
+             vote for the upgrade to protocol {SLH_DSA_VERSION}, and stake tables selected at that \
+             version leave the validator out. A key counts for the vote only two to three epochs \
+             after its registration, so register it early. To fix, register this node's key: \
+             `staking-cli update-slh-dsa-key --slh-dsa-private-key <this node's \
+             ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY>`, or with `--espresso-mnemonic <mnemonic> \
+             --espresso-key-index <index>` for a node that derives its keys from a mnemonic."
+        ),
+        SlhDsaKeyOnL1::Differs {
+            account,
+            registered,
+        } => tracing::warn!(
+            %account,
+            registered = %SlhDsaPubKey::from(*registered),
+            "The validator's record on L1 holds another SLH-DSA key than this node's. This node \
+             signs nothing in epochs that name the registered key. After a key rotation, restart \
+             the node with the new secret at the epoch the new key takes effect. Otherwise \
+             register this node's key with `staking-cli update-slh-dsa-key`."
+        ),
+    }
+}
+
+/// The registered validators of the stake table at `addr`, from its events up to the latest
+/// finalized L1 block. The prefetch at startup has stored most of these events already.
+async fn finalized_registered_validators(
+    fetcher: &Fetcher,
+    addr: Address,
+    l1_client: &L1Client,
+) -> anyhow::Result<RegisteredValidatorMap> {
+    let to_block = l1_client.finalized_number_within_wait().await?;
+    let events = fetcher
+        .fetch_and_store_stake_table_events(addr, to_block)
+        .await
+        .context("fetching stake table events")?;
+    let (validators, _) = validators_from_l1_events(events.into_iter().map(|(_, event)| event))
+        .context("applying stake table events")?;
+    Ok(validators)
+}
+
+/// Find the node's record in `validators`: the record that names its BLS key, or else a record
+/// without a BLS key that holds its SLH-DSA key (a validator registered on StakeTableV4). A record
+/// that names another BLS key is not the node's: the upgrade vote finds the node's SLH-DSA key
+/// through its BLS key.
+pub(crate) fn slh_dsa_key_on_l1(
+    validators: &RegisteredValidatorMap,
+    bls_key: &BLSPubKey,
+    slh_dsa_key: &SlhDsaPubKey,
+) -> SlhDsaKeyOnL1 {
+    if let Some(record) = validators
+        .values()
+        .find(|v| v.stake_table_key.as_ref() == Some(bls_key))
+    {
+        let account = record.account;
+        return match record.slh_dsa_key {
+            None => SlhDsaKeyOnL1::Missing { account },
+            Some(registered) if SlhDsaPubKey::from(registered) == *slh_dsa_key => {
+                SlhDsaKeyOnL1::Registered { account }
+            },
+            Some(registered) => SlhDsaKeyOnL1::Differs {
+                account,
+                registered,
+            },
+        };
+    }
+    validators
+        .values()
+        .find(|v| {
+            v.stake_table_key.is_none()
+                && v.slh_dsa_key.map(SlhDsaPubKey::from).as_ref() == Some(slh_dsa_key)
+        })
+        .map_or(SlhDsaKeyOnL1::NoRecord, |v| SlhDsaKeyOnL1::Registered {
+            account: v.account,
+        })
+}
+
+/// The first major version of the stake table contract that holds an x25519 key and a p2p
+/// address.
+const STAKE_TABLE_V3_MAJOR: u8 = 3;
+/// The first major version of the stake table contract that holds an SLH-DSA key.
+const STAKE_TABLE_V4_MAJOR: u8 = 4;
+
+/// The major version of the stake table contract at `addr`, by `getVersion()`, or `None` after 3
+/// failed attempts. Each failure is logged with its error, the last one as "giving up".
+async fn stake_table_major_version(
+    addr: alloy::primitives::Address,
+    l1_client: &espresso_types::v0::L1Client,
+) -> Option<u8> {
+    let stake_table =
+        hotshot_contract_adapter::sol_types::StakeTableV3::new(addr, l1_client.provider.clone());
+    for attempt in 1..=3 {
+        match stake_table.getVersion().call().await {
+            Ok(v) => return Some(v.majorVersion),
+            Err(e) if attempt < 3 => {
+                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            },
+            Err(e) => {
+                tracing::warn!(attempt, %e, "failed to read StakeTable getVersion(), giving up")
+            },
+        }
+    }
+    None
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2353,6 +2544,215 @@ mod test {
 
         fn slh_dsa_secret() -> SlhDsaPrivKey {
             SlhDsaPrivKey::from_seed(&[9; 48]).unwrap()
+        }
+    }
+
+    /// The node's SLH-DSA key against the validator records of the L1 stake table: the record
+    /// that names the node's BLS key decides; without one, a record that holds the node's SLH-DSA
+    /// key.
+    mod slh_dsa_key_on_l1 {
+        use std::collections::HashMap;
+
+        use alloy::primitives::Address;
+        use espresso_types::{v0::RegisteredValidatorMap, v0_3::RegisteredValidator};
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::slh_dsa::SlhDsaPubKey;
+
+        use super::*;
+
+        #[test]
+        fn own_record_without_an_slh_dsa_key_is_missing() {
+            let own = record(account(1), Some(node_bls_key()), None);
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Missing {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_record_with_the_node_slh_dsa_key_is_registered() {
+            let own = record(account(1), Some(node_bls_key()), Some(node_slh_dsa_key()));
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Registered {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_record_with_another_slh_dsa_key_differs() {
+            let own = record(account(1), Some(node_bls_key()), Some(other_slh_dsa_key(2)));
+
+            assert_eq!(
+                classify([own]),
+                SlhDsaKeyOnL1::Differs {
+                    account: account(1),
+                    registered: other_slh_dsa_key(2),
+                }
+            );
+        }
+
+        /// A validator registered on StakeTableV4 has no BLS key: its SLH-DSA key names it.
+        #[test]
+        fn record_without_a_bls_key_holding_the_node_slh_dsa_key_is_registered() {
+            let v4_record = record(account(1), None, Some(node_slh_dsa_key()));
+
+            assert_eq!(
+                classify([v4_record]),
+                SlhDsaKeyOnL1::Registered {
+                    account: account(1)
+                }
+            );
+        }
+
+        #[test]
+        fn own_bls_record_decides_over_a_record_holding_the_node_slh_dsa_key() {
+            let own = record(account(1), Some(node_bls_key()), None);
+            let v4_record = record(account(2), None, Some(node_slh_dsa_key()));
+            let expected = SlhDsaKeyOnL1::Missing {
+                account: account(1),
+            };
+
+            assert_eq!(
+                classify([v4_record.clone(), own.clone()]),
+                expected,
+                "the record holding the node's SLH-DSA key comes first"
+            );
+            assert_eq!(
+                classify([own, v4_record]),
+                expected,
+                "the record naming the node's BLS key comes first"
+            );
+        }
+
+        #[test]
+        fn empty_stake_table_is_no_record() {
+            assert_eq!(classify([]), SlhDsaKeyOnL1::NoRecord);
+        }
+
+        #[test]
+        fn records_of_other_keys_are_no_record() {
+            assert_eq!(classify(unrelated_records()), SlhDsaKeyOnL1::NoRecord);
+        }
+
+        /// The upgrade vote finds the node's SLH-DSA key through its BLS key, so a record that
+        /// names another BLS key is not the node's record, even when it holds the node's SLH-DSA
+        /// key.
+        #[test]
+        fn record_with_another_bls_key_holding_the_node_slh_dsa_key_is_no_record() {
+            let other = record(account(1), Some(other_bls_key(1)), Some(node_slh_dsa_key()));
+
+            assert_eq!(classify([other]), SlhDsaKeyOnL1::NoRecord);
+        }
+
+        #[test]
+        fn records_of_other_keys_do_not_change_the_result() {
+            let cases = [
+                (
+                    record(account(1), Some(node_bls_key()), None),
+                    SlhDsaKeyOnL1::Missing {
+                        account: account(1),
+                    },
+                ),
+                (
+                    record(account(1), Some(node_bls_key()), Some(node_slh_dsa_key())),
+                    SlhDsaKeyOnL1::Registered {
+                        account: account(1),
+                    },
+                ),
+                (
+                    record(account(1), Some(node_bls_key()), Some(other_slh_dsa_key(2))),
+                    SlhDsaKeyOnL1::Differs {
+                        account: account(1),
+                        registered: other_slh_dsa_key(2),
+                    },
+                ),
+                (
+                    record(account(1), None, Some(node_slh_dsa_key())),
+                    SlhDsaKeyOnL1::Registered {
+                        account: account(1),
+                    },
+                ),
+            ];
+
+            for (node_record, expected) in cases {
+                let mut records = unrelated_records();
+                records.insert(1, node_record);
+                assert_eq!(classify(records), expected);
+            }
+        }
+
+        /// Classify the node's keys, `node_bls_key()` and `node_slh_dsa_key()`, against
+        /// `records`.
+        fn classify(
+            records: impl IntoIterator<Item = RegisteredValidator<BLSPubKey>>,
+        ) -> SlhDsaKeyOnL1 {
+            let validators: RegisteredValidatorMap = records
+                .into_iter()
+                .map(|record| (record.account, record))
+                .collect();
+            slh_dsa_key_on_l1(
+                &validators,
+                &node_bls_key(),
+                &SlhDsaPubKey::from(node_slh_dsa_key()),
+            )
+        }
+
+        /// Records that name neither the node's BLS key nor its SLH-DSA key.
+        fn unrelated_records() -> Vec<RegisteredValidator<BLSPubKey>> {
+            vec![
+                record(account(11), Some(other_bls_key(1)), None),
+                record(
+                    account(12),
+                    Some(other_bls_key(2)),
+                    Some(other_slh_dsa_key(12)),
+                ),
+                record(account(13), None, Some(other_slh_dsa_key(13))),
+            ]
+        }
+
+        fn record(
+            account: Address,
+            stake_table_key: Option<BLSPubKey>,
+            slh_dsa_key: Option<SlhDsaKeyBytes>,
+        ) -> RegisteredValidator<BLSPubKey> {
+            RegisteredValidator {
+                account,
+                stake_table_key,
+                state_ver_key: None,
+                stake: U256::from(1),
+                commission: 0,
+                delegators: HashMap::new(),
+                authenticated: true,
+                x25519_key: None,
+                p2p_addr: None,
+                slh_dsa_key,
+            }
+        }
+
+        fn account(byte: u8) -> Address {
+            Address::repeat_byte(byte)
+        }
+
+        fn node_bls_key() -> BLSPubKey {
+            BLSPubKey::generated_from_seed_indexed([1; 32], 0).0
+        }
+
+        fn other_bls_key(index: u64) -> BLSPubKey {
+            BLSPubKey::generated_from_seed_indexed([1; 32], index).0
+        }
+
+        fn node_slh_dsa_key() -> SlhDsaKeyBytes {
+            [1; 32].into()
+        }
+
+        fn other_slh_dsa_key(byte: u8) -> SlhDsaKeyBytes {
+            [byte; 32].into()
         }
     }
 }
