@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["MigrationRegistry"],"trait":["DataBackfill"]};
+window.SIDEBAR_ITEMS = {"constant":["RETRY_INTERVAL"],"struct":["MigrationRegistry"],"trait":["DataBackfill"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["VERSION"],"mod":["header"],"struct":["Header"]};
+window.SIDEBAR_ITEMS = {"constant":["VERSION"],"mod":["header"]};

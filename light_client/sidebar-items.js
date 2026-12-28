@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["client","consensus","metrics","provider","state","storage"],"struct":["LightClientMetrics"]};
+window.SIDEBAR_ITEMS = {"mod":["client","consensus","metrics","provider","state","storage"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Empty","NetworkError"],"struct":["InvalidHeader","InvalidNetAddr"]};
+window.SIDEBAR_ITEMS = {"enum":["Empty","NetworkError"],"struct":["InvalidNetAddr"]};

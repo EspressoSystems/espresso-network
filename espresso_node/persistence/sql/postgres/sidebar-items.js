@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["imp"],"struct":["Options","Persistence"]};
+window.SIDEBAR_ITEMS = {"constant":["EVENTS_PER_INSERT","PG_SERIALIZATION_FAILURE_CODE","PRUNE_TABLES"],"fn":["decide_event_from_chain","deserialize_authenticated_validator_map","insert_events","lower_event_set","prune_to_view","record_event_set","scheme_column","scheme_from_column","serialize_events"],"mod":["imp"],"struct":["DecidedLeaf","Options","Persistence"],"trait":["BackendOptions"],"type":["EventRow"]};

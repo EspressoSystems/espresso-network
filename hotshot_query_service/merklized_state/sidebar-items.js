@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Error","Snapshot"],"mod":["data_source"],"struct":["CustomSnafu","QuerySnafu","RequestSnafu"],"trait":["MerklizedState","MerklizedStateDataSource","MerklizedStateHeightPersistence","UpdateStateData"]};
+window.SIDEBAR_ITEMS = {"enum":["Error","Snapshot"],"mod":["data_source"],"struct":["CustomSnafu","QuerySnafu","RequestSnafu"],"trait":["MerklizedState","MerklizedStateDataSource","MerklizedStateHeightPersistence","UpdateStateData"],"type":["StateCommitment"]};

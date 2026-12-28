@@ -1,9 +1,9 @@
 (function() {
-    const implementors = Object.fromEntries([["hotshot_query_service",[["impl AsyncMigrate for <a class=\"struct\" href=\"hotshot_query_service/data_source/storage/sql/postgres/imp/migrate/struct.Migrator.html\" title=\"struct hotshot_query_service::data_source::storage::sql::postgres::imp::migrate::Migrator\">Migrator</a>&lt;'_&gt;",0],["impl AsyncMigrate for <a class=\"struct\" href=\"hotshot_query_service/data_source/storage/sql/sqlite/imp/migrate/struct.Migrator.html\" title=\"struct hotshot_query_service::data_source::storage::sql::sqlite::imp::migrate::Migrator\">Migrator</a>&lt;'_&gt;",0]]]]);
+    const implementors = Object.fromEntries([["hotshot_query_service",[["impl AsyncMigrate for <a class=\"struct\" href=\"hotshot_query_service/data_source/storage/sql/postgres/migrate/struct.Migrator.html\" title=\"struct hotshot_query_service::data_source::storage::sql::postgres::migrate::Migrator\">Migrator</a>&lt;'_&gt;",0],["impl AsyncMigrate for <a class=\"struct\" href=\"hotshot_query_service/data_source/storage/sql/sqlite/migrate/struct.Migrator.html\" title=\"struct hotshot_query_service::data_source::storage::sql::sqlite::migrate::Migrator\">Migrator</a>&lt;'_&gt;",0]]]]);
     if (window.register_implementors) {
         window.register_implementors(implementors);
     } else {
         window.pending_implementors = implementors;
     }
 })()
-//{"start":59,"fragment_lengths":[559]}
+//{"start":59,"fragment_lengths":[541]}

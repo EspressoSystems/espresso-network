@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Error"],"mod":["data_source"],"trait":["HasMetrics","StatusDataSource","UpdateStatusData"]};
+window.SIDEBAR_ITEMS = {"enum":["Error"],"fn":["metrics_err"],"mod":["data_source"],"trait":["HasMetrics","StatusDataSource","UpdateStatusData"]};
