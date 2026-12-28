@@ -43,7 +43,8 @@ mod pure;
 /// for zkVM guests. A node built that way could not vote, and would verify with another
 /// implementation than the rest of the network. The crate's own tests turn the feature on, and
 /// Cargo unifies features across a workspace test build, so tests pass for a binary that forgot
-/// it. A host binary that signs or verifies SLH-DSA therefore asserts this when it is compiled:
+/// it. A host binary that signs or verifies SLH-DSA, or Ed448 ([`crate::ed448`]), which needs the
+/// same feature, therefore asserts this when it is compiled:
 ///
 /// ```
 /// const _: () = assert!(
