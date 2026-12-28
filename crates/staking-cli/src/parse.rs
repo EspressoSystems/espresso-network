@@ -214,4 +214,59 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn commission_parse_accepts_what_parse_commission_accepts() {
+        let accepted = [
+            "12.34", "0", "100", "12.34%", " 5 %", "0.0", "0.000", "0.01", "1.2", "1.000000",
+            "12.34% ", "12.34 % ", "100.00", "100.000", "100%", "0.01 %",
+        ];
+        for s in accepted {
+            let via_function = parse_commission(s).expect("parse_commission accepts it");
+            let via_try_from = Commission::try_from(s).expect("try_from accepts it");
+            let via_parse = s.parse::<Commission>().expect("parse accepts it");
+            assert_eq!(via_parse, via_function, "input {s:?}");
+            assert_eq!(via_parse, via_try_from, "input {s:?}");
+        }
+    }
+
+    #[test]
+    fn commission_display_parses_back_to_itself() {
+        for evm in 0..=10000u16 {
+            let commission = Commission::try_from(evm).expect("in range");
+            let parsed = commission
+                .to_string()
+                .parse::<Commission>()
+                .expect("displayed commission parses");
+            assert_eq!(parsed, commission, "displayed as {commission}");
+        }
+    }
+
+    #[test]
+    fn commission_parse_rejects_what_parse_commission_rejects() {
+        let rejected = [
+            "100.01", "1.234", "-1", "abc", "", "%", "0.123", "99.999", "1000", "0.0.", "-0.01",
+            "1 2",
+        ];
+        for s in rejected {
+            let via_function: Result<Commission, ParseCommissionError> = parse_commission(s);
+            let via_try_from: Result<Commission, ParseCommissionError> = Commission::try_from(s);
+            let via_parse: Result<Commission, ParseCommissionError> = s.parse();
+            let (Err(function_err), Err(try_from_err), Err(parse_err)) =
+                (via_function, via_try_from, via_parse)
+            else {
+                panic!("{s:?} must be rejected by parse_commission, try_from and parse");
+            };
+            assert_eq!(
+                parse_err.to_string(),
+                function_err.to_string(),
+                "input {s:?}"
+            );
+            assert_eq!(
+                parse_err.to_string(),
+                try_from_err.to_string(),
+                "input {s:?}"
+            );
+        }
+    }
 }

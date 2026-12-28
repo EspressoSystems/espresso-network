@@ -77,3 +77,36 @@ impl<K: Ord, V> NonEmpty<BTreeMap<K, V>> {
         once((&self.0.0, &self.0.1)).chain(self.1.iter())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::NonEmpty;
+
+    #[test]
+    fn vec_of_one_element() {
+        let from_vec = NonEmpty::assert_non_empty_vec(vec![7u8]);
+        let from_new = NonEmpty::new(7u8, []);
+        for ne in [from_vec, from_new] {
+            assert_eq!(*ne.last(), 7);
+            assert_eq!(ne.iter().copied().collect::<Vec<_>>(), vec![7]);
+        }
+    }
+
+    #[test]
+    fn vec_of_three_elements() {
+        let from_vec = NonEmpty::assert_non_empty_vec(vec![1u8, 3, 5]);
+        let from_new = NonEmpty::new(1u8, [3, 5]);
+        for ne in [from_vec, from_new] {
+            assert_eq!(*ne.last(), 5);
+            assert_eq!(ne.iter().copied().collect::<Vec<_>>(), vec![1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn vec_of_strings_keeps_order_and_last() {
+        let words = ["first", "second", "third"].map(String::from);
+        let ne = NonEmpty::assert_non_empty_vec(words.clone());
+        assert_eq!(ne.last(), "third");
+        assert_eq!(ne.iter().cloned().collect::<Vec<_>>(), words.to_vec());
+    }
+}

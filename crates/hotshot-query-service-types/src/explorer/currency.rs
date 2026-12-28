@@ -292,4 +292,84 @@ mod test {
             }
         }
     }
+
+    /// Every string that `TryFrom<&str>` accepts.
+    const ACCEPTED: [&str; 9] = [
+        "JPY", "GBP", "USD", "EUR", "ETH", "BTC", "XBT", "XXX", "ESP",
+    ];
+
+    /// Every currency variant whose `Display` form `TryFrom<&str>` accepts. The range markers
+    /// (`FiatCurrencyStart` and the like) print as `UnknownCurrency(..)` and are left out.
+    const PRINTABLE: [super::CurrencyCode; 8] = [
+        super::CurrencyCode::Jpy,
+        super::CurrencyCode::Gbp,
+        super::CurrencyCode::Usd,
+        super::CurrencyCode::Eur,
+        super::CurrencyCode::Xxx,
+        super::CurrencyCode::Eth,
+        super::CurrencyCode::Btc,
+        super::CurrencyCode::Esp,
+    ];
+
+    #[test]
+    fn parse_accepts_what_try_from_accepts() {
+        use super::CurrencyCode;
+
+        for s in ACCEPTED {
+            let via_try_from = CurrencyCode::try_from(s).expect("try_from accepts it");
+            let via_parse = s.parse::<CurrencyCode>().expect("parse accepts it");
+            assert_eq!(via_parse, via_try_from, "input {s}");
+        }
+    }
+
+    #[test]
+    fn currency_display_parses_back_to_itself() {
+        use super::CurrencyCode;
+
+        for currency in PRINTABLE {
+            let parsed = currency
+                .to_string()
+                .parse::<CurrencyCode>()
+                .expect("displayed currency parses");
+            assert_eq!(parsed, currency);
+        }
+    }
+
+    #[test]
+    fn parse_rejects_what_try_from_rejects() {
+        use super::{CurrencyCode, InvalidCurrencyCodeError};
+
+        let rejected = [
+            "usd",
+            "",
+            "XYZ",
+            "FiatCurrencyStart",
+            "FiatCurrencyEnd",
+            "CryptoStart",
+            "TokenEnd",
+            "UnknownCurrency(0)",
+            " USD",
+            "USD ",
+            "USDX",
+            "Usd",
+        ];
+        for s in rejected {
+            let via_try_from: Result<CurrencyCode, InvalidCurrencyCodeError> =
+                CurrencyCode::try_from(s);
+            let via_parse: Result<CurrencyCode, InvalidCurrencyCodeError> = s.parse();
+            let (Err(try_from_err), Err(parse_err)) = (via_try_from, via_parse) else {
+                panic!("{s:?} must be rejected by both try_from and parse");
+            };
+            assert_eq!(
+                format!("{parse_err:?}"),
+                format!("{try_from_err:?}"),
+                "input {s:?}"
+            );
+            assert_eq!(
+                parse_err.to_string(),
+                try_from_err.to_string(),
+                "input {s:?}"
+            );
+        }
+    }
 }
