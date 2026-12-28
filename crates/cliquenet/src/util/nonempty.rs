@@ -34,7 +34,7 @@ impl<A> NonEmpty<Vec<A>> {
     }
 
     pub(crate) fn last(&self) -> &A {
-        self.1.as_slice().last().unwrap_or(&self.0)
+        self.1.last().unwrap_or(&self.0)
     }
 
     pub(crate) fn get(&self, i: usize) -> Option<&A> {
@@ -45,7 +45,7 @@ impl<A> NonEmpty<Vec<A>> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &A> {
-        once(&self.0).chain(self.1.as_slice().iter())
+        once(&self.0).chain(self.1.iter())
     }
 }
 

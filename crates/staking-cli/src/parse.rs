@@ -1,4 +1,4 @@
-use std::{ffi::OsStr, fmt::Display, str::FromStr as _};
+use std::{ffi::OsStr, fmt::Display, str::FromStr};
 
 use clap::{builder::TypedValueParser, error::ErrorKind};
 use derive_more::{Add, From};
@@ -79,11 +79,19 @@ impl Commission {
     }
 }
 
+impl FromStr for Commission {
+    type Err = ParseCommissionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_commission(s)
+    }
+}
+
 impl TryFrom<&str> for Commission {
     type Error = ParseCommissionError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        parse_commission(s)
+        s.parse()
     }
 }
 

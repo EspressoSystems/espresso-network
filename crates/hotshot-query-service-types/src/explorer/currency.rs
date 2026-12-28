@@ -10,7 +10,7 @@
 // You should have received a copy of the GNU General Public License along with this program. If not,
 // see <https://www.gnu.org/licenses/>.
 
-use std::fmt::Display;
+use std::{fmt::Display, str::FromStr};
 
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
@@ -209,11 +209,11 @@ impl From<CurrencyCode> for u16 {
     }
 }
 
-impl TryFrom<&str> for CurrencyCode {
-    type Error = InvalidCurrencyCodeError;
+impl FromStr for CurrencyCode {
+    type Err = InvalidCurrencyCodeError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
             "JPY" => Ok(Self::Jpy),
             "GBP" => Ok(Self::Gbp),
             "USD" => Ok(Self::Usd),
@@ -224,9 +224,17 @@ impl TryFrom<&str> for CurrencyCode {
             "XXX" => Ok(Self::Xxx),
             "ESP" => Ok(Self::Esp),
             _ => Err(InvalidCurrencyCodeError {
-                currency: value.to_string(),
+                currency: s.to_string(),
             }),
         }
+    }
+}
+
+impl TryFrom<&str> for CurrencyCode {
+    type Error = InvalidCurrencyCodeError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

@@ -161,6 +161,7 @@ impl TryFrom<[u8; 32]> for SecretKey {
     }
 }
 
+/// Parses the bs58 form. `FromStr` parses the TaggedBase64 form.
 impl TryFrom<&str> for PublicKey {
     type Error = InvalidPublicKey;
 
@@ -169,6 +170,7 @@ impl TryFrom<&str> for PublicKey {
     }
 }
 
+/// Parses the bs58 form. `FromStr` parses the TaggedBase64 form.
 impl TryFrom<&str> for SecretKey {
     type Error = InvalidSecretKey;
 
@@ -198,6 +200,7 @@ impl TryFrom<PublicKey> for TaggedBase64 {
     }
 }
 
+/// Parses the TaggedBase64 form `X25519_PK~...`, which `Display` prints.
 impl FromStr for PublicKey {
     type Err = Tb64Error;
 
@@ -224,5 +227,14 @@ impl TryFrom<SecretKey> for TaggedBase64 {
 
     fn try_from(k: SecretKey) -> Result<Self, Self::Error> {
         TaggedBase64::new(X25519_SECRET_KEY, &k.as_bytes()[..])
+    }
+}
+
+/// Parses the TaggedBase64 form `X25519_SK~...`, as [`PublicKey`] parses `X25519_PK~...`.
+impl FromStr for SecretKey {
+    type Err = Tb64Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s.parse::<TaggedBase64>()?)
     }
 }
