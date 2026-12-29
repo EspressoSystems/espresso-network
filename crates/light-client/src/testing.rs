@@ -18,6 +18,7 @@ use espresso_types::{
     StakeTableHash, StakeTableState, Transaction,
     v0_3::{AuthenticatedValidator, RegisteredValidator, StakeTableEvent},
 };
+use futures::{FutureExt, future::BoxFuture};
 use hotshot_contract_adapter::sol_types::StakeTableV4::{
     Delegated, P2pAddrUpdated, ValidatorRegistered, X25519KeyUpdated,
 };
@@ -481,7 +482,7 @@ impl Default for TestClient {
     }
 }
 
-#[derive(Debug, Derivative)]
+#[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
 struct InnerTestClient {
     leaves: Vec<LeafQueryData<SeqTypes>>,
@@ -876,6 +877,14 @@ impl TestClient {
         }
     }
 
+    /// Another server with the same chain so far, which can be told to behave differently.
+    pub async fn fork(&self) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(self.inner.lock().await.clone())),
+            epoch_height: self.epoch_height,
+        }
+    }
+
     pub async fn add_view_gap_after(&self, height: usize) {
         self.inner.lock().await.view_gaps.insert(height);
     }
@@ -1104,6 +1113,22 @@ impl TestClient {
 }
 
 impl Client for TestClient {
+    type Server = Self;
+
+    fn get_verified<'a, R, T, F, V>(
+        &'a self,
+        get: impl Fn(&'a Self) -> F + Send + 'a,
+        verify: impl Fn(R) -> V + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Result<T>>
+    where
+        R: Send + 'a,
+        T: Send + 'a,
+        F: Future<Output = Result<R>> + Send + 'a,
+        V: Future<Output = Result<T>> + Send + 'a,
+    {
+        async move { verify(get(self).await?).await }.boxed()
+    }
+
     async fn block_height(&self) -> Result<u64> {
         let inner = self.inner.lock().await;
         Ok(inner
