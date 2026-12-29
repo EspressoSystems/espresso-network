@@ -540,6 +540,7 @@ impl World {
             timestamp_millis: def.view * 1_000,
             random: def.id,
             version: TEST_VERSIONS.test.base,
+            parent_leaf_commitment: justify_qc.data().leaf_commit.into(),
         };
         let next_epoch_justify_qc = if epoch_length(self.epoch_height)
             .position(def.parent.height)

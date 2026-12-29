@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use committable::{Commitment, Committable};
 use hotshot_example_types::{
     block_types::{TestBlockPayload, TestMetadata},
     node_types::{TEST_VERSIONS, TestTypes},
@@ -34,6 +35,12 @@ fn make_state_request(view: &TestView) -> StateRequest<TestTypes> {
         parent_commitment: proposal.justify_qc.data().leaf_commit,
         payload_size: None,
     }
+}
+
+/// Move `request` onto the leaf `parent`, binding its header as that leaf's child would.
+fn extend_parent(request: &mut StateRequest<TestTypes>, parent: Commitment<Leaf2<TestTypes>>) {
+    request.parent_commitment = parent;
+    request.proposal.block_header.parent_leaf_commitment = parent.into();
 }
 
 /// Build a HeaderRequest from a TestView (as the parent).
@@ -324,7 +331,7 @@ fn invalid_leaf_with_queued_work(
     let mut bad_request = make_state_request(&test_data.views[0]);
     bad_request.proposal = bad.clone();
     let mut child = make_state_request(&test_data.views[1]);
-    child.parent_commitment = proposal_commitment(&bad);
+    extend_parent(&mut child, proposal_commitment(&bad));
     let mut header = make_header_request(&test_data.views[0], test_data.views[2].view_number);
     header.parent_proposal = bad.clone();
 
@@ -440,7 +447,7 @@ async fn test_seed_decided_older_leaf_keeps_newer_in_flight() {
     bad_request.proposal = bad.clone();
     bad_request.parent_commitment = make_state_request(&test_data.views[0]).parent_commitment;
     let mut child = make_state_request(&test_data.views[2]);
-    child.parent_commitment = proposal_commitment(&bad);
+    extend_parent(&mut child, proposal_commitment(&bad));
     let older = make_state_request(&test_data.views[0]);
 
     manager.request_state(bad_request);
@@ -454,6 +461,27 @@ async fn test_seed_decided_older_leaf_keeps_newer_in_flight() {
         outputs.push(output);
     }
     assert_eq!(count_state_verified(&outputs), 2);
+}
+
+/// A header bound to a leaf other than its parent fails validation.
+#[tokio::test]
+async fn test_header_not_bound_to_its_parent_fails_validation() {
+    let mut manager = new_manager().await;
+    let test_data = TestData::new(2).await;
+
+    let mut request = make_state_request(&test_data.views[0]);
+    let other_leaf = test_data.views[1].leaf.commit();
+    request.proposal.block_header.parent_leaf_commitment = other_leaf.into();
+    manager.request_state(request);
+
+    let output = manager.next().await.expect("failure is reported");
+    assert!(matches!(
+        output,
+        StateManagerOutput::State {
+            validated: false,
+            ..
+        }
+    ));
 }
 
 /// State request with seeded genesis parent spawns validation and produces output.

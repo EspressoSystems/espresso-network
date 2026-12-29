@@ -3529,6 +3529,7 @@ mod test {
                 timestamp_millis: i as u64 * 1_000,
                 random: 1,
                 version: TEST_VERSIONS.test.base,
+                parent_leaf_commitment: [0; 32], // arbitrary
             };
             if i > 0 {
                 let mut leaf = leaves[i - 1].clone();
