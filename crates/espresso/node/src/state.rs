@@ -363,6 +363,11 @@ where
 /// passed the height it is waiting for.
 const PRUNED_LEAF_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Most bytes of leaves to ask a peer for at once, in the size of their binary form. All of them
+/// are held in memory until they are verified. A response can be three times larger, because each
+/// leaf comes with its own QC and in JSON.
+const PRUNED_LEAF_REQUEST_BYTES: u64 = 32_000_000;
+
 /// How long the loop waits before it retries a step of its start that failed, such as a try to
 /// start from a recent epoch boundary.
 const BOUNDARY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -871,12 +876,12 @@ async fn follow_leaves<T>(
     T: SequencerStateDataSource,
     for<'a> T::Transaction<'a>: SequencerStateUpdate,
 {
-    // Peers serve at most this many leaves per range request.
-    let limit = availability::Options::default().small_object_range_limit as u64;
     let mut next_height = parent_leaf.height() + 1;
     loop {
         while let Some(pruned) = pruned_past(&**storage, next_height).await {
-            let end = (next_height + limit).min(pruned + 1);
+            // The leaves to fetch are likely as large as their parent.
+            let run = bincode::serialized_size(&parent_leaf).map_or(1, leaves_per_request);
+            let end = (next_height + run).min(pruned + 1);
             tracing::info!(
                 next_height,
                 end,
@@ -926,6 +931,13 @@ async fn follow_leaves<T>(
             }
         }
     }
+}
+
+/// How many leaves of `leaf_size` bytes to ask a peer for at once.
+fn leaves_per_request(leaf_size: u64) -> u64 {
+    // Peers serve at most this many leaves per range request.
+    let limit = availability::Options::default().small_object_range_limit as u64;
+    (PRUNED_LEAF_REQUEST_BYTES / leaf_size.max(1)).clamp(1, limit)
 }
 
 /// The data pruned height when it is at or above `height`. The leaf and header there are out of
@@ -1103,7 +1115,16 @@ impl<T> SequencerStateUpdate for T where
 mod test {
     use rstest::rstest;
 
-    use super::{reward_boundaries_below, reward_proof_boundary};
+    use super::{leaves_per_request, reward_boundaries_below, reward_proof_boundary};
+
+    /// A leaf of 5 KB has BLS certificates, one of 1.1 MB has SLH-DSA ones.
+    #[rstest]
+    #[case::the_range_limit_bounds_small_leaves(5_000, 500)]
+    #[case::the_bytes_bound_large_leaves(1_100_000, 29)]
+    #[case::one_leaf_always_fits(100_000_000, 1)]
+    fn a_request_for_pruned_leaves_is_bounded_in_bytes(#[case] leaf_size: u64, #[case] run: u64) {
+        assert_eq!(leaves_per_request(leaf_size), run);
+    }
 
     /// A node whose state starts at the boundary `start` needs the reward trees from the boundary
     /// the L1 light client has finalized, where it stores reward proofs, up to `start`: the newest
