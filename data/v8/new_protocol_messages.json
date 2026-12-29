@@ -136,6 +136,7 @@
                   "ns_table": {
                     "bytes": "AAAAAA=="
                   },
+                  "parent_leaf_commitment": "COMMIT~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
                   "payload_commitment": "AvidmGf2Commit~qhlWCuUhwJGLdE1KYKb86uDfDCtkx_8goi2YjW-6kuQ2",
                   "reward_merkle_tree_root": "MERKLE_COMM~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAARw",
                   "timestamp": 0,
@@ -155,10 +156,10 @@
                 "data": {
                   "block_number": 0,
                   "epoch": 1,
-                  "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                  "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                 },
                 "signatures": [
-                  "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                  "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                   {
                     "bits": 1,
                     "data": [
@@ -172,7 +173,7 @@
                   }
                 ],
                 "view_number": 0,
-                "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
               },
               "next_drb_result": [
                 1,
@@ -213,10 +214,10 @@
                 "data": {
                   "block_number": 0,
                   "epoch": 1,
-                  "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                  "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                 },
                 "signatures": [
-                  "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+                  "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
                   {
                     "bits": 1,
                     "data": [
@@ -230,7 +231,7 @@
                   }
                 ],
                 "view_number": 0,
-                "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+                "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
               },
               "state_cert": {
                 "auth_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
@@ -301,10 +302,10 @@
                       "data": {
                         "block_number": 0,
                         "epoch": 1,
-                        "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                        "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                       },
                       "signatures": [
-                        "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                        "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                         {
                           "bits": 1,
                           "data": [
@@ -318,7 +319,7 @@
                         }
                       ],
                       "view_number": 0,
-                      "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                      "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
                     },
                     "signatures": [
                       "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -364,7 +365,7 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signature": [
               "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U",
@@ -384,7 +385,7 @@
           "data": {
             "block_number": 0,
             "epoch": 1,
-            "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+            "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
           },
           "signature": [
             "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U",
@@ -405,10 +406,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
               {
                 "bits": 1,
                 "data": [
@@ -422,7 +423,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
           },
           "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
         ]
@@ -439,10 +440,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+              "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
               {
                 "bits": 1,
                 "data": [
@@ -456,7 +457,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+            "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
           },
           "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U"
         ]
@@ -475,10 +476,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -492,7 +493,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             }
           },
           "lock": {
@@ -500,10 +501,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
               {
                 "bits": 1,
                 "data": [
@@ -517,7 +518,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
           },
           "signature": "BLS_SIG~g3CUcLMD7fnDsBhItKvSqXLwEqdWfvusSrgpL1GBAxf-SWFW0t32Agt2jrOiempjjpI7dBwYGgXv-0mvI4sGEEE",
           "signer": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U",
@@ -560,10 +561,10 @@
                   "data": {
                     "block_number": 0,
                     "epoch": 1,
-                    "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                    "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                   },
                   "signatures": [
-                    "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                    "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                     {
                       "bits": 1,
                       "data": [
@@ -577,7 +578,7 @@
                     }
                   ],
                   "view_number": 0,
-                  "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                  "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
                 },
                 "signatures": [
                   "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -602,10 +603,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
               {
                 "bits": 1,
                 "data": [
@@ -619,7 +620,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
           },
           "signature": "BLS_SIG~g3CUcLMD7fnDsBhItKvSqXLwEqdWfvusSrgpL1GBAxf-SWFW0t32Agt2jrOiempjjpI7dBwYGgXv-0mvI4sGEEE",
           "signer": "BLS_VER_KEY~bQszS-QKYvUij2g20VqS8asttGSb95NrTu2PUj0uMh1CBUxNy1FqyPDjZqB29M7ZbjWqj79QkEOWkpga84AmDYUeTuWmy-0P1AdKHD3ehc-dKvei78BDj5USwXPJiDUlCxvYs_9rWYhagaq-5_LXENr78xel17spftNd5MA1Mw5U",
@@ -659,10 +660,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -676,7 +677,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             },
             "signatures": [
               "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -708,10 +709,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
               {
                 "bits": 1,
                 "data": [
@@ -725,17 +726,17 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
           },
           "cert2": {
             "_pd": null,
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+              "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
               {
                 "bits": 1,
                 "data": [
@@ -749,7 +750,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+            "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
           },
           "proposal": {
             "block_header": {
@@ -882,6 +883,7 @@
                 "ns_table": {
                   "bytes": "AAAAAA=="
                 },
+                "parent_leaf_commitment": "COMMIT~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
                 "payload_commitment": "AvidmGf2Commit~qhlWCuUhwJGLdE1KYKb86uDfDCtkx_8goi2YjW-6kuQ2",
                 "reward_merkle_tree_root": "MERKLE_COMM~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAARw",
                 "timestamp": 0,
@@ -901,10 +903,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -918,7 +920,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             },
             "next_drb_result": [
               1,
@@ -959,10 +961,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+                "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
                 {
                   "bits": 1,
                   "data": [
@@ -976,7 +978,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+              "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
             },
             "state_cert": {
               "auth_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
@@ -1047,10 +1049,10 @@
                     "data": {
                       "block_number": 0,
                       "epoch": 1,
-                      "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                      "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                     },
                     "signatures": [
-                      "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                      "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                       {
                         "bits": 1,
                         "data": [
@@ -1064,7 +1066,7 @@
                       }
                     ],
                     "view_number": 0,
-                    "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                    "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
                   },
                   "signatures": [
                     "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -1207,10 +1209,10 @@
           "data": {
             "block_number": 0,
             "epoch": 1,
-            "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+            "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
           },
           "signatures": [
-            "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+            "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
             {
               "bits": 1,
               "data": [
@@ -1224,7 +1226,7 @@
             }
           ],
           "view_number": 0,
-          "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+          "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
         }
       }
     },
@@ -1298,10 +1300,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -1315,7 +1317,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             },
             "epoch": 1,
             "timeout": {
@@ -1345,10 +1347,10 @@
                   "data": {
                     "block_number": 0,
                     "epoch": 1,
-                    "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                    "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                   },
                   "signatures": [
-                    "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                    "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                     {
                       "bits": 1,
                       "data": [
@@ -1362,7 +1364,7 @@
                     }
                   ],
                   "view_number": 0,
-                  "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                  "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
                 },
                 "signatures": [
                   "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -1383,7 +1385,7 @@
             },
             "view": 0
           },
-          "signature": "BLS_SIG~Yn_diuQrztfzF3ywW6qTELtyiV5Fhcb2TYTz006ZSAtU4XUwVrnncnGMcwDg1RKLQdZBtG_mGojF_5powF5JpVM"
+          "signature": "BLS_SIG~nyXOwSDnf1OvlHVLpi03q9Hfobb7xBelZvF1i_ARZSOdlFEQLTqLnF61JCAbZOMpnXrMZuOFU1MDdGD2O38Mm60"
         }
       }
     },
@@ -1569,6 +1571,7 @@
                 "ns_table": {
                   "bytes": "AAAAAA=="
                 },
+                "parent_leaf_commitment": "COMMIT~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
                 "payload_commitment": "AvidmGf2Commit~qhlWCuUhwJGLdE1KYKb86uDfDCtkx_8goi2YjW-6kuQ2",
                 "reward_merkle_tree_root": "MERKLE_COMM~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAARw",
                 "timestamp": 0,
@@ -1588,10 +1591,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -1605,7 +1608,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             },
             "next_drb_result": [
               1,
@@ -1646,10 +1649,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+                "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
                 {
                   "bits": 1,
                   "data": [
@@ -1663,7 +1666,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+              "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
             },
             "state_cert": {
               "auth_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
@@ -1734,10 +1737,10 @@
                     "data": {
                       "block_number": 0,
                       "epoch": 1,
-                      "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                      "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
                     },
                     "signatures": [
-                      "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                      "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                       {
                         "bits": 1,
                         "data": [
@@ -1751,7 +1754,7 @@
                       }
                     ],
                     "view_number": 0,
-                    "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+                    "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
                   },
                   "signatures": [
                     "BLS_SIG~2vagaV5vnEnIxylsg5816IcmPu_LBb72mZ8VE6VxWxOyYEovJUQXqf43mKO60ZeK0X8PAW1C12a_EkJkk78gqKE",
@@ -1848,7 +1851,7 @@
         "Hint": {
           "epoch": 1,
           "kind": "Certificate2",
-          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV",
           "view": 0
         }
       }
@@ -1861,7 +1864,7 @@
         "Request": {
           "epoch": 1,
           "kind": "Certificate2",
-          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV",
           "view": 0
         }
       }
@@ -1877,10 +1880,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~5dfLnyhlzmuymj82cIM5eA-ELUIjyO9xC88Ms2viZyjzi45aiA20_qvi5G4rc8RIDBxnpVFsBfC32kr_JiPJqkk",
+              "BLS_SIG~lNUxRUOrgkWCHKHgXtRgOLDs8juK-FfZ7RzlbuzZ0w_k25g9lDHsdV9WbLVg00iTbCE4HxWpbLY0Ejl5PwfWE7c",
               {
                 "bits": 1,
                 "data": [
@@ -1894,7 +1897,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~PAPFqIR2S63jcChkBXrdxSXVjIeqwsONZRQ2AP5mJtZ6"
+            "vote_commitment": "COMMIT~tDADLCnIRL6XyitcQAsQ-KtNfP7bfJdqdyMlkujs0Ttr"
           }
         }
       }
@@ -1907,7 +1910,7 @@
         "Hint": {
           "epoch": 1,
           "kind": "Certificate1",
-          "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha",
+          "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV",
           "view": 0
         }
       }
@@ -1923,10 +1926,10 @@
             "data": {
               "block_number": 0,
               "epoch": 1,
-              "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+              "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
             },
             "signatures": [
-              "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+              "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
               {
                 "bits": 1,
                 "data": [
@@ -1940,7 +1943,7 @@
               }
             ],
             "view_number": 0,
-            "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+            "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
           }
         }
       }
@@ -1957,10 +1960,10 @@
               "data": {
                 "block_number": 0,
                 "epoch": 1,
-                "leaf_commit": "COMMIT~x5rHj1yVSkDGrVU_lXOz3w32yjBkldvBPadwc74rm6Ha"
+                "leaf_commit": "COMMIT~Grr2R_twCZyDrkw98-OzwWnyOEVR7IppqummlR03YdOV"
               },
               "signatures": [
-                "BLS_SIG~QErdslYa3e6TF__MfsYSjd8bO3UQLirXnQf_JAc4IQTU4aEazMgeNj-hhzjiYhewmbS-vcFPz4NBqcAO7sqDmQo",
+                "BLS_SIG~4ZYnLWTQ8xxGfEjD3rKP_Xcs_8Alm9m2qKScDIB2rSVj6Pnm__8abuZumayL4VHhCnMnJKDWLmj3Ih5kI3Jyn84",
                 {
                   "bits": 1,
                   "data": [
@@ -1974,7 +1977,7 @@
                 }
               ],
               "view_number": 0,
-              "vote_commitment": "COMMIT~upCMKNQ4Wo6KgzhWc-RD2qdAxpg1NHeHNrASAORibF2G"
+              "vote_commitment": "COMMIT~OLyl-rivL0qiGW4NNjQDOdMNcaZTfoIoz7F2k_ahrLkq"
             },
             "state_cert": {
               "auth_root": "0xd397b3b043d87fcd6fad1291ff0bfd16401c274896d8c63a923727f077b8e0b5",

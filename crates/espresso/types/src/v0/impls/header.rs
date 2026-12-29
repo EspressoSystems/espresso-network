@@ -4,7 +4,7 @@ use alloy::primitives::{B256, Keccak256};
 use anyhow::{Context, bail, ensure};
 use ark_serialize::CanonicalSerialize;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use committable::{Commitment, Committable, RawCommitmentBuilder};
+use committable::{Commitment, CommitmentBoundsArkless, Committable, RawCommitmentBuilder};
 use either::Either;
 use hotshot_query_service_types::{
     HeightIndexed, availability::QueryableHeader, explorer::traits::ExplorerHeader,
@@ -57,7 +57,7 @@ use crate::{
     v0_4::{self, RewardAccountV2, RewardMerkleCommitmentV2},
     v0_5::{self, LeaderCounts, MAX_VALIDATORS},
     v0_6::{self},
-    v0_7,
+    v0_7, v0_8,
 };
 
 impl v0_1::Header {
@@ -118,9 +118,14 @@ impl Committable for Header {
                 .u64_field("version_minor", 6)
                 .field("fields", fields.commit())
                 .finalize(),
-            Self::V7(fields) | Self::V8(fields) => RawCommitmentBuilder::new(&Self::tag())
+            Self::V7(fields) => RawCommitmentBuilder::new(&Self::tag())
                 .u64_field("version_major", 0)
-                .u64_field("version_minor", self.version().minor.into())
+                .u64_field("version_minor", 7)
+                .field("fields", fields.commit())
+                .finalize(),
+            Self::V8(fields) => RawCommitmentBuilder::new(&Self::tag())
+                .u64_field("version_major", 0)
+                .u64_field("version_minor", 8)
                 .field("fields", fields.commit())
                 .finalize(),
         }
@@ -165,8 +170,13 @@ impl Serialize for Header {
                 fields: fields.clone(),
             }
             .serialize(serializer),
-            Self::V7(fields) | Self::V8(fields) => VersionedHeader {
-                version: EitherOrVersion::Version(self.version()),
+            Self::V7(fields) => VersionedHeader {
+                version: EitherOrVersion::Version(Version { major: 0, minor: 7 }),
+                fields: fields.clone(),
+            }
+            .serialize(serializer),
+            Self::V8(fields) => VersionedHeader {
+                version: EitherOrVersion::Version(Version { major: 0, minor: 8 }),
                 fields: fields.clone(),
             }
             .serialize(serializer),
@@ -366,6 +376,7 @@ impl Header {
         version: Version,
         next_stake_table_hash: Option<StakeTableHash>,
         leader_counts: Option<LeaderCounts>,
+        parent_leaf_commitment: Option<Commitment<Leaf2>>,
     ) -> Self {
         // Ensure FeeInfo contains at least 1 element
         assert!(!fee_info.is_empty(), "Invalid fee_info length: 0");
@@ -475,39 +486,48 @@ impl Header {
                 leader_counts: leader_counts.expect("leader_counts required for V6 header"),
             }),
             // From 0.7 the header carries no builder commitment.
-            (0, 7 | 8) => Self::from_v7_fields(
-                version,
-                v0_7::Header {
-                    chain_config: chain_config.into(),
-                    height,
-                    timestamp,
-                    timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
-                    l1_head,
-                    l1_finalized,
-                    payload_commitment,
-                    ns_table,
-                    block_merkle_tree_root,
-                    fee_merkle_tree_root,
-                    fee_info: fee_info[0],
-                    builder_signature: builder_signature.first().copied(),
-                    reward_merkle_tree_root: reward_merkle_tree_root_v2,
-                    total_reward_distributed: total_reward_distributed.unwrap_or_default(),
-                    next_stake_table_hash,
-                    leader_counts: leader_counts.expect("leader_counts required from V7"),
-                },
-            ),
+            (0, 7) => Self::V7(v0_7::Header {
+                chain_config: chain_config.into(),
+                height,
+                timestamp,
+                timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
+                l1_head,
+                l1_finalized,
+                payload_commitment,
+                ns_table,
+                block_merkle_tree_root,
+                fee_merkle_tree_root,
+                fee_info: fee_info[0],
+                builder_signature: builder_signature.first().copied(),
+                reward_merkle_tree_root: reward_merkle_tree_root_v2,
+                total_reward_distributed: total_reward_distributed.unwrap_or_default(),
+                next_stake_table_hash,
+                leader_counts: leader_counts.expect("leader_counts required for V7 header"),
+            }),
+            (0, 8) => Self::V8(v0_8::Header {
+                chain_config: chain_config.into(),
+                height,
+                timestamp,
+                timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
+                l1_head,
+                l1_finalized,
+                payload_commitment,
+                ns_table,
+                block_merkle_tree_root,
+                fee_merkle_tree_root,
+                fee_info: fee_info[0],
+                builder_signature: builder_signature.first().copied(),
+                reward_merkle_tree_root: reward_merkle_tree_root_v2,
+                total_reward_distributed: total_reward_distributed.unwrap_or_default(),
+                next_stake_table_hash,
+                leader_counts: leader_counts.expect("leader_counts required for V8 header"),
+                parent_leaf_commitment: parent_leaf_commitment
+                    .expect("parent_leaf_commitment required for V8 header"),
+            }),
             // This case should never occur
             // but if it does, we must panic
             // because we don't have the versioned types for this version
             _ => panic!("invalid version: {version}"),
-        }
-    }
-
-    fn from_v7_fields(version: Version, fields: v0_7::Header) -> Self {
-        match version {
-            v0_7::VERSION => Self::V7(fields),
-            versions::SLH_DSA_VERSION => Self::V8(fields),
-            _ => unreachable!("version {version} does not use the 0.7 header fields"),
         }
     }
 
@@ -516,7 +536,8 @@ impl Header {
             Self::V1(_) | Self::V2(_) | Self::V3(_) => None,
             Self::V4(fields) => fields.next_stake_table_hash,
             Self::V5(fields) | Self::V6(fields) => fields.next_stake_table_hash,
-            Self::V7(fields) | Self::V8(fields) => fields.next_stake_table_hash,
+            Self::V7(fields) => fields.next_stake_table_hash,
+            Self::V8(fields) => fields.next_stake_table_hash,
         }
     }
 
@@ -526,7 +547,18 @@ impl Header {
         match self {
             Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
             Self::V5(fields) | Self::V6(fields) => Some(&fields.leader_counts),
-            Self::V7(fields) | Self::V8(fields) => Some(&fields.leader_counts),
+            Self::V7(fields) => Some(&fields.leader_counts),
+            Self::V8(fields) => Some(&fields.leader_counts),
+        }
+    }
+
+    /// The commitment of the leaf at the previous height, all-zero at genesis.
+    /// Returns None before 0.8, whose headers do not commit to their parent leaf.
+    pub fn parent_leaf_commitment(&self) -> Option<Commitment<Leaf2>> {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
+            Self::V5(_) | Self::V6(_) | Self::V7(_) => None,
+            Self::V8(fields) => Some(fields.parent_leaf_commitment),
         }
     }
 
@@ -541,7 +573,11 @@ impl Header {
                 fields.next_stake_table_hash = Some(hash);
                 true
             },
-            Self::V7(fields) | Self::V8(fields) => {
+            Self::V7(fields) => {
+                fields.next_stake_table_hash = Some(hash);
+                true
+            },
+            Self::V8(fields) => {
                 fields.next_stake_table_hash = Some(hash);
                 true
             },
@@ -559,7 +595,8 @@ macro_rules! field {
             Self::V4(data) => &data.$name,
             Self::V5(data) => &data.$name,
             Self::V6(data) => &data.$name,
-            Self::V7(data) | Self::V8(data) => &data.$name,
+            Self::V7(data) => &data.$name,
+            Self::V8(data) => &data.$name,
         }
     };
 }
@@ -573,7 +610,8 @@ macro_rules! field_mut {
             Self::V4(data) => &mut data.$name,
             Self::V5(data) => &mut data.$name,
             Self::V6(data) => &mut data.$name,
-            Self::V7(data) | Self::V8(data) => &mut data.$name,
+            Self::V7(data) => &mut data.$name,
+            Self::V8(data) => &mut data.$name,
         }
     };
 }
@@ -702,27 +740,43 @@ impl Header {
                 leader_counts: leader_counts.expect("leader_counts is required for V6 headers"),
             }),
             // From 0.7 the header carries no builder commitment.
-            (0, 7 | 8) => Self::from_v7_fields(
-                version,
-                v0_7::Header {
-                    chain_config: chain_config.into(),
-                    height,
-                    timestamp,
-                    timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
-                    l1_head: l1.head,
-                    l1_finalized: l1.finalized,
-                    payload_commitment,
-                    ns_table,
-                    block_merkle_tree_root,
-                    fee_merkle_tree_root,
-                    reward_merkle_tree_root: state.reward_merkle_tree_v2.commitment(),
-                    fee_info: fee_info[0],
-                    builder_signature: builder_signature.first().copied(),
-                    total_reward_distributed: total_reward_distributed.unwrap_or_default(),
-                    next_stake_table_hash,
-                    leader_counts: leader_counts.expect("leader_counts is required from V7s"),
-                },
-            ),
+            (0, 7) => Self::V7(v0_7::Header {
+                chain_config: chain_config.into(),
+                height,
+                timestamp,
+                timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
+                l1_head: l1.head,
+                l1_finalized: l1.finalized,
+                payload_commitment,
+                ns_table,
+                block_merkle_tree_root,
+                fee_merkle_tree_root,
+                reward_merkle_tree_root: state.reward_merkle_tree_v2.commitment(),
+                fee_info: fee_info[0],
+                builder_signature: builder_signature.first().copied(),
+                total_reward_distributed: total_reward_distributed.unwrap_or_default(),
+                next_stake_table_hash,
+                leader_counts: leader_counts.expect("leader_counts is required for V7 headers"),
+            }),
+            (0, 8) => Self::V8(v0_8::Header {
+                chain_config: chain_config.into(),
+                height,
+                timestamp,
+                timestamp_millis: TimestampMillis::from_millis(timestamp_millis),
+                l1_head: l1.head,
+                l1_finalized: l1.finalized,
+                payload_commitment,
+                ns_table,
+                block_merkle_tree_root,
+                fee_merkle_tree_root,
+                reward_merkle_tree_root: state.reward_merkle_tree_v2.commitment(),
+                fee_info: fee_info[0],
+                builder_signature: builder_signature.first().copied(),
+                total_reward_distributed: total_reward_distributed.unwrap_or_default(),
+                next_stake_table_hash,
+                leader_counts: leader_counts.expect("leader_counts is required for V8 headers"),
+                parent_leaf_commitment: parent_leaf.commit(),
+            }),
             // The proposer rejects unsupported versions before preparing state.
             _ => panic!("invalid version: {version}"),
         };
@@ -989,7 +1043,8 @@ impl Header {
             Self::V3(fields) => fields.chain_config,
             Self::V4(fields) => fields.chain_config,
             Self::V5(fields) | Self::V6(fields) => fields.chain_config,
-            Self::V7(fields) | Self::V8(fields) => fields.chain_config,
+            Self::V7(fields) => fields.chain_config,
+            Self::V8(fields) => fields.chain_config,
         }
     }
 
@@ -1008,7 +1063,8 @@ impl Header {
             Self::V3(fields) => fields.timestamp,
             Self::V4(fields) => fields.timestamp,
             Self::V5(fields) | Self::V6(fields) => fields.timestamp,
-            Self::V7(fields) | Self::V8(fields) => fields.timestamp,
+            Self::V7(fields) => fields.timestamp,
+            Self::V8(fields) => fields.timestamp,
         }
     }
 
@@ -1019,7 +1075,8 @@ impl Header {
             Self::V3(fields) => fields.timestamp * 1_000,
             Self::V4(fields) => fields.timestamp_millis.u64(),
             Self::V5(fields) | Self::V6(fields) => fields.timestamp_millis.u64(),
-            Self::V7(fields) | Self::V8(fields) => fields.timestamp_millis.u64(),
+            Self::V7(fields) => fields.timestamp_millis.u64(),
+            Self::V8(fields) => fields.timestamp_millis.u64(),
         }
     }
 
@@ -1042,7 +1099,11 @@ impl Header {
                 fields.timestamp = timestamp;
                 fields.timestamp_millis = TimestampMillis::from_millis(timestamp_millis);
             },
-            Self::V7(fields) | Self::V8(fields) => {
+            Self::V7(fields) => {
+                fields.timestamp = timestamp;
+                fields.timestamp_millis = TimestampMillis::from_millis(timestamp_millis);
+            },
+            Self::V8(fields) => {
                 fields.timestamp = timestamp;
                 fields.timestamp_millis = TimestampMillis::from_millis(timestamp_millis);
             },
@@ -1161,7 +1222,8 @@ impl Header {
             Self::V3(fields) => vec![fields.fee_info],
             Self::V4(fields) => vec![fields.fee_info],
             Self::V5(fields) | Self::V6(fields) => vec![fields.fee_info],
-            Self::V7(fields) | Self::V8(fields) => vec![fields.fee_info],
+            Self::V7(fields) => vec![fields.fee_info],
+            Self::V8(fields) => vec![fields.fee_info],
         }
     }
 
@@ -1175,7 +1237,8 @@ impl Header {
             Self::V3(fields) => Either::Left(fields.reward_merkle_tree_root),
             Self::V4(fields) => Either::Right(fields.reward_merkle_tree_root),
             Self::V5(fields) | Self::V6(fields) => Either::Right(fields.reward_merkle_tree_root),
-            Self::V7(fields) | Self::V8(fields) => Either::Right(fields.reward_merkle_tree_root),
+            Self::V7(fields) => Either::Right(fields.reward_merkle_tree_root),
+            Self::V8(fields) => Either::Right(fields.reward_merkle_tree_root),
         }
     }
 
@@ -1198,7 +1261,8 @@ impl Header {
             Self::V3(fields) => fields.builder_signature.as_slice().to_vec(),
             Self::V4(fields) => fields.builder_signature.as_slice().to_vec(),
             Self::V5(fields) | Self::V6(fields) => fields.builder_signature.as_slice().to_vec(),
-            Self::V7(fields) | Self::V8(fields) => fields.builder_signature.as_slice().to_vec(),
+            Self::V7(fields) => fields.builder_signature.as_slice().to_vec(),
+            Self::V8(fields) => fields.builder_signature.as_slice().to_vec(),
         }
     }
 
@@ -1207,7 +1271,8 @@ impl Header {
             Self::V1(_) | Self::V2(_) | Self::V3(_) => None,
             Self::V4(fields) => Some(fields.total_reward_distributed),
             Self::V5(fields) | Self::V6(fields) => Some(fields.total_reward_distributed),
-            Self::V7(fields) | Self::V8(fields) => Some(fields.total_reward_distributed),
+            Self::V7(fields) => Some(fields.total_reward_distributed),
+            Self::V8(fields) => Some(fields.total_reward_distributed),
         }
     }
 }
@@ -1491,6 +1556,7 @@ impl BlockHeader<SeqTypes> for Header {
             instance_state.genesis_version,
             None,
             Some([0; 100]),
+            Some(Commitment::default_commitment_no_preimage()),
         )
     }
 
@@ -1776,6 +1842,10 @@ mod test_headers {
             assert_eq!(header.l1_finalized(), self.expected_l1_finalized);
 
             assert_eq!(header.version(), version);
+            assert_eq!(
+                header.parent_leaf_commitment(),
+                (version >= versions::SLH_DSA_VERSION).then(|| parent_leaf.commit()),
+            );
             assert_eq!(
                 validated_state.fee_merkle_tree.commitment(),
                 header.fee_merkle_tree_root(),
@@ -2143,6 +2213,7 @@ mod test_headers {
             version(0, 1),
             None,
             None, // leader_counts
+            None, // parent_leaf_commitment
         );
 
         let serialized = serde_json::to_string(&v1_header).unwrap();
@@ -2176,6 +2247,7 @@ mod test_headers {
             version(0, 2),
             None,
             None, // leader_counts
+            None, // parent_leaf_commitment
         );
 
         let serialized = serde_json::to_string(&v2_header).unwrap();
@@ -2209,6 +2281,7 @@ mod test_headers {
             version(0, 3),
             None,
             None, // leader_counts
+            None, // parent_leaf_commitment
         );
 
         let serialized = serde_json::to_string(&v3_header).unwrap();
@@ -2257,6 +2330,7 @@ mod test_headers {
             version(0, 7),
             None,
             Some([0; MAX_VALIDATORS]),
+            None, // parent_leaf_commitment
         );
         assert_eq!(v7_header.version(), version(0, 7));
 
@@ -2268,6 +2342,48 @@ mod test_headers {
         let deserialized: Header =
             BincodeSerializer::<StaticVersion<0, 7>>::deserialize(&v7_bytes).unwrap();
         assert_eq!(v7_header, deserialized);
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_genesis_header_parent_leaf_commitment() {
+        let version = versions::SLH_DSA_VERSION;
+        let instance_state = NodeState::mock().with_genesis_version(version);
+        let leaf = Leaf2::genesis(&ValidatedState::default(), &instance_state, version).await;
+
+        let header = leaf.block_header();
+        assert_eq!(header.version(), version);
+        assert_eq!(
+            header.parent_leaf_commitment(),
+            Some(Commitment::default_commitment_no_preimage())
+        );
+        assert_eq!(
+            header.parent_leaf_commitment(),
+            Some(leaf.parent_commitment())
+        );
+    }
+
+    #[test]
+    fn test_v8_header_commits_to_the_parent_leaf() {
+        let header: Header =
+            serde_json::from_str(include_str!("../../../../../../data/v8/header.json")).unwrap();
+        let Header::V8(mut fields) = header.clone() else {
+            panic!("expected a 0.8 header, got {}", header.version());
+        };
+        fields.parent_leaf_commitment = Commitment::default_commitment_no_preimage();
+        assert_ne!(Header::V8(fields).commit(), header.commit());
+    }
+
+    /// `main` had a 0.8 header without the field before any release did.
+    #[test]
+    fn test_v8_header_requires_the_parent_leaf_commitment() {
+        let mut json: Value =
+            serde_json::from_str(include_str!("../../../../../../data/v8/header.json")).unwrap();
+        json["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("parent_leaf_commitment");
+        let err = serde_json::from_value::<Header>(json).unwrap_err();
+        assert!(err.to_string().contains("parent_leaf_commitment"), "{err}");
     }
 
     #[test]
