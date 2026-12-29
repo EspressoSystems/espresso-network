@@ -258,6 +258,9 @@ fn header_v5(header: &Header) -> proto::HeaderV5 {
             .iter()
             .map(|count| *count as u32)
             .collect(),
+        parent_leaf_commitment: header
+            .parent_leaf_commitment()
+            .map(|commitment| commitment.to_string()),
     }
 }
 

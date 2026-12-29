@@ -313,6 +313,10 @@ message HeaderV5 {
   // table. A view whose leader proposed nothing is not counted. Always 100 entries, the cap on
   // the active validator set
   repeated uint32 leader_counts = 17;
+
+  // Commitment of the leaf at the previous height, all-zero at genesis. TaggedBase64 `COMMIT~`.
+  // Absent before 0.8
+  optional string parent_leaf_commitment = 18;
 }
 
 // The arm names the protocol version that produced the header. Versions sharing a shape share a
