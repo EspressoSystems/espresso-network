@@ -463,6 +463,39 @@ impl NodeState {
         )
     }
 
+    /// Replace the committee by a single validator, which leads every view.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_mock_validator(mut self, epoch_height: u64) -> Self {
+        use alloy::primitives::U256;
+        use hotshot_example_types::storage_types::TestStorage;
+        use hotshot_types::ValidatorConfig;
+
+        use crate::{EpochCommittees, v0_3::Fetcher};
+
+        let peer = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
+            [42; 32],
+            0,
+            U256::from(100),
+            true,
+        )
+        .public_config();
+        let membership = EpochCommittees::new(
+            vec![peer.clone()],
+            vec![peer],
+            None,
+            Fetcher::mock(),
+            epoch_height,
+            EpochNumber::genesis(),
+        )
+        .expect("genesis without duplicate keys");
+        self.coordinator = EpochMembershipCoordinator::new(
+            membership,
+            std::num::NonZeroU64::new(epoch_height).unwrap(),
+            &TestStorage::default(),
+        );
+        self.with_epoch_height(epoch_height)
+    }
+
     #[cfg(feature = "node")]
     pub fn with_l1(mut self, l1_client: L1Client) -> Self {
         self.l1_client = l1_client;

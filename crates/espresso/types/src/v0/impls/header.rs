@@ -37,7 +37,10 @@ use versions::EPOCH_REWARD_VERSION;
 use versions::NEW_PROTOCOL_VERSION;
 
 use super::{
-    instance_state::NodeState, state::ValidatedState, v0_1::IterableFeeInfo, v0_3::ChainConfig,
+    instance_state::NodeState,
+    state::{ProposalValidationError, ValidatedState},
+    v0_1::IterableFeeInfo,
+    v0_3::ChainConfig,
 };
 use crate::{
     BlockMerkleCommitment, FeeAccount, FeeAmount, FeeInfo, FeeMerkleCommitment, Header,
@@ -560,6 +563,25 @@ impl Header {
             Self::V5(_) | Self::V6(_) | Self::V7(_) => None,
             Self::V8(fields) => Some(fields.parent_leaf_commitment),
         }
+    }
+
+    /// Check that a 0.8 or later header commits to `parent_leaf`, the leaf at the previous height.
+    /// Earlier headers have nothing to check.
+    pub fn validate_parent_leaf_commitment(
+        &self,
+        parent_leaf: &Leaf2,
+    ) -> Result<(), ProposalValidationError> {
+        let Some(proposal) = self.parent_leaf_commitment() else {
+            return Ok(());
+        };
+        let expected = parent_leaf.commit();
+        if proposal != expected {
+            return Err(ProposalValidationError::InvalidParentLeafCommitment {
+                expected,
+                proposal,
+            });
+        }
+        Ok(())
     }
 
     pub fn set_next_stake_table_hash(&mut self, hash: StakeTableHash) -> bool {
@@ -1707,22 +1729,19 @@ mod test_headers {
     use std::sync::Arc;
 
     use alloy::{node_bindings::Anvil, primitives::U256};
-    use hotshot_example_types::storage_types::TestStorage;
     use hotshot_query_service::testing::mocks::MOCK_UPGRADE;
-    use hotshot_types::{
-        ValidatorConfig, epoch_membership::EpochMembershipCoordinator,
-        traits::signature_key::BuilderSignatureKey,
-    };
+    use hotshot_types::{data::BlockError, traits::signature_key::BuilderSignatureKey};
+    use rstest::rstest;
     use v0_1::{BlockMerkleTree, FeeMerkleTree, L1Client};
     use vbs::{BinarySerializer, bincode_serializer::BincodeSerializer, version::StaticVersion};
     use versions::version;
 
     use super::*;
     use crate::{
-        EpochCommittees, Leaf,
+        Leaf,
         eth_signature_key::EthKeyPair,
         mock::MockStateCatchup,
-        v0_3::{Fetcher, REWARD_MERKLE_TREE_V1_HEIGHT, RewardAccountV1, RewardAmount},
+        v0_3::{REWARD_MERKLE_TREE_V1_HEIGHT, RewardAccountV1, RewardAmount},
         v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardAccountV2, RewardMerkleTreeV2},
     };
 
@@ -2051,28 +2070,7 @@ mod test_headers {
         let anvil = Anvil::new().block_time(1u64).spawn();
         let mut genesis_state = NodeState::mock()
             .with_l1(L1Client::new(vec![anvil.endpoint_url()]).expect("Failed to create L1 client"))
-            .with_epoch_height(100);
-        let peer = ValidatorConfig::<SeqTypes>::generated_from_seed_indexed(
-            [42; 32],
-            0,
-            U256::from(100),
-            true,
-        )
-        .public_config();
-        let membership = EpochCommittees::new(
-            vec![peer.clone()],
-            vec![peer],
-            None,
-            Fetcher::mock(),
-            100,
-            EpochNumber::genesis(),
-        )
-        .expect("genesis without duplicate keys");
-        genesis_state.coordinator = EpochMembershipCoordinator::new(
-            membership,
-            std::num::NonZeroU64::new(100).unwrap(),
-            &TestStorage::default(),
-        );
+            .with_mock_validator(100);
 
         let genesis = GenesisForTest::default().await;
 
@@ -2160,6 +2158,71 @@ mod test_headers {
         assert_eq!(
             proposal_state.reward_merkle_tree_v2.commitment(),
             proposal.reward_merkle_tree_root().right().unwrap()
+        );
+    }
+
+    /// The parent is either the last leaf before the upgrade to 0.8 or the genesis leaf of a chain
+    /// that starts at 0.8.
+    #[rstest]
+    #[case::upgrade(versions::TIMEOUT_EPOCH_VERSION)]
+    #[case::genesis(versions::SLH_DSA_VERSION)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_v8_header_is_valid_only_on_its_parent_leaf(#[case] parent_version: Version) {
+        let version = versions::SLH_DSA_VERSION;
+        let instance = NodeState::mock()
+            .with_genesis_version(parent_version)
+            .with_mock_validator(100);
+        let (state, _) = ValidatedState::genesis(&instance);
+        let parent_leaf = Leaf2::genesis(&state, &instance, parent_version).await;
+        assert_eq!(parent_leaf.block_header().version(), parent_version);
+
+        let payload = parent_leaf.block_payload().unwrap();
+        let ns_table = payload.ns_table().clone();
+        let key = EthKeyPair::for_test();
+        let header = Header::new(
+            &state,
+            &instance,
+            &parent_leaf,
+            parent_leaf.block_header().payload_commitment(),
+            payload.builder_commitment(&ns_table),
+            ns_table.clone(),
+            BuilderFee {
+                fee_amount: 0,
+                fee_account: key.fee_account(),
+                fee_signature: FeeAccount::sign_fee(&key, 0, &ns_table).unwrap(),
+            },
+            version,
+            1,
+        )
+        .await
+        .unwrap();
+        state
+            .validate_and_apply_header(&instance, &parent_leaf, &header, Some(0), version, 1)
+            .await
+            .unwrap();
+
+        let Header::V8(mut fields) = header else {
+            panic!("expected a 0.8 header, got {}", header.version());
+        };
+        fields.parent_leaf_commitment = Commitment::default_commitment_no_preimage();
+        let expected = ProposalValidationError::InvalidParentLeafCommitment {
+            expected: parent_leaf.commit(),
+            proposal: fields.parent_leaf_commitment,
+        };
+        let err = state
+            .validate_and_apply_header(
+                &instance,
+                &parent_leaf,
+                &Header::V8(fields),
+                Some(0),
+                version,
+                1,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BlockError::InvalidBlockHeader(ref reason) if *reason == expected.to_string()),
+            "{err}"
         );
     }
 

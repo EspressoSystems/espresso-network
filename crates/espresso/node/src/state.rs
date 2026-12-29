@@ -74,6 +74,9 @@ pub(crate) async fn compute_state_update(
         .await?;
 
     // Check internal consistency.
+    header
+        .validate_parent_leaf_commitment(parent_leaf)
+        .context("internal error! parent leaf does not match header")?;
     ensure!(
         state.chain_config.commit() == header.chain_config().commit(),
         "internal error! in-memory chain config {:?} does not match header {:?}",
@@ -1101,9 +1104,48 @@ impl<T> SequencerStateUpdate for T where
 
 #[cfg(test)]
 mod test {
+    use committable::Commitment;
+    use jf_merkle_tree_compat::AppendableMerkleTreeScheme;
     use rstest::rstest;
+    use versions::SLH_DSA_VERSION;
 
-    use super::{reward_boundaries_below, reward_proof_boundary};
+    use super::*;
+
+    /// Replay accepts a 0.8 leaf on the parent leaf its header commits to, and on no other.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn replay_checks_the_parent_leaf_commitment() {
+        let instance = NodeState::mock()
+            .with_genesis_version(SLH_DSA_VERSION)
+            .with_mock_validator(100);
+        let (state, _) = ValidatedState::genesis(&instance);
+        let parent = Leaf2::genesis(&state, &instance, SLH_DSA_VERSION).await;
+        let mut blocks = state.block_merkle_tree.clone();
+        blocks.push(parent.block_header().commit()).unwrap();
+
+        let child = |parent_leaf_commitment: Commitment<Leaf2>| {
+            let mut header = serde_json::to_value(parent.block_header()).unwrap();
+            header["fields"]["height"] = 1.into();
+            header["fields"]["block_merkle_tree_root"] =
+                serde_json::to_value(blocks.commitment()).unwrap();
+            header["fields"]["parent_leaf_commitment"] =
+                serde_json::to_value(parent_leaf_commitment).unwrap();
+            let mut leaf = parent.clone();
+            *leaf.block_header_mut() = serde_json::from_value(header).unwrap();
+            leaf
+        };
+
+        let peers = &instance.state_catchup;
+        compute_state_update(&state, &instance, peers, &parent, &child(parent.commit()))
+            .await
+            .unwrap();
+
+        let other = Commitment::from_raw([1; 32]);
+        let err = compute_state_update(&state, &instance, peers, &parent, &child(other))
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("Invalid parent leaf commitment"), "{err}");
+    }
 
     /// A node whose state starts at the boundary `start` needs the reward trees from the boundary
     /// the L1 light client has finalized, where it stores reward proofs, up to `start`: the newest
