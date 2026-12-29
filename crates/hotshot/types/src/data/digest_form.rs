@@ -14,7 +14,7 @@ use crate::{
 /// A value that may carry certificates, at any depth.
 ///
 /// A certificate in digest form passes no signature check, but a node does not check every
-/// certificate it receives. So it asks this of a value from a peer.
+/// certificate it receives. So it asks this of a consensus message from a peer.
 ///
 /// An implementation for a type that carries certificates names every field of the type: a new
 /// field does not compile until its certificates are looked at.
