@@ -24,9 +24,9 @@ which must be set. The follower needs:
 - an L1 RPC, for fee deposits and the stake table, like any node;
 - upstream query nodes with SQL storage that serve the `catchup`, `config` and (for `submit`) `submit` modules. Every
   such node serves the light client API, though upstreams on older releases also need the `light-client` module. The
-  epoch catchup seed fetches through the catchup provider: `--state-peers`, or the upstreams when unset. Peers named
-  in `--state-peers` must serve `/v1/light-client/header/{root}/{height}` (SQL query nodes); otherwise the seed fails
-  and the follower walks every epoch.
+  epoch catchup seed fetches through the catchup provider: `--state-peers`, or the upstreams when unset. Peers named in
+  `--state-peers` must serve `/v1/light-client/header/{root}/{height}` (SQL query nodes); otherwise the seed fails and
+  the follower walks every epoch.
 
 It does not need staking keys, an orchestrator or cliquenet; those options are ignored. `--state-peers` and
 `--config-peers` default to the upstreams. Telemetry is disabled with a warning: a follower has no staking key to
@@ -39,10 +39,9 @@ Tuning, as options of the `follower` module (the first two) and top-level option
   heights are backfilled by the query service, so a fresh follower serves the tip promptly and fills history in the
   background. A fresh follower with `--prune` is the exception: it never fetches heights below its first block (see
   [Cold start](#cold-start)). Stake tables for epoch roots skipped this way, and at start, are caught up before
-  following on: the LC contract supplies the commitment, and the stake tables come from L1 events at epoch roots
-  proven against it.
-  The tables of the epochs a seed skipped are stored afterwards by a background task, which runs at start and after
-  each seed (see `doc/agents/architecture.md`).
+  following on: the LC contract supplies the commitment, and the stake tables come from L1 events at epoch roots proven
+  against it. The tables of the epochs a seed skipped are stored afterwards by a background task, which runs at start
+  and after each seed (see `doc/agents/architecture.md`).
 - `--light-client-genesis <file>` (`ESPRESSO_NODE_LIGHT_CLIENT_GENESIS`): pin the light client's root of trust to a
   reviewed TOML file (see `crates/light-client-query-service/genesis/`) instead of deriving it from the network config
   fetched from the peers.
@@ -90,6 +89,12 @@ Trusted like a validator: the L1 RPC, and the network config on first start (per
 `--config-peers`). Pin `--light-client-genesis` to stop trusting the peers for the root of trust.
 
 Not verified, liveness only: the upstreams' claimed block height and submit forwarding.
+
+Signatures count only above what the follower already trusts. To fetch a single leaf or header below a verified leaf, it
+asks for hashes that lead to that leaf: a Merkle path for a header, and for a leaf the 0.8 header after it, which
+commits to it. No header commits to a leaf from before that, so there the header is proven by hashes and the rest of the
+leaf by signatures. An upstream that refuses such a proof cannot get a signature proof accepted instead. At least one
+upstream must therefore have every header and the full block Merkle tree, which a follower started with `--prune` lacks.
 
 ## What a follower cannot serve
 

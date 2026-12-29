@@ -1,4 +1,10 @@
-use std::{cmp::Ordering, collections::HashMap, fmt::Display, sync::Arc, time::Duration};
+use std::{
+    cmp::{Ordering, max},
+    collections::HashMap,
+    fmt::Display,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
@@ -8,7 +14,9 @@ use espresso_types::{BlockMerkleTree, Header, NsIndex, NsProof, SeqTypes};
 use futures::{TryStreamExt, future::try_join, stream::StreamExt};
 use hotshot_query_service::{
     Error, QueryError, QueryResult,
-    availability::{AvailabilityDataSource, LeafQueryData, PayloadQueryData, VidCommonQueryData},
+    availability::{
+        AvailabilityDataSource, LeafId, LeafQueryData, PayloadQueryData, VidCommonQueryData,
+    },
     data_source::{
         VersionedDataSource,
         storage::{NodeStorage, pruning::PrunedHeightDataSource},
@@ -17,7 +25,7 @@ use hotshot_query_service::{
     node::BlockId,
     types::HeightIndexed,
 };
-use hotshot_types::simple_certificate::QuorumCertificate2;
+use hotshot_types::{data::strip::StripSignatures, simple_certificate::QuorumCertificate2};
 use itertools::izip;
 use jf_merkle_tree_compat::{
     DigestAlgorithm, MerkleTreeScheme,
@@ -26,7 +34,11 @@ use jf_merkle_tree_compat::{
 };
 use light_client::{
     client::NAMESPACES_PARAM_TAG,
-    consensus::{header::HeaderProof, leaf::LeafProof, namespace::NamespaceProof},
+    consensus::{
+        header::HeaderProof,
+        leaf::{CommittedLeaf, LeafProof},
+        namespace::NamespaceProof,
+    },
 };
 use tagged_base64::TaggedBase64;
 use tokio::spawn;
@@ -81,6 +93,178 @@ where
     } else {
         get_leaf_proof_with_leaf_chain(state, requested_leaf, fetch_timeout, chain_limit).await
     }
+}
+
+/// Like [`get_leaf_proof`], for a client that also accepts a [`FinalityProof::Inclusion`].
+///
+/// Such a proof exists for a leaf whose next header commits to it. For such a leaf, the proof is
+/// relative to the `finalized` leaf at any distance: the client accepts no other, since it can
+/// check that one without signatures. For any other leaf this is [`get_leaf_proof`].
+///
+/// [`FinalityProof::Inclusion`]: light_client::consensus::leaf::FinalityProof::Inclusion
+pub(crate) async fn get_leaf_proof_with_inclusion<State>(
+    state: &State,
+    requested_leaf: LeafQueryData<SeqTypes>,
+    finalized: Option<usize>,
+    fetch_timeout: Duration,
+    chain_limit: usize,
+) -> Result<LeafProof, Error>
+where
+    State: AvailabilityDataSource<SeqTypes>
+        + MerklizedStateDataSource<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>
+        + MerklizedStateHeightPersistence
+        + PrunedHeightDataSource
+        + VersionedDataSource
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
+{
+    let requested = requested_leaf.height() as usize;
+
+    // A client that looks up a leaf by hash cannot tell whether the leaf it trusts is above it.
+    let Some(finalized) = finalized.filter(|finalized| *finalized > requested) else {
+        let Some(anchor) =
+            distant_committed_leaf(state, requested, fetch_timeout, chain_limit).await?
+        else {
+            return get_leaf_proof(state, requested_leaf, None, fetch_timeout, chain_limit).await;
+        };
+        return inclusion_proof(
+            state,
+            requested_leaf,
+            anchor.leaf.height(),
+            Some(anchor),
+            fetch_timeout,
+        )
+        .await;
+    };
+
+    // The next leaf names its parent itself. Its header is not under its own block Merkle root.
+    if finalized == requested + 1
+        || !header_commits_to_parent_leaf(state, requested + 1, fetch_timeout).await?
+    {
+        return get_leaf_proof(
+            state,
+            requested_leaf,
+            Some(finalized),
+            fetch_timeout,
+            chain_limit,
+        )
+        .await;
+    }
+
+    let proof = inclusion_proof(
+        state,
+        requested_leaf.clone(),
+        finalized as u64,
+        None,
+        fetch_timeout,
+    )
+    .await;
+    match proof {
+        // The block Merkle state trails the newest leaves, which a chain of leaves still reaches.
+        Err(err) if finalized - requested <= chain_limit => {
+            tracing::debug!(requested, finalized, %err, "no inclusion proof, using a leaf chain");
+            get_leaf_proof_with_finalized_assumption(
+                state,
+                requested_leaf,
+                finalized,
+                fetch_timeout,
+                chain_limit,
+            )
+            .await
+        },
+        proof => proof,
+    }
+}
+
+/// The leaf the earliest stored cert2 at or after `requested` commits, if a chain of `chain_limit`
+/// leaves does not reach it and the header after `requested` commits to its parent leaf.
+async fn distant_committed_leaf<State>(
+    state: &State,
+    requested: usize,
+    fetch_timeout: Duration,
+    chain_limit: usize,
+) -> Result<Option<CommittedLeaf>, Error>
+where
+    State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Sync,
+    for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
+{
+    let cert2 = state
+        .read()
+        .await
+        .map_err(internal)?
+        .load_earliest_cert2(requested as u64)
+        .await
+        .map_err(internal)?;
+    // The header after `requested` is under the block Merkle root of a leaf at least 2 above it.
+    let nearest = requested as u64 + max(chain_limit as u64 + 1, 2);
+    let Some(cert2) = cert2.filter(|cert2| cert2.data.block_number >= nearest) else {
+        return Ok(None);
+    };
+    if !header_commits_to_parent_leaf(state, requested + 1, fetch_timeout).await? {
+        return Ok(None);
+    }
+
+    let height = cert2.data.block_number;
+    let leaf = state
+        .get_leaf(LeafId::Number(height as usize))
+        .await
+        .with_timeout(fetch_timeout)
+        .await
+        .ok_or_else(|| not_found(format!("missing leaf {height}, which a cert2 commits")))?;
+    if leaf.leaf().commit() != cert2.data.leaf_commit {
+        return Err(internal("stored cert2 does not finalize the expected leaf"));
+    }
+    // The client only hashes this leaf, and the signatures in it can be as large as the cert2.
+    let (leaf, _) = leaf.leaf().clone().strip_signatures();
+    Ok(Some(CommittedLeaf { leaf, cert2 }))
+}
+
+/// Whether the header at `height` has a `parent_leaf_commitment`, as headers from 0.8 on do.
+async fn header_commits_to_parent_leaf<State>(
+    state: &State,
+    height: usize,
+    fetch_timeout: Duration,
+) -> Result<bool, Error>
+where
+    State: AvailabilityDataSource<SeqTypes>,
+{
+    let header = state
+        .get_header(BlockId::Number(height))
+        .await
+        .with_timeout(fetch_timeout)
+        .await
+        .ok_or_else(|| not_found(format!("unknown header {height}")))?;
+    Ok(header.parent_leaf_commitment().is_some())
+}
+
+/// Prove `requested_leaf` by the header after it, under the block Merkle root in header `root`.
+///
+/// `anchor` is the leaf at height `root`, unless the client already trusts that leaf.
+async fn inclusion_proof<State>(
+    state: &State,
+    requested_leaf: LeafQueryData<SeqTypes>,
+    root: u64,
+    anchor: Option<CommittedLeaf>,
+    fetch_timeout: Duration,
+) -> Result<LeafProof, Error>
+where
+    State: AvailabilityDataSource<SeqTypes>
+        + MerklizedStateDataSource<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>
+        + MerklizedStateHeightPersistence
+        + VersionedDataSource
+        + Sync,
+{
+    let child = BlockId::Number(requested_leaf.height() as usize + 1);
+    let child = get_header_proof(state, root, child, fetch_timeout).await?;
+    let leaf_qc = requested_leaf.qc().clone();
+
+    let mut proof = LeafProof::default();
+    proof.push(requested_leaf);
+    proof.add_inclusion(child, leaf_qc, anchor);
+    Ok(proof)
 }
 
 /// The earliest stored cert2 height at or after `height`. Errors are treated as no cert2: this
@@ -845,7 +1029,10 @@ mod test {
         fetching::provider::TrustedQueryServiceProvider,
         merklized_state::{MerklizedState, UpdateStateData},
     };
-    use hotshot_types::{data::ViewNumber, simple_vote::Vote2Data};
+    use hotshot_types::{
+        data::{ViewNumber, digest_form::HasDigestForm},
+        simple_vote::Vote2Data,
+    };
     use http_wire::{ServerError, respond};
     use itertools::Itertools;
     use jf_merkle_tree_compat::{
@@ -857,7 +1044,7 @@ mod test {
         testing::{
             AlwaysTrueQuorum, LEAF_CHAIN_EPOCH_HEIGHT, TestClient, VersionCheckQuorum,
             custom_leaf_chain_with_upgrade, custom_leaf_chain_with_upgrades, leaf_chain,
-            leaf_chain_with_upgrade,
+            leaf_chain_with_upgrade, slh_dsa_signatures,
         },
     };
     use rstest_reuse::apply;
@@ -868,7 +1055,7 @@ mod test {
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, FEE_VERSION,
-        NEW_PROTOCOL_VERSION, Upgrade,
+        NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, TIMEOUT_EPOCH_VERSION, Upgrade,
     };
 
     use super::*;
@@ -1888,6 +2075,21 @@ mod test {
             .unwrap();
 
         let leaves = leaf_chain(0..num_leaves as u64, EPOCH_VERSION).await;
+        let mts = store_leaves_and_state(&ds, &leaves, num_leaves as u64).await;
+
+        let cfg =
+            PrunerCfg::default().with_state_tables(vec![BlockMerkleTree::state_type().into()]);
+        D::prune_state_below(&ds, pruned, &cfg).await.unwrap();
+        (storage, ds, mts)
+    }
+
+    /// Store `leaves`, which start at height 0, and the block Merkle state at each of their heights
+    /// below `state_end`. Returns the block tree at each height.
+    async fn store_leaves_and_state<D: TestableSqlDataSource>(
+        ds: &D,
+        leaves: &[LeafQueryData<SeqTypes>],
+        state_end: u64,
+    ) -> Vec<BlockMerkleTree> {
         let mts = leaves
             .iter()
             .scan(
@@ -1903,7 +2105,7 @@ mod test {
         let mut tx = ds.write().await.unwrap();
         for (leaf, mt) in leaves.iter().zip(&mts) {
             tx.insert_leaf(leaf).await.unwrap();
-            if leaf.height() > 0 {
+            if (1..state_end).contains(&leaf.height()) {
                 let merkle_path = mt.lookup(leaf.height() - 1).expect_ok().unwrap().1;
                 UpdateStateData::<SeqTypes, BlockMerkleTree, _>::insert_merkle_nodes(
                     &mut tx,
@@ -1925,11 +2127,185 @@ mod test {
             }
         }
         tx.commit().await.unwrap();
+        mts
+    }
 
-        let cfg =
-            PrunerCfg::default().with_state_tables(vec![BlockMerkleTree::state_type().into()]);
-        D::prune_state_below(&ds, pruned, &cfg).await.unwrap();
-        (storage, ds, mts)
+    /// The height of the first 0.8 leaf in [`inclusion_data_source`].
+    const FIRST_BOUND_HEIGHT: usize = 4;
+
+    /// A data source with leaves 0 to 12, of which those from [`FIRST_BOUND_HEIGHT`] on are 0.8,
+    /// the block Merkle state below `state_end`, and a cert2 for each height in `cert2_heights`.
+    /// Only the justify QCs of the 0.8 leaves have signatures, so tests compare leaves without QCs.
+    async fn inclusion_data_source<D: TestableSqlDataSource>(
+        state_end: u64,
+        cert2_heights: &[u64],
+    ) -> (impl Sized, D, Vec<LeafQueryData<SeqTypes>>) {
+        let storage = D::create_storage().await;
+        let ds = D::create(D::persistence_options(&storage), Default::default(), false)
+            .await
+            .unwrap();
+
+        let signatures = slh_dsa_signatures();
+        let leaves = custom_leaf_chain_with_upgrade(
+            0..=12,
+            FIRST_BOUND_HEIGHT as u64,
+            Upgrade::new(TIMEOUT_EPOCH_VERSION, SLH_DSA_VERSION),
+            |proposal| {
+                if proposal.block_header.version() >= SLH_DSA_VERSION {
+                    proposal.justify_qc.signatures = Some(signatures.clone());
+                }
+            },
+        )
+        .await;
+        store_leaves_and_state(&ds, &leaves, state_end).await;
+
+        let mut tx = ds.write().await.unwrap();
+        for &height in cert2_heights {
+            let cert2 = cert2_for_leaf(&leaves[height as usize]);
+            tx.insert_cert2(height, cert2).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        (storage, ds, leaves)
+    }
+
+    /// The leaf a client trusts is honored at any distance, and before a cert2 that is nearer.
+    #[apply(sql_data_sources)]
+    async fn test_inclusion_under_finalized_leaf<D: TestableSqlDataSource>(_d: PhantomData<D>) {
+        let cert2_heights = (0..=12).collect::<Vec<_>>();
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(13, &cert2_heights).await;
+        const CHAIN_LIMIT: usize = 2;
+
+        for height in 0..12 {
+            for finalized in height + 1..=12 {
+                let proof = get_leaf_proof_with_inclusion(
+                    &ds,
+                    leaves[height].clone(),
+                    Some(finalized),
+                    Duration::MAX,
+                    CHAIN_LIMIT,
+                )
+                .await
+                .unwrap();
+
+                // The last leaf before 0.8 is the first one that a header commits to.
+                let bound = height + 1 >= FIRST_BOUND_HEIGHT;
+                let quorum = AlwaysTrueQuorum::new(LEAF_CHAIN_EPOCH_HEIGHT);
+                let hint = match proof.proof() {
+                    FinalityProof::Assumption if finalized == height + 1 => {
+                        LeafProofHint::Assumption(leaves[finalized].leaf())
+                    },
+                    FinalityProof::Inclusion { anchor: None, .. }
+                        if bound && finalized > height + 1 =>
+                    {
+                        LeafProofHint::Assumption(leaves[finalized].leaf())
+                    },
+                    FinalityProof::NewProtocol { .. } if !bound && finalized > height + 1 => {
+                        LeafProofHint::Quorum(&quorum)
+                    },
+                    proof => panic!("leaf {height} under {finalized}: unexpected {proof:?}"),
+                };
+                let proven = proof.verify(hint).await.unwrap();
+                assert_eq!(proven.leaf(), leaves[height].leaf());
+            }
+        }
+    }
+
+    /// A client that looks up a leaf by hash may trust only leaves below it.
+    #[apply(sql_data_sources)]
+    async fn test_inclusion_ignores_finalized_leaf_not_above<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(13, &[9]).await;
+        for finalized in [Some(0), Some(8), None] {
+            let proof = get_leaf_proof_with_inclusion(
+                &ds,
+                leaves[8].clone(),
+                finalized,
+                Duration::MAX,
+                CHAIN_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(proof.proof(), FinalityProof::NewProtocol { .. }));
+        }
+    }
+
+    #[apply(sql_data_sources)]
+    async fn test_inclusion_under_distant_cert2<D: TestableSqlDataSource>(_d: PhantomData<D>) {
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(13, &[2, 12]).await;
+        let quorum = AlwaysTrueQuorum::new(LEAF_CHAIN_EPOCH_HEIGHT);
+        let prove = |height: usize, chain_limit| {
+            get_leaf_proof_with_inclusion(
+                &ds,
+                leaves[height].clone(),
+                None,
+                Duration::from_secs(1),
+                chain_limit,
+            )
+        };
+
+        for height in FIRST_BOUND_HEIGHT - 1..=8 {
+            let proof = prove(height, 3).await.unwrap();
+            let FinalityProof::Inclusion {
+                anchor: Some(anchor),
+                ..
+            } = proof.proof()
+            else {
+                panic!("leaf {height}: unexpected {:?}", proof.proof());
+            };
+            assert_eq!(anchor.leaf.commit(), leaves[12].leaf().commit());
+            assert!(leaves[12].leaf().justify_qc().signatures.is_some());
+            assert!(anchor.leaf.has_digest_form(), "the anchor is stripped");
+            let proven = proof.verify(LeafProofHint::Quorum(&quorum)).await.unwrap();
+            assert_eq!(proven.leaf(), leaves[height].leaf());
+        }
+
+        // A cert2 within the limit gives today's proof.
+        let proof = prove(9, 3).await.unwrap();
+        assert!(matches!(proof.proof(), FinalityProof::NewProtocol { .. }));
+        // No header is under the block Merkle root of the leaf right after it.
+        let proof = prove(11, 1).await.unwrap();
+        assert!(matches!(proof.proof(), FinalityProof::NewProtocol { .. }));
+
+        // No header commits to an older leaf, which has no proof under a distant cert2.
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(13, &[12]).await;
+        let err = get_leaf_proof_with_inclusion(
+            &ds,
+            leaves[FIRST_BOUND_HEIGHT - 2].clone(),
+            None,
+            Duration::from_secs(1),
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Near the head, where the block Merkle state is not stored yet, a chain of leaves still
+    /// connects the leaf to the one the client trusts.
+    #[apply(sql_data_sources)]
+    async fn test_inclusion_without_state_at_finalized_leaf<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let (_storage, ds, leaves) = inclusion_data_source::<D>(9, &[8, 12]).await;
+        let prove = |chain_limit| {
+            get_leaf_proof_with_inclusion(
+                &ds,
+                leaves[7].clone(),
+                Some(11),
+                Duration::from_secs(1),
+                chain_limit,
+            )
+        };
+
+        let proof = prove(4).await.unwrap();
+        assert!(matches!(proof.proof(), FinalityProof::Assumption));
+        let hint = LeafProofHint::assumption(leaves[11].leaf());
+        assert_eq!(proof.verify(hint).await.unwrap().leaf(), leaves[7].leaf());
+
+        // Further away there is no proof under the trusted leaf, and the client gets no other.
+        let err = prove(3).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
     }
 
     #[apply(sql_data_sources)]

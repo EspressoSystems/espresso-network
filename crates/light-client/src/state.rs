@@ -12,8 +12,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_lock::RwLock;
 use committable::Committable;
 use espresso_types::{
-    Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId,
-    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
+    BlockMerkleCommitment, Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion,
+    Header, Leaf2, NamespaceId, PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet,
+    v0_3::consensus_scheme,
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -33,7 +34,8 @@ use versions::NEW_PROTOCOL_VERSION;
 use crate::{
     client::Client,
     consensus::{
-        leaf::LeafProofHint,
+        header::HeaderProof,
+        leaf::{LeafProof, LeafProofHint},
         quorum::{Quorum, StakeTable, StakeTablePair, StakeTableQuorum},
     },
     metrics::LightClientMetrics,
@@ -67,8 +69,9 @@ pub struct Genesis {
     pub chain_id: ChainId,
 }
 
-/// Maximum distance between a requested leaf and the `finalized` hint sent to the server. Servers
-/// reject or ignore distant hints; beyond this we omit the hint and verify against a quorum.
+/// Maximum distance between a requested leaf and a `finalized` hint from before 0.8. No header
+/// commits to such a leaf, so only a chain of leaves could connect the two, and servers reject or
+/// ignore a hint that is further away.
 const MAX_FINALIZED_HINT_DISTANCE: u64 = 500;
 
 /// Whether a range fetch writes the leaves it chains to a proven leaf into the cache.
@@ -248,31 +251,45 @@ where
     async fn fetch_leaf_with_quorum<Q>(
         &self,
         id: LeafId<SeqTypes>,
-        quorum: impl Send + FnOnce(EpochNumber) -> Q,
+        quorum: impl Send + Sync + Fn(EpochNumber) -> Q,
     ) -> Result<LeafQueryData<SeqTypes>>
     where
         Q: Send + Quorum,
     {
-        let upper_bound = self.metrics.db_read(self.db.leaf_upper_bound(id)).await?;
-        let known_finalized = if let Some(upper_bound) = upper_bound {
-            if leaf_matches_id(&upper_bound, id) {
-                return Ok(upper_bound);
-            }
-
-            Some(upper_bound)
-        } else {
-            None
+        let trusted = match self.cached_leaf(id).await? {
+            CachedLeaf::Requested(leaf) => return Ok(leaf),
+            CachedLeaf::Trusted(leaf) => Some(leaf),
+            CachedLeaf::None => None,
         };
-        let known_finalized = known_finalized.filter(|anchor| match id {
-            LeafId::Number(n) => {
-                anchor.height().saturating_sub(n as u64) <= MAX_FINALIZED_HINT_DISTANCE
-            },
-            // Hash lookups only ever return the requested leaf itself, handled above.
-            LeafId::Hash(_) => true,
-        });
-        let known_finalized = known_finalized.as_ref().map(LeafQueryData::leaf);
-        self.fetch_leaf_from_server(id, known_finalized, quorum)
-            .await
+        let trusted = trusted.as_ref().map(LeafQueryData::leaf);
+        self.fetch_leaf_from_server(id, trusted, quorum).await
+    }
+
+    /// Look for the requested leaf in the cache, or else for one that a proof can be relative to.
+    async fn cached_leaf(&self, id: impl Into<LeafRequest>) -> Result<CachedLeaf> {
+        let id = id.into();
+        if let Some(leaf) = self.metrics.db_read(self.db.leaf_upper_bound(id)).await? {
+            return Ok(if leaf_matches_id(&leaf, id) {
+                CachedLeaf::Requested(leaf)
+            } else {
+                CachedLeaf::Trusted(leaf)
+            });
+        }
+        if requested_height(id).is_some() {
+            return Ok(CachedLeaf::None);
+        }
+
+        // A hash does not tell the height, so the requested leaf may be below any leaf we have.
+        let height = self.metrics.db_read(self.db.block_height()).await?;
+        let Some(newest) = height.checked_sub(1) else {
+            return Ok(CachedLeaf::None);
+        };
+        let newest = LeafId::Number(newest as usize);
+        let leaf = self
+            .metrics
+            .db_read(self.db.leaf_upper_bound(newest))
+            .await?;
+        Ok(leaf.map_or(CachedLeaf::None, CachedLeaf::Trusted))
     }
 
     /// Fetches leaves in range [start_height, end_height)
@@ -334,7 +351,12 @@ where
         // at this point, we know the end leaf is valid and is finalized
         // now we need to fetch all leaves from start to end - 1 from the server
         let leaves = self
-            .fetch_leaves_in_range_from_server(start_height, end_height - 1, &known_end_leaf, cache)
+            .fetch_leaves_in_range_from_server(
+                start_height,
+                end_height - 1,
+                known_end_leaf.leaf(),
+                cache,
+            )
             .await
             // add the known end leaf to the result
             .map(|mut leaves| {
@@ -441,28 +463,30 @@ where
         &self,
         start_height: usize,
         end_height: usize,
-        known_finalized: &LeafQueryData<SeqTypes>,
+        known_finalized: &Leaf2,
         cache: CacheLeaves,
     ) -> Result<Vec<LeafQueryData<SeqTypes>>> {
         // we will fetch all the leaves till the known finalized leaf
-        let leaves = self
-            .server
-            // `get_leaves_in_range` is exclusive of the end height
-            // which we dont need because we already know the end leaf
-            .get_leaves_in_range(start_height, end_height)
-            .await?;
+        self.server
+            .get_verified(
+                // `get_leaves_in_range` is exclusive of the end height
+                // which we dont need because we already know the end leaf
+                |server| server.get_leaves_in_range(start_height, end_height),
+                |leaves| async move {
+                    ensure!(
+                        leaves.len() == end_height.saturating_sub(start_height),
+                        "server returned {} leaves for range [{}, {})",
+                        leaves.len(),
+                        start_height,
+                        end_height
+                    );
 
-        ensure!(
-            leaves.len() == end_height.saturating_sub(start_height),
-            "server returned {} leaves for range [{}, {})",
-            leaves.len(),
-            start_height,
-            end_height
-        );
-
-        self.verify_leaf_chain(&leaves, known_finalized, cache)
-            .await?;
-        Ok(leaves)
+                    self.verify_leaf_chain(&leaves, known_finalized, cache)
+                        .await?;
+                    Ok(leaves)
+                },
+            )
+            .await
     }
 
     /// Verify unproven leaves by chaining them to a leaf already known to be finalized.
@@ -473,10 +497,10 @@ where
     async fn verify_leaf_chain(
         &self,
         leaves: &[LeafQueryData<SeqTypes>],
-        known_finalized: &LeafQueryData<SeqTypes>,
+        known_finalized: &Leaf2,
         cache: CacheLeaves,
     ) -> Result<()> {
-        let mut expected_parent = known_finalized.leaf().parent_commitment();
+        let mut expected_parent = known_finalized.parent_commitment();
         for leaf in leaves.iter().rev() {
             let leaf_hash = leaf.hash();
             if leaf_hash != expected_parent {
@@ -492,22 +516,23 @@ where
         if cache == CacheLeaves::No {
             return Ok(());
         }
-        // Cache the verified leaves, but do not fail the fetch if caching does.
         for leaf in leaves {
-            if let Err(err) = self
-                .metrics
-                .db_write(self.db.insert_leaf(leaf.clone()))
-                .await
-            {
-                tracing::warn!(
-                    "failed to cache leaf at height {}: {:#?}",
-                    leaf.height(),
-                    err
-                )
-            }
+            self.cache_leaf(leaf).await;
         }
 
         Ok(())
+    }
+
+    /// Cache a verified leaf for later requests. A failure is no more than a warning: the caller has
+    /// the leaf.
+    async fn cache_leaf(&self, leaf: &LeafQueryData<SeqTypes>) {
+        if let Err(err) = self
+            .metrics
+            .db_write(self.db.insert_leaf(leaf.clone()))
+            .await
+        {
+            tracing::warn!("failed to cache leaf at height {}: {err:#}", leaf.height());
+        }
     }
 
     /// Fetch and verify the leaves in a set of height ranges.
@@ -615,7 +640,7 @@ where
                 };
                 run.push(leaf);
             }
-            self.verify_leaf_chain(&run, &anchor, CacheLeaves::Yes)
+            self.verify_leaf_chain(&run, anchor.leaf(), CacheLeaves::Yes)
                 .await?;
             leaves.extend(run);
             leaves.push(anchor);
@@ -635,70 +660,56 @@ where
     async fn fetch_header_with_quorum<Q>(
         &self,
         id: BlockId<SeqTypes>,
-        quorum: impl Send + FnOnce(EpochNumber) -> Q,
+        quorum: impl Send + Sync + Fn(EpochNumber) -> Q,
     ) -> Result<Header>
     where
         Q: Send + Quorum,
     {
-        let Some(upper_bound) = self.metrics.db_read(self.db.leaf_upper_bound(id)).await? else {
-            // We have neither the requested header nor an upper bound for it. All we can do is fetch
-            // the corresponding leaf from the server (verifying a leaf proof) and then extract the
-            // header from there.
-            let leaf = self.fetch_leaf_from_server(id, None, quorum).await?;
-            return Ok(leaf.header().clone());
-        };
-
-        // If we have the leaf for the requested header in our database already, we can just
-        // extract the header.
-        if leaf_matches_id(&upper_bound, id) {
-            return Ok(upper_bound.header().clone());
-        }
-
-        // Otherwise, if we have a leaf that is known to be greater than the requested
-        // header, we can ask the server for an inclusion proof for the requested header
-        // relative to the Merkle root in the upper bound leaf.
-        let proof = match self.server.header_proof(upper_bound.height(), id).await {
-            Ok(proof) => proof,
-            // Archive nodes prune old merklized state, which a leaf proof doesn't need.
-            Err(err) => {
-                tracing::info!(
-                    %id,
-                    root = upper_bound.height(),
-                    err = %format_args!("{err:#}"),
-                    "header proof fetch failed, fetching a leaf proof instead"
-                );
-                let known_finalized = match id {
-                    BlockId::Number(n) => {
-                        upper_bound.height().saturating_sub(n as u64) <= MAX_FINALIZED_HINT_DISTANCE
-                    },
-                    // Hash lookups only ever return the requested header itself, handled above.
-                    BlockId::Hash(_) | BlockId::PayloadHash(_) => true,
-                }
-                .then(|| upper_bound.leaf());
-                let leaf = self
-                    .fetch_leaf_from_server(id, known_finalized, quorum)
-                    .await
-                    .with_context(|| format!("header proof also failed: {err:#}"))?;
+        let trusted = match self.cached_leaf(id).await? {
+            CachedLeaf::Requested(leaf) => return Ok(leaf.header().clone()),
+            CachedLeaf::Trusted(leaf) => leaf,
+            CachedLeaf::None => {
+                // We have neither the requested header nor an upper bound for it. All we can do is
+                // fetch the corresponding leaf from the server (verifying a leaf proof) and then
+                // extract the header from there.
+                let leaf = self.fetch_leaf_from_server(id, None, quorum).await?;
                 return Ok(leaf.header().clone());
             },
         };
-        let header = proof
-            .verify(upper_bound.header().block_merkle_tree_root())
-            .context("invalid header proof")
-            .map_err(|err| self.verification_failure(err))?;
 
-        // The server has given us a header and correctly proved it finalized, but we still
-        // need to verify that it actually gave us the header we requested.
-        if !header_matches_id(&header, id) {
-            return Err(self.verification_failure(anyhow!(
-                "server returned a valid header proof for the wrong header (requested header \
-                 {id}, got header {} with hash {})",
-                header.height(),
-                header.commit(),
-            )));
-        }
+        // The trusted leaf's block Merkle root covers every header below it.
+        let err = match self.fetch_header_under(id, trusted.leaf()).await {
+            Ok(header) => return Ok(header),
+            Err(err) => err,
+        };
 
-        Ok(header)
+        // A leaf proof is no way around the trusted leaf. It serves a header that is not below that
+        // leaf, and a server that has no Merkle state for it yet but has the leaves between.
+        tracing::info!(
+            %id,
+            root = trusted.height(),
+            err = %format_args!("{err:#}"),
+            "no header proof, fetching a leaf proof instead"
+        );
+        let leaf = self
+            .fetch_leaf_from_server(id, Some(trusted.leaf()), quorum)
+            .await
+            .with_context(|| format!("header proof also failed: {err:#}"))?;
+        Ok(leaf.header().clone())
+    }
+
+    /// Fetch the requested header, proven under the block Merkle root of `trusted`.
+    async fn fetch_header_under(&self, id: BlockId<SeqTypes>, trusted: &Leaf2) -> Result<Header> {
+        let root = trusted.block_header().block_merkle_tree_root();
+        self.server
+            .get_verified(
+                |server| server.header_proof(trusted.height(), id),
+                |proof| async move {
+                    verify_header_proof(proof, root, id)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await
     }
 
     /// Fetch and verify the requested payload.
@@ -754,10 +765,18 @@ where
         &self,
         header: Header,
     ) -> Result<(BlockQueryData<SeqTypes>, VidCommonQueryData<SeqTypes>)> {
-        let proof = self.server.payload_proof(header.height()).await?;
-        let (payload, vid_common) = proof
-            .verify_with_vid_common(&header)
-            .map_err(|err| self.verification_failure(err))?;
+        let requested = &header;
+        let (payload, vid_common) = self
+            .server
+            .get_verified(
+                |server| server.payload_proof(requested.height()),
+                |proof| async move {
+                    proof
+                        .verify_with_vid_common(requested)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await?;
         Ok((
             BlockQueryData::new(header.clone(), payload),
             VidCommonQueryData::new(header, vid_common),
@@ -889,13 +908,16 @@ where
         header: &Header,
         namespace: NamespaceId,
     ) -> Result<Vec<Transaction>> {
-        let proof = self
-            .server
-            .namespace_proof(header.height(), namespace)
-            .await?;
-        proof
-            .verify(header, namespace)
-            .map_err(|err| self.verification_failure(err))
+        self.server
+            .get_verified(
+                |server| server.namespace_proof(header.height(), namespace),
+                |proof| async move {
+                    proof
+                        .verify(header, namespace)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await
     }
 
     /// Fetch and verify the transactions in the given namespace of blocks in the range
@@ -1043,7 +1065,9 @@ where
                 let bootstrap_root = self
                     .fetch_header_with_quorum(
                         BlockId::Number(bootstrap_height as usize),
-                        move |_epoch| StakeTableQuorum::new(bootstrap_quorum, self.epoch_height),
+                        move |_epoch| {
+                            StakeTableQuorum::new(bootstrap_quorum.clone(), self.epoch_height)
+                        },
                     )
                     .await
                     .context("fetching snapshot root header for genesis catchup")?;
@@ -1079,13 +1103,10 @@ where
 
             let root_height = root_block_in_epoch(epoch - 1, self.epoch_height);
             let root = {
-                let prev_quorum = prev_quorum.clone();
-                let next_quorum = next_quorum.clone();
+                let quorums = (prev_quorum.clone(), next_quorum.clone());
                 self.fetch_header_with_quorum(
                     BlockId::Number(root_height as usize),
-                    move |_epoch| {
-                        StakeTableQuorum::new((prev_quorum, next_quorum), self.epoch_height)
-                    },
+                    move |_epoch| StakeTableQuorum::new(quorums.clone(), self.epoch_height),
                 )
                 .await
                 .context(format!("fetching epoch root for {epoch}"))?
@@ -1144,11 +1165,15 @@ where
         Ok(self.cache_stake_table(epoch, prev_quorum).await)
     }
 
+    /// Fetch and verify the requested leaf.
+    ///
+    /// `trusted` is a leaf we already trust, if we have one that the requested leaf may be below.
+    /// See [`verify_leaf_proof`](Self::verify_leaf_proof) for what it asks of the proof.
     fn fetch_leaf_from_server<'a, 'b, Q>(
         &'a self,
         id: impl Send + Into<LeafRequest> + 'a,
-        known_finalized: Option<&'b Leaf2>,
-        make_quorum: impl 'a + Send + FnOnce(EpochNumber) -> Q,
+        trusted: Option<&'b Leaf2>,
+        make_quorum: impl 'a + Send + Sync + Fn(EpochNumber) -> Q,
     ) -> impl 'b + Send + Future<Output = Result<LeafQueryData<SeqTypes>>>
     where
         'a: 'b,
@@ -1156,16 +1181,12 @@ where
     {
         async move {
             let id = id.into();
-            let genesis = matches!(
-                id,
-                LeafRequest::Leaf(LeafId::Number(0)) | LeafRequest::Header(BlockId::Number(0))
-            );
-            if genesis {
+            if requested_height(id) == Some(0) {
                 return self
-                    .fetch_genesis_leaf_from_server(known_finalized, make_quorum)
+                    .fetch_genesis_leaf_from_server(trusted, make_quorum)
                     .await;
             }
-            self.fetch_proven_leaf_from_server(id, known_finalized, make_quorum)
+            self.fetch_proven_leaf_from_server(id, trusted, make_quorum)
                 .await
         }
     }
@@ -1173,27 +1194,42 @@ where
     /// The genesis QC is unsigned, so the genesis leaf is proven through its child instead.
     async fn fetch_genesis_leaf_from_server<Q>(
         &self,
-        known_finalized: Option<&Leaf2>,
-        make_quorum: impl Send + FnOnce(EpochNumber) -> Q,
+        trusted: Option<&Leaf2>,
+        make_quorum: impl Send + Sync + Fn(EpochNumber) -> Q,
     ) -> Result<LeafQueryData<SeqTypes>>
     where
         Q: Send + Quorum,
     {
-        let known_finalized = known_finalized.filter(|leaf| leaf.height() > 1);
-        let child = self
-            .fetch_proven_leaf_from_server(LeafId::Number(1), known_finalized, make_quorum)
-            .await?;
-        let mut leaves = self
-            .fetch_leaves_in_range_from_server(0, 1, &child, CacheLeaves::Yes)
-            .await?;
-        Ok(leaves.remove(0))
+        let fetched;
+        let child = match trusted {
+            Some(trusted) if trusted.height() == 1 => trusted,
+            _ => {
+                fetched = self
+                    .fetch_proven_leaf_from_server(LeafId::Number(1), trusted, make_quorum)
+                    .await?;
+                fetched.leaf()
+            },
+        };
+        let genesis = self
+            .fetch_leaves_in_range_from_server(0, 1, child, CacheLeaves::No)
+            .await?
+            .remove(0);
+        if let Some(trusted) = trusted
+            && !commits_to_parent_leaf(child)
+        {
+            self.check_header_under(genesis.header(), trusted)
+                .await
+                .map_err(|err| self.verification_failure(err))?;
+        }
+        self.cache_leaf(&genesis).await;
+        Ok(genesis)
     }
 
     fn fetch_proven_leaf_from_server<'a, 'b, Q>(
         &'a self,
         id: impl Send + Into<LeafRequest> + 'a,
-        known_finalized: Option<&'b Leaf2>,
-        make_quorum: impl 'a + Send + FnOnce(EpochNumber) -> Q,
+        trusted: Option<&'b Leaf2>,
+        make_quorum: impl 'a + Send + Sync + Fn(EpochNumber) -> Q,
     ) -> impl 'b + Send + Future<Output = Result<LeafQueryData<SeqTypes>>>
     where
         'a: 'b,
@@ -1201,51 +1237,134 @@ where
     {
         async move {
             let id = id.into();
-            let proof = self
+            let hint = trusted.and_then(|trusted| finalized_hint(trusted, id));
+            let make_quorum = &make_quorum;
+            let leaf = self
                 .server
-                .leaf_proof(id, known_finalized.map(Leaf2::height))
+                .get_verified(
+                    |server| server.leaf_proof(id, hint),
+                    |proof| async move {
+                        self.verify_requested_leaf(id, &proof, trusted, make_quorum)
+                            .await
+                            .map_err(|err| self.verification_failure(err))
+                    },
+                )
                 .await?;
-            let quorum;
-            let hint = match proof.epoch(self.epoch_height)? {
-                Some(epoch) => {
-                    quorum = make_quorum(epoch);
-                    LeafProofHint::Quorum(&quorum)
-                },
-                None => LeafProofHint::Assumption(known_finalized.context(
-                    "server returned proof with assumption, but we have no finalized upper bound \
-                     to verify assumption",
-                )?),
-            };
-            let leaf = proof
-                .verify(hint)
-                .await
-                .map_err(|err| self.verification_failure(err))?;
 
-            // The server has given us a leaf and correctly proved it finalized, but we still need to
-            // verify that it actually gave us the leaf we requested.
-            if !leaf_matches_id(&leaf, id) {
-                return Err(self.verification_failure(anyhow!(
-                    "server returned a valid leaf proof for the wrong leaf (requested leaf {id}, \
-                     got leaf {} with hash {})",
-                    leaf.height(),
-                    leaf.hash(),
-                )));
-            }
-
-            // Having fetched and verified the leaf from the server, we can now cache it locally to
-            // improve future requests.
-            if let Err(err) = self
-                .metrics
-                .db_write(self.db.insert_leaf(leaf.clone()))
-                .await
-            {
-                // If this fails, we can still successfully return the leaf that we have in memory right
-                // now, so this is just a warning.
-                tracing::warn!("failed to cache fetched leaf: {err:#}");
-            }
-
+            self.cache_leaf(&leaf).await;
             Ok(leaf)
         }
+    }
+
+    async fn verify_requested_leaf<Q>(
+        &self,
+        id: LeafRequest,
+        proof: &LeafProof,
+        trusted: Option<&Leaf2>,
+        make_quorum: impl Send + FnOnce(EpochNumber) -> Q,
+    ) -> Result<LeafQueryData<SeqTypes>>
+    where
+        Q: Send + Quorum,
+    {
+        let leaf = self.verify_leaf_proof(proof, trusted, make_quorum).await?;
+
+        // The server has given us a leaf and correctly proved it finalized, but we still need to
+        // verify that it actually gave us the leaf we requested.
+        ensure!(
+            leaf_matches_id(&leaf, id),
+            "server returned a valid leaf proof for the wrong leaf (requested leaf {id}, got leaf \
+             {} with hash {})",
+            leaf.height(),
+            leaf.hash(),
+        );
+        Ok(leaf)
+    }
+
+    /// Verify a leaf proof that the server chose, without letting it choose what the proof rests on.
+    ///
+    /// The keys of a past quorum may be in the wrong hands, so signatures are not enough for a leaf
+    /// below `trusted`:
+    /// * If the header after the leaf commits to it, hashes alone connect the leaf to `trusted`, and
+    ///   we accept nothing else.
+    /// * An older leaf has such a proof only for its header, which we require. The rest of the leaf
+    ///   may then rest on signatures.
+    async fn verify_leaf_proof<Q>(
+        &self,
+        proof: &LeafProof,
+        trusted: Option<&Leaf2>,
+        make_quorum: impl Send + FnOnce(EpochNumber) -> Q,
+    ) -> Result<LeafQueryData<SeqTypes>>
+    where
+        Q: Send + Quorum,
+    {
+        let claimed = proof.leaves().first().context("empty leaf chain")?;
+        let trusted = trusted.filter(|trusted| trusted.height() > claimed.height());
+
+        let Some(epoch) = proof.epoch(self.epoch_height)? else {
+            let trusted = trusted.context(
+                "server returned proof with assumption, but we have no finalized upper bound to \
+                 verify assumption",
+            )?;
+            let leaf = proof
+                .verify(LeafProofHint::<Q>::Assumption(trusted))
+                .await?;
+            // The proof starts from the parent hash in `trusted`. If that leaf is older too, only
+            // its header is sure to rest on hashes.
+            if !commits_to_parent_leaf(trusted) {
+                self.check_header_under(leaf.header(), trusted).await?;
+            }
+            return Ok(leaf);
+        };
+
+        if let Some(trusted) = trusted {
+            self.check_child_does_not_commit_to(claimed, trusted)
+                .await?;
+            self.check_header_under(claimed.block_header(), trusted)
+                .await?;
+        }
+        let quorum = make_quorum(epoch);
+        proof.verify(LeafProofHint::Quorum(&quorum)).await
+    }
+
+    /// Check that the header after `leaf` does not commit to its parent leaf, which leaves
+    /// signatures as the only proof for `leaf`.
+    async fn check_child_does_not_commit_to(&self, leaf: &Leaf2, trusted: &Leaf2) -> Result<()> {
+        let height = leaf.height() + 1;
+        // Versions never decrease along the chain, so usually one of the two leaves tells.
+        let commits = commits_to_parent_leaf(trusted)
+            && (commits_to_parent_leaf(leaf)
+                || trusted.height() == height
+                || self
+                    .fetch_header_under(BlockId::Number(height as usize), trusted)
+                    .await
+                    .context(Unavailable("the header after the leaf"))?
+                    .parent_leaf_commitment()
+                    .is_some());
+        ensure!(
+            !commits,
+            "server returned a signature proof for leaf {}, which has a proof relative to trusted \
+             leaf {}",
+            leaf.height(),
+            trusted.height()
+        );
+        Ok(())
+    }
+
+    /// Check `header` against the one proven at its height under the block Merkle root of `trusted`.
+    async fn check_header_under(&self, header: &Header, trusted: &Leaf2) -> Result<()> {
+        let proven = self
+            .fetch_header_under(BlockId::Number(header.height() as usize), trusted)
+            .await
+            .context(Unavailable("the header of the leaf"))?;
+        ensure!(
+            proven.commit() == header.commit(),
+            "leaf {} has header {}, but the header under trusted leaf {} is {}",
+            header.height(),
+            header.commit(),
+            trusted.height(),
+            proven.commit()
+        );
+        Ok(())
     }
 
     async fn cache_stake_table(
@@ -1276,7 +1395,7 @@ where
     }
 
     fn verification_failure(&self, err: anyhow::Error) -> anyhow::Error {
-        if err.downcast_ref::<StakeTableUnavailable>().is_none() {
+        if err.downcast_ref::<Unavailable>().is_none() {
             self.metrics.verification_failed();
         }
         err
@@ -1315,11 +1434,19 @@ fn stake_table_state_to_quorum(
         .collect()
 }
 
-/// Context for an error loading a stake table while verifying a response, which says nothing
+/// What the cache has for a requested leaf.
+enum CachedLeaf {
+    Requested(LeafQueryData<SeqTypes>),
+    /// Another leaf, which the requested leaf is below, or may be if it was requested by hash.
+    Trusted(LeafQueryData<SeqTypes>),
+    None,
+}
+
+/// Context for an error loading something that a response is verified against, which says nothing
 /// about the response itself.
 #[derive(Debug, derive_more::Display)]
-#[display("loading the stake table")]
-struct StakeTableUnavailable;
+#[display("loading {_0}")]
+struct Unavailable(&'static str);
 
 impl<P, S> StakeTablePair for (EpochNumber, &LightClient<P, S>)
 where
@@ -1330,14 +1457,38 @@ where
         self.1
             .quorum_for_epoch(self.0)
             .await
-            .context(StakeTableUnavailable)
+            .context(Unavailable("the stake table"))
     }
 
     async fn next_epoch_stake_table(&self) -> Result<Arc<StakeTable>> {
         self.1
             .quorum_for_epoch(self.0 + 1)
             .await
-            .context(StakeTableUnavailable)
+            .context(Unavailable("the stake table"))
+    }
+}
+
+/// The height to name as finalized in a request for the leaf `id`, if the server can use it.
+fn finalized_hint(trusted: &Leaf2, id: LeafRequest) -> Option<u64> {
+    let useful = commits_to_parent_leaf(trusted)
+        || requested_height(id).is_some_and(|height| {
+            trusted.height().saturating_sub(height) <= MAX_FINALIZED_HINT_DISTANCE
+        });
+    useful.then_some(trusted.height())
+}
+
+/// Whether the header of `leaf` commits to the parent of `leaf`, as headers from 0.8 on do.
+fn commits_to_parent_leaf(leaf: &Leaf2) -> bool {
+    leaf.block_header().parent_leaf_commitment().is_some()
+}
+
+fn requested_height(id: LeafRequest) -> Option<u64> {
+    match id {
+        LeafRequest::Leaf(LeafId::Number(h)) | LeafRequest::Header(BlockId::Number(h)) => {
+            Some(h as u64)
+        },
+        LeafRequest::Leaf(LeafId::Hash(_))
+        | LeafRequest::Header(BlockId::Hash(_) | BlockId::PayloadHash(_)) => None,
     }
 }
 
@@ -1350,6 +1501,25 @@ fn leaf_matches_id(leaf: &LeafQueryData<SeqTypes>, id: impl Into<LeafRequest>) -
         LeafRequest::Header(BlockId::Hash(h)) => h == leaf.block_hash(),
         LeafRequest::Header(BlockId::PayloadHash(h)) => h == leaf.payload_hash(),
     }
+}
+
+fn verify_header_proof(
+    proof: HeaderProof,
+    root: BlockMerkleCommitment,
+    id: BlockId<SeqTypes>,
+) -> Result<Header> {
+    let header = proof.verify(root).context("invalid header proof")?;
+
+    // The server has given us a header and correctly proved it finalized, but we still need to
+    // verify that it actually gave us the header we requested.
+    ensure!(
+        header_matches_id(&header, id),
+        "server returned a valid header proof for the wrong header (requested header {id}, got \
+         header {} with hash {})",
+        header.height(),
+        header.commit(),
+    );
+    Ok(header)
 }
 
 fn header_matches_id(header: &Header, id: BlockId<SeqTypes>) -> bool {
@@ -1389,13 +1559,16 @@ mod test {
     use pretty_assertions::assert_eq;
     use versions::{
         CANONICAL_STAKE_TABLE_ORDER_VERSION, DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_VERSION,
-        NEW_PROTOCOL_VERSION, Upgrade,
+        NEW_PROTOCOL_VERSION, SLH_DSA_VERSION, Upgrade,
     };
 
     use super::*;
     use crate::{
+        client::FallbackClient,
         storage::SqlStorage,
-        testing::{TestClient, leaf_chain, random_validator, register_validator_events},
+        testing::{
+            AlwaysTrueQuorum, TestClient, leaf_chain, random_validator, register_validator_events,
+        },
     };
 
     #[tokio::test]
@@ -1476,14 +1649,16 @@ mod test {
             *leaf.header()
         );
 
-        // A cached leaf close above genesis is sent to the server as a finalized hint.
-        let lc = LightClient::from_genesis(
-            SqlStorage::default().await.unwrap(),
-            client.clone(),
-            client.genesis().await,
-        );
-        lc.fetch_leaf(LeafId::Number(10)).await.unwrap();
-        assert_eq!(lc.fetch_leaf(LeafId::Number(0)).await.unwrap(), leaf);
+        // Proofs are relative to a trusted leaf, right above genesis or further away.
+        for trusted in [1, 10] {
+            let lc = LightClient::from_genesis(
+                SqlStorage::default().await.unwrap(),
+                client.clone(),
+                client.genesis().await,
+            );
+            lc.fetch_leaf(LeafId::Number(trusted)).await.unwrap();
+            assert_eq!(lc.fetch_leaf(LeafId::Number(0)).await.unwrap(), leaf);
+        }
     }
 
     #[tokio::test]
@@ -1507,19 +1682,139 @@ mod test {
         let client = TestClient::default();
         client.reject_distant_finalized_hints(16).await;
 
-        // A cached leaf far above the requested one must not be sent as the finalized hint; the
-        // fetch should use a quorum-verified proof instead.
-        let distant = MAX_FINALIZED_HINT_DISTANCE + 2;
-        let distant_leaf = leaf_chain(distant..=distant, DRB_AND_HEADER_UPGRADE_VERSION)
-            .await
-            .remove(0);
-        let db = SqlStorage::default().await.unwrap();
-        db.insert_leaf(distant_leaf).await.unwrap();
-
-        let lc = LightClient::from_genesis(db, client.clone(), client.genesis().await);
+        // No header commits to these leaves, so a trusted leaf far above the requested one must not
+        // be sent as the finalized hint.
+        let distant = MAX_FINALIZED_HINT_DISTANCE as usize + 2;
+        let lc = trusting(&client, distant).await;
         assert_eq!(
             lc.fetch_leaf(LeafId::Number(1)).await.unwrap(),
             client.leaf(1).await,
+        );
+
+        // The trusted leaf still decides about the header.
+        client.fail_header_proofs().await;
+        let err = lc.fetch_leaf(LeafId::Number(0)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no merklized state"), "{err:#}");
+    }
+
+    /// From 0.8 on, every leaf below a trusted leaf is proven by hashes, at any distance.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaf_under_distant_trusted_leaf() {
+        // A single epoch, because the test validators have no keys for a later one at 0.8.
+        let client = TestClient::with_epoch_height(1000);
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        let distant = MAX_FINALIZED_HINT_DISTANCE as usize + 10;
+        client.leaf(distant).await;
+        for height in 0..distant {
+            client.forget_cert2(height).await;
+        }
+
+        for height in [0, 1, 2, distant - 2, distant - 1] {
+            let leaf = client.leaf(height).await;
+            for id in [LeafId::Number(height), LeafId::Hash(leaf.hash())] {
+                let lc = trusting(&client, distant).await;
+                assert_eq!(lc.fetch_leaf(id).await.unwrap(), leaf, "{id}");
+            }
+        }
+    }
+
+    /// Valid signatures do not replace a proof relative to the trusted leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaf_below_trusted_leaf_rejects_signature_proof() {
+        let client = TestClient::default();
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        client.leaf(5).await;
+        client.ignore_finalized_hints().await;
+
+        for height in [1, 3, 4] {
+            let hash = client.leaf(height).await.hash();
+            for id in [LeafId::Number(height), LeafId::Hash(hash)] {
+                let lc = trusting(&client, 5).await;
+                let err = lc.fetch_leaf(id).await.unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("server returned a signature proof"),
+                    "{id}: {err:#}"
+                );
+            }
+        }
+
+        // The same proofs are good enough where there is no trusted leaf to compare with.
+        let lc = trusting(&client, 1).await;
+        let leaf = client.leaf(3).await;
+        let id = LeafId::Hash(leaf.hash());
+        assert_eq!(lc.fetch_leaf(id).await.unwrap(), leaf);
+    }
+
+    /// Around the upgrade, the header after a leaf decides which proof the leaf needs.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaf_around_upgrade() {
+        let client = TestClient::default();
+        client.set_upgrade(4, SLH_DSA_VERSION).await;
+        client.leaf(6).await;
+
+        for height in 1..6 {
+            let lc = trusting(&client, 6).await;
+            let leaf = lc.fetch_leaf(LeafId::Number(height)).await.unwrap();
+            assert_eq!(leaf, client.leaf(height).await);
+        }
+
+        client.ignore_finalized_hints().await;
+        for height in 1..6 {
+            let lc = trusting(&client, 6).await;
+            let leaf = lc.fetch_leaf(LeafId::Number(height)).await;
+            // The header at height 4 is the first that commits to its parent.
+            if height < 3 {
+                assert_eq!(leaf.unwrap(), client.leaf(height).await);
+            } else {
+                leaf.unwrap_err();
+            }
+        }
+    }
+
+    /// The parent hash in a trusted leaf from before 0.8 may itself rest on signatures, so a leaf
+    /// connected to it needs a header proof all the same.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaf_next_to_older_trusted_leaf_needs_header_proof() {
+        let client = TestClient::default();
+        for height in [3, 2] {
+            let lc = trusting(&client, 4).await;
+            let leaf = lc.fetch_leaf(LeafId::Number(height)).await.unwrap();
+            assert_eq!(leaf, client.leaf(height).await);
+        }
+
+        client.fail_header_proofs().await;
+        for height in [3, 2] {
+            let lc = trusting(&client, 4).await;
+            let err = lc.fetch_leaf(LeafId::Number(height)).await.unwrap_err();
+            assert!(format!("{err:#}").contains("no merklized state"), "{err:#}");
+        }
+    }
+
+    /// No signature makes up for a header that is not on the chain of the trusted leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_verify_leaf_proof_rejects_forked_header() {
+        let client = TestClient::default();
+        let trusted = client.leaf(4).await;
+        let lc = trusting(&client, 4).await;
+        let quorum = |_| AlwaysTrueQuorum::new(100);
+
+        let mut forked = LeafProof::default();
+        for leaf in leaf_chain(1..=3, DRB_AND_HEADER_UPGRADE_VERSION).await {
+            forked.push(leaf);
+        }
+        lc.verify_leaf_proof(&forked, None, quorum).await.unwrap();
+        let err = lc
+            .verify_leaf_proof(&forked, Some(trusted.leaf()), quorum)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("the header under trusted leaf 4"),
+            "{err:#}"
         );
     }
 
@@ -1597,36 +1892,68 @@ mod test {
 
     #[tokio::test]
     #[test_log::test]
-    async fn test_fetch_header_falls_back_to_leaf_proof_when_header_proof_fails() {
+    async fn test_fetch_header_falls_back_to_leaf_chain_when_header_proof_fails() {
         let client = TestClient::default();
-
-        let db = SqlStorage::default().await.unwrap();
-        db.insert_leaf(client.leaf(2).await).await.unwrap();
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        client.leaf(5).await;
         client.fail_header_proofs().await;
 
-        let lc = LightClient::from_genesis(db, client.clone(), client.genesis().await);
-        assert_eq!(
-            lc.fetch_header(BlockId::Number(1)).await.unwrap(),
-            *client.leaf(1).await.header(),
-        );
+        for height in 1..5 {
+            // The chain ends at the trusted leaf, so it needs no certificate.
+            client.forget_cert2(height).await;
+            let lc = trusting(&client, 5).await;
+            assert_eq!(
+                lc.fetch_header(BlockId::Number(height)).await.unwrap(),
+                *client.leaf(height).await.header(),
+            );
+        }
     }
 
+    /// A server cannot make the client rely on signatures by refusing to prove a header.
     #[tokio::test]
     #[test_log::test]
-    async fn test_fetch_header_fallback_anchors_on_cached_successor_without_cert2() {
-        let client = TestClient::default();
-        client.set_upgrade(1, NEW_PROTOCOL_VERSION).await;
+    async fn test_fetch_header_does_not_fall_back_to_signatures() {
+        for version in [
+            DRB_AND_HEADER_UPGRADE_VERSION,
+            NEW_PROTOCOL_VERSION,
+            SLH_DSA_VERSION,
+        ] {
+            let client = TestClient::default();
+            client.set_upgrade(1, version).await;
+            client.leaf(5).await;
+            client.fail_header_proofs().await;
+            client.ignore_finalized_hints().await;
 
-        let db = SqlStorage::default().await.unwrap();
-        db.insert_leaf(client.leaf(2).await).await.unwrap();
-        client.fail_header_proofs().await;
-        client.forget_cert2(1).await;
+            for height in 0..5 {
+                let hash = client.leaf(height).await.block_hash();
+                for id in [BlockId::Number(height), BlockId::Hash(hash)] {
+                    let lc = trusting(&client, 5).await;
+                    let err = lc.fetch_header(id).await.unwrap_err();
+                    assert!(
+                        format!("{err:#}").contains("header proof also failed"),
+                        "{version} {id}: {err:#}"
+                    );
+                }
+            }
+        }
+    }
 
-        let lc = LightClient::from_genesis(db, client.clone(), client.genesis().await);
-        assert_eq!(
-            lc.fetch_header(BlockId::Number(1)).await.unwrap(),
-            *client.leaf(1).await.header(),
-        );
+    /// A trusted leaf is no obstacle to looking up a header above it by hash.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_header_by_hash_above_trusted_leaf() {
+        for version in [DRB_AND_HEADER_UPGRADE_VERSION, SLH_DSA_VERSION] {
+            let client = TestClient::default();
+            client.set_upgrade(1, version).await;
+            let lc = trusting(&client, 2).await;
+            let leaf = client.leaf(4).await;
+            assert_eq!(
+                lc.fetch_header(BlockId::Hash(leaf.block_hash()))
+                    .await
+                    .unwrap(),
+                *leaf.header(),
+            );
+        }
     }
 
     /// Fetching a cert2 that claims an epoch other than its height's fails, even though that
@@ -1836,13 +2163,7 @@ mod test {
         );
         client.return_invalid_proof(2).await;
         let err = lc.fetch_leaves_in_range(1, 3).await.unwrap_err();
-        assert!(
-            err.to_string().contains(
-                "server returned proof with assumption, but we have no finalized upper bound to \
-                 verify assumption"
-            ),
-            "{err:#}"
-        );
+        assert!(err.to_string().contains("empty leaf chain"), "{err:#}");
     }
 
     #[tokio::test]
@@ -1856,13 +2177,7 @@ mod test {
         );
         client.return_invalid_proof(2).await;
         let err = lc.fetch_headers_in_range(1, 3).await.unwrap_err();
-        assert!(
-            err.to_string().contains(
-                "server returned proof with assumption, but we have no finalized upper bound to \
-                 verify assumption"
-            ),
-            "{err:#}"
-        );
+        assert!(err.to_string().contains("empty leaf chain"), "{err:#}");
     }
 
     #[tokio::test]
@@ -2078,14 +2393,17 @@ mod test {
         let client = TestClient::with_epoch_height(10);
         let genesis = client.genesis().await;
         let epoch = genesis.first_epoch_with_dynamic_stake_table + 5;
-
-        let db = SqlStorage::default().await.unwrap();
         let above_every_root = root_block_in_epoch(*epoch + 1, 10) as usize;
-        db.insert_leaf(client.leaf(above_every_root).await)
-            .await
-            .unwrap();
+        client.leaf(above_every_root).await;
         client.fail_header_proofs().await;
 
+        // With a trusted leaf above the epoch roots, their headers must be proven under it.
+        let lc = trusting(&client, above_every_root).await;
+        let err = lc.quorum_for_epoch(epoch).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no merklized state"), "{err:#}");
+
+        // Without one, the stake table of each epoch proves the next root.
+        let db = SqlStorage::default().await.unwrap();
         let lc = LightClient::from_genesis(db, client.clone(), genesis);
         let expected = client.quorum_for_epoch(epoch).await.into();
         assert_eq!(*lc.quorum_for_epoch(epoch).await.unwrap(), expected);
@@ -2156,6 +2474,90 @@ mod test {
                 .contains("does not match reconstructed hash"),
             "{err:#}"
         );
+    }
+
+    /// A peer that answers with a bad proof is passed over for the next one.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_bad_proof_moves_to_next_peer() {
+        let good = TestClient::default();
+        good.set_upgrade(1, SLH_DSA_VERSION).await;
+        good.leaf(6).await;
+        let leaf = good.leaf(3).await;
+
+        let invalid = good.fork().await;
+        invalid.return_invalid_proof(3).await;
+        let wrong = good.fork().await;
+        wrong.return_wrong_leaf(3, 4).await;
+        let signatures = good.fork().await;
+        signatures.ignore_finalized_hints().await;
+        signatures.fail_header_proofs().await;
+
+        for bad in [invalid, wrong, signatures] {
+            let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
+            assert_eq!(lc.fetch_leaf(LeafId::Number(3)).await.unwrap(), leaf);
+
+            let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
+            let header = lc.fetch_header(BlockId::Number(3)).await.unwrap();
+            assert_eq!(header, *leaf.header());
+
+            let (lc, metrics) = trusting_peers(&[&bad, &bad], 6).await;
+            lc.fetch_leaf(LeafId::Number(3)).await.unwrap_err();
+            // Both peers were asked, and both answers rejected.
+            let failures = metrics.get_counter("verification_failures").unwrap();
+            assert_eq!(failures.get(), 2);
+        }
+    }
+
+    /// Data that is verified against a header or a chain of leaves is retried like a proof.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_bad_data_moves_to_next_peer() {
+        let good = TestClient::default();
+        let namespace = NamespaceId::from(1u32);
+        let tx = Transaction::new(namespace, vec![1, 2, 3]);
+        good.add_block(3, vec![tx.clone()]).await;
+        good.leaf(6).await;
+
+        let bad = good.fork().await;
+        bad.return_wrong_leaf(2, 4).await;
+        bad.return_invalid_payload(3).await;
+        let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
+        let leaves = lc.fetch_leaves_in_range(1, 5).await.unwrap();
+        assert_eq!(leaves[1], good.leaf(2).await);
+        let payload = lc.fetch_payload(BlockId::Number(3)).await.unwrap();
+        assert_eq!(*payload.data(), good.payload(3).await);
+
+        let bad = good.fork().await;
+        bad.return_invalid_proof(3).await;
+        let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
+        let txs = lc.fetch_namespace(BlockId::Number(3), namespace).await;
+        assert_eq!(txs.unwrap(), [tx]);
+    }
+
+    /// A light client of `peers`, tried in order, that trusts the leaf at `height`.
+    async fn trusting_peers(
+        peers: &[&TestClient],
+        height: usize,
+    ) -> (
+        LightClient<SqlStorage, FallbackClient<TestClient>>,
+        PrometheusMetrics,
+    ) {
+        let db = SqlStorage::default().await.unwrap();
+        db.insert_leaf(peers[0].leaf(height).await).await.unwrap();
+        let genesis = peers[0].genesis().await;
+        let client = FallbackClient::new(peers.iter().copied().cloned().collect()).unwrap();
+        let metrics = PrometheusMetrics::default();
+        let lc = LightClient::from_genesis(db, client, genesis)
+            .with_metrics(LightClientMetrics::new(&metrics));
+        (lc, metrics.get_subgroup(["light_client"]).unwrap())
+    }
+
+    /// A light client that trusts the leaf at `height`, and has no other.
+    async fn trusting(client: &TestClient, height: usize) -> LightClient<SqlStorage, TestClient> {
+        let db = SqlStorage::default().await.unwrap();
+        db.insert_leaf(client.leaf(height).await).await.unwrap();
+        LightClient::from_genesis(db, client.clone(), client.genesis().await)
     }
 
     /// A light client reporting to a fresh registry, with that registry's `light_client` group.

@@ -565,6 +565,15 @@ impl Header {
         }
     }
 
+    /// Returns None before 0.8, whose headers do not commit to their parent leaf.
+    pub fn parent_leaf_commitment_mut(&mut self) -> Option<&mut Commitment<Leaf2>> {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
+            Self::V5(_) | Self::V6(_) | Self::V7(_) => None,
+            Self::V8(fields) => Some(&mut fields.parent_leaf_commitment),
+        }
+    }
+
     /// Check that a 0.8 or later header commits to `parent_leaf`, the leaf at the previous height.
     /// Earlier headers have nothing to check.
     pub fn validate_parent_leaf_commitment(

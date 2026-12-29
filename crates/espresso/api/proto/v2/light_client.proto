@@ -56,7 +56,31 @@ message HotStuffFinality {
   Leaf2 deciding_leaf = 5;
 }
 
-// Evidence that the last leaf of a leaf chain is finalized. The arm names the commit rule
+// A leaf with the phase-2 certificate that commits it directly
+message CommittedLeaf {
+  Leaf2 leaf = 1;
+
+  Certificate2 cert2 = 2;
+}
+
+// The header after the last leaf of the chain, which commits to that leaf, proven under the block
+// merkle root in the header of a finalized leaf, the anchor. The anchor is at least 2 above the
+// last leaf of the chain
+message InclusionFinality {
+  // Its `parent_leaf_commitment` is the commitment of the last leaf of the chain
+  LightClientHeaderProofResponse child = 1;
+
+  // A QC for the last leaf of the chain, needed to rebuild the leaf's query data. The proof does
+  // not depend on it, and its signatures may be missing
+  QuorumCertificate2 leaf_qc = 2;
+
+  // Absent when the anchor is the leaf at the requested finalized height, which the client already
+  // trusts
+  CommittedLeaf anchor = 3;
+}
+
+// Evidence that the last leaf of a leaf chain is finalized. The arm names the commit rule, or for
+// `inclusion` the hashes that lead from a finalized leaf to this one
 message FinalityProof {
   oneof proof {
     FinalityAssumption assumption = 1;
@@ -66,6 +90,8 @@ message FinalityProof {
     NewProtocolFinality new_protocol = 3;
 
     HotStuffFinality hot_stuff = 4;
+
+    InclusionFinality inclusion = 5;
   }
 }
 
@@ -96,6 +122,14 @@ message GetLightClientLeafProofRequest {
   // finality sooner. It is ignored when it lies further past the requested height than one proof
   // may span, and on a new-protocol chain when a stored cert2 gives a shorter chain
   optional uint64 finalized = 5;
+
+  // Whether the client accepts an `inclusion` proof, which exists for a leaf whose next header has
+  // a `parent_leaf_commitment`. For such a leaf, `finalized` is then never ignored: the proof is
+  // relative to the leaf at that height, at any distance, or the request fails. Without
+  // `finalized`, the proof is an `inclusion` proof if no stored cert2 is near the leaf. A
+  // `finalized` that is not above the requested height counts as absent, since a client that looks
+  // up a leaf by hash cannot tell
+  optional bool inclusion = 6;
 }
 
 message LightClientHeaderProofResponse {

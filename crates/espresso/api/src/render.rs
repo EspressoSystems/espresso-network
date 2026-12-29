@@ -53,7 +53,8 @@ use jf_merkle_tree_compat::{
     prelude::{MerkleNode, MerkleProof},
 };
 use light_client::consensus::{
-    leaf::{FinalityProof, LeafProof},
+    header::HeaderProof,
+    leaf::{CommittedLeaf, FinalityProof, LeafProof},
     namespace::NamespaceProof,
     payload::PayloadProof,
 };
@@ -1251,8 +1252,35 @@ impl From<&FinalityProof> for proto::FinalityProof {
                 committing_leaf: Some(committing_leaf.as_ref().into()),
                 deciding_leaf: Some(deciding_leaf.as_ref().into()),
             }),
+            FinalityProof::Inclusion {
+                child,
+                leaf_qc,
+                anchor,
+            } => Proof::Inclusion(proto::InclusionFinality {
+                child: Some(child.as_ref().into()),
+                leaf_qc: Some(leaf_qc.as_ref().into()),
+                anchor: anchor.as_deref().map(Into::into),
+            }),
         };
         proto::FinalityProof { proof: Some(arm) }
+    }
+}
+
+impl From<&CommittedLeaf> for proto::CommittedLeaf {
+    fn from(committed: &CommittedLeaf) -> Self {
+        proto::CommittedLeaf {
+            leaf: Some((&committed.leaf).into()),
+            cert2: Some((&committed.cert2).into()),
+        }
+    }
+}
+
+impl From<&HeaderProof> for proto::LightClientHeaderProofResponse {
+    fn from(proof: &HeaderProof) -> Self {
+        proto::LightClientHeaderProofResponse {
+            header: Some(proof.header().into()),
+            proof: Some(proof.proof().into()),
+        }
     }
 }
 
