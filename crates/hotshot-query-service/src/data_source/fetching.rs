@@ -95,7 +95,7 @@ use super::{
         Aggregate, AggregatesStorage, AvailabilityStorage, ExplorerStorage,
         MerklizedStateHeightStorage, MerklizedStateStorage, NodeStorage, SerializableRetry,
         UpdateAggregatesStorage, UpdateAvailabilityStorage,
-        pruning::{PruneStorage, PrunedHeightDataSource, PrunedHeightStorage},
+        pruning::{PruneStorage, PrunedHeightDataSource, PrunedHeightStorage, StrippedHeight},
     },
 };
 use crate::{
@@ -660,6 +660,14 @@ where
     async fn load_state_pruned_height(&self) -> anyhow::Result<Option<u64>> {
         let mut tx = self.read().await?;
         tx.load_state_pruned_height().await
+    }
+
+    async fn load_stripped_height(&self) -> anyhow::Result<Option<StrippedHeight>> {
+        serializable_retry!(self.fetcher.storage, || async {
+            let mut tx = self.read().await?;
+            tx.load_stripped_height().await
+        })
+        .await
     }
 }
 
@@ -2193,6 +2201,7 @@ where
 struct Heights {
     height: u64,
     pruned_height: Option<u64>,
+    stripped_height: Option<StrippedHeight>,
 }
 
 impl Heights {
@@ -2207,14 +2216,24 @@ impl Heights {
             .load_pruned_height()
             .await
             .context("loading pruned height")?;
+        let stripped_height = tx
+            .load_stripped_height()
+            .await
+            .context("loading stripped height")?;
         Ok(Self {
             height,
             pruned_height,
+            stripped_height,
         })
     }
 
     fn might_exist(self, h: u64) -> bool {
         h < self.height && self.pruned_height.is_none_or(|ph| h > ph)
+    }
+
+    /// [`might_exist`](Self::might_exist) for a cert2: this node does not ask for one it deleted.
+    fn cert2_might_exist(self, h: u64) -> bool {
+        self.might_exist(h) && !self.stripped_height.is_some_and(|s| s.is_cert2_stripped(h))
     }
 }
 

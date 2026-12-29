@@ -27,7 +27,7 @@ use crate::{
         PayloadQueryData, QueryableHeader, QueryablePayload, TransactionHash,
         UpdateAvailabilityData, VidCommonMetadata, VidCommonQueryData,
     },
-    data_source::storage::pruning::PrunedHeightDataSource,
+    data_source::storage::pruning::{PrunedHeightDataSource, StrippedHeight},
     explorer::{self, ExplorerDataSource, ExplorerHeader, ExplorerTransaction},
     merklized_state::{
         MerklizedState, MerklizedStateDataSource, MerklizedStateHeightPersistence, Snapshot,
@@ -153,6 +153,10 @@ where
 
     async fn load_state_pruned_height(&self) -> anyhow::Result<Option<u64>> {
         self.data_source.load_state_pruned_height().await
+    }
+
+    async fn load_stripped_height(&self) -> anyhow::Result<Option<StrippedHeight>> {
+        self.data_source.load_stripped_height().await
     }
 }
 

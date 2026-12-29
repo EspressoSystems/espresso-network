@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use derivative::Derivative;
 use futures::future::{BoxFuture, FutureExt};
 use hotshot_types::traits::{block_contents::BlockHeader, node_implementation::NodeType};
-use versions::NEW_PROTOCOL_VERSION;
+use tokio::spawn;
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
 
 use super::{AvailabilityProvider, FetchRequest, Fetchable, Fetcher, Heights, Notifiers};
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
         VersionedDataSource,
         storage::{
             AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage,
-            pruning::PrunedHeightStorage,
+            pruning::{PrunedHeightStorage, StrippedHeight},
         },
     },
     fetching::{self, Callback, request::Certificate2Request},
@@ -25,7 +26,7 @@ pub(super) type Cert2Fetcher<Types, S, P> =
 
 impl FetchRequest for Certificate2Request {
     fn might_exist(self, heights: Heights) -> bool {
-        heights.might_exist(self.height)
+        heights.cert2_might_exist(self.height)
     }
 }
 
@@ -82,10 +83,11 @@ where
     }
 }
 
-/// Backfill the cert2 for `header`'s block, if it is new enough to have one.
-pub(super) fn fetch_cert2_with_header<Types, S, P>(
-    fetcher: &Arc<Fetcher<Types, S, P>>,
-    header: &Header<Types>,
+/// Backfill the cert2s of the blocks of `headers` that are new enough to have one and that this
+/// node has not stripped.
+pub(super) fn fetch_cert2s_with_headers<'h, Types, S, P>(
+    fetcher: Arc<Fetcher<Types, S, P>>,
+    headers: impl IntoIterator<Item = &'h Header<Types>>,
 ) where
     Types: NodeType,
     Header<Types>: QueryableHeader<Types>,
@@ -95,9 +97,41 @@ pub(super) fn fetch_cert2_with_header<Types, S, P>(
     for<'a> S::ReadOnly<'a>: AvailabilityStorage<Types> + NodeStorage<Types> + PrunedHeightStorage,
     P: AvailabilityProvider<Types>,
 {
-    if header.version() >= NEW_PROTOCOL_VERSION {
-        fetch_cert2(fetcher, header.block_number());
+    let blocks = headers
+        .into_iter()
+        .map(|header| (header.version(), header.block_number()))
+        .filter(|(version, _)| *version >= NEW_PROTOCOL_VERSION)
+        .collect::<Vec<_>>();
+    if blocks.is_empty() || fetcher.cert2_fetcher.is_none() {
+        return;
     }
+    // Some callers hold a transaction, so this one is opened in a task of its own.
+    spawn(async move {
+        let stripped = load_stripped_height(&fetcher)
+            .await
+            .inspect_err(|err| tracing::warn!("fetching stripped cert2s too: {err:#}"))
+            .unwrap_or_default();
+        for (version, height) in blocks {
+            // Before 0.8 every cert2 has BLS signatures, which are never stripped.
+            let is_stripped = version >= SLH_DSA_VERSION
+                && stripped.is_some_and(|stripped| stripped.is_cert2_stripped(height));
+            if !is_stripped {
+                fetch_cert2(&fetcher, height);
+            }
+        }
+    });
+}
+
+async fn load_stripped_height<Types, S, P>(
+    fetcher: &Fetcher<Types, S, P>,
+) -> anyhow::Result<Option<StrippedHeight>>
+where
+    Types: NodeType,
+    S: VersionedDataSource + 'static,
+    for<'a> S::ReadOnly<'a>: PrunedHeightStorage,
+{
+    let mut tx = fetcher.storage.read().await?;
+    tx.load_stripped_height().await
 }
 
 pub(super) fn fetch_cert2<Types, S, P>(fetcher: &Arc<Fetcher<Types, S, P>>, height: u64)

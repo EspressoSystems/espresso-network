@@ -31,7 +31,7 @@ use derive_more::{Deref, DerefMut};
 use futures::future::Future;
 use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_types::{
-    data::{VidShare, strip::StripSignatures},
+    data::{VidShare, digest_form::HasDigestForm, strip::StripSignatures},
     traits::{EncodeBytes, block_contents::BlockHeader, node_implementation::NodeType},
 };
 use itertools::Itertools;
@@ -51,7 +51,10 @@ use crate::{
         VidCommonQueryData,
     },
     data_source::{
-        storage::{UpdateAvailabilityStorage, pruning::PrunedHeightStorage},
+        storage::{
+            UpdateAvailabilityStorage,
+            pruning::{PrunedHeightStorage, StrippedHeight},
+        },
         update,
     },
     merklized_state::{MerklizedState, UpdateStateData},
@@ -708,6 +711,8 @@ impl<Mode> Transaction<Mode> {
     pub const PRUNED_HEIGHT_ID: i32 = 1;
     pub const STATE_PRUNED_HEIGHT_ID: i32 = 2;
     pub(super) const STATE_START_HEIGHT_ID: i32 = 3;
+    /// The key of the only row of `stripped_height`.
+    const STRIPPED_HEIGHT_ID: i32 = 1;
 }
 
 /// Query service specific mutations.
@@ -744,6 +749,32 @@ impl crate::testing::consensus::SavePrunedHeight for Transaction<Write> {
         Transaction::<Write>::save_pruned_height(self, height).await?;
         Ok(())
     }
+
+    async fn save_stripped_height(&mut self, stripped: StrippedHeight) -> anyhow::Result<()> {
+        Transaction::<Write>::save_stripped_height(self, stripped).await
+    }
+}
+
+#[cfg(test)]
+impl<Mode> Transaction<Mode> {
+    /// Record how far signatures are deleted.
+    pub(super) async fn save_stripped_height(
+        &mut self,
+        stripped: StrippedHeight,
+    ) -> anyhow::Result<()> {
+        query(
+            "INSERT INTO stripped_height (id, last_height, epoch_height) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET last_height = excluded.last_height,
+             epoch_height = excluded.epoch_height",
+        )
+        .bind(Self::STRIPPED_HEIGHT_ID)
+        .bind(stripped.height as i64)
+        .bind(stripped.epoch_height as i64)
+        .execute(self.as_mut())
+        .await
+        .context("updating stripped height")?;
+        Ok(())
+    }
 }
 
 impl<Types> UpdateAvailabilityStorage<Types> for Transaction<Write>
@@ -758,6 +789,13 @@ where
         cert2: Certificate2<Types>,
     ) -> anyhow::Result<()> {
         let (cert2, signatures) = cert2.strip_signatures();
+        // A fetch can end after its height was stripped.
+        if cert2.has_digest_form()
+            && let Some(stripped) = self.load_stripped_height().await?
+            && stripped.is_cert2_stripped(height)
+        {
+            return Ok(());
+        }
         let cert2_json = serde_json::to_value(&cert2)?;
         self.upsert(
             "cert2",
@@ -842,9 +880,12 @@ where
         .await
         .context("inserting leaves")?;
 
+        let stripped = self.load_stripped_height().await?;
         for (height, signatures) in signatures {
-            self.insert_signatures(height, CertificateSource::Leaf, signatures)
-                .await?;
+            if !stripped.is_some_and(|stripped| stripped.is_leaf_stripped(height)) {
+                self.insert_signatures(height, CertificateSource::Leaf, signatures)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1191,6 +1232,20 @@ impl<Mode: TransactionMode> PrunedHeightStorage for Transaction<Mode> {
             return Ok(None);
         };
         Ok(Some(height as u64))
+    }
+
+    async fn load_stripped_height(&mut self) -> anyhow::Result<Option<StrippedHeight>> {
+        let stripped = query_as::<(i64, i64)>(
+            "SELECT last_height, epoch_height FROM stripped_height WHERE id = $1",
+        )
+        .bind(Self::STRIPPED_HEIGHT_ID)
+        .fetch_optional(self.as_mut())
+        .await
+        .context("loading stripped height")?;
+        Ok(stripped.map(|(height, epoch_height)| StrippedHeight {
+            height: height as u64,
+            epoch_height: epoch_height as u64,
+        }))
     }
 }
 

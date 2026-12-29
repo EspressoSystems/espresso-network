@@ -186,7 +186,7 @@ mod test {
     use serde_json::Value;
 
     use super::{
-        super::super::{SqlStorage, testing::TmpDb},
+        super::super::{SqlStorage, testing::TmpDb, transaction::Read},
         *,
     };
     use crate::{
@@ -195,6 +195,7 @@ mod test {
             Transaction as _, VersionedDataSource,
             storage::{
                 AvailabilityStorage, NodeStorage, StorageConnectionType, UpdateAvailabilityStorage,
+                pruning::{PrunedHeightStorage, StrippedHeight},
             },
         },
         testing::{
@@ -403,6 +404,65 @@ mod test {
         assert_eq!(cert2, chain.cert2(block));
     }
 
+    /// A leaf or cert2 that arrives after its height was stripped does not bring its signatures
+    /// back. The cert2 of the last block of an epoch is kept, so it is still stored.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_stripped_signatures_are_not_stored_again() {
+        let db = TmpDb::init().await;
+        let stripped = StrippedHeight {
+            height: 2,
+            epoch_height: 2,
+        };
+        let storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let mut tx = storage.write().await.unwrap();
+        assert_eq!(tx.load_stripped_height().await.unwrap(), None);
+        tx.save_stripped_height(stripped).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let (storage, chain) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+        let mut tx = storage.read().await.unwrap();
+        assert_eq!(tx.load_stripped_height().await.unwrap(), Some(stripped));
+        let blocks = chain.blocks();
+        for block in &blocks[..3] {
+            let id = LeafId::Number(block.height() as usize);
+            let leaf = tx.get_leaf(id).await.unwrap();
+            assert_eq!(leaf, block.leaf.clone().into_digest_form());
+        }
+        let leaf = tx.get_leaf(LeafId::Number(3)).await.unwrap();
+        assert_eq!(leaf, as_read(&blocks[3].leaf));
+
+        assert_eq!(cert2(&mut tx, 1).await, None);
+        assert_eq!(cert2(&mut tx, 2).await, chain.cert2(&blocks[2]));
+        assert_eq!(cert2(&mut tx, 3).await, chain.cert2(&blocks[3]));
+    }
+
+    /// Certificates with BLS signatures are never stripped.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_bls_certificates_are_stored_below_the_stripped_height() {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let mut tx = storage.write().await.unwrap();
+        tx.save_stripped_height(StrippedHeight {
+            height: TIP,
+            epoch_height: EPOCH_HEIGHT,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (storage, chain) = storage_with_chain(&db, SchemeId::Bls).await;
+        let mut tx = storage.read().await.unwrap();
+        for block in &chain.blocks()[1..] {
+            let id = LeafId::Number(block.height() as usize);
+            assert_eq!(tx.get_leaf(id).await.unwrap(), block.leaf);
+            assert_eq!(cert2(&mut tx, block.height()).await, chain.cert2(block));
+        }
+    }
+
     /// With damaged signatures a leaf is read in digest form, and a cert2 is missing, so that it is
     /// fetched. Storing them again repairs the rows.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -489,6 +549,10 @@ mod test {
     fn as_read(leaf: &LeafQueryData<MockTypes>) -> LeafQueryData<MockTypes> {
         let (qc, _) = leaf.qc().clone().strip_signatures();
         LeafQueryData::new(leaf.leaf().clone(), qc).unwrap()
+    }
+
+    async fn cert2(tx: &mut Transaction<Read>, height: u64) -> Option<Certificate2<MockTypes>> {
+        tx.load_cert2(height).await.unwrap()
     }
 
     async fn leaf_range<Mode: TransactionMode>(
