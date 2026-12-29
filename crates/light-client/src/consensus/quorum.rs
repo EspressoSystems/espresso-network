@@ -735,7 +735,7 @@ mod test {
 
     #[tokio::test]
     async fn signing_version_verifies_certificates_with_their_epoch_keys() {
-        use hotshot_types::slh_dsa::SlhDsaPrivKey;
+        use hotshot_types::{data::strip::StripSignatures, slh_dsa::SlhDsaPrivKey};
         use versions::SLH_DSA_VERSION;
 
         let bls = boundary_quorum(0..1);
@@ -789,6 +789,19 @@ mod test {
         assert!(
             boundary
                 .verify_cert2(&cert2, SLH_DSA_VERSION)
+                .await
+                .is_err()
+        );
+
+        // The same certificates without their signatures prove nothing.
+        let (digest_qc, _) =
+            boundary_signed_qc(data, view, &slh, SLH_DSA_VERSION).strip_signatures();
+        let digest_qc = Certificate::non_epoch_change(digest_qc);
+        assert!(after.verify(&digest_qc, SLH_DSA_VERSION).await.is_err());
+        let (digest_cert2, _) = cert2.strip_signatures();
+        assert!(
+            after
+                .verify_cert2(&digest_cert2, SLH_DSA_VERSION)
                 .await
                 .is_err()
         );
