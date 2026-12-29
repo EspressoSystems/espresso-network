@@ -25,10 +25,18 @@ pub enum HeaderQuery {
 
 #[async_trait]
 pub trait LightClientApi {
+    /// A proof that the leaf is finalized.
+    ///
+    /// `finalized` is a height the client already trusts. `inclusion` says that the client accepts a
+    /// [`FinalityProof::Inclusion`], and that it wants a proof relative to `finalized` wherever
+    /// hashes alone give one.
+    ///
+    /// [`FinalityProof::Inclusion`]: light_client::consensus::leaf::FinalityProof::Inclusion
     async fn get_leaf_proof(
         &self,
         query: LeafQuery,
         finalized: Option<u64>,
+        inclusion: bool,
     ) -> anyhow::Result<LeafProof>;
 
     async fn get_header_proof(
