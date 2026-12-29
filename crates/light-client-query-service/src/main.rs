@@ -13,7 +13,7 @@ use hotshot_query_service::{
 };
 use light_client::{
     LightClient,
-    client::{Client, QueryServiceClient},
+    client::{Client, FallbackClient, QueryServiceClient},
     state,
     storage::{LightClientSqliteOptions, Storage},
 };
@@ -24,10 +24,10 @@ use url::Url;
 
 /// Run an Espresso query service.
 ///
-/// The light-client based query service connects to an untrusted node which is running HotShot
+/// The light-client based query service connects to untrusted nodes which are running HotShot
 /// consensus or otherwise serving a query service API. This node itself does not need to be
 /// participating in consensus. It fetches all the necessary information from the connected query
-/// node and verifies it locally before storing it in the query database and serving it.
+/// nodes and verifies it locally before storing it in the query database and serving it.
 #[derive(Debug, Parser)]
 struct Args {
     #[clap(flatten)]
@@ -46,9 +46,17 @@ struct Args {
     #[clap(long = "light-client-genesis", env = "LIGHT_CLIENT_GENESIS")]
     genesis: PathBuf,
 
-    /// URL for an untrusted Espresso query service.
-    #[clap(long = "light-client-espresso-url", env = "LIGHT_CLIENT_ESPRESSO_URL")]
-    espresso_url: Url,
+    /// Comma-separated URLs of untrusted Espresso query services.
+    ///
+    /// They are tried in order: the next one is asked when one does not answer, or answers with
+    /// something that fails verification.
+    #[clap(
+        long = "light-client-espresso-url",
+        env = "LIGHT_CLIENT_ESPRESSO_URL",
+        value_delimiter = ',',
+        required = true
+    )]
+    espresso_urls: Vec<Url>,
 
     /// Port on which to serve the query API.
     #[clap(long, env = "QUERY_SERVICE_PORT")]
@@ -164,7 +172,12 @@ async fn run() -> Result<()> {
         .connect()
         .await
         .context("connecting to light client database")?;
-    let lc_server = QueryServiceClient::new(opt.espresso_url.clone());
+    let lc_server = FallbackClient::new(
+        opt.espresso_urls
+            .into_iter()
+            .map(QueryServiceClient::new)
+            .collect(),
+    )?;
     let lc_genesis_bytes = fs::read(opt.genesis).context("reading genesis file")?;
     let lc_genesis =
         toml::from_str(str::from_utf8(&lc_genesis_bytes).context("malformed genesis file")?)
