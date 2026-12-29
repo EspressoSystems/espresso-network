@@ -1,3 +1,4 @@
+mod credentials;
 mod lifecycle;
 mod push_task;
 mod rate_limit;
@@ -7,6 +8,7 @@ pub mod token;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use credentials::{TOKEN_LENGTH_HEADER, split_token_from_body};
 pub use lifecycle::{TelemetryHandle, TelemetryOptions, init, registry, set_registry};
 use prometheus::proto::{LabelPair, MetricFamily, MetricType};
 use prost::Message;
