@@ -131,20 +131,21 @@ pub mod availability_tests {
     };
 
     use committable::Committable;
-    use futures::stream::StreamExt;
+    use futures::{future::join_all, stream::StreamExt};
     use hotshot_example_types::{
         block_types::TestBlockPayload,
         node_types::{TEST_VERSIONS, TestTypes},
     };
     use hotshot_types::{
         data::{Leaf2, vid_commitment},
-        traits::{BlockPayload, block_contents::EncodeBytes},
+        traits::{BlockPayload, block_contents::EncodeBytes, signature_key::SchemeId},
     };
 
     use super::test_helpers::*;
     use crate::{
         availability::{
-            BlockId, BlockInfo, BlockQueryData, LeafQueryData, VidCommonQueryData, payload_size,
+            BlockId, BlockInfo, BlockQueryData, Fetch, LeafQueryData, VidCommonQueryData,
+            payload_size,
         },
         data_source::{
             Transaction,
@@ -553,6 +554,45 @@ pub mod availability_tests {
         assert!(payloads_meta.next().await.is_none());
         assert!(vid_common.next().await.is_none());
         assert!(vid_common_meta.next().await.is_none());
+    }
+
+    /// The leaves of a range are in digest form, whether they come from storage or, for the
+    /// newest one here, from a decide after the request. A leaf read on its own is whole.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_leaf_ranges_are_in_digest_form<D: TestableDataSource>() {
+        let mut node = ChainNode::<D>::signed(SchemeId::SlhDsa).await;
+        node.push_empty(3).await;
+        let ds = node.data_source();
+        let range = ds.get_leaf_range(2..5).await.collect::<Vec<_>>().await;
+        #[allow(clippy::single_range_in_vec_init)]
+        let newest = ds.get_leaf_ranges(vec![4..5]).await;
+        assert!(range[2].is_pending());
+        assert!(newest.is_pending());
+        node.push_empty(1).await;
+
+        let blocks = &node.chain().blocks()[2..];
+        let mut expected = blocks
+            .iter()
+            .map(|block| block.leaf.clone().into_digest_form())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            join_all(range.into_iter().map(Fetch::resolve)).await,
+            expected
+        );
+        assert_eq!(newest.await, expected[2..]);
+        let ranges = ds.get_leaf_ranges(vec![2..3, 3..5]).await;
+        assert_eq!(ranges.await, expected);
+        let stream = ds.subscribe_leaves(2).await.take(3);
+        assert_eq!(stream.collect::<Vec<_>>().await, expected);
+        for block in blocks {
+            let leaf = ds.get_leaf(block.height() as usize).await.await;
+            assert_eq!(leaf.leaf(), block.leaf.leaf());
+        }
+
+        expected.reverse();
+        let rev = ds.get_leaf_range_rev(Bound::Included(2), 4).await;
+        let rev = rev.then(Fetch::resolve).collect::<Vec<_>>().await;
+        assert_eq!(rev, expected);
     }
 
     // A wrapper around a range that turns the lower bound from inclusive to exclusive.

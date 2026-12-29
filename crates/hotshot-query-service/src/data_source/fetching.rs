@@ -730,7 +730,7 @@ where
     where
         R: RangeBounds<usize> + Send + 'static,
     {
-        self.fetcher.clone().get_range(range)
+        in_digest_form(self.fetcher.clone().get_range(range))
     }
 
     async fn get_leaf_ranges(&self, ranges: Vec<Range<u64>>) -> Fetch<Vec<LeafQueryData<Types>>> {
@@ -741,7 +741,10 @@ where
                 // Storage and the passive fetch answer in request order, so ranges given out
                 // of order come back out of order without this.
                 objs.sort_by_key(|obj| obj.height());
-                objs
+                // A leaf from the passive fetch can hold its signatures.
+                objs.into_iter()
+                    .map(LeafQueryData::into_digest_form)
+                    .collect()
             })
     }
 
@@ -822,7 +825,7 @@ where
         start: Bound<usize>,
         end: usize,
     ) -> FetchStream<LeafQueryData<Types>> {
-        self.fetcher.clone().get_range_rev(start, end)
+        in_digest_form(self.fetcher.clone().get_range_rev(start, end))
     }
 
     async fn get_block_range_rev(
@@ -2705,6 +2708,18 @@ impl<Types: NodeType> Storable<Types> for Certificate2<Types> {
             .insert_cert2(self.data.block_number, self.clone())
             .await
     }
+}
+
+/// Each leaf with its SLH-DSA certificates in digest form.
+///
+/// Storage returns a range like this already. But a leaf that is not stored yet arrives from
+/// consensus or from a peer, and can hold its signatures.
+fn in_digest_form<Types: NodeType>(
+    leaves: FetchStream<LeafQueryData<Types>>,
+) -> FetchStream<LeafQueryData<Types>> {
+    leaves
+        .map(|leaf| leaf.map(LeafQueryData::into_digest_form))
+        .boxed()
 }
 
 /// Break a range into fixed-size chunks.
