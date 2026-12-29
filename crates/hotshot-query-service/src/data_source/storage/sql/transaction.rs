@@ -31,7 +31,7 @@ use derive_more::{Deref, DerefMut};
 use futures::future::Future;
 use hotshot_metrics::{Counter, Gauge, Histogram, Metrics};
 use hotshot_types::{
-    data::VidShare,
+    data::{VidShare, strip::StripSignatures},
     traits::{EncodeBytes, block_contents::BlockHeader, node_implementation::NodeType},
 };
 use itertools::Itertools;
@@ -42,7 +42,7 @@ use tracing::instrument;
 
 use super::{
     Backend as _, Database, Db, DbKind, StateQueries as _,
-    queries::{self, state::collect_nodes_from_proofs},
+    queries::{self, signatures::CertificateSource, state::collect_nodes_from_proofs},
 };
 use crate::{
     Header, Payload, QueryError, QueryResult,
@@ -536,6 +536,7 @@ impl Transaction<Prune> {
         tracing::debug!(rows_affected = res.rows_affected(), "pruned leaf2");
 
         self.delete_cert2s(height, cert2_limit).await?;
+        self.delete_signatures(height).await?;
 
         let res = query("DELETE FROM header WHERE height <= $1")
             .bind(height as i64)
@@ -756,6 +757,7 @@ where
         height: u64,
         cert2: Certificate2<Types>,
     ) -> anyhow::Result<()> {
+        let (cert2, signatures) = cert2.strip_signatures();
         let cert2_json = serde_json::to_value(&cert2)?;
         self.upsert(
             "cert2",
@@ -765,7 +767,8 @@ where
         )
         .await
         .context("inserting cert2")?;
-        Ok(())
+        self.insert_signatures(height, CertificateSource::Cert2, signatures)
+            .await
     }
 
     async fn insert_leaf_range<'a>(
@@ -780,7 +783,7 @@ where
 
         // While we don't necessarily have the full block for these leaves yet, we can initialize
         // the header and leaf tables with block metadata taken from the leaves.
-        let (header_rows, leaf_rows): (Vec<_>, Vec<_>) = leaves
+        let (header_rows, leaf_rows, signatures): (Vec<_>, Vec<_>, Vec<_>) = leaves
             .map(|leaf| {
                 let header_json = serde_json::to_value(leaf.leaf().block_header())
                     .context("failed to serialize header")?;
@@ -793,9 +796,14 @@ where
                     leaf.leaf().block_header().timestamp() as i64,
                 );
 
+                let (stripped_leaf, signatures) = leaf.leaf().clone().strip_signatures();
                 let leaf_json =
-                    serde_json::to_value(leaf.leaf()).context("failed to serialize leaf")?;
-                let qc_json = serde_json::to_value(leaf.qc()).context("failed to serialize QC")?;
+                    serde_json::to_value(&stripped_leaf).context("failed to serialize leaf")?;
+                // The signatures of the QC are not stored. The `justify_qc` of the next leaf
+                // certifies this one too, and is stored with its signatures.
+                let (stripped_qc, _) = leaf.qc().clone().strip_signatures();
+                let qc_json =
+                    serde_json::to_value(&stripped_qc).context("failed to serialize QC")?;
                 let leaf_row = (
                     leaf.height() as i64,
                     leaf.hash().to_string(),
@@ -804,9 +812,9 @@ where
                     qc_json,
                 );
 
-                anyhow::Ok((header_row, leaf_row))
+                anyhow::Ok((header_row, leaf_row, (leaf.height(), signatures)))
             })
-            .process_results(|iter| iter.unzip())?;
+            .process_results(|iter| iter.multiunzip())?;
 
         self.upsert(
             "header",
@@ -834,6 +842,10 @@ where
         .await
         .context("inserting leaves")?;
 
+        for (height, signatures) in signatures {
+            self.insert_signatures(height, CertificateSource::Leaf, signatures)
+                .await?;
+        }
         Ok(())
     }
 
