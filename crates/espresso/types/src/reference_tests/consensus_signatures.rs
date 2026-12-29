@@ -75,7 +75,7 @@ const REFERENCE_SLH_DSA_TIMEOUT_CERTIFICATE_COMMITMENT: &str =
 const REFERENCE_SLH_DSA_LEAF_COMMITMENT: &str =
     "COMMIT~IJBTdLhYx2YnxIZNc6b2oVeIAqOo0QPePQ381hWgIXNN";
 const REFERENCE_SLH_DSA_DRB_SEED: &str =
-    "fbd74818f23da5367c10cb948eb5f5ce28f756dd497314297e6ff9ad6110ab47";
+    "3ded4ed15eb0a3a2db15dfd48b07ba1934d6328714f92ba62f793726e92dc918";
 const REFERENCE_SLH_DSA_LEADER_ORDER: [u64; COMMITTEE_SIZE as usize] = [0, 2, 1, 3];
 const REFERENCE_SLH_DSA_VIEW_HASH: &str = "9cd69975fce455f0d9d75ce156f8aa3cf3f35b19a30cf86f3cb6a561cdab01c42e30b1accf92a566f662353fe5cf74f751df8d8ecba4da3bc095efc853b16288";
 
@@ -184,10 +184,7 @@ fn test_reference_slh_dsa_certificate_signatures() {
 #[test_log::test]
 fn test_reference_slh_dsa_certificate_digest() {
     let full = certificate(SchemeId::SlhDsa, &SIGNERS, &MESSAGE);
-    let ConsensusQc::SlhDsa(certificate) = &full else {
-        panic!("an SLH-DSA committee assembles an SLH-DSA certificate");
-    };
-    let digest = ConsensusQc::SlhDsaDigest(certificate.digest().clone());
+    let digest = digest_form(&full);
     reference_test_without_committable(
         "v8",
         "certificate_signatures_slh_dsa_digest",
@@ -219,11 +216,23 @@ async fn test_reference_slh_dsa_certificate_commitments() {
     );
 }
 
-/// An SLH-DSA epoch root only follows `DRB_FIX_VERSION`, so the seed is always the digest.
+/// The seed is of the certificate's commitment bytes at any version, so a node that holds the
+/// digest form of the certificate computes the same one.
 #[test_log::test]
 fn test_reference_slh_dsa_drb_seed() {
-    let seed = drb_seed(&reference_justify_qc(SchemeId::SlhDsa), version(0, 8)).unwrap();
-    assert_eq!(hex::encode(seed), REFERENCE_SLH_DSA_DRB_SEED);
+    let full = reference_justify_qc(SchemeId::SlhDsa);
+    let mut digest = full.clone();
+    digest.signatures = Some(digest_form(full.signatures.as_ref().unwrap()));
+
+    for root_version in [version(0, 4), version(0, 8)] {
+        for (form, root_qc) in [("full", &full), ("digest", &digest)] {
+            assert_eq!(
+                hex::encode(drb_seed(root_qc, root_version).unwrap()),
+                REFERENCE_SLH_DSA_DRB_SEED,
+                "{form} certificate, {root_version}"
+            );
+        }
+    }
 }
 
 #[test_log::test]
@@ -236,6 +245,13 @@ fn test_reference_slh_dsa_leader_order() {
         hex::encode(committee.view_hash(0).to_be_bytes::<64>()),
         REFERENCE_SLH_DSA_VIEW_HASH
     );
+}
+
+fn digest_form(qc: &Qc) -> Qc {
+    let ConsensusQc::SlhDsa(certificate) = qc else {
+        panic!("only an SLH-DSA certificate has a digest form: {qc:?}");
+    };
+    ConsensusQc::SlhDsaDigest(certificate.digest().clone())
 }
 
 /// Checks `qc` against the committee of `scheme`, and that it names the members at `signers`.

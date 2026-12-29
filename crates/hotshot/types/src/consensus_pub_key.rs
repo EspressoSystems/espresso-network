@@ -278,6 +278,10 @@ impl SignatureKey for ConsensusPubKey {
         qc.commitment_bytes()
     }
 
+    fn qc_scheme(qc: &Self::QcType) -> SchemeId {
+        qc.scheme()
+    }
+
     fn is_digest_form(qc: &Self::QcType) -> bool {
         qc.is_digest_form()
     }

@@ -27,6 +27,7 @@ use crate::{
     simple_certificate::QuorumCertificate2,
     traits::{
         node_implementation::NodeType,
+        signature_key::{SchemeId, SignatureKey},
         storage::{LoadDrbProgressFn, StoreDrbProgressFn},
     },
 };
@@ -43,6 +44,7 @@ pub struct DrbInput {
     pub difficulty_level: u64,
 }
 
+/// The difficulty guards the DRB against a chosen seed: see [`drb_seed`] before lowering it.
 pub type DrbDifficultySelectorFn =
     Arc<dyn Fn(Version) -> BoxFuture<'static, u64> + Send + Sync + 'static>;
 
@@ -88,7 +90,7 @@ pub const INITIAL_DRB_SEED_INPUT: [u8; 32] = [0; 32];
 /// DRB result for epoch 1 and 2.
 pub const INITIAL_DRB_RESULT: [u8; 32] = [0; 32];
 
-/// Alias for DRB seed input for `compute_drb_result`, serialized from the QC signature.
+/// Alias for DRB seed input for `compute_drb_result`, made by [`drb_seed`].
 pub type DrbSeedInput = [u8; 32];
 
 /// Alias for DRB result from `compute_drb_result`.
@@ -97,12 +99,26 @@ pub type DrbResult = [u8; 32];
 /// The seed of the DRB run that starts from an epoch root, from the root's `justify_qc` and the
 /// version of its header.
 ///
+/// For an SLH-DSA certificate it is a hash of the certificate's commitment bytes, which its digest
+/// form has too. So a node gets the same seed from a root leaf without signatures. This follows
+/// the scheme of the certificate, not a version.
+///
+/// A signer can change the seed: SLH-DSA signatures are randomized, so signing again gives another
+/// one. To choose between seeds it needs a whole DRB run for each. The invariant this rests on is
+/// that a run takes far longer than an adversary can keep the root's certificate undecided. The
+/// DRB difficulty must not be lowered without revisiting it.
+///
 /// # Errors
 /// If the signatures of `root_qc` do not serialize.
 pub fn drb_seed<TYPES: NodeType>(
     root_qc: &QuorumCertificate2<TYPES>,
     root_version: Version,
 ) -> bincode::Result<DrbSeedInput> {
+    if let Some(qc) = &root_qc.signatures
+        && TYPES::SignatureKey::qc_scheme(qc) == SchemeId::SlhDsa
+    {
+        return Ok(Sha256::digest(TYPES::SignatureKey::commitment_bytes(qc)).into());
+    }
     let input = bincode::serialize(&root_qc.signatures)?;
     if root_version >= DRB_FIX_VERSION {
         return Ok(Sha256::digest(&input).into());

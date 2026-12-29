@@ -265,6 +265,9 @@ pub trait SignatureKey:
     /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
 
+    /// The scheme of the stake table whose members signed `qc`: BLS for a dual certificate.
+    fn qc_scheme(qc: &Self::QcType) -> SchemeId;
+
     /// Whether `qc` is in digest form: it holds no signatures, and passes no check.
     fn is_digest_form(qc: &Self::QcType) -> bool;
 
