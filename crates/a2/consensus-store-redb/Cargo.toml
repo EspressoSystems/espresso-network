@@ -1,0 +1,18 @@
+[package]
+name        = "consensus-store-redb"
+description = "redb backend of consensus-store"
+version     = { workspace = true }
+authors     = { workspace = true }
+edition     = { workspace = true }
+
+[dependencies]
+consensus-store = { workspace = true }
+redb = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+consensus-store = { workspace = true, features = ["testing"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
