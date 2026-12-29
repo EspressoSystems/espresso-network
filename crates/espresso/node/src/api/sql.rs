@@ -910,6 +910,11 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
             .context(format!("loading leaves {next}..{end}"))?;
         for row in rows {
             let row = row.context(format!("loading leaves {next}..{end}"))?;
+            // A range read leaves out the signatures, which the requester verifies.
+            let row = tx
+                .restore_leaf_signatures(row)
+                .await
+                .context(format!("loading the signatures of leaves {next}..{end}"))?;
             let leaf = row.leaf();
             // A leaf this node lacks ends the run, and the requester asks for the rest from there.
             if leaf.height() != next {
@@ -2606,7 +2611,7 @@ pub(crate) mod impl_testable_data_source {
 
 #[cfg(test)]
 mod tests {
-    use std::{marker::PhantomData, sync::Arc};
+    use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
     use alloy::primitives::{Address, U256};
     use committable::Committable;
@@ -2628,16 +2633,22 @@ mod tests {
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
     };
-    use hotshot_types::{data::ViewNumber, simple_vote::Vote2Data};
+    use hotshot_types::{
+        consensus_signature::ConsensusQc,
+        data::ViewNumber,
+        simple_vote::Vote2Data,
+        slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
+        stake_table::StakeTableEntry,
+    };
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
-    use light_client::testing::{leaf_chain, leaf_chain_with_upgrade};
+    use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        SLH_DSA_VERSION, Upgrade,
     };
 
     use super::{
@@ -3522,6 +3533,17 @@ mod tests {
         stored: impl IntoIterator<Item = u64>,
         cert2s: &[u64],
     ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
+        store_leaf_chain(leaves, stored, cert2s).await
+    }
+
+    /// Storage holding `leaves`, which are indexed by height, at the `stored` heights and a cert2
+    /// for the leaf at each `cert2s` height.
+    async fn store_leaf_chain(
+        leaves: Vec<LeafQueryData<SeqTypes>>,
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
         let db = TmpDb::init().await;
         let storage = SqlStorage::connect(
             Config::try_from(&tmp_options(&db)).unwrap(),
@@ -3529,7 +3551,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
         let mut tx = storage.write().await.unwrap();
         for height in stored {
             tx.insert_leaf(&leaves[height as usize]).await.unwrap();
@@ -3592,6 +3613,47 @@ mod tests {
         let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
         assert_eq!(heights(&chain), [3, 8]);
         assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// The requester verifies the certificates of a chain, so its leaves have their SLH-DSA
+    /// signatures, and those count toward the size.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_slh_dsa_signatures() {
+        let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+        let leaves = custom_leaf_chain(upgrade, 0..=CHAIN_TOP, |proposal| {
+            let height = proposal.block_header.height();
+            proposal.justify_qc.signatures = Some(slh_dsa_filler(height as u8));
+        })
+        .await;
+        let (_db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[8]).await;
+        assert!(size(&leaves[4]) > ConsensusParameterSet::SIGNATURE_LEN);
+
+        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
+        assert_eq!(chain, leaves[3..=8].to_vec());
+
+        let fits = size(&leaves[3]) + size(&leaves[4]) + size(&leaves[8]);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(chain, run_then_final(&leaves, 3..=4, 8));
+        let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+        assert_eq!(chain, run_then_final(&leaves, 3..=3, 8));
+    }
+
+    /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
+    /// and storing a certificate does not check it.
+    fn slh_dsa_filler(fill: u8) -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = [StakeTableEntry {
+            stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+            stake_amount: U256::ONE,
+        }];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::ONE,
+        };
+        let signature = vec![fill; ConsensusParameterSet::SIGNATURE_LEN];
+        let signatures = BTreeMap::from([(0, signature.try_into().unwrap())]);
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
     }
 
     /// The requested leaf and the final leaf are returned even when they alone do not fit.

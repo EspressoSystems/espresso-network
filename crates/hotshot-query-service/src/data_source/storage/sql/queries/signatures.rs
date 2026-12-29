@@ -27,6 +27,8 @@ use super::{
     super::transaction::{Prune, Transaction, TransactionMode, Write, query, query_as},
     DecodeError,
 };
+#[cfg(doc)]
+use crate::data_source::storage::AvailabilityStorage;
 use crate::{QueryResult, availability::LeafQueryData, types::HeightIndexed};
 
 /// The table whose row holds a certificate in digest form.
@@ -76,8 +78,10 @@ impl Transaction<Write> {
 impl<Mode: TransactionMode> Transaction<Mode> {
     /// `leaf`, as read from its row, with the signatures this node still has.
     ///
-    /// The QC stays in digest form, as its signatures are never stored.
-    pub(super) async fn restore_leaf_signatures<Types: NodeType>(
+    /// [`get_leaf`](AvailabilityStorage::get_leaf) returns a leaf like this, and the range reads
+    /// return it as it is in its row. The QC stays in digest form, as its signatures are never
+    /// stored.
+    pub async fn restore_leaf_signatures<Types: NodeType>(
         &mut self,
         leaf: LeafQueryData<Types>,
     ) -> QueryResult<LeafQueryData<Types>> {
@@ -199,15 +203,29 @@ mod test {
             let cert2 = tx.load_cert2(height).await.unwrap();
             assert_eq!(cert2, chain.cert2(block));
         }
+        let earliest = tx.load_earliest_cert2(0).await.unwrap();
+        assert_eq!(earliest, chain.cert2(&chain.blocks()[1]));
+    }
+
+    /// A range read leaves out signatures that are there, and a caller can restore them.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_leaf_ranges_are_in_digest_form() {
+        let db = TmpDb::init().await;
+        let (storage, chain) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+
+        let mut tx = storage.read().await.unwrap();
         let expected = chain
             .blocks()
             .iter()
-            .map(|block| as_read(&block.leaf))
+            .map(|block| block.leaf.clone().into_digest_form())
             .collect::<Vec<_>>();
         assert_eq!(leaf_range(&mut tx).await, expected);
         assert_eq!(leaf_ranges(&mut tx).await, expected);
-        let earliest = tx.load_earliest_cert2(0).await.unwrap();
-        assert_eq!(earliest, chain.cert2(&chain.blocks()[1]));
+        for (block, leaf) in chain.blocks().iter().zip(expected) {
+            assert_eq!(leaf.hash(), block.leaf.hash());
+            let restored = tx.restore_leaf_signatures(leaf).await.unwrap();
+            assert_eq!(restored, as_read(&block.leaf));
+        }
     }
 
     /// The rows hold the digest form, and the signatures are in the table once per row that has
@@ -298,8 +316,6 @@ mod test {
         assert!(leaf.leaf().justify_qc().has_digest_form());
         assert!(!leaf.leaf().has_digest_form_beside_justify_qc());
         assert_eq!(leaf.leaf().commit(), block.leaf.leaf().commit());
-        assert_eq!(leaf_range(&mut tx).await.last(), Some(&leaf));
-        assert_eq!(leaf_ranges(&mut tx).await.last(), Some(&leaf));
 
         let whole = chain.cert2(&chain.blocks()[1]).unwrap();
         let cert2: Certificate2<MockTypes> = tx.load_cert2(1).await.unwrap().unwrap();
