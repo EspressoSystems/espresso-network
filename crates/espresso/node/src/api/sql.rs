@@ -2616,7 +2616,7 @@ mod tests {
     use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
     use alloy::primitives::{Address, U256};
-    use committable::Committable;
+    use committable::{Commitment, Committable};
     use espresso_types::{
         BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
         FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
@@ -2637,8 +2637,9 @@ mod tests {
     };
     use hotshot_types::{
         consensus_signature::ConsensusQc,
-        data::{ViewNumber, strip::StripSignatures},
-        simple_vote::Vote2Data,
+        data::{EpochNumber, ViewChangeEvidence2, ViewNumber, strip::StripSignatures},
+        simple_certificate::{LatestTimeoutSignatures, QuorumCertificate2, TimeoutCertificate3},
+        simple_vote::{QuorumData2, Vote2Data},
         slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
         stake_table::StakeTableEntry,
     };
@@ -3670,6 +3671,71 @@ mod tests {
         let signature = vec![fill; ConsensusParameterSet::SIGNATURE_LEN];
         let signatures = BTreeMap::from([(0, signature.try_into().unwrap())]);
         ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// A leaf range is limited in leaves, not in bytes, so it relies on the digest form: 500 leaves
+    /// with the certificates of a mainnet quorum are over a gigabyte whole.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_slh_dsa_leaf_range_size() {
+        const RANGE: usize = 500;
+        const MAX_BYTES: usize = 2_000_000;
+        let certificate = mainnet_quorum_certificate();
+        for timeout in [false, true] {
+            let leaves = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=0, |proposal| {
+                proposal.justify_qc.signatures = Some(certificate.clone());
+                proposal.view_change_evidence = timeout.then(|| timeout_evidence(&certificate));
+            })
+            .await;
+            let whole = &leaves[0];
+            let served = whole.clone().into_digest_form();
+            let range_size =
+                |leaf| RANGE * serde_json::to_vec::<LeafQueryData<_>>(leaf).unwrap().len();
+            assert!(range_size(whole) > 100 * MAX_BYTES);
+            assert!(range_size(&served) < MAX_BYTES, "{}", range_size(&served));
+        }
+    }
+
+    /// A certificate of 66 signers out of 91, as a mainnet quorum has.
+    fn mainnet_quorum_certificate() -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = vec![
+            StakeTableEntry {
+                stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+                stake_amount: U256::ONE,
+            };
+            91
+        ];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::from(66),
+        };
+        let signature = |signer: u8| {
+            let bytes = vec![signer; ConsensusParameterSet::SIGNATURE_LEN];
+            bytes.try_into().unwrap()
+        };
+        let signatures = (0..66).map(|i| (i, signature(i as u8))).collect();
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// The evidence of a timed out view, with the certificate of its lock.
+    fn timeout_evidence(certificate: &ConsensusQc) -> ViewChangeEvidence2<SeqTypes> {
+        let lock = QuorumData2 {
+            leaf_commit: Commitment::from_raw([1; 32]),
+            epoch: Some(EpochNumber::new(1)),
+            block_number: Some(1),
+        };
+        let (view, signatures) = (ViewNumber::new(1), Some(certificate.clone()));
+        let lock_cert = QuorumCertificate2::new(lock, lock.commit(), view, signatures, PhantomData);
+        ViewChangeEvidence2::Timeout3(TimeoutCertificate3 {
+            view_number: view,
+            epoch: EpochNumber::new(1),
+            latest: LatestTimeoutSignatures {
+                lock_cert: Some(lock_cert),
+                signatures: certificate.clone(),
+            },
+            earlier: vec![],
+        })
     }
 
     /// The requested leaf and the final leaf are returned even when they alone do not fit.
