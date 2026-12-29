@@ -222,6 +222,10 @@ pub struct Persistence {
 /// Transactions that fail with this code are safe to retry from scratch.
 const PG_SERIALIZATION_FAILURE_CODE: &str = "40001";
 
+/// Most leaves one decide event is built from. After an outage the backlog can span the whole
+/// retention window, and a leaf holds up to three certificates of over a megabyte each.
+const MAX_LEAVES_PER_DECIDE_EVENT: i64 = 32;
+
 #[derive(Debug)]
 struct DecidedLeaf {
     info: LeafInfo<SeqTypes>,
@@ -400,10 +404,11 @@ impl Persistence {
                 let mut parent = last_processed_height;
                 let mut rows = query(
                     "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 AND view \
-                     <= $2 ORDER BY view",
+                     <= $2 ORDER BY view LIMIT $3",
                 )
                 .bind(from_view)
                 .bind(last_view)
+                .bind(MAX_LEAVES_PER_DECIDE_EVENT)
                 .fetch(tx.as_mut());
                 let mut leaves: Vec<(Leaf2, CertificatePair<SeqTypes>)> = vec![];
                 let mut final_qc = None;
@@ -1035,13 +1040,15 @@ impl SequencerPersistence for Persistence {
         } else {
             // Generate events for the new leaves, then GC. On error `last_processed_view` is not
             // advanced past the failure point, so no data is lost and the range is retried.
-            self.generate_decide_events(consumer).await?;
+            let generated = self.generate_decide_events(consumer).await;
 
             // Best-effort GC of data not included in any decide event; runs again at the next
-            // decide.
+            // decide. It also runs after a failure: a consumer that keeps failing consumes
+            // nothing, and would otherwise fill the disk.
             if let Err(err) = self.prune_to_retention(view).await {
                 tracing::warn!(?view, "pruning failed: {err:#}");
             }
+            generated?;
         }
         self.internal_metrics
             .internal_process_decided_events_duration
