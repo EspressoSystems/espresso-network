@@ -955,7 +955,7 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             Ok(None) => Err(ApiError::NotFound(anyhow::anyhow!(
                 "no cert2 available for height {height}"
             ))),
-            Err(err) => Err(ApiError::Internal(err)),
+            Err(err) => Err(classify_availability_error(err)),
         }
     };
 

@@ -2052,6 +2052,9 @@ mod test {
         assert!(err.to_string().contains("exceeds maximum size"), "{err:#}");
     }
 
+    const NOT_FOUND: axum::http::StatusCode = axum::http::StatusCode::NOT_FOUND;
+    const GONE: axum::http::StatusCode = axum::http::StatusCode::GONE;
+
     /// A peer with one cert2, 404ing every other height as a node does for a leaf finalized
     /// indirectly. Records the heights it is asked for.
     async fn serve_cert2(
@@ -2082,10 +2085,11 @@ mod test {
         (provider, requested)
     }
 
-    /// A peer serving `cert2` over the catchup route at every height, or 404ing when it has none.
-    /// Records the heights it is asked for.
+    /// A peer serving `cert2` over the catchup route at every height, or answering with the status
+    /// `without` when it has none. Records the heights it is asked for.
     async fn serve_catchup_cert2(
         cert2: Option<espresso_types::Certificate2<SeqTypes>>,
+        without: axum::http::StatusCode,
     ) -> (QueryServiceClient, Arc<Mutex<Vec<u64>>>) {
         let requested = Arc::new(Mutex::new(Vec::new()));
         let seen = requested.clone();
@@ -2098,7 +2102,7 @@ mod test {
                     respond(
                         &headers,
                         served.ok_or_else(|| ServerError {
-                            status: axum::http::StatusCode::NOT_FOUND,
+                            status: without,
                             message: format!("no cert2 available for height {height}"),
                         }),
                     )
@@ -2234,7 +2238,8 @@ mod test {
         let mut peers = Vec::new();
         let mut requests = Vec::new();
         for holds_cert2 in [false, false, false, false, true] {
-            let (peer, requested) = serve_catchup_cert2(holds_cert2.then(|| cert2.clone())).await;
+            let (peer, requested) =
+                serve_catchup_cert2(holds_cert2.then(|| cert2.clone()), NOT_FOUND).await;
             peers.push(peer);
             requests.push(requested);
         }
@@ -2248,5 +2253,16 @@ mod test {
                 "peer {i} was not asked exactly once"
             );
         }
+    }
+
+    /// A cert2 is absent when every peer lacks it, also if some of them deleted it.
+    #[tokio::test]
+    async fn test_fallback_client_takes_a_deleted_cert2_as_absent() {
+        let mut peers = Vec::new();
+        for status in [NOT_FOUND, GONE, GONE] {
+            peers.push(serve_catchup_cert2(None, status).await.0);
+        }
+        let client = FallbackClient::new(peers).unwrap();
+        assert_eq!(client.cert2(3).await.unwrap(), None);
     }
 }
