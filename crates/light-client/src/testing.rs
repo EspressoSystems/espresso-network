@@ -521,6 +521,8 @@ struct InnerTestClient {
     fail_payload_proof_ranges: bool,
     /// If set, fail header proofs, like a server that pruned the root's merklized state.
     fail_header_proofs: bool,
+    /// How many header proofs were asked for.
+    header_proof_requests: usize,
     /// Epochs whose registrations are served in reverse order, as a malicious server can
     /// without changing the stake table hash.
     reordered_registrations: HashSet<u64>,
@@ -619,21 +621,6 @@ impl InnerTestClient {
             let view_offset = self.view_gaps.iter().filter(|&&g| g < i).count() as u64;
             let view_number = ViewNumber::new(i as u64 + view_offset);
 
-            let (quorum, stake_table): (Vec<_>, Vec<_>) =
-                self.quorum_for_epoch(*epoch).iter().cloned().unzip();
-
-            let mut stake_entries = vec![];
-            let mut total_stake = U256::ZERO;
-            for validator in &stake_table {
-                stake_entries.push(StakeTableEntry {
-                    stake_key: validator.stake_table_key.unwrap().into(),
-                    stake_amount: validator.stake,
-                });
-                total_stake += validator.stake;
-            }
-
-            let pp = PubKey::public_parameter(&stake_entries, supermajority_threshold(total_stake));
-
             let upgrade = Upgrade::trivial(self.version_at(i as u64));
             let node_state = NodeState::mock_v3().with_genesis_version(upgrade.base);
             let (justify_qc, mt) = if i == 0 {
@@ -660,7 +647,7 @@ impl InnerTestClient {
             let payload_comm = vid_commitment(
                 &payload.encode(),
                 &ns_table.encode(),
-                quorum.len(),
+                self.quorum_for_epoch(*epoch).len(),
                 upgrade.base,
             );
 
@@ -751,29 +738,7 @@ impl InnerTestClient {
                 },
             };
             let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
-            let quorum_data = QuorumData2 {
-                leaf_commit: leaf.commit(),
-                epoch: Some(epoch),
-                block_number: Some(i as u64),
-            };
-            let quorum_data_comm = VersionedVoteData::new_infallible(
-                quorum_data,
-                view_number,
-                &UpgradeLock::<SeqTypes>::new(upgrade),
-            )
-            .commit();
-            let signatures = quorum
-                .iter()
-                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
-                .enumerate()
-                .collect::<BTreeMap<_, _>>();
-            let assembled = PubKey::assemble(&pp, &signatures).unwrap();
-            let qc = QuorumCertificate2::create_signed_certificate(
-                quorum_data_comm,
-                quorum_data,
-                assembled,
-                view_number,
-            );
+            let qc = self.sign_leaf(&leaf, epoch);
 
             // New-protocol finality uses a `Certificate2` over `Vote2Data` instead of a
             // HotStuff2 2-chain.
@@ -797,6 +762,48 @@ impl InnerTestClient {
         }
 
         self.leaves[height].clone()
+    }
+
+    /// The QC over `leaf`, signed by the whole quorum of `epoch`.
+    fn sign_leaf(&mut self, leaf: &Leaf2, epoch: EpochNumber) -> QuorumCertificate2<SeqTypes> {
+        let upgrade = Upgrade::trivial(self.version_at(leaf.height()));
+        let (quorum, stake_table): (Vec<_>, Vec<_>) =
+            self.quorum_for_epoch(*epoch).iter().cloned().unzip();
+
+        let mut stake_entries = vec![];
+        let mut total_stake = U256::ZERO;
+        for validator in &stake_table {
+            stake_entries.push(StakeTableEntry {
+                stake_key: validator.stake_table_key.unwrap().into(),
+                stake_amount: validator.stake,
+            });
+            total_stake += validator.stake;
+        }
+        let pp = PubKey::public_parameter(&stake_entries, supermajority_threshold(total_stake));
+
+        let quorum_data = QuorumData2 {
+            leaf_commit: leaf.commit(),
+            epoch: Some(epoch),
+            block_number: Some(leaf.height()),
+        };
+        let quorum_data_comm = VersionedVoteData::new_infallible(
+            quorum_data,
+            leaf.view_number(),
+            &UpgradeLock::<SeqTypes>::new(upgrade),
+        )
+        .commit();
+        let signatures = quorum
+            .iter()
+            .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        let assembled = PubKey::assemble(&pp, &signatures).unwrap();
+        QuorumCertificate2::create_signed_certificate(
+            quorum_data_comm,
+            quorum_data,
+            assembled,
+            leaf.view_number(),
+        )
     }
 
     /// A `Certificate2` over `data`, signed by the whole quorum of `data.epoch`.
@@ -1042,6 +1049,43 @@ impl TestClient {
         inner.fail_header_proofs = true;
     }
 
+    /// How many header proofs this server was asked for.
+    pub async fn header_proof_requests(&self) -> usize {
+        self.inner.lock().await.header_proof_requests
+    }
+
+    /// Replace the header at `height`, and sign it and the leaves above it through `last` again.
+    ///
+    /// The headers above `height` stay the same. Before 0.8 nothing in them tells the two chains
+    /// apart, except the block Merkle root.
+    pub async fn forge_header(&self, height: usize, last: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(last, self.epoch_height, None).await;
+        for i in height..=last {
+            let leaf = inner.leaves[i].leaf();
+            let mut block_header = leaf.block_header().clone();
+            if i == height {
+                *block_header.l1_head_mut() += 1;
+            }
+            let epoch = EpochNumber::new(epoch_from_block_number(i as u64, self.epoch_height));
+            let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
+                proposal: QuorumProposal2 {
+                    epoch: Some(epoch),
+                    block_header,
+                    view_number: leaf.view_number(),
+                    justify_qc: inner.leaves[i - 1].qc().clone(),
+                    upgrade_certificate: None,
+                    view_change_evidence: None,
+                    next_drb_result: None,
+                    next_epoch_justify_qc: None,
+                    state_cert: None,
+                },
+            });
+            let qc = inner.sign_leaf(&leaf, epoch);
+            inner.leaves[i] = LeafQueryData::new(leaf, qc).unwrap();
+        }
+    }
+
     /// Serve `Certificate2`s from `cert2`, like a server that stores them. Off by default.
     pub async fn serve_cert2s(&self) {
         self.inner.lock().await.serve_cert2s = true;
@@ -1234,6 +1278,7 @@ impl Client for TestClient {
 
     async fn header_proof(&self, root: u64, id: BlockId<SeqTypes>) -> Result<HeaderProof> {
         let mut inner = self.inner.lock().await;
+        inner.header_proof_requests += 1;
         ensure!(
             !inner.fail_header_proofs,
             "no merklized state at root {root}"
