@@ -5,8 +5,9 @@ checking a signature. The leaf-proof routes return this proof only to a client t
 on the v1 `light-client/leaf/...` routes, or the `inclusion` parameter of `GET /v2/light-client/leaf`. A client that
 does not ask gets the same proofs as before.
 
-A later release will let nodes delete the signatures of old SLH-DSA certificates. Such a node has no signature proof for
-old 0.8 leaves. If you verify leaf proofs yourself, support the new proof before then:
+An operator can let a query node delete the signatures of old SLH-DSA certificates, which is off by default. Such a node
+has no signature proof for most old 0.8 leaves. If you verify leaf proofs yourself, support the new proof before the
+network upgrades to 0.8:
 
 - Rust: use the `light-client` crate from this release or later.
 - Your own verifier: ask for the `Inclusion` proof (the `inclusion` arm on v2) and check that the header it holds is at

@@ -14,7 +14,8 @@ Where to expect the digest form:
 
 - Always in the leaves of `/v1/availability/leaf/{from}/{until}`, `/v1/availability/leaf/ranges` and
   `/v1/availability/stream/leaves/{height}`.
-- In the leaves after the first one of a `/v1/light-client/leaf/...` proof.
+- In the leaves after the first one of a `/v1/light-client/leaf/...` proof, and in the anchor leaf of an `Inclusion`
+  proof.
 - In the `qc` beside a leaf, on every endpoint. A node with a SQL database does not store its signatures.
 - In `/v1/availability/leaf/{height}` and `/v1/availability/leaf/hash/{hash}`, when the node does not have the
   signatures.
