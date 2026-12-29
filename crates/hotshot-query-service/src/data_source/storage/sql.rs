@@ -745,10 +745,7 @@ impl SqlStorage {
     /// Delete the totals from height `top` down, `heights` heights per transaction, each followed
     /// by an incremental vacuum and a pause.
     async fn delete_aggregates_from(&self, top: u64, heights: u64) -> anyhow::Result<()> {
-        let vacuum_pages = self.pruner_cfg.as_ref().map_or_else(
-            || PrunerCfg::default().incremental_vacuum_pages(),
-            |cfg| cfg.incremental_vacuum_pages(),
-        );
+        let vacuum_pages = self.vacuum_pages();
         let mut top = Some(top);
         let mut rows = 0;
         let mut batches = 0u64;
@@ -1141,6 +1138,14 @@ impl SqlStorage {
         let size: i64 = row.get(0);
 
         Ok(size as u64)
+    }
+
+    /// The pages to give back after each batch of a deletion that runs apart from the pruner.
+    fn vacuum_pages(&self) -> u64 {
+        self.pruner_cfg.as_ref().map_or_else(
+            || PrunerCfg::default().incremental_vacuum_pages(),
+            |cfg| cfg.incremental_vacuum_pages(),
+        )
     }
 
     /// No-op on Postgres: no incremental vacuum, and a full one is too expensive to schedule.
