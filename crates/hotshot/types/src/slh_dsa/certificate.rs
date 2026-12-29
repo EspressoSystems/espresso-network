@@ -40,10 +40,20 @@ pub struct Certificate<P: ParameterSet> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CertificateDigest<P: ParameterSet> {
     signers: BitVec,
-    /// SHA-256 of the signatures, joined end to end.
-    signatures_digest: [u8; 32],
+    signatures_digest: SignaturesDigest,
     set: PhantomData<P>,
 }
+
+/// SHA-256 of a certificate's signatures, joined end to end.
+///
+/// It names the signatures that are stored apart from their certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignaturesDigest(pub [u8; 32]);
+
+/// Signatures taken out of certificates, each certificate's joined end to end, under their digest.
+///
+/// Nothing here ties a digest to its signatures. [`CertificateDigest::restore`] checks them.
+pub type StrippedSignatures = BTreeMap<SignaturesDigest, Vec<u8>>;
 
 /// The stake table a certificate is assembled for and checked against.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +75,8 @@ pub enum CertificateError {
     SignaturesLength { bytes: usize, signature_len: usize },
     #[error("a signatures digest is 32 bytes, got {bytes}")]
     DigestLength { bytes: usize },
+    #[error("the signatures are not the ones the certificate had")]
+    DigestMismatch,
     #[error("signer index {index} is outside the stake table of {entries} entries")]
     SignerIndex { index: usize, entries: usize },
     #[error("{bits} signer bits for a stake table of {entries} entries")]
@@ -169,7 +181,7 @@ impl<P: ParameterSet> Certificate<P> {
 
     /// SHA-256 of the signatures, joined end to end.
     pub(crate) fn signatures_digest(&self) -> &[u8; 32] {
-        &self.digest.signatures_digest
+        &self.digest.signatures_digest.0
     }
 
     /// The certificate of `signers` whose signatures `bytes` holds, joined end to end.
@@ -213,7 +225,7 @@ impl<P: ParameterSet> Certificate<P> {
             signatures,
             digest: CertificateDigest {
                 signers,
-                signatures_digest: digest.finalize().into(),
+                signatures_digest: SignaturesDigest(digest.finalize().into()),
                 set: PhantomData,
             },
         })
@@ -274,9 +286,29 @@ impl<P: ParameterSet> CertificateDigest<P> {
             b"bitvec proof",
             &signers,
             b"slh-dsa signatures digest",
-            &self.signatures_digest,
+            &self.signatures_digest.0,
         ]
         .concat()
+    }
+
+    /// The digest of the signatures this stands in for.
+    pub fn signatures_digest(&self) -> SignaturesDigest {
+        self.signatures_digest
+    }
+
+    /// The certificate this stands in for, from its signatures joined end to end.
+    ///
+    /// The signatures are compared with the digest. They are not verified, as this does not know
+    /// the keys of the signers.
+    ///
+    /// # Errors
+    /// Fails if `signatures` are not the ones the certificate had.
+    pub fn restore(&self, signatures: &[u8]) -> Result<Certificate<P>, CertificateError> {
+        let certificate = Certificate::from_joined_signatures(self.signers.clone(), signatures)?;
+        if certificate.digest != *self {
+            return Err(CertificateError::DigestMismatch);
+        }
+        Ok(certificate)
     }
 }
 
@@ -301,7 +333,7 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
 impl<P: ParameterSet> From<&CertificateDigest<P>> for (TaggedBase64, BitVec) {
     fn from(digest: &CertificateDigest<P>) -> Self {
         (
-            tagged(CertificateDigest::<P>::TAG, &digest.signatures_digest),
+            tagged(CertificateDigest::<P>::TAG, &digest.signatures_digest.0),
             digest.signers.clone(),
         )
     }
@@ -314,6 +346,7 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for CertificateDigest<P> {
         let bytes = untagged(Self::TAG, &digest).map_err(CertificateError::Tag)?;
         let signatures_digest = bytes
             .try_into()
+            .map(SignaturesDigest)
             .map_err(|_| CertificateError::DigestLength { bytes: bytes.len() })?;
         Ok(Self {
             signers,
