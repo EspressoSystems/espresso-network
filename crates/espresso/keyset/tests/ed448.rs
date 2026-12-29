@@ -173,8 +173,10 @@ fn key_file_ed448_entry_is_loaded() {
     );
 }
 
+/// No release used the deprecated `ESPRESSO_SEQUENCER_` prefix for the Ed448 key, so the key
+/// file does not accept the key under that prefix.
 #[test]
-fn key_file_deprecated_ed448_entry_is_loaded() {
+fn key_file_ed448_entry_with_the_old_prefix_is_ignored() {
     let base = base_keys();
     let secret = Ed448PrivKey::generate().unwrap();
     let file = key_file(
@@ -187,10 +189,9 @@ fn key_file_deprecated_ed448_entry_is_loaded() {
 
     let keys = KeySet::try_from(key_file_options(file.path().to_path_buf())).unwrap();
 
-    assert_eq!(
-        keys.ed448,
-        Some(secret),
-        "the key file's deprecated Ed448 entry was not loaded"
+    assert!(
+        keys.ed448.is_none(),
+        "the key file's Ed448 entry under the old prefix was loaded"
     );
 }
 
