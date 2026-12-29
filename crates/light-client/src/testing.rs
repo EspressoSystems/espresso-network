@@ -512,6 +512,8 @@ struct InnerTestClient {
     cert2s: HashMap<usize, Certificate2<SeqTypes>>,
     /// If set, fail leaf proof requests whose `finalized` hint exceeds this distance.
     max_finalized_hint_distance: Option<u64>,
+    /// If set, prove every leaf by signatures, whatever leaf the client trusts.
+    ignore_finalized_hints: bool,
     /// If set, fail leaf ranges requests, like a server that predates the endpoint.
     fail_leaf_ranges: bool,
     /// If set, fail payload proof ranges requests, like a server that predates the endpoint.
@@ -667,6 +669,7 @@ impl InnerTestClient {
                 .clone();
             *block_header.height_mut() = i as u64;
             *block_header.block_merkle_tree_root_mut() = mt.commitment();
+            bind_header_to_parent(&mut block_header, &justify_qc);
             *block_header.payload_commitment_mut() = payload_comm;
             *block_header.ns_table_mut() = ns_table;
             if *epoch + 1 >= self.first_epoch_with_dynamic_stake_table
@@ -851,6 +854,13 @@ impl InnerTestClient {
         }
     }
 
+    /// Prove the header at `height` under the leaf at `root`. Both leaves must exist.
+    fn header_proof(&self, root: usize, height: usize) -> HeaderProof {
+        let path = self.merkle_trees[root].lookup(height as u64);
+        let header = self.leaves[height].header().clone();
+        HeaderProof::new(header, path.expect_ok().unwrap().1)
+    }
+
     fn vid_common(&mut self, height: u64, epoch_height: u64) -> VidCommon {
         let epoch = epoch_from_block_number(height, epoch_height);
         let quorum = self.quorum_for_epoch(epoch);
@@ -999,6 +1009,12 @@ impl TestClient {
         inner.max_finalized_hint_distance = Some(max_distance);
     }
 
+    /// Prove every leaf by signatures, like a malicious server that has old keys but cannot connect
+    /// its leaves to the one the client trusts.
+    pub async fn ignore_finalized_hints(&self) {
+        self.inner.lock().await.ignore_finalized_hints = true;
+    }
+
     /// Fail leaf ranges requests, like a server that predates the endpoint.
     pub async fn fail_leaf_ranges(&self) {
         let mut inner = self.inner.lock().await;
@@ -1130,17 +1146,34 @@ impl Client for TestClient {
 
         let mut proof = LeafProof::default();
         proof.push(leaf.clone());
+        // A client that looks up a leaf by hash may name a finalized leaf that is not above it.
+        let finalized = finalized
+            .map(|finalized| finalized as usize)
+            .filter(|&finalized| finalized > height && !inner.ignore_finalized_hints);
         if let Some(finalized) = finalized {
-            ensure!(
-                finalized > (height as u64),
-                "assumed finalized leaf must be after requested leaf"
-            );
-            if finalized <= (height as u64) + 2 {
+            let child = inner.leaf(height + 1, self.epoch_height, None).await;
+            if finalized == height + 1 {
+                return Ok(proof);
+            }
+            if child.header().parent_leaf_commitment().is_some() {
+                // As in production, a chain of leaves replaces a header proof that is not there.
+                if inner.fail_header_proofs {
+                    for next in height + 1..finalized {
+                        proof.push(inner.leaf(next, self.epoch_height, None).await);
+                    }
+                } else {
+                    let child = inner.header_proof(finalized, height + 1);
+                    proof.add_inclusion(child, leaf.qc().clone(), None);
+                }
+                return Ok(proof);
+            }
+            if finalized == height + 2 {
                 tracing::info!(
                     height,
                     finalized,
                     "path to finalized is shorter than path to QC-chain, using finalized"
                 );
+                proof.push(child);
                 return Ok(proof);
             }
         }
@@ -1206,15 +1239,8 @@ impl Client for TestClient {
 
         ensure!(height < root);
 
-        let mt = &inner.merkle_trees[root];
-        tracing::info!(height, root = %mt.commitment(), "get proof from Merkle tree");
-        let proof = mt.lookup(height as u64).expect_ok().unwrap().1;
-        let header = inner
-            .leaf(height, self.epoch_height, None)
-            .await
-            .header()
-            .clone();
-        Ok(HeaderProof::new(header, proof))
+        tracing::info!(height, root, "get proof from Merkle tree");
+        Ok(inner.header_proof(root, height))
     }
 
     async fn get_leaves_in_range(
