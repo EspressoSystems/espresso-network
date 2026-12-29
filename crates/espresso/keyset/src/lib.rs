@@ -31,6 +31,7 @@ pub struct KeySetOptions {
         long,
         name = "MNEMONIC",
         env = "ESPRESSO_NODE_KEY_MNEMONIC",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
@@ -64,6 +65,7 @@ pub struct KeySetOptions {
     #[clap(
         long,
         env = "ESPRESSO_NODE_PRIVATE_STAKING_KEY",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
@@ -75,6 +77,7 @@ pub struct KeySetOptions {
     #[clap(
         long,
         env = "ESPRESSO_NODE_PRIVATE_STATE_KEY",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
@@ -86,6 +89,7 @@ pub struct KeySetOptions {
     #[clap(
         long,
         env = "ESPRESSO_NODE_PRIVATE_X25519_KEY",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
@@ -97,6 +101,7 @@ pub struct KeySetOptions {
     #[clap(
         long,
         env = "ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
@@ -108,6 +113,7 @@ pub struct KeySetOptions {
     #[clap(
         long,
         env = "ESPRESSO_NODE_PRIVATE_ED448_KEY",
+        hide_env_values = true,
         conflicts_with = "KEY_FILE"
     )]
     #[derivative(Debug = "ignore")]
