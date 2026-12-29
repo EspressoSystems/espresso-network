@@ -4002,6 +4002,43 @@ mod tests {
         Ok(())
     }
 
+    /// The JSON store of all validators keeps each validator's SLH-DSA and Ed448 keys.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_store_and_load_all_validators_keeps_slh_dsa_and_ed448_keys<
+        P: TestablePersistence,
+    >(
+        _p: PhantomData<P>,
+    ) -> anyhow::Result<()> {
+        let tmp = P::tmp_storage().await;
+        let mut opt = P::options(&tmp);
+        let storage = opt.create().await.unwrap();
+
+        let validators = validators_with_both_keys().map(|v| RegisteredValidator {
+            ed448_key: Some(hotshot_contract_adapter::stake_table::Ed448KeyBytes::from(
+                [v.account[0].wrapping_add(80); 57],
+            )),
+            ..v
+        });
+        let epoch = EpochNumber::new(10);
+        storage
+            .store_all_validators(
+                epoch,
+                validators.iter().map(|v| (v.account, v.clone())).collect(),
+            )
+            .await?;
+
+        let mut expected = validators.to_vec();
+        expected.sort_by_key(|v| v.account);
+        let loaded = storage.load_all_validators(epoch, 0, 100).await?;
+        assert!(
+            loaded
+                .iter()
+                .all(|v| v.slh_dsa_key.is_some() && v.ed448_key.is_some())
+        );
+        assert_eq!(loaded, expected);
+        Ok(())
+    }
+
     /// Non-consecutive decided leaves are delivered as separate events, and only the event of the
     /// directly finalized leaf carries its cert2.
     #[rstest_reuse::apply(persistence_types)]
