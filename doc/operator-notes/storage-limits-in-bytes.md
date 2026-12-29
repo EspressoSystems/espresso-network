@@ -13,3 +13,8 @@ limits that were counts are now also bounded in bytes:
 `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500, a count) is new. It sets the largest leaf range and the
 longest light client leaf proof that a query node serves. Nodes that catch up ask their peers for up to 500 leaves at
 once, so lower it only on a node that no other node lists as a peer.
+
+Consensus storage on Postgres and SQLite no longer keeps the leaf and certificates of every decided view until
+retention, only the newest. What earlier releases left goes as it passes
+`ESPRESSO_NODE_CONSENSUS_STORAGE_TARGET_RETENTION`, about a week by default. On Postgres the table files do not shrink
+without a `VACUUM FULL`.

@@ -2239,6 +2239,29 @@ mod test {
         fn options(storage: &Self::Storage) -> impl PersistenceOptions<Persistence = Self> {
             Options::new(storage.path().into())
         }
+
+        async fn stored_views(&self) -> BTreeMap<&'static str, Vec<u64>> {
+            let inner = self.inner.read().await;
+            [
+                ("anchor_leaf2", inner.decided_leaf2_path()),
+                ("vid_share2", inner.vid2_dir_path()),
+                ("da_proposal2", inner.da2_dir_path()),
+                ("quorum_proposals2", inner.quorum_proposals2_dir_path()),
+                ("state_cert", inner.state_cert_dir_path()),
+                ("decided_cert2", inner.decided_cert2_dir_path()),
+            ]
+            .into_iter()
+            .map(|(table, dir)| {
+                let views = view_files(dir)
+                    .into_iter()
+                    .flatten()
+                    .map(|(view, _)| view.u64())
+                    .sorted()
+                    .collect();
+                (table, views)
+            })
+            .collect()
+        }
     }
 
     #[test]
