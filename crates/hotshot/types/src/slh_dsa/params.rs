@@ -32,6 +32,10 @@ pub trait ParameterSet:
     /// The tag of a certificate's signatures in their `TaggedBase64` form.
     const CERTIFICATE_TAG: &'static str;
 
+    /// The tag of the digest that stands in for a certificate's signatures, in its
+    /// `TaggedBase64` form.
+    const CERTIFICATE_DIGEST_TAG: &'static str;
+
     /// The tag of a dual signature, a BLS and an SLH-DSA signature over the same data, in its
     /// `TaggedBase64` form.
     const DUAL_SIGNATURE_TAG: &'static str;
@@ -74,6 +78,7 @@ macro_rules! parameter_sets {
         impl ParameterSet for $set {
             type PublicKeyBytes = [u8; 2 * $n];
 
+            const CERTIFICATE_DIGEST_TAG: &'static str = concat!("SLH_DSA_", $tag, "_QC_DIGEST");
             const CERTIFICATE_TAG: &'static str = concat!("SLH_DSA_", $tag, "_QC");
             const DUAL_CERTIFICATE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_QC");
             const DUAL_SIGNATURE_TAG: &'static str = concat!("BLS_SLH_DSA_", $tag, "_SIG");

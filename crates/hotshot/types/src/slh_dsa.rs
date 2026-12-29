@@ -71,6 +71,9 @@ pub type SlhDsaSignature = Signature<ConsensusParameterSet>;
 /// Certificate of SLH-DSA signatures of one consensus message.
 pub type SlhDsaQc = Certificate<ConsensusParameterSet>;
 
+/// Digest form of an [`SlhDsaQc`], without its signatures.
+pub type SlhDsaQcDigest = CertificateDigest<ConsensusParameterSet>;
+
 /// An SLH-DSA public key: `PK.seed` and `PK.root`.
 ///
 /// Any bytes of the right length are a public key. Nothing ties a key to a validator until a

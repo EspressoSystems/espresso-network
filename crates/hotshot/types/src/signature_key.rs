@@ -293,6 +293,7 @@ fn bls_pair(qc: &ConsensusQc) -> Result<(BLSSignature, BitVec), SignatureError> 
         ConsensusQc::Bls(signature, signers) => Ok((signature.clone(), signers.clone())),
         ConsensusQc::SlhDsa(_) => Err(not_bls("an SLH-DSA certificate")),
         ConsensusQc::Dual(..) => Err(not_bls("a dual certificate")),
+        ConsensusQc::SlhDsaDigest(_) => Err(not_bls("the digest form of an SLH-DSA certificate")),
     }
 }
 

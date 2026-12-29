@@ -20,7 +20,7 @@ use fips205::{
     traits::{SerDes, Signer},
 };
 use hotshot_types::{
-    consensus_signature::{ConsensusPrivKey, ConsensusSignature},
+    consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     data::{EpochNumber, Leaf2, ViewNumber},
     drb::election::generate_stake_cdf,
     simple_certificate::{
@@ -179,6 +179,23 @@ fn test_reference_slh_dsa_certificate_signatures() {
     reference_test_without_committable("v8", "certificate_signatures_slh_dsa", &Some(qc.clone()));
 
     assert_signed_by(SchemeId::SlhDsa, &qc, &SIGNERS);
+}
+
+/// The digest form of the certificate [`test_reference_slh_dsa_certificate_signatures`] pins.
+#[test_log::test]
+fn test_reference_slh_dsa_certificate_digest() {
+    let full = certificate(SchemeId::SlhDsa, &SIGNERS, &MESSAGE);
+    let ConsensusQc::SlhDsa(certificate) = &full else {
+        panic!("an SLH-DSA committee assembles an SLH-DSA certificate");
+    };
+    let digest = ConsensusQc::SlhDsaDigest(certificate.digest().clone());
+    reference_test_without_committable(
+        "v8",
+        "certificate_signatures_slh_dsa_digest",
+        &Some(digest.clone()),
+    );
+
+    assert_eq!(digest.commitment_bytes(), full.commitment_bytes());
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
