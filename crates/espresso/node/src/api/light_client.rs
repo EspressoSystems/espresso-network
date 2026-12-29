@@ -1009,11 +1009,12 @@ fn chain_too_long(requested: usize, chain_limit: usize) -> Error {
 
 #[cfg(test)]
 mod test {
-    use std::{marker::PhantomData, sync::Mutex};
+    use std::{fmt::Debug, future, marker::PhantomData, sync::Mutex};
 
     use axum::{Router, extract::Path, http::HeaderMap, routing::get};
     use committable::Committable;
     use disco_types::error::Error;
+    use espresso_api::{error::AvailabilityError, v1};
     use espresso_types::BLOCK_MERKLE_TREE_HEIGHT;
     use futures::future::join_all;
     use hotshot_query_service::{
@@ -1061,7 +1062,9 @@ mod test {
     use super::*;
     use crate::{
         api::{
+            ApiState, StorageState,
             data_source::{Provider, testing::TestableSqlDataSource},
+            state::NodeApiStateImpl,
             test::sql_data_sources,
         },
         request_response::data_source::RequestStorage,
@@ -2139,7 +2142,7 @@ mod test {
     async fn inclusion_data_source<D: TestableSqlDataSource>(
         state_end: u64,
         cert2_heights: &[u64],
-    ) -> (impl Sized, D, Vec<LeafQueryData<SeqTypes>>) {
+    ) -> (D::Storage, D, Vec<LeafQueryData<SeqTypes>>) {
         let storage = D::create_storage().await;
         let ds = D::create(D::persistence_options(&storage), Default::default(), false)
             .await
@@ -2279,6 +2282,79 @@ mod test {
         .await
         .unwrap_err();
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A node that stripped an epoch has neither the signatures of a leaf in it nor the leaf's cert2.
+    /// It still proves the leaf by hashes: under a later leaf that the client trusts, or under the
+    /// last block of the epoch, whose cert2 it keeps whole.
+    #[apply(sql_data_sources)]
+    async fn test_inclusion_of_stripped_leaves<D: TestableSqlDataSource + Debug>(
+        _d: PhantomData<D>,
+    ) {
+        const EPOCH_HEIGHT: u64 = 10;
+        let (storage, ds, leaves) = inclusion_data_source::<D>(13, &[]).await;
+        let signed_cert2 = |height: usize| {
+            let mut cert2 = cert2_for_leaf(&leaves[height]);
+            cert2.signatures = Some(slh_dsa_signatures());
+            cert2
+        };
+        let boundary = signed_cert2(EPOCH_HEIGHT as usize);
+        let mut tx = ds.write().await.unwrap();
+        for height in FIRST_BOUND_HEIGHT..EPOCH_HEIGHT as usize {
+            let cert2 = signed_cert2(height);
+            tx.insert_cert2(height as u64, cert2).await.unwrap();
+        }
+        tx.insert_cert2(EPOCH_HEIGHT, boundary.clone())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let db = D::connect(&D::tmp_options(&storage), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        D::strip_signatures(&db, EPOCH_HEIGHT).await.unwrap();
+
+        // No chain of leaves is long enough to reach the boundary from the leaves below.
+        const CHAIN_LIMIT: usize = 2;
+        let api_state = ApiState::new(future::pending());
+        let node = NodeApiStateImpl::new(Arc::new(StorageState::new(ds, api_state)))
+            .with_small_object_range_limit(CHAIN_LIMIT.try_into().unwrap());
+        for height in FIRST_BOUND_HEIGHT..EPOCH_HEIGHT as usize - CHAIN_LIMIT {
+            let prove = |finalized| {
+                let query = v1::LeafQuery::Height(height as u64);
+                v1::LightClientApi::get_leaf_proof(&node, query, finalized, true)
+            };
+
+            let proof = prove(Some(12)).await.unwrap();
+            assert!(matches!(
+                proof.proof(),
+                FinalityProof::Inclusion { anchor: None, .. }
+            ));
+            let hint = LeafProofHint::assumption(leaves[12].leaf());
+            let proven = proof.verify(hint).await.unwrap();
+            assert!(proven.leaf().has_digest_form(), "leaf {height} is stripped");
+            assert_eq!(proven.hash(), leaves[height].hash());
+
+            let proof = prove(None).await.unwrap();
+            let FinalityProof::Inclusion {
+                anchor: Some(anchor),
+                ..
+            } = proof.proof()
+            else {
+                panic!("leaf {height}: unexpected {:?}", proof.proof());
+            };
+            assert_eq!(anchor.cert2, boundary, "with its signatures");
+            let quorum = AlwaysTrueQuorum::new(EPOCH_HEIGHT);
+            let proven = proof.verify(LeafProofHint::Quorum(&quorum)).await.unwrap();
+            assert_eq!(proven.hash(), leaves[height].hash());
+
+            let err = v1::HotShotAvailabilityApi::get_cert2(&node, height as u64)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref(), Some(AvailabilityError::Stripped(_))),
+                "{err:#}"
+            );
+        }
     }
 
     /// Near the head, where the block Merkle state is not stored yet, a chain of leaves still
