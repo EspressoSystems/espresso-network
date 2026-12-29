@@ -25,10 +25,11 @@ use hotshot_metrics::{Gauge, Metrics};
 use hotshot_types::{
     data::{EpochNumber, digest_form::HasDigestForm, strip::StripSignatures},
     slh_dsa::{ConsensusParameterSet, ParameterSet},
-    traits::node_implementation::NodeType,
+    traits::{block_contents::BlockHeader, node_implementation::NodeType},
     utils::epoch_from_block_number,
 };
 use tokio::time::sleep;
+use versions::SLH_DSA_VERSION;
 
 use super::{
     SqlStorage,
@@ -203,7 +204,10 @@ impl SqlStorage {
         if let Some(stripped) = stripped {
             self.strip_leftovers(stripped).await?;
         }
-        let Some((mut from, newest)) = self.heights_to_strip(stripped).await? else {
+        let Some((mut from, newest)) = self
+            .heights_to_strip::<Types>(stripped, cfg.epoch_height)
+            .await?
+        else {
             return Ok(None);
         };
         let first_height = stripped.map_or_else(
@@ -252,19 +256,29 @@ impl SqlStorage {
         Ok(Some(stripped))
     }
 
-    /// The first height that may have signatures to delete and the height of the newest block, or
-    /// `None` if there are no signatures.
-    async fn heights_to_strip(
+    /// The height to start from and the height of the newest block, or `None` if there are no
+    /// signatures.
+    async fn heights_to_strip<Types>(
         &self,
         stripped: Option<StrippedHeight>,
-    ) -> anyhow::Result<Option<(u64, u64)>> {
+        epoch_height: u64,
+    ) -> anyhow::Result<Option<(u64, u64)>>
+    where
+        Types: NodeType,
+        Header<Types>: QueryableHeader<Types>,
+        Payload<Types>: QueryablePayload<Types>,
+    {
         let mut tx = self.read().await?;
         let pruned = tx.load_pruned_height().await?;
         let Some(stripped) = stripped else {
-            // The certificates before the first signatures are BLS ones, or were never here.
-            return tx
-                .signed_heights(pruned.map_or(1, |height| height + 1))
-                .await;
+            let oldest = pruned.map_or(1, |height| height + 1);
+            let Some((signed, newest)) = tx.signed_heights(oldest).await? else {
+                return Ok(None);
+            };
+            let from = tx
+                .first_height_to_check::<Types>(oldest, signed, epoch_height)
+                .await?;
+            return Ok(Some((from, newest)));
         };
         let from = max(Some(stripped.height), pruned).map_or(1, |height| height + 1);
         let heights = tx.signed_heights(from).await?;
@@ -415,6 +429,43 @@ impl<Mode: TransactionMode> Transaction<Mode> {
         Ok(first
             .zip(newest)
             .map(|(first, newest)| (first as u64, newest as u64)))
+    }
+
+    /// Where the first run starts, if `signed` is the lowest height with signatures.
+    ///
+    /// A node can lack the signatures or the leaves of older SLH-DSA epochs, and store them later.
+    /// They are below the stripped height from then on, so the last block of each such epoch has to
+    /// be checked as well. This goes down to the first epoch after a BLS one, to the `oldest`
+    /// height that is not pruned, or to an epoch whose last leaf is missing, where the run stops.
+    async fn first_height_to_check<Types>(
+        &mut self,
+        oldest: u64,
+        signed: u64,
+        epoch_height: u64,
+    ) -> anyhow::Result<u64>
+    where
+        Types: NodeType,
+        Header<Types>: QueryableHeader<Types>,
+        Payload<Types>: QueryablePayload<Types>,
+    {
+        let mut from = signed;
+        loop {
+            let previous_last = (epoch_from_block_number(from, epoch_height) - 1) * epoch_height;
+            if previous_last < oldest {
+                return Ok(from);
+            }
+            let leaf = self.leaf_row::<Types>(previous_last).await?;
+            if leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.header().version() < SLH_DSA_VERSION)
+            {
+                return Ok(from);
+            }
+            from = max(oldest, previous_last + 1 - epoch_height);
+            if leaf.is_none() {
+                return Ok(from);
+            }
+        }
     }
 
     /// Why the stored cert2 does not prove the stored leaf at `height`, the last block of `epoch`,
@@ -842,6 +893,65 @@ mod test {
             let cert2: Option<Certificate2<MockTypes>> = tx.load_cert2(height).await.unwrap();
             assert_eq!(cert2, None);
         }
+    }
+
+    /// On a node that still fetches old blocks, the first run also checks the epochs before the first
+    /// signatures, as they are below the stripped height after it.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_the_first_run_checks_older_epochs() {
+        let db = TmpDb::init().await;
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        let blocks = chain.blocks();
+        let storage = storage_with(&db, &blocks[11..]).await;
+        store_cert2s(&storage, &chain, 11..=TIP).await;
+
+        for heights in [6..=10, 1..=5] {
+            let missing = unproven(*heights.end() as u64, UnprovenReason::MissingLeaf);
+            assert_eq!(strip(&storage, 0).await, Some(missing));
+            // Blocks fetched as a range come without signatures.
+            let mut fetched = blocks[heights].to_vec();
+            for block in &mut fetched {
+                block.leaf = block.leaf.clone().into_digest_form();
+            }
+            store_leaves(&storage, &fetched).await;
+        }
+        for height in [5, 10] {
+            let missing = unproven(height, UnprovenReason::MissingCert2);
+            assert_eq!(strip(&storage, 0).await, Some(missing));
+            store_cert2s(&storage, &chain, [height]).await;
+        }
+        assert_eq!(strip(&storage, 0).await, None);
+        assert_eq!(stripped_height(&storage).await, Some(15));
+    }
+
+    /// Epochs with BLS signatures are not checked, so their blocks may be missing.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_the_first_run_does_not_check_bls_epochs() {
+        let db = TmpDb::init().await;
+        let bls = chain_to(5, SchemeId::Bls).await;
+        let slh_dsa = chain_to(TIP, SchemeId::SlhDsa).await;
+        let storage = storage_with(&db, &bls.blocks()[5..]).await;
+        store_leaves(&storage, &slh_dsa.blocks()[6..]).await;
+        store_cert2s(&storage, &slh_dsa, 6..=TIP).await;
+
+        assert_eq!(strip(&storage, 0).await, None);
+        assert_eq!(stripped_height(&storage).await, Some(15));
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_the_first_run_does_not_check_pruned_epochs() {
+        let db = TmpDb::init().await;
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        let mut storage = storage_with(&db, chain.blocks()).await;
+        storage.set_pruning_config(Default::default());
+        store_cert2s(&storage, &chain, 1..=TIP).await;
+        storage
+            .prune_data_batch(&PrunerCfg::default(), 7)
+            .await
+            .unwrap();
+
+        assert_eq!(strip(&storage, 0).await, None);
+        assert_eq!(stripped_height(&storage).await, Some(15));
     }
 
     /// The pruner deletes everything up to its height, with the cert2s stripping kept. The next run

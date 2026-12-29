@@ -37,6 +37,9 @@ block. The metrics are 0 otherwise.
   signatures were changed. The stored data is corrupted or forged. The node logs an error that says what differs, and
   changes nothing.
 
+A node that still fetches old blocks deletes nothing until it has the last block of each older 0.8 epoch, or of each one
+above its pruned height. Until then it shows one of the missing heights.
+
 To repair a mismatch at height `H`, compare the leaf hashes in the log with `parent_leaf_commitment` in the header of
 block `H + 1` from a node that you trust (`/v1/availability/header/{H + 1}`):
 
