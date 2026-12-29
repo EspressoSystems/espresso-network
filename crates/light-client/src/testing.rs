@@ -142,8 +142,11 @@ pub async fn custom_leaf_chain_with_upgrades(
     custom_leaf_chain(Upgrade::new(base, old_version), range, |proposal| {
         let height = proposal.block_header.height();
         if let Some(step) = steps.iter().rfind(|step| step.height <= height) {
+            let block_merkle_tree_root = proposal.block_header.block_merkle_tree_root();
             proposal.block_header = step.header.clone();
             *proposal.block_header.height_mut() = height;
+            *proposal.block_header.block_merkle_tree_root_mut() = block_merkle_tree_root;
+            bind_header_to_parent(&mut proposal.block_header, &proposal.justify_qc);
         }
         proposal.upgrade_certificate = steps
             .iter()
@@ -229,6 +232,10 @@ pub async fn custom_leaf_chain(
             .proposal
             .block_header
             .block_merkle_tree_root_mut() = block_merkle_tree.commitment();
+        bind_header_to_parent(
+            &mut quorum_proposal.proposal.block_header,
+            &quorum_proposal.proposal.justify_qc,
+        );
         quorum_proposal.proposal.view_number = ViewNumber::new(height);
         map(&mut quorum_proposal.proposal);
         let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
@@ -250,6 +257,13 @@ pub async fn custom_leaf_chain(
     }
 
     leaves
+}
+
+/// Name the leaf `justify_qc` certifies as the parent, in a header of a version that has the field.
+fn bind_header_to_parent(header: &mut Header, justify_qc: &QuorumCertificate2<SeqTypes>) {
+    if let Some(parent_leaf) = header.parent_leaf_commitment_mut() {
+        *parent_leaf = justify_qc.data.leaf_commit;
+    }
 }
 
 /// Construct a valid leaf chain during which the epoch advances.
