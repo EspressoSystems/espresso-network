@@ -3557,12 +3557,7 @@ where
         let proof = <Self as v1::LightClientApi>::get_header_proof(self, root, query)
             .await
             .map_err(to_status)?;
-        Ok(tonic::Response::new(
-            proto::LightClientHeaderProofResponse {
-                header: Some(proof.header().into()),
-                proof: Some(proof.proof().into()),
-            },
-        ))
+        Ok(tonic::Response::new((&proof).into()))
     }
 
     async fn get_light_client_stake_table(

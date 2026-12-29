@@ -27,6 +27,7 @@ use hotshot_query_service_types::{
 };
 use hotshot_types::{
     addr::NetAddr,
+    consensus_signature::ConsensusQc,
     data::{
         EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment, VidCommon, ViewNumber,
         vid_commitment,
@@ -37,6 +38,7 @@ use hotshot_types::{
     simple_vote::{
         NextEpochQuorumData2, QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data,
     },
+    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaQc},
     stake_table::{StakeTableEntry, supermajority_threshold},
     traits::{
         block_contents::{BlockPayload as _, EncodeBytes},
@@ -297,6 +299,23 @@ pub async fn custom_epoch_change_leaf_chain(
         }
     })
     .await
+}
+
+/// SLH-DSA signatures by a new key, over a message no certificate is for.
+///
+/// Unlike no signatures, they give a certificate a digest form.
+pub fn slh_dsa_signatures() -> ConsensusQc {
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let entries = [StakeTableEntry {
+        stake_key: key.public_key(),
+        stake_amount: U256::ONE,
+    }];
+    let params = CertificateParams {
+        entries: &entries,
+        threshold: U256::ONE,
+    };
+    let signatures = BTreeMap::from([(0, key.sign(b"any message").unwrap())]);
+    ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
 }
 
 /// The epoch height for the chains [`custom_leaf_chain`] builds.
