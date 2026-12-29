@@ -31,7 +31,7 @@ pub fn parse_x25519_key(s: &str) -> Result<x25519::PublicKey, String> {
 }
 
 pub fn parse_x25519_priv_key(s: &str) -> Result<x25519::SecretKey, Tb64Error> {
-    TaggedBase64::parse(s)?.try_into()
+    s.parse()
 }
 
 /// Parses `--slh-dsa-private-key` without quoting a rejected value: clap's own error for a value
