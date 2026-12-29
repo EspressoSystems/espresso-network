@@ -20,10 +20,11 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vbs::version::Version;
-use versions::DRB_AND_HEADER_UPGRADE_VERSION;
+use versions::{DRB_AND_HEADER_UPGRADE_VERSION, DRB_FIX_VERSION};
 
 use crate::{
     HotShotConfig,
+    simple_certificate::QuorumCertificate2,
     traits::{
         node_implementation::NodeType,
         storage::{LoadDrbProgressFn, StoreDrbProgressFn},
@@ -92,6 +93,25 @@ pub type DrbSeedInput = [u8; 32];
 
 /// Alias for DRB result from `compute_drb_result`.
 pub type DrbResult = [u8; 32];
+
+/// The seed of the DRB run that starts from an epoch root, from the root's `justify_qc` and the
+/// version of its header.
+///
+/// # Errors
+/// If the signatures of `root_qc` do not serialize.
+pub fn drb_seed<TYPES: NodeType>(
+    root_qc: &QuorumCertificate2<TYPES>,
+    root_version: Version,
+) -> bincode::Result<DrbSeedInput> {
+    let input = bincode::serialize(&root_qc.signatures)?;
+    if root_version >= DRB_FIX_VERSION {
+        return Ok(Sha256::digest(&input).into());
+    }
+    let mut seed = [0; 32];
+    let len = input.len().min(32);
+    seed[..len].copy_from_slice(&input[..len]);
+    Ok(seed)
+}
 
 // TODO: Use `HASHES_PER_SECOND` * `VIEW_TIMEOUT` * `DRB_CALCULATION_NUM_VIEW` to calculate this
 // once we bench the hash time.

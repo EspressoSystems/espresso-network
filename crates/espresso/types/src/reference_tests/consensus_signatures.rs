@@ -22,7 +22,7 @@ use fips205::{
 use hotshot_types::{
     consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     data::{EpochNumber, Leaf2, ViewNumber},
-    drb::election::generate_stake_cdf,
+    drb::{drb_seed, election::generate_stake_cdf},
     simple_certificate::{
         Certificate1, LatestTimeoutSignatures, SimpleCertificate, Threshold, TimeoutCertificate3,
         TimeoutEvidence, TimeoutSignatures, UpgradeCertificate2,
@@ -35,7 +35,6 @@ use hotshot_types::{
     },
 };
 use pretty_assertions::assert_eq;
-use sha2::{Digest, Sha256};
 use vbs::version::Version;
 use versions::version;
 
@@ -128,15 +127,15 @@ async fn test_reference_certificate_commitments() {
     );
 }
 
-/// The bytes `EpochMembershipCoordinator` turns into the DRB seed of an epoch, from the
-/// certificate of the epoch root.
+/// The DRB seed of an epoch, from the certificate of the epoch root.
 #[test_log::test]
 fn test_reference_drb_seed() {
-    let input = bincode::serialize(&reference_justify_qc(SchemeId::Bls).signatures).unwrap();
+    let root_qc = reference_justify_qc(SchemeId::Bls);
 
-    assert_eq!(hex::encode(Sha256::digest(&input)), REFERENCE_DRB_SEED);
-    // Before `DRB_FIX_VERSION` the seed is the first 32 bytes.
-    assert_eq!(hex::encode(&input[..32]), REFERENCE_DRB_SEED_LEGACY);
+    let seed = drb_seed(&root_qc, version(0, 7)).unwrap();
+    assert_eq!(hex::encode(seed), REFERENCE_DRB_SEED);
+    let seed = drb_seed(&root_qc, version(0, 4)).unwrap();
+    assert_eq!(hex::encode(seed), REFERENCE_DRB_SEED_LEGACY);
 }
 
 #[test_log::test]
@@ -223,12 +222,8 @@ async fn test_reference_slh_dsa_certificate_commitments() {
 /// An SLH-DSA epoch root only follows `DRB_FIX_VERSION`, so the seed is always the digest.
 #[test_log::test]
 fn test_reference_slh_dsa_drb_seed() {
-    let input = bincode::serialize(&reference_justify_qc(SchemeId::SlhDsa).signatures).unwrap();
-
-    assert_eq!(
-        hex::encode(Sha256::digest(&input)),
-        REFERENCE_SLH_DSA_DRB_SEED
-    );
+    let seed = drb_seed(&reference_justify_qc(SchemeId::SlhDsa), version(0, 8)).unwrap();
+    assert_eq!(hex::encode(seed), REFERENCE_SLH_DSA_DRB_SEED);
 }
 
 #[test_log::test]
