@@ -394,7 +394,7 @@
 <a href=#394 id=394 data-nosnippet>394</a>    <span class="kw">let </span>telemetry_log_filter: Arc&lt;String&gt; = Arc::new(opts.log_filter.clone());
 <a href=#395 id=395 data-nosnippet>395</a>    <span class="kw">let </span>rate_limit_warned: Arc&lt;AtomicBool&gt; = Arc::new(AtomicBool::new(<span class="bool-val">false</span>));
 <a href=#396 id=396 data-nosnippet>396</a>
-<a href=#397 id=397 data-nosnippet>397</a>    <span class="kw">let </span>instance = instance_id(company_name, node_name, token.pubkey_str());
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="kw">let </span>instance = instance_id(company_name, node_name, token.instance_key());
 <a href=#398 id=398 data-nosnippet>398</a>
 <a href=#399 id=399 data-nosnippet>399</a>    <span class="kw">let </span>logger_provider = <span class="kw">if </span>logs_on {
 <a href=#400 id=400 data-nosnippet>400</a>        <span class="prelude-val">Some</span>(build_logger_provider(
