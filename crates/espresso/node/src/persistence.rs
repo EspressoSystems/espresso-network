@@ -13,8 +13,13 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_trait::async_trait;
-use espresso_types::v0_3::{ChainConfig, RegisteredValidator};
-use hotshot_types::signature_key::BLSPubKey;
+use espresso_types::{
+    SeqTypes,
+    v0_3::{ChainConfig, RegisteredValidator},
+};
+use hotshot_types::{
+    data::ViewNumber, event::LeafInfo, signature_key::BLSPubKey, simple_certificate::Certificate2,
+};
 
 pub mod fs;
 pub mod no_storage;
@@ -160,6 +165,27 @@ impl RegisteredValidatorPreSchnorrOption {
             slh_dsa_key: None,
         }
     }
+}
+
+/// Each cert2 with the view of the leaf it finalizes. That is the leaf at its block number: the
+/// view of a re-vote's cert2 is later than its leaf's.
+fn cert2s_by_leaf_view<'a, C>(
+    leaf_chain: &[(&LeafInfo<SeqTypes>, C)],
+    cert2s: Vec<&'a Certificate2<SeqTypes>>,
+) -> Vec<(ViewNumber, &'a Certificate2<SeqTypes>)> {
+    cert2s
+        .into_iter()
+        .filter_map(|cert2| {
+            let height = cert2.data.block_number;
+            let leaf = leaf_chain
+                .iter()
+                .find(|(info, _)| info.leaf.height() == height);
+            if leaf.is_none() {
+                tracing::warn!(height, "cert2 without a decided leaf; not stored");
+            }
+            leaf.map(|(info, _)| (info.leaf.view_number(), cert2))
+        })
+        .collect()
 }
 
 /// Update a `NetworkConfig` that may have originally been persisted with an old version.
@@ -1715,7 +1741,7 @@ mod tests {
                     leaf_chain
                         .iter()
                         .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                    None,
+                    vec![],
                     &consumer,
                 )
                 .await
@@ -2162,6 +2188,7 @@ mod tests {
                 .collect(),
             cert1: chain[1].1.clone(),
             cert2: Some(cert2.clone()),
+            boundary_cert2s: vec![],
         };
         storage
             .persist_event(&decide, &NullEventConsumer)
@@ -2193,7 +2220,11 @@ mod tests {
         // stored without a cert2, and {4, 5} is the newest.
         let boundary = cert2_for(&chain[1].0);
         let newest = cert2_for(&chain[5].0);
-        for (range, cert2) in [(0..2, Some(&boundary)), (2..4, None), (4..6, Some(&newest))] {
+        for (range, cert2s) in [
+            (0..2, vec![&boundary]),
+            (2..4, vec![]),
+            (4..6, vec![&newest]),
+        ] {
             let leaves = chain[range]
                 .iter()
                 .rev()
@@ -2204,7 +2235,7 @@ mod tests {
                     leaves
                         .iter()
                         .map(|(info, qc)| (info, CertificatePair::non_epoch_change(qc.clone()))),
-                    cert2,
+                    cert2s,
                     &NullEventConsumer,
                 )
                 .await
@@ -4095,7 +4126,7 @@ mod tests {
                     &leaf_info(newest_leaf),
                     CertificatePair::non_epoch_change(newest_qc),
                 )],
-                None,
+                vec![],
                 &NullEventConsumer,
             )
             .await
