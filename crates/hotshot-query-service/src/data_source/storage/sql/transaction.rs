@@ -1112,7 +1112,9 @@ impl<Mode: TransactionMode> Transaction<Mode> {
         };
         let sql = format!(
             "SELECT l.height, CAST({size}(l.leaf) + {size}(l.qc) + COALESCE({size}(c.data), 0)
-                    + COALESCE(p.size, 0) AS BIGINT)
+                    + COALESCE(p.size, 0)
+                    + COALESCE((SELECT SUM({size}(s.signatures)) FROM certificate_signatures AS s
+                                WHERE s.height = l.height), 0) AS BIGINT)
              FROM leaf2 AS l
              JOIN header AS h ON h.height = l.height
              LEFT JOIN payload AS p ON p.hash = h.payload_hash AND p.ns_table = h.ns_table

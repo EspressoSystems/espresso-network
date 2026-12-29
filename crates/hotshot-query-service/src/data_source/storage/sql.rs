@@ -1436,13 +1436,16 @@ mod test {
         node_types::TEST_VERSIONS,
         state_types::{TestInstanceState, TestValidatedState},
     };
-    use hotshot_types::{simple_certificate::Certificate2, traits::signature_key::SchemeId};
+    use hotshot_types::{
+        simple_certificate::Certificate2, slh_dsa::SignaturesDigest,
+        traits::signature_key::SchemeId,
+    };
     use jf_merkle_tree_compat::{
         MerkleTreeScheme, ToTraversalPath, UniversalMerkleTreeScheme, prelude::UniversalMerkleTree,
     };
     use tokio::time::sleep;
 
-    use super::{testing::TmpDb, *};
+    use super::{queries::signatures::CertificateSource, testing::TmpDb, *};
     use crate::{
         availability::{BlockQueryData, LeafId, LeafQueryData},
         data_source::storage::{
@@ -2963,13 +2966,12 @@ mod test {
             leaf.leaf.block_header_mut().block_number = height;
             tx.insert_leaf(&leaf).await.unwrap();
         }
-        // Block 3 alone is over the limit, with a certificate that does not compress.
-        let large = (1..20_000u64)
-            .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
-            .collect::<String>();
-        query("UPDATE leaf2 SET qc = $1 WHERE height = 3")
-            .bind(serde_json::json!(large))
-            .execute(tx.as_mut())
+        // Block 3 alone is over the limit, with signatures that do not compress.
+        let signatures = (1..20_000u64)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes())
+            .collect::<Vec<_>>();
+        let digest = SignaturesDigest([3; 32]);
+        tx.insert_signatures(3, CertificateSource::Leaf, [(digest, signatures)].into())
             .await
             .unwrap();
         tx.commit().await.unwrap();
