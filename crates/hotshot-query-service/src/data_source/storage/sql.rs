@@ -941,7 +941,8 @@ impl SqlStorage {
     ///
     /// `from` is the category's cursor. `to` comes from probing storage for the first height at or
     /// above the cursor that has any rows, so that a span of heights with nothing to delete is
-    /// consumed in one batch.
+    /// consumed in one batch. Certificates and payloads can make a data batch large, so it is also
+    /// bounded in bytes.
     async fn next_batch_window(
         &self,
         pruner: &Pruner<'_>,
@@ -960,7 +961,12 @@ impl SqlStorage {
                     .await?
             },
         };
-        let to = PruneState::batch_end(bound, pruner.cfg.batch_size(), first_present);
+        let mut to = PruneState::batch_end(bound, pruner.cfg.batch_size(), first_present);
+        if let (PruneCategory::Data, Some(first)) = (category, first_present) {
+            to = tx
+                .last_height_within(first, to, pruner.cfg.batch_bytes())
+                .await?;
+        }
         Ok((from, to))
     }
 
@@ -2906,6 +2912,58 @@ mod test {
         let mut tx = storage.read().await.unwrap();
         assert_eq!(tx.load_pruned_height().await.unwrap(), Some(5009));
         assert_eq!(pruned_height_gauge(&storage, "data_height"), 5009);
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_pruning_batch_is_bounded_in_bytes() {
+        let db = TmpDb::init().await;
+        let mut storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let mut leaf = LeafQueryData::<MockTypes>::genesis(
+            &TestValidatedState::default(),
+            &TestInstanceState::default(),
+            TEST_VERSIONS.test,
+        )
+        .await;
+        let mut tx = storage.write().await.unwrap();
+        for height in 0..10 {
+            leaf.leaf.block_header_mut().block_number = height;
+            tx.insert_leaf(&leaf).await.unwrap();
+        }
+        // Block 3 alone is over the limit, with a certificate that does not compress.
+        let large = (1..20_000u64)
+            .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect::<String>();
+        query("UPDATE leaf2 SET qc = $1 WHERE height = 3")
+            .bind(serde_json::json!(large))
+            .execute(tx.as_mut())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let cfg = PrunerCfg::new().with_batch_bytes(100_000);
+        storage.set_pruning_config(cfg.clone());
+        let mut pruner = Some(Pruner {
+            data: PruneState {
+                min_height: 0,
+                target_height: 10,
+                minimum_retention_height: 10,
+            },
+            state: PruneState {
+                min_height: 0,
+                target_height: 0,
+                minimum_retention_height: 0,
+            },
+            cfg: &cfg,
+            extra_pruning: false,
+        });
+        let mut batch_ends = vec![];
+        while let Some(height) = storage.prune(&mut pruner).await.unwrap() {
+            batch_ends.push(height);
+        }
+        assert_eq!(batch_ends, [2, 3, 9]);
+        assert_eq!(storage.get_minimum_height().await.unwrap(), None);
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]

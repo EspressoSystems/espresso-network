@@ -23,6 +23,7 @@ pub struct PrunerCfg {
     state_minimum_retention: Duration,
     state_target_retention: Duration,
     batch_size: u64,
+    batch_bytes: u64,
     max_usage: u16,
     interval: Duration,
     incremental_vacuum_pages: u64,
@@ -146,6 +147,11 @@ impl PrunerCfg {
         self
     }
 
+    pub fn with_batch_bytes(mut self, batch_bytes: u64) -> Self {
+        self.batch_bytes = batch_bytes;
+        self
+    }
+
     pub fn with_max_usage(mut self, max_usage: u16) -> Self {
         self.max_usage = max_usage;
         self
@@ -208,6 +214,14 @@ impl PrunerCfg {
         self.batch_size
     }
 
+    /// Most bytes of certificates and payloads to remove in a single pruning operation.
+    ///
+    /// This applies together with [`batch_size`](Self::batch_size). A batch always holds at least
+    /// one block.
+    pub fn batch_bytes(&self) -> u64 {
+        self.batch_bytes
+    }
+
     /// Maximum disk usage (in basis points).
     ///
     /// Pruning stops once the disk usage falls below this value, even if
@@ -247,6 +261,8 @@ impl Default for PrunerCfg {
             // 7 days
             state_target_retention: Duration::from_secs(7 * 24 * 3600),
             batch_size: 100,
+            // 100 MB
+            batch_bytes: 100_000_000,
             // 80%
             max_usage: 8000,
             // 1.5 hour
