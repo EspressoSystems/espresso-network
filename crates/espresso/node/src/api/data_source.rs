@@ -691,7 +691,8 @@ pub mod testing {
     use espresso_types::BlockMerkleTree;
     use hotshot_query_service::{
         data_source::storage::{
-            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage, pruning::StrippedHeight,
+            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage,
+            pruning::{PrunedHeightDataSource, StrippedHeight},
             sql::StorageConnectionType,
         },
         merklized_state::{
@@ -729,6 +730,7 @@ pub mod testing {
         + 'static
         + MerklizedStateDataSource<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>
         + MerklizedStateHeightPersistence
+        + PrunedHeightDataSource
         + for<'a> VersionedDataSource<
             ReadOnly<'a>: AvailabilityStorage<SeqTypes> + NodeStorage<SeqTypes>,
             Transaction<'a>: UpdateAvailabilityStorage<SeqTypes>
