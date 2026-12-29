@@ -716,22 +716,23 @@ impl Persistence {
                         .bind(to_view_i64),
                 )
                 .await?;
-                tx.execute(
-                    query("DELETE FROM decided_cert2 where view >= $1 AND view < $2")
-                        .bind(from_view_i64)
-                        .bind(to_view_i64),
-                )
-                .await?;
 
-                // Clean up leaves, but do not delete the most recent one (all leaves with a view
-                // number less than the given value). This is necessary to ensure that, in case of
-                // a restart, we can resume from the last decided leaf.
-                tx.execute(
-                    query("DELETE FROM anchor_leaf2 WHERE view >= $1 AND view < $2")
+                // Clean up leaves and their cert2s, but do not delete the most recent one. This is
+                // necessary to ensure that, in case of a restart, we can resume from the last
+                // decided leaf. It takes the place of the one the previous pass kept, at the old
+                // cursor (NULL before the first pass). Views in between are left alone: a leaf
+                // stored there since the read above has not been processed.
+                for table in ["decided_cert2", "anchor_leaf2"] {
+                    tx.execute(
+                        query(&format!(
+                            "DELETE FROM {table} WHERE view = $1 OR (view >= $2 AND view < $3)"
+                        ))
+                        .bind(last_processed_view)
                         .bind(from_view_i64)
                         .bind(to_view_i64),
-                )
-                .await?;
+                    )
+                    .await?;
+                }
 
                 tx.commit().await?;
                 Ok(())
@@ -2562,6 +2563,19 @@ mod testing {
         #[allow(refining_impl_trait)]
         fn options(db: &Self::Storage) -> Options {
             Options(super::super::tmp_options(db))
+        }
+
+        async fn stored_views(&self) -> BTreeMap<&'static str, Vec<u64>> {
+            let mut tx = self.db.read().await.unwrap();
+            let mut views = BTreeMap::new();
+            for table in PRUNE_TABLES {
+                let rows = query_as::<(i64,)>(&format!("SELECT view FROM {table} ORDER BY view"))
+                    .fetch_all(tx.as_mut())
+                    .await
+                    .unwrap();
+                views.insert(*table, rows.into_iter().map(|(v,)| v as u64).collect());
+            }
+            views
         }
     }
 }
