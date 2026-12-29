@@ -2016,7 +2016,9 @@ mod tests {
         sol_types::SolValue,
     };
     use espresso_types::testing::TestValidator;
-    use hotshot_contract_adapter::sol_types::{FeeContract, StakeTableV2, StakeTableV3};
+    use hotshot_contract_adapter::sol_types::{
+        FeeContract, StakeTableV2, StakeTableV3, StakeTableV4,
+    };
 
     use super::*;
     use crate::{
@@ -2355,8 +2357,8 @@ mod tests {
         )
         .await?;
 
-        // Use V3 interface even for older contracts (V3 ABI is a superset)
-        let stake_table = StakeTableV3::new(stake_table_proxy_addr, &provider);
+        // Use V4 interface even for older contracts (V4 ABI is a superset)
+        let stake_table = StakeTableV4::new(stake_table_proxy_addr, &provider);
 
         let accounts = provider.get_accounts().await?;
         let validators = [
@@ -6008,8 +6010,9 @@ mod tests {
         ) -> Result<Address> {
             let validator =
                 TestValidator::random_update_keys(stack.owner, 500).with_x25519_key([7u8; 32]);
-            // The V3 binding encodes `registerValidatorV2` the same way as the V2 binding.
-            let st = StakeTableV3::new(stack.proxy, provider);
+            // The V4 binding encodes `registerValidatorV2` and `registerValidatorV3` the same way
+            // as the V2 and V3 bindings.
+            let st = StakeTableV4::new(stack.proxy, provider);
             let receipt = match stack.major {
                 2 => {
                     st.registerValidatorV2(

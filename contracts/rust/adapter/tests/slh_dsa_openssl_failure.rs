@@ -89,7 +89,7 @@ fn authenticate_v4_events(
 
     let registration = ValidatorRegisteredV4 {
         account,
-        schnorrVK: schnorr_vk.into(),
+        schnorrVK: schnorr_vk,
         commission: 500,
         schnorrSig: schnorr_sig.clone(),
         metadataUri: "https://example.com/metadata".to_string(),
@@ -100,7 +100,7 @@ fn authenticate_v4_events(
     };
     let key_update = ConsensusKeysUpdatedV4 {
         account,
-        schnorrVK: schnorr_vk.into(),
+        schnorrVK: schnorr_vk,
         schnorrSig: schnorr_sig,
         slhDsaVK: key,
         slhDsaSig: sig.clone(),

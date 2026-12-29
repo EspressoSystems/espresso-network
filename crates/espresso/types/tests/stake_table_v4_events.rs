@@ -22,8 +22,10 @@ use espresso_types::{
 use hotshot_contract_adapter::{
     sol_types::{
         EdOnBN254PointSol,
-        StakeTableV3::{Delegated, ValidatorExitV2, ValidatorRegisteredV3},
-        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+        StakeTableV4::{
+            ConsensusKeysUpdatedV4, Delegated, SlhDsaKeyUpdated, ValidatorExitV2,
+            ValidatorRegisteredV3, ValidatorRegisteredV4,
+        },
     },
     stake_table::{SlhDsaKeyBytes, StateSignatureSol, sign_address_schnorr},
 };
@@ -398,8 +400,7 @@ fn rejected_key_update_v4_leaves_the_state_unchanged() {
     unparsable_schnorr_key.schnorrVK = EdOnBN254PointSol {
         x: U256::from(1),
         y: U256::from(1),
-    }
-    .into();
+    };
     assert!(matches!(
         rejected(&state, unparsable_schnorr_key),
         Rejected::Skipped(ExpectedStakeTableError::InvalidSchnorrKey)
@@ -580,7 +581,7 @@ fn json_of_the_v4_events_is_pinned() {
         (
             StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
                 account,
-                schnorrVK: schnorr_vk.into(),
+                schnorrVK: schnorr_vk,
                 commission: 250,
                 schnorrSig: Bytes::from_static(&[0xaa, 0xbb]),
                 metadataUri: "https://example.com".to_string(),
@@ -602,7 +603,7 @@ fn json_of_the_v4_events_is_pinned() {
         (
             StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
                 account,
-                schnorrVK: schnorr_vk.into(),
+                schnorrVK: schnorr_vk,
                 schnorrSig: Bytes::from_static(&[0xaa, 0xbb]),
                 slhDsaVK: FixedBytes([0x33; 32]),
                 slhDsaSig: Bytes::from_static(&[0xcc, 0xdd]),

@@ -32,6 +32,7 @@ use crate::{
         BlockMessage, CatchupEvidence, Certificate1, ConsensusMessage, DedupManifest,
         EpochChangeMessage, Message, MessageType, ProposalFetchMessage, ProposalFetchRequest,
         ReVote, ReVoteMessage, TransactionMessage, Validated,
+        certificate::{CertificateFetchMessage, CertificateId, FetchedCertificate},
         fetch::{Request, Response},
         payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
     },
@@ -418,6 +419,24 @@ async fn proposal_fetch_names_the_epoch_of_a_response_only() {
         Kind::ProposalFetch(ProposalFetchMessage::Request(request)).epoch(),
         None
     );
+}
+
+/// A certificate hint, its request and its response all name the epoch of the
+/// certificate, so each goes out under the node's key in that epoch.
+#[tokio::test]
+async fn certificate_fetch_names_the_epoch_of_its_certificate() {
+    let mut cert2 = test_view().await.cert2;
+    cert2.data.epoch = epoch(5);
+    let id = CertificateId::of_certificate2(&cert2);
+    let response = CertificateFetchMessage::Response(FetchedCertificate::Certificate2(cert2));
+
+    for message in [
+        CertificateFetchMessage::Hint(id),
+        CertificateFetchMessage::Request(id),
+        response,
+    ] {
+        assert_eq!(Kind::CertificateFetch(message).epoch(), Some(epoch(5)));
+    }
 }
 
 /// External messages and payload fetch messages name no epoch.

@@ -4096,6 +4096,7 @@ dependencies = [
  "espresso-types",
  "espresso-utils",
  "ethers-core",
+ "fips205",
  "fluent-asserter",
  "futures",
  "hotshot-contract-adapter",

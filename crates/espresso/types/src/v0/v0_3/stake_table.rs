@@ -10,13 +10,11 @@ use async_lock::{Mutex, RwLock};
 use committable::{Commitment, Committable, RawCommitmentBuilder};
 use derive_more::derive::{From, Into};
 use hotshot_contract_adapter::{
-    sol_types::{
-        StakeTableV3::{
-            CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, Delegated,
-            P2pAddrUpdated, Undelegated, UndelegatedV2, ValidatorExit, ValidatorExitV2,
-            ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3, X25519KeyUpdated,
-        },
-        StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+    sol_types::StakeTableV4::{
+        CommissionUpdated, ConsensusKeysUpdated, ConsensusKeysUpdatedV2, ConsensusKeysUpdatedV4,
+        Delegated, P2pAddrUpdated, SlhDsaKeyUpdated, Undelegated, UndelegatedV2, ValidatorExit,
+        ValidatorExitV2, ValidatorRegistered, ValidatorRegisteredV2, ValidatorRegisteredV3,
+        ValidatorRegisteredV4, X25519KeyUpdated,
     },
     stake_table::SlhDsaKeyBytes,
 };
@@ -512,6 +510,9 @@ pub type IndexedStake = (
 
 #[derive(Clone, derive_more::derive::Debug)]
 pub struct Fetcher {
+    /// Post-replay validator records supplied by committee tests.
+    #[cfg(all(test, feature = "node"))]
+    pub(crate) replayed_state: Option<Arc<crate::StakeTableState>>,
     /// Peers for catching up the stake table
     #[debug(skip)]
     pub(crate) peers: Arc<dyn StateCatchup>,
