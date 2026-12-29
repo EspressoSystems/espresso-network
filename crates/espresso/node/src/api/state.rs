@@ -99,6 +99,8 @@ pub struct NodeApiStateImpl<D> {
     env_vars: std::sync::Arc<Vec<String>>,
     public_node_config: Option<std::sync::Arc<crate::options::PublicNodeConfig>>,
     ranges_concurrency: NonZeroUsize,
+    /// Most leaves in one range response or one leaf proof, and so the memory to build either.
+    small_object_range_limit: usize,
 }
 
 impl<D> NodeApiStateImpl<D> {
@@ -108,11 +110,17 @@ impl<D> NodeApiStateImpl<D> {
             env_vars: std::sync::Arc::new(Vec::new()),
             public_node_config: None,
             ranges_concurrency: NonZeroUsize::new(4).unwrap(),
+            small_object_range_limit: default_small_object_range_limit(),
         }
     }
 
     pub fn with_ranges_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.ranges_concurrency = concurrency;
+        self
+    }
+
+    pub fn with_small_object_range_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.small_object_range_limit = limit.get();
         self
     }
 
@@ -834,7 +842,7 @@ fn validate_ranges(ranges: Vec<Range<u64>>, limit: usize) -> anyhow::Result<Vec<
 // remaining declaration) so a dependency bump that changes the defaults changes enforcement too.
 const NAMESPACE_PROOF_RANGE_LIMIT: u64 = 100;
 
-fn small_object_range_limit() -> usize {
+fn default_small_object_range_limit() -> usize {
     hotshot_query_service::availability::Options::default().small_object_range_limit
 }
 
@@ -876,7 +884,7 @@ where
         from: usize,
         until: usize,
     ) -> anyhow::Result<Vec<LeafQueryData<SeqTypes>>> {
-        enforce_range(from, until, small_object_range_limit())?;
+        enforce_range(from, until, self.small_object_range_limit)?;
         let timeout = FETCH_TIMEOUT;
         let ds = &*self.data_source;
         let stream = ds.get_leaf_range(from..until).await;
@@ -1020,7 +1028,7 @@ where
         from: usize,
         until: usize,
     ) -> anyhow::Result<Vec<VidCommonQueryData<SeqTypes>>> {
-        enforce_range(from, until, small_object_range_limit())?;
+        enforce_range(from, until, self.small_object_range_limit)?;
         let timeout = FETCH_TIMEOUT;
         let ds = &*self.data_source;
         let stream = ds.get_vid_common_range(from..until).await;
@@ -1042,7 +1050,7 @@ where
         &self,
         ranges: Vec<Range<u64>>,
     ) -> anyhow::Result<Vec<LeafQueryData<SeqTypes>>> {
-        let ranges = validate_ranges(ranges, small_object_range_limit())?;
+        let ranges = validate_ranges(ranges, self.small_object_range_limit)?;
 
         // One read when every height is present. A miss falls through to the range endpoints,
         // for their window per height and 404 at the first one missing.
@@ -1088,7 +1096,7 @@ where
         &self,
         ranges: Vec<Range<u64>>,
     ) -> anyhow::Result<Vec<VidCommonQueryData<SeqTypes>>> {
-        let ranges = validate_ranges(ranges, small_object_range_limit())?;
+        let ranges = validate_ranges(ranges, self.small_object_range_limit)?;
 
         let heights: u64 = ranges.iter().map(|range| range.end - range.start).sum();
         if let Ok(mut tx) = self.data_source.read().await
@@ -1268,7 +1276,7 @@ where
 
     async fn get_limits(&self) -> anyhow::Result<HsLimits> {
         Ok(HsLimits {
-            small_object_range_limit: small_object_range_limit(),
+            small_object_range_limit: self.small_object_range_limit,
             large_object_range_limit: large_object_range_limit(),
         })
     }
@@ -3236,7 +3244,7 @@ where
             requested_leaf,
             finalized.map(|f| f as usize),
             fetch_timeout,
-            lc_leaf_proof_chain_limit(),
+            self.small_object_range_limit,
         )
         .await
         .map_err(lc_error)
@@ -3775,14 +3783,6 @@ fn state_cert_error(err: StateCertFetchError) -> anyhow::Error {
         | StateCertFetchError::ValidationError(_)
         | StateCertFetchError::Other(_) => err.into(),
     }
-}
-
-/// Bounds the leaves in a single leaf proof, and so the memory to build and serialize it.
-///
-/// Tracks the `hotshot_query_service` small-object range limit, so a dependency bump that
-/// changes that default changes this bound too.
-fn lc_leaf_proof_chain_limit() -> usize {
-    hotshot_query_service::availability::Options::default().small_object_range_limit
 }
 
 #[async_trait]
@@ -5410,14 +5410,17 @@ mod tests {
 
     #[test]
     fn range_at_limit_is_allowed() {
-        let limit = small_object_range_limit();
+        let limit = default_small_object_range_limit();
         enforce_range(0, limit, limit).unwrap();
         enforce_range(3, limit + 3, limit).unwrap();
     }
 
     #[test]
     fn range_past_limit_is_rejected() {
-        for limit in [small_object_range_limit(), large_object_range_limit()] {
+        for limit in [
+            default_small_object_range_limit(),
+            large_object_range_limit(),
+        ] {
             let err = enforce_range(0, limit + 1, limit).unwrap_err();
             assert!(matches!(
                 err.downcast_ref::<AvailabilityError>(),
@@ -6098,7 +6101,7 @@ mod tests {
     // adopted deliberately rather than silently.
     #[test]
     fn range_limits_track_known_defaults() {
-        assert_eq!(small_object_range_limit(), 500);
+        assert_eq!(default_small_object_range_limit(), 500);
         assert_eq!(large_object_range_limit(), 100);
         assert_eq!(node_window_limit(), 500);
     }
