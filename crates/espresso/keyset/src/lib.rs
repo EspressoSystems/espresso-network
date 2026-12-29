@@ -305,8 +305,10 @@ impl TryFrom<KeySetOptions> for KeySet {
                         .context("key file has malformed ESPRESSO_NODE_PRIVATE_SLH_DSA_KEY")?,
                 );
             }
+            // No release used the deprecated `ESPRESSO_SEQUENCER_` prefix for this key, so
+            // there is no older name to fall back to.
             if ed448.is_none()
-                && let Some(raw) = lookup_key_file_var(&vars, "ESPRESSO_NODE_PRIVATE_ED448_KEY")
+                && let Some(raw) = vars.get("ESPRESSO_NODE_PRIVATE_ED448_KEY")
             {
                 ed448 = Some(
                     parse_ed448_key(raw)
