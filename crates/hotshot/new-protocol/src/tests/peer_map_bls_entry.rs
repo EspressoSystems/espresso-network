@@ -1276,6 +1276,7 @@ fn proposal(view: ViewNumber) -> Proposal<TestTypesDualKey> {
             timestamp_millis: 0,
             random: 0,
             version: Version { major: 0, minor: 1 },
+            parent_leaf_commitment: [0; 32],
         },
         view_number: view,
         epoch: PAST_SWITCH_EPOCH,

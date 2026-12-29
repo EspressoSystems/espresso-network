@@ -1385,6 +1385,7 @@ pub mod node_tests {
                 },
                 random: 1, // arbitrary
                 version: TEST_VERSIONS.test.base,
+                parent_leaf_commitment: [0; 32], // arbitrary
             };
 
             let mut leaf = LeafQueryData::<MockTypes>::genesis(

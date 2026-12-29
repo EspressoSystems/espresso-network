@@ -590,6 +590,7 @@ impl TestData {
                 && length.position(block_number).is_epoch_transition();
 
             if let Some(new_cert1) = prev_new_cert1.take() {
+                proposal.block_header.parent_leaf_commitment = new_cert1.data.leaf_commit.into();
                 proposal.justify_qc = new_cert1;
             }
             // Attach state_cert when justify_qc points at an epoch-root block.

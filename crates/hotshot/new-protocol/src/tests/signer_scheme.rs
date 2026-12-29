@@ -503,6 +503,7 @@ fn epoch_root_header(epoch: u64) -> TestBlockHeader {
         timestamp_millis: 0,
         random: 0,
         version: Version { major: 0, minor: 1 },
+        parent_leaf_commitment: [0; 32],
     }
 }
 

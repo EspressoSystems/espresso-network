@@ -159,7 +159,7 @@ impl Display for TestBlockPayload {
     }
 }
 
-impl<TYPES: NodeType> TestableBlock<TYPES> for TestBlockPayload {
+impl<TYPES: NodeType<BlockHeader = TestBlockHeader>> TestableBlock<TYPES> for TestBlockPayload {
     fn genesis() -> Self {
         Self::genesis()
     }
@@ -190,7 +190,7 @@ impl EncodeBytes for TestBlockPayload {
 }
 
 #[async_trait]
-impl<TYPES: NodeType> BlockPayload<TYPES> for TestBlockPayload {
+impl<TYPES: NodeType<BlockHeader = TestBlockHeader>> BlockPayload<TYPES> for TestBlockPayload {
     type Error = BlockError;
     type Instance = TestInstanceState;
     type Transaction = TestTransaction;
@@ -286,6 +286,9 @@ pub struct TestBlockHeader {
     pub random: u64,
     /// version
     pub version: Version,
+    /// Commitment of the parent leaf, zero at genesis. Any other value fails state validation, as
+    /// it does for an application header that commits to its parent.
+    pub parent_leaf_commitment: [u8; 32],
 }
 
 impl TestBlockHeader {
@@ -324,6 +327,7 @@ impl TestBlockHeader {
             timestamp_millis,
             random,
             version,
+            parent_leaf_commitment: parent_leaf.commit().into(),
         }
     }
 }
@@ -385,6 +389,7 @@ impl<
             timestamp_millis: 0,
             random: 0,
             version,
+            parent_leaf_commitment: [0; 32],
         }
     }
 
@@ -440,6 +445,7 @@ impl Committable for TestBlockHeader {
             .fixed_size_bytes(
                 <TestBlockHeader as BlockHeader<TestTypes>>::payload_commitment(self).as_ref(),
             )
+            .fixed_size_field("parent leaf commitment", &self.parent_leaf_commitment)
             .finalize()
     }
 
