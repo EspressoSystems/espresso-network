@@ -2710,7 +2710,8 @@ pub(crate) mod impl_testable_data_source {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap, future::ready, marker::PhantomData, sync::Arc, time::Duration,
+        collections::BTreeMap, future::ready, marker::PhantomData, num::NonZeroU64, sync::Arc,
+        time::Duration,
     };
 
     use alloy::primitives::{Address, U256};
@@ -2718,18 +2719,22 @@ mod tests {
     use committable::{Commitment, Committable};
     use espresso_api::error::AvailabilityError;
     use espresso_types::{
-        BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
-        FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
+        BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, EpochCommittees,
+        FEE_MERKLE_TREE_HEIGHT, FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState, PubKey,
+        TEST_UPGRADE,
         v0::traits::StateCatchup,
+        v0_3::Fetcher,
         v0_4::{REWARD_MERKLE_TREE_V2_HEIGHT, RewardMerkleTreeV2},
     };
+    use hotshot_example_types::storage_types::TestStorage;
+    use hotshot_metrics::NoMetrics;
     use hotshot_query_service::{
         QueryError,
         availability::LeafQueryData,
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
-                AvailabilityStorage, UpdateAvailabilityStorage,
+                AvailabilityStorage, SerializableRetry, UpdateAvailabilityStorage,
                 pruning::{PrunedHeightDataSource, PrunedHeightStorage, StrippedHeight},
                 sql::StorageConnectionType,
             },
@@ -2737,21 +2742,39 @@ mod tests {
         fetching::provider::TrustedQueryServiceProvider,
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
+        serializable_retry,
+        types::HeightIndexed,
     };
     use hotshot_types::{
-        consensus_signature::ConsensusQc,
+        PeerConfig, ValidatorConfig,
+        consensus_signature::{ConsensusPrivKey, ConsensusQc},
         data::{EpochNumber, ViewChangeEvidence2, ViewNumber, strip::StripSignatures},
-        simple_certificate::{LatestTimeoutSignatures, QuorumCertificate2, TimeoutCertificate3},
-        simple_vote::{QuorumData2, Vote2Data},
-        slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
+        epoch_membership::EpochMembershipCoordinator,
+        message::UpgradeLock,
+        simple_certificate::{
+            LatestTimeoutSignatures, QuorumCertificate2, TimeoutCertificate3, UpgradeCertificate,
+        },
+        simple_vote::{QuorumData2, UpgradeProposalData, VersionedVoteData, Vote2Data},
+        slh_dsa::{
+            CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaPubKey,
+            SlhDsaQc,
+        },
         stake_table::StakeTableEntry,
+        traits::signature_key::{SchemeId, SignatureKey},
+        vote::Certificate as _,
     };
+    use http_client::{Client, StatusCode, Url, error::ClientErr};
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
     use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
-    use tokio::{net::TcpListener, spawn, time::sleep};
+    use test_utils::reserve_tcp_port;
+    use tokio::{
+        net::TcpListener,
+        spawn,
+        time::{sleep, timeout},
+    };
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
@@ -2759,18 +2782,26 @@ mod tests {
     };
 
     use super::{
-        super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
+        super::qs::{
+            Config, SqlStorage, StripCfg, Transaction as SqlTransaction, Write, testing::TmpDb,
+        },
         ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         SignatureStripper, SqlOptions,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
     };
     use crate::{
+        SequencerApiVersion,
         api::{
-            RewardMerkleTreeDataSource,
-            data_source::{Provider, SequencerDataSource, testing::TestableSqlDataSource},
+            self, RewardMerkleTreeDataSource,
+            data_source::{
+                Provider, SequencerDataSource,
+                testing::{TestableSequencerDataSource, TestableSqlDataSource},
+            },
+            test_helpers::{TestNetwork, TestNetworkConfigBuilder},
         },
-        catchup::{CatchupStorage, SqlStateCatchup},
+        catchup::{CatchupStorage, SqlStateCatchup, StatePeers},
+        testing::TestConfigBuilder,
     };
 
     async fn write_fee_state(storage: &SqlStorage, account: FeeAccount, balance: u64, height: u64) {
@@ -3801,6 +3832,151 @@ mod tests {
         let stripped = leaves[5].clone().strip_signatures().0;
         assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
         assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
+    }
+
+    /// A node that stripped an epoch still serves the leaves that catchup asks for near its end, over
+    /// HTTP and over request-response: the epoch root, the first transition block and the last block.
+    /// Each comes in digest form, as do the timeout and upgrade certificates on the way to the last
+    /// block, whose cert2 proves them.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_catchup_from_a_stripped_node() {
+        /// The last block of the first epoch, which the test network does not get to by itself.
+        const LAST: u64 = 10_000;
+        let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
+        let db = TmpDb::init().await;
+        let config = TestNetworkConfigBuilder::<5, _, _>::with_num_nodes()
+            .api_config(DataSource::options(&db, api::Options::with_port(port)))
+            .network_config(TestConfigBuilder::default().build())
+            .build();
+        let network = TestNetwork::new(config, TEST_UPGRADE).await;
+        let cfg = Config::try_from(&tmp_options(&db)).unwrap();
+        let storage = SqlStorage::connect(cfg, StorageConnectionType::Query)
+            .await
+            .unwrap();
+
+        let leaves = slh_dsa_epoch_end(LAST).await;
+        let leaf_at = |height: u64| leaves.iter().find(|leaf| leaf.height() == height).unwrap();
+        let (coordinator, cert2) = slh_dsa_finality(leaf_at(LAST));
+        let mut earlier_cert2 = cert2_finalizing(leaf_at(LAST - 2));
+        earlier_cert2.signatures = Some(slh_dsa_filler(0));
+        serializable_retry!(storage, || async {
+            let mut tx = storage.write().await?;
+            tx.insert_leaf_range(&leaves).await?;
+            tx.insert_cert2(LAST - 2, earlier_cert2.clone()).await?;
+            tx.insert_cert2(LAST, cert2.clone()).await?;
+            Transaction::commit(tx).await
+        })
+        .await
+        .unwrap();
+        let cfg = StripCfg {
+            epoch_height: LAST,
+            retained_epochs: 0,
+        };
+        assert_eq!(storage.strip_signatures(&cfg).await.unwrap(), None);
+
+        let url: Url = format!("http://localhost:{port}").parse().unwrap();
+        let http = StatePeers::<SequencerApiVersion>::from_urls(
+            vec![url.clone()],
+            BackoffParams::default(),
+            Duration::from_secs(5),
+            &NoMetrics,
+        );
+        let providers: [&dyn StateCatchup; 2] =
+            [&http, &network.peers[0].request_response_protocol];
+        for provider in providers {
+            for height in [LAST - 5, LAST - 3, LAST] {
+                let fetch = provider.fetch_leaf(coordinator.clone(), height);
+                let leaf = timeout(Duration::from_secs(60), fetch).await;
+                let stripped = leaf_at(height).leaf().clone().strip_signatures().0;
+                assert_eq!(leaf.expect("no peer served the leaf").unwrap(), stripped);
+            }
+        }
+
+        let client = Client::<ClientErr, SequencerApiVersion>::new(url);
+        for module in ["availability/cert2/9998", "catchup/9998/cert2"] {
+            let cert2 = client.get::<espresso_types::Certificate2<SeqTypes>>(module);
+            assert_eq!(cert2.send().await.unwrap_err().status, StatusCode::GONE);
+        }
+        for module in ["availability/cert2/10000", "catchup/10000/cert2"] {
+            let kept = client.get::<espresso_types::Certificate2<SeqTypes>>(module);
+            assert_eq!(kept.send().await.unwrap(), cert2);
+        }
+    }
+
+    /// The leaves around the end of an epoch at height `last`, up to the first block of the next
+    /// one. Each has SLH-DSA certificates with filler signatures: a QC, and in one leaf each the
+    /// certificate of a timeout and of an upgrade.
+    async fn slh_dsa_epoch_end(last: u64) -> Vec<LeafQueryData<SeqTypes>> {
+        let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+        custom_leaf_chain(upgrade, last - 7..=last + 1, |proposal| {
+            let height = proposal.block_header.height();
+            let filler = slh_dsa_filler(height as u8);
+            proposal.view_change_evidence = (height == last - 2).then(|| timeout_evidence(&filler));
+            proposal.upgrade_certificate = (height == last - 1).then(|| {
+                let data = UpgradeProposalData {
+                    old_version: SLH_DSA_VERSION,
+                    new_version: SLH_DSA_VERSION,
+                    new_version_hash: vec![],
+                    old_version_last_view: ViewNumber::new(last + 10),
+                    new_version_first_view: ViewNumber::new(last + 11),
+                    decide_by: ViewNumber::new(last + 5),
+                };
+                let (commit, view) = (data.commit(), ViewNumber::new(height - 1));
+                UpgradeCertificate::new(data, commit, view, Some(filler.clone()), PhantomData)
+            });
+            proposal.justify_qc.signatures = Some(filler);
+        })
+        .await
+    }
+
+    /// A cert2 for `leaf`, the last block of the first epoch, and a coordinator with the SLH-DSA
+    /// stake table that signed it.
+    fn slh_dsa_finality(
+        leaf: &LeafQueryData<SeqTypes>,
+    ) -> (
+        EpochMembershipCoordinator<SeqTypes>,
+        espresso_types::Certificate2<SeqTypes>,
+    ) {
+        let secret = SlhDsaPrivKey::from_seed(&[9; 48]).unwrap();
+        let key = PubKey::SlhDsa(secret.public_key());
+        let bls =
+            ValidatorConfig::<SeqTypes>::generated_from_seed_indexed([0; 32], 0, U256::ONE, true);
+        let validator = PeerConfig {
+            stake_table_entry: key.stake_table_entry(U256::ONE),
+            ..bls.public_config()
+        };
+        let entries = [validator.stake_table_entry.clone()];
+        let members = vec![validator];
+        let committees = EpochCommittees::new(
+            members.clone(),
+            members,
+            None,
+            Fetcher::mock(),
+            leaf.height(),
+            EpochNumber::new(1),
+        )
+        .unwrap();
+        let coordinator = EpochMembershipCoordinator::new(
+            committees,
+            NonZeroU64::new(leaf.height()).unwrap(),
+            &TestStorage::default(),
+        );
+
+        let data = Vote2Data {
+            leaf_commit: leaf.leaf().commit(),
+            epoch: EpochNumber::new(1),
+            block_number: leaf.height(),
+        };
+        let view = leaf.leaf().view_number();
+        let lock = UpgradeLock::<SeqTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+        let commit = VersionedVoteData::new_infallible(data.clone(), view, &lock).commit();
+        let private_key = ConsensusPrivKey::new(bls.private_key.bls().clone(), Some(secret));
+        let signature = PubKey::sign(&private_key, commit.as_ref(), SchemeId::SlhDsa).unwrap();
+        let params = PubKey::public_parameter(&entries, U256::ONE);
+        let signatures = PubKey::assemble(&params, &BTreeMap::from([(0, signature)])).unwrap();
+        let cert2 =
+            espresso_types::Certificate2::create_signed_certificate(commit, data, signatures, view);
+        (coordinator, cert2)
     }
 
     /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
