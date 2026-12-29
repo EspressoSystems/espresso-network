@@ -619,21 +619,6 @@ impl InnerTestClient {
             let view_offset = self.view_gaps.iter().filter(|&&g| g < i).count() as u64;
             let view_number = ViewNumber::new(i as u64 + view_offset);
 
-            let (quorum, stake_table): (Vec<_>, Vec<_>) =
-                self.quorum_for_epoch(*epoch).iter().cloned().unzip();
-
-            let mut stake_entries = vec![];
-            let mut total_stake = U256::ZERO;
-            for validator in &stake_table {
-                stake_entries.push(StakeTableEntry {
-                    stake_key: validator.stake_table_key.unwrap().into(),
-                    stake_amount: validator.stake,
-                });
-                total_stake += validator.stake;
-            }
-
-            let pp = PubKey::public_parameter(&stake_entries, supermajority_threshold(total_stake));
-
             let upgrade = Upgrade::trivial(self.version_at(i as u64));
             let node_state = NodeState::mock_v3().with_genesis_version(upgrade.base);
             let (justify_qc, mt) = if i == 0 {
@@ -660,7 +645,7 @@ impl InnerTestClient {
             let payload_comm = vid_commitment(
                 &payload.encode(),
                 &ns_table.encode(),
-                quorum.len(),
+                self.quorum_for_epoch(*epoch).len(),
                 upgrade.base,
             );
 
@@ -751,29 +736,7 @@ impl InnerTestClient {
                 },
             };
             let leaf = Leaf2::from_quorum_proposal(&quorum_proposal);
-            let quorum_data = QuorumData2 {
-                leaf_commit: leaf.commit(),
-                epoch: Some(epoch),
-                block_number: Some(i as u64),
-            };
-            let quorum_data_comm = VersionedVoteData::new_infallible(
-                quorum_data,
-                view_number,
-                &UpgradeLock::<SeqTypes>::new(upgrade),
-            )
-            .commit();
-            let signatures = quorum
-                .iter()
-                .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
-                .enumerate()
-                .collect::<BTreeMap<_, _>>();
-            let assembled = PubKey::assemble(&pp, &signatures).unwrap();
-            let qc = QuorumCertificate2::create_signed_certificate(
-                quorum_data_comm,
-                quorum_data,
-                assembled,
-                view_number,
-            );
+            let qc = self.sign_leaf(&leaf, epoch);
 
             // New-protocol finality uses a `Certificate2` over `Vote2Data` instead of a
             // HotStuff2 2-chain.
@@ -797,6 +760,48 @@ impl InnerTestClient {
         }
 
         self.leaves[height].clone()
+    }
+
+    /// The QC over `leaf`, signed by the whole quorum of `epoch`.
+    fn sign_leaf(&mut self, leaf: &Leaf2, epoch: EpochNumber) -> QuorumCertificate2<SeqTypes> {
+        let upgrade = Upgrade::trivial(self.version_at(leaf.height()));
+        let (quorum, stake_table): (Vec<_>, Vec<_>) =
+            self.quorum_for_epoch(*epoch).iter().cloned().unzip();
+
+        let mut stake_entries = vec![];
+        let mut total_stake = U256::ZERO;
+        for validator in &stake_table {
+            stake_entries.push(StakeTableEntry {
+                stake_key: validator.stake_table_key.unwrap().into(),
+                stake_amount: validator.stake,
+            });
+            total_stake += validator.stake;
+        }
+        let pp = PubKey::public_parameter(&stake_entries, supermajority_threshold(total_stake));
+
+        let quorum_data = QuorumData2 {
+            leaf_commit: leaf.commit(),
+            epoch: Some(epoch),
+            block_number: Some(leaf.height()),
+        };
+        let quorum_data_comm = VersionedVoteData::new_infallible(
+            quorum_data,
+            leaf.view_number(),
+            &UpgradeLock::<SeqTypes>::new(upgrade),
+        )
+        .commit();
+        let signatures = quorum
+            .iter()
+            .map(|key| PubKey::sign(key, quorum_data_comm.as_ref(), SchemeId::Bls).unwrap())
+            .enumerate()
+            .collect::<BTreeMap<_, _>>();
+        let assembled = PubKey::assemble(&pp, &signatures).unwrap();
+        QuorumCertificate2::create_signed_certificate(
+            quorum_data_comm,
+            quorum_data,
+            assembled,
+            leaf.view_number(),
+        )
     }
 
     /// A `Certificate2` over `data`, signed by the whole quorum of `data.epoch`.
