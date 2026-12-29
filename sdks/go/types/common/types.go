@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -14,6 +15,14 @@ import (
 )
 
 type TaggedBase64 = tagged_base64.TaggedBase64
+
+// Like json.Unmarshal, but a field that `out` does not have is an error. A header commitment covers
+// every field, so a header decoded without one of them would commit to the wrong value.
+func UnmarshalStrict(b []byte, out any) error {
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(out)
+}
 
 type VidCommon = json.RawMessage
 
@@ -81,7 +90,7 @@ func (i *L1BlockInfo) UnmarshalJSON(b []byte) error {
 	}
 
 	var dec Dec
-	if err := json.Unmarshal(b, &dec); err != nil {
+	if err := UnmarshalStrict(b, &dec); err != nil {
 		return err
 	}
 
@@ -142,7 +151,7 @@ func (r *NsTable) UnmarshalJSON(b []byte) error {
 	}
 
 	var dec Dec
-	if err := json.Unmarshal(b, &dec); err != nil {
+	if err := UnmarshalStrict(b, &dec); err != nil {
 		return err
 	}
 
