@@ -161,24 +161,6 @@ impl TryFrom<[u8; 32]> for SecretKey {
     }
 }
 
-/// Parses the bs58 form. `FromStr` parses the TaggedBase64 form.
-impl TryFrom<&str> for PublicKey {
-    type Error = InvalidPublicKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Ok(Self(cliquenet_types::x25519::PublicKey::try_from(s)?))
-    }
-}
-
-/// Parses the bs58 form. `FromStr` parses the TaggedBase64 form.
-impl TryFrom<&str> for SecretKey {
-    type Error = InvalidSecretKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Ok(Self(cliquenet_types::x25519::SecretKey::try_from(s)?))
-    }
-}
-
 const X25519_PUBLIC_KEY: &str = "X25519_PK";
 
 impl TryFrom<TaggedBase64> for PublicKey {

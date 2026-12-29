@@ -187,14 +187,6 @@ impl FromStr for PublicKey {
     }
 }
 
-impl TryFrom<&str> for PublicKey {
-    type Error = InvalidPublicKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
 impl FromStr for SecretKey {
     type Err = InvalidSecretKey;
 
@@ -203,14 +195,6 @@ impl FromStr for SecretKey {
             .into_vec()
             .map_err(|_| InvalidSecretKey(()))
             .and_then(|v| SecretKey::try_from(v.as_slice()))
-    }
-}
-
-impl TryFrom<&str> for SecretKey {
-    type Error = InvalidSecretKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        s.parse()
     }
 }
 

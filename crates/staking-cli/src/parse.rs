@@ -87,14 +87,6 @@ impl FromStr for Commission {
     }
 }
 
-impl TryFrom<&str> for Commission {
-    type Error = ParseCommissionError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
 impl TryFrom<u16> for Commission {
     type Error = ParseCommissionError;
 
