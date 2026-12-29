@@ -432,14 +432,9 @@ where
     }
 
     async fn load_cert2(&mut self, height: u64) -> QueryResult<Option<Certificate2<Types>>> {
-        let Some((json,)) = query_as("SELECT data FROM cert2 WHERE height = $1")
-            .bind(height as i64)
-            .fetch_optional(self.as_mut())
-            .await?
-        else {
+        let Some(cert2) = self.load_cert2_row(height).await? else {
             return Ok(None);
         };
-        let cert2 = serde_json::from_value(json).decode_error("malformed cert2")?;
         self.restore_signatures(height, CertificateSource::Cert2, cert2)
             .await
             .map(Some)
@@ -450,6 +445,19 @@ impl<Mode> Transaction<Mode>
 where
     Mode: TransactionMode,
 {
+    /// The cert2 as it is in its row, which is the digest form if it has SLH-DSA signatures.
+    pub(in crate::data_source::storage::sql) async fn load_cert2_row<Types: NodeType>(
+        &mut self,
+        height: u64,
+    ) -> QueryResult<Option<Certificate2<Types>>> {
+        let row = query_as("SELECT data FROM cert2 WHERE height = $1")
+            .bind(height as i64)
+            .fetch_optional(self.as_mut())
+            .await?;
+        let cert2 = row.map(|(json,)| serde_json::from_value(json));
+        Ok(cert2.transpose().decode_error("malformed cert2")?)
+    }
+
     async fn load_namespaces<Types>(
         &mut self,
         height: u64,
