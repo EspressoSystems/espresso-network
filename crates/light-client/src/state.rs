@@ -652,48 +652,65 @@ where
             }
         }
 
-        // Only runs with something below their anchor have bulk to fetch; the anchors themselves
-        // are fetched with a proof.
+        // The anchors are proven finalized on their own, and pin the rest of the runs.
+        let mut anchors = vec![];
+        for range in ranges {
+            let anchor = LeafId::Number(range.end as usize - 1);
+            anchors.push(self.fetch_leaf(anchor).await?);
+        }
+
+        // Only runs with something below their anchor have bulk to fetch.
         let bulk = ranges
             .iter()
             .filter(|range| range.end - range.start > 1)
             .map(|range| range.start..range.end - 1)
             .collect::<Vec<_>>();
-        let mut fetched: HashMap<u64, LeafQueryData<SeqTypes>> = HashMap::new();
-        if !bulk.is_empty() {
-            match self.server.get_leaves_for_ranges(&bulk).await {
-                Ok(leaves) => {
-                    for leaf in leaves {
-                        fetched.insert(leaf.height(), leaf);
-                    }
-                },
-                Err(err) => {
-                    // A peer that predates the ranges endpoint answers it with an error, so
-                    // propagating here would wedge catchup until an upstream is upgraded. The
-                    // range fetch uses only endpoints every release serves.
-                    tracing::info!(
-                        err = %format_args!("{err:#}"),
-                        "leaf ranges fetch failed, fetching each range instead"
-                    );
-                    let mut leaves = vec![];
-                    for range in ranges {
-                        leaves.extend(
-                            self.fetch_leaves_in_range(range.start as usize, range.end as usize)
-                                .await?,
-                        );
-                    }
-                    return Ok(leaves);
-                },
-            }
+        if bulk.is_empty() {
+            return Ok(anchors);
         }
+        let runs = self
+            .server
+            .get_verified(
+                |server| server.get_leaves_for_ranges(&bulk),
+                |leaves| self.verify_runs(ranges, &anchors, leaves),
+            )
+            .await;
+        match runs {
+            Ok(leaves) => Ok(leaves),
+            Err(err) => {
+                // A peer that predates the ranges endpoint answers it with an error, so
+                // propagating here would wedge catchup until an upstream is upgraded. The
+                // range fetch uses only endpoints every release serves.
+                tracing::info!(
+                    err = %format_args!("{err:#}"),
+                    "leaf ranges fetch failed, fetching each range instead"
+                );
+                let mut leaves = vec![];
+                for range in ranges {
+                    leaves.extend(
+                        self.fetch_leaves_in_range(range.start as usize, range.end as usize)
+                            .await?,
+                    );
+                }
+                Ok(leaves)
+            },
+        }
+    }
 
+    /// Verify the `fetched` leaves as contiguous runs, each up to its anchor, and return all of them
+    /// with the anchors.
+    async fn verify_runs(
+        &self,
+        ranges: &[Range<u64>],
+        anchors: &[LeafQueryData<SeqTypes>],
+        fetched: Vec<LeafQueryData<SeqTypes>>,
+    ) -> Result<Vec<LeafQueryData<SeqTypes>>> {
+        let mut fetched = fetched
+            .into_iter()
+            .map(|leaf| (leaf.height(), leaf))
+            .collect::<HashMap<_, _>>();
         let mut leaves = vec![];
-        for range in ranges {
-            // The anchor is proven finalized on its own, and pins the rest of the run.
-            let anchor = self
-                .fetch_leaf(LeafId::Number(range.end as usize - 1))
-                .await?;
-
+        for (range, anchor) in ranges.iter().zip(anchors) {
             let mut run = vec![];
             for height in range.start..range.end - 1 {
                 let leaf = match fetched.remove(&height) {
@@ -705,9 +722,8 @@ where
             self.verify_leaf_chain(&run, anchor.leaf(), CacheLeaves::Yes)
                 .await?;
             leaves.extend(run);
-            leaves.push(anchor);
+            leaves.push(anchor.clone());
         }
-
         Ok(leaves)
     }
 
@@ -2320,13 +2336,12 @@ mod test {
             client.genesis().await,
         );
 
-        // A substituted leaf fails the span's chain walk. The per-run path that failure falls
-        // through to must reject it too: the leaf self-reports its real height, so it lands in the
-        // bulk map under the wrong key and height 1 goes to an individually proven fetch.
+        // A substituted leaf fails the span's chain walk. The ranges request and the per-run path
+        // that failure falls through to must reject it too.
         client.return_wrong_leaf(1, 2).await;
         #[allow(clippy::single_range_in_vec_init)]
         let err = lc.fetch_leaves_for_ranges(&[1..4]).await.unwrap_err();
-        assert!(err.to_string().contains("wrong leaf"), "{err:#}");
+        assert!(err.to_string().contains("leaf hash mismatch"), "{err:#}");
     }
 
     // Gaps too wide to coalesce into one span: the bulk of the leaves come from the ranges request
@@ -2674,7 +2689,7 @@ mod test {
         let namespace = NamespaceId::from(1u32);
         let tx = Transaction::new(namespace, vec![1, 2, 3]);
         good.add_block(3, vec![tx.clone()]).await;
-        good.leaf(6).await;
+        good.leaf(62).await;
 
         let bad = good.fork().await;
         bad.return_wrong_leaf(2, 4).await;
@@ -2682,6 +2697,16 @@ mod test {
         let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
         let leaves = lc.fetch_leaves_in_range(1, 5).await.unwrap();
         assert_eq!(leaves[1], good.leaf(2).await);
+
+        // These are too far apart to be fetched as one range.
+        let forged = good.fork().await;
+        forged.forge_header(2, 2).await;
+        let (lc, metrics) = trusting_peers(&[&forged, &good], 62).await;
+        let leaves = lc.fetch_leaves_for_ranges(&[1..4, 60..63]).await.unwrap();
+        assert_eq!(leaves[1], good.leaf(2).await);
+        // The next peer was asked for all ranges, before asking the first one for each range.
+        let failures = metrics.get_counter("verification_failures").unwrap();
+        assert_eq!(failures.get(), 1);
 
         // The proof that the headers of a range are checked with.
         let invalid = good.fork().await;
