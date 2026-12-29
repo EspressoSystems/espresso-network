@@ -42,13 +42,13 @@ use crate::{
     storage::ActionKind,
     tests::common::{
         assertions::{
-            any, count_matching, is_block_built, is_block_reconstructed, is_cert1, is_cert2,
-            is_drb_result, is_header_created, is_header_created_for_view, is_leaf_decided,
-            is_proposal, is_proposal_for_view, is_proposal_paired, is_request_block_and_header,
-            is_request_vid_disperse, is_send_cert1, is_send_epoch_change, is_send_timeout_cert,
-            is_send_timeout_vote, is_state_validated, is_timeout, is_timeout_cert,
-            is_timeout_one_honest, is_upgrade_cert_formed, is_vid_disperse, is_view_changed,
-            is_vote1, is_vote2, node_index_for_key,
+            any, count_matching, decides_view, is_block_built, is_block_reconstructed, is_cert1,
+            is_cert2, is_drb_result, is_header_created, is_header_created_for_view,
+            is_leaf_decided, is_proposal, is_proposal_for_view, is_proposal_paired,
+            is_request_block_and_header, is_request_vid_disperse, is_send_cert1,
+            is_send_epoch_change, is_send_timeout_cert, is_send_timeout_vote, is_state_validated,
+            is_timeout, is_timeout_cert, is_timeout_one_honest, is_upgrade_cert_formed,
+            is_vid_disperse, is_view_changed, is_vote1, is_vote2, node_index_for_key,
         },
         signing::test_signer,
     },
@@ -1154,6 +1154,58 @@ async fn test_multi_view_decide() {
     }
 
     assert!(count_matching(harness.outputs(), is_leaf_decided) >= 2);
+}
+
+/// Vote2s that arrive once the node is several views on still form the
+/// view's `Certificate2`, and it decides the block.
+///
+/// No peer relays a certificate of SLH-DSA signatures, so a tally dropped at
+/// the view change would leave the node without one for good.
+#[tokio::test]
+async fn test_vote2s_arriving_views_later_form_certificate2() {
+    let test_data = TestData::new(3).await;
+    let mut harness = TestHarness::new(0).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    for i in 0..test_data.views.len() {
+        send_proposal_and_vote1s(&mut harness, &test_data, i, &node_key).await;
+    }
+    assert_eq!(harness.current_view(), ViewNumber::new(4));
+
+    send_vote2s(&mut harness, &test_data, 0).await;
+
+    assert!(any(harness.outputs(), |o| decides_view(o, 1)));
+}
+
+/// A vote2 tally that finishes only after the node has moved on still
+/// delivers its `Certificate2`.
+///
+/// Checking a quorum of SLH-DSA signatures can take longer than a view, and
+/// the node is then past the view when its tally completes.
+#[tokio::test]
+async fn test_vote2_tally_finishing_views_later_delivers_certificate2() {
+    let test_data = TestData::new(3).await;
+    let mut harness = TestHarness::new(0).await;
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+
+    send_proposal_and_vote1s(&mut harness, &test_data, 0, &node_key).await;
+    // The tally runs when the test next awaits, which is after the view
+    // changes below: nothing in between yields to the runtime.
+    for i in 0..THRESHOLD {
+        harness.message(test_data.views[0].vote2_input(i));
+    }
+    harness.apply_and_process(test_data.views[1].timeout_cert_input());
+    harness.apply_and_process(test_data.views[2].timeout_cert_input());
+    assert_eq!(harness.current_view(), ViewNumber::new(4));
+
+    harness
+        .process_until(|inputs| {
+            assert!(!any(inputs, is_timeout));
+            any(inputs, is_cert2)
+        })
+        .await;
+
+    assert!(any(harness.outputs(), |o| decides_view(o, 1)));
 }
 
 /// A node whose own VID share never arrives still rebuilds the payload from

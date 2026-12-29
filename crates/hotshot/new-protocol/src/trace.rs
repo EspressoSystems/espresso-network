@@ -1286,8 +1286,9 @@ impl Recorder {
             // Reported as the model's paired-proposal *input*, above.
             ConsensusOutput::ProposalPaired { .. } => return None,
             // Everything else the model does not emit: the requests it has no
-            // outputs for, the storage handshake, the epoch machinery, and the
-            // notifications (`LockUpdated`, `ViewChanged`, `ViewTimedOut`).
+            // outputs for, the certificate hint, the storage handshake, the
+            // epoch machinery, and the notifications (`LockUpdated`,
+            // `ViewChanged`, `ViewTimedOut`).
             _ => return None,
         };
         Some(tagged("send", obj(&[("m", message)])))

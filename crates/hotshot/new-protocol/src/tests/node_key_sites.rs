@@ -2,7 +2,8 @@
 //!
 //! The network rejects a message whose sender is not the peer it came from,
 //! and other tests check most of what a node signs and sends. These tests
-//! cover the rest: the key a certificate message names, the senders of an
+//! cover the rest: the key a certificate message names, the senders of a
+//! certificate hint and of the messages that fetch the certificate, of an
 //! epoch change sent to a lagging voter and of a payload refusal, the node's
 //! own VID share, the peers a payload fetch asks, and the stake check before
 //! a vote. They pass with the key the node holds today, and must still pass
@@ -35,17 +36,22 @@ use versions::{NEW_PROTOCOL_VERSION, Upgrade};
 
 use super::common::{
     assertions::{
-        any, is_block_reconstructed, is_cert1, is_cert2, is_proposal_paired, is_state_validated,
+        any, is_block_reconstructed, is_cert1, is_cert2, is_epoch_root_certificates,
+        is_proposal_paired, is_state_validated,
     },
     coordinator_builder::build_genesis_cert1,
     harness::TestHarness,
     utils::{ConsensusHarness, TestData, TestView},
 };
 use crate::{
+    cert_fetch::FETCH_GRACE,
     consensus::{ConsensusInput, ConsensusOutput},
     helpers::test_upgrade_lock,
     message::{
         ConsensusMessage, EpochChangeMessage, Message, MessageType, Unchecked, Validated,
+        certificate::{
+            CertificateFetchMessage, CertificateId, EpochRootCertificate1, FetchedCertificate,
+        },
         fetch::Request,
         payload::{PayloadFetchMessage, PayloadRequestBody, PayloadResponseBody},
     },
@@ -128,6 +134,177 @@ async fn certificates_and_payload_refusals_name_the_node_as_sender() {
         BTreeSet::from(["certificate1", "certificate2", "payload refusal"]),
         "every kind arrives; received: {received:#?}"
     );
+}
+
+/// A node that obtains a Certificate2 it does not relay broadcasts a hint for
+/// it, and sends the certificate to a peer that asks, once however often the
+/// peer asks. Both go out under the node's own key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_certificate2_is_announced_and_served_once() {
+    let test_data = TestData::new(1).await;
+    let certified = &test_data.views[0];
+    let id = CertificateId::of_certificate2(&certified.cert2);
+    let node_key = key_pair(0).0;
+    let mut harness = TestHarness::new(0).await;
+    harness
+        .coordinator_mut()
+        .consensus_mut()
+        .withhold_certificates_from(EpochNumber::genesis());
+    let peer = LatePeer::node(1);
+    harness.add_peer(peer.key, peer.info.clone());
+
+    harness.apply_and_process(certified.cert2_input());
+    for _ in 0..2 {
+        harness.message(Message::<TestTypes, Validated> {
+            sender: peer.key,
+            message_type: MessageType::CertificateFetch(CertificateFetchMessage::Request(id)),
+        });
+    }
+
+    let slot = harness.current_view().max(certified.view_number);
+    let received = received_before_marker(&harness, peer, slot).await;
+    let mut hints = Vec::new();
+    let mut served = Vec::new();
+    for message in &received {
+        match &message.message_type {
+            MessageType::CertificateFetch(CertificateFetchMessage::Hint(id)) => {
+                hints.push((message.sender, *id))
+            },
+            MessageType::CertificateFetch(CertificateFetchMessage::Response(
+                FetchedCertificate::Certificate2(cert2),
+            )) => served.push((message.sender, cert2.clone())),
+            _ => {},
+        }
+    }
+    assert_eq!(hints, [(node_key, id)], "received: {received:#?}");
+    assert_eq!(served, [(node_key, certified.cert2.clone())]);
+    assert!(
+        !received.iter().any(|m| matches!(
+            m.message_type,
+            MessageType::Consensus(ConsensusMessage::Certificate2(..))
+        )),
+        "the certificate itself is not broadcast"
+    );
+}
+
+/// A node told of a Certificate2 it lacks asks the announcer for it, once and
+/// under its own key, and takes the answer as it takes a relayed certificate.
+/// An answer it did not ask for it drops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hinted_certificate2_is_asked_for_and_only_then_accepted() {
+    let certified = TestData::new(1).await.views.swap_remove(0);
+    let answer = FetchedCertificate::Certificate2(certified.cert2);
+
+    asked_for_and_only_then_accepted(answer, is_cert2).await;
+}
+
+/// The same holds of a Certificate1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hinted_certificate1_is_asked_for_and_only_then_accepted() {
+    let certified = TestData::new(1).await.views.swap_remove(0);
+    let answer = FetchedCertificate::Certificate1(certified.cert1);
+
+    asked_for_and_only_then_accepted(answer, is_cert1).await;
+}
+
+/// The same holds of the `Certificate1` of an epoch root, which comes with
+/// its state certificate. The node stores the state certificate, which it
+/// needs to propose on the root, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hinted_epoch_root_certificate1_is_asked_for_and_only_then_accepted() {
+    let root = TestData::epoch_root().await;
+    let state_cert = root.state_cert.unwrap();
+    let answer = FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+        cert1: root.cert1,
+        state_cert: state_cert.clone(),
+    }));
+
+    let mut harness = asked_for_and_only_then_accepted(answer, is_epoch_root_certificates).await;
+
+    harness.process_for(Duration::from_millis(200)).await;
+    assert_eq!(
+        harness.storage().state_cert_cloned().await,
+        Some(state_cert)
+    );
+}
+
+/// A node that asked for the `Certificate1` of an epoch root drops it if it
+/// comes without its state certificate: with the certificate alone it could
+/// lock on the root but not propose on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_root_certificate1_without_its_state_certificate_is_dropped() {
+    let root = TestData::epoch_root().await;
+    let id = CertificateId::of_certificate1(&root.cert1);
+    let mut harness = TestHarness::new(0).await;
+    let peer = LatePeer::node(1);
+    harness.add_peer(peer.key, peer.info.clone());
+    let from_peer = |fetch| Message::<TestTypes, Validated> {
+        sender: peer.key,
+        message_type: MessageType::CertificateFetch(fetch),
+    };
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(CertificateFetchMessage::Response(
+        FetchedCertificate::Certificate1(root.cert1.clone()),
+    )));
+    let inputs = harness.process_for(Duration::from_secs(1)).await;
+
+    assert!(!any(&inputs, is_cert1), "the certificate alone is taken");
+    assert_eq!(harness.storage().state_cert_cloned().await, None);
+    let slot = harness.current_view().max(id.view);
+    let received = received_before_marker(&harness, peer, slot).await;
+    assert!(
+        received.iter().any(|m| matches!(
+            m.message_type,
+            MessageType::CertificateFetch(CertificateFetchMessage::Request(asked)) if asked == id
+        )),
+        "setup: the node asked for the certificate; received: {received:#?}"
+    );
+}
+
+/// Give a node `answer` unasked, then a hint for it and `answer` again, and
+/// check that only the second reaches consensus, as an input `accepted`
+/// matches, and that the node asked the announcer once under its own key.
+/// Returns the node.
+async fn asked_for_and_only_then_accepted(
+    answer: FetchedCertificate<TestTypes>,
+    accepted: fn(&ConsensusInput<TestTypes>) -> bool,
+) -> TestHarness {
+    let id = answer.id();
+    let node_key = key_pair(0).0;
+    let mut harness = TestHarness::new(0).await;
+    let peer = LatePeer::node(1);
+    harness.add_peer(peer.key, peer.info.clone());
+    let sender = peer.key;
+    let from_peer = move |fetch| Message::<TestTypes, Validated> {
+        sender,
+        message_type: MessageType::CertificateFetch(fetch),
+    };
+    let answer = CertificateFetchMessage::Response(answer);
+
+    harness.message(from_peer(answer.clone()));
+    let unasked = harness.process_for(Duration::from_millis(500)).await;
+    assert!(!any(&unasked, accepted), "an unasked answer is taken");
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(answer));
+    harness.process_until(|inputs| any(inputs, accepted)).await;
+
+    let slot = harness.current_view().max(id.view);
+    let received = received_before_marker(&harness, peer, slot).await;
+    let requests: Vec<_> = received
+        .iter()
+        .filter_map(|m| match &m.message_type {
+            MessageType::CertificateFetch(CertificateFetchMessage::Request(id)) => {
+                Some((m.sender, *id))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [(node_key, id)], "received: {received:#?}");
+    harness
 }
 
 /// A node that has entered epoch 2 answers a timeout vote that still names
