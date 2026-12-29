@@ -513,10 +513,10 @@ impl Header {
 
     pub fn next_stake_table_hash(&self) -> Option<StakeTableHash> {
         match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) => None,
             Self::V4(fields) => fields.next_stake_table_hash,
             Self::V5(fields) | Self::V6(fields) => fields.next_stake_table_hash,
             Self::V7(fields) | Self::V8(fields) => fields.next_stake_table_hash,
-            _ => None,
         }
     }
 
@@ -524,14 +524,15 @@ impl Header {
     /// Returns None for earlier versions.
     pub fn leader_counts(&self) -> Option<&LeaderCounts> {
         match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
             Self::V5(fields) | Self::V6(fields) => Some(&fields.leader_counts),
             Self::V7(fields) | Self::V8(fields) => Some(&fields.leader_counts),
-            _ => None,
         }
     }
 
     pub fn set_next_stake_table_hash(&mut self, hash: StakeTableHash) -> bool {
         match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) => false,
             Self::V4(fields) => {
                 fields.next_stake_table_hash = Some(hash);
                 true
@@ -544,7 +545,6 @@ impl Header {
                 fields.next_stake_table_hash = Some(hash);
                 true
             },
-            _ => false,
         }
     }
 }
