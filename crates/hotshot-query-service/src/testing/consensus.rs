@@ -26,7 +26,7 @@ use crate::{
     data_source::storage::{
         AggregatesStorage, AvailabilityStorage, NodeStorage, SerializableRetry,
         UpdateAggregatesStorage, UpdateAvailabilityStorage,
-        pruning::{PruneStorage, PrunedHeightStorage},
+        pruning::{PruneStorage, PrunedHeightStorage, StrippedHeight},
     },
     status::HasMetrics,
 };
@@ -140,4 +140,6 @@ pub trait TestSqlDb: Send + Sync + Sized + 'static {
 pub trait SavePrunedHeight {
     /// Mark everything up to and including `height` as pruned.
     async fn save_pruned_height(&mut self, height: u64) -> anyhow::Result<()>;
+    /// Mark signatures as deleted, without deleting any.
+    async fn save_stripped_height(&mut self, stripped: StrippedHeight) -> anyhow::Result<()>;
 }

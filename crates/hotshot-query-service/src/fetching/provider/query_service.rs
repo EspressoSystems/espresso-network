@@ -512,7 +512,7 @@ mod test {
             storage::{
                 AvailabilityStorage, UpdateAvailabilityStorage,
                 fail_storage::{FailStorage, FailableAction},
-                pruning::{PrunedHeightStorage, PrunerCfg},
+                pruning::{PrunedHeightStorage, PrunerCfg, StrippedHeight},
             },
         },
         fetching::{
@@ -2016,6 +2016,102 @@ mod test {
         for leaf in expected {
             assert_eq!(node.get_leaf(leaf.hash()).await.await, leaf);
         }
+    }
+
+    /// A node does not ask peers for a cert2 it has stripped, neither for a request nor to backfill
+    /// a leaf. It asks for the cert2 of the last block of an epoch, and for those further up.
+    #[apply(sql_dbs)]
+    async fn test_stripped_cert2s_are_not_fetched<Db: TestSqlDb>(_db: PhantomData<Db>)
+    where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let (_db, peer, provider, node) = stripped_node::<Db>(SchemeId::SlhDsa).await;
+        let blocks = peer.chain().blocks();
+
+        let kept = [2, 4, 5];
+        for height in kept {
+            let cert2 = node.get_cert2(height).await.await;
+            assert_eq!(Some(cert2), peer.chain().cert2(&blocks[height as usize]));
+        }
+        for height in [1, 3] {
+            let fetch = node.get_cert2(height).await;
+            let cert2 = fetch.with_timeout(Duration::from_secs(1)).await;
+            assert_eq!(cert2, None);
+            let leaf = node.get_leaf(height as usize).await.await;
+            assert_eq!(
+                leaf,
+                blocks[height as usize].leaf.clone().into_digest_form()
+            );
+        }
+        let requests = provider.requests();
+        let requested = |height: &u64| {
+            let request = Certificate2Request { height: *height };
+            requests.contains(&format!("{request:?}"))
+        };
+        assert_eq!((1..=5).filter(requested).collect::<Vec<_>>(), kept);
+    }
+
+    /// The cert2s from before 0.8 are never stripped, so a node that has stripped newer ones still
+    /// backfills them.
+    #[apply(sql_dbs)]
+    async fn test_bls_cert2s_are_fetched_below_the_stripped_height<Db: TestSqlDb>(
+        _db: PhantomData<Db>,
+    ) where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let (_db, peer, _, node) = stripped_node::<Db>(SchemeId::Bls).await;
+        for block in &peer.chain().blocks()[1..=5] {
+            let height = block.height();
+            // Read from storage, as a request would not start this fetch.
+            let cert2 = timeout(Duration::from_secs(30), async {
+                loop {
+                    let mut tx = node.read().await.unwrap();
+                    if let Some(cert2) = tx.load_cert2(height).await.unwrap() {
+                        break cert2;
+                    }
+                    drop(tx);
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("cert2 {height} was not backfilled"));
+            assert_eq!(Some(cert2), peer.chain().cert2(block));
+        }
+    }
+
+    /// A node with epochs of two blocks that is stripped to height 4 and has fetched the leaves
+    /// 1 to 5, with its database, the peer it fetches from, and its provider.
+    async fn stripped_node<Db: TestSqlDb>(
+        scheme: SchemeId,
+    ) -> (
+        Db,
+        ChainNode<MockDataSource>,
+        Provider,
+        FetchingDataSource<MockTypes, Db::Storage, Provider>,
+    )
+    where
+        for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
+    {
+        let mut peer = ChainNode::<MockDataSource>::signed(scheme).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _) = serve_availability(peer.data_source()).await;
+        let provider = Provider::new(trusted_provider(port));
+
+        let db = Db::init().await;
+        let node = data_source(&db, &provider).await;
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
+        tx.save_stripped_height(StrippedHeight {
+            height: 4,
+            epoch_height: 2,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for height in 1..=5 {
+            node.get_leaf(height).await.await;
+        }
+        (db, peer, provider, node)
     }
 
     /// Test that fetching a leaf also backfills the leaf's cert2.
