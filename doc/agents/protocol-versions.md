@@ -31,7 +31,8 @@
     epoch's first block names the block's own `Certificate1`, persisted as `boundary_qc2` (migration `V1506`)
 - V0_8, `SLH_DSA_VERSION` (also `MAX_SUPPORTED_VERSION`):
   - `Header::V8` is the V0_7 header plus `parent_leaf_commitment`, the commitment of the leaf at the previous height
-    (all-zero at genesis), so the block Merkle tree also commits to every leaf whose child has a V0_8 header
+    (all-zero at genesis), so the block Merkle tree also commits to every leaf whose child has a V0_8 header; header
+    validation and the state loop both reject any other value
   - an epoch whose active set is selected at a root header of this version or later signs consensus messages with
     SLH-DSA
 

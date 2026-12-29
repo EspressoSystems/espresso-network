@@ -116,6 +116,11 @@ pub enum ProposalValidationError {
         parent_height: u64,
         proposal_height: u64,
     },
+    #[error("Invalid parent leaf commitment: expected={expected}, proposal={proposal}")]
+    InvalidParentLeafCommitment {
+        expected: Commitment<Leaf2>,
+        proposal: Commitment<Leaf2>,
+    },
     #[error("Invalid Block Root Error: expected={expected_root:?}, proposal={proposal_root:?}")]
     InvalidBlockRoot {
         expected_root: BlockMerkleCommitment,
@@ -1352,6 +1357,7 @@ impl HotShotState<SeqTypes> for ValidatedState {
                     "header version {header_version} differs from consensus version {version}"
                 )));
             }
+            proposed_header.validate_parent_leaf_commitment(parent_leaf)?;
 
             // Preferably we would do all validation that does not require catchup first, but this
             // would require some refactoring of the header validation code that is out of scope for
