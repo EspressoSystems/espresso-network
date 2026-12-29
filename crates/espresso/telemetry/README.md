@@ -9,8 +9,10 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
   `ESPRESSO_NODE_TELEMETRY_LOG=warn,hotshot=info` to widen). Bridged via `opentelemetry-appender-tracing`.
 - **Metrics**: every series in the node's `prometheus::Registry` — counters, gauges, histograms (summary/untyped
   rejected at encode).
-- **Identity per request**: BLS-BN254 JWT signed by the staking key. Optional `node_name` / `company_name` claims.
-  `service.instance.id = node_name` on log records.
+- **Identity per request**: a JWT signed by a consensus key of the node, with that key as `sub`. Its `alg` is
+  `BLS-BN254` under the BLS staking key, and the FIPS 205 name of the consensus parameter set (`SLH-DSA-SHA2-128f`)
+  under the SLH-DSA key. The node signs with its BLS key; the verifier accepts both. Optional `node_name` /
+  `company_name` claims. `service.instance.id = node_name` on log records.
 
 ## How we send it
 
@@ -45,6 +47,8 @@ In-process node-operator telemetry. Opt-in per signal via `ESPRESSO_NODE_TELEMET
 
 - Token rotation. JWT TTL is 6 months and is **not refreshed mid-process** — restart-driven. Tighter window: lower the
   proxy's `--token-max-age` and accept the rotation cost.
+- Carrying an SLH-DSA token. Its signature makes it about 23 KB, and it is one `Authorization` header. The load balancer
+  in front of the auth proxy refuses a header over 16 KB, so the node does not sign with that key yet.
 - Disk buffering. Sustained outages drop events at the batch cadence.
 - Tracing spans, profiling, events. Logs and metrics only.
 - Non-Espresso sinks. The endpoint is the espresso auth proxy.
