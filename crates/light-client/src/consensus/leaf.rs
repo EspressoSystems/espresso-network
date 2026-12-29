@@ -226,49 +226,7 @@ impl LeafProof {
                 precommit_qc.qc().clone()
             },
             (FinalityProof::NewProtocol { cert2, leaf_qc }, LeafProofHint::Quorum(quorum)) => {
-                // Certificate2 proves finality for `curr`.
-                let version = curr.block_header().version();
-                ensure!(
-                    version >= NEW_PROTOCOL_VERSION,
-                    "new protocol finality proof used for pre-new-protocol leaf"
-                );
-                ensure!(
-                    cert2.data.leaf_commit == curr.commit(),
-                    "cert2 leaf commitment does not match leaf"
-                );
-                // A re-vote commits the last block of an epoch again, at a view of
-                // its own, so the commit may be later than the leaf. No other block is
-                // voted on again. These are the node's checks in
-                // `verify_new_protocol_leaf_chain`.
-                ensure!(
-                    cert2.view_number() >= curr.view_number(),
-                    "cert2 view number is earlier than the leaf"
-                );
-                ensure!(
-                    cert2.data.block_number == curr.block_header().block_number(),
-                    "cert2 block number does not match leaf"
-                );
-                if cert2.view_number() > curr.view_number() {
-                    ensure!(
-                        is_last_block(curr.height(), quorum.epoch_height()),
-                        "cert2 view is after the leaf's, which is not the last block of its epoch"
-                    );
-                }
-                let epoch = EpochNumber::new(epoch_from_block_number(
-                    curr.height(),
-                    quorum.epoch_height(),
-                ));
-                ensure!(
-                    cert2.data.epoch == epoch,
-                    "cert2 epoch {} does not match the leaf's epoch {epoch}",
-                    cert2.data.epoch
-                );
-
-                quorum
-                    .verify_cert2(cert2, version)
-                    .await
-                    .context("verifying cert2 signature")?;
-
+                verify_direct_commit(cert2, curr, quorum).await?;
                 leaf_qc.as_ref().clone()
             },
             (proof, hint) => {
@@ -408,6 +366,54 @@ impl LeafProof {
             Ok(Some(epoch.into()))
         }
     }
+}
+
+/// Check that `cert2` commits `leaf` directly, with signatures from `quorum`.
+async fn verify_direct_commit(
+    cert2: &Certificate2<SeqTypes>,
+    leaf: &Leaf2,
+    quorum: &impl Quorum,
+) -> Result<()> {
+    let version = leaf.block_header().version();
+    ensure!(
+        version >= NEW_PROTOCOL_VERSION,
+        "new protocol finality proof used for pre-new-protocol leaf"
+    );
+    ensure!(
+        cert2.data.leaf_commit == leaf.commit(),
+        "cert2 leaf commitment does not match leaf"
+    );
+    // A re-vote commits the last block of an epoch again, at a view of its own, so the commit may
+    // be later than the leaf. No other block is voted on again. These are the node's checks in
+    // `verify_new_protocol_leaf_chain`.
+    ensure!(
+        cert2.view_number() >= leaf.view_number(),
+        "cert2 view number is earlier than the leaf"
+    );
+    ensure!(
+        cert2.data.block_number == leaf.block_header().block_number(),
+        "cert2 block number does not match leaf"
+    );
+    if cert2.view_number() > leaf.view_number() {
+        ensure!(
+            is_last_block(leaf.height(), quorum.epoch_height()),
+            "cert2 view is after the leaf's, which is not the last block of its epoch"
+        );
+    }
+    let epoch = EpochNumber::new(epoch_from_block_number(
+        leaf.height(),
+        quorum.epoch_height(),
+    ));
+    ensure!(
+        cert2.data.epoch == epoch,
+        "cert2 epoch {} does not match the leaf's epoch {epoch}",
+        cert2.data.epoch
+    );
+
+    quorum
+        .verify_cert2(cert2, version)
+        .await
+        .context("verifying cert2 signature")
 }
 
 fn ensure_signs_child(qc: &Certificate, child: &Leaf2, parent: &Leaf2) -> Result<()> {
