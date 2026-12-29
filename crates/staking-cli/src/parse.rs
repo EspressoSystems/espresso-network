@@ -223,10 +223,8 @@ mod test {
         ];
         for s in accepted {
             let via_function = parse_commission(s).expect("parse_commission accepts it");
-            let via_try_from = Commission::try_from(s).expect("try_from accepts it");
             let via_parse = s.parse::<Commission>().expect("parse accepts it");
             assert_eq!(via_parse, via_function, "input {s:?}");
-            assert_eq!(via_parse, via_try_from, "input {s:?}");
         }
     }
 
@@ -250,21 +248,13 @@ mod test {
         ];
         for s in rejected {
             let via_function: Result<Commission, ParseCommissionError> = parse_commission(s);
-            let via_try_from: Result<Commission, ParseCommissionError> = Commission::try_from(s);
             let via_parse: Result<Commission, ParseCommissionError> = s.parse();
-            let (Err(function_err), Err(try_from_err), Err(parse_err)) =
-                (via_function, via_try_from, via_parse)
-            else {
-                panic!("{s:?} must be rejected by parse_commission, try_from and parse");
+            let (Err(function_err), Err(parse_err)) = (via_function, via_parse) else {
+                panic!("{s:?} must be rejected by parse_commission and parse");
             };
             assert_eq!(
                 parse_err.to_string(),
                 function_err.to_string(),
-                "input {s:?}"
-            );
-            assert_eq!(
-                parse_err.to_string(),
-                try_from_err.to_string(),
                 "input {s:?}"
             );
         }

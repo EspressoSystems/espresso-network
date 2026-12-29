@@ -1,5 +1,5 @@
 //! `FromStr` for `x25519::SecretKey` parses the TaggedBase64 form `X25519_SK~...`, as `FromStr`
-//! for `x25519::PublicKey` parses `X25519_PK~...`. The bs58 form stays with `TryFrom<&str>`.
+//! for `x25519::PublicKey` parses `X25519_PK~...`. The bs58 form does not parse.
 
 use hotshot_types::x25519::{Keypair, SecretKey};
 use tagged_base64::{TaggedBase64, Tb64Error};
@@ -62,12 +62,9 @@ fn tagged_base64_with_another_tag_does_not_parse_as_secret_key() {
 }
 
 #[test]
-fn bs58_secret_key_is_accepted_by_try_from_but_not_by_parse() {
+fn bs58_secret_key_does_not_parse() {
     for pair in keypairs() {
-        let secret = pair.secret_key();
-        let s = bs58::encode(secret.as_bytes()).into_string();
-        let via_try_from = SecretKey::try_from(s.as_str()).expect("try_from accepts bs58");
-        assert_eq!(via_try_from.as_bytes(), secret.as_bytes());
+        let s = bs58::encode(pair.secret_key().as_bytes()).into_string();
         assert!(
             s.parse::<SecretKey>().is_err(),
             "bs58 {s} is not TaggedBase64 and must not parse"
