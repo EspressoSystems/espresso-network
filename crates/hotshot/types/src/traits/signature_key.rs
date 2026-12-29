@@ -26,6 +26,7 @@ use super::EncodeBytes;
 use crate::{
     data::VidCommitment,
     light_client::{CircuitField, LightClientState, StakeTableState, ToFieldsLightClientCompat},
+    slh_dsa::{CertificateError, SignaturesDigest, StrippedSignatures},
 };
 
 /// The signature scheme of a consensus key.
@@ -264,6 +265,25 @@ pub trait SignatureKey:
     /// Each commitment of a certificate copies and hashes them. A scheme whose certificate is
     /// large returns a digest of its signatures here, not the signatures.
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8>;
+
+    /// The scheme of the stake table whose members signed `qc`: BLS for a dual certificate.
+    fn qc_scheme(qc: &Self::QcType) -> SchemeId;
+
+    /// Whether `qc` is in digest form: it holds no signatures, and passes no check.
+    fn is_digest_form(qc: &Self::QcType) -> bool;
+
+    /// Turns `qc` into its digest form and returns the signatures it had, joined end to end. A
+    /// certificate that has no digest form, or is in it, stays as it is.
+    fn strip_signatures(qc: &mut Self::QcType) -> Option<(SignaturesDigest, Vec<u8>)>;
+
+    /// Turns the digest form `qc` back into the certificate, if `signatures` has its signatures.
+    ///
+    /// # Errors
+    /// If the signatures under its digest are not the ones the certificate had.
+    fn restore_signatures(
+        qc: &mut Self::QcType,
+        signatures: &StrippedSignatures,
+    ) -> Result<(), CertificateError>;
 
     /// Assemble a certificate from `signatures`, each under its signer's index in the stake
     /// table of `real_qc_pp`.

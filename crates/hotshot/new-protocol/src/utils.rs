@@ -1,7 +1,7 @@
 use anyhow::{Context, anyhow, ensure};
 use committable::{Commitment, Committable};
 use hotshot_types::{
-    data::{Leaf2, ViewNumber},
+    data::{Leaf2, ViewNumber, digest_form::HasDigestForm},
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     stake_table::StakeTableEntries,
@@ -23,6 +23,10 @@ use crate::message::Certificate2;
 /// leaves that are not on the certified ancestry path. Those leaves are ignored;
 /// every accepted step must match the current leaf's justify QC, parent
 /// commitment, and block height.
+///
+/// Every certificate must hold its signatures, but for the justify QC of a leaf
+/// at `expected_height`. That one certifies the leaf's parent, so nothing here
+/// rests on its signatures, and the leaf commitment covers the rest of it.
 pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     mut leaf_chain: Vec<Leaf2<T>>,
     coordinator: &EpochMembershipCoordinator<T>,
@@ -34,6 +38,7 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     leaf_chain.reverse();
 
     ensure!(!leaf_chain.is_empty(), "empty leaf chain");
+    ensure_full_certificates(&leaf_chain, expected_height, &cert2)?;
     let newest = &leaf_chain[0];
 
     ensure!(
@@ -130,6 +135,28 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     Err(anyhow!(
         "expected height was not found in the cert2-finalized chain"
     ))
+}
+
+/// Fails if a certificate is in digest form anywhere but in the justify QC of a leaf at
+/// `expected_height`.
+fn ensure_full_certificates<T: NodeType>(
+    leaf_chain: &[Leaf2<T>],
+    expected_height: u64,
+    cert2: &Certificate2<T>,
+) -> anyhow::Result<()> {
+    ensure!(!cert2.has_digest_form(), "cert2 is in digest form");
+    for leaf in leaf_chain {
+        let height = leaf.height();
+        ensure!(
+            !leaf.has_digest_form_beside_justify_qc(),
+            "the leaf at height {height} has a certificate in digest form"
+        );
+        ensure!(
+            height == expected_height || !leaf.justify_qc().has_digest_form(),
+            "the justify QC of the leaf at height {height} is in digest form"
+        );
+    }
+    Ok(())
 }
 
 /// The most parts [`verify_new_protocol_leaf_chain_parts`] fetches to complete one cut chain.
@@ -380,7 +407,7 @@ fn consecutive_run<T: NodeType>(leaves: &[Leaf2<T>]) -> usize {
 
 #[cfg(test)]
 mod test {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, marker::PhantomData};
 
     use alloy::primitives::U256;
     use committable::Commitment;
@@ -395,10 +422,19 @@ mod test {
     };
     use hotshot_types::{
         PeerConfig,
-        data::{EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment},
+        consensus_signature::ConsensusQc,
+        data::{
+            EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment, ViewChangeEvidence2,
+        },
         signature_key::{BLSPubKey, SchnorrPubKey},
-        simple_certificate::QuorumCertificate2,
-        simple_vote::{QuorumData2, VersionedVoteData, Vote2Data},
+        simple_certificate::{
+            LatestTimeoutSignatures, QuorumCertificate2, SimpleCertificate, Threshold,
+            TimeoutCertificate3, TimeoutSignatures,
+        },
+        simple_vote::{
+            NextEpochQuorumData2, QuorumData2, TimeoutData2, UpgradeProposalData,
+            VersionedVoteData, ViewSyncFinalizeData2, Vote2Data, Voteable,
+        },
         stake_table::{StakeTableEntry, supermajority_threshold},
         traits::signature_key::{SchemeId, SignatureKey},
         utils::{BuilderCommitment, verify_leaf_chain},
@@ -406,6 +442,7 @@ mod test {
     use versions::{EPOCH_VERSION, NEW_PROTOCOL_VERSION, Upgrade};
 
     use super::*;
+    use crate::tests::common::certs::slh_dsa_certificate_forms;
 
     const EPOCH_HEIGHT: u64 = 10;
 
@@ -500,31 +537,43 @@ mod test {
         justify_qc: QuorumCertificate2<TestTypes>,
         version: vbs::version::Version,
     ) -> Leaf2<TestTypes> {
-        Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
-            proposal: QuorumProposal2 {
-                block_header: TestBlockHeader {
-                    block_number: height,
-                    payload_commitment: VidCommitment::default(),
-                    builder_commitment: BuilderCommitment::from_bytes([]),
-                    metadata: TestMetadata {
-                        num_transactions: 0,
-                    },
-                    timestamp: 0,
-                    timestamp_millis: 0,
-                    random: 0,
-                    version,
-                    parent_leaf_commitment: justify_qc.data().leaf_commit.into(),
+        make_leaf_with(height, view, epoch, justify_qc, version, |_| ())
+    }
+
+    /// [`make_leaf`], after `edit` changed the leaf's proposal.
+    fn make_leaf_with(
+        height: u64,
+        view: u64,
+        epoch: u64,
+        justify_qc: QuorumCertificate2<TestTypes>,
+        version: vbs::version::Version,
+        edit: impl FnOnce(&mut QuorumProposal2<TestTypes>),
+    ) -> Leaf2<TestTypes> {
+        let mut proposal = QuorumProposal2 {
+            block_header: TestBlockHeader {
+                block_number: height,
+                payload_commitment: VidCommitment::default(),
+                builder_commitment: BuilderCommitment::from_bytes([]),
+                metadata: TestMetadata {
+                    num_transactions: 0,
                 },
-                view_number: ViewNumber::new(view),
-                epoch: Some(EpochNumber::new(epoch)),
-                justify_qc,
-                next_epoch_justify_qc: None,
-                upgrade_certificate: None,
-                view_change_evidence: None,
-                next_drb_result: None,
-                state_cert: None,
+                timestamp: 0,
+                timestamp_millis: 0,
+                random: 0,
+                version,
+                parent_leaf_commitment: justify_qc.data().leaf_commit.into(),
             },
-        })
+            view_number: ViewNumber::new(view),
+            epoch: Some(EpochNumber::new(epoch)),
+            justify_qc,
+            next_epoch_justify_qc: None,
+            upgrade_certificate: None,
+            view_change_evidence: None,
+            next_drb_result: None,
+            state_cert: None,
+        };
+        edit(&mut proposal);
+        Leaf2::from_quorum_proposal(&QuorumProposalWrapper { proposal })
     }
 
     /// A legacy 3-chain deciding the last block of `epoch` (epoch height 10), where consecutive
@@ -2145,5 +2194,215 @@ mod test {
             result.is_err(),
             "a part with a later leaf from another fork was accepted"
         );
+    }
+
+    /// A responder may have dropped the signatures of the requested leaf's justify QC: it
+    /// certifies the leaf's parent, and the leaf commitment covers the digest form.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_takes_the_requested_justify_qc_in_digest_form() {
+        let (full, digest) = slh_dsa_certificate_forms();
+        let [full, digest] = [full, digest].map(|qc| edited_chain(REQUESTED, &sign_justify_qc(qc)));
+        assert_eq!(full.0[0].commit(), digest.0[0].commit());
+
+        let expected = digest.0[0].clone();
+        assert_eq!(verify_edited(digest).await.unwrap(), expected);
+    }
+
+    /// The cert2 and the justify QC of each leaf above the requested one finalize that leaf, so
+    /// they must hold their signatures.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_rejects_a_finalizing_certificate_in_digest_form() {
+        let (_, digest) = slh_dsa_certificate_forms();
+        for height in REQUESTED + 1..=LAST {
+            let chain = edited_chain(height, &sign_justify_qc(digest.clone()));
+            let err = verify_edited(chain).await.unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!("the justify QC of the leaf at height {height} is in digest form")
+            );
+        }
+
+        let (leaves, mut cert2) = edited_chain(REQUESTED, &|_| ());
+        cert2.signatures = Some(digest);
+        let err = verify_edited((leaves, cert2)).await.unwrap_err();
+        assert_eq!(err.to_string(), "cert2 is in digest form");
+    }
+
+    /// Catchup checks no signature of a leaf's other certificates: it takes them with an SLH-DSA
+    /// certificate no committee signed. Even so it rejects them in digest form, in every leaf.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_rejects_other_certificates_in_digest_form() {
+        let (full, digest) = slh_dsa_certificate_forms();
+        for height in REQUESTED..=LAST {
+            for (place, sign) in certificates_beside_justify_qc(full.clone()) {
+                let result = verify_edited(edited_chain(height, &sign)).await;
+                assert!(result.is_ok(), "{place}, height {height}: {result:?}");
+            }
+            for (place, sign) in certificates_beside_justify_qc(digest.clone()) {
+                let result = verify_edited(edited_chain(height, &sign)).await;
+                let err = result.expect_err(place).to_string();
+                assert_eq!(
+                    err,
+                    format!("the leaf at height {height} has a certificate in digest form"),
+                    "{place}"
+                );
+            }
+        }
+    }
+
+    const REQUESTED: u64 = 2;
+    const LAST: u64 = 4;
+
+    type EditProposal = Box<dyn Fn(&mut QuorumProposal2<TestTypes>)>;
+
+    /// The leaves from [`REQUESTED`] to [`LAST`] and a cert2 for the last one, with the leaf at
+    /// `edited` made from its proposal after `edit`. The leaves above certify the edited leaf.
+    fn edited_chain(
+        edited: u64,
+        edit: &dyn Fn(&mut QuorumProposal2<TestTypes>),
+    ) -> (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>) {
+        let (quorum, upgrade_lock) = (quorum(0..5), upgrade_lock());
+        let mut parent = Commitment::from_raw([9; 32]);
+        let mut chain = vec![];
+        for height in REQUESTED..=LAST {
+            let data = QuorumData2 {
+                leaf_commit: parent,
+                epoch: Some(EpochNumber::new(1)),
+                block_number: Some(height - 1),
+            };
+            let justify_qc = signed_qc(data, height - 1, &quorum, &upgrade_lock);
+            let leaf = make_leaf_with(
+                height,
+                height,
+                1,
+                justify_qc,
+                NEW_PROTOCOL_VERSION,
+                |proposal| {
+                    if height == edited {
+                        edit(proposal);
+                    }
+                },
+            );
+            parent = Committable::commit(&leaf);
+            chain.push(leaf);
+        }
+        let cert2 = finalizing_cert2(chain.last().unwrap(), &quorum, &upgrade_lock);
+        (chain, cert2)
+    }
+
+    async fn verify_edited(
+        (leaves, cert2): (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>),
+    ) -> anyhow::Result<Leaf2<TestTypes>> {
+        let quorum = quorum(0..5);
+        let coordinator = coordinator(&quorum, &quorum);
+        verify_new_protocol_leaf_chain(leaves, &coordinator, REQUESTED, &upgrade_lock(), cert2)
+            .await
+    }
+
+    fn sign_justify_qc(qc: ConsensusQc) -> EditProposal {
+        Box::new(move |proposal| proposal.justify_qc.signatures = Some(qc.clone()))
+    }
+
+    /// Puts `qc` into each place of a leaf that holds a certificate, but for its justify QC.
+    fn certificates_beside_justify_qc(qc: ConsensusQc) -> Vec<(&'static str, EditProposal)> {
+        let view = ViewNumber::new(1);
+        let epoch = EpochNumber::new(1);
+        let quorum_data = QuorumData2 {
+            leaf_commit: Commitment::from_raw([7; 32]),
+            epoch: Some(epoch),
+            block_number: Some(1),
+        };
+        let next_epoch_qc = certificate(NextEpochQuorumData2::from(quorum_data), &qc);
+        let upgrade = certificate(
+            UpgradeProposalData {
+                old_version: NEW_PROTOCOL_VERSION,
+                new_version: versions::SLH_DSA_VERSION,
+                decide_by: view,
+                new_version_hash: vec![],
+                old_version_last_view: view,
+                new_version_first_view: view,
+            },
+            &qc,
+        );
+        let timeout = certificate(
+            TimeoutData2 {
+                view,
+                epoch: Some(epoch),
+            },
+            &qc,
+        );
+        let view_sync = certificate(
+            ViewSyncFinalizeData2 {
+                relay: 0,
+                round: view,
+                epoch: Some(epoch),
+            },
+            &qc,
+        );
+        let bls = sign(&quorum(0..5), b"not checked");
+        let timeout3 = |lock_cert, latest: &ConsensusQc, earlier: &ConsensusQc| {
+            ViewChangeEvidence2::Timeout3(TimeoutCertificate3 {
+                view_number: view,
+                epoch,
+                latest: LatestTimeoutSignatures {
+                    lock_cert,
+                    signatures: latest.clone(),
+                },
+                earlier: vec![TimeoutSignatures {
+                    lock: None,
+                    signatures: earlier.clone(),
+                }],
+            })
+        };
+        let evidence = |evidence: ViewChangeEvidence2<TestTypes>| -> EditProposal {
+            Box::new(move |proposal| proposal.view_change_evidence = Some(evidence.clone()))
+        };
+        vec![
+            (
+                "next_epoch_justify_qc",
+                Box::new(move |proposal| {
+                    proposal.next_epoch_justify_qc = Some(next_epoch_qc.clone())
+                }),
+            ),
+            (
+                "upgrade_certificate",
+                Box::new(move |proposal| proposal.upgrade_certificate = Some(upgrade.clone())),
+            ),
+            (
+                "timeout certificate",
+                evidence(ViewChangeEvidence2::Timeout(timeout)),
+            ),
+            (
+                "view sync certificate",
+                evidence(ViewChangeEvidence2::ViewSync(view_sync)),
+            ),
+            (
+                "latest timeout signatures",
+                evidence(timeout3(None, &qc, &bls)),
+            ),
+            (
+                "earlier timeout signatures",
+                evidence(timeout3(None, &bls, &qc)),
+            ),
+            (
+                "lock certificate",
+                evidence(timeout3(Some(certificate(quorum_data, &qc)), &bls, &bls)),
+            ),
+        ]
+    }
+
+    /// A certificate of `data` with the signatures `qc`, which do not sign it.
+    fn certificate<V: Voteable<TestTypes> + 'static, S: Threshold<TestTypes>>(
+        data: V,
+        qc: &ConsensusQc,
+    ) -> SimpleCertificate<TestTypes, V, S> {
+        let commitment = data.commit();
+        SimpleCertificate::new(
+            data,
+            commitment,
+            ViewNumber::new(1),
+            Some(qc.clone()),
+            PhantomData,
+        )
     }
 }

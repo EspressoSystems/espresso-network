@@ -513,7 +513,9 @@ impl From<VidShare2> for VidShare {
     }
 }
 
+pub mod digest_form;
 pub mod ns_table;
+pub mod strip;
 pub mod vid_disperse;
 
 /// VID dispersal for the current protocol.
