@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["TokenParseError","TokenVerifyError"],"fn":["load_bls_signing_key","now_unix_secs","parse_bls_signing_key"],"struct":["Header","Payload","Token","UnauthenticatedToken"]};
+window.SIDEBAR_ITEMS = {"constant":["SLH_DSA_ALG","TYP"],"enum":["Algorithm","Proof","SigningKey","TokenParseError","TokenVerifyError"],"fn":["decode_signature","load_bls_signing_key","now_unix_secs","parse_bls_key","parse_bls_signature","parse_bls_signing_key"],"struct":["Header","Payload","Token","UnauthenticatedToken"]};
