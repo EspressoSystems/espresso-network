@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 
 use crate::{
+    ed448::Ed448PrivKey,
     signature_key::{BLSPrivKey, BLSSignature},
     slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
     tagged_bytes::tagged,
@@ -50,15 +51,17 @@ pub enum ConsensusQc {
     Dual(BLSSignature, SlhDsaQc),
 }
 
-/// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret once the node has
-/// one.
+/// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret and an Ed448 secret
+/// once the node has them.
 ///
 /// It encodes as its BLS secret alone, in the bytes and under the tag of a bare BLS secret, so
-/// key files and key strings keep their form. The SLH-DSA secret is loaded on its own.
+/// key files and key strings keep their form. The SLH-DSA and Ed448 secrets are loaded on their
+/// own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConsensusPrivKey {
     bls: BLSPrivKey,
     slh_dsa: Option<SlhDsaPrivKey>,
+    ed448: Option<Ed448PrivKey>,
 }
 
 /// Why a tagged value is not a consensus signature or certificate.
@@ -117,7 +120,16 @@ impl ConsensusQc {
 
 impl ConsensusPrivKey {
     pub fn new(bls: BLSPrivKey, slh_dsa: Option<SlhDsaPrivKey>) -> Self {
-        Self { bls, slh_dsa }
+        Self {
+            bls,
+            slh_dsa,
+            ed448: None,
+        }
+    }
+
+    /// The key with `ed448` as its Ed448 secret, replacing any it held.
+    pub fn with_ed448(self, ed448: Option<Ed448PrivKey>) -> Self {
+        Self { ed448, ..self }
     }
 
     pub fn bls(&self) -> &BLSPrivKey {
@@ -126,6 +138,10 @@ impl ConsensusPrivKey {
 
     pub fn slh_dsa(&self) -> Option<&SlhDsaPrivKey> {
         self.slh_dsa.as_ref()
+    }
+
+    pub fn ed448(&self) -> Option<&Ed448PrivKey> {
+        self.ed448.as_ref()
     }
 }
 

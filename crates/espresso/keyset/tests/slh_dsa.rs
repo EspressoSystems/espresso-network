@@ -344,6 +344,7 @@ fn no_options() -> KeySetOptions {
         private_state_key: None,
         private_x25519_key: None,
         private_slh_dsa_key: None,
+        private_ed448_key: None,
     }
 }
 

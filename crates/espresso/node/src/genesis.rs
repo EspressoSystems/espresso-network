@@ -1739,6 +1739,7 @@ mod test {
                 private_state_key: None,
                 private_x25519_key: None,
                 private_slh_dsa_key: None,
+                private_ed448_key: None,
             })
             .unwrap();
             expected_bls.insert(BLSKeyPair::from(keyset.staking).ver_key().into());

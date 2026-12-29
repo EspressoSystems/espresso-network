@@ -279,12 +279,23 @@ where
     }
 
     let keys: KeySet = opt.key_set.try_into()?;
-    keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION)?;
+    // Run both checks before failing, so an operator who lacks both keys learns it in one start.
+    match (
+        keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION),
+        keys.check_ed448_secret(versions::MAX_SUPPORTED_VERSION),
+    ) {
+        (Err(slh_dsa), Err(ed448)) => anyhow::bail!("{slh_dsa:#}; {ed448:#}"),
+        (slh_dsa, ed448) => {
+            slh_dsa?;
+            ed448?;
+        },
+    }
     let KeySet {
         staking,
         state,
         x25519,
         slh_dsa,
+        ed448,
     } = keys;
 
     let network_params = NetworkParams {
@@ -298,6 +309,7 @@ where
         private_staking_key: staking,
         private_state_key: state,
         private_slh_dsa_key: slh_dsa,
+        private_ed448_key: ed448,
         config_peers: opt.config_peers,
         catchup: CatchupParams {
             state_peers: opt.state_peers,
