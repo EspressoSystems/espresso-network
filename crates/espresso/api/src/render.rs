@@ -930,7 +930,7 @@ fn qc_signatures(qc: &<PubKey as SignatureKey>::QcType) -> proto::QuorumSignatur
     let signature = match qc {
         ConsensusQc::Bls(signature, _) => signature.to_string(),
         // Nothing builds one before SLH-DSA epochs exist. How the API reports it is open.
-        ConsensusQc::SlhDsa(_) => String::new(),
+        ConsensusQc::SlhDsa(_) | ConsensusQc::SlhDsaDigest(_) => String::new(),
         // Only an upgrade certificate is dual. Its BLS aggregate is the aggregate signature.
         ConsensusQc::Dual(signature, _) => signature.to_string(),
     };

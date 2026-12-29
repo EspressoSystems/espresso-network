@@ -31,6 +31,12 @@ pub struct Certificate<P: ParameterSet> {
 }
 
 /// What a [`Certificate`] commits to: who signed, and a digest of their signatures.
+///
+/// It stands in for a certificate whose signatures are no longer kept, under the same commitment.
+/// It holds no signature to verify, so it has no `check`.
+///
+/// Its encoding is the pair a certificate has, under a tag of its own. The value under the tag is
+/// the digest.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CertificateDigest<P: ParameterSet> {
     signers: BitVec,
@@ -57,6 +63,8 @@ pub enum CertificateError {
     Tag(Error),
     #[error("{bytes} bytes are not a whole number of signatures of {signature_len} bytes")]
     SignaturesLength { bytes: usize, signature_len: usize },
+    #[error("a signatures digest is 32 bytes, got {bytes}")]
+    DigestLength { bytes: usize },
     #[error("signer index {index} is outside the stake table of {entries} entries")]
     SignerIndex { index: usize, entries: usize },
     #[error("{bits} signer bits for a stake table of {entries} entries")]
@@ -138,6 +146,11 @@ impl<P: ParameterSet> Certificate<P> {
     /// The signatures, in the order of the set signer bits.
     pub fn signatures(&self) -> &[Signature<P>] {
         &self.signatures
+    }
+
+    /// The certificate without its signatures, under the same commitment.
+    pub fn digest(&self) -> &CertificateDigest<P> {
+        &self.digest
     }
 
     /// The bytes a certificate commitment covers: those of its [`CertificateDigest`].
@@ -236,6 +249,9 @@ impl<P: ParameterSet> Certificate<P> {
 }
 
 impl<P: ParameterSet> CertificateDigest<P> {
+    /// The tag of the signatures digest in its [`TaggedBase64`] form.
+    pub const TAG: &'static str = P::CERTIFICATE_DIGEST_TAG;
+
     /// Which stake table entries signed, one bit per entry.
     pub fn signers(&self) -> &BitSlice {
         &self.signers
@@ -279,6 +295,31 @@ impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for Certificate<P> {
     fn try_from((signatures, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
         let bytes = untagged(Self::TAG, &signatures).map_err(CertificateError::Tag)?;
         Self::from_joined_signatures(signers, bytes)
+    }
+}
+
+impl<P: ParameterSet> From<&CertificateDigest<P>> for (TaggedBase64, BitVec) {
+    fn from(digest: &CertificateDigest<P>) -> Self {
+        (
+            tagged(CertificateDigest::<P>::TAG, &digest.signatures_digest),
+            digest.signers.clone(),
+        )
+    }
+}
+
+impl<P: ParameterSet> TryFrom<(TaggedBase64, BitVec)> for CertificateDigest<P> {
+    type Error = CertificateError;
+
+    fn try_from((digest, signers): (TaggedBase64, BitVec)) -> Result<Self, Self::Error> {
+        let bytes = untagged(Self::TAG, &digest).map_err(CertificateError::Tag)?;
+        let signatures_digest = bytes
+            .try_into()
+            .map_err(|_| CertificateError::DigestLength { bytes: bytes.len() })?;
+        Ok(Self {
+            signers,
+            signatures_digest,
+            set: PhantomData,
+        })
     }
 }
 
