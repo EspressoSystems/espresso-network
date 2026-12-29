@@ -383,12 +383,25 @@ impl Persistence {
                     .fetch_one(tx.as_mut())
                     .await?;
 
-                let mut parent = last_processed_height;
-                let mut rows = query(
-                    "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 ORDER BY \
-                     view",
+                // An event carries the cert2 of its newest leaf only, and those of its older leaves
+                // are deleted with it. So end the event at the first leaf that has one, however
+                // many leaves are waiting behind it.
+                let last_view = query_as::<(i64,)>(
+                    "SELECT c.view FROM decided_cert2 c JOIN anchor_leaf2 l ON l.view = c.view \
+                     WHERE c.view >= $1 ORDER BY c.view LIMIT 1",
                 )
                 .bind(from_view)
+                .fetch_optional(tx.as_mut())
+                .await?
+                .map_or(i64::MAX, |(view,)| view);
+
+                let mut parent = last_processed_height;
+                let mut rows = query(
+                    "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 AND view \
+                     <= $2 ORDER BY view",
+                )
+                .bind(from_view)
+                .bind(last_view)
                 .fetch(tx.as_mut());
                 let mut leaves: Vec<(Leaf2, CertificatePair<SeqTypes>)> = vec![];
                 let mut final_qc = None;
