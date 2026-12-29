@@ -32,7 +32,10 @@ use tracing_subscriber::{EnvFilter, Layer, registry::LookupSpan};
 use url::Url;
 
 use crate::{
-    SigningKey, UnauthenticatedToken, push_task, redact_exporter::RedactingLogExporter,
+    SigningKey, UnauthenticatedToken,
+    credentials::{Credentials, bearer},
+    push_task,
+    redact_exporter::RedactingLogExporter,
     remote_write::Label,
 };
 
@@ -176,14 +179,14 @@ struct MetricsPushHandle {
 }
 
 /// Owns the OTel logger provider and, optionally, the metrics push task, so
-/// both flush on graceful shutdown. Stashes the JWT and endpoint so the push
+/// both flush on graceful shutdown. Stashes the token and endpoint so the push
 /// task can be spawned later via [`TelemetryHandle::attach_metrics_push`] once
 /// the API setup has built the `Registry`.
 pub struct TelemetryHandle {
     /// `None` when only metrics are enabled (logs pipeline disabled).
     logger_provider: Option<SdkLoggerProvider>,
     log_filter: String,
-    jwt: String,
+    credentials: Credentials,
     endpoint: String,
     metrics_interval: Duration,
     metrics_push: Option<MetricsPushHandle>,
@@ -260,7 +263,7 @@ impl TelemetryHandle {
             },
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let jwt = self.jwt.clone();
+        let credentials = self.credentials.clone();
         let interval = self.metrics_interval;
         let rate_limit_warned = self.rate_limit_warned.clone();
         let telemetry_log_filter = self.telemetry_log_filter.clone();
@@ -284,7 +287,7 @@ impl TelemetryHandle {
                 rt.block_on(push_task::run(
                     registry,
                     push_endpoint,
-                    jwt,
+                    credentials,
                     interval,
                     external_labels,
                     rate_limit_warned,
@@ -376,7 +379,7 @@ pub fn init<'a>(
 
     let token = UnauthenticatedToken::generate_with(signing_key, node_name, company_name)
         .context("mint telemetry JWT")?;
-    let jwt = token.encode();
+    let credentials = Credentials::new(token.encode());
 
     // Both signals share this base URL. Reject non-http(s) so the metrics push
     // can't silently no-op later.
@@ -394,7 +397,11 @@ pub fn init<'a>(
     let instance = instance_id(company_name, node_name, token.pubkey_str());
 
     let logger_provider = if logs_on {
-        Some(build_logger_provider(jwt.clone(), &endpoint, &instance)?)
+        Some(build_logger_provider(
+            credentials.clone(),
+            &endpoint,
+            &instance,
+        )?)
     } else {
         None
     };
@@ -413,7 +420,7 @@ pub fn init<'a>(
     let mut handle = TelemetryHandle {
         logger_provider,
         log_filter: opts.log_filter.clone(),
-        jwt,
+        credentials,
         endpoint,
         metrics_interval,
         metrics_push: None,
@@ -431,24 +438,25 @@ pub fn init<'a>(
 }
 
 fn build_logger_provider(
-    jwt: String,
+    credentials: Credentials,
     endpoint: &str,
     instance: &str,
 ) -> anyhow::Result<SdkLoggerProvider> {
     let logs_endpoint = format!("{}/v1/logs", endpoint.trim_end_matches('/'));
-
-    let mut headers = HashMap::new();
-    headers.insert("authorization".to_string(), format!("Bearer {jwt}"));
 
     // Logs are highly compressible; gzip keeps flush payloads small.
     let exporter = LogExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .with_compression(Compression::Gzip)
-        .with_endpoint(logs_endpoint)
-        .with_headers(headers)
-        .build()
-        .context("build OTLP log exporter")?;
+        .with_endpoint(logs_endpoint);
+    let exporter = match credentials {
+        Credentials::Header(jwt) => {
+            exporter.with_headers(HashMap::from([("authorization".to_string(), bearer(&jwt))]))
+        },
+        Credentials::Body(token) => exporter.with_http_client(token.log_export_client()?),
+    };
+    let exporter = exporter.build().context("build OTLP log exporter")?;
 
     let resource = Resource::builder()
         .with_service_name(SERVICE_NAME)
