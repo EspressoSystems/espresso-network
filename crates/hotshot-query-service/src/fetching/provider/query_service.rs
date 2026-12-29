@@ -494,7 +494,10 @@ mod test {
     use committable::Committable;
     use futures::{future::join, stream::StreamExt};
     use hotshot_example_types::node_types::TEST_VERSIONS;
-    use hotshot_types::data::{VidCommon, ViewNumber};
+    use hotshot_types::{
+        data::{VidCommon, ViewNumber},
+        traits::signature_key::SchemeId,
+    };
     use rstest_reuse::apply;
     use tokio::{task::JoinHandle, time::timeout};
 
@@ -1958,6 +1961,31 @@ mod test {
             .load_pruned_height()
             .await
             .unwrap()
+    }
+
+    /// A node that fetches a leaf and a cert2 from a peer stores their signatures too.
+    #[apply(sql_dbs)]
+    async fn test_fetched_certificates_keep_their_signatures<Db: TestSqlDb>(_db: PhantomData<Db>) {
+        let mut peer = ChainNode::<MockDataSource>::signed(SchemeId::SlhDsa).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _server) = serve_availability(peer.data_source()).await;
+
+        let db = Db::init().await;
+        let node = data_source(&db, &trusted_provider(port)).await;
+        // Learn the block height without `append`, which would fetch the parents too.
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let block = &peer.chain().blocks()[3];
+        node.get_leaf(3).await.await;
+        node.get_cert2(3).await.await;
+
+        let mut tx = node.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::Number(3)).await.unwrap();
+        assert_eq!(leaf.leaf(), block.leaf.leaf());
+        let cert2 = tx.load_cert2(3).await.unwrap();
+        assert_eq!(cert2, peer.chain().cert2(block));
     }
 
     /// Test that fetching a leaf also backfills the leaf's cert2.
