@@ -231,7 +231,7 @@ impl DemoTestExt for TestSystem {
 
             let payload = NodeSignatures::create(validator_address, &keys.bls, &keys.state);
             let metadata_uri = "https://example.com/metadata".parse()?;
-            let commission = Commission::try_from("10.0")?;
+            let commission = "10.0".parse::<Commission>()?;
 
             let (x25519_key, p2p_addr) = match self.version {
                 StakeTableContractVersion::V3 => (
