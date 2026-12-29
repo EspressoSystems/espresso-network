@@ -16,8 +16,8 @@ Where to expect the digest form:
   `/v1/availability/stream/leaves/{height}`.
 - In the leaves after the first one of a `/v1/light-client/leaf/...` proof.
 - In the `qc` beside a leaf, on every endpoint. A node with a SQL database does not store its signatures.
-- In `/v1/availability/leaf/{height}`, `/v1/availability/leaf/hash/{hash}` and `/v1/availability/cert2/{height}`, when
-  the node does not have the signatures.
+- In `/v1/availability/leaf/{height}` and `/v1/availability/leaf/hash/{hash}`, when the node does not have the
+  signatures.
 
 What to change before the network upgrades to 0.8:
 
