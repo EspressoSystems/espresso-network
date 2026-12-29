@@ -25,8 +25,8 @@ use crate::{
     qc::QcParams,
     signature_key::{BLSPubKey, assemble_bls, check_bls, sign_bls, verify_bls},
     slh_dsa::{
-        CertificateError, CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey,
-        SlhDsaQc, SlhDsaSignature,
+        CertificateError, CertificateParams, ConsensusParameterSet, ParameterSet, SignaturesDigest,
+        SlhDsaPubKey, SlhDsaQc, SlhDsaSignature, StrippedSignatures,
     },
     stake_table::StakeTableEntry,
     traits::signature_key::{SchemeId, SignatureKey},
@@ -284,6 +284,17 @@ impl SignatureKey for ConsensusPubKey {
 
     fn is_digest_form(qc: &Self::QcType) -> bool {
         qc.is_digest_form()
+    }
+
+    fn strip_signatures(qc: &mut Self::QcType) -> Option<(SignaturesDigest, Vec<u8>)> {
+        qc.strip_signatures()
+    }
+
+    fn restore_signatures(
+        qc: &mut Self::QcType,
+        signatures: &StrippedSignatures,
+    ) -> Result<(), CertificateError> {
+        qc.restore_signatures(signatures)
     }
 
     fn assemble(

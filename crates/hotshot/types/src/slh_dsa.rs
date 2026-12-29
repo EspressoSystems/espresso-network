@@ -21,7 +21,10 @@ use tagged_base64::TaggedBase64;
 use zeroize::{Zeroize, Zeroizing};
 
 pub use self::{
-    certificate::{Certificate, CertificateDigest, CertificateError, CertificateParams},
+    certificate::{
+        Certificate, CertificateDigest, CertificateError, CertificateParams, SignaturesDigest,
+        StrippedSignatures,
+    },
     params::{
         ParameterSet, Sha2_128f, Sha2_128s, Sha2_192f, Sha2_192s, Sha2_256f, Sha2_256s, Shake128f,
         Shake128s, Shake192f, Shake192s, Shake256f, Shake256s,
