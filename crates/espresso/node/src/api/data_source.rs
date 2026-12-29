@@ -691,7 +691,8 @@ pub mod testing {
     use espresso_types::BlockMerkleTree;
     use hotshot_query_service::{
         data_source::storage::{
-            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage, sql::StorageConnectionType,
+            AvailabilityStorage, NodeStorage, UpdateAvailabilityStorage, pruning::StrippedHeight,
+            sql::StorageConnectionType,
         },
         merklized_state::{
             MerklizedStateDataSource, MerklizedStateHeightPersistence, UpdateStateData,
@@ -785,6 +786,12 @@ pub mod testing {
         async fn stamp_state_pruned_height(
             db: &Self::SqlStorage,
             height: u64,
+        ) -> anyhow::Result<()>;
+
+        /// Record that signatures are deleted without deleting any.
+        async fn set_stripped_height(
+            db: &Self::SqlStorage,
+            stripped: StrippedHeight,
         ) -> anyhow::Result<()>;
 
         /// Prune consensus data to `pruned` as a pruner batch would, stamping the data pruned

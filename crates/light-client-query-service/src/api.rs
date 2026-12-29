@@ -14,6 +14,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use disco_types::status::StatusCode;
 use espresso_node::api::sql::postgres::DataSource;
 use espresso_types::SeqTypes;
 use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
@@ -21,11 +22,12 @@ use hotshot_query_service::{
     Error as ApiError, Header,
     availability::{
         self, AvailabilityDataSource as _, BlockHash, BlockId, BlockQueryData,
-        BlockSummaryQueryData, BlockWithTransaction, LeafHash, LeafId, LeafQueryData,
+        BlockSummaryQueryData, BlockWithTransaction, Certificate2, LeafHash, LeafId, LeafQueryData,
         Limits as AvailabilityLimits, PayloadQueryData, QueryableHeader as _,
         QueryablePayload as _, TransactionHash, TransactionQueryData,
         TransactionWithProofQueryData, VidCommonQueryData,
     },
+    data_source::storage::pruning::PrunedHeightDataSource as _,
     node::{self, Limits as NodeLimits, NodeDataSource as _, WindowStart},
     types::HeightIndexed as _,
 };
@@ -75,7 +77,7 @@ where
 {
     value.parse().map_err(|e| availability::Error::Custom {
         message: format!("invalid {field}: {e}"),
-        status: disco_types::status::StatusCode::BAD_REQUEST,
+        status: StatusCode::BAD_REQUEST,
     })
 }
 
@@ -86,7 +88,7 @@ where
 {
     value.parse().map_err(|e| node::Error::Custom {
         message: format!("invalid {field}: {e}"),
-        status: disco_types::status::StatusCode::BAD_REQUEST,
+        status: StatusCode::BAD_REQUEST,
     })
 }
 
@@ -738,20 +740,39 @@ async fn get_block_summary_range(
     respond(&headers, result.map_err(ApiError::from))
 }
 
+async fn fetch_cert2(
+    ds: &DataSource,
+    height: u64,
+) -> Result<Certificate2<SeqTypes>, availability::Error> {
+    let error = |status, message| availability::Error::Custom { message, status };
+    let fetch = ds.get_cert2(height).await;
+    // The data source does not fetch a cert2 it stripped, so waiting for it is no use.
+    if fetch.is_pending() {
+        let stripped = ds.load_stripped_height().await.map_err(|err| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("loading the stripped height: {err:#}"),
+            )
+        })?;
+        if stripped.is_some_and(|stripped| stripped.is_cert2_stripped(height)) {
+            let message = format!("the cert2 at height {height} is deleted on this node");
+            return Err(error(StatusCode::GONE, message));
+        }
+    }
+    fetch.with_timeout(fetch_timeout()).await.ok_or_else(|| {
+        error(
+            StatusCode::NOT_FOUND,
+            format!("no cert2 available for height {height}"),
+        )
+    })
+}
+
 async fn get_cert2(
     State(ds): State<DataSource>,
     headers: HeaderMap,
     Path(height): Path<u64>,
 ) -> Response {
-    let result = ds
-        .get_cert2(height)
-        .await
-        .with_timeout(fetch_timeout())
-        .await
-        .ok_or(availability::Error::Custom {
-            message: format!("no cert2 available for height {height}"),
-            status: disco_types::status::StatusCode::NOT_FOUND,
-        });
+    let result = fetch_cert2(&ds, height).await;
     respond(&headers, result.map_err(ApiError::from))
 }
 

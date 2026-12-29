@@ -203,11 +203,12 @@ impl QueryServiceClient {
 }
 
 #[cfg(feature = "client")]
-fn is_not_found(err: &anyhow::Error) -> bool {
+/// Whether `err` is a peer's answer that it lacks the object: a 404, or a 410 if it deleted it.
+fn is_absent(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<hotshot_query_service_types::Error>()
-            .is_some_and(|e| e.status() == StatusCode::NOT_FOUND)
+            .is_some_and(|e| matches!(e.status(), StatusCode::NOT_FOUND | StatusCode::GONE))
     })
 }
 
@@ -334,7 +335,7 @@ impl Client for QueryServiceClient {
     }
 
     async fn cert2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
-        // A peer that lacks the cert2 responds 404. We surface that as an error rather than
+        // A peer that lacks the cert2 responds 404 or 410. We surface that as an error rather than
         // `Ok(None)` so `FallbackClient` keeps trying other peers instead of stopping at the first
         // one that lacks it; it resolves absent only once every peer has 404'd.
         //
@@ -503,15 +504,16 @@ where
     }
 
     async fn cert2(&self, height: u64) -> Result<Option<Certificate2<SeqTypes>>> {
-        // Each peer 404s (an error) when it lacks the cert2, so `get_any` keeps trying peers until
-        // one has it. Once every peer has 404'd, `get_any` returns that not-found error, which we
-        // map back to `Ok(None)` (absent). Any other error propagates so the fetch is retried.
+        // Each peer answers with a 404 or a 410 (an error) when it lacks the cert2, so `get_any`
+        // keeps trying peers until one has it. Once every peer has done so, `get_any` returns that
+        // error, which we map back to `Ok(None)` (absent). Any other error propagates so the fetch
+        // is retried.
         match self
             .get_any(&self.clients, |client| client.cert2(height))
             .await
         {
             Ok(cert2) => Ok(cert2),
-            Err(err) if is_not_found(&err) => Ok(None),
+            Err(err) if is_absent(&err) => Ok(None),
             Err(err) => Err(err),
         }
     }

@@ -42,7 +42,13 @@ use hotshot_query_service::{
         QueryablePayload as _, TransactionQueryData, TransactionWithProofQueryData,
         VidCommonQueryData,
     },
-    data_source::{VersionedDataSource as _, storage::AvailabilityStorage as _},
+    data_source::{
+        VersionedDataSource as _,
+        storage::{
+            AvailabilityStorage as _,
+            pruning::{PrunedHeightDataSource, StrippedHeight},
+        },
+    },
     explorer::{
         BlockIdentifier, BlockRange, Error as ExplorerError, ExplorerDataSource as _,
         GetBlockSummariesRequest, GetSearchResultsError, GetTransactionSummariesRequest,
@@ -782,6 +788,28 @@ fn not_found(msg: impl Into<String>) -> anyhow::Error {
     AvailabilityError::NotFound(msg.into()).into()
 }
 
+/// The error for the cert2 at `height`, which this node lacks, if it is because the node stripped it.
+pub(crate) fn stripped_cert2(
+    height: u64,
+    stripped: Option<StrippedHeight>,
+) -> Option<anyhow::Error> {
+    let stripped = stripped.filter(|stripped| stripped.is_cert2_stripped(height))?;
+    let msg = format!(
+        "the cert2 at height {height} is deleted: through height {} this node only keeps the \
+         cert2 of the last block of each epoch",
+        stripped.height
+    );
+    Some(AvailabilityError::Stripped(msg).into())
+}
+
+/// The error of a read for catchup. The requester asks its next peer after any error.
+fn catchup_error(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<AvailabilityError>() {
+        return err;
+    }
+    not_found(format!("{err:#}"))
+}
+
 fn bad_request(msg: impl Into<String>) -> anyhow::Error {
     AvailabilityError::BadRequest(msg.into()).into()
 }
@@ -855,6 +883,7 @@ impl<D> HotShotAvailabilityApi for NodeApiStateImpl<D>
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::data_source::VersionedDataSource
         + Send
         + Sync,
@@ -1282,12 +1311,15 @@ where
     }
 
     async fn get_cert2(&self, height: u64) -> anyhow::Result<Option<Certificate2<SeqTypes>>> {
-        Ok(self
-            .data_source
-            .get_cert2(height)
-            .await
-            .with_timeout(FETCH_TIMEOUT)
-            .await)
+        let fetch = self.data_source.get_cert2(height).await;
+        // The data source does not fetch a cert2 it stripped, so waiting for it is no use.
+        if fetch.is_pending()
+            && let Some(err) =
+                stripped_cert2(height, self.data_source.load_stripped_height().await?)
+        {
+            return Err(err);
+        }
+        Ok(fetch.with_timeout(FETCH_TIMEOUT).await)
     }
 
     async fn stream_leaves(
@@ -2446,9 +2478,7 @@ where
 
     async fn get_leaf_chain(&self, height: u64) -> anyhow::Result<Vec<espresso_types::Leaf2>> {
         let ds = &*self.data_source;
-        ds.get_leaf_chain(height)
-            .await
-            .map_err(|err| not_found(format!("{err:#}")))
+        ds.get_leaf_chain(height).await.map_err(catchup_error)
     }
 
     async fn get_cert2(
@@ -2456,10 +2486,7 @@ where
         height: u64,
     ) -> anyhow::Result<espresso_types::Certificate2<SeqTypes>> {
         let ds = &*self.data_source;
-        let response = ds
-            .get_cert2(height)
-            .await
-            .map_err(|err| not_found(format!("{err:#}")))?;
+        let response = ds.get_cert2(height).await.map_err(catchup_error)?;
         response.ok_or_else(|| not_found(format!("no cert2 available for height {height}")))
     }
 
@@ -4065,6 +4092,7 @@ where
     D: Deref + Clone + Send + Sync + 'static,
     // Delegates to both v1 availability traits, so it needs the bounds of both.
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::data_source::VersionedDataSource
         + hotshot_query_service::node::NodeDataSource<SeqTypes>
         + RequestResponseDataSource<SeqTypes>
