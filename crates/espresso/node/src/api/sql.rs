@@ -2598,6 +2598,16 @@ pub(crate) mod impl_testable_data_source {
             tx.commit().await
         }
 
+        async fn strip_signatures(db: &SqlStorage, epoch_height: u64) -> anyhow::Result<()> {
+            let cfg = StripCfg {
+                epoch_height,
+                retained_epochs: 0,
+            };
+            let missing = db.strip_signatures(&cfg).await?;
+            ensure!(missing.is_none(), "no cert2 at height {missing:?}");
+            Ok(())
+        }
+
         // The node may be writing new blocks meanwhile, so a serialization conflict is retried.
         async fn prune_data_to(db: &SqlStorage, pruned: u64) -> anyhow::Result<()> {
             serializable_retry!(db, || async {

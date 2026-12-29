@@ -796,6 +796,10 @@ pub mod testing {
             stripped: StrippedHeight,
         ) -> anyhow::Result<()>;
 
+        /// Delete the signatures of every completed epoch, as the stripping task does when it retains
+        /// none.
+        async fn strip_signatures(db: &Self::SqlStorage, epoch_height: u64) -> anyhow::Result<()>;
+
         /// Prune consensus data to `pruned` as a pruner batch would, stamping the data pruned
         /// height and then deleting the height-keyed rows `delete_batch` deletes.
         async fn prune_data_to(db: &Self::SqlStorage, pruned: u64) -> anyhow::Result<()>;
