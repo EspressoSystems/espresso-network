@@ -28,6 +28,7 @@ use tracing::instrument;
 use super::{
     super::transaction::{Transaction, TransactionMode, Write, query, query_as},
     DecodeError, HEADER_COLUMNS, QueryBuilder, parse_header,
+    signatures::CertificateSource,
 };
 use crate::{
     Header, MissingSnafu, QueryError, QueryResult,
@@ -256,7 +257,7 @@ where
         &mut self,
         height: u64,
     ) -> QueryResult<Option<Certificate2<Types>>> {
-        let Some((_h, json)): Option<(i64, serde_json::Value)> = query_as(
+        let Some((height, json)): Option<(i64, serde_json::Value)> = query_as(
             "SELECT height, data FROM cert2 WHERE height >= $1 ORDER BY height ASC LIMIT 1",
         )
         .bind(height as i64)
@@ -266,7 +267,9 @@ where
             return Ok(None);
         };
         let cert2 = serde_json::from_value(json).decode_error("malformed cert2")?;
-        Ok(Some(cert2))
+        self.restore_signatures(height as u64, CertificateSource::Cert2, cert2)
+            .await
+            .map(Some)
     }
 }
 

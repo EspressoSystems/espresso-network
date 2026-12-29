@@ -94,6 +94,10 @@ where
     where
         ID: Into<BlockId<Types>> + Send + Sync;
 
+    /// The leaves in `range`, with their SLH-DSA certificates in digest form.
+    ///
+    /// The signatures of a few hundred leaves are over a gigabyte, so only
+    /// [`get_leaf`](Self::get_leaf) returns them.
     async fn get_leaf_range<R>(&self, range: R) -> FetchStream<LeafQueryData<Types>>
     where
         R: RangeBounds<usize> + Send + 'static;

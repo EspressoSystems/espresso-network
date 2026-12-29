@@ -24,6 +24,7 @@ use super::{
     super::transaction::{Transaction, TransactionMode, query, query_as},
     BLOCK_COLUMNS, DecodeError, LEAF_COLUMNS, PAYLOAD_COLUMNS, PAYLOAD_METADATA_COLUMNS,
     QueryBuilder, VID_COMMON_COLUMNS, VID_COMMON_METADATA_COLUMNS,
+    signatures::CertificateSource,
 };
 use crate::{
     Header, MissingSnafu, Payload, QueryError, QueryResult,
@@ -58,7 +59,7 @@ where
             .fetch_one(self.as_mut())
             .await?;
         let leaf = LeafQueryData::from_row(&row)?;
-        Ok(leaf)
+        self.restore_leaf_signatures(leaf).await
     }
 
     async fn get_block(&mut self, id: BlockId<Types>) -> QueryResult<BlockQueryData<Types>> {
@@ -439,7 +440,9 @@ where
             return Ok(None);
         };
         let cert2 = serde_json::from_value(json).decode_error("malformed cert2")?;
-        Ok(cert2)
+        self.restore_signatures(height, CertificateSource::Cert2, cert2)
+            .await
+            .map(Some)
     }
 }
 

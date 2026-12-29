@@ -494,7 +494,10 @@ mod test {
     use committable::Committable;
     use futures::{future::join, stream::StreamExt};
     use hotshot_example_types::node_types::TEST_VERSIONS;
-    use hotshot_types::data::{VidCommon, ViewNumber};
+    use hotshot_types::{
+        data::{VidCommon, ViewNumber},
+        traits::signature_key::SchemeId,
+    };
     use rstest_reuse::apply;
     use tokio::{task::JoinHandle, time::timeout};
 
@@ -1958,6 +1961,61 @@ mod test {
             .load_pruned_height()
             .await
             .unwrap()
+    }
+
+    /// A node that fetches a leaf and a cert2 from a peer stores their signatures too.
+    #[apply(sql_dbs)]
+    async fn test_fetched_certificates_keep_their_signatures<Db: TestSqlDb>(_db: PhantomData<Db>) {
+        let mut peer = ChainNode::<MockDataSource>::signed(SchemeId::SlhDsa).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _server) = serve_availability(peer.data_source()).await;
+
+        let db = Db::init().await;
+        let node = data_source(&db, &trusted_provider(port)).await;
+        // Learn the block height without `append`, which would fetch the parents too.
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let block = &peer.chain().blocks()[3];
+        node.get_leaf(3).await.await;
+        node.get_cert2(3).await.await;
+
+        let mut tx = node.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::Number(3)).await.unwrap();
+        assert_eq!(leaf.leaf(), block.leaf.leaf());
+        let cert2 = tx.load_cert2(3).await.unwrap();
+        assert_eq!(cert2, peer.chain().cert2(block));
+    }
+
+    /// A node that backfills from the range endpoints gets the digest form. It stores the leaves
+    /// under their hashes, and serves them without the signatures it never had.
+    #[apply(sql_dbs)]
+    async fn test_backfilled_ranges_are_in_digest_form<Db: TestSqlDb>(_db: PhantomData<Db>) {
+        let mut peer = ChainNode::<MockDataSource>::signed(SchemeId::SlhDsa).await;
+        peer.push_empty(PEER_BLOCKS).await;
+        let (port, _server) = serve_availability(peer.data_source()).await;
+        let provider = trusted_provider(port);
+        let expected = peer.chain().blocks()[1..5]
+            .iter()
+            .map(|block| block.leaf.clone().into_digest_form())
+            .collect::<Vec<_>>();
+
+        let range = LeafRangeRequest { start: 1, end: 5 };
+        let leaves = provider.fetch(range).await.unwrap();
+        assert_eq!(leaves, expected);
+        let ranges = LeafRangesRequest(vec![1..3, 3..5]);
+        let fetched: Vec<LeafQueryData<MockTypes>> = provider.fetch(ranges).await.unwrap();
+        assert_eq!(fetched, expected);
+
+        let db = Db::init().await;
+        let node = data_source(&db, &provider).await;
+        let mut tx = node.write().await.unwrap();
+        tx.insert_leaf_range(&leaves).await.unwrap();
+        tx.commit().await.unwrap();
+        for leaf in expected {
+            assert_eq!(node.get_leaf(leaf.hash()).await.await, leaf);
+        }
     }
 
     /// Test that fetching a leaf also backfills the leaf's cert2.
