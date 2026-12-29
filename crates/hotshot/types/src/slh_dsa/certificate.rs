@@ -2,7 +2,7 @@
 //!
 //! SLH-DSA signatures do not aggregate, so a certificate lists one signature for each signer.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, marker::PhantomData};
 
 use alloy_primitives::U256;
 use bincode::Options;
@@ -24,13 +24,19 @@ use crate::{stake_table::StakeTableEntry, utils::bincode_opts};
 /// tag is the signatures joined end to end.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Certificate<P: ParameterSet> {
-    signers: BitVec,
     signatures: Vec<Signature<P>>,
-    /// SHA-256 of the signatures, joined end to end.
-    ///
     /// Every commitment of the certificate reads it, and a leaf commits to its certificate each
     /// time the leaf is committed to, so it is computed once, when the certificate is built.
+    digest: CertificateDigest<P>,
+}
+
+/// What a [`Certificate`] commits to: who signed, and a digest of their signatures.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CertificateDigest<P: ParameterSet> {
+    signers: BitVec,
+    /// SHA-256 of the signatures, joined end to end.
     signatures_digest: [u8; 32],
+    set: PhantomData<P>,
 }
 
 /// The stake table a certificate is assembled for and checked against.
@@ -112,7 +118,7 @@ impl<P: ParameterSet> Certificate<P> {
         // is checked.
         let stake = self.stake(params)?;
         let signers = self
-            .signers
+            .signers()
             .iter_ones()
             .map(|entry| (entry, &params.entries[entry]));
         for ((entry, member), signature) in signers.zip(&self.signatures) {
@@ -126,7 +132,7 @@ impl<P: ParameterSet> Certificate<P> {
 
     /// Which stake table entries signed, one bit per entry.
     pub fn signers(&self) -> &BitSlice {
-        &self.signers
+        self.digest.signers()
     }
 
     /// The signatures, in the order of the set signer bits.
@@ -134,26 +140,9 @@ impl<P: ParameterSet> Certificate<P> {
         &self.signatures
     }
 
-    /// The bytes a certificate commitment covers: the signer bits and a SHA-256 digest of the
-    /// signatures.
-    ///
-    /// They reach every leaf commitment, so they are a consensus rule. Every commitment copies
-    /// and hashes them, which is why a digest stands in for the signatures: the result has one
-    /// small size for any parameter set, and the signatures are hashed once for the certificate,
-    /// not once for each commitment. The layout is the BLS certificate's up to the last label,
-    /// which differs so that the two schemes never give the same bytes.
+    /// The bytes a certificate commitment covers: those of its [`CertificateDigest`].
     pub fn commitment_bytes(&self) -> Vec<u8> {
-        let signers = bincode_opts()
-            .serialize(&self.signers.as_bitslice())
-            .expect("signer bits serialize into a vector");
-        [
-            b"Yes".as_slice(),
-            b"bitvec proof",
-            &signers,
-            b"slh-dsa signatures digest",
-            &self.signatures_digest,
-        ]
-        .concat()
+        self.digest.commitment_bytes()
     }
 
     /// The signatures joined end to end, as the certificate's tagged value holds them.
@@ -167,7 +156,7 @@ impl<P: ParameterSet> Certificate<P> {
 
     /// SHA-256 of the signatures, joined end to end.
     pub(crate) fn signatures_digest(&self) -> &[u8; 32] {
-        &self.signatures_digest
+        &self.digest.signatures_digest
     }
 
     /// The certificate of `signers` whose signatures `bytes` holds, joined end to end.
@@ -208,9 +197,12 @@ impl<P: ParameterSet> Certificate<P> {
             digest.update(signature.as_bytes());
         }
         Ok(Self {
-            signers,
             signatures,
-            signatures_digest: digest.finalize().into(),
+            digest: CertificateDigest {
+                signers,
+                signatures_digest: digest.finalize().into(),
+                set: PhantomData,
+            },
         })
     }
 
@@ -220,16 +212,17 @@ impl<P: ParameterSet> Certificate<P> {
     /// A zero threshold alone would let a certificate of no signatures through, for any message.
     /// A BLS certificate of no signatures is rejected too.
     fn stake(&self, params: &CertificateParams<'_, P>) -> Result<U256, CertificateError> {
-        if self.signers.len() != params.entries.len() {
+        let signers = self.signers();
+        if signers.len() != params.entries.len() {
             return Err(CertificateError::SignerBits {
-                bits: self.signers.len(),
+                bits: signers.len(),
                 entries: params.entries.len(),
             });
         }
-        if self.signers.not_any() {
+        if signers.not_any() {
             return Err(CertificateError::NoSigners);
         }
-        let stake = self.signers.iter_ones().fold(U256::ZERO, |stake, entry| {
+        let stake = signers.iter_ones().fold(U256::ZERO, |stake, entry| {
             stake + params.entries[entry].stake_amount
         });
         if stake < params.threshold {
@@ -242,11 +235,40 @@ impl<P: ParameterSet> Certificate<P> {
     }
 }
 
+impl<P: ParameterSet> CertificateDigest<P> {
+    /// Which stake table entries signed, one bit per entry.
+    pub fn signers(&self) -> &BitSlice {
+        &self.signers
+    }
+
+    /// The bytes a certificate commitment covers: the signer bits and a SHA-256 digest of the
+    /// signatures.
+    ///
+    /// They reach every leaf commitment, so they are a consensus rule. Every commitment copies
+    /// and hashes them, which is why a digest stands in for the signatures: the result has one
+    /// small size for any parameter set, and the signatures are hashed once for the certificate,
+    /// not once for each commitment. The layout is the BLS certificate's up to the last label,
+    /// which differs so that the two schemes never give the same bytes.
+    pub fn commitment_bytes(&self) -> Vec<u8> {
+        let signers = bincode_opts()
+            .serialize(&self.signers.as_bitslice())
+            .expect("signer bits serialize into a vector");
+        [
+            b"Yes".as_slice(),
+            b"bitvec proof",
+            &signers,
+            b"slh-dsa signatures digest",
+            &self.signatures_digest,
+        ]
+        .concat()
+    }
+}
+
 impl<P: ParameterSet> From<&Certificate<P>> for (TaggedBase64, BitVec) {
     fn from(certificate: &Certificate<P>) -> Self {
         (
             tagged(Certificate::<P>::TAG, &certificate.joined_signatures()),
-            certificate.signers.clone(),
+            certificate.digest.signers.clone(),
         )
     }
 }
