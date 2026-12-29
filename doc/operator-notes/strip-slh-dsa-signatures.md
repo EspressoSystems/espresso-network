@@ -26,6 +26,28 @@ that is behind by more than the retained epochs takes the 410 as a failure and d
 Postgres reuses the freed space for new blocks but does not return it to the disk. SQLite returns it bit by bit. The
 filesystem storage is append-only and cannot delete signatures.
 
-If the cert2 of the last block of an epoch is missing, the node deletes nothing from that epoch on. It logs the height,
-sets the metric `signature_stripping_missing_cert2_height` to it, and asks its peers for the certificate every five
-minutes. The metric is 0 otherwise. `signature_stripping_height` is the height up to which signatures are deleted.
+The cert2 of the last block of an epoch has to prove the epoch once it is stripped. If it does not, the node deletes
+nothing from that epoch on, and looks again every five minutes. The log and one of these metrics give the height of that
+block. The metrics are 0 otherwise.
+
+- `signature_stripping_missing_leaf_height`, `signature_stripping_missing_cert2_height`: the leaf or the cert2 is not
+  stored. The node asks its peers for it.
+- `signature_stripping_mismatched_cert2_height`: the cert2 is stored, but it does not certify the stored leaf, or its
+  signatures were changed. The stored data is corrupted or forged. The node logs an error that says what differs, and
+  changes nothing.
+
+To repair a mismatch at height `H`, compare the leaf hashes in the log with `parent_leaf_commitment` in the header of
+block `H + 1` from a node that you trust (`/v1/availability/header/{H + 1}`):
+
+- If that is the hash of the stored leaf, or the log only reports the signatures, the cert2 is wrong. Stop the node,
+  delete the rows below, and start it again. It then asks its peers for the cert2. On Postgres the tables are in the
+  schema `hotshot`.
+
+  ```sql
+  DELETE FROM certificate_signatures WHERE height = H AND source = 'cert2';
+  DELETE FROM cert2 WHERE height = H;
+  ```
+
+- If not, the leaf is wrong, and other data can be wrong too. Restore the database from a backup, or sync a new one.
+
+`signature_stripping_height` is the height up to which signatures are deleted.
