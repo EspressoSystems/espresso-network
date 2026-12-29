@@ -111,6 +111,31 @@ impl HeaderJson {
     }
 }
 
+/// The protocol version of a v0.2+ header.
+#[derive(Deserialize)]
+pub struct HeaderVersionJson {
+    version: TaggedVersion,
+}
+
+#[derive(Deserialize)]
+struct TaggedVersion {
+    #[serde(rename = "Version")]
+    version: ProtocolVersion,
+}
+
+#[derive(PartialEq, PartialOrd, Deserialize)]
+struct ProtocolVersion {
+    major: u16,
+    minor: u16,
+}
+
+impl HeaderVersionJson {
+    /// Whether consensus finalized the block with a cert2, as it does from version 0.6 on.
+    pub fn has_cert2(&self) -> bool {
+        self.version.version >= ProtocolVersion { major: 0, minor: 6 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

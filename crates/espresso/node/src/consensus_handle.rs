@@ -563,6 +563,7 @@ where
             leaves,
             cert1,
             cert2,
+            boundary_cert2s,
             vid_shares,
         } => {
             if leaves.is_empty() {
@@ -590,6 +591,7 @@ where
                 leaf_infos,
                 cert1: cert1.clone(),
                 cert2: cert2.clone(),
+                boundary_cert2s: boundary_cert2s.clone(),
             })
         },
         ConsensusOutput::ProposalValidated { proposal, sender } => {

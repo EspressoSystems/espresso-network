@@ -75,7 +75,7 @@ use crate::{
     api::options::Query,
     catchup::SqlStateCatchup,
     persistence::{
-        migrate_network_config, persistence_metrics::PersistenceMetricsValue,
+        cert2s_by_leaf_view, migrate_network_config, persistence_metrics::PersistenceMetricsValue,
         storage_probe::StorageProbe,
     },
 };
@@ -222,6 +222,10 @@ pub struct Persistence {
 /// Transactions that fail with this code are safe to retry from scratch.
 const PG_SERIALIZATION_FAILURE_CODE: &str = "40001";
 
+/// Most leaves one decide event is built from. After an outage the backlog can span the whole
+/// retention window, and a leaf holds up to three certificates of over a megabyte each.
+const MAX_LEAVES_PER_DECIDE_EVENT: i64 = 32;
+
 #[derive(Debug)]
 struct DecidedLeaf {
     info: LeafInfo<SeqTypes>,
@@ -247,6 +251,8 @@ fn decide_event_from_chain(
         leaf_infos,
         cert1,
         cert2,
+        // The replay ends an event at every leaf that has a cert2.
+        boundary_cert2s: vec![],
     })
 }
 
@@ -383,12 +389,26 @@ impl Persistence {
                     .fetch_one(tx.as_mut())
                     .await?;
 
-                let mut parent = last_processed_height;
-                let mut rows = query(
-                    "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 ORDER BY \
-                     view",
+                // An event carries the cert2 of its newest leaf only, and those of its older leaves
+                // are deleted with it. So end the event at the first leaf that has one, however
+                // many leaves are waiting behind it.
+                let last_view = query_as::<(i64,)>(
+                    "SELECT c.view FROM decided_cert2 c JOIN anchor_leaf2 l ON l.view = c.view \
+                     WHERE c.view >= $1 ORDER BY c.view LIMIT 1",
                 )
                 .bind(from_view)
+                .fetch_optional(tx.as_mut())
+                .await?
+                .map_or(i64::MAX, |(view,)| view);
+
+                let mut parent = last_processed_height;
+                let mut rows = query(
+                    "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 AND view \
+                     <= $2 ORDER BY view LIMIT $3",
+                )
+                .bind(from_view)
+                .bind(last_view)
+                .bind(MAX_LEAVES_PER_DECIDE_EVENT)
                 .fetch(tx.as_mut());
                 let mut leaves: Vec<(Leaf2, CertificatePair<SeqTypes>)> = vec![];
                 let mut final_qc = None;
@@ -872,6 +892,7 @@ const PRUNE_TABLES: &[&str] = &[
     "vid_share2",
     "da_proposal2",
     "quorum_proposals2",
+    // No longer written. Listed to clear what earlier releases left.
     "quorum_certificate2",
     "state_cert",
     "decided_cert2",
@@ -948,27 +969,17 @@ impl SequencerPersistence for Persistence {
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         _consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
         let leaf_chain: Vec<_> = leaf_chain.into_iter().collect();
-        // Keyed by the view of the newest leaf, which a re-vote's cert2 is later than.
-        let newest = leaf_chain
-            .iter()
-            .map(|(info, _)| info.leaf.view_number())
-            .max();
-        if let Some(cert2) = cert2
-            && newest.is_none()
-        {
-            tracing::warn!(view = %cert2.view_number, "cert2 without a decided leaf; not stored");
-        }
-        let cert2_row = cert2
-            .zip(newest)
-            .map(|(cert2, newest)| {
+        let cert2_rows = cert2s_by_leaf_view(&leaf_chain, cert2s)
+            .into_iter()
+            .map(|(view, cert2)| {
                 let data = bincode::serialize(cert2).context("serializing cert2")?;
-                anyhow::Ok((newest.u64() as i64, data))
+                Ok((view.u64() as i64, data))
             })
-            .transpose()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let values = leaf_chain
             .into_iter()
             .map(|(info, cert)| {
@@ -992,7 +1003,7 @@ impl SequencerPersistence for Persistence {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
-        // Append the new leaves and their cert2. We do this in its own transaction because even if
+        // Append the new leaves and their cert2s. We do this in its own transaction because even if
         // GC or the event consumer later fails, there is no need to abort the storage of the leaves.
         serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -1003,9 +1014,14 @@ impl SequencerPersistence for Persistence {
                 values.clone(),
             )
             .await?;
-            if let Some(row) = &cert2_row {
-                tx.upsert("decided_cert2", ["view", "data"], ["view"], [row.clone()])
-                    .await?;
+            if !cert2_rows.is_empty() {
+                tx.upsert(
+                    "decided_cert2",
+                    ["view", "data"],
+                    ["view"],
+                    cert2_rows.clone(),
+                )
+                .await?;
             }
             tx.commit().await
         })
@@ -1025,13 +1041,15 @@ impl SequencerPersistence for Persistence {
         } else {
             // Generate events for the new leaves, then GC. On error `last_processed_view` is not
             // advanced past the failure point, so no data is lost and the range is retried.
-            self.generate_decide_events(consumer).await?;
+            let generated = self.generate_decide_events(consumer).await;
 
             // Best-effort GC of data not included in any decide event; runs again at the next
-            // decide.
+            // decide. It also runs after a failure: a consumer that keeps failing consumes
+            // nothing, and would otherwise fill the disk.
             if let Err(err) = self.prune_to_retention(view).await {
                 tracing::warn!(?view, "pruning failed: {err:#}");
             }
+            generated?;
         }
         self.internal_metrics
             .internal_process_decided_events_duration
@@ -1307,12 +1325,6 @@ impl SequencerPersistence for Persistence {
         let proposal_bytes = bincode::serialize(&proposal).context("serializing proposal")?;
         let leaf_hash = Committable::commit(&Leaf2::from_quorum_proposal(&proposal.data));
 
-        // We also keep track of any QC we see in case we need it to recover our archival storage.
-        let justify_qc = proposal.data.justify_qc();
-        let justify_qc_bytes = bincode::serialize(&justify_qc).context("serializing QC")?;
-        let justify_qc_view = justify_qc.view_number.u64() as i64;
-        let justify_qc_leaf_commit = justify_qc.data.leaf_commit.to_string();
-
         let now = Instant::now();
         let res = serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -1324,17 +1336,6 @@ impl SequencerPersistence for Persistence {
                     view_number as i64,
                     leaf_hash.to_string(),
                     proposal_bytes.clone(),
-                )],
-            )
-            .await?;
-            tx.upsert(
-                "quorum_certificate2",
-                ["view", "leaf_hash", "data"],
-                ["view"],
-                [(
-                    justify_qc_view,
-                    justify_qc_leaf_commit.clone(),
-                    justify_qc_bytes.clone(),
                 )],
             )
             .await?;

@@ -33,8 +33,8 @@ use crate::{
     consensus::{ConsensusInput, ConsensusOutput, certificate_rule_admits, recorded::HeldKind},
     helpers::{proposal_commitment, test_timeout_epoch_lock},
     message::{
-        Certificate1, Certificate2, EpochChangeMessage, ProposalMessage, ReVote, ReVoteMessage,
-        TimeoutVote,
+        Certificate1, Certificate2, EpochChangeMessage, Proposal, ProposalMessage, ReVote,
+        ReVoteMessage, TimeoutVote,
     },
     outbox::Outbox,
     storage::{ActionKind, StorageOutput},
@@ -2186,4 +2186,95 @@ async fn boundary_block_parked_after_a_revote_certificate2_is_adopted() {
         any(harness.outputs(), is_proposal_certified),
         "the block is adopted on the re-vote's commit already held"
     );
+}
+
+/// A node that decides the boundary block only through the first block of the
+/// next epoch reports the `Certificate2` that block carries for it: no leaf
+/// holds it, and nothing else on the node proves epoch 1.
+#[tokio::test]
+async fn boundary_block_decided_as_an_ancestor_comes_with_its_certificate2() {
+    let test_data = TestData::new_with_epoch_height(BOUNDARY + 2, EPOCH_HEIGHT).await;
+    let boundary = &test_data.views[BOUNDARY];
+    let first = &test_data.views[BOUNDARY + 1];
+    let mut harness = node_restarted_before_the_boundary(
+        &test_data,
+        [boundary.proposal.data.clone(), first.proposal.data.clone()],
+    )
+    .await;
+    harness.apply(first.cert1_input()).await;
+    harness.apply(first.cert2_input()).await;
+    assert_eq!(
+        last_decide(&harness),
+        (vec![view(11), view(10)], vec![boundary.cert2.clone()])
+    );
+}
+
+/// The same when the first block of the next epoch was restored from storage,
+/// which does not keep the certificate, and the node received the certificate
+/// of a re-vote without the `Certificate1` it needs to decide by it.
+#[tokio::test]
+async fn boundary_block_decided_as_an_ancestor_comes_with_a_held_certificate2() {
+    let test_data = TestData::new_with_epoch_height(BOUNDARY + 2, EPOCH_HEIGHT).await;
+    let first = &test_data.views[BOUNDARY + 1];
+    let mut restored = first.proposal.data.clone();
+    restored.next_epoch_justify_qc = None;
+    let mut harness = node_restarted_before_the_boundary(
+        &test_data,
+        [test_data.views[BOUNDARY].proposal.data.clone(), restored],
+    )
+    .await;
+    let (_, cert2_12) = revote_certs(&harness, &test_data, view(12));
+    harness
+        .apply(ConsensusInput::Certificate2(ValidCert::new(
+            cert2_12.clone(),
+            epoch(1),
+        )))
+        .await;
+    assert!(
+        !any(harness.outputs(), |o| decides_view(o, 10)),
+        "setup: no decide without a Certificate1"
+    );
+
+    harness.apply(first.cert1_input()).await;
+    harness.apply(first.cert2_input()).await;
+    assert_eq!(
+        last_decide(&harness),
+        (vec![view(11), view(10)], vec![cert2_12])
+    );
+}
+
+/// A node restarted with the block before the boundary block as its decided
+/// anchor, holding `undecided`.
+async fn node_restarted_before_the_boundary(
+    test_data: &TestData,
+    undecided: [Proposal<TestTypes>; 2],
+) -> ConsensusHarness {
+    let anchor = &test_data.views[BOUNDARY - 1];
+    ConsensusHarness::restarted_from(
+        0,
+        anchor.proposal.data.clone(),
+        anchor.cert1.clone(),
+        undecided,
+    )
+    .await
+}
+
+/// The views of the last decide's leaves, and its boundary certificates.
+fn last_decide(harness: &ConsensusHarness) -> (Vec<ViewNumber>, Vec<Certificate2<TestTypes>>) {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|o| match o {
+            ConsensusOutput::LeafDecided {
+                leaves,
+                boundary_cert2s,
+                ..
+            } => Some((
+                leaves.iter().map(|leaf| leaf.view_number()).collect(),
+                boundary_cert2s.clone(),
+            )),
+            _ => None,
+        })
+        .last()
+        .expect("a decide")
 }

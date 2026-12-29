@@ -57,6 +57,7 @@ Probes are HEAD requests.
 | ----------------------------- | ------- | ------------------------------------------------------- |
 | `leaf`, `block`, `vid_common` | heights | `v1/availability/{leaf,block,vid/common}/{start}/{end}` |
 | `lc_leaf_proof`               | heights | `v1/light-client/leaf/{end - 1}`                        |
+| `boundary_cert2`              | heights | `v1/availability/cert2/{height}`, then see below        |
 | `stake_table`                 | epochs  | `v1/node/stake-table/{epoch}`                           |
 | `state_cert`                  | epochs  | `v1/catchup/{epoch}/state-cert`, then see below         |
 | `lc_stake_table`              | epochs  | `v1/light-client/stake-table/{epoch}`                   |
@@ -66,6 +67,10 @@ Probes are HEAD requests.
   search over single heights find the end of the gap, repeated from a HEAD of the rest. Any 404 counts, whatever its
   body. `lc_leaf_proof` probes the last height of the chunk and counts one height per missing row, per-epoch kinds one
   epoch.
+- `boundary_cert2` probes the last block of each epoch, block `e * epoch_height`. Its cert2 is the only certificate that
+  proves the epoch, and no other probe notices when it is missing. Blocks from before protocol version 0.6 have no
+  cert2, so a 404 is followed by a GET of `v1/availability/header/{height}`: with a header older than 0.6 nothing is
+  missing, with a later one the 404 stands, and a failed header request counts with its own status.
 - `state_cert` takes two steps. The first HEAD reads the node's database only: 200 is present, 404 goes to step 2,
   anything else fails as for the other kinds. Step 2 is a HEAD of `v1/availability/state-cert-v2/{epoch}` with a 5 s
   timeout; the node fetches the cert from peers and stores it, so the probe heals a node whose peers have the cert. 200
