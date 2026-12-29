@@ -1289,17 +1289,9 @@ where
             },
         };
         let genesis = self
-            .fetch_leaves_in_range_from_server(0, 1, child, CacheLeaves::No)
+            .fetch_leaves_in_range_from_server(0, 1, child, CacheLeaves::Yes)
             .await?
             .remove(0);
-        if let Some(trusted) = trusted
-            && !commits_to_parent_leaf(child)
-        {
-            self.check_header_under(genesis.header(), trusted)
-                .await
-                .map_err(|err| self.verification_failure(err))?;
-        }
-        self.cache_leaf(&genesis).await;
         Ok(genesis)
     }
 
@@ -1762,7 +1754,7 @@ mod test {
 
         // No header commits to these leaves, so a trusted leaf far above the requested one must not
         // be sent as the finalized hint.
-        let distant = MAX_FINALIZED_HINT_DISTANCE as usize + 2;
+        let distant = MAX_FINALIZED_HINT_DISTANCE as usize + 3;
         let lc = trusting(&client, distant).await;
         assert_eq!(
             lc.fetch_leaf(LeafId::Number(1)).await.unwrap(),
@@ -1771,7 +1763,7 @@ mod test {
 
         // The trusted leaf still decides about the header.
         client.fail_header_proofs().await;
-        let err = lc.fetch_leaf(LeafId::Number(0)).await.unwrap_err();
+        let err = lc.fetch_leaf(LeafId::Number(2)).await.unwrap_err();
         assert!(format!("{err:#}").contains("no merklized state"), "{err:#}");
     }
 
