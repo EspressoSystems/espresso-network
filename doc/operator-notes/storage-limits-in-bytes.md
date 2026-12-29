@@ -1,0 +1,15 @@
+### Storage limits in bytes
+
+Urgency: Low
+
+No action is needed with the default settings. Post-quantum certificates make a leaf about 3 MB instead of a few KB, so
+limits that were counts are now also bounded in bytes:
+
+- `ESPRESSO_NODE_PRUNER_BATCH_BYTES` (default 100 MB) ends a pruner batch before `ESPRESSO_NODE_PRUNER_BATCH_SIZE`
+  blocks when their certificates and payloads are large. Raise it if you raised the batch size to prune faster.
+- `LIGHT_CLIENT_DB_MAX_LEAF_BYTES` (default 100 MB) evicts cached light client leaves before
+  `LIGHT_CLIENT_DB_NUM_LEAVES` is reached. Raise it if you raised the number of leaves.
+
+`ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500, a count) is new. It sets the largest leaf range and the
+longest light client leaf proof that a query node serves. Nodes that catch up ask their peers for up to 500 leaves at
+once, so lower it only on a node that no other node lists as a peer.
