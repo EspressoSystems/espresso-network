@@ -3199,6 +3199,7 @@ where
         &self,
         query: v1::LeafQuery,
         finalized: Option<u64>,
+        inclusion: bool,
     ) -> anyhow::Result<light_client::consensus::leaf::LeafProof> {
         let ds = &*self.data_source;
         let fetch_timeout = FETCH_TIMEOUT;
@@ -3239,14 +3240,27 @@ where
             .await
             .ok_or_else(|| not_found(format!("unknown leaf {requested}")))?;
 
-        crate::api::light_client::get_leaf_proof(
-            ds,
-            requested_leaf,
-            finalized.map(|f| f as usize),
-            fetch_timeout,
-            self.small_object_range_limit,
-        )
-        .await
+        let finalized = finalized.map(|f| f as usize);
+        let chain_limit = self.small_object_range_limit;
+        if inclusion {
+            crate::api::light_client::get_leaf_proof_with_inclusion(
+                ds,
+                requested_leaf,
+                finalized,
+                fetch_timeout,
+                chain_limit,
+            )
+            .await
+        } else {
+            crate::api::light_client::get_leaf_proof(
+                ds,
+                requested_leaf,
+                finalized,
+                fetch_timeout,
+                chain_limit,
+            )
+            .await
+        }
         .map_err(lc_error)
     }
 
@@ -3542,9 +3556,11 @@ where
             block_hash,
             payload_hash,
             finalized,
+            inclusion,
         } = request.into_inner();
         let query = leaf_query(height, hash, block_hash, payload_hash)?;
-        let proof = <Self as v1::LightClientApi>::get_leaf_proof(self, query, finalized)
+        let inclusion = inclusion.unwrap_or_default();
+        let proof = <Self as v1::LightClientApi>::get_leaf_proof(self, query, finalized, inclusion)
             .await
             .map_err(to_status)?;
         Ok(tonic::Response::new((&proof).into()))
