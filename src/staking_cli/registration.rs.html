@@ -300,7 +300,7 @@
 <a href=#300 id=300 data-nosnippet>300</a>
 <a href=#301 id=301 data-nosnippet>301</a>        system.register_validator().<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#302 id=302 data-nosnippet>302</a>        <span class="kw">let </span>validator_address = system.deployer_address;
-<a href=#303 id=303 data-nosnippet>303</a>        <span class="kw">let </span>new_commission = Commission::try_from(<span class="string">"10.50"</span>)<span class="question-mark">?</span>;
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="kw">let </span>new_commission = <span class="string">"10.50"</span>.parse::&lt;Commission&gt;()<span class="question-mark">?</span>;
 <a href=#304 id=304 data-nosnippet>304</a>
 <a href=#305 id=305 data-nosnippet>305</a>        <span class="comment">// Wait 2 seconds to ensure we're past the interval
 <a href=#306 id=306 data-nosnippet>306</a>        </span>system.anvil_increase_time(U256::from(<span class="number">2</span>)).<span class="kw">await</span><span class="question-mark">?</span>;
@@ -365,7 +365,7 @@
 <a href=#365 id=365 data-nosnippet>365</a>                schnorr_vk,
 <a href=#366 id=366 data-nosnippet>366</a>                bls_sig.into(),
 <a href=#367 id=367 data-nosnippet>367</a>                schnorr_sig_other_key.into(),
-<a href=#368 id=368 data-nosnippet>368</a>                Commission::try_from(<span class="string">"12.34"</span>)<span class="question-mark">?</span>.to_evm(),
+<a href=#368 id=368 data-nosnippet>368</a>                <span class="string">"12.34"</span>.parse::&lt;Commission&gt;()<span class="question-mark">?</span>.to_evm(),
 <a href=#369 id=369 data-nosnippet>369</a>                <span class="string">"https://example.com/metadata"</span>.to_string(),
 <a href=#370 id=370 data-nosnippet>370</a>            )
 <a href=#371 id=371 data-nosnippet>371</a>            .send()
@@ -546,7 +546,7 @@
 <a href=#546 id=546 data-nosnippet>546</a>            .registerValidatorV4(
 <a href=#547 id=547 data-nosnippet>547</a>                EdOnBN254PointSol::from(keys.state.ver_key()),
 <a href=#548 id=548 data-nosnippet>548</a>                StateSignatureSol::from(schnorr_sig).into(),
-<a href=#549 id=549 data-nosnippet>549</a>                Commission::try_from(<span class="string">"12.34"</span>)<span class="question-mark">?</span>.to_evm(),
+<a href=#549 id=549 data-nosnippet>549</a>                <span class="string">"12.34"</span>.parse::&lt;Commission&gt;()<span class="question-mark">?</span>.to_evm(),
 <a href=#550 id=550 data-nosnippet>550</a>                <span class="string">"https://example.com/metadata"</span>.to_string(),
 <a href=#551 id=551 data-nosnippet>551</a>                FixedBytes(keys.x25519.public_key().as_bytes()),
 <a href=#552 id=552 data-nosnippet>552</a>                keys.p2p_addr.to_string(),
