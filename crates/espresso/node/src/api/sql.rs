@@ -914,7 +914,9 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
             .context(format!("loading leaves {next}..{end}"))?;
         for row in rows {
             let row = row.context(format!("loading leaves {next}..{end}"))?;
-            // A range read leaves out the signatures, which the requester verifies.
+            // A range read leaves out the signatures. A requester on this version takes the leaves
+            // without them, but an older one verifies each `justify_qc`, so they go along while
+            // this node has them. Once they are deleted the leaf goes out in digest form.
             let row = tx
                 .restore_leaf_signatures(row)
                 .await
@@ -2639,7 +2641,7 @@ mod tests {
     };
     use hotshot_types::{
         consensus_signature::ConsensusQc,
-        data::ViewNumber,
+        data::{ViewNumber, strip::StripSignatures},
         simple_vote::Vote2Data,
         slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
         stake_table::StakeTableEntry,
@@ -2656,7 +2658,9 @@ mod tests {
     };
 
     use super::{
-        super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
+        super::qs::{
+            Config, SqlStorage, Transaction as SqlTransaction, Write, query, testing::TmpDb,
+        },
         ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
@@ -3619,8 +3623,8 @@ mod tests {
         assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
     }
 
-    /// The requester verifies the certificates of a chain, so its leaves have their SLH-DSA
-    /// signatures, and those count toward the size.
+    /// The leaves of a chain have their SLH-DSA signatures while the node has them, and those count
+    /// toward the size. After that the leaves are in digest form.
     #[tokio::test]
     #[test_log::test]
     async fn test_leaf_chain_within_slh_dsa_signatures() {
@@ -3641,6 +3645,18 @@ mod tests {
         assert_eq!(chain, run_then_final(&leaves, 3..=4, 8));
         let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
         assert_eq!(chain, run_then_final(&leaves, 3..=3, 8));
+
+        let mut tx = storage.write().await.unwrap();
+        query("DELETE FROM certificate_signatures WHERE source = 'leaf2'")
+            .execute(tx.as_mut())
+            .await
+            .unwrap();
+        Transaction::commit(tx).await.unwrap();
+        let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
+        let stripped = leaves[3..=8]
+            .iter()
+            .map(|leaf| leaf.clone().strip_signatures().0);
+        assert_eq!(chain, stripped.collect::<Vec<_>>());
     }
 
     /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
