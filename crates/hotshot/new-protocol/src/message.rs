@@ -1,4 +1,5 @@
 pub mod certificate;
+mod digest_form;
 pub mod fetch;
 pub mod payload;
 

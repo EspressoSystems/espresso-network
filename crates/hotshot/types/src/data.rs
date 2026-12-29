@@ -513,6 +513,7 @@ impl From<VidShare2> for VidShare {
     }
 }
 
+pub mod digest_form;
 pub mod ns_table;
 pub mod vid_disperse;
 

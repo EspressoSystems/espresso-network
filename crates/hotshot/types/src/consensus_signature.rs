@@ -88,6 +88,11 @@ impl ConsensusQc {
         }
     }
 
+    /// Whether this is [`Self::SlhDsaDigest`], which holds no signatures.
+    pub fn is_digest_form(&self) -> bool {
+        matches!(self, Self::SlhDsaDigest(_))
+    }
+
     /// The bytes a certificate commitment covers.
     ///
     /// They reach every leaf commitment, so for BLS they must stay the bytes of the bare pair.
