@@ -10,7 +10,7 @@ use cliquenet::{NetworkReceiver, NetworkSender, Slot, noise::Protocol, x25519::P
 use hotshot_metrics::{Counter, CounterFamily, Gauge, GaugeFamily, Metrics};
 use hotshot_types::{
     PeerConnectInfo,
-    data::{EpochNumber, ViewNumber},
+    data::{EpochNumber, ViewNumber, digest_form::HasDigestForm},
     epoch_membership::EpochMembershipCoordinator,
     message::{EXTERNAL_MESSAGE_VERSION, MessageKind, UpgradeLock},
     traits::node_implementation::NodeType,
@@ -270,6 +270,11 @@ impl<T: NodeType> Cliquenet<T> {
                 .await
                 .ok_or(cliquenet::NetworkError::ChannelClosed)?;
             let msg = self.deserialize(&bytes)?;
+            // Not every certificate in a message is checked against a stake table, so one that
+            // cannot be is refused here, before anything reads the message.
+            if msg.has_digest_form() {
+                return Err(NetworkError::DigestForm { src: src.into() });
+            }
             let inbound = self.inner.authenticate(src.into(), msg)?;
             #[cfg(any(test, feature = "testing"))]
             if (self.ifilter)(&inbound.message) {
@@ -662,6 +667,9 @@ pub enum NetworkError {
 
     #[error("message from {src} names a BLS entry, which names only requests and timeout votes")]
     BlsEntry { src: x25519::PublicKey },
+
+    #[error("message from {src} has a certificate in digest form, without its signatures")]
+    DigestForm { src: x25519::PublicKey },
 }
 
 impl NetworkError {

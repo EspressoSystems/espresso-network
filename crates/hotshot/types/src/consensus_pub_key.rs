@@ -278,6 +278,10 @@ impl SignatureKey for ConsensusPubKey {
         qc.commitment_bytes()
     }
 
+    fn is_digest_form(qc: &Self::QcType) -> bool {
+        qc.is_digest_form()
+    }
+
     fn assemble(
         real_qc_pp: &Self::QcParams<'_>,
         signatures: &BTreeMap<usize, Self::PureAssembledSignatureType>,
