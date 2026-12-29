@@ -279,8 +279,17 @@ where
     }
 
     let keys: KeySet = opt.key_set.try_into()?;
-    keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION)?;
-    keys.check_ed448_secret(versions::MAX_SUPPORTED_VERSION)?;
+    // Run both checks before failing, so an operator who lacks both keys learns it in one start.
+    match (
+        keys.check_slh_dsa_secret(versions::MAX_SUPPORTED_VERSION),
+        keys.check_ed448_secret(versions::MAX_SUPPORTED_VERSION),
+    ) {
+        (Err(slh_dsa), Err(ed448)) => anyhow::bail!("{slh_dsa:#}; {ed448:#}"),
+        (slh_dsa, ed448) => {
+            slh_dsa?;
+            ed448?;
+        },
+    }
     let KeySet {
         staking,
         state,
