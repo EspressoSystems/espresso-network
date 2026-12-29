@@ -17,8 +17,9 @@ stripped epochs the node:
 - keeps the finality certificate (`cert2`) of the last block of each epoch whole, and serves the leaves below it to
   nodes that catch up.
 - answers 410 for the SLH-DSA cert2 of any other block.
-- cannot prove a leaf to a light client that trusts no later leaf, if the last block of the epoch is more than
-  `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500) blocks above it.
+- proves a leaf to a light client of this release through the header after the leaf. It cannot prove one to an older
+  light client if the last block of the epoch is more than `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500)
+  blocks above the leaf, unless that client trusts a nearer one.
 
 Before you turn it on, upgrade the light client followers that read from the node to this release. An older follower
 that is behind by more than the retained epochs takes the 410 as a failure and does not get past that block.
