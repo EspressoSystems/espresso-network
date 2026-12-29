@@ -1,7 +1,6 @@
 package v0_7
 
 import (
-	"encoding/json"
 	"fmt"
 
 	common_types "github.com/EspressoSystems/espresso-network/sdks/go/types/common"
@@ -107,7 +106,7 @@ func (h *Header) UnmarshalJSON(b []byte) error {
 	}
 
 	var dec Dec
-	if err := json.Unmarshal(b, &dec); err != nil {
+	if err := common_types.UnmarshalStrict(b, &dec); err != nil {
 		return err
 	}
 
@@ -188,6 +187,11 @@ func (h *Header) UnmarshalJSON(b []byte) error {
 
 // The commitment to the header fields, which the versioned commitment wraps.
 func (self *Header) CommitFields() common_types.Commitment {
+	return self.FieldsCommitmentBuilder().Finalize()
+}
+
+// The header fields' commitment before it is finalized, for a later version to add its fields to.
+func (self *Header) FieldsCommitmentBuilder() *common_types.RawCommitmentBuilder {
 	var l1FinalizedComm *common_types.Commitment
 	if self.L1Finalized != nil {
 		comm := self.L1Finalized.Commit()
@@ -217,7 +221,7 @@ func (self *Header) CommitFields() common_types.Commitment {
 		builder.FixedSizeField("next_stake_table_hash", self.NextStakeTableHash.Value())
 	}
 
-	return builder.Finalize()
+	return builder
 }
 
 func (self *Header) Commit() common_types.Commitment {

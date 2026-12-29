@@ -63,7 +63,7 @@ func (i *EitherChainConfig) UnmarshalJSON(b []byte) error {
 		Right **TaggedBase64 `json:"Right"`
 	}
 	var dec Dec
-	if err := json.Unmarshal(b, &dec); err != nil {
+	if err := common_types.UnmarshalStrict(b, &dec); err != nil {
 		return err
 	}
 	if dec.Left != nil {

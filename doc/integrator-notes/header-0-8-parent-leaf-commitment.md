@@ -10,7 +10,8 @@ Before a network you follow upgrades to 0.8, update everything that decodes a he
   decode a 0.8 header.
 - The crypto helper library: use the build published with this release or a later one, for the same reason.
 - The Go SDK: use a version whose 0.8 header has `ParentLeafCommitment`. An older SDK ignores the field and returns a
-  wrong header commitment **without an error**.
+  wrong header commitment **without an error**. From this version on, the SDK returns an error for a header version or
+  header field that it does not know, so upgrade it before every protocol upgrade.
 - Your own port of the header commitment: append the field `parent_leaf_commitment` after `next_stake_table_hash`.
 
 On the v2 API, the `v8` arm of a header response gains `parentLeafCommitment`. Earlier versions do not have it.
