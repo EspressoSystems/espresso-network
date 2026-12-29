@@ -20,8 +20,8 @@ Where to expect the digest form:
 - In the `qc` beside a leaf that a node reads from its SQL database, which does not store its signatures. The `qc` can
   have them in a single leaf that the node serves as it is decided or fetched, or from the filesystem storage. So accept
   both forms.
-- In `/v1/availability/leaf/{height}`, `/v1/availability/leaf/hash/{hash}` and `/v1/availability/cert2/{height}`, when
-  the node does not have the signatures.
+- In `/v1/availability/leaf/{height}` and `/v1/availability/leaf/hash/{hash}`, when the node does not have the
+  signatures.
 
 What to change before the network upgrades to 0.8:
 

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -23,7 +24,7 @@ use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
     QueryError, QueryResult, Resolvable,
-    availability::{LeafId, LeafQueryData},
+    availability::{AvailabilityDataSource as _, LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
@@ -57,8 +58,8 @@ use versions::{
 use super::{
     persistence::{BackendOptions as _, Options},
     qs::{
-        Backend as _, Config, Db, DbKind, SqlDataSource, SqlStorage, Transaction, TransactionMode,
-        Write, query_as,
+        Backend as _, Config, Db, DbKind, SqlDataSource, SqlStorage, StripCfg, Transaction,
+        TransactionMode, Write, query_as,
     },
 };
 use crate::{
@@ -191,6 +192,16 @@ pub(in crate::api) async fn init_query_module(
     let ds = DataSource::create(mod_opt.clone(), provider, false).await?;
     let inner_storage = ds.inner();
     tasks.spawn("process_metrics", ProcessMetrics::new(ds.metrics()).run());
+    if let Some(stripper) = SignatureStripper::new(&mod_opt) {
+        let epoch_height = {
+            let state = state.clone();
+            async move { state.node_state().await.epoch_height }
+        };
+        tasks.spawn(
+            "signature stripping",
+            stripper.run(ds.clone(), epoch_height),
+        );
+    }
     let (registry, ds) = init_query_data_source(ds, state.clone());
     light_client.set_metrics(registry.clone());
 
@@ -312,6 +323,55 @@ impl ArchiveStateGc {
         storage
             .prune_state_below(history_start, self.min_retention, &self.cfg)
             .await
+    }
+}
+
+/// The pause between two runs of the [`SignatureStripper`]. One with nothing to delete only makes
+/// a few lookups by key.
+const STRIP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Deletes the signatures of old SLH-DSA certificates from the query database, see
+/// [`SqlStorage::strip_signatures`].
+#[derive(Clone, Copy, Debug)]
+pub struct SignatureStripper {
+    retained_epochs: u64,
+}
+
+impl SignatureStripper {
+    /// `None` unless `opt` turns stripping on.
+    pub fn new(opt: &SqlOptions) -> Option<Self> {
+        opt.strip_signatures.then_some(Self {
+            retained_epochs: opt.strip_signatures_retained_epochs,
+        })
+    }
+
+    /// Strips each epoch of `ds` once it is old enough, for as long as the node runs.
+    pub async fn run(self, ds: DataSource, epoch_height: impl Future<Output = Option<u64>>) {
+        let Some(epoch_height) = epoch_height.await else {
+            tracing::warn!("signatures are not deleted, as this network has no epochs");
+            return;
+        };
+        let cfg = StripCfg {
+            epoch_height,
+            retained_epochs: self.retained_epochs,
+        };
+        let storage = ds.inner();
+        loop {
+            match storage.strip_signatures(&cfg).await {
+                Ok(None) => {},
+                Ok(Some(height)) => {
+                    tracing::warn!(
+                        height,
+                        "the cert2 of the last block of an epoch is missing, so no signatures are \
+                         deleted from that epoch on; asking peers for it"
+                    );
+                    // This starts the fetch, which stores the cert2 for a later run.
+                    let _ = ds.get_cert2(height).await;
+                },
+                Err(err) => tracing::warn!("deleting old signatures failed: {err:#}"),
+            }
+            sleep(STRIP_INTERVAL).await;
+        }
     }
 }
 
@@ -2649,9 +2709,12 @@ pub(crate) mod impl_testable_data_source {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
+    use std::{
+        collections::BTreeMap, future::ready, marker::PhantomData, sync::Arc, time::Duration,
+    };
 
     use alloy::primitives::{Address, U256};
+    use axum::{Json, Router, routing::get};
     use committable::{Commitment, Committable};
     use espresso_api::error::AvailabilityError;
     use espresso_types::{
@@ -2667,10 +2730,11 @@ mod tests {
             Transaction, VersionedDataSource,
             storage::{
                 AvailabilityStorage, UpdateAvailabilityStorage,
-                pruning::{PrunedHeightStorage, StrippedHeight},
+                pruning::{PrunedHeightDataSource, PrunedHeightStorage, StrippedHeight},
                 sql::StorageConnectionType,
             },
         },
+        fetching::provider::TrustedQueryServiceProvider,
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
     };
@@ -2687,6 +2751,7 @@ mod tests {
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
     use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
+    use tokio::{net::TcpListener, spawn, time::sleep};
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
@@ -2696,13 +2761,14 @@ mod tests {
     use super::{
         super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
         ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
+        SignatureStripper, SqlOptions,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
     };
     use crate::{
         api::{
             RewardMerkleTreeDataSource,
-            data_source::{SequencerDataSource, testing::TestableSqlDataSource},
+            data_source::{Provider, SequencerDataSource, testing::TestableSqlDataSource},
         },
         catchup::{CatchupStorage, SqlStateCatchup},
     };
@@ -3686,6 +3752,55 @@ mod tests {
         assert_eq!(chain, digest_form);
         let chain = leaf_chain_within(&storage, 8, fits).await.unwrap();
         assert_eq!(chain, digest_form[5..]);
+    }
+
+    #[test]
+    fn test_stripping_is_off_by_default() {
+        let mut opt = SqlOptions::default();
+        assert!(SignatureStripper::new(&opt).is_none());
+
+        opt.strip_signatures = true;
+        let stripper = SignatureStripper::new(&opt).unwrap();
+        assert_eq!(stripper.retained_epochs, 1);
+    }
+
+    /// The task asks peers for the cert2 that ends an epoch if it is missing, and strips the epoch
+    /// once it is stored.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_signature_stripper_fetches_a_missing_boundary_cert2() {
+        let leaves = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=CHAIN_TOP, |leaf| {
+            leaf.justify_qc.signatures = Some(slh_dsa_filler(leaf.block_header.height() as u8));
+        })
+        .await;
+        let boundary = cert2_finalizing(&leaves[5]);
+        let (db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[7]).await;
+        let peer = Router::new().route("/availability/cert2/5", get(async || Json(boundary)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let peer = TrustedQueryServiceProvider::new(url.parse().unwrap());
+        let provider = Provider::default().with_cert2_provider(peer);
+        let ds = DataSource::on_request_data_source(&db, provider)
+            .await
+            .unwrap();
+        let stripper = SignatureStripper { retained_epochs: 0 };
+
+        let first_run = spawn(stripper.run(ds.clone(), ready(Some(5))));
+        while storage.load_cert2(5).await.unwrap().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        first_run.abort();
+        assert_eq!(storage.get_leaf(5).await.unwrap(), leaves[5]);
+
+        let second_run = spawn(stripper.run(ds.clone(), ready(Some(5))));
+        while ds.load_stripped_height().await.unwrap().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        second_run.abort();
+        let stripped = leaves[5].clone().strip_signatures().0;
+        assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
+        assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
     }
 
     /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
