@@ -2272,6 +2272,107 @@ mod tests {
         assert_eq!(cert2s, BTreeMap::from([(1, boundary), (5, newest)]));
     }
 
+    /// Leaves pile up behind a consumer that is down. They must not all be read at once when it is
+    /// back.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_decide_backlog_is_read_in_batches<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        let chain = consecutive_height_chain(100).await;
+        for (leaf, qc) in &chain {
+            storage
+                .persist_decided_leaves(
+                    [(
+                        &leaf_info(leaf.clone()),
+                        CertificatePair::non_epoch_change(qc.clone()),
+                    )],
+                    vec![],
+                    &NullEventConsumer,
+                )
+                .await
+                .unwrap();
+        }
+
+        let consumer = EventCollector::default();
+        let processed = storage
+            .process_decided_events(ViewNumber::new(99), &consumer)
+            .await
+            .unwrap();
+        assert_eq!(processed, Some(ViewNumber::new(99)));
+
+        let delivered = consumer
+            .leaf_chain()
+            .await
+            .iter()
+            .map(|info| info.leaf.view_number().u64())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, (0..100).collect::<Vec<_>>());
+        for event in consumer.events.read().await.iter() {
+            let CoordinatorEvent::NewDecide { leaf_infos, .. } = event else {
+                panic!("unexpected event: {event:?}");
+            };
+            assert!(leaf_infos.len() <= 32, "{} leaves", leaf_infos.len());
+        }
+    }
+
+    /// Nothing is consumed while the consumer fails, so only retention bounds the storage.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_failed_decides_are_pruned_to_retention<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) {
+        let tmp = P::tmp_storage().await;
+        let mut options = P::options(&tmp);
+        options.set_view_retention(2);
+        let storage = options.create().await.unwrap();
+
+        for (leaf, qc) in consecutive_height_chain(6).await {
+            let view = leaf.view_number();
+            storage
+                .append_da2(&empty_da_proposal(view), leaf.payload_commitment())
+                .await
+                .unwrap();
+            storage
+                .persist_decided_leaves(
+                    [(&leaf_info(leaf), CertificatePair::non_epoch_change(qc))],
+                    vec![],
+                    &NullEventConsumer,
+                )
+                .await
+                .unwrap();
+            storage
+                .process_decided_events(view, &FailConsumer)
+                .await
+                .unwrap_err();
+        }
+
+        let mut kept = vec![];
+        for view in 0..6 {
+            let da = storage.load_da_proposal(ViewNumber::new(view)).await;
+            if da.unwrap().is_some() {
+                kept.push(view);
+            }
+        }
+        assert_eq!(kept, [3, 4, 5]);
+
+        // What is left is still delivered once the consumer is back. The file backend takes its
+        // oldest leaf for one it already delivered, so it may start one leaf later.
+        let consumer = EventCollector::default();
+        storage
+            .process_decided_events(ViewNumber::new(5), &consumer)
+            .await
+            .unwrap();
+        let delivered = consumer
+            .leaf_chain()
+            .await
+            .iter()
+            .map(|info| info.leaf.view_number().u64())
+            .collect::<Vec<_>>();
+        assert!([3, 4, 5].ends_with(&delivered), "{delivered:?}");
+        assert!(delivered.ends_with(&[4, 5]), "{delivered:?}");
+    }
+
     fn cert2_for(leaf: &Leaf2) -> Certificate2<SeqTypes> {
         let data = Vote2Data {
             leaf_commit: Committable::commit(leaf),
