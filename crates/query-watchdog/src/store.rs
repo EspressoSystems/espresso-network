@@ -466,6 +466,7 @@ mod tests {
     use std::str::FromStr;
 
     use pretty_assertions::assert_eq;
+    use sqlx::Connection;
     use strum::VariantArray;
 
     use super::*;
@@ -536,6 +537,7 @@ mod tests {
             gap(RangeKind::Block, 100, 200),
             gap(RangeKind::VidCommon, 200, 300),
             point(PointKind::LcLeafProof, 99, missing),
+            point(PointKind::BoundaryCert2, 90, missing),
             epoch(EpochKind::StakeTable, 5, missing),
             epoch(EpochKind::StateCert, 3, missing),
             epoch(EpochKind::LcStakeTable, 7, missing),
@@ -565,6 +567,33 @@ mod tests {
                 .any(|&k| <&str>::from(k) == kind.as_str());
             assert!(known, "{kind}");
         }
+    }
+
+    #[tokio::test]
+    async fn rebuilding_the_table_for_a_new_kind_keeps_its_rows() {
+        let mut db = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for migration in [
+            include_str!("../migrations/01_init.sql"),
+            "INSERT INTO missing_chunk VALUES ('a:1', 'leaf', 0, 10, 1, 5, 2, 3, '404')",
+            include_str!("../migrations/02_boundary_cert2.sql"),
+            "INSERT INTO missing_chunk VALUES ('a:1', 'boundary_cert2', 90, 91, 1, 5, 2, 3, '404')",
+        ] {
+            sqlx::raw_sql(migration).execute(&mut db).await.unwrap();
+        }
+        let rows: Vec<(String, i64, i64)> =
+            sqlx::query_as("SELECT kind, range_start, range_end FROM missing_chunk ORDER BY kind")
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("boundary_cert2".to_owned(), 90, 91),
+                ("leaf".to_owned(), 0, 10)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -654,6 +683,7 @@ mod tests {
             row("leaf", 10, 10, 1, "404"),
             row("leaf", 10, 5, 1, "404"),
             row("lc_leaf_proof", 10, 12, 1, "404"),
+            row("boundary_cert2", 10, 12, 1, "404"),
             row("leaf", 0, 10, 0, "404"),
             row("oops", 0, 10, 1, "404"),
             row("leaf", 0, 10, 1, ""),
