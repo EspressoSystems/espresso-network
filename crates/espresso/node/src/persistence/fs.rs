@@ -57,7 +57,7 @@ use super::{
 use crate::{
     RECENT_STAKE_TABLES_LIMIT, ViewNumber,
     persistence::{
-        migrate_network_config,
+        cert2s_by_leaf_view, migrate_network_config,
         persistence_metrics::PersistenceMetricsValue,
         storage_probe::{self, StorageProbe},
     },
@@ -571,12 +571,13 @@ impl Inner {
         for (view, (leaf, cert)) in leaves {
             let height = leaf.leaf.block_header().block_number();
 
-            // cert2 is stored only for the directly finalized view; ancestors get `None`, which
-            // is what update() expects for indirectly decided leaves.
+            // cert2 is stored only for directly finalized leaves and the last block of an epoch;
+            // the others get `None`, which is what update() expects for them.
             let event = CoordinatorEvent::NewDecide {
                 leaf_infos: vec![leaf],
                 cert1: cert.qc().clone(),
                 cert2: self.load_cert2(view)?,
+                boundary_cert2s: vec![],
             };
             consumer.handle_event(&event).await?;
 
@@ -807,27 +808,15 @@ impl SequencerPersistence for Persistence {
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         _consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
         let leaf_chain: Vec<_> = leaf_chain.into_iter().collect();
         let mut inner = self.inner.write().await;
         // Written before the leaves and under the same lock as the decide replay, so the replay
-        // can never find the newest leaf on disk without its cert2. Keyed by that leaf's view,
-        // which a re-vote's cert2 is later than.
-        let newest = leaf_chain
-            .iter()
-            .map(|(info, _)| info.leaf.view_number())
-            .max();
-        if let Some(cert2) = cert2
-            && newest.is_none()
-        {
-            tracing::warn!(view = %cert2.view_number, "cert2 without a decided leaf; not stored");
-        }
-        if let Some(cert2) = cert2
-            && let Some(newest) = newest
-        {
-            inner.append_cert2(newest, cert2)?;
+        // can never find a leaf on disk without its cert2.
+        for (view, cert2) in cert2s_by_leaf_view(&leaf_chain, cert2s) {
+            inner.append_cert2(view, cert2)?;
         }
         let path = inner.decided_leaf2_path();
 

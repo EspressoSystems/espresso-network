@@ -20,6 +20,9 @@ pub enum CoordinatorEvent<TYPES: NodeType> {
         cert1: SimpleCertificate<TYPES, QuorumData2<TYPES>, SuccessThreshold>,
         /// Cert2 which finalizes the most recent leaf in the chain
         cert2: Option<SimpleCertificate<TYPES, Vote2Data<TYPES>, SuccessThreshold>>,
+        /// Cert2 of each older leaf in the chain that is the last block of its epoch, newest
+        /// first. It is the only proof of that epoch, and no leaf holds it.
+        boundary_cert2s: Vec<SimpleCertificate<TYPES, Vote2Data<TYPES>, SuccessThreshold>>,
     },
     QuorumProposal {
         proposal: Box<SignedProposal<TYPES, Proposal<TYPES>>>,

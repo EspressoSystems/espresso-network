@@ -75,7 +75,7 @@ use crate::{
     api::options::Query,
     catchup::SqlStateCatchup,
     persistence::{
-        migrate_network_config, persistence_metrics::PersistenceMetricsValue,
+        cert2s_by_leaf_view, migrate_network_config, persistence_metrics::PersistenceMetricsValue,
         storage_probe::StorageProbe,
     },
 };
@@ -247,6 +247,8 @@ fn decide_event_from_chain(
         leaf_infos,
         cert1,
         cert2,
+        // The replay ends an event at every leaf that has a cert2.
+        boundary_cert2s: vec![],
     })
 }
 
@@ -961,27 +963,17 @@ impl SequencerPersistence for Persistence {
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         _consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
         let leaf_chain: Vec<_> = leaf_chain.into_iter().collect();
-        // Keyed by the view of the newest leaf, which a re-vote's cert2 is later than.
-        let newest = leaf_chain
-            .iter()
-            .map(|(info, _)| info.leaf.view_number())
-            .max();
-        if let Some(cert2) = cert2
-            && newest.is_none()
-        {
-            tracing::warn!(view = %cert2.view_number, "cert2 without a decided leaf; not stored");
-        }
-        let cert2_row = cert2
-            .zip(newest)
-            .map(|(cert2, newest)| {
+        let cert2_rows = cert2s_by_leaf_view(&leaf_chain, cert2s)
+            .into_iter()
+            .map(|(view, cert2)| {
                 let data = bincode::serialize(cert2).context("serializing cert2")?;
-                anyhow::Ok((newest.u64() as i64, data))
+                Ok((view.u64() as i64, data))
             })
-            .transpose()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let values = leaf_chain
             .into_iter()
             .map(|(info, cert)| {
@@ -1005,7 +997,7 @@ impl SequencerPersistence for Persistence {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
-        // Append the new leaves and their cert2. We do this in its own transaction because even if
+        // Append the new leaves and their cert2s. We do this in its own transaction because even if
         // GC or the event consumer later fails, there is no need to abort the storage of the leaves.
         serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -1016,9 +1008,14 @@ impl SequencerPersistence for Persistence {
                 values.clone(),
             )
             .await?;
-            if let Some(row) = &cert2_row {
-                tx.upsert("decided_cert2", ["view", "data"], ["view"], [row.clone()])
-                    .await?;
+            if !cert2_rows.is_empty() {
+                tx.upsert(
+                    "decided_cert2",
+                    ["view", "data"],
+                    ["view"],
+                    cert2_rows.clone(),
+                )
+                .await?;
             }
             tx.commit().await
         })

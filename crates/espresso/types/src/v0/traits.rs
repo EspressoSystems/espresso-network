@@ -932,6 +932,7 @@ pub trait SequencerPersistence:
                 leaf_infos,
                 cert1,
                 cert2,
+                boundary_cert2s,
             } => {
                 let first = leaf_infos.first()?;
                 let decided_view = first.leaf.view_number();
@@ -946,7 +947,7 @@ pub trait SequencerPersistence:
                 if let Err(err) = self
                     .persist_decided_leaves(
                         leaf_infos.iter().zip(certifying_qcs),
-                        cert2.as_ref(),
+                        cert2.iter().chain(boundary_cert2s).collect(),
                         consumer,
                     )
                     .await
@@ -998,7 +999,7 @@ pub trait SequencerPersistence:
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
-        self.persist_decided_leaves(leaf_chain, None, consumer)
+        self.persist_decided_leaves(leaf_chain, vec![], consumer)
             .await?;
         // Leaves are persisted; processing failures are non-fatal here and retried in production.
         if let Err(err) = self.process_decided_events(decided_view, consumer).await {
@@ -1012,13 +1013,13 @@ pub trait SequencerPersistence:
     /// [`process_decided_events`](Self::process_decided_events). Backends with no replayable storage
     /// (e.g. `NoStorage`) may instead forward decide events to `consumer` here.
     ///
-    /// `cert2` finalizes the newest leaf of `leaf_chain`. It is persisted atomically with the
-    /// leaves, so [`process_decided_events`](Self::process_decided_events) never sees that leaf
-    /// without it.
+    /// Each of `cert2s` finalizes the leaf of `leaf_chain` at its block number. They are persisted
+    /// atomically with the leaves, so [`process_decided_events`](Self::process_decided_events)
+    /// never sees such a leaf without its cert2.
     async fn persist_decided_leaves(
         &self,
         leaf_chain: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        cert2: Option<&Certificate2<SeqTypes>>,
+        cert2s: Vec<&Certificate2<SeqTypes>>,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()>;
 
