@@ -521,6 +521,8 @@ struct InnerTestClient {
     fail_payload_proof_ranges: bool,
     /// If set, fail header proofs, like a server that pruned the root's merklized state.
     fail_header_proofs: bool,
+    /// How many header proofs were asked for.
+    header_proof_requests: usize,
     /// Epochs whose registrations are served in reverse order, as a malicious server can
     /// without changing the stake table hash.
     reordered_registrations: HashSet<u64>,
@@ -1047,6 +1049,43 @@ impl TestClient {
         inner.fail_header_proofs = true;
     }
 
+    /// How many header proofs this server was asked for.
+    pub async fn header_proof_requests(&self) -> usize {
+        self.inner.lock().await.header_proof_requests
+    }
+
+    /// Replace the header at `height`, and sign it and the leaves above it through `last` again.
+    ///
+    /// The headers above `height` stay the same. Before 0.8 nothing in them tells the two chains
+    /// apart, except the block Merkle root.
+    pub async fn forge_header(&self, height: usize, last: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.leaf(last, self.epoch_height, None).await;
+        for i in height..=last {
+            let leaf = inner.leaves[i].leaf();
+            let mut block_header = leaf.block_header().clone();
+            if i == height {
+                *block_header.l1_head_mut() += 1;
+            }
+            let epoch = EpochNumber::new(epoch_from_block_number(i as u64, self.epoch_height));
+            let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
+                proposal: QuorumProposal2 {
+                    epoch: Some(epoch),
+                    block_header,
+                    view_number: leaf.view_number(),
+                    justify_qc: inner.leaves[i - 1].qc().clone(),
+                    upgrade_certificate: None,
+                    view_change_evidence: None,
+                    next_drb_result: None,
+                    next_epoch_justify_qc: None,
+                    state_cert: None,
+                },
+            });
+            let qc = inner.sign_leaf(&leaf, epoch);
+            inner.leaves[i] = LeafQueryData::new(leaf, qc).unwrap();
+        }
+    }
+
     /// Serve `Certificate2`s from `cert2`, like a server that stores them. Off by default.
     pub async fn serve_cert2s(&self) {
         self.inner.lock().await.serve_cert2s = true;
@@ -1239,6 +1278,7 @@ impl Client for TestClient {
 
     async fn header_proof(&self, root: u64, id: BlockId<SeqTypes>) -> Result<HeaderProof> {
         let mut inner = self.inner.lock().await;
+        inner.header_proof_requests += 1;
         ensure!(
             !inner.fail_header_proofs,
             "no merklized state at root {root}"

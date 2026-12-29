@@ -12,9 +12,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_lock::RwLock;
 use committable::Committable;
 use espresso_types::{
-    BlockMerkleCommitment, Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion,
-    Header, Leaf2, NamespaceId, PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet,
-    v0_3::consensus_scheme,
+    BLOCK_MERKLE_TREE_HEIGHT, BlockMerkleCommitment, BlockMerkleTree, Certificate2, ChainId,
+    DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId, PubKey, SeqTypes,
+    StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -27,6 +27,7 @@ use hotshot_types::{
     stake_table::StakeTableEntry,
     utils::{epoch_from_block_number, root_block_in_epoch},
 };
+use jf_merkle_tree_compat::{AppendableMerkleTreeScheme, MerkleTreeScheme};
 use serde::{Deserialize, Serialize};
 use vbs::version::{StaticVersionType, Version};
 use versions::NEW_PROTOCOL_VERSION;
@@ -493,7 +494,8 @@ where
     ///
     /// `leaves` must be consecutive and end just below `known_finalized`, which the caller has
     /// verified. Each leaf is then pinned by the parent commitment of the one above it, so the
-    /// whole run inherits the anchor's finality without a proof of its own.
+    /// whole run inherits the anchor's finality without a proof of its own. Where that commitment
+    /// rests on signatures, the headers are checked by hashes as well.
     async fn verify_leaf_chain(
         &self,
         leaves: &[LeafQueryData<SeqTypes>],
@@ -512,6 +514,9 @@ where
             }
             expected_parent = leaf.leaf().parent_commitment();
         }
+        self.check_unbound_headers(leaves, known_finalized)
+            .await
+            .map_err(|err| self.verification_failure(err))?;
 
         if cache == CacheLeaves::No {
             return Ok(());
@@ -521,6 +526,63 @@ where
         }
 
         Ok(())
+    }
+
+    /// Check the headers of those `leaves` that no header commits to, by the block Merkle root above
+    /// them.
+    ///
+    /// Before 0.8, a header does not commit to the parent leaf. The parent commitment in
+    /// `known_finalized` may then rest on signatures only, and old keys could have signed another
+    /// chain below it. Its header does commit to all headers below.
+    async fn check_unbound_headers(
+        &self,
+        leaves: &[LeafQueryData<SeqTypes>],
+        known_finalized: &Leaf2,
+    ) -> Result<()> {
+        // Go from the top down: what a lower header commits to counts only once that header is bound.
+        let mut child = known_finalized;
+        let mut unbound = leaves;
+        while child.block_header().parent_leaf_commitment() == Some(child.parent_commitment())
+            && let Some((leaf, below)) = unbound.split_last()
+        {
+            child = leaf.leaf();
+            unbound = below;
+        }
+        let Some(first) = unbound.first() else {
+            return Ok(());
+        };
+
+        let mut tree = self
+            .fetch_block_merkle_tree(first.header())
+            .await
+            .context(Unavailable("the block Merkle tree below the leaves"))?;
+        tree.extend(unbound.iter().map(|leaf| leaf.block_hash()))?;
+        ensure!(
+            tree.commitment() == child.block_header().block_merkle_tree_root(),
+            "headers from {} on do not match the block Merkle root of leaf {}",
+            first.height(),
+            child.height()
+        );
+        Ok(())
+    }
+
+    /// Fetch the block Merkle tree of the headers before `header`, as `header` itself commits to it.
+    async fn fetch_block_merkle_tree(&self, header: &Header) -> Result<BlockMerkleTree> {
+        let height = header.height();
+        let root = header.block_merkle_tree_root();
+        let Some(last) = height.checked_sub(1) else {
+            return Ok(BlockMerkleTree::new(BLOCK_MERKLE_TREE_HEIGHT));
+        };
+        self.server
+            .get_verified(
+                |server| server.header_proof(height, BlockId::Number(last as usize)),
+                |proof| async move {
+                    proof
+                        .into_tree(root)
+                        .map_err(|err| self.verification_failure(err))
+                },
+            )
+            .await
     }
 
     /// Cache a verified leaf for later requests. A failure is no more than a warning: the caller has
@@ -2509,6 +2571,101 @@ mod test {
         }
     }
 
+    /// The headers of leaves from before 0.8 are checked with one request, however many there are.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaves_in_range_checks_unbound_headers() {
+        for (upgrade, range, requests) in [
+            // No leaf is from 0.8.
+            (None, 1..6, 1),
+            (None, 3..6, 1),
+            // The empty tree below genesis is known.
+            (None, 0..6, 0),
+            // Every leaf has a child from 0.8, the last one before the upgrade included.
+            (Some(1), 1..6, 0),
+            (Some(1), 0..6, 0),
+            (Some(3), 2..6, 0),
+            // The lowest leaf does not.
+            (Some(3), 1..6, 1),
+            (Some(5), 1..6, 1),
+        ] {
+            let client = TestClient::default();
+            if let Some(height) = upgrade {
+                client.set_upgrade(height, SLH_DSA_VERSION).await;
+            }
+            let mut expected = vec![];
+            for height in range.clone() {
+                expected.push(client.leaf(height).await);
+            }
+
+            let lc = trusting(&client, range.end - 1).await;
+            let leaves = lc.fetch_leaves_in_range(range.start, range.end).await;
+            assert_eq!(leaves.unwrap(), expected);
+            assert_eq!(
+                client.header_proof_requests().await,
+                requests,
+                "{range:?}, upgrade at {upgrade:?}"
+            );
+        }
+    }
+
+    /// With the keys from before 0.8, an attacker can sign another chain of leaves up to a header
+    /// that is under the trusted leaf. That header still gives the others away.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaves_in_range_rejects_forged_header() {
+        let client = TestClient::default();
+        client.leaf(10).await;
+
+        for forged_height in [1, 2, 3] {
+            let forged = client.fork().await;
+            forged.forge_header(forged_height, 6).await;
+
+            for start in [0, 1] {
+                let (lc, metrics) = trusting_peers(&[&forged], 10).await;
+                // The last leaf of the range has the right header, and valid signatures.
+                let end = lc.fetch_leaf(LeafId::Number(4)).await.unwrap();
+                assert_ne!(end, client.leaf(4).await);
+                assert_eq!(end.header(), client.leaf(4).await.header());
+                assert_eq!(end.leaf().parent_commitment(), forged.leaf(3).await.hash());
+
+                let err = lc.fetch_leaves_in_range(start, 5).await.unwrap_err();
+                assert!(format!("{err:#}").contains("block Merkle root"), "{err:#}");
+                assert!(lc.db.get_leaves_in_range(0, 4).await.unwrap().is_empty());
+                let failures = metrics.get_counter("verification_failures").unwrap();
+                assert_eq!(failures.get(), 1);
+            }
+        }
+    }
+
+    /// A header that commits to its parent leaf does not vouch for any other leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaves_in_range_rejects_leaf_its_child_header_contradicts() {
+        let client = TestClient::default();
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        client.forge_header(2, 4).await;
+
+        let lc = trusting(&client, 4).await;
+        let err = lc.fetch_leaves_in_range(1, 5).await.unwrap_err();
+        assert!(err.to_string().contains("block Merkle root"), "{err:#}");
+    }
+
+    /// A header from 0.8 commits to its parent leaf, so there is no other chain below it.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_fetch_leaves_in_range_rejects_forged_header_below_upgrade() {
+        let client = TestClient::default();
+        client.set_upgrade(4, SLH_DSA_VERSION).await;
+        client.leaf(6).await;
+        client.forge_header(2, 3).await;
+
+        let lc = trusting(&client, 6).await;
+        let err = lc.fetch_leaves_in_range(1, 7).await.unwrap_err();
+        assert!(err.to_string().contains("leaf hash mismatch"), "{err:#}");
+        assert!(lc.db.get_leaves_in_range(0, 6).await.unwrap().is_empty());
+    }
+
     /// Data that is verified against a header or a chain of leaves is retried like a proof.
     #[tokio::test]
     #[test_log::test]
@@ -2525,6 +2682,19 @@ mod test {
         let (lc, _) = trusting_peers(&[&bad, &good], 6).await;
         let leaves = lc.fetch_leaves_in_range(1, 5).await.unwrap();
         assert_eq!(leaves[1], good.leaf(2).await);
+
+        // The proof that the headers of a range are checked with.
+        let invalid = good.fork().await;
+        invalid.return_invalid_proof(1).await;
+        let unavailable = good.fork().await;
+        unavailable.fail_header_proofs().await;
+        for bad in [invalid, unavailable] {
+            let (lc, _) = trusting_peers(&[&bad, &good], 4).await;
+            lc.fetch_leaves_in_range(2, 5).await.unwrap();
+            let (lc, _) = trusting_peers(&[&bad], 4).await;
+            lc.fetch_leaves_in_range(2, 5).await.unwrap_err();
+        }
+
         let payload = lc.fetch_payload(BlockId::Number(3)).await.unwrap();
         assert_eq!(*payload.data(), good.payload(3).await);
 
