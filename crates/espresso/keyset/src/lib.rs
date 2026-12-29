@@ -355,16 +355,17 @@ fn read_from_key_file<
 
 /// The SLH-DSA secret that a mnemonic's `entropy` gives at `index`.
 ///
-/// Registered public keys come from this derivation, so it must never change.
+/// Registered public keys come from this derivation, so it must never change. The seed bytes are
+/// zeroed on drop, but only as a best effort: `entropy` and blake3's internal state are not.
 fn slh_dsa_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<SlhDsaPrivKey> {
-    let seed = blake3::derive_key("espresso slh-dsa key", entropy);
-    let mut key_seed = vec![0; ConsensusParameterSet::SEED_LEN];
+    let seed = Zeroizing::new(blake3::derive_key("espresso slh-dsa key", entropy));
+    let mut key_seed = Zeroizing::new(vec![0; ConsensusParameterSet::SEED_LEN]);
     blake3::Hasher::new()
-        .update(&seed)
+        .update(&*seed)
         .update(&index.to_le_bytes())
         .finalize_xof()
-        .fill(&mut key_seed);
-    SlhDsaPrivKey::from_seed(&key_seed).context("generating SLH-DSA key from mnemonic")
+        .fill(&mut key_seed[..]);
+    SlhDsaPrivKey::from_seed(&key_seed[..]).context("generating SLH-DSA key from mnemonic")
 }
 
 fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
@@ -374,7 +375,8 @@ fn parse_slh_dsa_key(raw: &str) -> anyhow::Result<SlhDsaPrivKey> {
 /// The Ed448 secret that a mnemonic's `entropy` gives at `index`: the 57 bytes that RFC 8032 calls
 /// the private key.
 ///
-/// Registered public keys come from this derivation, so it must never change.
+/// Registered public keys come from this derivation, so it must never change. The seed bytes are
+/// zeroed on drop, but only as a best effort: `entropy` and blake3's internal state are not.
 fn ed448_key_from_mnemonic(entropy: &[u8], index: u64) -> anyhow::Result<Ed448PrivKey> {
     let seed = Zeroizing::new(blake3::derive_key("espresso ed448 key", entropy));
     let mut secret = Zeroizing::new([0; Ed448PrivKey::LEN]);
