@@ -223,7 +223,10 @@ impl Probe {
                 }
             },
             Self::Point { kind, height } => match kind {
-                PointKind::LcLeafProof => format!("v1/light-client/leaf/{height}"),
+                // A node that deleted old signatures has no other proof for most old leaves.
+                PointKind::LcLeafProof => {
+                    format!("v1/light-client/leaf/{height}?inclusion=true")
+                },
                 PointKind::BoundaryCert2 => format!("v1/availability/cert2/{height}"),
             },
             Self::Epoch { kind, epoch } => {
@@ -556,7 +559,10 @@ mod tests {
             }
             .route()
         };
-        assert_eq!(route(PointKind::LcLeafProof), "v1/light-client/leaf/1199");
+        assert_eq!(
+            route(PointKind::LcLeafProof),
+            "v1/light-client/leaf/1199?inclusion=true"
+        );
         assert_eq!(
             route(PointKind::BoundaryCert2),
             "v1/availability/cert2/1199"
