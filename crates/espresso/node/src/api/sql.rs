@@ -178,6 +178,7 @@ pub(in crate::api) async fn init_query_module(
         .with_vid_common_provider(db_provider);
     // If that fails, fetch missing data from peers.
     let light_client_db = mod_opt.light_client_db(&query_opt)?;
+    let small_object_range_limit = query_opt.small_object_range_limit;
     let light_client = Arc::new(LightClientProvider::new(
         query_opt.peers,
         state.clone(),
@@ -236,6 +237,9 @@ pub(in crate::api) async fn init_query_module(
         .with_public_node_config(node_cfg);
     if let Some(ranges_concurrency) = ranges_concurrency {
         api_state = api_state.with_ranges_concurrency(ranges_concurrency);
+    }
+    if let Some(limit) = small_object_range_limit {
+        api_state = api_state.with_small_object_range_limit(limit);
     }
     let tonic_state = api_state.clone();
     tasks.spawn("API server", async move {

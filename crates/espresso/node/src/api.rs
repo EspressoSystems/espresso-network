@@ -3587,6 +3587,30 @@ mod api_tests {
         assert!(data_source.get_block(1).await.is_pending());
     }
 
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_configured_range_limit_is_enforced_and_advertised() {
+        use data_source::SequencerDataSource;
+        use espresso_api::v1::HotShotAvailabilityApi;
+        use state::NodeApiStateImpl;
+
+        type D = crate::api::sql::sqlite::DataSource;
+        let storage = D::create_storage().await;
+        let data_source = D::create(D::persistence_options(&storage), Default::default(), false)
+            .await
+            .unwrap();
+        let state = NodeApiStateImpl::new(Arc::new(data_source))
+            .with_small_object_range_limit(3.try_into().unwrap());
+
+        assert_eq!(
+            state.get_limits().await.unwrap().small_object_range_limit,
+            3
+        );
+        let err = |res: anyhow::Result<_>| res.map(|_: Vec<_>| ()).unwrap_err().to_string();
+        // Within the limit the missing leaves are the error, not the range.
+        assert!(!err(state.get_leaf_range(1, 4).await).contains("exceeds limit"));
+        assert!(err(state.get_leaf_range(1, 5).await).contains("exceeds limit 3"));
+    }
+
     /// The last block of an epoch gets its cert2 row when a later block's cert2 decides it. The
     /// cert2 has to survive the decide event, consensus storage and the replay to get there.
     #[rstest_reuse::apply(testable_sequencer_data_source)]
