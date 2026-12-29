@@ -9,6 +9,7 @@ The staking-cli can be used to fund the stake table on L1 for our testnet and de
 - [staking-cli Developer Docs](#staking-cli-developer-docs)
   - [Demo Commands](#demo-commands)
     - [`demo stake`](#demo-stake)
+    - [`demo update-slh-dsa-keys`](#demo-update-slh-dsa-keys)
     - [`demo delegate`](#demo-delegate)
     - [`demo undelegate`](#demo-undelegate)
     - [`demo churn`](#demo-churn)
@@ -52,11 +53,37 @@ Validator consensus keys (BLS, Schnorr state, x25519) are loaded as follows:
 
 The mnemonic takes precedence: when it is set, the per-validator key env vars are ignored.
 
+The stake table version decides whether validators get an SLH-DSA key:
+
+- On V1 to V3, validators register their BLS key and no SLH-DSA key.
+- On V4, validators register through `registerValidatorV4`, with an SLH-DSA key and no BLS key. The SLH-DSA key is
+  derived from `ESPRESSO_NODE_KEY_MNEMONIC` at the same index, so `demo stake` on V4 needs the mnemonic; without it the
+  command fails before it sends anything. Such validators take part in consensus only after the switch to SLH-DSA.
+
+To give SLH-DSA keys to validators that also have a BLS key, register them on V3, upgrade the stake table to V4
+(`deploy --upgrade-stake-table-v4`), then run [`demo update-slh-dsa-keys`](#demo-update-slh-dsa-keys).
+
 The p2p advertise address can be configured in two ways:
 
 - Set `ESPRESSO_DEMO_NODE_CLIQUENET_ADVERTISE_HOSTNAME` and `ESPRESSO_DEMO_NODE_CLIQUENET_ADVERTISE_BASE_PORT`. The
   registered address for validator `N` is then `{hostname}:{base_port + N}`. This scales to any number of validators.
 - Otherwise set `ESPRESSO_DEMO_NODE_CLIQUENET_ADVERTISE_ADDRESS_{N}` per validator.
+
+### `demo update-slh-dsa-keys`
+
+Set the SLH-DSA key of validators that `demo stake` registered before the stake table upgrade to V4.
+
+    staking-cli demo update-slh-dsa-keys --num-validators 5
+
+Options:
+
+- `--num-validators`: Number of validators to update (default: 5)
+
+For each validator `N` the command sends `updateSlhDsaKey` from the account `demo stake` registered, with the key that
+`ESPRESSO_NODE_KEY_MNEMONIC` derives at index `20 + N`, the key the node signs with. It needs the mnemonic and a V4
+stake table. A validator that already has its key is skipped, so the command can be run again after a failure. If
+another account holds the derived key, or the validator replaced it, the command fails and names the validator: the
+contract never takes a used key again.
 
 ### `demo delegate`
 

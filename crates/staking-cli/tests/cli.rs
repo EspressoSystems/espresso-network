@@ -874,8 +874,8 @@ async fn test_cli_stake_for_demo_three_validators(
     Ok(())
 }
 
-/// `demo stake` and `stake-for-demo` succeed on V1 to V3. They cannot register validators on
-/// StakeTable V4 yet, which takes an SLH-DSA key, so there they fail and name the key.
+/// `demo stake` and `stake-for-demo` succeed on V1 to V3. Without `ESPRESSO_NODE_KEY_MNEMONIC` the
+/// demo keys hold no SLH-DSA key, so on StakeTable V4, which takes one, they fail and name the key.
 fn assert_demo_stake(assert: assert_cmd::assert::Assert, version: StakeTableContractVersion) {
     match version {
         StakeTableContractVersion::V1
@@ -928,7 +928,8 @@ async fn assert_demo_metadata_uris(
             .into_iter()
             .map(|(event, _)| (event.account, event.metadataUri))
             .collect(),
-        // The demo cannot register validators on V4 yet (`assert_demo_stake`): none registered.
+        // Without `ESPRESSO_NODE_KEY_MNEMONIC` the demo cannot register validators on V4
+        // (`assert_demo_stake`): none registered.
         StakeTableContractVersion::V4 => {
             let events = StakeTableV4::new(system.stake_table, &system.provider)
                 .ValidatorRegisteredV4_filter()
@@ -1000,7 +1001,8 @@ async fn test_cli_stake_for_demo_with_mnemonic_env(
         .arg("--num-validators")
         .arg("1")
         .assert();
-    assert_demo_stake(assert, version);
+    // The mnemonic gives the SLH-DSA key that StakeTable V4 registers, so every version succeeds.
+    assert.success();
     Ok(())
 }
 

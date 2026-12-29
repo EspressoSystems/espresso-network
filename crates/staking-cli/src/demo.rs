@@ -15,7 +15,7 @@ use alloy::{
     providers::{PendingTransactionBuilder, Provider, ProviderBuilder, WalletProvider},
     rpc::{
         client::RpcClient,
-        types::{TransactionReceipt, TransactionRequest},
+        types::{BlockId, TransactionReceipt, TransactionRequest},
     },
     signers::local::{
         PrivateKeySigner,
@@ -30,10 +30,13 @@ use espresso_keyset::KeySet;
 use espresso_types::parse_duration;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use hotshot_contract_adapter::{
-    sol_types::{EspToken, StakeTableV3},
+    sol_types::{EspToken, StakeTableV3, StakeTableV4},
     stake_table::StakeTableContractVersion,
 };
-use hotshot_types::{addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, x25519};
+use hotshot_types::{
+    addr::NetAddr, light_client::StateKeyPair, signature_key::BLSKeyPair, slh_dsa::SlhDsaPrivKey,
+    x25519,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use thiserror::Error;
@@ -41,15 +44,16 @@ use url::Url;
 
 use crate::{
     Config, DEMO_VALIDATOR_START_INDEX,
-    info::fetch_token_address,
+    entry::fetch_registration,
+    info::{fetch_stake_table_version, fetch_token_address},
     metadata::MetadataUri,
     parse::{
         Commission, ParseCommissionError, parse_bls_priv_key, parse_state_priv_key,
         parse_x25519_priv_key,
     },
     receipt::ReceiptExt as _,
-    signature::NodeSignatures,
-    transaction::Transaction,
+    signature::{NodeSignatures, SlhDsaProof},
+    transaction::{Transaction, slh_dsa_vk_word},
     tx_log::{TxInput, TxLog, TxPhase, execute_signed_tx_log, sign_all_transactions},
 };
 
@@ -62,6 +66,9 @@ pub struct StakingKeySet {
     pub p2p_addr: NetAddr,
     /// `None` registers the demo placeholder URI.
     pub metadata_uri: Option<Url>,
+    /// The SLH-DSA key that StakeTable V4 registers. Required on V4; not used before V4, which has
+    /// no SLH-DSA key.
+    pub slh_dsa: Option<SlhDsaPrivKey>,
 }
 
 #[derive(Debug, Error)]
@@ -86,6 +93,8 @@ pub enum CreateTransactionsError {
     },
     #[error("delegation amount {amount} ESP is below minimum of {min} ESP")]
     DelegationBelowMinimum { amount: String, min: String },
+    #[error("StakeTable V4 registration needs an SLH-DSA key, but validator {validator} has none")]
+    MissingSlhDsaKey { validator: Address },
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
@@ -181,6 +190,16 @@ pub enum DemoCommands {
         #[clap(long, default_value_t = crate::tx_log::DEFAULT_CONCURRENCY)]
         concurrency: usize,
     },
+    /// Set the SLH-DSA key of every demo validator on StakeTable V4.
+    ///
+    /// For validators that `demo stake` registered before the stake table upgrade to V4. The keys
+    /// come from `ESPRESSO_NODE_KEY_MNEMONIC` at the indices `demo stake` uses, so they are the
+    /// keys the nodes derive.
+    UpdateSlhDsaKeys {
+        /// The number of validators to update.
+        #[clap(long, default_value_t = 5)]
+        num_validators: u16,
+    },
     /// Deploy staking contracts for testing (requires --features testing)
     #[cfg(feature = "testing")]
     DeployContracts {
@@ -251,6 +270,8 @@ impl fmt::Display for DelegationConfig {
 /// Retrieved after calling `staking_cli::demo::create()` to get validator addresses.
 /// The staking UI service tests use these addresses to verify that registration
 /// events are correctly processed on the L1 stake table contract.
+///
+/// On StakeTable V4 only the Schnorr half of `payload` is registered: V4 records no BLS key.
 #[derive(Clone, Debug)]
 pub struct RegistrationInfo {
     pub from: Address,
@@ -286,6 +307,17 @@ enum StakeTableTx {
         from: Address,
         commission: Commission,
         payload: Box<NodeSignatures>,
+        x25519_key: x25519::PublicKey,
+        p2p_addr: NetAddr,
+        metadata_uri: MetadataUri,
+    },
+    /// Registration on StakeTable V4, which takes an SLH-DSA key and no BLS key: only the Schnorr
+    /// half of `payload` is sent.
+    RegisterValidatorV4 {
+        from: Address,
+        commission: Commission,
+        payload: Box<NodeSignatures>,
+        slh_dsa: SlhDsaProof,
         x25519_key: x25519::PublicKey,
         p2p_addr: NetAddr,
         metadata_uri: MetadataUri,
@@ -328,7 +360,59 @@ struct ValidatorConfig {
     x25519: x25519::Keypair,
     p2p_addr: NetAddr,
     metadata_uri: MetadataUri,
+    slh_dsa: Option<SlhDsaPrivKey>,
     index: usize,
+}
+
+impl ValidatorConfig {
+    /// The registration of this validator on a stake table of `version`.
+    fn registration(
+        &self,
+        version: StakeTableContractVersion,
+    ) -> Result<StakeTableTx, CreateTransactionsError> {
+        let from = self.signer.address();
+        let commission = self.commission;
+        let payload = Box::new(NodeSignatures::create(
+            from,
+            &self.bls_key_pair,
+            &self.state_key_pair,
+        ));
+        let x25519_key = self.x25519.public_key();
+        let p2p_addr = self.p2p_addr.clone();
+        let metadata_uri = self.metadata_uri.clone();
+        match version {
+            StakeTableContractVersion::V4 => {
+                let key = self
+                    .slh_dsa
+                    .as_ref()
+                    .ok_or(CreateTransactionsError::MissingSlhDsaKey { validator: from })?;
+                tracing::info!(
+                    %from,
+                    slh_dsa_key = %key.public_key(),
+                    "registering on stake table V4 with this SLH-DSA key and no BLS key",
+                );
+                Ok(StakeTableTx::RegisterValidatorV4 {
+                    from,
+                    commission,
+                    payload,
+                    slh_dsa: SlhDsaProof::create(from, key)?,
+                    x25519_key,
+                    p2p_addr,
+                    metadata_uri,
+                })
+            },
+            StakeTableContractVersion::V1
+            | StakeTableContractVersion::V2
+            | StakeTableContractVersion::V3 => Ok(StakeTableTx::RegisterValidator {
+                from,
+                commission,
+                payload,
+                x25519_key,
+                p2p_addr,
+                metadata_uri,
+            }),
+        }
+    }
 }
 
 struct DelegatorConfig {
@@ -419,6 +503,28 @@ impl<P: Provider + Clone> TransactionProcessor<P> {
                     version: self.version,
                     x25519_key,
                     p2p_addr,
+                }
+                .send(self.provider(from)?)
+                .await
+            },
+            StakeTableTx::RegisterValidatorV4 {
+                from,
+                commission,
+                payload,
+                slh_dsa,
+                x25519_key,
+                p2p_addr,
+                metadata_uri,
+            } => {
+                Transaction::RegisterValidatorV4 {
+                    stake_table: self.stake_table,
+                    commission,
+                    metadata_uri,
+                    schnorr_vk: payload.schnorr_vk,
+                    schnorr_signature: payload.schnorr_signature,
+                    x25519_key,
+                    p2p_addr,
+                    slh_dsa,
                 }
                 .send(self.provider(from)?)
                 .await
@@ -764,6 +870,15 @@ impl<P: Provider + Clone> StakingTransactions<P> {
                     x25519_key,
                     p2p_addr,
                     metadata_uri: _,
+                }
+                | StakeTableTx::RegisterValidatorV4 {
+                    from,
+                    commission,
+                    payload,
+                    x25519_key,
+                    p2p_addr,
+                    metadata_uri: _,
+                    slh_dsa: _,
                 } = tx
                 {
                     Some(RegistrationInfo {
@@ -903,6 +1018,7 @@ impl StakingTransactions<HttpProviderWithWallet> {
                         .metadata_uri
                         .unwrap_or_else(placeholder_metadata_uri),
                 )?,
+                slh_dsa: key_set.slh_dsa,
                 index: val_index,
             });
         }
@@ -957,6 +1073,12 @@ impl StakingTransactions<HttpProviderWithWallet> {
                  not be registered"
             );
         }
+        if matches!(version, StakeTableContractVersion::V4) {
+            tracing::warn!(
+                "stake table V4 registers an SLH-DSA key and no BLS key: these validators take \
+                 part in consensus only after the switch to SLH-DSA"
+            );
+        }
         if !matches!(version, StakeTableContractVersion::V1) {
             let min_delegate_amount = st.minDelegateAmount().call().await?;
             for delegator in &delegator_info {
@@ -1004,16 +1126,7 @@ impl StakingTransactions<HttpProviderWithWallet> {
                     .connect_client(shared_client.clone())
             });
 
-            let payload =
-                NodeSignatures::create(address, &validator.bls_key_pair, &validator.state_key_pair);
-            registration.push_back(StakeTableTx::RegisterValidator {
-                from: address,
-                commission: validator.commission,
-                payload: Box::new(payload),
-                x25519_key: validator.x25519.public_key(),
-                p2p_addr: validator.p2p_addr.clone(),
-                metadata_uri: validator.metadata_uri.clone(),
-            });
+            registration.push_back(validator.registration(version)?);
         }
 
         let mut approvals = VecDeque::new();
@@ -1113,44 +1226,34 @@ fn dotenv_require(name: &str) -> Result<String> {
     Ok(value)
 }
 
-/// Load consensus, state, and x25519 keys for a validator.
+/// Load the node keys of a validator.
 ///
-/// If `mnemonic_phrase` is `Some`, derives all three keys from the mnemonic at index
+/// If `mnemonic_phrase` is `Some`, derives the keys from the mnemonic at index
 /// `DEMO_VALIDATOR_START_INDEX + val_index`, matching the Ethereum signer account index for the
-/// same validator. Otherwise reads each key from the corresponding
-/// `ESPRESSO_DEMO_NODE_{STAKING,STATE,X25519}_PRIVATE_KEY_{val_index}` environment variable.
-fn load_validator_keys(
-    val_index: u16,
-    mnemonic_phrase: Option<&str>,
-) -> Result<(BLSKeyPair, StateKeyPair, x25519::Keypair)> {
+/// same validator, as a node does with `ESPRESSO_NODE_KEY_MNEMONIC`. Otherwise reads the consensus,
+/// state and x25519 keys from the corresponding
+/// `ESPRESSO_DEMO_NODE_{STAKING,STATE,X25519}_PRIVATE_KEY_{val_index}` environment variable; these
+/// give no SLH-DSA key.
+fn load_validator_keys(val_index: u16, mnemonic_phrase: Option<&str>) -> Result<KeySet> {
     if let Some(phrase) = mnemonic_phrase {
         let mnemonic = Mnemonic::<English>::new_from_phrase(phrase)?;
-        let keyset = KeySet::from_mnemonic(
+        return KeySet::from_mnemonic(
             mnemonic,
             Some(u64::from(DEMO_VALIDATOR_START_INDEX) + u64::from(val_index)),
-        )?;
-        Ok((
-            BLSKeyPair::from(keyset.staking),
-            StateKeyPair::from_sign_key(keyset.state),
-            x25519::Keypair::from(keyset.x25519),
-        ))
-    } else {
-        let bls: BLSKeyPair = parse_bls_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_{val_index}"
-        ))?)?
-        .into();
-        let state_sign = parse_state_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_{val_index}"
-        ))?)?;
-        let x25519_secret = parse_x25519_priv_key(&dotenv_require(&format!(
-            "ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_{val_index}"
-        ))?)?;
-        Ok((
-            bls,
-            StateKeyPair::from_sign_key(state_sign),
-            x25519::Keypair::from(x25519_secret),
-        ))
+        );
     }
+    Ok(KeySet {
+        staking: parse_bls_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_STAKING_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        state: parse_state_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_STATE_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        x25519: parse_x25519_priv_key(&dotenv_require(&format!(
+            "ESPRESSO_DEMO_NODE_X25519_PRIVATE_KEY_{val_index}"
+        ))?)?,
+        slh_dsa: None,
+    })
 }
 
 /// Load the p2p advertise address for the validator at `val_index`.
@@ -1324,7 +1427,10 @@ pub(crate) async fn stake_for_demo(
             DEMO_VALIDATOR_START_INDEX + val_index as u32,
         );
 
-        let (bls, state, x25519) = load_validator_keys(val_index, mnemonic_env.as_deref())?;
+        let keys = load_validator_keys(val_index, mnemonic_env.as_deref())?;
+        let bls = BLSKeyPair::from(keys.staking);
+        let state = StateKeyPair::from_sign_key(keys.state);
+        let x25519 = x25519::Keypair::from(keys.x25519);
         let p2p_addr = load_p2p_addr(val_index)?;
         let metadata_uri = metadata_uris
             .as_ref()
@@ -1346,6 +1452,7 @@ pub(crate) async fn stake_for_demo(
             x25519,
             p2p_addr,
             metadata_uri,
+            slh_dsa: keys.slh_dsa,
         });
     }
 
@@ -1357,7 +1464,14 @@ pub(crate) async fn stake_for_demo(
         num_delegators_per_validator,
         delegation_config,
     )
-    .await?
+    .await
+    .map_err(|err| match err {
+        err @ CreateTransactionsError::MissingSlhDsaKey { .. } => anyhow::Error::new(err).context(
+            "set ESPRESSO_NODE_KEY_MNEMONIC: demo stake derives from it the SLH-DSA keys that \
+             StakeTable V4 registers",
+        ),
+        err => err.into(),
+    })?
     .apply_with_backpressure(concurrency)
     .await?;
 
@@ -1757,6 +1871,104 @@ pub struct ChurnParams {
     pub max_amount: U256,
     pub delay: Duration,
     pub concurrency: usize,
+}
+
+/// Sets the SLH-DSA key of demo validators `0..num_validators` on StakeTable V4, sending from the
+/// accounts `demo stake` registers. Each key is the one the validator's node derives from
+/// `ESPRESSO_NODE_KEY_MNEMONIC` at the same index. A validator that already has its key is
+/// skipped, so a failed run can be repeated. A validator with another key, or a key held by
+/// another account, is an error: the contract never takes a used key again.
+pub(crate) async fn update_slh_dsa_keys_for_demo(
+    config: &Config,
+    num_validators: u16,
+) -> Result<()> {
+    let node_mnemonic = dotenv_require("ESPRESSO_NODE_KEY_MNEMONIC")?;
+    let eth_mnemonic = config.signer.mnemonic.clone().context(
+        "demo update-slh-dsa-keys needs --mnemonic (MNEMONIC), the mnemonic of the demo validator \
+         accounts",
+    )?;
+    let readonly = ProviderBuilder::new().connect_http(config.rpc_url.clone());
+    match fetch_stake_table_version(&readonly, config.stake_table_address).await? {
+        StakeTableContractVersion::V4 => {},
+        version @ (StakeTableContractVersion::V1
+        | StakeTableContractVersion::V2
+        | StakeTableContractVersion::V3) => {
+            bail!(
+                "demo update-slh-dsa-keys needs StakeTable V4; the deployed contract is \
+                 {version:?}"
+            )
+        },
+    }
+
+    for val_index in 0..num_validators {
+        let provider = build_provider(
+            &eth_mnemonic,
+            DEMO_VALIDATOR_START_INDEX + u32::from(val_index),
+            config.rpc_url.clone(),
+            /* polling_interval */ None,
+        );
+        let address = provider.default_signer_address();
+        let key = load_validator_keys(val_index, Some(&node_mnemonic))?
+            .slh_dsa
+            .context("the node key mnemonic derives no SLH-DSA key")?;
+        let proof = SlhDsaProof::create(address, &key)?;
+        let validator = || format!("demo validator {val_index} ({address})");
+        if slh_dsa_key_already_set(&readonly, config.stake_table_address, address, &proof)
+            .await
+            .with_context(validator)?
+        {
+            tracing::info!(val_index, %address, "SLH-DSA key already set, skipping");
+            continue;
+        }
+        Transaction::UpdateSlhDsaKey {
+            stake_table: config.stake_table_address,
+            slh_dsa: proof,
+        }
+        .send(&provider)
+        .await
+        .with_context(validator)?
+        .assert_success()
+        .await
+        .with_context(validator)?;
+        tracing::info!(val_index, %address, "SLH-DSA key set");
+    }
+    Ok(())
+}
+
+/// Whether `validator` already has the SLH-DSA key of `proof`, with every read at one L1 block.
+/// Fails when the validator has another key, or when another account holds this one: the stake
+/// table never takes a used key again, so an update would burn the current key, or revert.
+async fn slh_dsa_key_already_set(
+    provider: &impl Provider,
+    stake_table: Address,
+    validator: Address,
+    proof: &SlhDsaProof,
+) -> Result<bool> {
+    let block = provider.get_block_number().await?;
+    let current = fetch_registration(provider, stake_table, validator, block)
+        .await?
+        .and_then(|registration| registration.slh_dsa_public_key);
+    match current {
+        Some(current) if current == proof.slh_dsa_vk => Ok(true),
+        Some(_) => bail!(
+            "validator {validator} already has another SLH-DSA key; setting the derived key would \
+             replace it, and the stake table never takes a replaced key again"
+        ),
+        None => {
+            let used = StakeTableV4::new(stake_table, provider)
+                .slhDsaKeys(slh_dsa_vk_word(proof)?)
+                .block(BlockId::number(block))
+                .call()
+                .await?;
+            if used {
+                bail!(
+                    "the SLH-DSA key derived for validator {validator} is already used by another \
+                     account, and the stake table never takes a used key again"
+                );
+            }
+            Ok(false)
+        },
+    }
 }
 
 pub(crate) async fn churn_for_demo(config: &Config, params: ChurnParams) -> Result<()> {
