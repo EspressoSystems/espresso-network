@@ -13,23 +13,28 @@
 //! A synthetic chain of decided new-protocol blocks, for tests that need stored data but not live
 //! consensus.
 
-use std::{marker::PhantomData, ops::RangeInclusive, sync::Arc};
+use std::{collections::BTreeMap, marker::PhantomData, ops::RangeInclusive, sync::Arc};
 
+use alloy::primitives::U256;
 use committable::Committable;
 use hotshot_types::{
+    consensus_signature::ConsensusQc,
     data::{
         EpochNumber, Leaf2, QuorumProposal2, QuorumProposalWrapper, VidCommitment, VidCommon,
-        VidDisperseShare, VidShare, ns_table::parse_ns_table, vid_disperse::AvidmGf2DisperseShare,
+        VidDisperseShare, VidShare, ViewChangeEvidence2, ViewNumber, ns_table::parse_ns_table,
+        vid_disperse::AvidmGf2DisperseShare,
     },
     event::LeafInfo,
     new_protocol::CoordinatorEvent,
     signature_key::BLSPubKey,
-    simple_certificate::{Certificate2, QuorumCertificate2},
-    simple_vote::{QuorumData2, Vote2Data},
+    simple_certificate::{Certificate2, QuorumCertificate2, SimpleCertificate, Threshold},
+    simple_vote::{QuorumData2, TimeoutData2, Vote2Data, Voteable},
+    slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
+    stake_table::StakeTableEntry,
     traits::{
         BlockPayload,
         block_contents::{EncodeBytes, GENESIS_VID_NUM_STORAGE_NODES},
-        signature_key::SignatureKey,
+        signature_key::{SchemeId, SignatureKey},
     },
     utils::epoch_from_block_number,
     vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
@@ -80,6 +85,8 @@ pub struct MockChain {
     blocks: Vec<MockBlock>,
     num_nodes: usize,
     epoch_height: u64,
+    /// The scheme of the certificates' signatures, or `None` if they have none.
+    scheme: Option<SchemeId>,
 }
 
 impl MockChain {
@@ -88,6 +95,17 @@ impl MockChain {
             blocks: vec![genesis(epoch_height).await],
             num_nodes,
             epoch_height,
+            scheme: None,
+        }
+    }
+
+    /// A chain whose certificates have signatures of `scheme`, which nobody verifies. Its leaves
+    /// carry a timeout certificate beside their `justify_qc`. As in consensus, no certificate of
+    /// genesis is signed.
+    pub async fn signed(num_nodes: usize, epoch_height: u64, scheme: SchemeId) -> Self {
+        Self {
+            scheme: Some(scheme),
+            ..Self::new(num_nodes, epoch_height).await
         }
     }
 
@@ -143,15 +161,15 @@ impl MockChain {
                 block_header: header.clone(),
                 view_number: parent.view_number() + 1,
                 epoch: Some(self.epoch(height)),
-                justify_qc: qc_for(parent, self.epoch_height),
+                justify_qc: qc_for(parent, self.epoch_height, self.scheme),
                 next_epoch_justify_qc: None,
                 upgrade_certificate: None,
-                view_change_evidence: None,
+                view_change_evidence: self.scheme.map(|scheme| timeout(parent, scheme)),
                 next_drb_result: None,
                 state_cert: None,
             },
         });
-        let qc = qc_for(&leaf, self.epoch_height);
+        let qc = qc_for(&leaf, self.epoch_height, self.scheme);
 
         self.blocks.push(MockBlock {
             leaf: LeafQueryData::new(leaf, qc).unwrap(),
@@ -231,8 +249,7 @@ impl MockChain {
             epoch: self.epoch(height),
             block_number: height,
         };
-        let commit = data.commit();
-        Certificate2::new(data, commit, leaf.view_number(), None, PhantomData)
+        certificate(data, leaf.view_number(), self.scheme)
     }
 
     fn epoch(&self, height: u64) -> EpochNumber {
@@ -261,6 +278,13 @@ impl<D: DataSourceLifeCycle + UpdateAvailabilityData<MockTypes>> ChainNode<D> {
         let storage = D::create(0).await;
         let data_source = D::connect(&storage).await;
         Self::with_data_source(storage, data_source).await
+    }
+
+    /// A node that has decided the genesis of a [signed](MockChain::signed) chain.
+    pub async fn signed(scheme: SchemeId) -> Self {
+        let mut node = Self::new().await;
+        node.chain.scheme = Some(scheme);
+        node
     }
 
     /// A node with a leaf-only data source that has decided genesis.
@@ -350,7 +374,7 @@ async fn genesis(epoch_height: u64) -> MockBlock {
     let header = leaf.block_header().clone();
     let (vid_common, vid_shares) = genesis_vid(&header);
 
-    let qc = qc_for(&leaf, epoch_height);
+    let qc = qc_for(&leaf, epoch_height, None);
     MockBlock {
         leaf: LeafQueryData::new(leaf, qc).unwrap(),
         block: BlockQueryData::new(header.clone(), MockPayload::genesis()),
@@ -360,7 +384,11 @@ async fn genesis(epoch_height: u64) -> MockBlock {
 }
 
 /// A QC certifying `leaf`, with the epoch its height falls in under `epoch_height`.
-fn qc_for(leaf: &Leaf2<MockTypes>, epoch_height: u64) -> QuorumCertificate2<MockTypes> {
+fn qc_for(
+    leaf: &Leaf2<MockTypes>,
+    epoch_height: u64,
+    scheme: Option<SchemeId>,
+) -> QuorumCertificate2<MockTypes> {
     let height = leaf.block_header().block_number;
     let data = QuorumData2 {
         leaf_commit: leaf.commit(),
@@ -370,7 +398,70 @@ fn qc_for(leaf: &Leaf2<MockTypes>, epoch_height: u64) -> QuorumCertificate2<Mock
         ))),
         block_number: Some(height),
     };
-    QuorumCertificate2::new(data, data.commit(), leaf.view_number(), None, PhantomData)
+    certificate(data, leaf.view_number(), scheme)
+}
+
+/// Evidence that the view of `parent` timed out. The chain skips no view, so it is only a second
+/// certificate for the child of `parent` to carry.
+fn timeout(parent: &Leaf2<MockTypes>, scheme: SchemeId) -> ViewChangeEvidence2<MockTypes> {
+    let view = parent.view_number();
+    let data = TimeoutData2 { view, epoch: None };
+    ViewChangeEvidence2::Timeout(certificate(data, view, Some(scheme)))
+}
+
+/// A certificate of `data` with signatures of `scheme`, except at the genesis view.
+fn certificate<V, S>(
+    data: V,
+    view: ViewNumber,
+    scheme: Option<SchemeId>,
+) -> SimpleCertificate<MockTypes, V, S>
+where
+    V: Voteable<MockTypes> + 'static,
+    S: Threshold<MockTypes>,
+{
+    let commit = data.commit();
+    let signatures = scheme
+        .filter(|_| view > ViewNumber::genesis())
+        .map(|scheme| signatures(scheme, commit.as_ref()));
+    SimpleCertificate::new(data, commit, view, signatures, PhantomData)
+}
+
+/// Signatures of `scheme` on `message`, the same ones for each call.
+fn signatures(scheme: SchemeId, message: &[u8]) -> ConsensusQc {
+    match scheme {
+        SchemeId::Bls => {
+            let (key, secret) = BLSPubKey::generated_from_seed_indexed([0; 32], 0);
+            let entries = [key.stake_table_entry(U256::ONE)];
+            let params = BLSPubKey::public_parameter(&entries, U256::ONE);
+            let signature = BLSPubKey::sign(&secret, message, scheme).unwrap();
+            BLSPubKey::assemble(&params, &BTreeMap::from([(0, signature)])).unwrap()
+        },
+        SchemeId::SlhDsa => ConsensusQc::SlhDsa(slh_dsa_filler(message)),
+    }
+}
+
+/// An SLH-DSA certificate of two signers whose signatures are filler made from `message`.
+/// Assembling a certificate does not check them.
+fn slh_dsa_filler(message: &[u8]) -> SlhDsaQc {
+    let stake_key =
+        SlhDsaPubKey::try_from(vec![0; ConsensusParameterSet::PUBLIC_KEY_LEN].as_slice()).unwrap();
+    let entries = [(); 2].map(|()| StakeTableEntry {
+        stake_key,
+        stake_amount: U256::ONE,
+    });
+    let params = CertificateParams {
+        entries: &entries,
+        threshold: U256::ONE,
+    };
+    let signatures = (0..entries.len())
+        .map(|signer| {
+            let filler = [&[signer as u8], message].concat();
+            let bytes = filler.into_iter().cycle();
+            let bytes: Vec<u8> = bytes.take(ConsensusParameterSet::SIGNATURE_LEN).collect();
+            (signer, bytes.try_into().unwrap())
+        })
+        .collect();
+    SlhDsaQc::assemble(&params, &signatures).unwrap()
 }
 
 /// AvidmGf2 dispersal of `payload` over `num_nodes` equally weighted nodes.
@@ -445,5 +536,21 @@ mod test {
             ds.vid_share(1).await.unwrap(),
             chain.blocks()[1].vid_shares[1]
         );
+    }
+
+    #[apply(sql_data_sources)]
+    async fn test_decided_certificates_keep_their_signatures<D: TestableDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let mut node = ChainNode::<D>::signed(SchemeId::SlhDsa).await;
+        node.push_empty(3).await;
+
+        let ds = node.data_source();
+        for block in &node.chain().blocks()[1..] {
+            let leaf = ds.get_leaf(block.height() as usize).await.await;
+            assert_eq!(leaf.leaf(), block.leaf.leaf());
+            let cert2 = ds.get_cert2(block.height()).await.await;
+            assert_eq!(Some(cert2), node.chain().cert2(block));
+        }
     }
 }
