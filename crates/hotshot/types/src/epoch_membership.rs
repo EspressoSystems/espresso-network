@@ -9,18 +9,16 @@ use committable::Commitment;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use hotshot_utils::anytrace::{self, Wrap};
 use parking_lot::{Mutex, RwLock};
-use sha2::{Digest, Sha256};
 use tokio::{spawn, sync::Mutex as AsyncMutex, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use versions::DRB_FIX_VERSION;
 
 use crate::{
     PeerConfig, PeerConnectInfo,
     data::{BlockNumber, EpochNumber, Leaf2, ViewNumber},
     drb::{
         DRB_PROGRESS_LOAD_TIMEOUT, DrbDifficultySelectorFn, DrbInput, DrbResult, Heartbeat,
-        compute_drb_result,
+        compute_drb_result, drb_seed,
     },
     epoch::EpochLength,
     traits::{
@@ -766,7 +764,8 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
             epoch,
         };
 
-        let Ok(drb_seed_input_vec) = bincode::serialize(&root_leaf.justify_qc().signatures) else {
+        let root_version = root_leaf.block_header().version();
+        let Ok(drb_seed_input) = drb_seed(root_leaf.justify_qc(), root_version) else {
             return Err(anytrace::error!(
                 "Failed to serialize the QC signature for leaf {root_leaf:?}"
             ));
@@ -779,16 +778,7 @@ impl<TYPES: NodeType> EpochMembershipCoordinator<TYPES> {
             ));
         };
 
-        let drb_difficulty = drb_difficulty_selector(root_leaf.block_header().version()).await;
-
-        let mut drb_seed_input = [0u8; 32];
-
-        if root_leaf.block_header().version() >= DRB_FIX_VERSION {
-            drb_seed_input = Sha256::digest(&drb_seed_input_vec).into();
-        } else {
-            let len = drb_seed_input_vec.len().min(32);
-            drb_seed_input[..len].copy_from_slice(&drb_seed_input_vec[..len]);
-        }
+        let drb_difficulty = drb_difficulty_selector(root_version).await;
 
         let drb_input = DrbInput {
             epoch: *epoch,
