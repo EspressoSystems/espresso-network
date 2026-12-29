@@ -669,7 +669,7 @@ async fn test_cli_update_commission() -> Result<()> {
     let system = TestSystem::deploy_version(StakeTableContractVersion::V2).await?;
     system.register_validator().await?;
 
-    let new_commission = "8.5".try_into()?;
+    let new_commission = "8.5".parse()?;
     assert_ne!(system.fetch_commission().await?, new_commission);
 
     system
