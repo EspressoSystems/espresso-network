@@ -387,6 +387,10 @@ mod tests {
         ) -> anyhow::Result<()>;
         fn options(storage: &Self::Storage) -> impl PersistenceOptions<Persistence = Self>;
 
+        /// The views that each table keyed by view holds, in order. The file backend goes by the
+        /// SQL names.
+        async fn stored_views(&self) -> BTreeMap<&'static str, Vec<u64>>;
+
         async fn connect(storage: &Self::Storage) -> Self {
             Self::options(storage).create().await.unwrap()
         }
@@ -1993,6 +1997,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(received_views(&consumer).await, vec![0, 1]);
+
+        // The last delivered leaf stays while the cursor is held there: its height is how the next
+        // pass sees the gap.
+        assert_eq!(storage.stored_views().await["anchor_leaf2"], [1, 3, 4]);
     }
 
     /// Once the gap-fill decide arrives, the consumer receives the gap leaf and everything held
@@ -2028,6 +2036,7 @@ mod tests {
             vec![0, 1, 2, 3, 4],
             "after the gap fills, every leaf is delivered in order, exactly once"
         );
+        assert_eq!(storage.stored_views().await["anchor_leaf2"], [4]);
     }
 
     fn empty_da_proposal(view: ViewNumber) -> Proposal<SeqTypes, DaProposal2<SeqTypes>> {
@@ -2335,6 +2344,272 @@ mod tests {
         assert_eq!(cert2s, BTreeMap::from([(1, boundary), (5, newest)]));
     }
 
+    /// Once a decide is processed, only its newest leaf is needed, to restart from. The leaves of
+    /// earlier decides must not pile up until retention: with post-quantum certificates each takes
+    /// megabytes.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>, 1)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>, 1)]
+    // The file backend deletes a leaf one decide later.
+    #[case::fs(PhantomData::<crate::persistence::fs::Persistence>, 2)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_processed_decides_keep_only_the_anchor<P: TestablePersistence>(
+        #[case] _p: PhantomData<P>,
+        #[case] max_leaves: usize,
+    ) {
+        let tmp = P::tmp_storage().await;
+        for (leaf, qc) in consecutive_height_chain(6).await {
+            let view = leaf.view_number();
+            let cert2 = cert2_for(&leaf);
+            let anchor = (leaf.clone(), CertificatePair::non_epoch_change(qc));
+
+            // Each stage starts from what a node that stopped after the previous one left behind.
+            let storage = P::connect(&tmp).await;
+            append_proposal_of(&storage, &leaf).await;
+            append_da_and_vid(&storage, view).await;
+            storage
+                .persist_decided_leaves(
+                    [(&leaf_info(leaf), anchor.1.clone())],
+                    vec![&cert2],
+                    &NullEventConsumer,
+                )
+                .await
+                .unwrap();
+            drop(storage);
+
+            let storage = P::connect(&tmp).await;
+            assert_eq!(
+                storage.load_anchor_leaf().await.unwrap().as_ref(),
+                Some(&anchor)
+            );
+            storage
+                .process_decided_events(view, &NullEventConsumer)
+                .await
+                .unwrap();
+            drop(storage);
+
+            let storage = P::connect(&tmp).await;
+            assert_eq!(storage.load_anchor_leaf().await.unwrap(), Some(anchor));
+            assert_eq!(storage.load_cert2(view).await.unwrap(), Some(cert2));
+            for (table, views) in storage.stored_views().await {
+                let max = match table {
+                    "anchor_leaf2" | "decided_cert2" => max_leaves,
+                    _ => 0,
+                };
+                assert!(views.len() <= max, "{table} at view {view}: {views:?}");
+            }
+        }
+    }
+
+    /// A pass that fails partway deletes what its consumer took, and nothing else.
+    ///
+    /// sql-only: the fs backend deletes nothing when a pass fails.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_failed_decide_keeps_what_was_not_consumed<P: TestablePersistence>(
+        #[case] _p: PhantomData<P>,
+    ) {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        let consumer = DecideViewCollector::default();
+        let chain = consecutive_height_chain(5).await;
+        decide_range(&storage, &chain, 0..2, &consumer).await;
+
+        // Each of these has a cert2, so each is an event of its own.
+        for (leaf, qc) in &chain[2..] {
+            storage
+                .persist_decided_leaves(
+                    [(
+                        &leaf_info(leaf.clone()),
+                        CertificatePair::non_epoch_change(qc.clone()),
+                    )],
+                    vec![&cert2_for(leaf)],
+                    &NullEventConsumer,
+                )
+                .await
+                .unwrap();
+        }
+
+        let newest = ViewNumber::new(4);
+        for (consumer, leaves, cert2s) in [
+            // Nothing is consumed, so the leaf of the last decide stays the cursor's.
+            (FailAtView(2), vec![1, 2, 3, 4], vec![2, 3, 4]),
+            // View 2 is consumed and takes the place of view 1.
+            (FailAtView(3), vec![2, 3, 4], vec![2, 3, 4]),
+        ] {
+            storage
+                .process_decided_events(newest, &consumer)
+                .await
+                .unwrap_err();
+            let stored = storage.stored_views().await;
+            assert_eq!(stored["anchor_leaf2"], leaves);
+            assert_eq!(stored["decided_cert2"], cert2s);
+        }
+
+        storage
+            .process_decided_events(newest, &consumer)
+            .await
+            .unwrap();
+        assert_eq!(received_views(&consumer).await, vec![0, 1, 3, 4]);
+        let stored = storage.stored_views().await;
+        assert_eq!(stored["anchor_leaf2"], [4]);
+        assert_eq!(stored["decided_cert2"], [4]);
+    }
+
+    /// A pass can skip a view whose leaf never came. If consensus stores that leaf while the pass
+    /// runs, the pass has not processed it and must not delete it.
+    ///
+    /// sql-only: the fs backend holds its lock for the whole pass.
+    #[rstest::rstest]
+    #[case::postgres(PhantomData::<crate::persistence::sql::postgres::Persistence>)]
+    #[case::sqlite(PhantomData::<crate::persistence::sql::sqlite::Persistence>)]
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_decide_keeps_a_leaf_stored_meanwhile<P>(#[case] _p: PhantomData<P>)
+    where
+        P: TestablePersistence + std::fmt::Debug,
+    {
+        let tmp = P::tmp_storage().await;
+        let storage = Arc::new(P::connect(&tmp).await);
+        // Far enough ahead that nothing waits for view 2 any more.
+        let newest = 3 + DECIDE_GAP_FILL_HORIZON;
+        let chain = consecutive_height_chain(newest + 1).await;
+        decide_range(&*storage, &chain, 0..2, &NullEventConsumer).await;
+        for view in [newest, 3] {
+            persist_leaf(&*storage, &chain[view as usize]).await;
+        }
+
+        let consumer = LateLeafWrite {
+            storage: storage.clone(),
+            late: chain[2].clone(),
+        };
+        storage
+            .process_decided_events(ViewNumber::new(newest), &consumer)
+            .await
+            .unwrap();
+        assert_eq!(storage.stored_views().await["anchor_leaf2"], [2, 3, newest]);
+    }
+
+    async fn persist_leaf<P: SequencerPersistence>(
+        storage: &P,
+        (leaf, qc): &(Leaf2, QuorumCertificate2<SeqTypes>),
+    ) {
+        storage
+            .persist_decided_leaves(
+                [(
+                    &leaf_info(leaf.clone()),
+                    CertificatePair::non_epoch_change(qc.clone()),
+                )],
+                vec![],
+                &NullEventConsumer,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Stores the leaf `late` during each decide event.
+    #[derive(Debug)]
+    struct LateLeafWrite<P> {
+        storage: Arc<P>,
+        late: (Leaf2, QuorumCertificate2<SeqTypes>),
+    }
+
+    #[async_trait]
+    impl<P: SequencerPersistence + std::fmt::Debug> EventConsumer for LateLeafWrite<P> {
+        async fn handle_event(&self, _: &CoordinatorEvent<SeqTypes>) -> anyhow::Result<()> {
+            persist_leaf(&*self.storage, &self.late).await;
+            Ok(())
+        }
+    }
+
+    /// Takes every decide event up to the one with the leaf of this view.
+    #[derive(Clone, Copy, Debug)]
+    struct FailAtView(u64);
+
+    #[async_trait]
+    impl EventConsumer for FailAtView {
+        async fn handle_event(&self, event: &CoordinatorEvent<SeqTypes>) -> anyhow::Result<()> {
+            if let CoordinatorEvent::NewDecide { leaf_infos, .. } = event {
+                ensure!(
+                    leaf_infos
+                        .iter()
+                        .all(|info| info.leaf.view_number().u64() != self.0),
+                    "mock error injection"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Stores what a node has of the block at `leaf`'s view before it is decided: the proposal and
+    /// an epoch's state cert.
+    async fn append_proposal_of<P: TestablePersistence>(storage: &P, leaf: &Leaf2) {
+        let view = leaf.view_number();
+        let (_, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        storage
+            .append_quorum_proposal2(&Proposal {
+                data: QuorumProposalWrapper {
+                    proposal: QuorumProposal2 {
+                        block_header: leaf.block_header().clone(),
+                        view_number: view,
+                        justify_qc: leaf.justify_qc().clone(),
+                        upgrade_certificate: None,
+                        view_change_evidence: None,
+                        next_drb_result: None,
+                        next_epoch_justify_qc: None,
+                        epoch: None,
+                        state_cert: None,
+                    },
+                },
+                signature: BLSPubKey::sign(&privkey, &[], SchemeId::Bls).unwrap(),
+                _pd: Default::default(),
+            })
+            .await
+            .unwrap();
+        storage
+            .add_state_cert(LightClientStateUpdateCertificateV2 {
+                epoch: EpochNumber::new(view.u64()),
+                light_client_state: LightClientState {
+                    view_number: view.u64(),
+                    ..Default::default()
+                },
+                next_stake_table_state: StakeTableState::default(),
+                signatures: vec![],
+                auth_root: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn append_da_and_vid<P: TestablePersistence>(storage: &P, view: ViewNumber) {
+        let da = empty_da_proposal(view);
+        let payload = Payload::empty().0;
+        let bytes = payload.encode();
+        let ns_table = parse_ns_table(payload.byte_len().as_usize(), &payload.ns_table().encode());
+        let param = init_avidm_gf2_param(2).unwrap();
+        let (payload_commitment, common, shares) =
+            AvidmGf2Scheme::ns_disperse(&param, &[1, 1], &bytes, ns_table).unwrap();
+        let (recipient_key, privkey) = PubKey::generated_from_seed_indexed([0; 32], 1);
+        let share = AvidmGf2DisperseShare::<SeqTypes> {
+            view_number: view,
+            payload_commitment,
+            share: shares[0].clone(),
+            recipient_key,
+            epoch: None,
+            target_epoch: None,
+            common,
+        };
+        storage
+            .append_da2(&da, VidCommitment::V2(payload_commitment))
+            .await
+            .unwrap();
+        storage
+            .append_vid(&convert_proposal(bls_signed_vid_share(share, &privkey)))
+            .await
+            .unwrap();
+    }
+
     /// Leaves pile up behind a consumer that is down. They must not all be read at once when it is
     /// back.
     #[rstest_reuse::apply(persistence_types)]
@@ -2378,6 +2653,7 @@ mod tests {
             };
             assert!(leaf_infos.len() <= 32, "{} leaves", leaf_infos.len());
         }
+        assert_eq!(storage.stored_views().await["anchor_leaf2"], [99]);
     }
 
     /// Nothing is consumed while the consumer fails, so only retention bounds the storage.
@@ -4470,6 +4746,7 @@ mod tests {
             .unwrap();
 
         assert!(consumer.leaf_chain().await.is_empty());
+        assert_eq!(storage.stored_views().await["anchor_leaf2"], [2]);
         let (anchor_leaf, anchor_qc, ..) = &chain[2];
         assert_eq!(
             storage.load_anchor_leaf().await.unwrap(),
