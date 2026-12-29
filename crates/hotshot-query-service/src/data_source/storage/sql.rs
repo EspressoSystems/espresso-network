@@ -66,6 +66,8 @@ mod migrate;
 pub mod migration;
 #[path = "sql/queries.rs"]
 pub(in crate::data_source::storage::sql) mod queries;
+#[path = "sql/strip.rs"]
+mod strip;
 #[path = "sql/transaction.rs"]
 mod transaction;
 
@@ -75,9 +77,10 @@ pub use db::*;
 pub use include_dir::include_dir;
 pub use queries::QueryBuilder;
 pub use refinery::Migration;
+pub use strip::StripCfg;
 pub use transaction::*;
 
-use self::{migrate::Migrator, transaction::PoolMetrics};
+use self::{migrate::Migrator, strip::StripMetrics, transaction::PoolMetrics};
 pub use super::super::retry::SerializableRetryConfig;
 use super::{super::retry::is_serialization_conflict_err, Db};
 use crate::data_source::storage::{AvailabilityStorage, NodeStorage, sql::StorageConnectionType};
@@ -374,6 +377,7 @@ pub struct SqlStorage {
     metrics: PrometheusMetrics,
     pool_metrics: PoolMetrics,
     pruned_heights: PrunedHeightMetrics,
+    strip_metrics: StripMetrics,
     pruner_cfg: Option<PrunerCfg>,
     serializable_retry_config: SerializableRetryConfig,
     // Set by the first `init_pruned_height` above genesis. Clones share it.
@@ -520,6 +524,7 @@ impl SqlStorage {
         let metrics = PrometheusMetrics::default();
         let pool_metrics = PoolMetrics::new(&*metrics.subgroup("sql".into()));
         let pruned_heights = PrunedHeightMetrics::new(&*metrics.subgroup("pruner".into()));
+        let strip_metrics = StripMetrics::new(&*metrics.subgroup("signature_stripping".into()));
 
         let pool = match connection_type {
             StorageConnectionType::Query if Db::KIND == DbKind::Postgres => {
@@ -541,6 +546,7 @@ impl SqlStorage {
                     metrics,
                     pool_metrics,
                     pruned_heights,
+                    strip_metrics,
                     pool,
                     pruner_cfg,
                     serializable_retry_config,
@@ -630,6 +636,7 @@ impl SqlStorage {
             pool,
             pool_metrics,
             pruned_heights,
+            strip_metrics,
             metrics,
             pruner_cfg,
             serializable_retry_config,
