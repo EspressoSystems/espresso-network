@@ -56,7 +56,7 @@ Probes are HEAD requests.
 | Kind                          | Unit    | Route                                                   |
 | ----------------------------- | ------- | ------------------------------------------------------- |
 | `leaf`, `block`, `vid_common` | heights | `v1/availability/{leaf,block,vid/common}/{start}/{end}` |
-| `lc_leaf_proof`               | heights | `v1/light-client/leaf/{end - 1}`                        |
+| `lc_leaf_proof`               | heights | `v1/light-client/leaf/{end - 1}?inclusion=true`         |
 | `boundary_cert2`              | heights | `v1/availability/cert2/{height}`, then see below        |
 | `stake_table`                 | epochs  | `v1/node/stake-table/{epoch}`                           |
 | `state_cert`                  | epochs  | `v1/catchup/{epoch}/state-cert`, then see below         |
