@@ -93,8 +93,10 @@ Not verified, liveness only: the upstreams' claimed block height and submit forw
 Signatures count only above what the follower already trusts. To fetch a single leaf or header below a verified leaf, it
 asks for hashes that lead to that leaf: a Merkle path for a header, and for a leaf the 0.8 header after it, which
 commits to it. No header commits to a leaf from before that, so there the header is proven by hashes and the rest of the
-leaf by signatures. An upstream that refuses such a proof cannot get a signature proof accepted instead. At least one
-upstream must therefore have every header and the full block Merkle tree, which a follower started with `--prune` lacks.
+leaf by signatures. A range of such leaves takes one more request, for the Merkle path to the header before the range:
+with it, the headers in the range are checked against the block Merkle root in the header at its end. An upstream that
+refuses such a proof cannot get a signature proof accepted instead. At least one upstream must therefore have every
+header and the full block Merkle tree, which a follower started with `--prune` lacks.
 
 ## What a follower cannot serve
 
