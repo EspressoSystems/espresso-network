@@ -12,8 +12,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_lock::RwLock;
 use committable::Committable;
 use espresso_types::{
-    Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion, Header, Leaf2, NamespaceId,
-    PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet, v0_3::consensus_scheme,
+    BlockMerkleCommitment, Certificate2, ChainId, DECAF_CHAIN_ID, DrbAndHeaderUpgradeVersion,
+    Header, Leaf2, NamespaceId, PubKey, SeqTypes, StakeTableState, Transaction, ValidatorSet,
+    v0_3::consensus_scheme,
 };
 use futures::future::try_join;
 use hotshot_query_service_types::{
@@ -33,6 +34,7 @@ use versions::NEW_PROTOCOL_VERSION;
 use crate::{
     client::Client,
     consensus::{
+        header::HeaderProof,
         leaf::LeafProofHint,
         quorum::{Quorum, StakeTable, StakeTablePair, StakeTableQuorum},
     },
@@ -334,7 +336,12 @@ where
         // at this point, we know the end leaf is valid and is finalized
         // now we need to fetch all leaves from start to end - 1 from the server
         let leaves = self
-            .fetch_leaves_in_range_from_server(start_height, end_height - 1, &known_end_leaf, cache)
+            .fetch_leaves_in_range_from_server(
+                start_height,
+                end_height - 1,
+                known_end_leaf.leaf(),
+                cache,
+            )
             .await
             // add the known end leaf to the result
             .map(|mut leaves| {
@@ -441,7 +448,7 @@ where
         &self,
         start_height: usize,
         end_height: usize,
-        known_finalized: &LeafQueryData<SeqTypes>,
+        known_finalized: &Leaf2,
         cache: CacheLeaves,
     ) -> Result<Vec<LeafQueryData<SeqTypes>>> {
         // we will fetch all the leaves till the known finalized leaf
@@ -473,10 +480,10 @@ where
     async fn verify_leaf_chain(
         &self,
         leaves: &[LeafQueryData<SeqTypes>],
-        known_finalized: &LeafQueryData<SeqTypes>,
+        known_finalized: &Leaf2,
         cache: CacheLeaves,
     ) -> Result<()> {
-        let mut expected_parent = known_finalized.leaf().parent_commitment();
+        let mut expected_parent = known_finalized.parent_commitment();
         for leaf in leaves.iter().rev() {
             let leaf_hash = leaf.hash();
             if leaf_hash != expected_parent {
@@ -492,22 +499,23 @@ where
         if cache == CacheLeaves::No {
             return Ok(());
         }
-        // Cache the verified leaves, but do not fail the fetch if caching does.
         for leaf in leaves {
-            if let Err(err) = self
-                .metrics
-                .db_write(self.db.insert_leaf(leaf.clone()))
-                .await
-            {
-                tracing::warn!(
-                    "failed to cache leaf at height {}: {:#?}",
-                    leaf.height(),
-                    err
-                )
-            }
+            self.cache_leaf(leaf).await;
         }
 
         Ok(())
+    }
+
+    /// Cache a verified leaf for later requests. A failure is no more than a warning: the caller has
+    /// the leaf.
+    async fn cache_leaf(&self, leaf: &LeafQueryData<SeqTypes>) {
+        if let Err(err) = self
+            .metrics
+            .db_write(self.db.insert_leaf(leaf.clone()))
+            .await
+        {
+            tracing::warn!("failed to cache leaf at height {}: {err:#}", leaf.height());
+        }
     }
 
     /// Fetch and verify the leaves in a set of height ranges.
@@ -615,7 +623,7 @@ where
                 };
                 run.push(leaf);
             }
-            self.verify_leaf_chain(&run, &anchor, CacheLeaves::Yes)
+            self.verify_leaf_chain(&run, anchor.leaf(), CacheLeaves::Yes)
                 .await?;
             leaves.extend(run);
             leaves.push(anchor);
@@ -682,23 +690,8 @@ where
                 return Ok(leaf.header().clone());
             },
         };
-        let header = proof
-            .verify(upper_bound.header().block_merkle_tree_root())
-            .context("invalid header proof")
-            .map_err(|err| self.verification_failure(err))?;
-
-        // The server has given us a header and correctly proved it finalized, but we still
-        // need to verify that it actually gave us the header we requested.
-        if !header_matches_id(&header, id) {
-            return Err(self.verification_failure(anyhow!(
-                "server returned a valid header proof for the wrong header (requested header \
-                 {id}, got header {} with hash {})",
-                header.height(),
-                header.commit(),
-            )));
-        }
-
-        Ok(header)
+        let root = upper_bound.header().block_merkle_tree_root();
+        verify_header_proof(proof, root, id).map_err(|err| self.verification_failure(err))
     }
 
     /// Fetch and verify the requested payload.
@@ -1184,7 +1177,7 @@ where
             .fetch_proven_leaf_from_server(LeafId::Number(1), known_finalized, make_quorum)
             .await?;
         let mut leaves = self
-            .fetch_leaves_in_range_from_server(0, 1, &child, CacheLeaves::Yes)
+            .fetch_leaves_in_range_from_server(0, 1, child.leaf(), CacheLeaves::Yes)
             .await?;
         Ok(leaves.remove(0))
     }
@@ -1232,18 +1225,7 @@ where
                 )));
             }
 
-            // Having fetched and verified the leaf from the server, we can now cache it locally to
-            // improve future requests.
-            if let Err(err) = self
-                .metrics
-                .db_write(self.db.insert_leaf(leaf.clone()))
-                .await
-            {
-                // If this fails, we can still successfully return the leaf that we have in memory right
-                // now, so this is just a warning.
-                tracing::warn!("failed to cache fetched leaf: {err:#}");
-            }
-
+            self.cache_leaf(&leaf).await;
             Ok(leaf)
         }
     }
@@ -1350,6 +1332,25 @@ fn leaf_matches_id(leaf: &LeafQueryData<SeqTypes>, id: impl Into<LeafRequest>) -
         LeafRequest::Header(BlockId::Hash(h)) => h == leaf.block_hash(),
         LeafRequest::Header(BlockId::PayloadHash(h)) => h == leaf.payload_hash(),
     }
+}
+
+fn verify_header_proof(
+    proof: HeaderProof,
+    root: BlockMerkleCommitment,
+    id: BlockId<SeqTypes>,
+) -> Result<Header> {
+    let header = proof.verify(root).context("invalid header proof")?;
+
+    // The server has given us a header and correctly proved it finalized, but we still need to
+    // verify that it actually gave us the header we requested.
+    ensure!(
+        header_matches_id(&header, id),
+        "server returned a valid header proof for the wrong header (requested header {id}, got \
+         header {} with hash {})",
+        header.height(),
+        header.commit(),
+    );
+    Ok(header)
 }
 
 fn header_matches_id(header: &Header, id: BlockId<SeqTypes>) -> bool {
