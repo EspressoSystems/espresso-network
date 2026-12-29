@@ -892,6 +892,7 @@ const PRUNE_TABLES: &[&str] = &[
     "vid_share2",
     "da_proposal2",
     "quorum_proposals2",
+    // No longer written. Listed to clear what earlier releases left.
     "quorum_certificate2",
     "state_cert",
     "decided_cert2",
@@ -1324,12 +1325,6 @@ impl SequencerPersistence for Persistence {
         let proposal_bytes = bincode::serialize(&proposal).context("serializing proposal")?;
         let leaf_hash = Committable::commit(&Leaf2::from_quorum_proposal(&proposal.data));
 
-        // We also keep track of any QC we see in case we need it to recover our archival storage.
-        let justify_qc = proposal.data.justify_qc();
-        let justify_qc_bytes = bincode::serialize(&justify_qc).context("serializing QC")?;
-        let justify_qc_view = justify_qc.view_number.u64() as i64;
-        let justify_qc_leaf_commit = justify_qc.data.leaf_commit.to_string();
-
         let now = Instant::now();
         let res = serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -1341,17 +1336,6 @@ impl SequencerPersistence for Persistence {
                     view_number as i64,
                     leaf_hash.to_string(),
                     proposal_bytes.clone(),
-                )],
-            )
-            .await?;
-            tx.upsert(
-                "quorum_certificate2",
-                ["view", "leaf_hash", "data"],
-                ["view"],
-                [(
-                    justify_qc_view,
-                    justify_qc_leaf_commit.clone(),
-                    justify_qc_bytes.clone(),
                 )],
             )
             .await?;
