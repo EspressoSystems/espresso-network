@@ -3205,6 +3205,7 @@ impl<D> v1::LightClientApi for NodeApiStateImpl<D>
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::merklized_state::MerklizedStateDataSource<
             SeqTypes,
             espresso_types::BlockMerkleTree,
@@ -3556,6 +3557,7 @@ impl<D> proto::light_client_service_server::LightClientService for NodeApiStateI
 where
     D: Deref + Clone + Send + Sync + 'static,
     D::Target: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
         + hotshot_query_service::merklized_state::MerklizedStateDataSource<
             SeqTypes,
             espresso_types::BlockMerkleTree,
