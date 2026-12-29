@@ -19,7 +19,7 @@ use crate::{
         ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaQcDigest,
         SlhDsaSignature,
     },
-    traits::signature_key::PrivateSignatureKey,
+    traits::signature_key::{PrivateSignatureKey, SchemeId},
     utils::bincode_opts,
 };
 
@@ -85,6 +85,15 @@ impl ConsensusQc {
             Self::Bls(_, signers) => signers,
             Self::SlhDsa(certificate) | Self::Dual(_, certificate) => certificate.signers(),
             Self::SlhDsaDigest(digest) => digest.signers(),
+        }
+    }
+
+    /// The scheme of the stake table whose members signed.
+    pub fn scheme(&self) -> SchemeId {
+        match self {
+            // A dual certificate is of a BLS stake table's signers.
+            Self::Bls(..) | Self::Dual(..) => SchemeId::Bls,
+            Self::SlhDsa(_) | Self::SlhDsaDigest(_) => SchemeId::SlhDsa,
         }
     }
 
