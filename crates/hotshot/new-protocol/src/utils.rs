@@ -1,7 +1,7 @@
 use anyhow::{Context, anyhow, ensure};
 use committable::{Commitment, Committable};
 use hotshot_types::{
-    data::{Leaf2, ViewNumber, digest_form::HasDigestForm},
+    data::{Leaf2, ViewNumber},
     epoch_membership::EpochMembershipCoordinator,
     message::UpgradeLock,
     stake_table::StakeTableEntries,
@@ -24,9 +24,16 @@ use crate::message::Certificate2;
 /// every accepted step must match the current leaf's justify QC, parent
 /// commitment, and block height.
 ///
-/// Every certificate must hold its signatures, but for the justify QC of a leaf
-/// at `expected_height`. That one certifies the leaf's parent, so nothing here
-/// rests on its signatures, and the leaf commitment covers the rest of it.
+/// Only the signatures of `cert2` are checked. It finalizes the newest leaf, and
+/// a leaf's commitment covers its parent commitment, so every ancestor is fixed
+/// too. Any certificate inside a leaf may be in digest form, as the leaf's
+/// commitment is the same.
+///
+/// So a chain that crosses an epoch boundary rests on the quorum of the cert2's
+/// epoch alone. The peer picks that epoch, and nothing here consults the stake
+/// table of the epoch of `expected_height`. This is an accepted trade-off:
+/// checking the earlier epoch's justify QCs would need signatures that a peer
+/// may have deleted.
 pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     mut leaf_chain: Vec<Leaf2<T>>,
     coordinator: &EpochMembershipCoordinator<T>,
@@ -38,7 +45,6 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     leaf_chain.reverse();
 
     ensure!(!leaf_chain.is_empty(), "empty leaf chain");
-    ensure_full_certificates(&leaf_chain, expected_height, &cert2)?;
     let newest = &leaf_chain[0];
 
     ensure!(
@@ -121,11 +127,6 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
                 leaf.height()
             );
         }
-        let membership = coordinator
-            .stake_table_for_epoch(qc_epoch)
-            .map_err(|err| anyhow!("no stake table available for epoch {qc_epoch}: {err:?}"))?;
-        let entries = StakeTableEntries::<T>::from_iter(membership.stake_table()).0;
-        justify_qc.is_valid_cert(&entries, membership.success_threshold(), upgrade_lock)?;
         if leaf.height() == expected_height {
             return Ok(leaf.clone());
         }
@@ -135,28 +136,6 @@ pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     Err(anyhow!(
         "expected height was not found in the cert2-finalized chain"
     ))
-}
-
-/// Fails if a certificate is in digest form anywhere but in the justify QC of a leaf at
-/// `expected_height`.
-fn ensure_full_certificates<T: NodeType>(
-    leaf_chain: &[Leaf2<T>],
-    expected_height: u64,
-    cert2: &Certificate2<T>,
-) -> anyhow::Result<()> {
-    ensure!(!cert2.has_digest_form(), "cert2 is in digest form");
-    for leaf in leaf_chain {
-        let height = leaf.height();
-        ensure!(
-            !leaf.has_digest_form_beside_justify_qc(),
-            "the leaf at height {height} has a certificate in digest form"
-        );
-        ensure!(
-            height == expected_height || !leaf.justify_qc().has_digest_form(),
-            "the justify QC of the leaf at height {height} is in digest form"
-        );
-    }
-    Ok(())
 }
 
 /// The most parts [`verify_new_protocol_leaf_chain_parts`] fetches to complete one cut chain.
@@ -413,18 +392,21 @@ mod test {
     use committable::Commitment;
     use hotshot_example_types::{
         block_types::{TestBlockHeader, TestMetadata},
+        dual_key::{dual_key_validator, switching_membership},
         membership::{
             TestableMembership, static_committee::StaticStakeTable,
             strict_membership::StrictMembership,
         },
-        node_types::TestTypes,
+        node_types::{TestTypes, TestTypesDualKey},
         storage_types::TestStorage,
     };
     use hotshot_types::{
         PeerConfig,
+        consensus_pub_key::ConsensusPubKey,
         consensus_signature::ConsensusQc,
         data::{
-            EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment, ViewChangeEvidence2,
+            EpochNumber, QuorumProposal2, QuorumProposalWrapper, VidCommitment,
+            ViewChangeEvidence2, digest_form::HasDigestForm, strip::StripSignatures,
         },
         signature_key::{BLSPubKey, SchnorrPubKey},
         simple_certificate::{
@@ -541,14 +523,14 @@ mod test {
     }
 
     /// [`make_leaf`], after `edit` changed the leaf's proposal.
-    fn make_leaf_with(
+    fn make_leaf_with<T: NodeType<BlockHeader = TestBlockHeader>>(
         height: u64,
         view: u64,
         epoch: u64,
-        justify_qc: QuorumCertificate2<TestTypes>,
+        justify_qc: QuorumCertificate2<T>,
         version: vbs::version::Version,
-        edit: impl FnOnce(&mut QuorumProposal2<TestTypes>),
-    ) -> Leaf2<TestTypes> {
+        edit: impl FnOnce(&mut QuorumProposal2<T>),
+    ) -> Leaf2<T> {
         let mut proposal = QuorumProposal2 {
             block_header: TestBlockHeader {
                 block_number: height,
@@ -848,9 +830,8 @@ mod test {
         (vec![last_leaf, boundary_leaf], cert2)
     }
 
-    /// A cert2 finalizing the last leaf of an epoch is produced in the next epoch and must be
-    /// verified against the next epoch's stake table, while the boundary QC inside the chain is
-    /// verified against the previous epoch's.
+    /// A cert2 finalizing the last leaf of an epoch may be produced in the next epoch, and must be
+    /// verified against the next epoch's stake table.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_new_protocol_leaf_chain_across_epoch_boundary() {
         let quorum1 = quorum(0..5);
@@ -858,6 +839,25 @@ mod test {
         let upgrade_lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
 
         let (chain, cert2) = boundary_cert2_chain(1, &quorum1, &quorum2, &upgrade_lock);
+        let expected = Committable::commit(&chain[0]);
+
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let leaf = verify_new_protocol_leaf_chain(chain, &coordinator, 10, &upgrade_lock, cert2)
+            .await
+            .unwrap();
+        assert_eq!(Committable::commit(&leaf), expected);
+    }
+
+    /// A chain that crosses an epoch boundary rests on the quorum of the cert2's epoch alone: the
+    /// justify QC of the earlier epoch's last leaf is not checked against that epoch's stake table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_new_protocol_leaf_chain_across_epoch_boundary_rests_on_cert2_epoch() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+
+        // Epoch 2's quorum signs everything, the justify QCs of epoch 1 included.
+        let (chain, cert2) = boundary_cert2_chain(1, &quorum2, &quorum2, &upgrade_lock);
         let expected = Committable::commit(&chain[0]);
 
         let coordinator = coordinator(&quorum1, &quorum2);
@@ -1602,8 +1602,8 @@ mod test {
         assert!(format!("{err:#}").contains("peer unavailable"), "{err:#}");
     }
 
-    /// A cut chain whose parts cross from epoch 1 into epoch 2: each QC is checked against the
-    /// quorum of the epoch of the block it certifies, and the cert2 against epoch 2's.
+    /// A cut chain whose parts cross from epoch 1 into epoch 2: each QC must claim the epoch of the
+    /// block it certifies, and the cert2 is checked against epoch 2's quorum.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_verify_leaf_chain_parts_across_epoch_boundary() {
         let quorum1 = quorum(0..5);
@@ -2196,145 +2196,211 @@ mod test {
         );
     }
 
-    /// A responder may have dropped the signatures of the requested leaf's justify QC: it
-    /// certifies the leaf's parent, and the leaf commitment covers the digest form.
+    /// A peer that dropped the signatures of its old certificates serves every leaf in digest form.
+    /// The leaves from the root to the last block of an epoch then verify with the cert2 of that
+    /// block, wherever in the leaves the certificates are.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_verify_leaf_chain_takes_the_requested_justify_qc_in_digest_form() {
-        let (full, digest) = slh_dsa_certificate_forms();
-        let [full, digest] = [full, digest].map(|qc| edited_chain(REQUESTED, &sign_justify_qc(qc)));
-        assert_eq!(full.0[0].commit(), digest.0[0].commit());
-
-        let expected = digest.0[0].clone();
-        assert_eq!(verify_edited(digest).await.unwrap(), expected);
-    }
-
-    /// The cert2 and the justify QC of each leaf above the requested one finalize that leaf, so
-    /// they must hold their signatures.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_verify_leaf_chain_rejects_a_finalizing_certificate_in_digest_form() {
-        let (_, digest) = slh_dsa_certificate_forms();
-        for height in REQUESTED + 1..=LAST {
-            let chain = edited_chain(height, &sign_justify_qc(digest.clone()));
-            let err = verify_edited(chain).await.unwrap_err().to_string();
-            assert_eq!(
-                err,
-                format!("the justify QC of the leaf at height {height} is in digest form")
-            );
-        }
-
-        let (leaves, mut cert2) = edited_chain(REQUESTED, &|_| ());
-        cert2.signatures = Some(digest);
-        let err = verify_edited((leaves, cert2)).await.unwrap_err();
-        assert_eq!(err.to_string(), "cert2 is in digest form");
-    }
-
-    /// Catchup checks no signature of a leaf's other certificates: it takes them with an SLH-DSA
-    /// certificate no committee signed. Even so it rejects them in digest form, in every leaf.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_verify_leaf_chain_rejects_other_certificates_in_digest_form() {
-        let (full, digest) = slh_dsa_certificate_forms();
-        for height in REQUESTED..=LAST {
-            for (place, sign) in certificates_beside_justify_qc(full.clone()) {
-                let result = verify_edited(edited_chain(height, &sign)).await;
-                assert!(result.is_ok(), "{place}, height {height}: {result:?}");
-            }
-            for (place, sign) in certificates_beside_justify_qc(digest.clone()) {
-                let result = verify_edited(edited_chain(height, &sign)).await;
-                let err = result.expect_err(place).to_string();
-                assert_eq!(
-                    err,
-                    format!("the leaf at height {height} has a certificate in digest form"),
-                    "{place}"
-                );
-            }
-        }
-    }
-
-    /// A chain that arrives in parts is held to the same rule, for the final leaf of a cut chain and
-    /// for a leaf from a part, also when a nearer cert2 finalizes the leaf from the part.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_verify_leaf_chain_parts_rejects_a_justify_qc_in_digest_form() {
-        let (_, digest) = slh_dsa_certificate_forms();
-        let (quorum, upgrade_lock) = (quorum(0..5), upgrade_lock());
+    async fn test_verify_leaf_chain_takes_stripped_leaves() {
+        let quorum = quorum(0..5);
         let coordinator = coordinator(&quorum, &quorum);
-        for height in REQUESTED + 1..=LAST {
-            let (chain, cert2) = edited_chain(height, &sign_justify_qc(digest.clone()));
-            let (mut calls, mut cert2_calls) = (vec![], vec![]);
-            let err = verify_new_protocol_leaf_chain_parts(
-                leaves_at(&chain, [REQUESTED, LAST]),
+        let (certificate, _) = slh_dsa_certificate_forms();
+        for (place, edit) in certificates_beside_justify_qc(certificate.clone()) {
+            let (full, stripped, cert2) = stripped_chain(&quorum, &certificate, &edit);
+            let result = verify_new_protocol_leaf_chain(
+                stripped.clone(),
                 &coordinator,
-                REQUESTED,
-                &upgrade_lock,
+                ROOT,
+                &upgrade_lock(),
                 cert2,
-                recording(&mut calls, |from| Ok(leaves_at(&chain, [from]))),
-                recording_cert2(&mut cert2_calls, |at| {
-                    ensure!(at == height, "no cert2 for height {at}");
-                    let leaf = &leaves_at(&chain, [at])[0];
-                    Ok(finalizing_cert2(leaf, &quorum, &upgrade_lock))
-                }),
             )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("the justify QC of the leaf at height {height} is in digest form")
-            );
-            assert_eq!(calls, [REQUESTED + 1]);
-            assert_eq!(cert2_calls, [REQUESTED + 1]);
+            .await;
+            let leaf = result.unwrap_or_else(|err| panic!("{place}: {err:#}"));
+            assert_eq!(leaf, stripped[0], "{place}");
+            assert_eq!(leaf.commit(), full[0].commit(), "{place}");
         }
     }
 
-    const REQUESTED: u64 = 2;
-    const LAST: u64 = 4;
+    /// The parts of a cut chain may hold stripped leaves as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_takes_stripped_leaves() {
+        let quorum = quorum(0..5);
+        let coordinator = coordinator(&quorum, &quorum);
+        let (certificate, _) = slh_dsa_certificate_forms();
+        for (place, edit) in certificates_beside_justify_qc(certificate.clone()) {
+            let (_, stripped, cert2) = stripped_chain(&quorum, &certificate, &edit);
+            let mut calls = vec![];
+            let mut cert2_calls = vec![];
+            let result = verify_new_protocol_leaf_chain_parts(
+                leaves_at(&stripped, [ROOT, LAST]),
+                &coordinator,
+                ROOT,
+                &upgrade_lock(),
+                cert2,
+                recording(&mut calls, |from| Ok(cut_part(&stripped, from, 2))),
+                no_cert2(&mut cert2_calls),
+            )
+            .await;
+            let leaf = result.unwrap_or_else(|err| panic!("{place}: {err:#}"));
+            assert_eq!(leaf, stripped[0], "{place}");
+            assert_eq!(calls, [ROOT + 1, ROOT + 3], "{place}");
+        }
+    }
+
+    /// The signatures of cert2 are the only ones checked, so it is rejected in digest form. That
+    /// holds at the genesis view too, where a certificate passes its check whatever it holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_rejects_cert2_in_digest_form() {
+        let (coordinator, leaf, cert2) = slh_dsa_finalized_leaf();
+        let upgrade_lock = UpgradeLock::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+        let verify = |cert2| {
+            let leaf = vec![leaf.clone()];
+            verify_new_protocol_leaf_chain(leaf, &coordinator, LAST, &upgrade_lock, cert2)
+        };
+        assert_eq!(verify(cert2.clone()).await.unwrap(), leaf);
+
+        let (mut digest, _) = cert2.strip_signatures();
+        assert!(digest.has_digest_form());
+        let err = verify(digest.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("in digest form"), "{err:#}");
+
+        digest.view_number = ViewNumber::genesis();
+        let err = verify(digest).await.unwrap_err();
+        assert!(err.to_string().contains("genesis view"), "{err:#}");
+    }
+
+    /// A leaf names its parent by its parent commitment and in its justify QC. If either names
+    /// another leaf the chain is rejected, even with a valid cert2 for its newest leaf.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_rejects_a_broken_link() {
+        let quorum = quorum(0..5);
+        let coordinator = coordinator(&quorum, &quorum);
+        let upgrade_lock = upgrade_lock();
+        let (chain, _) = valid_chain(ROOT..=LAST, &quorum, &quorum, &upgrade_lock);
+        let (newest, ancestors) = chain.split_last().unwrap();
+        for link in ["/parent_commitment", "/justify_qc/data/leaf_commit"] {
+            let mut json = serde_json::to_value(newest).unwrap();
+            let other = Commitment::<Leaf2<TestTypes>>::from_raw([8; 32]);
+            *json.pointer_mut(link).unwrap() = serde_json::to_value(other).unwrap();
+            let unlinked: Leaf2<TestTypes> = serde_json::from_value(json).unwrap();
+            let cert2 = finalizing_cert2(&unlinked, &quorum, &upgrade_lock);
+
+            let chain = [ancestors, &[unlinked]].concat();
+            let result =
+                verify_new_protocol_leaf_chain(chain, &coordinator, ROOT, &upgrade_lock, cert2)
+                    .await;
+            assert!(result.is_err(), "accepted with another leaf in {link}");
+        }
+    }
+
+    /// A leaf from another fork, at the height and view of the leaf it replaces, is rejected at
+    /// every height. So is a fork that replaces every leaf up to that height.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_rejects_a_swapped_leaf() {
+        let quorum = quorum(0..5);
+        let coordinator = coordinator(&quorum, &quorum);
+        let upgrade_lock = upgrade_lock();
+        let (chain, cert2) = valid_chain(ROOT..=LAST, &quorum, &quorum, &upgrade_lock);
+        let fork = other_fork(ROOT..=LAST, &quorum, &quorum, &upgrade_lock);
+        for i in 0..chain.len() {
+            let one_leaf = [&chain[..i], &fork[i..=i], &chain[i + 1..]].concat();
+            let up_to_leaf = [&fork[..=i], &chain[i + 1..]].concat();
+            for swapped in [one_leaf, up_to_leaf] {
+                let result = verify_new_protocol_leaf_chain(
+                    swapped,
+                    &coordinator,
+                    ROOT,
+                    &upgrade_lock,
+                    cert2.clone(),
+                )
+                .await;
+                assert!(result.is_err(), "accepted with a swapped leaf {i}");
+            }
+        }
+    }
+
+    /// The first epoch's root, and its last block.
+    const ROOT: u64 = EPOCH_HEIGHT - 5;
+    const LAST: u64 = EPOCH_HEIGHT;
 
     type EditProposal = Box<dyn Fn(&mut QuorumProposal2<TestTypes>)>;
 
-    /// The leaves from [`REQUESTED`] to [`LAST`] and a cert2 for the last one, with the leaf at
-    /// `edited` made from its proposal after `edit`. The leaves above certify the edited leaf.
-    fn edited_chain(
-        edited: u64,
-        edit: &dyn Fn(&mut QuorumProposal2<TestTypes>),
-    ) -> (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>) {
-        let (quorum, upgrade_lock) = (quorum(0..5), upgrade_lock());
+    /// The leaves from [`ROOT`] to [`LAST`], with and without the signatures of their certificates,
+    /// and a cert2 for the last one. Each leaf's justify QC has the signatures `certificate`, which
+    /// do not sign it, and `edit` adds another certificate to its proposal.
+    fn stripped_chain(
+        quorum: &Quorum,
+        certificate: &ConsensusQc,
+        edit: &EditProposal,
+    ) -> (
+        Vec<Leaf2<TestTypes>>,
+        Vec<Leaf2<TestTypes>>,
+        Certificate2<TestTypes>,
+    ) {
+        let upgrade_lock = upgrade_lock();
         let mut parent = Commitment::from_raw([9; 32]);
-        let mut chain = vec![];
-        for height in REQUESTED..=LAST {
+        let mut full = vec![];
+        let mut stripped = vec![];
+        for height in ROOT..=LAST {
             let data = QuorumData2 {
                 leaf_commit: parent,
                 epoch: Some(EpochNumber::new(1)),
                 block_number: Some(height - 1),
             };
-            let justify_qc = signed_qc(data, height - 1, &quorum, &upgrade_lock);
-            let leaf = make_leaf_with(
-                height,
-                height,
-                1,
-                justify_qc,
-                NEW_PROTOCOL_VERSION,
-                |proposal| {
-                    if height == edited {
-                        edit(proposal);
-                    }
-                },
-            );
+            let mut justify_qc = signed_qc(data, height - 1, quorum, &upgrade_lock);
+            justify_qc.signatures = Some(certificate.clone());
+            let leaf = make_leaf_with(height, height, 1, justify_qc, NEW_PROTOCOL_VERSION, edit);
             parent = Committable::commit(&leaf);
-            chain.push(leaf);
+            full.push(leaf.clone());
+
+            let (leaf, _) = leaf.strip_signatures();
+            assert!(leaf.justify_qc().has_digest_form());
+            assert!(leaf.has_digest_form_beside_justify_qc());
+            stripped.push(leaf);
         }
-        let cert2 = finalizing_cert2(chain.last().unwrap(), &quorum, &upgrade_lock);
-        (chain, cert2)
+        let cert2 = finalizing_cert2(full.last().unwrap(), quorum, &upgrade_lock);
+        (full, stripped, cert2)
     }
 
-    async fn verify_edited(
-        (leaves, cert2): (Vec<Leaf2<TestTypes>>, Certificate2<TestTypes>),
-    ) -> anyhow::Result<Leaf2<TestTypes>> {
-        let quorum = quorum(0..5);
-        let coordinator = coordinator(&quorum, &quorum);
-        verify_new_protocol_leaf_chain(leaves, &coordinator, REQUESTED, &upgrade_lock(), cert2)
-            .await
-    }
+    /// The leaf at [`LAST`] and its cert2, signed by the SLH-DSA quorum of the coordinator.
+    fn slh_dsa_finalized_leaf() -> (
+        EpochMembershipCoordinator<TestTypesDualKey>,
+        Leaf2<TestTypesDualKey>,
+        Certificate2<TestTypesDualKey>,
+    ) {
+        let epoch = EpochNumber::new(1);
+        let validators = [dual_key_validator([0; 32], 0, U256::ONE, true)];
+        let coordinator = EpochMembershipCoordinator::new(
+            switching_membership(&validators, &validators, EPOCH_HEIGHT, epoch, epoch),
+            std::num::NonZeroU64::new(EPOCH_HEIGHT).unwrap(),
+            &TestStorage::<TestTypesDualKey>::default(),
+        );
 
-    fn sign_justify_qc(qc: ConsensusQc) -> EditProposal {
-        Box::new(move |proposal| proposal.justify_qc.signatures = Some(qc.clone()))
+        let parent = QuorumData2 {
+            leaf_commit: Commitment::from_raw([9; 32]),
+            epoch: Some(epoch),
+            block_number: Some(LAST - 1),
+        };
+        let view = ViewNumber::new(LAST - 1);
+        let justify_qc = SimpleCertificate::new(parent, parent.commit(), view, None, PhantomData);
+        let leaf = make_leaf_with(LAST, LAST, 1, justify_qc, NEW_PROTOCOL_VERSION, |_| ());
+
+        let data = Vote2Data {
+            leaf_commit: leaf.commit(),
+            epoch,
+            block_number: LAST,
+        };
+        let view = ViewNumber::new(LAST);
+        let upgrade_lock = UpgradeLock::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+        let commit = VersionedVoteData::new_infallible(data.clone(), view, &upgrade_lock).commit();
+        let key = &validators[0].private_key;
+        let signature = ConsensusPubKey::sign(key, commit.as_ref(), SchemeId::SlhDsa).unwrap();
+        let table = coordinator.stake_table_for_epoch(epoch).unwrap();
+        let entries = StakeTableEntries::<TestTypesDualKey>::from_iter(table.stake_table()).0;
+        let params = ConsensusPubKey::public_parameter(&entries, table.success_threshold());
+        let signatures = BTreeMap::from([(0, signature)]);
+        let certificate = ConsensusPubKey::assemble(&params, &signatures).unwrap();
+        let cert2 = Certificate2::create_signed_certificate(commit, data, certificate, view);
+        (coordinator, leaf, cert2)
     }
 
     /// Puts `qc` into each place of a leaf that holds a certificate, but for its justify QC.
