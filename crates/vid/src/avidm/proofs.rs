@@ -75,11 +75,10 @@ impl AvidMScheme {
                 if index >= param.total_weights {
                     return Err(VidError::InvalidShare);
                 }
-                if visited_indices.contains(&index) {
-                    return Err(VidError::InvalidShare);
+                if !visited_indices.insert(index) {
+                    continue;
                 }
                 raw_shares.push((index, mt_proof.clone()));
-                visited_indices.insert(index);
                 if raw_shares.len() == param.recovery_threshold {
                     break;
                 }
@@ -348,6 +347,12 @@ mod tests {
         // successful proof generation
         let proof =
             AvidMScheme::proof_of_incorrect_encoding(&param, &commit, &shares[..5]).unwrap();
+        assert!(proof.verify(&param, &commit).unwrap().is_ok());
+
+        let repeated: Vec<_> = std::iter::once(shares[0].clone())
+            .chain(shares[..5].iter().cloned())
+            .collect();
+        let proof = AvidMScheme::proof_of_incorrect_encoding(&param, &commit, &repeated).unwrap();
         assert!(proof.verify(&param, &commit).unwrap().is_ok());
 
         // proof generation shall not work on good commitment and shares
