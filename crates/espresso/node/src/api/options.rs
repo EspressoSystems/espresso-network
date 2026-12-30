@@ -1,6 +1,6 @@
 //! Sequencer-specific API options and initialization.
 
-use std::{collections::BTreeSet, env, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, env, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 use ::light_client::{state::LightClientOptions, storage::LightClientSqliteOptions};
 use anyhow::{Context, bail};
@@ -267,6 +267,7 @@ impl Options {
         Option<RequestResponseStorage>,
     )> {
         let light_client_db = mod_opt.light_client_db(&query_opt)?;
+        let small_object_range_limit = query_opt.small_object_range_limit;
         let ds = <fs::DataSource as SequencerDataSource>::create(
             mod_opt,
             provider(
@@ -298,9 +299,12 @@ impl Options {
         };
         let max_connections = self.http.max_connections;
         tasks.spawn("API server", async move {
-            let state = NodeApiStateImpl::new(ds_for_axum)
+            let mut state = NodeApiStateImpl::new(ds_for_axum)
                 .with_env_vars(env_vars)
                 .with_public_node_config(node_cfg);
+            if let Some(limit) = small_object_range_limit {
+                state = state.with_small_object_range_limit(limit);
+            }
             if let Err(e) = espresso_api::serve_axum_fs(port, state, modules, max_connections).await
             {
                 tracing::error!("Axum server error: {}", e);
@@ -376,6 +380,16 @@ pub struct Query {
     /// Peers for fetching missing data for the query service.
     #[clap(long, env = "ESPRESSO_NODE_API_PEERS", value_delimiter = ',')]
     pub peers: Vec<Url>,
+
+    /// Most small objects, such as leaves, to serve for one range request, and most leaves to put
+    /// in one light client leaf proof (default 500).
+    ///
+    /// Leaf ranges hold certificates in digest form, so 500 leaves stay under 2 MB also with
+    /// post-quantum signatures, and there is rarely a reason to lower this. Nodes that catch up and
+    /// light clients ask for up to 500 leaves at once whatever `/limits` advertises. A lower limit
+    /// fails those requests, and a node that has no other peer to ask can get stuck repeating them.
+    #[clap(long, env = "ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT")]
+    pub small_object_range_limit: Option<NonZeroUsize>,
 
     /// Light client configuration, for fetching data from peers.
     #[clap(flatten)]

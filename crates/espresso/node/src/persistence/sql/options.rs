@@ -157,6 +157,7 @@ pub struct Options {
     /// - minimum_retention: 1 day
     /// - target_retention: 7 days
     /// - batch_size: 100
+    /// - batch_bytes: 100 MB
     /// - max_usage: 80%
     /// - interval: 1 hour
     ///
@@ -465,6 +466,13 @@ pub struct PruningOptions {
     #[clap(long, env = "ESPRESSO_NODE_PRUNER_BATCH_SIZE")]
     pub(crate) batch_size: Option<u64>,
 
+    /// Most bytes of certificates and payloads to delete in a single transaction (default 100 MB).
+    ///
+    /// Applies together with the batch size: a batch ends at whichever limit it reaches first, but
+    /// always holds at least one block.
+    #[clap(long, env = "ESPRESSO_NODE_PRUNER_BATCH_BYTES")]
+    pub(crate) batch_bytes: Option<u64>,
+
     /// Maximum disk usage (in basis points).
     ///
     /// Pruning stops once the disk usage falls below this value, even if
@@ -514,6 +522,9 @@ impl From<PruningOptions> for PrunerCfg {
         }
         if let Some(batch) = opt.batch_size {
             cfg = cfg.with_batch_size(batch);
+        }
+        if let Some(bytes) = opt.batch_bytes {
+            cfg = cfg.with_batch_bytes(bytes);
         }
         if let Some(max) = opt.max_usage {
             cfg = cfg.with_max_usage(max);

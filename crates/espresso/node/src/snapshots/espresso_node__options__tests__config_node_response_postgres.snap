@@ -215,6 +215,7 @@ modules:
     light_client_db:
       num_connections: 5
       num_leaves: 100
+      max_leaf_bytes: 100000000
       lc_path: ~
   submit: false
   status: false
