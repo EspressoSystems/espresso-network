@@ -26,8 +26,14 @@ use crate::message::Certificate2;
 ///
 /// Only the signatures of `cert2` are checked. It finalizes the newest leaf, and
 /// a leaf's commitment covers its parent commitment, so every ancestor is fixed
-/// too: the signatures of a justify QC would add nothing. Any certificate inside
-/// a leaf may be in digest form, as the leaf's commitment is the same.
+/// too. Any certificate inside a leaf may be in digest form, as the leaf's
+/// commitment is the same.
+///
+/// So a chain that crosses an epoch boundary rests on the quorum of the cert2's
+/// epoch alone. The peer picks that epoch, and nothing here consults the stake
+/// table of the epoch of `expected_height`. This is an accepted trade-off:
+/// checking the earlier epoch's justify QCs would need signatures that a peer
+/// may have deleted.
 pub async fn verify_new_protocol_leaf_chain<T: NodeType>(
     mut leaf_chain: Vec<Leaf2<T>>,
     coordinator: &EpochMembershipCoordinator<T>,
@@ -833,6 +839,25 @@ mod test {
         let upgrade_lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
 
         let (chain, cert2) = boundary_cert2_chain(1, &quorum1, &quorum2, &upgrade_lock);
+        let expected = Committable::commit(&chain[0]);
+
+        let coordinator = coordinator(&quorum1, &quorum2);
+        let leaf = verify_new_protocol_leaf_chain(chain, &coordinator, 10, &upgrade_lock, cert2)
+            .await
+            .unwrap();
+        assert_eq!(Committable::commit(&leaf), expected);
+    }
+
+    /// A chain that crosses an epoch boundary rests on the quorum of the cert2's epoch alone: the
+    /// justify QC of the earlier epoch's last leaf is not checked against that epoch's stake table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_new_protocol_leaf_chain_across_epoch_boundary_rests_on_cert2_epoch() {
+        let quorum1 = quorum(0..5);
+        let quorum2 = quorum(5..10);
+        let upgrade_lock = UpgradeLock::<TestTypes>::new(Upgrade::trivial(NEW_PROTOCOL_VERSION));
+
+        // Epoch 2's quorum signs everything, the justify QCs of epoch 1 included.
+        let (chain, cert2) = boundary_cert2_chain(1, &quorum2, &quorum2, &upgrade_lock);
         let expected = Committable::commit(&chain[0]);
 
         let coordinator = coordinator(&quorum1, &quorum2);
