@@ -14,8 +14,9 @@ The signatures are deleted for good. Turning the option off stops further deleti
 stripped epochs the node:
 
 - keeps every header, payload and leaf, with the same hashes. Certificates in leaves are in digest form.
-- keeps the finality certificate (`cert2`) of the last block of each epoch whole, and serves the leaves below it to
-  nodes that catch up.
+- keeps the finality certificate (`cert2`) of the last block of each epoch whole. A validator or query node of this
+  release that catches up from this node needs no other signatures: it checks that cert2 and the hashes from there down
+  to the leaf.
 - answers 410 for the SLH-DSA cert2 of any other block.
 - proves a leaf to a light client of this release through the header after the leaf. It cannot prove one to an older
   light client if the last block of the epoch is more than `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500)
