@@ -5,7 +5,7 @@ use derivative::Derivative;
 use futures::future::{BoxFuture, FutureExt};
 use hotshot_types::traits::{block_contents::BlockHeader, node_implementation::NodeType};
 use tokio::spawn;
-use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
+use versions::NEW_PROTOCOL_VERSION;
 
 use super::{AvailabilityProvider, FetchRequest, Fetchable, Fetcher, Heights, Notifiers};
 use crate::{
@@ -99,8 +99,8 @@ pub(super) fn fetch_cert2s_with_headers<'h, Types, S, P>(
 {
     let blocks = headers
         .into_iter()
-        .map(|header| (header.version(), header.block_number()))
-        .filter(|(version, _)| *version >= NEW_PROTOCOL_VERSION)
+        .filter(|header| header.version() >= NEW_PROTOCOL_VERSION)
+        .map(|header| header.block_number())
         .collect::<Vec<_>>();
     if blocks.is_empty() || fetcher.cert2_fetcher.is_none() {
         return;
@@ -111,11 +111,8 @@ pub(super) fn fetch_cert2s_with_headers<'h, Types, S, P>(
             .await
             .inspect_err(|err| tracing::warn!("fetching stripped cert2s too: {err:#}"))
             .unwrap_or_default();
-        for (version, height) in blocks {
-            // Before 0.8 every cert2 has BLS signatures, which are never stripped.
-            let is_stripped = version >= SLH_DSA_VERSION
-                && stripped.is_some_and(|stripped| stripped.is_cert2_stripped(height));
-            if !is_stripped {
+        for height in blocks {
+            if !stripped.is_some_and(|stripped| stripped.is_cert2_stripped(height)) {
                 fetch_cert2(&fetcher, height);
             }
         }

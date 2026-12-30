@@ -795,9 +795,9 @@ pub(crate) fn stripped_cert2(
 ) -> Option<anyhow::Error> {
     let stripped = stripped.filter(|stripped| stripped.is_cert2_stripped(height))?;
     let msg = format!(
-        "the cert2 at height {height} is deleted: through height {} this node only keeps the \
+        "the cert2 at height {height} is deleted: from height {} to {} this node only keeps the \
          cert2 of the last block of each epoch",
-        stripped.height
+        stripped.first_height, stripped.height
     );
     Some(AvailabilityError::Stripped(msg).into())
 }

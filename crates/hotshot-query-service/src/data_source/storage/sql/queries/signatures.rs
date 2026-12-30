@@ -410,6 +410,7 @@ mod test {
     async fn test_stripped_signatures_are_not_stored_again() {
         let db = TmpDb::init().await;
         let stripped = StrippedHeight {
+            first_height: 1,
             height: 2,
             epoch_height: 2,
         };
@@ -438,6 +439,32 @@ mod test {
         assert_eq!(cert2(&mut tx, 3).await, chain.cert2(&blocks[3]));
     }
 
+    /// Signatures up to the stored height are gone, whatever a slower writer thinks.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_the_stripped_height_does_not_go_back() {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let stripped = |first_height, height| StrippedHeight {
+            first_height,
+            height,
+            epoch_height: EPOCH_HEIGHT,
+        };
+        for (saved, stored) in [
+            (stripped(11, 20), stripped(11, 20)),
+            (stripped(1, 15), stripped(11, 20)),
+            (stripped(21, 25), stripped(11, 25)),
+        ] {
+            let mut tx = storage.write().await.unwrap();
+            let height = tx.save_stripped_height(saved).await.unwrap();
+            assert_eq!(height, stored.height);
+            tx.commit().await.unwrap();
+            let mut tx = storage.read().await.unwrap();
+            assert_eq!(tx.load_stripped_height().await.unwrap(), Some(stored));
+        }
+    }
+
     /// Certificates with BLS signatures are never stripped.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_bls_certificates_are_stored_below_the_stripped_height() {
@@ -447,6 +474,7 @@ mod test {
             .unwrap();
         let mut tx = storage.write().await.unwrap();
         tx.save_stripped_height(StrippedHeight {
+            first_height: 1,
             height: TIP,
             epoch_height: EPOCH_HEIGHT,
         })

@@ -435,12 +435,12 @@ where
         // no use for a cert2 it stripped, so those are not asked for.
         let heights = async {
             let stripped = state.load_stripped_height().await?;
-            let start = stripped.map_or(start_height, |stripped| {
-                start_height.max(stripped.height + 1)
-            });
             let mut tx = state.read().await?;
             let known_height = NodeStorage::block_height(&mut tx).await? as u64;
-            anyhow::Ok(start..(start_height + limit + 1).min(known_height))
+            let heights = start_height..(start_height + limit + 1).min(known_height);
+            anyhow::Ok(heights.filter(move |height| {
+                !stripped.is_some_and(|stripped| stripped.is_cert2_stripped(*height))
+            }))
         }
         .await
         // A miss either way, and a failing store should not be asked once more per height.
@@ -2693,6 +2693,7 @@ mod test {
             .await
             .unwrap();
         let stripped = StrippedHeight {
+            first_height: 1,
             height: 2,
             epoch_height: 100,
         };

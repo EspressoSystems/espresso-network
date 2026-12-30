@@ -2025,7 +2025,15 @@ mod test {
     where
         for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
     {
-        let (_db, peer, provider, node) = stripped_node::<Db>(SchemeId::SlhDsa).await;
+        let stripped = StrippedHeight {
+            first_height: 1,
+            height: 4,
+            epoch_height: 2,
+        };
+        let (_db, peer, provider, node) = stripped_node::<Db>(SchemeId::SlhDsa, stripped).await;
+        for height in 1..=5 {
+            node.get_leaf(height).await.await;
+        }
         let blocks = peer.chain().blocks();
 
         let kept = [2, 4, 5];
@@ -2051,18 +2059,29 @@ mod test {
         assert_eq!((1..=5).filter(requested).collect::<Vec<_>>(), kept);
     }
 
-    /// The cert2s from before 0.8 are never stripped, so a node that has stripped newer ones still
-    /// backfills them.
+    /// Cert2s with BLS signatures are never stripped, so a node that has stripped the epochs after
+    /// them still fetches them, for a request and to backfill a leaf.
     #[apply(sql_dbs)]
     async fn test_bls_cert2s_are_fetched_below_the_stripped_height<Db: TestSqlDb>(
         _db: PhantomData<Db>,
     ) where
         for<'a> <Db::Storage as VersionedDataSource>::Transaction<'a>: SavePrunedHeight,
     {
-        let (_db, peer, _, node) = stripped_node::<Db>(SchemeId::Bls).await;
-        for block in &peer.chain().blocks()[1..=5] {
+        let stripped = StrippedHeight {
+            first_height: 5,
+            height: 6,
+            epoch_height: 2,
+        };
+        let (_db, peer, _, node) = stripped_node::<Db>(SchemeId::Bls, stripped).await;
+        let blocks = peer.chain().blocks();
+        let fetch = node.get_cert2(1).await;
+        let cert2 = fetch.with_timeout(Duration::from_secs(30)).await;
+        assert_eq!(cert2, peer.chain().cert2(&blocks[1]));
+
+        for block in &blocks[2..=4] {
             let height = block.height();
-            // Read from storage, as a request would not start this fetch.
+            node.get_leaf(height as usize).await.await;
+            // Read from storage, as a request would start this fetch by itself.
             let cert2 = timeout(Duration::from_secs(30), async {
                 loop {
                     let mut tx = node.read().await.unwrap();
@@ -2079,10 +2098,11 @@ mod test {
         }
     }
 
-    /// A node with epochs of two blocks that is stripped to height 4 and has fetched the leaves
-    /// 1 to 5, with its database, the peer it fetches from, and its provider.
+    /// A node that has only the newest leaf and is `stripped`, with its database, the peer it
+    /// fetches from, and its provider.
     async fn stripped_node<Db: TestSqlDb>(
         scheme: SchemeId,
+        stripped: StrippedHeight,
     ) -> (
         Db,
         ChainNode<MockDataSource>,
@@ -2101,16 +2121,8 @@ mod test {
         let node = data_source(&db, &provider).await;
         let mut tx = node.write().await.unwrap();
         tx.insert_leaf(&peer.chain().tip().leaf).await.unwrap();
-        tx.save_stripped_height(StrippedHeight {
-            height: 4,
-            epoch_height: 2,
-        })
-        .await
-        .unwrap();
+        tx.save_stripped_height(stripped).await.unwrap();
         tx.commit().await.unwrap();
-        for height in 1..=5 {
-            node.get_leaf(height).await.await;
-        }
         (db, peer, provider, node)
     }
 

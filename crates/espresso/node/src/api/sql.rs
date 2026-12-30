@@ -2525,9 +2525,14 @@ pub(crate) mod impl_testable_data_source {
             let mut tx = db.write().await?;
             tx.upsert(
                 "stripped_height",
-                ["id", "last_height", "epoch_height"],
+                ["id", "first_height", "last_height", "epoch_height"],
                 ["id"],
-                [(1, stripped.height as i64, stripped.epoch_height as i64)],
+                [(
+                    1,
+                    stripped.first_height as i64,
+                    stripped.height as i64,
+                    stripped.epoch_height as i64,
+                )],
             )
             .await?;
             tx.commit().await
@@ -3816,6 +3821,7 @@ mod tests {
         let (_db, storage, leaves) =
             leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[5]).await;
         let stripped = StrippedHeight {
+            first_height: 2,
             height: 8,
             epoch_height: 5,
         };
@@ -3825,6 +3831,8 @@ mod tests {
         let is_stripped =
             |err: anyhow::Error| matches!(err.downcast_ref(), Some(AvailabilityError::Stripped(_)));
 
+        // An older cert2 has BLS signatures, so this node lacks it but did not delete it.
+        assert_eq!(storage.load_cert2(1).await.unwrap(), None);
         assert!(is_stripped(storage.load_cert2(3).await.unwrap_err()));
         assert_eq!(storage.load_cert2(9).await.unwrap(), None);
         let boundary = storage.load_cert2(5).await.unwrap().unwrap();
