@@ -86,7 +86,7 @@ impl<Mode: TransactionMode> Transaction<Mode> {
     /// return it in digest form. The QC stays in digest form, as its signatures are never stored.
     /// If signatures are damaged, the whole leaf stays in digest form, as most readers need only
     /// its hash.
-    pub async fn restore_leaf_signatures<Types: NodeType>(
+    pub(super) async fn restore_leaf_signatures<Types: NodeType>(
         &mut self,
         leaf: LeafQueryData<Types>,
     ) -> QueryResult<LeafQueryData<Types>> {

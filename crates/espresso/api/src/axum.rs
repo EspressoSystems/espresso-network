@@ -2551,7 +2551,8 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
                      up the stake table. A new-protocol chain whose leaves take more than one \
                      request-response message (10 MiB of bincode, less 64 KiB) is cut: it still \
                      ends with the finalizing leaf, after a gap, and the rest comes from asking \
-                     again at the first missing height.",
+                     again at the first missing height. SLH-DSA certificates are in digest form, \
+                     as in a leaf range.",
                 )
             }),
         )

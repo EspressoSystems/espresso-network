@@ -22,8 +22,8 @@ use futures::future::Future;
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    QueryResult, Resolvable,
-    availability::LeafId,
+    QueryError, QueryResult, Resolvable,
+    availability::{LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
@@ -854,6 +854,10 @@ pub(crate) const LEAF_CHAIN_RESPONSE_BYTES: usize = MIN_MESSAGE_LIMIT.get() - 64
 /// `Certificate2` at or above `height` finalizes. When they do not fit, the run is cut and the
 /// finalizing leaf still ends it. The leaf at `height` and the finalizing leaf are always
 /// returned. A legacy leaf gets the 3-chain that decides it.
+///
+/// SLH-DSA certificates are in digest form, even while this node has their signatures. The
+/// requester verifies the signatures of the `Certificate2` alone, and the leaves by their hashes.
+/// No release that runs protocol version 0.8 checks more.
 pub(crate) async fn leaf_chain_within(
     storage: &SqlStorage,
     height: u64,
@@ -910,13 +914,6 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
             .context(format!("loading leaves {next}..{end}"))?;
         for row in rows {
             let row = row.context(format!("loading leaves {next}..{end}"))?;
-            // A range read leaves out the signatures. A requester on this version takes the leaves
-            // without them, but an older one verifies each `justify_qc`, so they go along while
-            // this node has them. Once they are deleted the leaf goes out in digest form.
-            let row = tx
-                .restore_leaf_signatures(row)
-                .await
-                .context(format!("loading the signatures of leaves {next}..{end}"))?;
             let leaf = row.leaf();
             // A leaf this node lacks ends the run, and the requester asks for the rest from there.
             if leaf.height() != next {
@@ -993,13 +990,14 @@ async fn legacy_leaf_chain<Mode: TransactionMode>(
     Ok(chain)
 }
 
+/// The leaf at `height`, with its SLH-DSA certificates in digest form.
 async fn load_leaf<Mode: TransactionMode>(
     tx: &mut Transaction<Mode>,
     height: u64,
 ) -> QueryResult<Leaf2> {
-    let leaf = tx
-        .get_leaf(LeafId::<SeqTypes>::from(height as usize))
-        .await?;
+    let height = height as usize;
+    let mut leaves = tx.get_leaf_range(height..=height).await?;
+    let leaf: LeafQueryData<SeqTypes> = leaves.pop().ok_or(QueryError::NotFound)??;
     Ok(leaf.leaf().clone())
 }
 
@@ -2655,9 +2653,7 @@ mod tests {
     };
 
     use super::{
-        super::qs::{
-            Config, SqlStorage, Transaction as SqlTransaction, Write, query, testing::TmpDb,
-        },
+        super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
         ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
@@ -3620,11 +3616,11 @@ mod tests {
         assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
     }
 
-    /// The leaves of a chain have their SLH-DSA signatures while the node has them, and those count
-    /// toward the size. After that the leaves are in digest form.
+    /// The leaves of a chain are in digest form while the node still has their SLH-DSA signatures,
+    /// so a chain takes little room. That includes the requested and the final leaf.
     #[tokio::test]
     #[test_log::test]
-    async fn test_leaf_chain_within_slh_dsa_signatures() {
+    async fn test_leaf_chain_within_is_in_digest_form() {
         let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
         let leaves = custom_leaf_chain(upgrade, 0..=CHAIN_TOP, |proposal| {
             let height = proposal.block_header.height();
@@ -3634,26 +3630,18 @@ mod tests {
         let (_db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[8]).await;
         assert!(size(&leaves[4]) > ConsensusParameterSet::SIGNATURE_LEN);
 
-        let chain = leaf_chain_within(&storage, 3, usize::MAX).await.unwrap();
-        assert_eq!(chain, leaves[3..=8].to_vec());
+        assert_eq!(storage.get_leaf(4).await.unwrap(), leaves[4]);
 
-        let fits = size(&leaves[3]) + size(&leaves[4]) + size(&leaves[8]);
-        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
-        assert_eq!(chain, run_then_final(&leaves, 3..=4, 8));
-        let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
-        assert_eq!(chain, run_then_final(&leaves, 3..=3, 8));
-
-        let mut tx = storage.write().await.unwrap();
-        query("DELETE FROM certificate_signatures WHERE source = 'leaf2'")
-            .execute(tx.as_mut())
-            .await
-            .unwrap();
-        Transaction::commit(tx).await.unwrap();
-        let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
-        let stripped = leaves[3..=8]
+        let digest_form = leaves[3..=8]
             .iter()
-            .map(|leaf| leaf.clone().strip_signatures().0);
-        assert_eq!(chain, stripped.collect::<Vec<_>>());
+            .map(|leaf| leaf.clone().strip_signatures().0)
+            .collect::<Vec<_>>();
+        let fits = digest_form.iter().map(size).sum();
+        assert!(fits < ConsensusParameterSet::SIGNATURE_LEN);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(chain, digest_form);
+        let chain = leaf_chain_within(&storage, 8, fits).await.unwrap();
+        assert_eq!(chain, digest_form[5..]);
     }
 
     /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
