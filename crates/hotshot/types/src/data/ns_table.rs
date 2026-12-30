@@ -52,6 +52,24 @@ pub fn ns_table_payload_byte_len(bytes: &[u8]) -> Option<usize> {
     ns_table_offsets(bytes).map(|offsets| offsets.last().copied().unwrap_or(0))
 }
 
+/// Whether `ns_lens` are the namespace lengths an honest disperser derives from the namespace
+/// table `ns_table`, which must be sized for their total if it is a table at all.
+pub fn ns_lens_match_ns_table(ns_lens: &[usize], ns_table: &[u8]) -> bool {
+    let Some(total) = ns_lens
+        .iter()
+        .try_fold(0usize, |total, len| total.checked_add(*len))
+    else {
+        return false;
+    };
+    if ns_table_payload_byte_len(ns_table).is_some_and(|claimed| claimed != total) {
+        return false;
+    }
+    parse_ns_table(total, ns_table)
+        .iter()
+        .map(|range| range.len())
+        .eq(ns_lens.iter().copied())
+}
+
 /// The namespace end offsets `bytes` encodes, in order. `None` if `bytes` is
 /// not a namespace table: too short, an entry count that disagrees with its
 /// length, or offsets that decrease.
@@ -152,5 +170,21 @@ mod tests {
         assert_eq!(ns_table_payload_byte_len(&ns_table(&[30, 100])[..9]), None);
         assert_eq!(ns_table_payload_byte_len(&miscounted()), None);
         assert_eq!(ns_table_payload_byte_len(&ns_table(&[50, 30])), None);
+    }
+
+    #[test]
+    fn ns_lens_match_only_the_table_they_were_derived_from() {
+        let table = ns_table(&[30, 100]);
+        assert!(ns_lens_match_ns_table(&[30, 70], &table));
+        assert!(ns_lens_match_ns_table(&[0], &ns_table(&[])));
+        // Bytes that are no table stand for one namespace spanning the payload.
+        assert!(ns_lens_match_ns_table(&[100], &miscounted()));
+
+        assert!(!ns_lens_match_ns_table(&[70, 30], &table));
+        assert!(!ns_lens_match_ns_table(&[30, 70, 0], &table));
+        assert!(!ns_lens_match_ns_table(&[100], &table));
+        assert!(!ns_lens_match_ns_table(&[30, 60], &table));
+        assert!(!ns_lens_match_ns_table(&[], &table));
+        assert!(!ns_lens_match_ns_table(&[usize::MAX, 101], &table));
     }
 }

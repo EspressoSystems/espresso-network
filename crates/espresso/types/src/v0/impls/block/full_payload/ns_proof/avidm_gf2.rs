@@ -85,7 +85,7 @@ mod tests {
     };
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
-    async fn ns_proof_rejects_common_with_other_ns_commits() {
+    async fn ns_proof_rejects_tampered_common() {
         const TOTAL_WEIGHT: usize = 10;
 
         let mut rng = jf_utils::test_rng();
@@ -117,13 +117,18 @@ mod tests {
                 .is_some()
         );
 
-        let mut tampered = common;
-        tampered.ns_commits.swap(0, 1);
-        assert!(
-            proof
-                .verify(ns_table, &commit, &VidCommon::V2(tampered), TOTAL_WEIGHT)
-                .is_none()
-        );
+        let mut other_ns_commits = common.clone();
+        other_ns_commits.ns_commits.swap(0, 1);
+        let mut other_ns_lens = common;
+        assert_ne!(other_ns_lens.ns_lens[0], other_ns_lens.ns_lens[1]);
+        other_ns_lens.ns_lens.swap(0, 1);
+        for tampered in [other_ns_commits, other_ns_lens] {
+            assert!(
+                proof
+                    .verify(ns_table, &commit, &VidCommon::V2(tampered), TOTAL_WEIGHT)
+                    .is_none()
+            );
+        }
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]

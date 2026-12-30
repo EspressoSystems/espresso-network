@@ -497,6 +497,18 @@ impl VidCommon {
         }
     }
 
+    /// Whether the namespace lengths this common carries are the ones `ns_table`, the encoded
+    /// namespace table of the block's header, gives its namespaces.
+    ///
+    /// The payload commitment does not bind them. A common that carries no namespace lengths
+    /// always matches.
+    pub fn matches_ns_table(&self, ns_table: &[u8]) -> bool {
+        match self {
+            Self::V0(_) | Self::V1(_) => true,
+            Self::V2(common) => ns_table::ns_lens_match_ns_table(&common.ns_lens, ns_table),
+        }
+    }
+
     /// The VID total weight this common says the block was dispersed with.
     ///
     /// Nothing binds it to the block, so it is only as trustworthy as the source of the common.
