@@ -756,7 +756,6 @@ impl crate::testing::consensus::SavePrunedHeight for Transaction<Write> {
     }
 }
 
-#[cfg(test)]
 impl<Mode> Transaction<Mode> {
     /// Record how far signatures are deleted, and return the height now stored.
     ///

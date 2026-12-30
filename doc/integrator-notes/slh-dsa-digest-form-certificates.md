@@ -16,12 +16,13 @@ Where to expect the digest form:
 
 - Always in the leaves of `/v1/availability/leaf/{from}/{until}`, `/v1/availability/leaf/ranges` and
   `/v1/availability/stream/leaves/{height}`, and of the catchup leaf chain `/v1/catchup/{height}/leafchain`.
-- In the leaves after the first one of a `/v1/light-client/leaf/...` proof.
+- In the leaves after the first one of a `/v1/light-client/leaf/...` proof, and in the anchor leaf of an `Inclusion`
+  proof.
 - In the `qc` beside a leaf that a node reads from its SQL database, which does not store its signatures. The `qc` can
   have them in a single leaf that the node serves as it is decided or fetched, or from the filesystem storage. So accept
   both forms.
-- In `/v1/availability/leaf/{height}`, `/v1/availability/leaf/hash/{hash}` and `/v1/availability/cert2/{height}`, when
-  the node does not have the signatures.
+- In `/v1/availability/leaf/{height}` and `/v1/availability/leaf/hash/{hash}`, when the node does not have the
+  signatures.
 
 What to change before the network upgrades to 0.8:
 

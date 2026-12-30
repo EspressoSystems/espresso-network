@@ -1,9 +1,14 @@
-use std::{cmp::max, fs, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    cmp::max, fs, future::ready, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use espresso_node::{
-    api::{data_source::SequencerDataSource, sql::postgres::DataSource},
+    api::{
+        data_source::SequencerDataSource,
+        sql::postgres::{DataSource, SignatureStripper},
+    },
     persistence::sql,
 };
 use espresso_types::parse_duration;
@@ -179,15 +184,17 @@ async fn run() -> Result<()> {
             .collect(),
     )?;
     let lc_genesis_bytes = fs::read(opt.genesis).context("reading genesis file")?;
-    let lc_genesis =
+    let lc_genesis: state::Genesis =
         toml::from_str(str::from_utf8(&lc_genesis_bytes).context("malformed genesis file")?)
             .context("malformed genesis file")?;
+    let epoch_height = lc_genesis.epoch_height;
     let lc = Arc::new(LightClient::from_genesis_with_options(
         lc_db, lc_server, lc_genesis, opt.lc_opt,
     ));
 
     // Initialize query service.
     let provider = AnyProvider::default().with_provider(lc.clone());
+    let stripper = SignatureStripper::new(&opt.ds_opt);
     let ds_opt = sql::postgres::Options::try_from(opt.ds_opt).context(
         "the light client query service stores data in Postgres only; unset \
          ESPRESSO_NODE_EMBEDDED_DB",
@@ -197,7 +204,10 @@ async fn run() -> Result<()> {
         .context("connecting to API data source")?;
 
     // Use light client to update API database with new blocks.
-    spawn(update(lc, ds.clone(), opt.poll_opt));
+    spawn(update(lc.clone(), ds.clone(), opt.poll_opt));
+    if let Some(stripper) = stripper {
+        spawn(stripper.run(ds.clone(), lc, ready(Some(epoch_height))));
+    }
 
     // Run server.
     let listener = TcpListener::bind(("0.0.0.0", opt.api_port))
