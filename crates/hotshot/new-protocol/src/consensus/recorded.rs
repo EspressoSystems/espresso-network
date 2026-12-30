@@ -76,6 +76,33 @@ impl<T: NodeType> Consensus<T> {
         )
     }
 
+    /// The members of the committee of `epoch` that the stake table names by
+    /// a key other than the BLS key they registered, each with that BLS key:
+    /// a dual-key validator from the key switch on.
+    pub(crate) fn registered_names(
+        &self,
+        epoch: EpochNumber,
+    ) -> Vec<(T::SignatureKey, T::SignatureKey)> {
+        let Ok(membership) = self.stake_table_coordinator.membership_for_epoch(epoch) else {
+            return Vec::new();
+        };
+        membership
+            .stake_table()
+            .filter_map(|peer| {
+                let key = peer.stake_table_entry.public_key();
+                let registered = membership.registered_bls_key(&key)?;
+                (registered != key).then_some((key, registered))
+            })
+            .collect()
+    }
+
+    /// The last view a restart bars this node from acting in again; the
+    /// genesis view unless the node resumed from storage.
+    #[cfg(test)]
+    pub(crate) fn restart_barred_view(&self) -> hotshot_types::data::ViewNumber {
+        self.restart_barred_view
+    }
+
     /// The vote1s, vote2s, proposals, re-vote requests and timeout votes this
     /// node holds back, each with the writes storage has yet to confirm
     /// before it is released.

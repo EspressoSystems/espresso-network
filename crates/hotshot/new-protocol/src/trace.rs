@@ -40,6 +40,13 @@
 //! not interpret it — every rule there only ever *compares* identities — so all
 //! that is asked is that distinct commitments give distinct text.
 //!
+//! A node's identity is the text of its key, and the same node must always
+//! give the same text. A dual-key validator signs with its BLS key before the
+//! key switch and with its SLH-DSA key from then on, so its stake table names
+//! it by either. The recorder learns from the node's stake table which BLS key
+//! each SLH-DSA key was registered for, and writes every key as that BLS key:
+//! the key the identity line names the node by.
+//!
 //! # Lines
 //!
 //! A line is a step, an input the model has with the outputs it drew, or a
@@ -107,8 +114,9 @@ pub(crate) const BEFORE_CERTIFICATE_RULE: &str = "# before the certificate rule"
 /// conforms. A checker leaves such a run out rather than report its breaks.
 ///
 /// The note is best-effort: it is written when the recorder drops while its
-/// thread panics. A test that drops the recorder before it fails, fails by
-/// returning an error, or panics on another thread leaves no note.
+/// thread panics, or when the test finishes it as failed
+/// ([`Recorder::finish`]). A test that drops the recorder before it fails,
+/// fails by returning an error, or panics on another thread leaves no note.
 const TEST_FAILED: &str = "# test failed";
 
 /// The note saying no certificate for the anchor was named, so the locks that
@@ -181,6 +189,10 @@ pub struct Recorder {
     ///
     /// A decided leaf no longer carries it, and the model's decided block does.
     evidence: RefCell<HashMap<String, String>>,
+    /// The name each key is written as, when it is not its own: an SLH-DSA
+    /// key's text to the text of the BLS key it was registered for. Applied to
+    /// the whole trace when it is written; see [`name_nodes`].
+    names: BTreeMap<String, String>,
 }
 
 /// What a step is read against of consensus as it was before the input; see
@@ -204,14 +216,24 @@ impl Recorder {
             return Self::writing_to(None);
         };
         let dir = PathBuf::from(dir);
-        if let Err(err) = create_dir_all(&dir) {
+        Self::in_dir(&dir, label).unwrap_or_else(|err| {
             eprintln!("trace: cannot create {}: {err}", dir.display());
-            return Self::writing_to(None);
-        }
+            Self::writing_to(None)
+        })
+    }
+
+    /// A recorder writing `<dir>/<label>.<seq>.jsonl`, whatever `NP_TRACE_DIR` says.
+    ///
+    /// Fails if `dir` cannot be created: a test that names a directory needs
+    /// its traces, and an inert recorder would lose them in silence.
+    pub fn in_dir(dir: &Path, label: &str) -> std::io::Result<Self> {
+        create_dir_all(dir)?;
         // A label may name a test, and test names contain `::`.
         let name = label.replace("::", "-");
         let seq = NEXT_TRACE.fetch_add(1, Ordering::Relaxed);
-        Self::writing_to(Some(dir.join(format!("{name}.{seq}.jsonl"))))
+        Ok(Self::writing_to(Some(
+            dir.join(format!("{name}.{seq}.jsonl")),
+        )))
     }
 
     /// A recorder writing its trace to `path`, or an inert one if there is none.
@@ -230,6 +252,23 @@ impl Recorder {
             before_certificate_rule: Cell::new(false),
             fallback_anchor: None,
             evidence: RefCell::new(HashMap::new()),
+            names: BTreeMap::new(),
+        }
+    }
+
+    /// Write the trace now, noting how the run ended, rather than when the
+    /// recorder drops.
+    ///
+    /// For a recorder that drops on a thread other than the test's, where a
+    /// failing test leaves no panic for [`Drop`] to see: a node task of a
+    /// multi-node run. Writes nothing for an inert recorder or an empty trace.
+    pub fn finish(mut self, outcome: Outcome) -> std::io::Result<()> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        match self.text(matches!(outcome, Outcome::Failed)) {
+            Some(text) => std::fs::write(path, text),
+            None => Ok(()),
         }
     }
 
@@ -240,7 +279,7 @@ impl Recorder {
 
     /// A recorder labelled by the running test, which is this thread's name.
     pub fn for_current_test() -> Self {
-        Self::new(std::thread::current().name().unwrap_or("trace"))
+        Self::new(&current_test_label())
     }
 
     /// Write the identity line, once, before the first step.
@@ -652,6 +691,9 @@ impl Recorder {
             if members.is_none() && (epoch != own || written.is_some()) {
                 continue;
             }
+            for (key, registered) in consensus.registered_names(epoch) {
+                self.learn_name(ident(&key), ident(&registered));
+            }
             self.committees.insert(epoch, members.is_some());
             let members: Vec<String> = members.iter().flatten().map(ident).collect();
             self.lines
@@ -895,6 +937,23 @@ impl Recorder {
             .find(|cert| cert.view_number() == ViewNumber::genesis())
             .map(cert1_json_raw);
     }
+
+    /// Write `key` as `name` throughout the trace: they name one node.
+    ///
+    /// A key names one node, and a name is no other node's key, or the trace
+    /// would merge two nodes or chain one name into another.
+    fn learn_name(&mut self, key: String, name: String) {
+        debug_assert!(
+            !self.names.contains_key(&name),
+            "{name} names a node and is written as another key"
+        );
+        debug_assert!(
+            !self.names.values().any(|named| *named == key),
+            "{key} names a node and is written as another key"
+        );
+        let named = self.names.entry(key).or_insert_with(|| name.clone());
+        debug_assert_eq!(*named, name, "one key is written as two names");
+    }
 }
 
 /// Write the trace, and say what could not be written.
@@ -908,14 +967,27 @@ impl Recorder {
 /// pass a node whose actions it never saw.
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let Some(path) = self.path.as_ref() else {
+        let Some(path) = self.path.take() else {
             return;
         };
-        if self.lines.is_empty() {
-            return;
-        }
         // A test fails by panicking, and the recorder drops while it unwinds.
-        if std::thread::panicking() {
+        let Some(text) = self.text(std::thread::panicking()) else {
+            return;
+        };
+        if let Err(err) = std::fs::write(&path, text) {
+            eprintln!("trace: cannot write {}: {err}", path.display());
+        }
+    }
+}
+
+impl Recorder {
+    /// The trace as it is written, noted as failed if `failed`, or nothing
+    /// for a run that recorded nothing.
+    fn text(&mut self, failed: bool) -> Option<String> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        if failed {
             self.lines.push(TEST_FAILED.to_string());
         }
         if self.before_certificate_rule.get() {
@@ -929,10 +1001,38 @@ impl Drop for Recorder {
             self.anchor_lock.as_deref(),
             self.fallback_anchor.as_deref(),
         );
-        if let Err(err) = std::fs::write(path, text) {
-            eprintln!("trace: cannot write {}: {err}", path.display());
+        Some(name_nodes(text, &self.names))
+    }
+}
+
+/// How the run a trace records ended; see [`Recorder::finish`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The run did what its test expected.
+    Passed,
+    /// The test failed, so the run says nothing about whether the node
+    /// conforms; see [`TEST_FAILED`].
+    Failed,
+}
+
+/// The label of the running test: the name of this thread, which the test
+/// harness names after the test.
+pub fn current_test_label() -> String {
+    std::thread::current().name().unwrap_or("trace").to_string()
+}
+
+/// `text` with every key in `names` written as the name it maps to.
+///
+/// Both are written as a trace writes a key, quoted, and a quoted key cannot
+/// stand inside another value: tagged base64 has no quote in it. So a key is
+/// replaced wherever the trace names it, and nothing else is.
+fn name_nodes(mut text: String, names: &BTreeMap<String, String>) -> String {
+    for (key, name) in names {
+        if text.contains(key.as_str()) {
+            text = text.replace(key.as_str(), name);
         }
     }
+    text
 }
 
 /// `text` with the placeholder for the anchor's certificate filled in.
@@ -1588,7 +1688,9 @@ fn tagged(tag: &str, body: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ANCHOR_LOCK, ANCHOR_UNKNOWN, fill_anchor_lock};
+    use std::collections::BTreeMap;
+
+    use super::{ANCHOR_LOCK, ANCHOR_UNKNOWN, fill_anchor_lock, name_nodes};
 
     /// A trace whose identity line names no anchor, and whose step has a lock
     /// standing for the anchor's certificate.
@@ -1625,5 +1727,60 @@ mod tests {
         let text = "# trace {\"node\":1}\n{\"lock\":\"L\"}\n";
         assert_eq!(fill_anchor_lock(text, None, Some("\"F\"")), text);
         assert_eq!(fill_anchor_lock(text, None, None), text);
+    }
+
+    /// The text of two SLH-DSA keys as a trace writes them, each mapped to the
+    /// name of its node, its BLS key, written the same way.
+    fn names() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "\"SLH_DSA_SHA2_128F_VER_KEY~abc\"".to_string(),
+                "\"BLS_VER_KEY~xyz\"".to_string(),
+            ),
+            (
+                "\"SLH_DSA_SHA2_128F_VER_KEY~def\"".to_string(),
+                "\"BLS_VER_KEY~uvw\"".to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn every_key_is_written_as_its_nodes_name() {
+        let text = concat!(
+            "# committee 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\" \"SLH_DSA_SHA2_128F_VER_KEY~def\"\n",
+            "{\"signer\":\"SLH_DSA_SHA2_128F_VER_KEY~def\",\"sender\":\"\
+             SLH_DSA_SHA2_128F_VER_KEY~def\"}\n",
+            "# leader 21 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\"\n",
+        );
+        assert_eq!(
+            name_nodes(text.to_string(), &names()),
+            concat!(
+                "# committee 3 \"BLS_VER_KEY~xyz\" \"BLS_VER_KEY~uvw\"\n",
+                "{\"signer\":\"BLS_VER_KEY~uvw\",\"sender\":\"BLS_VER_KEY~uvw\"}\n",
+                "# leader 21 3 \"BLS_VER_KEY~xyz\"\n",
+            )
+        );
+    }
+
+    #[test]
+    fn text_with_no_key_is_unchanged() {
+        let text = "# trace {\"node\":\"BLS_VER_KEY~xyz\"}\n{\"lock\":\"L\"}\n";
+        assert_eq!(name_nodes(text.to_string(), &names()), text);
+    }
+
+    #[test]
+    fn with_no_names_the_text_is_unchanged() {
+        let text = "# committee 3 \"SLH_DSA_SHA2_128F_VER_KEY~abc\"\n";
+        assert_eq!(name_nodes(text.to_string(), &BTreeMap::new()), text);
+    }
+
+    #[test]
+    fn a_key_without_its_quotes_is_not_replaced() {
+        let text = concat!(
+            "SLH_DSA_SHA2_128F_VER_KEY~abc\n",
+            "\"SLH_DSA_SHA2_128F_VER_KEY~abcd\"\n",
+            "\"xSLH_DSA_SHA2_128F_VER_KEY~def\"\n",
+        );
+        assert_eq!(name_nodes(text.to_string(), &names()), text);
     }
 }

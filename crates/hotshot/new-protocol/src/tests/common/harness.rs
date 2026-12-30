@@ -20,10 +20,7 @@ use tokio::sync::mpsc;
 
 use super::{
     coordinator_builder::{build_genesis_cert1, build_genesis_proposal},
-    utils::{
-        epoch_length, mock_membership_with_num_nodes, record_fallback_anchor, record_leader,
-        record_output_leaders,
-    },
+    utils::{apply_recorded, epoch_length, mock_membership_with_num_nodes},
 };
 use crate::{
     block::{BlockBuilder, BlockBuilderConfig},
@@ -245,30 +242,7 @@ impl TestHarness {
     }
 
     pub fn apply_and_process(&mut self, input: ConsensusInput<TestTypes>) {
-        let consensus = self.coordinator.consensus();
-        self.trace.preamble(
-            consensus.public_key(),
-            consensus.last_decided_leaf(),
-            consensus.cert1_at(ViewNumber::genesis()),
-            consensus.epoch_length.get(),
-        );
-        record_leader(&mut self.trace, consensus, &input);
-        record_fallback_anchor(&mut self.trace, consensus);
-        let before = self.trace.before(consensus, &input);
-        self.coordinator.apply_consensus(input.clone());
-        record_output_leaders(
-            &mut self.trace,
-            self.coordinator.consensus(),
-            self.coordinator.outbox().iter(),
-        );
-        // The outbox was drained at the end of the previous call, so it now holds
-        // exactly what this input drew — which is what a trace step is.
-        self.trace.record(
-            self.coordinator.consensus(),
-            before,
-            &input,
-            self.coordinator.outbox().iter(),
-        );
+        apply_recorded(&mut self.coordinator, &mut self.trace, input);
         self.outputs
             .extend(self.coordinator.outbox().iter().cloned());
         for out in self.coordinator.outbox_mut().take() {
