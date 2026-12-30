@@ -542,9 +542,10 @@ where
         // Go from the top down: what a lower header commits to counts only once that header is bound.
         let mut child = known_finalized;
         let mut unbound = leaves;
-        while child.block_header().parent_leaf_commitment() == Some(child.parent_commitment())
+        while commits_to_parent_leaf(child)
             && let Some((leaf, below)) = unbound.split_last()
         {
+            check_header_names_parent(child)?;
             child = leaf.leaf();
             unbound = below;
         }
@@ -1347,6 +1348,7 @@ where
             leaf.height(),
             leaf.hash(),
         );
+        check_header_names_parent(leaf.leaf())?;
         Ok(leaf)
     }
 
@@ -1562,6 +1564,22 @@ fn finalized_hint(trusted: &Leaf2, id: LeafRequest) -> Option<u64> {
 /// Whether the header of `leaf` commits to the parent of `leaf`, as headers from 0.8 on do.
 fn commits_to_parent_leaf(leaf: &Leaf2) -> bool {
     leaf.block_header().parent_leaf_commitment().is_some()
+}
+
+/// Check that the parent the header of `leaf` commits to, if any, is the parent of `leaf`.
+///
+/// Validators sign no other leaf, but a proof by signatures shows only what the holders of the keys
+/// signed.
+fn check_header_names_parent(leaf: &Leaf2) -> Result<()> {
+    if let Some(parent) = leaf.block_header().parent_leaf_commitment() {
+        ensure!(
+            parent == leaf.parent_commitment(),
+            "header {} commits to parent leaf {parent}, but its leaf extends {}",
+            leaf.height(),
+            leaf.parent_commitment()
+        );
+    }
+    Ok(())
 }
 
 fn requested_height(id: LeafRequest) -> Option<u64> {
@@ -2713,11 +2731,37 @@ mod test {
     async fn test_fetch_leaves_in_range_rejects_leaf_its_child_header_contradicts() {
         let client = TestClient::default();
         client.set_upgrade(1, SLH_DSA_VERSION).await;
-        client.forge_header(2, 4).await;
+        client.leaf(6).await;
+        let forged_header = client.fork().await;
+        forged_header.forge_header(2, 4).await;
+        // Here every header is right.
+        let forged_leaf = client.fork().await;
+        forged_leaf.forge_leaf(2, 4).await;
+        assert_eq!(
+            forged_leaf.leaf(2).await.header(),
+            client.leaf(2).await.header()
+        );
+        assert_ne!(forged_leaf.leaf(2).await, client.leaf(2).await);
 
-        let lc = trusting(&client, 4).await;
-        let err = lc.fetch_leaves_in_range(1, 5).await.unwrap_err();
-        assert!(err.to_string().contains("block Merkle root"), "{err:#}");
+        for forged in [forged_leaf, forged_header] {
+            let lc = trusting(&forged, 4).await;
+            let err = lc.fetch_leaves_in_range(1, 5).await.unwrap_err();
+            assert!(
+                err.to_string().contains("commits to parent leaf"),
+                "{err:#}"
+            );
+
+            // Such a leaf does not get to be the end of a range either, whoever signed it.
+            forged.sign_cert2_for_leaf(4).await;
+            let genesis = forged.genesis().await;
+            let db = SqlStorage::default().await.unwrap();
+            let lc = LightClient::from_genesis(db, forged, genesis);
+            let err = lc.fetch_leaf(LeafId::Number(4)).await.unwrap_err();
+            assert!(
+                err.to_string().contains("commits to parent leaf"),
+                "{err:#}"
+            );
+        }
     }
 
     /// A header from 0.8 commits to its parent leaf, so there is no other chain below it.

@@ -1059,28 +1059,47 @@ impl TestClient {
     /// The headers above `height` stay the same. Before 0.8 nothing in them tells the two chains
     /// apart, except the block Merkle root.
     pub async fn forge_header(&self, height: usize, last: usize) {
+        self.forge(height, last, |proposal| {
+            *proposal.block_header.l1_head_mut() += 1;
+        })
+        .await;
+    }
+
+    /// Like [`forge_header`](Self::forge_header), but replace a field of the leaf that its header does
+    /// not have.
+    pub async fn forge_leaf(&self, height: usize, last: usize) {
+        self.forge(height, last, |proposal| {
+            proposal.next_drb_result = Some([1; 32]);
+        })
+        .await;
+    }
+
+    async fn forge(
+        &self,
+        height: usize,
+        last: usize,
+        change: impl Fn(&mut QuorumProposal2<SeqTypes>),
+    ) {
         let mut inner = self.inner.lock().await;
         inner.leaf(last, self.epoch_height, None).await;
         for i in height..=last {
             let leaf = inner.leaves[i].leaf();
-            let mut block_header = leaf.block_header().clone();
-            if i == height {
-                *block_header.l1_head_mut() += 1;
-            }
             let epoch = EpochNumber::new(epoch_from_block_number(i as u64, self.epoch_height));
-            let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
-                proposal: QuorumProposal2 {
-                    epoch: Some(epoch),
-                    block_header,
-                    view_number: leaf.view_number(),
-                    justify_qc: inner.leaves[i - 1].qc().clone(),
-                    upgrade_certificate: None,
-                    view_change_evidence: None,
-                    next_drb_result: None,
-                    next_epoch_justify_qc: None,
-                    state_cert: None,
-                },
-            });
+            let mut proposal = QuorumProposal2 {
+                epoch: Some(epoch),
+                block_header: leaf.block_header().clone(),
+                view_number: leaf.view_number(),
+                justify_qc: inner.leaves[i - 1].qc().clone(),
+                upgrade_certificate: None,
+                view_change_evidence: None,
+                next_drb_result: None,
+                next_epoch_justify_qc: None,
+                state_cert: None,
+            };
+            if i == height {
+                change(&mut proposal);
+            }
+            let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper { proposal });
             let qc = inner.sign_leaf(&leaf, epoch);
             inner.leaves[i] = LeafQueryData::new(leaf, qc).unwrap();
         }
