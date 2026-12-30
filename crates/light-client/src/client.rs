@@ -8,10 +8,11 @@ use anyhow::{Context, anyhow};
 #[cfg(feature = "client")]
 use derive_builder::Builder;
 use espresso_types::{Certificate2, NamespaceId, SeqTypes, v0_3::StakeTableEvent};
+use futures::future::BoxFuture;
 #[cfg(feature = "client")]
 use futures::{
     FutureExt, TryFuture, TryFutureExt,
-    future::{BoxFuture, Either, select, select_ok},
+    future::{Either, ready, select, select_ok},
 };
 #[cfg(feature = "client")]
 use hotshot_query_service_types::availability::LeafId;
@@ -42,6 +43,25 @@ pub const NAMESPACES_PARAM_TAG: &str = "NS";
 
 /// Interface to a query server providing the light client API.
 pub trait Client: Send + Sync + 'static {
+    /// One of the servers behind this client.
+    type Server: Client;
+
+    /// Get a response that passes `verify` from any server behind this client.
+    ///
+    /// `get` sends the request to one server, and `verify` turns the response into what the caller
+    /// wants, or fails if the response does not prove that. No server is trusted, so one bad
+    /// response is not the answer: a client with several servers then asks the next one.
+    fn get_verified<'a, R, T, F, V>(
+        &'a self,
+        get: impl Fn(&'a Self::Server) -> F + Send + 'a,
+        verify: impl Fn(R) -> V + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Result<T>>
+    where
+        R: Send + 'a,
+        T: Send + 'a,
+        F: Future<Output = Result<R>> + Send + 'a,
+        V: Future<Output = Result<T>> + Send + 'a;
+
     /// Get the number of blocks known to be in the chain.
     ///
     /// This is equivalent to one more than the block number of the latest known block.
@@ -193,6 +213,22 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 #[cfg(feature = "client")]
 impl Client for QueryServiceClient {
+    type Server = Self;
+
+    fn get_verified<'a, R, T, F, V>(
+        &'a self,
+        get: impl Fn(&'a Self) -> F + Send + 'a,
+        verify: impl Fn(R) -> V + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Result<T>>
+    where
+        R: Send + 'a,
+        T: Send + 'a,
+        F: Future<Output = Result<R>> + Send + 'a,
+        V: Future<Output = Result<T>> + Send + 'a,
+    {
+        async move { verify(get(self).await?).await }.boxed()
+    }
+
     async fn block_height(&self) -> Result<u64> {
         self.fetch("/node/block-height").await
     }
@@ -357,6 +393,22 @@ impl<T> Client for FallbackClient<T>
 where
     T: Client,
 {
+    type Server = T;
+
+    fn get_verified<'a, R, U, F, V>(
+        &'a self,
+        get: impl Fn(&'a T) -> F + Send + 'a,
+        verify: impl Fn(R) -> V + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Result<U>>
+    where
+        R: Send + 'a,
+        U: Send + 'a,
+        F: Future<Output = Result<R>> + Send + 'a,
+        V: Future<Output = Result<U>> + Send + 'a,
+    {
+        self.get_any_verified(&self.clients, get, verify).boxed()
+    }
+
     async fn block_height(&self) -> Result<u64> {
         self.get_any(&self.clients, T::block_height).await
     }
@@ -476,24 +528,49 @@ impl<T> FallbackClient<T> {
         C: Send + Sync,
         F: TryFuture<Ok: Send, Error = anyhow::Error> + Send,
     {
-        Self::get_any_recursive(0, self.fallback_delay, clients.into_iter(), get, None)
+        self.get_any_verified(clients, get, |res| ready(Ok(res)))
             .await
-            .map_err(|err| {
-                tracing::warn!(%err, "failed to fetch on all clients");
-                err.context("failed to fetch on all clients")
-            })
     }
 
-    fn get_any_recursive<'a, C, F>(
+    /// Get the first response that passes `verify`.
+    async fn get_any_verified<C, F, V>(
+        &self,
+        clients: impl IntoIterator<Item = C, IntoIter: Send>,
+        get: impl Fn(C) -> F + Send,
+        verify: impl Fn(F::Ok) -> V + Send + Sync,
+    ) -> Result<V::Ok>
+    where
+        C: Send + Sync,
+        F: TryFuture<Ok: Send, Error = anyhow::Error> + Send,
+        V: TryFuture<Ok: Send, Error = anyhow::Error> + Send,
+    {
+        Self::get_any_recursive(
+            0,
+            self.fallback_delay,
+            clients.into_iter(),
+            get,
+            &verify,
+            None,
+        )
+        .await
+        .map_err(|err| {
+            tracing::warn!(%err, "failed to fetch on all clients");
+            err.context("failed to fetch on all clients")
+        })
+    }
+
+    fn get_any_recursive<'a, C, F, V>(
         i: usize,
         timeout: Duration,
         mut clients: impl Iterator<Item = C> + Send + 'a,
         get: impl Fn(C) -> F + Send + 'a,
+        verify: &'a (impl Fn(F::Ok) -> V + Sync),
         prev_err: Option<anyhow::Error>,
-    ) -> BoxFuture<'a, Result<F::Ok>>
+    ) -> BoxFuture<'a, Result<V::Ok>>
     where
         C: Send + Sync + 'a,
         F: TryFuture<Ok: Send, Error = anyhow::Error> + Send + 'a,
+        V: TryFuture<Ok: Send, Error = anyhow::Error> + Send + 'a,
     {
         async move {
             let Some(client) = clients.next() else {
@@ -505,15 +582,27 @@ impl<T> FallbackClient<T> {
             )
             .await
             {
-                Either::Left((Ok(res), _)) => {
-                    tracing::debug!("fetch succeeded on client {i}");
-                    Ok(res)
+                // The timeout is for the client, so it does not run while we verify.
+                Either::Left((Ok(res), _)) => match TryFutureExt::into_future(verify(res)).await {
+                    Ok(res) => {
+                        tracing::debug!("fetch succeeded on client {i}");
+                        Ok(res)
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            i,
+                            err = %format_args!("{err:#}"),
+                            "response from client failed verification"
+                        );
+                        Self::get_any_recursive(i + 1, timeout, clients, get, verify, Some(err))
+                            .await
+                    },
                 },
                 Either::Left((Err(err), _)) => {
                     // If the pending future fails, abandon it and immediately start the fallback
                     // even if we haven't hit the timeout.
                     tracing::info!(i, %err, "failed to fetch on client");
-                    Self::get_any_recursive(i + 1, timeout, clients, get, Some(err)).await
+                    Self::get_any_recursive(i + 1, timeout, clients, get, verify, Some(err)).await
                 },
                 Either::Right((_, fut)) => {
                     // The timeout has elapsed. Start the request on the next client, but also keep
@@ -524,8 +613,8 @@ impl<T> FallbackClient<T> {
                          request"
                     );
                     Ok(select_ok([
-                        fut.boxed(),
-                        Self::get_any_recursive(i + 1, timeout, clients, get, prev_err),
+                        fut.and_then(verify).boxed(),
+                        Self::get_any_recursive(i + 1, timeout, clients, get, verify, prev_err),
                     ])
                     .await?
                     .0)
@@ -538,8 +627,13 @@ impl<T> FallbackClient<T> {
 
 #[cfg(test)]
 mod test {
-    use std::{marker::PhantomData, time::Duration};
+    use std::{
+        marker::PhantomData,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
+    use anyhow::ensure;
     use committable::Committable;
     use espresso_node::{
         api::{
@@ -584,6 +678,57 @@ mod test {
             QueryServiceClient::new(url),
         ])
         .unwrap()
+    }
+
+    /// The delay before the next client applies to the request, not to the verification: that may
+    /// itself take many requests, which another client would only repeat.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_slow_verification_does_not_start_fallback() {
+        let asked = AtomicUsize::new(0);
+        let get = |id: usize| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(id) }
+        };
+        let slow = |id| async move {
+            sleep(Duration::from_millis(100)).await;
+            Ok(id)
+        };
+        let res = fast_fallback().get_any_verified([0, 1], get, slow).await;
+        assert_eq!(res.unwrap(), 0);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A slow client still counts after its fallback answers with something that does not verify.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_slow_client_wins_over_unverified_fallback() {
+        let get = |id: u64| async move {
+            // The first client answers after the delay, the second right away.
+            sleep(Duration::from_millis(100 * (1 - id))).await;
+            Ok(id)
+        };
+        let first_only = |id: u64| async move {
+            ensure!(id == 0, "bad response");
+            Ok(id)
+        };
+        let client = fast_fallback();
+        let res = client.get_any_verified([0, 1], get, first_only).await;
+        assert_eq!(res.unwrap(), 0);
+
+        let err = client
+            .get_any_verified([1, 1], get, first_only)
+            .await
+            .unwrap_err();
+        assert_eq!(err.root_cause().to_string(), "bad response");
+    }
+
+    fn fast_fallback() -> FallbackClient<()> {
+        FallbackClient::builder()
+            .clients(vec![])
+            .fallback_delay(Duration::from_millis(20))
+            .build()
+            .unwrap()
     }
 
     #[apply(sql_data_sources)]
