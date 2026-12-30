@@ -262,9 +262,6 @@ pub struct Options {
 
     /// Delete the SLH-DSA signatures of old certificates from the query database.
     ///
-    /// DO NOT TURN THIS ON YET. This version does not check that the certificate it keeps for an
-    /// epoch proves the leaves of the epoch, and what it deletes cannot be brought back.
-    ///
     /// The signatures are nearly all of the size of a leaf. Every epoch older than
     /// ESPRESSO_NODE_STRIP_SIGNATURES_RETAINED_EPOCHS loses them for good, and its certificates are
     /// served in digest form. The finality certificate (cert2) of the last block of each epoch

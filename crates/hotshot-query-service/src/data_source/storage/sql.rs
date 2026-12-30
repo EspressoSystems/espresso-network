@@ -77,7 +77,7 @@ pub use db::*;
 pub use include_dir::include_dir;
 pub use queries::QueryBuilder;
 pub use refinery::Migration;
-pub use strip::StripCfg;
+pub use strip::{StripCfg, UnprovenEpoch, UnprovenReason};
 pub use transaction::*;
 
 use self::{migrate::Migrator, strip::StripMetrics, transaction::PoolMetrics};

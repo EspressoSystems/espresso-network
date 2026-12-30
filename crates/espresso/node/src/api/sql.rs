@@ -24,7 +24,7 @@ use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
     QueryError, QueryResult, Resolvable,
-    availability::{LeafId, LeafQueryData},
+    availability::{AvailabilityDataSource, LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
@@ -60,7 +60,7 @@ use super::{
     persistence::{BackendOptions as _, Options},
     qs::{
         Backend as _, Config, Db, DbKind, SqlDataSource, SqlStorage, StripCfg, Transaction,
-        TransactionMode, Write, query_as,
+        TransactionMode, UnprovenEpoch, UnprovenReason, Write, query_as,
     },
 };
 use crate::{
@@ -331,6 +331,9 @@ impl ArchiveStateGc {
 /// a few lookups by key.
 const STRIP_INTERVAL: Duration = Duration::from_secs(300);
 
+/// How long the [`SignatureStripper`] waits for a leaf from peers before it pauses.
+const LEAF_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Deletes the signatures of old SLH-DSA certificates from the query database, see
 /// [`SqlStorage::strip_signatures`].
 #[derive(Clone, Copy, Debug)]
@@ -370,20 +373,19 @@ impl SignatureStripper {
         let storage = ds.inner();
         let mut last_fetched = None;
         loop {
-            match storage.strip_signatures(&cfg).await {
+            match storage.strip_signatures::<SeqTypes>(&cfg).await {
                 Ok(None) => {},
-                Ok(Some(height)) => {
-                    tracing::warn!(
-                        height,
-                        "the cert2 of the last block of an epoch is missing, so no signatures are \
-                         deleted from that epoch on; asking peers for it"
-                    );
-                    match Self::fetch_cert2(&storage, &peers, height).await {
-                        // Go on with the next epoch now, unless this fetch did not help before.
-                        Ok(()) if last_fetched.replace(height) != Some(height) => continue,
+                Ok(Some(epoch)) => {
+                    match Self::fetch_missing(&ds, &peers, &cfg, &epoch).await {
+                        // Go on at once, unless what was fetched for this did not help before.
+                        Ok(()) if last_fetched.as_ref() != Some(&epoch) => {
+                            last_fetched = Some(epoch);
+                            continue;
+                        },
                         Ok(()) => {},
                         Err(err) => {
-                            tracing::warn!(height, "the cert2 is still missing: {err:#}")
+                            let height = epoch.height;
+                            tracing::warn!(height, "the epoch still keeps its signatures: {err:#}")
                         },
                     }
                 },
@@ -393,7 +395,58 @@ impl SignatureStripper {
         }
     }
 
-    async fn fetch_cert2<P>(storage: &SqlStorage, peers: &P, height: u64) -> anyhow::Result<()>
+    /// Logs why `epoch` keeps its signatures, and asks peers for what is missing or wrong.
+    async fn fetch_missing<P>(
+        ds: &DataSource,
+        peers: &P,
+        cfg: &StripCfg,
+        epoch: &UnprovenEpoch,
+    ) -> anyhow::Result<()>
+    where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
+        let height = epoch.height;
+        match &epoch.reason {
+            UnprovenReason::MissingLeaf => {
+                tracing::warn!(
+                    height,
+                    "the leaf of the last block of an epoch is missing, so no signatures are \
+                     deleted from that epoch on; asking peers for it"
+                );
+                let leaf = AvailabilityDataSource::get_leaf(ds, height as usize).await;
+                leaf.with_timeout(LEAF_FETCH_TIMEOUT)
+                    .await
+                    .context("no peer sent the leaf")?;
+                Ok(())
+            },
+            UnprovenReason::MissingCert2 => {
+                tracing::warn!(
+                    height,
+                    "the cert2 of the last block of an epoch is missing, so no signatures are \
+                     deleted from that epoch on; asking peers for it"
+                );
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
+            },
+            UnprovenReason::MismatchedCert2(mismatch) => {
+                tracing::error!(
+                    height,
+                    mismatch,
+                    "the cert2 of the last block of an epoch does not match the stored leaf, so \
+                     no signatures are deleted from that epoch on; the stored data is corrupted \
+                     or forged; asking peers for a cert2 that matches"
+                );
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
+            },
+        }
+    }
+
+    /// Stores the cert2 that peers have for `height`, if it certifies the stored leaf.
+    async fn fetch_cert2<P>(
+        storage: &SqlStorage,
+        peers: &P,
+        cfg: &StripCfg,
+        height: u64,
+    ) -> anyhow::Result<()>
     where
         P: fetching::Provider<SeqTypes, Certificate2Request>,
     {
@@ -402,7 +455,7 @@ impl SignatureStripper {
             .await
             .flatten()
             .context("no peer sent it")?;
-        storage.store_epoch_end_cert2(height, cert2).await
+        storage.store_epoch_end_cert2(cfg, height, cert2).await
     }
 }
 
@@ -2634,8 +2687,8 @@ pub(crate) mod impl_testable_data_source {
                 epoch_height,
                 retained_epochs: 0,
             };
-            let missing = db.strip_signatures(&cfg).await?;
-            ensure!(missing.is_none(), "no cert2 at height {missing:?}");
+            let unproven = db.strip_signatures::<SeqTypes>(&cfg).await?;
+            ensure!(unproven.is_none(), "signatures are kept: {unproven:?}");
             Ok(())
         }
 
@@ -2751,12 +2804,22 @@ pub(crate) mod impl_testable_data_source {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap, future::ready, marker::PhantomData, num::NonZeroU64, sync::Arc,
+        collections::BTreeMap,
+        future::{pending, ready},
+        marker::PhantomData,
+        num::NonZeroU64,
+        sync::Arc,
         time::Duration,
     };
 
     use alloy::primitives::{Address, U256};
-    use axum::{Json, Router, routing::get};
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::{HeaderMap, Uri},
+        response::Redirect,
+        routing::get,
+    };
     use committable::{Commitment, Committable};
     use espresso_api::error::AvailabilityError;
     use espresso_types::{
@@ -2771,7 +2834,7 @@ mod tests {
     use hotshot_metrics::NoMetrics;
     use hotshot_query_service::{
         QueryError,
-        availability::LeafQueryData,
+        availability::{LeafId, LeafQueryData},
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
@@ -2789,7 +2852,10 @@ mod tests {
     use hotshot_types::{
         PeerConfig, ValidatorConfig,
         consensus_signature::{ConsensusPrivKey, ConsensusQc},
-        data::{EpochNumber, ViewChangeEvidence2, ViewNumber, strip::StripSignatures},
+        data::{
+            EpochNumber, ViewChangeEvidence2, ViewNumber, digest_form::HasDigestForm,
+            strip::StripSignatures,
+        },
         epoch_membership::EpochMembershipCoordinator,
         message::UpgradeLock,
         simple_certificate::{
@@ -2805,11 +2871,17 @@ mod tests {
         vote::Certificate as _,
     };
     use http_client::{Client, StatusCode, Url, error::ClientErr};
+    use http_wire::{ServerError, respond};
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
-    use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
+    use light_client::{
+        client::{Client as _, QueryServiceClient},
+        state::LightClient,
+        storage::LightClientSqliteOptions,
+        testing::{TestClient, custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade},
+    };
     use test_utils::reserve_tcp_port;
     use tokio::{
         net::TcpListener,
@@ -2834,11 +2906,13 @@ mod tests {
     use crate::{
         SequencerApiVersion,
         api::{
-            self, RewardMerkleTreeDataSource,
+            self, ApiState, RewardMerkleTreeDataSource, StorageState,
             data_source::{
                 Provider, SequencerDataSource,
                 testing::{TestableSequencerDataSource, TestableSqlDataSource},
             },
+            light_client::test::store_leaves_and_state,
+            state::NodeApiStateImpl,
             test_helpers::{TestNetwork, TestNetworkConfigBuilder},
         },
         catchup::{CatchupStorage, SqlStateCatchup, StatePeers},
@@ -3836,39 +3910,49 @@ mod tests {
         assert_eq!(stripper.retained_epochs, 1);
     }
 
-    /// The task asks peers for the cert2 that ends an epoch if it is missing or lacks its
-    /// signatures, and then strips the epoch. A lightweight node does too, although its data source
-    /// fetches no cert2s.
+    /// The task asks peers for the leaf and the cert2 that end an epoch if they are missing, or if
+    /// the cert2 lacks its signatures or is for another leaf, and then strips the epoch. A
+    /// lightweight node does too, although its data source fetches no cert2s.
     #[tokio::test]
     #[test_log::test]
-    async fn test_signature_stripper_fetches_a_missing_boundary_cert2() {
-        let leaves = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=CHAIN_TOP, |leaf| {
+    async fn test_signature_stripper_fetches_a_missing_epoch_end() {
+        let chain = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=CHAIN_TOP, |leaf| {
             leaf.justify_qc.signatures = Some(slh_dsa_filler(leaf.block_header.height() as u8));
         })
         .await;
-        let mut boundary = cert2_finalizing(&leaves[5]);
+        let leaf = chain[5].clone();
+        let mut boundary = cert2_finalizing(&leaf);
         boundary.signatures = Some(slh_dsa_filler(0));
         let answer = boundary.clone();
-        let peer = Router::new().route("/availability/cert2/5", get(async || Json(answer)));
+        let peer = Router::new()
+            .route("/availability/leaf/5", get(async || Json(leaf)))
+            .route("/availability/cert2/5", get(async || Json(answer)));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         spawn(async move { axum::serve(listener, peer).await.unwrap() });
         let peer = TrustedQueryServiceProvider::new(url.parse().unwrap());
 
-        for lacks_signatures in [false, true] {
-            let (db, storage, leaves) = store_leaf_chain(leaves.clone(), 0..=CHAIN_TOP, &[7]).await;
-            if lacks_signatures {
+        let (digest_form, _) = boundary.clone().strip_signatures();
+        let mut other = cert2_finalizing(&chain[4]);
+        other.signatures = Some(slh_dsa_filler(1));
+        for (missing_leaf, stored_cert2) in [
+            (None, None),
+            (None, Some(digest_form)),
+            (None, Some(other)),
+            (Some(5), None),
+        ] {
+            let stored = (0..=CHAIN_TOP).filter(|height| Some(*height) != missing_leaf);
+            let (db, storage, leaves) = store_leaf_chain(chain.clone(), stored, &[7]).await;
+            if let Some(cert2) = stored_cert2 {
                 let mut tx = storage.write().await.unwrap();
-                let (digest_form, _) = boundary.clone().strip_signatures();
-                tx.insert_cert2(5, digest_form).await.unwrap();
+                tx.insert_cert2(5, cert2).await.unwrap();
                 Transaction::commit(tx).await.unwrap();
             }
+            let provider = Provider::default().with_leaf_provider(peer.clone());
             let mut opt = tmp_options(&db);
             opt.lightweight = true;
             let opt = Options::try_from(opt).unwrap();
-            let ds = DataSource::create(opt, Provider::default(), false)
-                .await
-                .unwrap();
+            let ds = DataSource::create(opt, provider, false).await.unwrap();
             let stripper = SignatureStripper { retained_epochs: 0 };
 
             // One run of the task is enough: it does not wait for its next round after the fetch.
@@ -3887,6 +3971,117 @@ mod tests {
             assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
             assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
         }
+    }
+
+    /// A light client gets everything it needs from a node that stripped the epochs, and checks the
+    /// signatures of the stake tables on the way. Epochs 1 and 2 sign with BLS, as after the
+    /// upgrade, and the next ones with SLH-DSA.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_light_client_reads_from_a_stripped_node() {
+        const EPOCH_HEIGHT: u64 = 10;
+        /// In epoch 5, which is not complete.
+        const TIP: usize = 44;
+        const STRIPPED: usize = 23;
+
+        let chain = TestClient::with_epoch_height(EPOCH_HEIGHT);
+        chain.sign_with_slh_dsa().await;
+        chain.register_network_info().await;
+        chain.serve_cert2s().await;
+        chain.set_upgrade(1, SLH_DSA_VERSION).await;
+        let (_db, url) = serve_stripped_chain(&chain, EPOCH_HEIGHT, TIP).await;
+        let genesis = chain.genesis().await;
+        let connect = async || {
+            let db = LightClientSqliteOptions::default().connect().await.unwrap();
+            let server = QueryServiceClient::new(url.clone());
+            LightClient::from_genesis(db, server, genesis.clone())
+        };
+
+        // From genesis on, only the cert2 of the last block of the epoch proves the leaf.
+        let client = connect().await;
+        let whole = chain.leaf(STRIPPED).await;
+        let leaf = client.fetch_leaf(LeafId::Number(STRIPPED)).await.unwrap();
+        assert_eq!(leaf.hash(), whole.hash());
+        assert_eq!(leaf.header(), whole.header());
+        assert!(leaf.leaf().has_digest_form());
+        assert!(!whole.leaf().has_digest_form());
+
+        // The same under a leaf that the client trusts, by number and by hash.
+        let client = connect().await;
+        client.fetch_leaf(LeafId::Number(TIP - 2)).await.unwrap();
+        for id in [LeafId::Number(STRIPPED), LeafId::Hash(whole.hash())] {
+            let leaf = client.fetch_leaf(id).await.unwrap();
+            assert_eq!(leaf.hash(), whole.hash());
+        }
+
+        // The leaves and headers of an epoch and across its end.
+        for (start, end) in [(21, 26), (28, 33)] {
+            let client = connect().await;
+            let leaves = client.fetch_leaves_in_range(start, end).await.unwrap();
+            for (height, leaf) in (start..end).zip(leaves) {
+                assert_eq!(leaf.hash(), chain.leaf(height).await.hash());
+            }
+        }
+
+        // The stake table of epoch 5 needs the root of epoch 3, and so on.
+        let client = connect().await;
+        client.quorum_for_epoch(EpochNumber::new(5)).await.unwrap();
+
+        // The server keeps one cert2 for each epoch. The others are gone, as if it never had them.
+        let client = connect().await;
+        assert!(client.fetch_certificate2(30).await.unwrap().is_some());
+        let err = client
+            .fetch_certificate2(STRIPPED as u64)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("deleted"), "{err:#}");
+    }
+
+    /// Serves `chain` up to `tip` from a node that deleted the signatures of the complete epochs.
+    async fn serve_stripped_chain(
+        chain: &TestClient,
+        epoch_height: u64,
+        tip: usize,
+    ) -> (TmpDb, Url) {
+        /// Shorter than the way from most leaves to the end of their epoch.
+        const RANGE_LIMIT: usize = 5;
+
+        let db = TmpDb::init().await;
+        let opt = Options::try_from(tmp_options(&db)).unwrap();
+        let ds = DataSource::create(opt, Provider::default(), false)
+            .await
+            .unwrap();
+        chain.leaf(tip).await;
+        let leaves = chain.get_leaves_in_range(0, tip + 1).await.unwrap();
+        store_leaves_and_state(&ds, &leaves, leaves.len() as u64).await;
+        let mut tx = ds.write().await.unwrap();
+        for height in 1..=tip as u64 {
+            let cert2 = chain.cert2(height).await.unwrap().unwrap();
+            tx.insert_cert2(height, cert2).await.unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let cfg = StripCfg {
+            epoch_height,
+            retained_epochs: 0,
+        };
+        let unproven = ds.inner().strip_signatures::<SeqTypes>(&cfg).await.unwrap();
+        assert_eq!(unproven, None);
+
+        // Nothing on this node knows the events of the mock stake table, so `chain` serves them.
+        let events = chain.clone();
+        let stake_table = async move |headers: HeaderMap, Path(epoch): Path<u64>| {
+            let events = events.stake_table_events(EpochNumber::new(epoch)).await;
+            respond(&headers, Ok::<_, ServerError>(events.unwrap()))
+        };
+        let state = Arc::new(StorageState::new(ds, ApiState::new(pending())));
+        let node = NodeApiStateImpl::new(state)
+            .with_small_object_range_limit(RANGE_LIMIT.try_into().unwrap());
+        let router = espresso_api::create_router_v1(node)
+            .route("/light-client/stake-table/{epoch}", get(stake_table))
+            .fallback(async |uri: Uri| Redirect::temporary(&format!("/v1{uri}")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (db, url.parse().unwrap())
     }
 
     /// A node that stripped an epoch still serves the leaves that catchup asks for near its end, over
@@ -3927,7 +4122,8 @@ mod tests {
             epoch_height: LAST,
             retained_epochs: 0,
         };
-        assert_eq!(storage.strip_signatures(&cfg).await.unwrap(), None);
+        let unproven = storage.strip_signatures::<SeqTypes>(&cfg).await.unwrap();
+        assert_eq!(unproven, None);
 
         let url: Url = format!("http://localhost:{port}").parse().unwrap();
         let http = StatePeers::<SequencerApiVersion>::from_urls(

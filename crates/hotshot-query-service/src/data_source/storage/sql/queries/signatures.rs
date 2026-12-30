@@ -136,7 +136,7 @@ impl<Mode: TransactionMode> Transaction<Mode> {
             .ok())
     }
 
-    async fn load_signatures(
+    pub(in crate::data_source::storage::sql) async fn load_signatures(
         &mut self,
         height: u64,
         source: CertificateSource,
