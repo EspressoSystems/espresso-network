@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 
+use alloy::primitives::U256;
 use committable::Committable;
 use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
+    consensus_signature::ConsensusQc,
     data::ViewNumber,
     epoch_membership::EpochMembership,
     message::UpgradeLock,
     signer::Signer,
     simple_vote::{HasEpoch, SimpleVote, VersionedVoteData, Voteable},
-    stake_table::StakeTableEntries,
+    slh_dsa::{CertificateParams, SlhDsaPrivKey, SlhDsaQc},
+    stake_table::{StakeTableEntries, StakeTableEntry},
     traits::{node_implementation::NodeType, signature_key::SignatureKey},
     vote::{Certificate, HasViewNumber, Vote},
 };
@@ -109,4 +112,22 @@ fn key_pair_for_id<TYPES: NodeType>(
     let private_key = TYPES::SignatureKey::generated_from_seed_indexed([0u8; 32], node_id).1;
     let public_key = <TYPES as NodeType>::SignatureKey::from_private(&private_key);
     (private_key, public_key)
+}
+
+/// An SLH-DSA certificate of one signer and its digest form, for tests of where a certificate is
+/// accepted without a check of its signatures.
+pub(crate) fn slh_dsa_certificate_forms() -> (ConsensusQc, ConsensusQc) {
+    let key = SlhDsaPrivKey::generate().unwrap();
+    let entries = [StakeTableEntry {
+        stake_key: key.public_key(),
+        stake_amount: U256::ONE,
+    }];
+    let params = CertificateParams {
+        entries: &entries,
+        threshold: U256::ONE,
+    };
+    let signatures = BTreeMap::from([(0, key.sign(b"any message").unwrap())]);
+    let certificate = SlhDsaQc::assemble(&params, &signatures).unwrap();
+    let digest = ConsensusQc::SlhDsaDigest(certificate.digest().clone());
+    (ConsensusQc::SlhDsa(certificate), digest)
 }

@@ -101,10 +101,14 @@ impl SignatureKey for ConsensusPubKey {
         data: &[u8],
         qc: &Self::QcType,
     ) -> Result<(), SignatureError> {
-        let ConsensusQc::Dual(aggregate, certificate) = qc else {
-            return Err(SignatureError::ParameterError(
-                "the certificate is not a dual certificate".to_string(),
-            ));
+        let (aggregate, certificate) = match qc {
+            ConsensusQc::Dual(aggregate, certificate) => (aggregate, certificate),
+            ConsensusQc::SlhDsaDigest(_) => return Err(digest_form()),
+            ConsensusQc::Bls(..) | ConsensusQc::SlhDsa(_) => {
+                return Err(SignatureError::ParameterError(
+                    "the certificate is not a dual certificate".to_string(),
+                ));
+            },
         };
         let entries = real_qc_pp.stake_entries;
         if table_scheme(entries)? != SchemeId::Bls {
@@ -248,6 +252,7 @@ impl SignatureKey for ConsensusPubKey {
                     .map(|_| ())
                     .map_err(certificate_error)
             },
+            (_, ConsensusQc::SlhDsaDigest(_)) => Err(digest_form()),
             _ => Err(form_mismatch("certificate")),
         }
     }
@@ -258,7 +263,7 @@ impl SignatureKey for ConsensusPubKey {
     ) -> Result<Vec<Self>, SignatureError> {
         match (table_scheme(real_qc_pp.stake_entries)?, qc) {
             (SchemeId::Bls, ConsensusQc::Bls(..) | ConsensusQc::Dual(..))
-            | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_)) => {
+            | (SchemeId::SlhDsa, ConsensusQc::SlhDsa(_) | ConsensusQc::SlhDsaDigest(_)) => {
                 signers_by_bits(real_qc_pp.stake_entries, qc.signer_bits())
             },
             _ => Err(form_mismatch("certificate")),
@@ -271,6 +276,14 @@ impl SignatureKey for ConsensusPubKey {
 
     fn commitment_bytes(qc: &Self::QcType) -> Vec<u8> {
         qc.commitment_bytes()
+    }
+
+    fn qc_scheme(qc: &Self::QcType) -> SchemeId {
+        qc.scheme()
+    }
+
+    fn is_digest_form(qc: &Self::QcType) -> bool {
+        qc.is_digest_form()
     }
 
     fn assemble(
@@ -553,4 +566,11 @@ fn certificate_error(error: CertificateError) -> SignatureError {
 
 fn form_mismatch(what: &str) -> SignatureError {
     SignatureError::ParameterError(format!("the {what} is not of the stake table's key form"))
+}
+
+/// Of a certificate that may be genuine but holds nothing to check, unlike a mismatched one.
+fn digest_form() -> SignatureError {
+    SignatureError::ParameterError(
+        "the certificate is in digest form and holds no signatures to check".to_string(),
+    )
 }

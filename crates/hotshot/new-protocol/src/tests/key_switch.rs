@@ -317,6 +317,7 @@ fn certificate_scheme(certificate: &ConsensusQc) -> SchemeId {
         ConsensusQc::Bls(..) => SchemeId::Bls,
         ConsensusQc::SlhDsa(_) => SchemeId::SlhDsa,
         ConsensusQc::Dual(..) => panic!("a dual certificate in a run without an upgrade"),
+        ConsensusQc::SlhDsaDigest(_) => panic!("a certificate without signatures on the wire"),
     }
 }
 

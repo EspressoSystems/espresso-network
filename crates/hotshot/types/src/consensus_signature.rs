@@ -15,8 +15,11 @@ use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 
 use crate::{
     signature_key::{BLSPrivKey, BLSSignature},
-    slh_dsa::{ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaSignature},
-    traits::signature_key::PrivateSignatureKey,
+    slh_dsa::{
+        ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaQcDigest,
+        SlhDsaSignature,
+    },
+    traits::signature_key::{PrivateSignatureKey, SchemeId},
     utils::bincode_opts,
 };
 
@@ -47,6 +50,10 @@ pub enum ConsensusQc {
     /// The BLS aggregate of a BLS stake table's signers, and one SLH-DSA signature for each of
     /// them, under the one bit vector the SLH-DSA certificate holds.
     Dual(BLSSignature, SlhDsaQc),
+    /// The digest form of [`Self::SlhDsa`]: the signer bits and a digest of the signatures, which
+    /// are gone. It has the commitment of the certificate it stands in for, and passes no
+    /// signature check.
+    SlhDsaDigest(SlhDsaQcDigest),
 }
 
 /// A node's consensus secrets: a BLS secret, always, and an SLH-DSA secret once the node has
@@ -77,7 +84,22 @@ impl ConsensusQc {
         match self {
             Self::Bls(_, signers) => signers,
             Self::SlhDsa(certificate) | Self::Dual(_, certificate) => certificate.signers(),
+            Self::SlhDsaDigest(digest) => digest.signers(),
         }
+    }
+
+    /// The scheme of the stake table whose members signed.
+    pub fn scheme(&self) -> SchemeId {
+        match self {
+            // A dual certificate is of a BLS stake table's signers.
+            Self::Bls(..) | Self::Dual(..) => SchemeId::Bls,
+            Self::SlhDsa(_) | Self::SlhDsaDigest(_) => SchemeId::SlhDsa,
+        }
+    }
+
+    /// Whether this is [`Self::SlhDsaDigest`], which holds no signatures.
+    pub fn is_digest_form(&self) -> bool {
+        matches!(self, Self::SlhDsaDigest(_))
     }
 
     /// The bytes a certificate commitment covers.
@@ -87,6 +109,7 @@ impl ConsensusQc {
         match self {
             Self::Bls(signature, signers) => bls_commitment_bytes(signature, signers),
             Self::SlhDsa(certificate) => certificate.commitment_bytes(),
+            Self::SlhDsaDigest(digest) => digest.commitment_bytes(),
             Self::Dual(aggregate, certificate) => [
                 bls_commitment_bytes(aggregate, certificate.signers()).as_slice(),
                 b"slh-dsa signatures digest",
@@ -105,6 +128,10 @@ impl ConsensusQc {
         } else if tag == SlhDsaQc::TAG {
             SlhDsaQc::try_from((tagged, signers))
                 .map(Self::SlhDsa)
+                .map_err(|err| malformed(tag, err))
+        } else if tag == SlhDsaQcDigest::TAG {
+            SlhDsaQcDigest::try_from((tagged, signers))
+                .map(Self::SlhDsaDigest)
                 .map_err(|err| malformed(tag, err))
         } else if tag == ConsensusParameterSet::DUAL_CERTIFICATE_TAG {
             dual_certificate(tagged.as_ref(), signers).map_err(|err| malformed(tag, err))
@@ -243,6 +270,9 @@ impl Serialize for ConsensusQc {
             },
             Self::SlhDsa(certificate) => {
                 <(TaggedBase64, BitVec)>::from(certificate).serialize(serializer)
+            },
+            Self::SlhDsaDigest(digest) => {
+                <(TaggedBase64, BitVec)>::from(digest).serialize(serializer)
             },
             Self::Dual(aggregate, certificate) => {
                 let value = [bls_bytes(aggregate), certificate.joined_signatures()].concat();

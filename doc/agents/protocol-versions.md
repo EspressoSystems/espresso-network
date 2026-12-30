@@ -34,7 +34,7 @@
     (all-zero at genesis), so the block Merkle tree also commits to every leaf whose child has a V0_8 header; header
     validation and the state loop both reject any other value
   - an epoch whose active set is selected at a root header of this version or later signs consensus messages with
-    SLH-DSA
+    SLH-DSA; the DRB seed from an SLH-DSA root certificate hashes its commitment bytes (`drb_seed`), at any version
 
 What a network runs: `base_version` and `upgrade_version` in `data/genesis/<network>.toml`. Live confirmation is
 `consensus_genesis{base_version,upgrade_version}` from `/v1/status/metrics`, see `doc/agents/live-chains.md`.
