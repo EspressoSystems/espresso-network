@@ -77,10 +77,54 @@ mod tests {
     use hotshot_types::{
         data::{VidCommitment, VidCommon},
         traits::{BlockPayload, EncodeBytes},
-        vid::avidm_gf2::{AvidmGf2Param, AvidmGf2Scheme},
+        vid::avidm_gf2::{AvidmGf2Param, AvidmGf2Scheme, init_avidm_gf2_param},
     };
 
-    use crate::{NsIndex, Payload, v0::impls::block::test::ValidTest, v0_6::AvidmGf2NsProof};
+    use crate::{
+        NsIndex, NsProof, Payload, v0::impls::block::test::ValidTest, v0_6::AvidmGf2NsProof,
+    };
+
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn ns_proof_rejects_common_with_other_ns_commits() {
+        const TOTAL_WEIGHT: usize = 10;
+
+        let mut rng = jf_utils::test_rng();
+        let test = ValidTest::from_tx_lengths(vec![vec![5, 8, 8], vec![7, 9, 11]], &mut rng);
+        let block =
+            Payload::from_transactions(&test.all_txs(), &Default::default(), &Default::default())
+                .await
+                .unwrap()
+                .0;
+        let payload_byte_len = block.byte_len();
+        let ns_table = block.ns_table();
+        let ns_ranges = ns_table
+            .iter()
+            .map(|index| ns_table.ns_range(&index, &payload_byte_len).0)
+            .collect::<Vec<_>>();
+        let param = init_avidm_gf2_param(TOTAL_WEIGHT).unwrap();
+        let (commit, common) = AvidmGf2Scheme::commit(&param, &block.encode(), ns_ranges).unwrap();
+        let commit = VidCommitment::V2(commit);
+        let ns_index = ns_table.iter().next().unwrap();
+        let proof = NsProof::new(&block, &ns_index, &VidCommon::V2(common.clone())).unwrap();
+        assert!(
+            proof
+                .verify(
+                    ns_table,
+                    &commit,
+                    &VidCommon::V2(common.clone()),
+                    TOTAL_WEIGHT
+                )
+                .is_some()
+        );
+
+        let mut tampered = common;
+        tampered.ns_commits.swap(0, 1);
+        assert!(
+            proof
+                .verify(ns_table, &commit, &VidCommon::V2(tampered), TOTAL_WEIGHT)
+                .is_none()
+        );
+    }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn ns_proof() {

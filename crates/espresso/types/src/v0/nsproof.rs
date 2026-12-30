@@ -68,7 +68,8 @@ impl NsProof {
     /// `vid_total_weight` is the VID total weight of the block's stake table, as
     /// [`vid_total_weight`](hotshot_types::data::vid_disperse::vid_total_weight) computes it. A
     /// `common` whose parameters were not derived from it fails, since the commitment does not bind
-    /// them and a proof can verify forged contents under parameters of the prover's choosing.
+    /// them and a proof can verify forged contents under parameters of the prover's choosing. So
+    /// does a `common` that is not [consistent](VidCommon::is_consistent) with `commit`.
     pub fn verify(
         &self,
         ns_table: &NsTable,
@@ -76,7 +77,7 @@ impl NsProof {
         common: &VidCommon,
         vid_total_weight: usize,
     ) -> Option<(Vec<Transaction>, NamespaceId)> {
-        if !common.matches_total_weight(vid_total_weight) {
+        if !common.matches_total_weight(vid_total_weight) || !common.is_consistent(commit) {
             return None;
         }
         match (self, common) {
