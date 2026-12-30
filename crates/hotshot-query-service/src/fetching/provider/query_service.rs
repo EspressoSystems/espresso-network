@@ -1509,6 +1509,42 @@ mod test {
         assert_eq!(leaves[0], fetch.try_resolve().ok().unwrap());
     }
 
+    /// Consensus storage deletes its copy of a decided leaf and its cert2 once they are appended, so
+    /// `append` must not report success for what it did not store.
+    #[apply(sql_dbs)]
+    async fn test_append_fails_unless_leaf_and_cert2_are_stored<Db: TestSqlDb>(
+        _db: PhantomData<Db>,
+    ) {
+        let db = Db::init().await;
+        let storage = FailStorage::from(db.storage().await.unwrap());
+        let data_source = FetchingDataSource::builder(storage, NoFetching)
+            .disable_proactive_fetching()
+            .disable_aggregator()
+            .with_min_retry_interval(Duration::from_millis(10))
+            .with_max_retry_interval(Duration::from_millis(100))
+            .with_retry_timeout(Duration::from_millis(500))
+            .build()
+            .await
+            .unwrap();
+        let leaf = v6_leaf(1).await;
+        let cert2 = cert2_for(&leaf);
+        let info = || BlockInfo::from(leaf.clone()).with_cert2(cert2.clone());
+
+        data_source.as_ref().fail_commits(FailableAction::Any).await;
+        data_source.append(info()).await.unwrap_err();
+        data_source.as_ref().pass().await;
+        {
+            let mut tx = data_source.read().await.unwrap();
+            assert_eq!(tx.load_cert2(1).await.unwrap(), None);
+        }
+
+        // Consensus storage still has them and sends them again.
+        data_source.append(info()).await.unwrap();
+        let mut tx = data_source.read().await.unwrap();
+        assert_eq!(tx.get_leaf(1.into()).await.unwrap(), leaf);
+        assert_eq!(tx.load_cert2(1).await.unwrap(), Some(cert2));
+    }
+
     #[apply(sql_dbs)]
     async fn test_fetch_storage_failure_on_begin<Db: TestSqlDb>(_db: PhantomData<Db>) {
         test_fetch_storage_failure_helper::<Db>(FailureType::Begin).await;

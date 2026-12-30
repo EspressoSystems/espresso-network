@@ -222,6 +222,10 @@ pub struct Persistence {
 /// Transactions that fail with this code are safe to retry from scratch.
 const PG_SERIALIZATION_FAILURE_CODE: &str = "40001";
 
+/// Most leaves one decide event is built from. After an outage the backlog can span the whole
+/// retention window, and a leaf holds up to three certificates of over a megabyte each.
+const MAX_LEAVES_PER_DECIDE_EVENT: i64 = 32;
+
 #[derive(Debug)]
 struct DecidedLeaf {
     info: LeafInfo<SeqTypes>,
@@ -400,10 +404,11 @@ impl Persistence {
                 let mut parent = last_processed_height;
                 let mut rows = query(
                     "SELECT leaf, qc, next_epoch_qc FROM anchor_leaf2 WHERE view >= $1 AND view \
-                     <= $2 ORDER BY view",
+                     <= $2 ORDER BY view LIMIT $3",
                 )
                 .bind(from_view)
                 .bind(last_view)
+                .bind(MAX_LEAVES_PER_DECIDE_EVENT)
                 .fetch(tx.as_mut());
                 let mut leaves: Vec<(Leaf2, CertificatePair<SeqTypes>)> = vec![];
                 let mut final_qc = None;
@@ -711,22 +716,23 @@ impl Persistence {
                         .bind(to_view_i64),
                 )
                 .await?;
-                tx.execute(
-                    query("DELETE FROM decided_cert2 where view >= $1 AND view < $2")
-                        .bind(from_view_i64)
-                        .bind(to_view_i64),
-                )
-                .await?;
 
-                // Clean up leaves, but do not delete the most recent one (all leaves with a view
-                // number less than the given value). This is necessary to ensure that, in case of
-                // a restart, we can resume from the last decided leaf.
-                tx.execute(
-                    query("DELETE FROM anchor_leaf2 WHERE view >= $1 AND view < $2")
+                // Clean up leaves and their cert2s, but do not delete the most recent one. This is
+                // necessary to ensure that, in case of a restart, we can resume from the last
+                // decided leaf. It takes the place of the one the previous pass kept, at the old
+                // cursor (NULL before the first pass). Views in between are left alone: a leaf
+                // stored there since the read above has not been processed.
+                for table in ["decided_cert2", "anchor_leaf2"] {
+                    tx.execute(
+                        query(&format!(
+                            "DELETE FROM {table} WHERE view = $1 OR (view >= $2 AND view < $3)"
+                        ))
+                        .bind(last_processed_view)
                         .bind(from_view_i64)
                         .bind(to_view_i64),
-                )
-                .await?;
+                    )
+                    .await?;
+                }
 
                 tx.commit().await?;
                 Ok(())
@@ -887,6 +893,7 @@ const PRUNE_TABLES: &[&str] = &[
     "vid_share2",
     "da_proposal2",
     "quorum_proposals2",
+    // No longer written. Listed to clear what earlier releases left.
     "quorum_certificate2",
     "state_cert",
     "decided_cert2",
@@ -1034,14 +1041,17 @@ impl SequencerPersistence for Persistence {
             self.skip_decide_events(view).await?;
         } else {
             // Generate events for the new leaves, then GC. On error `last_processed_view` is not
-            // advanced past the failure point, so no data is lost and the range is retried.
-            self.generate_decide_events(consumer).await?;
+            // advanced past the failure point, so the range is retried, and nothing is lost while
+            // it is inside the retention window.
+            let generated = self.generate_decide_events(consumer).await;
 
             // Best-effort GC of data not included in any decide event; runs again at the next
-            // decide.
+            // decide. It also runs after a failure: a consumer that keeps failing consumes
+            // nothing, and would otherwise fill the disk.
             if let Err(err) = self.prune_to_retention(view).await {
                 tracing::warn!(?view, "pruning failed: {err:#}");
             }
+            generated?;
         }
         self.internal_metrics
             .internal_process_decided_events_duration
@@ -1317,12 +1327,6 @@ impl SequencerPersistence for Persistence {
         let proposal_bytes = bincode::serialize(&proposal).context("serializing proposal")?;
         let leaf_hash = Committable::commit(&Leaf2::from_quorum_proposal(&proposal.data));
 
-        // We also keep track of any QC we see in case we need it to recover our archival storage.
-        let justify_qc = proposal.data.justify_qc();
-        let justify_qc_bytes = bincode::serialize(&justify_qc).context("serializing QC")?;
-        let justify_qc_view = justify_qc.view_number.u64() as i64;
-        let justify_qc_leaf_commit = justify_qc.data.leaf_commit.to_string();
-
         let now = Instant::now();
         let res = serializable_retry!(self, || async {
             let mut tx = self.db.write().await?;
@@ -1334,17 +1338,6 @@ impl SequencerPersistence for Persistence {
                     view_number as i64,
                     leaf_hash.to_string(),
                     proposal_bytes.clone(),
-                )],
-            )
-            .await?;
-            tx.upsert(
-                "quorum_certificate2",
-                ["view", "leaf_hash", "data"],
-                ["view"],
-                [(
-                    justify_qc_view,
-                    justify_qc_leaf_commit.clone(),
-                    justify_qc_bytes.clone(),
                 )],
             )
             .await?;
@@ -2571,6 +2564,19 @@ mod testing {
         #[allow(refining_impl_trait)]
         fn options(db: &Self::Storage) -> Options {
             Options(super::super::tmp_options(db))
+        }
+
+        async fn stored_views(&self) -> BTreeMap<&'static str, Vec<u64>> {
+            let mut tx = self.db.read().await.unwrap();
+            let mut views = BTreeMap::new();
+            for table in PRUNE_TABLES {
+                let rows = query_as::<(i64,)>(&format!("SELECT view FROM {table} ORDER BY view"))
+                    .fetch_all(tx.as_mut())
+                    .await
+                    .unwrap();
+                views.insert(*table, rows.into_iter().map(|(v,)| v as u64).collect());
+            }
+            views
         }
     }
 }
