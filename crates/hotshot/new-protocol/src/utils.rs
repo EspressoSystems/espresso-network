@@ -2250,6 +2250,40 @@ mod test {
         }
     }
 
+    /// A chain that arrives in parts is held to the same rule, for the final leaf of a cut chain and
+    /// for a leaf from a part, also when a nearer cert2 finalizes the leaf from the part.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_verify_leaf_chain_parts_rejects_a_justify_qc_in_digest_form() {
+        let (_, digest) = slh_dsa_certificate_forms();
+        let (quorum, upgrade_lock) = (quorum(0..5), upgrade_lock());
+        let coordinator = coordinator(&quorum, &quorum);
+        for height in REQUESTED + 1..=LAST {
+            let (chain, cert2) = edited_chain(height, &sign_justify_qc(digest.clone()));
+            let (mut calls, mut cert2_calls) = (vec![], vec![]);
+            let err = verify_new_protocol_leaf_chain_parts(
+                leaves_at(&chain, [REQUESTED, LAST]),
+                &coordinator,
+                REQUESTED,
+                &upgrade_lock,
+                cert2,
+                recording(&mut calls, |from| Ok(leaves_at(&chain, [from]))),
+                recording_cert2(&mut cert2_calls, |at| {
+                    ensure!(at == height, "no cert2 for height {at}");
+                    let leaf = &leaves_at(&chain, [at])[0];
+                    Ok(finalizing_cert2(leaf, &quorum, &upgrade_lock))
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("the justify QC of the leaf at height {height} is in digest form")
+            );
+            assert_eq!(calls, [REQUESTED + 1]);
+            assert_eq!(cert2_calls, [REQUESTED + 1]);
+        }
+    }
+
     const REQUESTED: u64 = 2;
     const LAST: u64 = 4;
 
