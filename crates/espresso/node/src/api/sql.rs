@@ -376,7 +376,7 @@ impl SignatureStripper {
             match storage.strip_signatures::<SeqTypes>(&cfg).await {
                 Ok(None) => {},
                 Ok(Some(epoch)) => {
-                    match Self::fetch_missing(&ds, &peers, &epoch).await {
+                    match Self::fetch_missing(&ds, &peers, &cfg, &epoch).await {
                         // Go on at once, unless what was fetched for this did not help before.
                         Ok(()) if last_fetched.as_ref() != Some(&epoch) => {
                             last_fetched = Some(epoch);
@@ -395,11 +395,11 @@ impl SignatureStripper {
         }
     }
 
-    /// Logs why `epoch` keeps its signatures, and asks peers for what is missing. Leaves a cert2
-    /// that does not match the leaf to the operator.
+    /// Logs why `epoch` keeps its signatures, and asks peers for what is missing or wrong.
     async fn fetch_missing<P>(
         ds: &DataSource,
         peers: &P,
+        cfg: &StripCfg,
         epoch: &UnprovenEpoch,
     ) -> anyhow::Result<()>
     where
@@ -425,16 +425,28 @@ impl SignatureStripper {
                     "the cert2 of the last block of an epoch is missing, so no signatures are \
                      deleted from that epoch on; asking peers for it"
                 );
-                Self::fetch_cert2(&ds.inner(), peers, height).await
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
             },
-            UnprovenReason::MismatchedCert2(mismatch) => bail!(
-                "the cert2 of its last block does not match the stored leaf, as the stored data \
-                 is corrupted or forged, and an operator has to replace it: {mismatch}"
-            ),
+            UnprovenReason::MismatchedCert2(mismatch) => {
+                tracing::error!(
+                    height,
+                    mismatch,
+                    "the cert2 of the last block of an epoch does not match the stored leaf, so \
+                     no signatures are deleted from that epoch on; the stored data is corrupted \
+                     or forged; asking peers for a cert2 that matches"
+                );
+                Self::fetch_cert2(&ds.inner(), peers, cfg, height).await
+            },
         }
     }
 
-    async fn fetch_cert2<P>(storage: &SqlStorage, peers: &P, height: u64) -> anyhow::Result<()>
+    /// Stores the cert2 that peers have for `height`, if it certifies the stored leaf.
+    async fn fetch_cert2<P>(
+        storage: &SqlStorage,
+        peers: &P,
+        cfg: &StripCfg,
+        height: u64,
+    ) -> anyhow::Result<()>
     where
         P: fetching::Provider<SeqTypes, Certificate2Request>,
     {
@@ -443,7 +455,7 @@ impl SignatureStripper {
             .await
             .flatten()
             .context("no peer sent it")?;
-        storage.store_epoch_end_cert2(height, cert2).await
+        storage.store_epoch_end_cert2(cfg, height, cert2).await
     }
 }
 
@@ -3878,8 +3890,8 @@ mod tests {
     }
 
     /// The task asks peers for the leaf and the cert2 that end an epoch if they are missing, or if
-    /// the cert2 lacks its signatures, and then strips the epoch. A lightweight node does too,
-    /// although its data source fetches no cert2s.
+    /// the cert2 lacks its signatures or is for another leaf, and then strips the epoch. A
+    /// lightweight node does too, although its data source fetches no cert2s.
     #[tokio::test]
     #[test_log::test]
     async fn test_signature_stripper_fetches_a_missing_epoch_end() {
@@ -3899,13 +3911,20 @@ mod tests {
         spawn(async move { axum::serve(listener, peer).await.unwrap() });
         let peer = TrustedQueryServiceProvider::new(url.parse().unwrap());
 
-        for (missing_leaf, lacks_signatures) in [(None, false), (None, true), (Some(5), false)] {
+        let (digest_form, _) = boundary.clone().strip_signatures();
+        let mut other = cert2_finalizing(&chain[4]);
+        other.signatures = Some(slh_dsa_filler(1));
+        for (missing_leaf, stored_cert2) in [
+            (None, None),
+            (None, Some(digest_form)),
+            (None, Some(other)),
+            (Some(5), None),
+        ] {
             let stored = (0..=CHAIN_TOP).filter(|height| Some(*height) != missing_leaf);
             let (db, storage, leaves) = store_leaf_chain(chain.clone(), stored, &[7]).await;
-            if lacks_signatures {
+            if let Some(cert2) = stored_cert2 {
                 let mut tx = storage.write().await.unwrap();
-                let (digest_form, _) = boundary.clone().strip_signatures();
-                tx.insert_cert2(5, digest_form).await.unwrap();
+                tx.insert_cert2(5, cert2).await.unwrap();
                 Transaction::commit(tx).await.unwrap();
             }
             let provider = Provider::default().with_leaf_provider(peer.clone());
