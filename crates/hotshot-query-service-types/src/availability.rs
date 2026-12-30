@@ -22,7 +22,9 @@ use derivative::Derivative;
 use derive_more::{Display, From};
 use disco_types::{request::RequestError, status::StatusCode};
 use hotshot_types::{
-    data::{Leaf, Leaf2, VidCommitment, VidCommon, ns_table::parse_ns_table},
+    data::{
+        Leaf, Leaf2, VidCommitment, VidCommon, ns_table::parse_ns_table, strip::StripSignatures,
+    },
     simple_certificate::QuorumCertificate2,
     traits::{
         self, EncodeBytes,
@@ -466,6 +468,14 @@ impl<Types: NodeType> LeafQueryData<Types> {
             leaf: Leaf2::genesis(validated_state, instance_state, upgrade.base).await,
             qc: QuorumCertificate2::genesis(validated_state, instance_state, upgrade).await,
         }
+    }
+
+    /// This leaf without the signatures of its SLH-DSA certificates, over a megabyte for each
+    /// certificate. Its hash stays the same, but no certificate in it can be verified.
+    pub fn into_digest_form(self) -> Self {
+        let (leaf, _) = self.leaf.strip_signatures();
+        let (qc, _) = self.qc.strip_signatures();
+        Self { leaf, qc }
     }
 
     pub fn leaf(&self) -> &Leaf2<Types> {

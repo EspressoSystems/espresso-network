@@ -1149,7 +1149,9 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             routes::v1::LEAF_RANGE_ROUTE,
             get_with(get_leaf_range, |op| {
                 op.summary("Get leaves in range").description(
-                    "Get leaves by position in the ledger, from the given `from` up to `until`.",
+                    "Get leaves by position in the ledger, from the given `from` up to `until`. \
+                     SLH-DSA certificates are in digest form: the signer bits and a digest of the \
+                     signatures.",
                 )
             }),
         )
@@ -1297,7 +1299,7 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
                          ascending and disjoint but need not be contiguous. Answers in full or \
                          not at all, like the range endpoints: heights this node lacks are \
                          fetched from peers, and a 404 means at least one was not available in \
-                         time.",
+                         time. SLH-DSA certificates are in digest form, as in a leaf range.",
                     )
             }),
         )
@@ -1423,7 +1425,8 @@ pub(crate) fn router_availability(state: AvailabilityState) -> ApiRouter {
             get_with(stream_leaves, |op| {
                 op.summary("Stream leaves (websocket)").description(
                     "Websocket endpoint: subscribe to a stream of leaves in sequence order, \
-                     starting at the given height.",
+                     starting at the given height. SLH-DSA certificates are in digest form, as in \
+                     a leaf range.",
                 )
             }),
         )
@@ -2548,7 +2551,8 @@ pub(crate) fn router_catchup(state: CatchupState) -> ApiRouter {
                      up the stake table. A new-protocol chain whose leaves take more than one \
                      request-response message (10 MiB of bincode, less 64 KiB) is cut: it still \
                      ends with the finalizing leaf, after a gap, and the rest comes from asking \
-                     again at the first missing height.",
+                     again at the first missing height. SLH-DSA certificates are in digest form, \
+                     as in a leaf range.",
                 )
             }),
         )

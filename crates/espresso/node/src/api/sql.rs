@@ -22,8 +22,8 @@ use futures::future::Future;
 use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
-    QueryResult, Resolvable,
-    availability::LeafId,
+    QueryError, QueryResult, Resolvable,
+    availability::{LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
@@ -854,6 +854,10 @@ pub(crate) const LEAF_CHAIN_RESPONSE_BYTES: usize = MIN_MESSAGE_LIMIT.get() - 64
 /// `Certificate2` at or above `height` finalizes. When they do not fit, the run is cut and the
 /// finalizing leaf still ends it. The leaf at `height` and the finalizing leaf are always
 /// returned. A legacy leaf gets the 3-chain that decides it.
+///
+/// SLH-DSA certificates are in digest form, even while this node has their signatures. The
+/// requester verifies the signatures of the `Certificate2` alone, and the leaves by their hashes.
+/// No release that runs protocol version 0.8 checks more.
 pub(crate) async fn leaf_chain_within(
     storage: &SqlStorage,
     height: u64,
@@ -986,13 +990,14 @@ async fn legacy_leaf_chain<Mode: TransactionMode>(
     Ok(chain)
 }
 
+/// The leaf at `height`, with its SLH-DSA certificates in digest form.
 async fn load_leaf<Mode: TransactionMode>(
     tx: &mut Transaction<Mode>,
     height: u64,
 ) -> QueryResult<Leaf2> {
-    let leaf = tx
-        .get_leaf(LeafId::<SeqTypes>::from(height as usize))
-        .await?;
+    let height = height as usize;
+    let mut leaves = tx.get_leaf_range(height..=height).await?;
+    let leaf: LeafQueryData<SeqTypes> = leaves.pop().ok_or(QueryError::NotFound)??;
     Ok(leaf.leaf().clone())
 }
 
@@ -2606,10 +2611,10 @@ pub(crate) mod impl_testable_data_source {
 
 #[cfg(test)]
 mod tests {
-    use std::{marker::PhantomData, sync::Arc};
+    use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
     use alloy::primitives::{Address, U256};
-    use committable::Committable;
+    use committable::{Commitment, Committable};
     use espresso_types::{
         BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
         FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
@@ -2622,22 +2627,30 @@ mod tests {
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
-                UpdateAvailabilityStorage, pruning::PrunedHeightStorage, sql::StorageConnectionType,
+                AvailabilityStorage, UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
+                sql::StorageConnectionType,
             },
         },
         merklized_state::{MerklizedState, UpdateStateData},
         node::NodeDataSource,
     };
-    use hotshot_types::{data::ViewNumber, simple_vote::Vote2Data};
+    use hotshot_types::{
+        consensus_signature::ConsensusQc,
+        data::{EpochNumber, ViewChangeEvidence2, ViewNumber, strip::StripSignatures},
+        simple_certificate::{LatestTimeoutSignatures, QuorumCertificate2, TimeoutCertificate3},
+        simple_vote::{QuorumData2, Vote2Data},
+        slh_dsa::{CertificateParams, ConsensusParameterSet, ParameterSet, SlhDsaPubKey, SlhDsaQc},
+        stake_table::StakeTableEntry,
+    };
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
-    use light_client::testing::{leaf_chain, leaf_chain_with_upgrade};
+    use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
     use vbs::version::Version;
     use versions::{
         DRB_AND_HEADER_UPGRADE_VERSION, EPOCH_REWARD_VERSION, EPOCH_VERSION, NEW_PROTOCOL_VERSION,
-        Upgrade,
+        SLH_DSA_VERSION, Upgrade,
     };
 
     use super::{
@@ -3522,6 +3535,17 @@ mod tests {
         stored: impl IntoIterator<Item = u64>,
         cert2s: &[u64],
     ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
+        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
+        store_leaf_chain(leaves, stored, cert2s).await
+    }
+
+    /// Storage holding `leaves`, which are indexed by height, at the `stored` heights and a cert2
+    /// for the leaf at each `cert2s` height.
+    async fn store_leaf_chain(
+        leaves: Vec<LeafQueryData<SeqTypes>>,
+        stored: impl IntoIterator<Item = u64>,
+        cert2s: &[u64],
+    ) -> (TmpDb, SqlStorage, Vec<Leaf2>) {
         let db = TmpDb::init().await;
         let storage = SqlStorage::connect(
             Config::try_from(&tmp_options(&db)).unwrap(),
@@ -3529,7 +3553,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let leaves = leaf_chain(0..=CHAIN_TOP, version).await;
         let mut tx = storage.write().await.unwrap();
         for height in stored {
             tx.insert_leaf(&leaves[height as usize]).await.unwrap();
@@ -3592,6 +3615,123 @@ mod tests {
         let chain = leaf_chain_within(&storage, 3, fits - 1).await.unwrap();
         assert_eq!(heights(&chain), [3, 8]);
         assert_eq!(chain, [leaves[3].clone(), leaves[8].clone()]);
+    }
+
+    /// The leaves of a chain are in digest form while the node still has their SLH-DSA signatures,
+    /// so a chain takes little room. That includes the requested and the final leaf.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_leaf_chain_within_is_in_digest_form() {
+        let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+        let leaves = custom_leaf_chain(upgrade, 0..=CHAIN_TOP, |proposal| {
+            let height = proposal.block_header.height();
+            proposal.justify_qc.signatures = Some(slh_dsa_filler(height as u8));
+        })
+        .await;
+        let (_db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[8]).await;
+        assert!(size(&leaves[4]) > ConsensusParameterSet::SIGNATURE_LEN);
+
+        assert_eq!(storage.get_leaf(4).await.unwrap(), leaves[4]);
+
+        let digest_form = leaves[3..=8]
+            .iter()
+            .map(|leaf| leaf.clone().strip_signatures().0)
+            .collect::<Vec<_>>();
+        let fits = digest_form.iter().map(size).sum();
+        assert!(fits < ConsensusParameterSet::SIGNATURE_LEN);
+        let chain = leaf_chain_within(&storage, 3, fits).await.unwrap();
+        assert_eq!(chain, digest_form);
+        let chain = leaf_chain_within(&storage, 8, fits).await.unwrap();
+        assert_eq!(chain, digest_form[5..]);
+    }
+
+    /// An SLH-DSA certificate of one signer, whose signature is `fill` over and over. Assembling
+    /// and storing a certificate does not check it.
+    fn slh_dsa_filler(fill: u8) -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = [StakeTableEntry {
+            stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+            stake_amount: U256::ONE,
+        }];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::ONE,
+        };
+        let signature = vec![fill; ConsensusParameterSet::SIGNATURE_LEN];
+        let signatures = BTreeMap::from([(0, signature.try_into().unwrap())]);
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// A leaf range is limited in leaves, not in bytes, so it relies on the digest form: 500 leaves
+    /// with the certificates of a mainnet quorum are over a gigabyte whole. This reads a few such
+    /// leaves from a node that has their signatures.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_slh_dsa_leaf_range_size() {
+        const RANGE: usize = 500;
+        const MAX_BYTES: usize = 2_000_000;
+        const STORED: u64 = 3;
+        let certificate = mainnet_quorum_certificate();
+        for timeout in [false, true] {
+            let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+            let leaves = custom_leaf_chain(upgrade, 0..=STORED, |proposal| {
+                proposal.justify_qc.signatures = Some(certificate.clone());
+                proposal.view_change_evidence = timeout.then(|| timeout_evidence(&certificate));
+            })
+            .await;
+            let range_size = |leaves: &[LeafQueryData<SeqTypes>]| {
+                RANGE * serde_json::to_vec(leaves).unwrap().len() / leaves.len()
+            };
+            assert!(range_size(&leaves) > 100 * MAX_BYTES);
+
+            let (_db, storage, _) = store_leaf_chain(leaves, 0..=STORED, &[]).await;
+            let mut tx = storage.read().await.unwrap();
+            let served = tx.get_leaf_ranges(&[0..2, 2..STORED + 1]).await.unwrap();
+            assert_eq!(served.len() as u64, STORED + 1);
+            assert!(range_size(&served) < MAX_BYTES, "{}", range_size(&served));
+        }
+    }
+
+    /// A certificate of 66 signers out of 91, as a mainnet quorum has.
+    fn mainnet_quorum_certificate() -> ConsensusQc {
+        let key = [0; ConsensusParameterSet::PUBLIC_KEY_LEN];
+        let entries = vec![
+            StakeTableEntry {
+                stake_key: SlhDsaPubKey::try_from(&key[..]).unwrap(),
+                stake_amount: U256::ONE,
+            };
+            91
+        ];
+        let params = CertificateParams {
+            entries: &entries,
+            threshold: U256::from(66),
+        };
+        let signature = |signer: u8| {
+            let bytes = vec![signer; ConsensusParameterSet::SIGNATURE_LEN];
+            bytes.try_into().unwrap()
+        };
+        let signatures = (0..66).map(|i| (i, signature(i as u8))).collect();
+        ConsensusQc::SlhDsa(SlhDsaQc::assemble(&params, &signatures).unwrap())
+    }
+
+    /// The evidence of a timed out view, with the certificate of its lock.
+    fn timeout_evidence(certificate: &ConsensusQc) -> ViewChangeEvidence2<SeqTypes> {
+        let lock = QuorumData2 {
+            leaf_commit: Commitment::from_raw([1; 32]),
+            epoch: Some(EpochNumber::new(1)),
+            block_number: Some(1),
+        };
+        let (view, signatures) = (ViewNumber::new(1), Some(certificate.clone()));
+        let lock_cert = QuorumCertificate2::new(lock, lock.commit(), view, signatures, PhantomData);
+        ViewChangeEvidence2::Timeout3(TimeoutCertificate3 {
+            view_number: view,
+            epoch: EpochNumber::new(1),
+            latest: LatestTimeoutSignatures {
+                lock_cert: Some(lock_cert),
+                signatures: certificate.clone(),
+            },
+            earlier: vec![],
+        })
     }
 
     /// The requested leaf and the final leaf are returned even when they alone do not fit.

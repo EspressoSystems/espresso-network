@@ -166,20 +166,13 @@ where
         let mut query = QueryBuilder::default();
         let where_clause = query.bounds_to_where_clause(range, "height")?;
         let sql = format!("SELECT {LEAF_COLUMNS} FROM leaf2 {where_clause} ORDER BY height ASC");
-        let rows: Vec<_> = query
+        Ok(query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
+            .map_err(QueryError::from)
             .collect()
-            .await;
-        let mut leaves = Vec::with_capacity(rows.len());
-        for row in rows {
-            leaves.push(match row {
-                Ok(leaf) => self.restore_leaf_signatures(leaf).await,
-                Err(err) => Err(err.into()),
-            });
-        }
-        Ok(leaves)
+            .await)
     }
 
     async fn get_block_range<R>(
@@ -329,17 +322,13 @@ where
         let mut query = QueryBuilder::default();
         let where_clause = query.ranges_to_where_clause(ranges, "height")?;
         let sql = format!("SELECT {LEAF_COLUMNS} FROM leaf2 {where_clause} ORDER BY height ASC");
-        let rows: Vec<_> = query
+        query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
+            .map_err(QueryError::from)
             .try_collect()
-            .await?;
-        let mut leaves = Vec::with_capacity(rows.len());
-        for leaf in rows {
-            leaves.push(self.restore_leaf_signatures(leaf).await?);
-        }
-        Ok(leaves)
+            .await
     }
 
     async fn get_block_ranges(
