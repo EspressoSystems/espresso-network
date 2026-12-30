@@ -36,7 +36,7 @@ use hotshot_types::{
         block_contents::{EncodeBytes, GENESIS_VID_NUM_STORAGE_NODES},
         signature_key::{SchemeId, SignatureKey},
     },
-    utils::epoch_from_block_number,
+    utils::{epoch_from_block_number, is_last_block},
     vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
 };
 use versions::NEW_PROTOCOL_VERSION;
@@ -191,16 +191,17 @@ impl MockChain {
     /// The event consensus sends node `node` when the blocks at `heights` are decided together.
     ///
     /// As the coordinator sends it, leaves are newest first and carry their payloads, `cert1`
-    /// certifies the newest leaf and `cert2` finalizes it. Genesis is the exception: consensus
-    /// neither disperses it nor finalizes it with a cert2, so it carries no VID share and its
-    /// decide has no cert2.
+    /// certifies the newest leaf and `cert2` finalizes it, and an older leaf comes with a cert2 of
+    /// its own if it is the last block of an epoch. Genesis is the exception: consensus neither
+    /// disperses it nor finalizes it with a cert2, so it carries no VID share and its decide has
+    /// no cert2.
     pub fn decide_event(
         &self,
         heights: RangeInclusive<usize>,
         node: usize,
     ) -> CoordinatorEvent<MockTypes> {
         let blocks = &self.blocks[heights];
-        let newest = blocks.last().expect("decide at least one block");
+        let (newest, ancestors) = blocks.split_last().expect("decide at least one block");
         let leaf_infos = blocks
             .iter()
             .rev()
@@ -215,6 +216,12 @@ impl MockChain {
             leaf_infos,
             cert1: newest.leaf.qc().clone(),
             cert2: self.cert2(newest),
+            boundary_cert2s: ancestors
+                .iter()
+                .rev()
+                .filter(|block| is_last_block(block.height(), self.epoch_height))
+                .map(|block| self.cert2_for(block.leaf.leaf()))
+                .collect(),
         }
     }
 

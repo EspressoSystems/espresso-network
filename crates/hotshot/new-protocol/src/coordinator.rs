@@ -510,6 +510,7 @@ where
                     .cloned()
                     .expect("genesis cert1 must be seeded"),
                 cert2: None,
+                boundary_cert2s: vec![],
                 vid_shares: vec![None],
             });
         }

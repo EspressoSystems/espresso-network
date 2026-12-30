@@ -13,8 +13,13 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use async_trait::async_trait;
-use espresso_types::v0_3::{ChainConfig, RegisteredValidator};
-use hotshot_types::signature_key::BLSPubKey;
+use espresso_types::{
+    SeqTypes,
+    v0_3::{ChainConfig, RegisteredValidator},
+};
+use hotshot_types::{
+    data::ViewNumber, event::LeafInfo, signature_key::BLSPubKey, simple_certificate::Certificate2,
+};
 
 pub mod fs;
 pub mod no_storage;
@@ -160,6 +165,27 @@ impl RegisteredValidatorPreSchnorrOption {
             slh_dsa_key: None,
         }
     }
+}
+
+/// Each cert2 with the view of the leaf it finalizes. That is the leaf at its block number: the
+/// view of a re-vote's cert2 is later than its leaf's.
+fn cert2s_by_leaf_view<'a, C>(
+    leaf_chain: &[(&LeafInfo<SeqTypes>, C)],
+    cert2s: Vec<&'a Certificate2<SeqTypes>>,
+) -> Vec<(ViewNumber, &'a Certificate2<SeqTypes>)> {
+    cert2s
+        .into_iter()
+        .filter_map(|cert2| {
+            let height = cert2.data.block_number;
+            let leaf = leaf_chain
+                .iter()
+                .find(|(info, _)| info.leaf.height() == height);
+            if leaf.is_none() {
+                tracing::warn!(height, "cert2 without a decided leaf; not stored");
+            }
+            leaf.map(|(info, _)| (info.leaf.view_number(), cert2))
+        })
+        .collect()
 }
 
 /// Update a `NetworkConfig` that may have originally been persisted with an old version.
@@ -1715,7 +1741,7 @@ mod tests {
                     leaf_chain
                         .iter()
                         .map(|(leaf, qc)| (leaf, CertificatePair::non_epoch_change(qc.clone()))),
-                    None,
+                    vec![],
                     &consumer,
                 )
                 .await
@@ -2162,6 +2188,7 @@ mod tests {
                 .collect(),
             cert1: chain[1].1.clone(),
             cert2: Some(cert2.clone()),
+            boundary_cert2s: vec![],
         };
         storage
             .persist_event(&decide, &NullEventConsumer)
@@ -2178,6 +2205,149 @@ mod tests {
             consumer.cert2s.read().await.get(&newest.view_number()),
             Some(&Some(cert2))
         );
+    }
+
+    /// The cert2 of an epoch's last block is stored with the first proposal of the next epoch,
+    /// before either block is decided. A node that restarts in between has it nowhere else, so the
+    /// decide of the block must deliver it.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_cert2_stored_before_the_decide_is_delivered<P: TestablePersistence>(
+        _p: PhantomData<P>,
+    ) {
+        use hotshot_new_protocol::storage::NewProtocolStorage;
+
+        let tmp = P::tmp_storage().await;
+        let chain = consecutive_height_chain(4).await;
+        let boundary = cert2_for(&chain[1].0);
+        let newest = cert2_for(&chain[3].0);
+
+        let storage = Arc::new(P::connect(&tmp).await);
+        decide_range(&*storage, &chain, 0..1, &NullEventConsumer).await;
+        NewProtocolStorage::append_boundary_cert2(
+            &storage,
+            chain[1].0.view_number(),
+            boundary.clone(),
+        )
+        .await
+        .unwrap();
+        drop(storage);
+
+        // After the restart, block 3 decides blocks 1 and 2 without a cert2 of their own.
+        let storage = P::connect(&tmp).await;
+        let leaves = chain[1..]
+            .iter()
+            .rev()
+            .map(|(leaf, qc)| (leaf_info(leaf.clone()), qc.clone()))
+            .collect::<Vec<_>>();
+        storage
+            .persist_decided_leaves(
+                leaves
+                    .iter()
+                    .map(|(info, qc)| (info, CertificatePair::non_epoch_change(qc.clone()))),
+                vec![&newest],
+                &NullEventConsumer,
+            )
+            .await
+            .unwrap();
+        let consumer = EventCollector::default();
+        storage
+            .process_decided_events(ViewNumber::new(3), &consumer)
+            .await
+            .unwrap();
+
+        let cert2s = consumer
+            .events
+            .read()
+            .await
+            .iter()
+            .filter_map(|event| match event {
+                CoordinatorEvent::NewDecide {
+                    leaf_infos, cert2, ..
+                } => Some((leaf_infos[0].leaf.view_number().u64(), cert2.clone()?)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(cert2s, BTreeMap::from([(1, boundary), (3, newest)]));
+    }
+
+    /// Processing that falls behind must still deliver the cert2 of every decide it catches up on.
+    /// The cert2 of an epoch's last block is the only proof of that epoch, and storage deletes it
+    /// once the event is out.
+    #[rstest_reuse::apply(persistence_types)]
+    pub async fn test_decide_backlog_keeps_each_cert2<P: TestablePersistence>(_p: PhantomData<P>) {
+        let tmp = P::tmp_storage().await;
+        let storage = P::connect(&tmp).await;
+        let chain = consecutive_height_chain(6).await;
+
+        // Three decides pile up unprocessed: {0, 1} ends at the last block of an epoch, {2, 3} was
+        // stored without a cert2, and {4, 5} is the newest.
+        let boundary = cert2_for(&chain[1].0);
+        let newest = cert2_for(&chain[5].0);
+        for (range, cert2s) in [
+            (0..2, vec![&boundary]),
+            (2..4, vec![]),
+            (4..6, vec![&newest]),
+        ] {
+            let leaves = chain[range]
+                .iter()
+                .rev()
+                .map(|(leaf, qc)| (leaf_info(leaf.clone()), qc.clone()))
+                .collect::<Vec<_>>();
+            storage
+                .persist_decided_leaves(
+                    leaves
+                        .iter()
+                        .map(|(info, qc)| (info, CertificatePair::non_epoch_change(qc.clone()))),
+                    cert2s,
+                    &NullEventConsumer,
+                )
+                .await
+                .unwrap();
+        }
+
+        let consumer = EventCollector::default();
+        let processed = storage
+            .process_decided_events(ViewNumber::new(5), &consumer)
+            .await
+            .unwrap();
+        assert_eq!(processed, Some(ViewNumber::new(5)));
+
+        let delivered = consumer
+            .leaf_chain()
+            .await
+            .iter()
+            .map(|info| info.leaf.view_number().u64())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, vec![0, 1, 2, 3, 4, 5]);
+
+        let cert2s = consumer
+            .events
+            .read()
+            .await
+            .iter()
+            .filter_map(|event| match event {
+                CoordinatorEvent::NewDecide {
+                    leaf_infos, cert2, ..
+                } => Some((leaf_infos[0].leaf.view_number().u64(), cert2.clone()?)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(cert2s, BTreeMap::from([(1, boundary), (5, newest)]));
+    }
+
+    fn cert2_for(leaf: &Leaf2) -> Certificate2<SeqTypes> {
+        let data = Vote2Data {
+            leaf_commit: Committable::commit(leaf),
+            epoch: EpochNumber::new(1),
+            block_number: leaf.height(),
+        };
+        Certificate2::new(
+            data.clone(),
+            data.commit(),
+            leaf.view_number(),
+            None,
+            PhantomData,
+        )
     }
 
     #[rstest_reuse::apply(persistence_types)]
@@ -4019,7 +4189,7 @@ mod tests {
                     &leaf_info(newest_leaf),
                     CertificatePair::non_epoch_change(newest_qc),
                 )],
-                None,
+                vec![],
                 &NullEventConsumer,
             )
             .await

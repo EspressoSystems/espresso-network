@@ -405,6 +405,34 @@ pub mod availability_tests {
         }
     }
 
+    /// The last block of an epoch gets its cert2 stored even when a later block's cert2 decides it.
+    /// Nothing else on the node proves that epoch, and peers may not have the cert2 either.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    pub async fn test_update_stores_the_cert2_of_a_boundary_ancestor<D: TestableDataSource>() {
+        let storage = D::create(0).await;
+        let ds = D::connect(&storage).await;
+        let mut chain = MockChain::new(NUM_NODES, EPOCH_HEIGHT).await;
+        let boundary = EPOCH_HEIGHT;
+        let tip = boundary + 2;
+        chain.push_empty(tip as usize).await;
+
+        ds.handle_event(&chain.decide_event(0..=0, 0)).await;
+        ds.handle_event(&chain.decide_event(1..=tip as usize, 0))
+            .await;
+
+        let mut stored = vec![];
+        for height in 1..=tip {
+            if let Ok(cert2) = ds.get_cert2(height).await.try_resolve() {
+                assert_eq!(
+                    cert2.data.leaf_commit,
+                    chain.blocks()[height as usize].leaf.hash()
+                );
+                stored.push(height);
+            }
+        }
+        assert_eq!(stored, [boundary, tip]);
+    }
+
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     pub async fn test_range<D: TestableDataSource>()
     where

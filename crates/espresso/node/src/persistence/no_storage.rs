@@ -64,7 +64,7 @@ impl SequencerPersistence for NoStorage {
     async fn persist_decided_leaves(
         &self,
         leaves: impl IntoIterator<Item = (&LeafInfo<SeqTypes>, CertificatePair<SeqTypes>)> + Send,
-        _cert2: Option<&Certificate2<SeqTypes>>,
+        _cert2s: Vec<&Certificate2<SeqTypes>>,
         consumer: &(impl EventConsumer + 'static),
     ) -> anyhow::Result<()> {
         // The iterator is not `Send`, so build the event before awaiting.
@@ -79,6 +79,7 @@ impl SequencerPersistence for NoStorage {
                     .collect(),
                 cert1: cert.qc().clone(),
                 cert2: None,
+                boundary_cert2s: vec![],
             }
         };
         consumer.handle_event(&event).await

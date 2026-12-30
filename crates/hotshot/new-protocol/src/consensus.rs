@@ -149,6 +149,9 @@ pub enum ConsensusOutput<T: NodeType> {
         /// Each older leaf's cert1 is available as the next leaf's `justify_qc`.
         cert1: Certificate1<T>,
         cert2: Option<Certificate2<T>>,
+        /// `Certificate2` of each older leaf that is the last block of its
+        /// epoch, newest first.
+        boundary_cert2s: Vec<Certificate2<T>>,
         vid_shares: Vec<Option<VidDisperseShare2<T>>>,
     },
     LockUpdated(ViewNumber),
@@ -3485,7 +3488,9 @@ impl<T: NodeType> Consensus<T> {
         }
         let mut decided = vec![leaf];
         let mut vid_shares = vec![self.vid_share_of(proposal)];
+        let mut boundary_cert2s = vec![];
 
+        let mut child = proposal;
         let mut parent_view = proposal.justify_qc.view_number();
         let mut parent_commit = proposal.justify_qc.data.leaf_commit;
 
@@ -3502,6 +3507,8 @@ impl<T: NodeType> Consensus<T> {
             }
             vid_shares.push(self.vid_share_of(proposal));
             decided.push(leaf);
+            boundary_cert2s.extend(self.boundary_cert2(proposal, child).cloned());
+            child = proposal;
             parent_view = proposal.justify_qc.view_number();
             parent_commit = proposal.justify_qc.data.leaf_commit;
         }
@@ -3525,8 +3532,38 @@ impl<T: NodeType> Consensus<T> {
             leaves: decided,
             cert1,
             cert2: Some(cert2),
+            boundary_cert2s,
             vid_shares,
         });
+    }
+
+    /// The `Certificate2` this node holds over `block`, if that is the last
+    /// block of its epoch. `child` is the block built on it.
+    fn boundary_cert2<'a>(
+        &'a self,
+        block: &Proposal<T>,
+        child: &'a Proposal<T>,
+    ) -> Option<&'a Certificate2<T>> {
+        let position = self
+            .epoch_length
+            .position(block.block_header.block_number());
+        if !position.is_last() {
+            return None;
+        }
+        let cert2 = child
+            .next_epoch_justify_qc
+            .as_ref()
+            .or_else(|| self.cert2_over(block.view_number, child.justify_qc.data.leaf_commit));
+        if cert2.is_none() {
+            // A proposal restored from storage lacks `next_epoch_justify_qc`.
+            // Storage keeps the certificate under the view of `block` and adds
+            // it when it delivers the leaf (see `Storage::append_proposal`).
+            warn!(
+                view = %block.view_number,
+                "no cert2 in memory for the last block of an epoch, relying on the stored one"
+            );
+        }
+        cert2
     }
 
     /// Build a `LightClientStateUpdateVote2` for an epoch-root leaf.
