@@ -24,7 +24,7 @@ use hotshot_metrics::Metrics;
 use hotshot_new_protocol::network::MIN_MESSAGE_LIMIT;
 use hotshot_query_service::{
     QueryError, QueryResult, Resolvable,
-    availability::{AvailabilityDataSource as _, LeafId, LeafQueryData},
+    availability::{LeafId, LeafQueryData},
     data_source::{
         VersionedDataSource,
         storage::{
@@ -32,6 +32,7 @@ use hotshot_query_service::{
             pruning::{PrunedHeightStorage as _, PrunerCfg, PrunerConfig},
         },
     },
+    fetching::{self, request::Certificate2Request},
     merklized_state::Snapshot,
     status::HasMetrics as _,
 };
@@ -199,7 +200,7 @@ pub(in crate::api) async fn init_query_module(
         };
         tasks.spawn(
             "signature stripping",
-            stripper.run(ds.clone(), epoch_height),
+            stripper.run(ds.clone(), Arc::clone(&light_client), epoch_height),
         );
     }
     let (registry, ds) = init_query_data_source(ds, state.clone());
@@ -346,7 +347,18 @@ impl SignatureStripper {
     }
 
     /// Strips each epoch of `ds` once it is old enough, for as long as the node runs.
-    pub async fn run(self, ds: DataSource, epoch_height: impl Future<Output = Option<u64>>) {
+    ///
+    /// It asks `peers` for a cert2 that ends an epoch and is missing. The data source itself would
+    /// not do in every case: a lightweight one fetches no cert2s, and others do not fetch one that
+    /// is stored without its signatures.
+    pub async fn run<P>(
+        self,
+        ds: DataSource,
+        peers: P,
+        epoch_height: impl Future<Output = Option<u64>>,
+    ) where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
         let Some(epoch_height) = epoch_height.await else {
             tracing::warn!("signatures are not deleted, as this network has no epochs");
             return;
@@ -356,6 +368,7 @@ impl SignatureStripper {
             retained_epochs: self.retained_epochs,
         };
         let storage = ds.inner();
+        let mut last_fetched = None;
         loop {
             match storage.strip_signatures(&cfg).await {
                 Ok(None) => {},
@@ -365,13 +378,31 @@ impl SignatureStripper {
                         "the cert2 of the last block of an epoch is missing, so no signatures are \
                          deleted from that epoch on; asking peers for it"
                     );
-                    // This starts the fetch, which stores the cert2 for a later run.
-                    let _ = ds.get_cert2(height).await;
+                    match Self::fetch_cert2(&storage, &peers, height).await {
+                        // Go on with the next epoch now, unless this fetch did not help before.
+                        Ok(()) if last_fetched.replace(height) != Some(height) => continue,
+                        Ok(()) => {},
+                        Err(err) => {
+                            tracing::warn!(height, "the cert2 is still missing: {err:#}")
+                        },
+                    }
                 },
                 Err(err) => tracing::warn!("deleting old signatures failed: {err:#}"),
             }
             sleep(STRIP_INTERVAL).await;
         }
+    }
+
+    async fn fetch_cert2<P>(storage: &SqlStorage, peers: &P, height: u64) -> anyhow::Result<()>
+    where
+        P: fetching::Provider<SeqTypes, Certificate2Request>,
+    {
+        let cert2 = peers
+            .fetch(Certificate2Request { height })
+            .await
+            .flatten()
+            .context("no peer sent it")?;
+        storage.store_epoch_end_cert2(height, cert2).await
     }
 }
 
@@ -2795,7 +2826,7 @@ mod tests {
         super::qs::{
             Config, SqlStorage, StripCfg, Transaction as SqlTransaction, Write, testing::TmpDb,
         },
-        ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
+        ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, Options, SeqTypes,
         SignatureStripper, SqlOptions,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
@@ -3805,8 +3836,9 @@ mod tests {
         assert_eq!(stripper.retained_epochs, 1);
     }
 
-    /// The task asks peers for the cert2 that ends an epoch if it is missing, and strips the epoch
-    /// once it is stored.
+    /// The task asks peers for the cert2 that ends an epoch if it is missing or lacks its
+    /// signatures, and then strips the epoch. A lightweight node does too, although its data source
+    /// fetches no cert2s.
     #[tokio::test]
     #[test_log::test]
     async fn test_signature_stripper_fetches_a_missing_boundary_cert2() {
@@ -3814,34 +3846,47 @@ mod tests {
             leaf.justify_qc.signatures = Some(slh_dsa_filler(leaf.block_header.height() as u8));
         })
         .await;
-        let boundary = cert2_finalizing(&leaves[5]);
-        let (db, storage, leaves) = store_leaf_chain(leaves, 0..=CHAIN_TOP, &[7]).await;
-        let peer = Router::new().route("/availability/cert2/5", get(async || Json(boundary)));
+        let mut boundary = cert2_finalizing(&leaves[5]);
+        boundary.signatures = Some(slh_dsa_filler(0));
+        let answer = boundary.clone();
+        let peer = Router::new().route("/availability/cert2/5", get(async || Json(answer)));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         spawn(async move { axum::serve(listener, peer).await.unwrap() });
         let peer = TrustedQueryServiceProvider::new(url.parse().unwrap());
-        let provider = Provider::default().with_cert2_provider(peer);
-        let ds = DataSource::on_request_data_source(&db, provider)
+
+        for lacks_signatures in [false, true] {
+            let (db, storage, leaves) = store_leaf_chain(leaves.clone(), 0..=CHAIN_TOP, &[7]).await;
+            if lacks_signatures {
+                let mut tx = storage.write().await.unwrap();
+                let (digest_form, _) = boundary.clone().strip_signatures();
+                tx.insert_cert2(5, digest_form).await.unwrap();
+                Transaction::commit(tx).await.unwrap();
+            }
+            let mut opt = tmp_options(&db);
+            opt.lightweight = true;
+            let opt = Options::try_from(opt).unwrap();
+            let ds = DataSource::create(opt, Provider::default(), false)
+                .await
+                .unwrap();
+            let stripper = SignatureStripper { retained_epochs: 0 };
+
+            // One run of the task is enough: it does not wait for its next round after the fetch.
+            let task = spawn(stripper.run(ds.clone(), peer.clone(), ready(Some(5))));
+            timeout(Duration::from_secs(60), async {
+                while ds.load_stripped_height().await.unwrap().is_none() {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
             .await
-            .unwrap();
-        let stripper = SignatureStripper { retained_epochs: 0 };
-
-        let first_run = spawn(stripper.run(ds.clone(), ready(Some(5))));
-        while storage.load_cert2(5).await.unwrap().is_none() {
-            sleep(Duration::from_millis(50)).await;
+            .expect("the epoch was not stripped");
+            task.abort();
+            let kept = storage.load_cert2(5).await.unwrap();
+            assert_eq!(kept.as_ref(), Some(&boundary));
+            let stripped = leaves[5].clone().strip_signatures().0;
+            assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
+            assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
         }
-        first_run.abort();
-        assert_eq!(storage.get_leaf(5).await.unwrap(), leaves[5]);
-
-        let second_run = spawn(stripper.run(ds.clone(), ready(Some(5))));
-        while ds.load_stripped_height().await.unwrap().is_none() {
-            sleep(Duration::from_millis(50)).await;
-        }
-        second_run.abort();
-        let stripped = leaves[5].clone().strip_signatures().0;
-        assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
-        assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
     }
 
     /// A node that stripped an epoch still serves the leaves that catchup asks for near its end, over

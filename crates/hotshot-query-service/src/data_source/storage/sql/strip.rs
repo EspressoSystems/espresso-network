@@ -22,7 +22,9 @@ use std::{
 use anyhow::{Context, ensure};
 use hotshot_metrics::{Gauge, Metrics};
 use hotshot_types::{
+    data::digest_form::HasDigestForm,
     slh_dsa::{ConsensusParameterSet, ParameterSet},
+    traits::node_implementation::NodeType,
     utils::epoch_from_block_number,
 };
 use tokio::time::sleep;
@@ -32,10 +34,17 @@ use super::{
     transaction::{Prune, Transaction, TransactionMode, query, query_as},
     with_retries,
 };
-use crate::data_source::{
-    VersionedDataSource,
-    storage::pruning::{PrunedHeightStorage, StrippedHeight},
-    update::Transaction as _,
+use crate::{
+    Header, Payload,
+    availability::{Certificate2, QueryableHeader, QueryablePayload},
+    data_source::{
+        VersionedDataSource,
+        storage::{
+            UpdateAvailabilityStorage,
+            pruning::{PrunedHeightStorage, StrippedHeight},
+        },
+        update::Transaction as _,
+    },
 };
 
 /// Blocks per transaction. The certificates of one block can take over 5 MB, and consensus shares
@@ -100,6 +109,39 @@ impl SqlStorage {
         let gauge = &self.strip_metrics.missing_cert2_height;
         gauge.set(missing.unwrap_or(0) as usize);
         Ok(missing)
+    }
+
+    /// Store `cert2`, which a peer sent, as the one that proves the epoch that ends at `height`.
+    ///
+    /// It replaces a stored one without signatures. One that is not whole is an error.
+    pub async fn store_epoch_end_cert2<Types>(
+        &self,
+        height: u64,
+        cert2: Certificate2<Types>,
+    ) -> anyhow::Result<()>
+    where
+        Types: NodeType,
+        Header<Types>: QueryableHeader<Types>,
+        Payload<Types>: QueryablePayload<Types>,
+    {
+        ensure!(
+            cert2.data.block_number == height,
+            "the cert2 is for block {}",
+            cert2.data.block_number
+        );
+        ensure!(
+            cert2.signatures.is_some() && !cert2.has_digest_form(),
+            "the cert2 has no signatures"
+        );
+        with_retries(
+            "storing the cert2 of the last block of an epoch",
+            || async {
+                let mut tx = self.write().await?;
+                tx.insert_cert2(height, cert2.clone()).await?;
+                tx.commit().await
+            },
+        )
+        .await
     }
 
     async fn strip_epochs(&self, cfg: &StripCfg) -> anyhow::Result<Option<u64>> {
@@ -336,10 +378,7 @@ impl<Mode: TransactionMode> Transaction<Mode> {
 
 #[cfg(test)]
 mod test {
-    use hotshot_types::{
-        data::strip::StripSignatures, simple_certificate::Certificate2,
-        traits::signature_key::SchemeId,
-    };
+    use hotshot_types::{data::strip::StripSignatures, traits::signature_key::SchemeId};
     use pretty_assertions::assert_eq;
     use tokio::{spawn, time::timeout};
 
@@ -350,7 +389,7 @@ mod test {
     use crate::{
         availability::LeafId,
         data_source::storage::{
-            AvailabilityStorage, NodeStorage, StorageConnectionType, UpdateAvailabilityStorage,
+            AvailabilityStorage, NodeStorage, StorageConnectionType,
             pruning::{PrunerCfg, PrunerConfig},
         },
         testing::{

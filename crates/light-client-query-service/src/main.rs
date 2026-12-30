@@ -204,9 +204,9 @@ async fn run() -> Result<()> {
         .context("connecting to API data source")?;
 
     // Use light client to update API database with new blocks.
-    spawn(update(lc, ds.clone(), opt.poll_opt));
+    spawn(update(lc.clone(), ds.clone(), opt.poll_opt));
     if let Some(stripper) = stripper {
-        spawn(stripper.run(ds.clone(), ready(Some(epoch_height))));
+        spawn(stripper.run(ds.clone(), lc, ready(Some(epoch_height))));
     }
 
     // Run server.
