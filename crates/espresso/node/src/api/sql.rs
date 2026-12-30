@@ -2627,7 +2627,8 @@ mod tests {
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
-                UpdateAvailabilityStorage, pruning::PrunedHeightStorage, sql::StorageConnectionType,
+                AvailabilityStorage, UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
+                sql::StorageConnectionType,
             },
         },
         merklized_state::{MerklizedState, UpdateStateData},
@@ -3662,24 +3663,31 @@ mod tests {
     }
 
     /// A leaf range is limited in leaves, not in bytes, so it relies on the digest form: 500 leaves
-    /// with the certificates of a mainnet quorum are over a gigabyte whole.
+    /// with the certificates of a mainnet quorum are over a gigabyte whole. This reads a few such
+    /// leaves from a node that has their signatures.
     #[tokio::test]
     #[test_log::test]
     async fn test_slh_dsa_leaf_range_size() {
         const RANGE: usize = 500;
         const MAX_BYTES: usize = 2_000_000;
+        const STORED: u64 = 3;
         let certificate = mainnet_quorum_certificate();
         for timeout in [false, true] {
-            let leaves = custom_leaf_chain(Upgrade::trivial(SLH_DSA_VERSION), 0..=0, |proposal| {
+            let upgrade = Upgrade::trivial(SLH_DSA_VERSION);
+            let leaves = custom_leaf_chain(upgrade, 0..=STORED, |proposal| {
                 proposal.justify_qc.signatures = Some(certificate.clone());
                 proposal.view_change_evidence = timeout.then(|| timeout_evidence(&certificate));
             })
             .await;
-            let whole = &leaves[0];
-            let served = whole.clone().into_digest_form();
-            let range_size =
-                |leaf| RANGE * serde_json::to_vec::<LeafQueryData<_>>(leaf).unwrap().len();
-            assert!(range_size(whole) > 100 * MAX_BYTES);
+            let range_size = |leaves: &[LeafQueryData<SeqTypes>]| {
+                RANGE * serde_json::to_vec(leaves).unwrap().len() / leaves.len()
+            };
+            assert!(range_size(&leaves) > 100 * MAX_BYTES);
+
+            let (_db, storage, _) = store_leaf_chain(leaves, 0..=STORED, &[]).await;
+            let mut tx = storage.read().await.unwrap();
+            let served = tx.get_leaf_ranges(&[0..2, 2..STORED + 1]).await.unwrap();
+            assert_eq!(served.len() as u64, STORED + 1);
             assert!(range_size(&served) < MAX_BYTES, "{}", range_size(&served));
         }
     }
