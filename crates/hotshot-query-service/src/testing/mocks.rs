@@ -111,6 +111,7 @@ impl VerifiableInclusion<MockTypes> for MockInclusionProof {
         tx: &MockTransaction,
         _payload_commitment: &VidCommitment,
         _common: &VidCommon,
+        _vid_total_weight: usize,
     ) -> bool {
         self.0.transactions.contains(tx)
     }

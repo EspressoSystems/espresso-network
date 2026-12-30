@@ -1869,7 +1869,7 @@ pub mod test_helpers {
         network_config::light_client_genesis_from_stake_table,
     };
     use espresso_types::{
-        NamespaceId, TEST_UPGRADE, ValidatedState,
+        Header, NamespaceId, NodeState, TEST_UPGRADE, ValidatedState,
         v0::traits::{NullEventConsumer, PersistenceOptions, SequencerPersistence, StateCatchup},
     };
     use futures::{
@@ -1879,8 +1879,10 @@ pub mod test_helpers {
     use hotshot_contract_adapter::stake_table::StakeTableContractVersion;
     use hotshot_metrics::NoMetrics;
     use hotshot_types::{
-        event::LeafInfo, light_client::LCV3StateSignatureRequestBody,
-        new_protocol::CoordinatorEvent,
+        data::vid_disperse::vid_total_weight, event::LeafInfo,
+        light_client::LCV3StateSignatureRequestBody, new_protocol::CoordinatorEvent,
+        traits::block_contents::GENESIS_VID_NUM_STORAGE_NODES,
+        utils::option_epoch_from_block_number,
     };
     use http_client::{Client, error::ClientErr};
     use itertools::izip;
@@ -2797,6 +2799,25 @@ pub mod test_helpers {
     /// enabling the status API). `opt` may add additional functionality (e.g. adding a query module
     /// to test a different initialization path) but should not remove or modify the existing
     /// functionality (e.g. removing the status module or changing the port).
+    /// The VID total weight consensus dispersed the block of `header` with.
+    pub fn consensus_vid_total_weight(node_state: &NodeState, header: &Header) -> usize {
+        if header.height() == 0 {
+            return GENESIS_VID_NUM_STORAGE_NODES;
+        }
+        let epoch = option_epoch_from_block_number(
+            header.version() >= EPOCH_VERSION,
+            header.height(),
+            node_state.epoch_height.unwrap_or_default(),
+        );
+        let coordinator = &node_state.coordinator;
+        // Before epochs consensus ran on the genesis committee, which the first epoch's stake
+        // table still holds.
+        let stake_table = coordinator
+            .stake_table_for_epoch(epoch.unwrap_or_else(|| coordinator.membership().first_epoch()))
+            .unwrap();
+        vid_total_weight(stake_table.stake_table(), epoch)
+    }
+
     pub async fn status_test_helper(opt: impl FnOnce(Options) -> Options) {
         let port = reserve_tcp_port().expect("OS should have ephemeral ports available");
         let url = format!("http://localhost:{port}").parse().unwrap();
@@ -3059,8 +3080,8 @@ mod api_tests {
     };
     use http_client::{Client, error::ClientErr};
     use test_helpers::{
-        TestNetwork, TestNetworkConfigBuilder, catchup_test_helper, state_signature_test_helper,
-        status_test_helper, submit_test_helper,
+        TestNetwork, TestNetworkConfigBuilder, catchup_test_helper, consensus_vid_total_weight,
+        state_signature_test_helper, status_test_helper, submit_test_helper,
     };
     use test_utils::reserve_tcp_port;
     use vbs::version::StaticVersion;
@@ -3215,6 +3236,7 @@ mod api_tests {
                         header.ns_table(),
                         &header.payload_commitment(),
                         vid_common.common(),
+                        consensus_vid_total_weight(&network.server.node_state(), &header),
                     )
                     .unwrap();
             } else {
@@ -3665,17 +3687,14 @@ mod test {
         ValidatorConfig,
         addr::NetAddr,
         consensus_signature::ConsensusPrivKey,
-        data::{EpochNumber, vid_disperse::vid_total_weight},
+        data::EpochNumber,
         epoch_membership::EpochMembershipCoordinator,
         event::LeafInfo,
         new_protocol::CoordinatorEvent,
         simple_certificate::UpgradeCertificate,
         simple_vote::UpgradeProposalData,
         slh_dsa::SlhDsaPrivKey,
-        traits::{
-            block_contents::{BlockHeader, GENESIS_VID_NUM_STORAGE_NODES},
-            election::Membership,
-        },
+        traits::{block_contents::BlockHeader, election::Membership},
         utils::epoch_from_block_number,
         x25519,
     };
@@ -3697,8 +3716,9 @@ mod test {
         update_commission, update_network_config,
     };
     use test_helpers::{
-        TestNetwork, TestNetworkConfigBuilder, catchup_test_helper, node_storage,
-        state_signature_test_helper, status_test_helper, submit_test_helper, wait_for_committee,
+        TestNetwork, TestNetworkConfigBuilder, catchup_test_helper, consensus_vid_total_weight,
+        node_storage, state_signature_test_helper, status_test_helper, submit_test_helper,
+        wait_for_committee,
     };
     use test_utils::reserve_tcp_port;
     use tokio::{
@@ -15024,6 +15044,7 @@ mod test {
                     header.ns_table(),
                     &header.payload_commitment(),
                     common.common(),
+                    consensus_vid_total_weight(&network.server.node_state(), &header),
                 )
                 .unwrap();
             assert_eq!(ns_from_proof, ns);
@@ -15125,6 +15146,7 @@ mod test {
                         header.ns_table(),
                         &header.payload_commitment(),
                         recorded.vid_common.common(),
+                        consensus_vid_total_weight(&replay.node.node_state(), header),
                     )
                     .with_context(|| format!("namespace {ns} of block {height}"))?;
                 ensure!(
@@ -15168,7 +15190,7 @@ mod test {
     /// use
     async fn check_light_client_proofs(
         client: &Client<ClientErr, StaticVersion<0, 1>>,
-        coordinator: &EpochMembershipCoordinator<SeqTypes>,
+        node_state: &NodeState,
         actual_leaves: &[LeafQueryData<SeqTypes>],
         actual_blocks: &[BlockQueryData<SeqTypes>],
         heights: impl IntoIterator<Item = u64>,
@@ -15244,21 +15266,13 @@ mod test {
                 .send()
                 .await
                 .unwrap();
-            let total_weight = if i == 0 {
-                GENESIS_VID_NUM_STORAGE_NODES
-            } else {
-                let epoch = leaf.leaf().epoch(epoch_height);
-                // Before epochs consensus ran on the genesis committee, which the first epoch's
-                // stake table still holds.
-                let stake_table = coordinator
-                    .stake_table_for_epoch(
-                        epoch.unwrap_or_else(|| coordinator.membership().first_epoch()),
-                    )
-                    .unwrap();
-                vid_total_weight(stake_table.stake_table(), epoch)
-            };
             assert_eq!(
-                proof.verify(leaf.header(), total_weight).unwrap(),
+                proof
+                    .verify(
+                        leaf.header(),
+                        consensus_vid_total_weight(node_state, leaf.header())
+                    )
+                    .unwrap(),
                 *block.payload()
             );
         }
@@ -15445,7 +15459,7 @@ mod test {
 
         check_light_client_proofs(
             &client,
-            &network.server.node_state().coordinator,
+            &network.server.node_state(),
             &actual_leaves,
             &actual_blocks,
             heights.clone(),
@@ -15507,7 +15521,7 @@ mod test {
             .chain(epoch_heights[1] - 1..=max_block);
         check_light_client_proofs(
             &replay.client,
-            &replay.node.node_state().coordinator,
+            &replay.node.node_state(),
             &leaves,
             &blocks,
             heights,

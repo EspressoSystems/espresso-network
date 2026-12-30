@@ -172,13 +172,16 @@ pub trait VerifiableInclusion<Types: NodeType>:
     Clone + Debug + PartialEq + Eq + Serialize + DeserializeOwned + Send + Sync
 {
     /// Verify the inclusion proof against a payload commitment.
-    /// Returns `None` on error.
+    ///
+    /// `vid_total_weight` is the VID total weight of the block's stake table. The commitment does
+    /// not bind the parameters in `common`, so a proof fails unless they were derived from it.
     fn verify(
         &self,
         metadata: &Metadata<Types>,
         tx: &Transaction<Types>,
         payload_commitment: &VidCommitment,
         common: &VidCommon,
+        vid_total_weight: usize,
     ) -> bool;
 }
 

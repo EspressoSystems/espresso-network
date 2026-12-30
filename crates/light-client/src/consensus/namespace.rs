@@ -3,8 +3,6 @@ use espresso_types::{Header, NamespaceId, NsProof, Transaction};
 use hotshot_types::data::VidCommon;
 use serde::{Deserialize, Serialize};
 
-use super::payload::check_vid_param;
-
 /// Information required to verify a payload.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 
@@ -71,13 +69,13 @@ impl NamespaceProof {
 
         let total_weight =
             total_weight.context("no VID total weight to check the proof's common against")?;
-        check_vid_param(&proof.common, total_weight)?;
         let (txs, ns) = proof
             .proof
             .verify(
                 header.ns_table(),
                 &header.payload_commitment(),
                 &proof.common,
+                total_weight,
             )
             .context("invalid namespace proof")?;
         ensure!(
@@ -244,7 +242,10 @@ mod test {
                 Some(client.vid_total_weight(1).await),
             )
             .unwrap_err();
-        assert!(err.to_string().contains("stake table"), "{err:#}");
+        assert!(
+            err.to_string().contains("invalid namespace proof"),
+            "{err:#}"
+        );
     }
 
     /// Nothing binds the V1 VID parameter to the commitment, so a server can pick one with
@@ -331,17 +332,18 @@ mod test {
         let end = spliced.iter().rposition(|byte| *byte == 1).unwrap();
         spliced.truncate(end);
         inner.ns_payload = spliced;
-        let proof = NamespaceProof::new(NsProof::V1(AvidMNsProof(inner)), VidCommon::V1(forged));
-
-        let (contents, common) = proof.contents().unwrap();
-        let (txs, _) = contents
-            .verify(header.ns_table(), &header.payload_commitment(), common)
+        let inner = AvidMNsProof(inner);
+        let (txs, _) = inner
+            .verify(header.ns_table(), &header.payload_commitment(), &forged)
             .expect("the spliced payload matches the commitment under the forged param");
         assert_ne!(txs, vec![tx]);
 
-        let err = proof
+        let err = NamespaceProof::new(NsProof::V1(inner), VidCommon::V1(forged))
             .verify(&header, namespace, Some(param.total_weights))
             .unwrap_err();
-        assert!(err.to_string().contains("stake table"), "{err:#}");
+        assert!(
+            err.to_string().contains("invalid namespace proof"),
+            "{err:#}"
+        );
     }
 }

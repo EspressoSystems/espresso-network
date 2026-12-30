@@ -140,6 +140,10 @@ pub extern "C" fn verify_merkle_proof_helper(
 // commit_bytes: Byte representation of a TaggedBase64 payload commitment string.
 // ns_table_bytes: Raw bytes of the namespace table.
 // tx_comm_bytes: Byte representation of a hex encoded Sha256 digest that the transaction set commits to.
+// common_data_bytes: Byte representation of a JSON VidCommon.
+//
+// The payload commitment does not bind the VID parameters in the common, and this helper has no
+// stake table to derive them from, so the common must come from a source the caller trusts.
 #[unsafe(no_mangle)]
 pub extern "C" fn verify_namespace_helper(
     namespace: u64,
@@ -169,7 +173,16 @@ pub extern "C" fn verify_namespace_helper(
     let commit: VidCommitment = handle_result!(tagged.try_into());
     let vid_common: VidCommon = handle_result!(serde_json::from_slice(common_data_bytes));
 
-    let (txns, ns) = handle_result!(proof.verify(&ns_table, &commit, &vid_common).ok_or(()));
+    let (txns, ns) = handle_result!(
+        proof
+            .verify(
+                &ns_table,
+                &commit,
+                &vid_common,
+                vid_common.claimed_total_weight()
+            )
+            .ok_or(())
+    );
 
     let namespace: u32 = handle_result!(namespace.try_into());
 

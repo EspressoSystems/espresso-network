@@ -479,6 +479,46 @@ impl VidCommon {
     pub fn is_consistent(&self, comm: &VidCommitment) -> bool {
         self.as_ref().is_consistent(comm)
     }
+
+    /// Whether this common carries the VID parameters consensus derives from `total_weight`, the
+    /// VID total weight of the block's stake table.
+    ///
+    /// The payload commitment does not bind the parameters, so a proof checked under a common from
+    /// an untrusted source can verify forged contents unless the common passes this first.
+    pub fn matches_total_weight(&self, total_weight: usize) -> bool {
+        match self {
+            Self::V0(common) => ADVZScheme::get_num_storage_nodes(common) as usize == total_weight,
+            Self::V1(param) => {
+                init_avidm_param(total_weight).is_ok_and(|expected| *param == expected)
+            },
+            Self::V2(common) => {
+                init_avidm_gf2_param(total_weight).is_ok_and(|expected| common.param == expected)
+            },
+        }
+    }
+
+    /// Whether the namespace lengths this common carries are the ones `ns_table`, the encoded
+    /// namespace table of the block's header, gives its namespaces.
+    ///
+    /// The payload commitment does not bind them. A common that carries no namespace lengths
+    /// always matches.
+    pub fn matches_ns_table(&self, ns_table: &[u8]) -> bool {
+        match self {
+            Self::V0(_) | Self::V1(_) => true,
+            Self::V2(common) => ns_table::ns_lens_match_ns_table(&common.ns_lens, ns_table),
+        }
+    }
+
+    /// The VID total weight this common says the block was dispersed with.
+    ///
+    /// Nothing binds it to the block, so it is only as trustworthy as the source of the common.
+    pub fn claimed_total_weight(&self) -> usize {
+        match self {
+            Self::V0(common) => ADVZScheme::get_num_storage_nodes(common) as usize,
+            Self::V1(param) => param.total_weights,
+            Self::V2(common) => common.param.total_weights,
+        }
+    }
 }
 
 /// Type aliases for different versions of VID shares
