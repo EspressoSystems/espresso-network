@@ -2804,12 +2804,22 @@ pub(crate) mod impl_testable_data_source {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap, future::ready, marker::PhantomData, num::NonZeroU64, sync::Arc,
+        collections::BTreeMap,
+        future::{pending, ready},
+        marker::PhantomData,
+        num::NonZeroU64,
+        sync::Arc,
         time::Duration,
     };
 
     use alloy::primitives::{Address, U256};
-    use axum::{Json, Router, routing::get};
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::{HeaderMap, Uri},
+        response::Redirect,
+        routing::get,
+    };
     use committable::{Commitment, Committable};
     use espresso_api::error::AvailabilityError;
     use espresso_types::{
@@ -2824,7 +2834,7 @@ mod tests {
     use hotshot_metrics::NoMetrics;
     use hotshot_query_service::{
         QueryError,
-        availability::LeafQueryData,
+        availability::{LeafId, LeafQueryData},
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
@@ -2842,7 +2852,10 @@ mod tests {
     use hotshot_types::{
         PeerConfig, ValidatorConfig,
         consensus_signature::{ConsensusPrivKey, ConsensusQc},
-        data::{EpochNumber, ViewChangeEvidence2, ViewNumber, strip::StripSignatures},
+        data::{
+            EpochNumber, ViewChangeEvidence2, ViewNumber, digest_form::HasDigestForm,
+            strip::StripSignatures,
+        },
         epoch_membership::EpochMembershipCoordinator,
         message::UpgradeLock,
         simple_certificate::{
@@ -2858,11 +2871,17 @@ mod tests {
         vote::Certificate as _,
     };
     use http_client::{Client, StatusCode, Url, error::ClientErr};
+    use http_wire::{ServerError, respond};
     use jf_merkle_tree_compat::{
         AppendableMerkleTreeScheme, ForgetableMerkleTreeScheme, LookupResult, MerkleTreeScheme,
         ToTraversalPath, UniversalMerkleTreeScheme,
     };
-    use light_client::testing::{custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade};
+    use light_client::{
+        client::{Client as _, QueryServiceClient},
+        state::LightClient,
+        storage::LightClientSqliteOptions,
+        testing::{TestClient, custom_leaf_chain, leaf_chain, leaf_chain_with_upgrade},
+    };
     use test_utils::reserve_tcp_port;
     use tokio::{
         net::TcpListener,
@@ -2887,11 +2906,13 @@ mod tests {
     use crate::{
         SequencerApiVersion,
         api::{
-            self, RewardMerkleTreeDataSource,
+            self, ApiState, RewardMerkleTreeDataSource, StorageState,
             data_source::{
                 Provider, SequencerDataSource,
                 testing::{TestableSequencerDataSource, TestableSqlDataSource},
             },
+            light_client::test::store_leaves_and_state,
+            state::NodeApiStateImpl,
             test_helpers::{TestNetwork, TestNetworkConfigBuilder},
         },
         catchup::{CatchupStorage, SqlStateCatchup, StatePeers},
@@ -3950,6 +3971,117 @@ mod tests {
             assert_eq!(storage.get_leaf(5).await.unwrap(), stripped);
             assert_eq!(storage.get_leaf(6).await.unwrap(), leaves[6]);
         }
+    }
+
+    /// A light client gets everything it needs from a node that stripped the epochs, and checks the
+    /// signatures of the stake tables on the way. Epochs 1 and 2 sign with BLS, as after the
+    /// upgrade, and the next ones with SLH-DSA.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_light_client_reads_from_a_stripped_node() {
+        const EPOCH_HEIGHT: u64 = 10;
+        /// In epoch 5, which is not complete.
+        const TIP: usize = 44;
+        const STRIPPED: usize = 23;
+
+        let chain = TestClient::with_epoch_height(EPOCH_HEIGHT);
+        chain.sign_with_slh_dsa().await;
+        chain.register_network_info().await;
+        chain.serve_cert2s().await;
+        chain.set_upgrade(1, SLH_DSA_VERSION).await;
+        let (_db, url) = serve_stripped_chain(&chain, EPOCH_HEIGHT, TIP).await;
+        let genesis = chain.genesis().await;
+        let connect = async || {
+            let db = LightClientSqliteOptions::default().connect().await.unwrap();
+            let server = QueryServiceClient::new(url.clone());
+            LightClient::from_genesis(db, server, genesis.clone())
+        };
+
+        // From genesis on, only the cert2 of the last block of the epoch proves the leaf.
+        let client = connect().await;
+        let whole = chain.leaf(STRIPPED).await;
+        let leaf = client.fetch_leaf(LeafId::Number(STRIPPED)).await.unwrap();
+        assert_eq!(leaf.hash(), whole.hash());
+        assert_eq!(leaf.header(), whole.header());
+        assert!(leaf.leaf().has_digest_form());
+        assert!(!whole.leaf().has_digest_form());
+
+        // The same under a leaf that the client trusts, by number and by hash.
+        let client = connect().await;
+        client.fetch_leaf(LeafId::Number(TIP - 2)).await.unwrap();
+        for id in [LeafId::Number(STRIPPED), LeafId::Hash(whole.hash())] {
+            let leaf = client.fetch_leaf(id).await.unwrap();
+            assert_eq!(leaf.hash(), whole.hash());
+        }
+
+        // The leaves and headers of an epoch and across its end.
+        for (start, end) in [(21, 26), (28, 33)] {
+            let client = connect().await;
+            let leaves = client.fetch_leaves_in_range(start, end).await.unwrap();
+            for (height, leaf) in (start..end).zip(leaves) {
+                assert_eq!(leaf.hash(), chain.leaf(height).await.hash());
+            }
+        }
+
+        // The stake table of epoch 5 needs the root of epoch 3, and so on.
+        let client = connect().await;
+        client.quorum_for_epoch(EpochNumber::new(5)).await.unwrap();
+
+        // The server keeps one cert2 for each epoch. The others are gone, as if it never had them.
+        let client = connect().await;
+        assert!(client.fetch_certificate2(30).await.unwrap().is_some());
+        let err = client
+            .fetch_certificate2(STRIPPED as u64)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("deleted"), "{err:#}");
+    }
+
+    /// Serves `chain` up to `tip` from a node that deleted the signatures of the complete epochs.
+    async fn serve_stripped_chain(
+        chain: &TestClient,
+        epoch_height: u64,
+        tip: usize,
+    ) -> (TmpDb, Url) {
+        /// Shorter than the way from most leaves to the end of their epoch.
+        const RANGE_LIMIT: usize = 5;
+
+        let db = TmpDb::init().await;
+        let opt = Options::try_from(tmp_options(&db)).unwrap();
+        let ds = DataSource::create(opt, Provider::default(), false)
+            .await
+            .unwrap();
+        chain.leaf(tip).await;
+        let leaves = chain.get_leaves_in_range(0, tip + 1).await.unwrap();
+        store_leaves_and_state(&ds, &leaves, leaves.len() as u64).await;
+        let mut tx = ds.write().await.unwrap();
+        for height in 1..=tip as u64 {
+            let cert2 = chain.cert2(height).await.unwrap().unwrap();
+            tx.insert_cert2(height, cert2).await.unwrap();
+        }
+        Transaction::commit(tx).await.unwrap();
+        let cfg = StripCfg {
+            epoch_height,
+            retained_epochs: 0,
+        };
+        let unproven = ds.inner().strip_signatures::<SeqTypes>(&cfg).await.unwrap();
+        assert_eq!(unproven, None);
+
+        // Nothing on this node knows the events of the mock stake table, so `chain` serves them.
+        let events = chain.clone();
+        let stake_table = async move |headers: HeaderMap, Path(epoch): Path<u64>| {
+            let events = events.stake_table_events(EpochNumber::new(epoch)).await;
+            respond(&headers, Ok::<_, ServerError>(events.unwrap()))
+        };
+        let state = Arc::new(StorageState::new(ds, ApiState::new(pending())));
+        let node = NodeApiStateImpl::new(state)
+            .with_small_object_range_limit(RANGE_LIMIT.try_into().unwrap());
+        let router = espresso_api::create_router_v1(node)
+            .route("/light-client/stake-table/{epoch}", get(stake_table))
+            .fallback(async |uri: Uri| Redirect::temporary(&format!("/v1{uri}")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (db, url.parse().unwrap())
     }
 
     /// A node that stripped an epoch still serves the leaves that catchup asks for near its end, over

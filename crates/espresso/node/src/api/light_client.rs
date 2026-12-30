@@ -1016,7 +1016,7 @@ fn chain_too_long(requested: usize, chain_limit: usize) -> Error {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
     use std::{fmt::Debug, future, marker::PhantomData, sync::Mutex};
 
     use axum::{Router, extract::Path, http::HeaderMap, routing::get};
@@ -2096,7 +2096,7 @@ mod test {
 
     /// Store `leaves`, which start at height 0, and the block Merkle state at each of their heights
     /// below `state_end`. Returns the block tree at each height.
-    async fn store_leaves_and_state<D: TestableSqlDataSource>(
+    pub(in crate::api) async fn store_leaves_and_state<D: TestableSqlDataSource>(
         ds: &D,
         leaves: &[LeafQueryData<SeqTypes>],
         state_end: u64,
