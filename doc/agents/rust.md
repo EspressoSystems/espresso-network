@@ -122,7 +122,9 @@ Migrations (all three backends required when adding storage):
   schema-only, fast. Work that scales with database size uses `DataBackfill`; see `doc/agents/refinery-migrations.md`.
 - Locations: `crates/espresso/node/api/migrations/{postgres,sqlite}/`,
   `crates/hotshot-query-service/migrations/{postgres,sqlite}/`.
-- hotshot-query-service uses multiples of 100 (V100, V200...) leaving gaps for applications.
+- hotshot-query-service uses multiples of 100 (V100, V200...). A new migration in either crate gets a number above the
+  highest one in both: they share one Refinery sequence, and Refinery aborts startup on a new migration below the newest
+  applied one. A fresh database applies such a migration, so tests do not catch this.
 - Filesystem (`crates/espresso/node/src/persistence/fs.rs`): no migration framework. Handle older on-disk formats with
   read-time fallbacks (see `load_stake` and `legacy_anchor_leaf_path`), and keep writes atomic via `Inner::replace`.
 - Update `SequencerPersistence` for all backends; test with `cargo test -p espresso-node persistence`.

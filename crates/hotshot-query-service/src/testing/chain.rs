@@ -39,7 +39,7 @@ use hotshot_types::{
     utils::{epoch_from_block_number, is_last_block},
     vid::avidm_gf2::{AvidmGf2Scheme, init_avidm_gf2_param},
 };
-use versions::NEW_PROTOCOL_VERSION;
+use versions::{NEW_PROTOCOL_VERSION, SLH_DSA_VERSION};
 
 use super::{
     consensus::DataSourceLifeCycle,
@@ -75,7 +75,8 @@ impl MockBlock {
     }
 }
 
-/// A chain of decided blocks at [`NEW_PROTOCOL_VERSION`], starting from genesis.
+/// A chain of decided blocks, starting from genesis. They are at [`SLH_DSA_VERSION`] if it signs
+/// with SLH-DSA, and at [`NEW_PROTOCOL_VERSION`] if not.
 ///
 /// Each leaf's `justify_qc` certifies its parent, and each [`LeafQueryData`] carries a QC
 /// certifying the leaf itself, so the chain is consistent the way a real decide is. QC signatures
@@ -154,7 +155,10 @@ impl MockChain {
             timestamp,
             timestamp_millis: timestamp * 1000,
             random: 0,
-            version: NEW_PROTOCOL_VERSION,
+            version: match self.scheme {
+                Some(SchemeId::SlhDsa) => SLH_DSA_VERSION,
+                _ => NEW_PROTOCOL_VERSION,
+            },
             parent_leaf_commitment: parent.commit().into(),
         };
         let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {

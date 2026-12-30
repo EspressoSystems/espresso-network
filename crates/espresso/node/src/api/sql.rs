@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use async_trait::async_trait;
 use committable::{Commitment, Committable};
 use espresso_types::{
@@ -28,7 +28,7 @@ use hotshot_query_service::{
         VersionedDataSource,
         storage::{
             AvailabilityStorage, MerklizedStateStorage, NodeStorage,
-            pruning::{PrunerCfg, PrunerConfig},
+            pruning::{PrunedHeightStorage as _, PrunerCfg, PrunerConfig},
         },
     },
     merklized_state::Snapshot,
@@ -68,7 +68,7 @@ use crate::{
         RewardMerkleTreeV2Data,
         data_source::{DataSourceOptions, NodeStateDataSource as _, Provider, SequencerDataSource},
         options::{self, Query, get_public_env_vars, init_query_data_source},
-        state::NodeApiStateImpl,
+        state::{NodeApiStateImpl, stripped_cert2},
         update::{ApiEventConsumer, ApiSink},
     },
     catchup::{CatchupStorage, NullStateCatchup},
@@ -836,8 +836,6 @@ where
     Mode: TransactionMode,
     E: std::error::Error + Send + Sync + 'static,
 {
-    use hotshot_query_service::data_source::storage::pruning::PrunedHeightStorage as _;
-
     let pruned = tx.load_pruned_height().await.with_context(|| {
         format!("{missing} ({err:#}), and loading the data pruned height failed")
     })?;
@@ -890,10 +888,11 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
     max_bytes: usize,
 ) -> anyhow::Result<Vec<Leaf2>> {
     let height = leaf.height();
-    let cert2: espresso_types::Certificate2<SeqTypes> =
-        tx.load_earliest_cert2(height).await?.context(format!(
-            "no cert2 available for new-protocol leaf at {height}"
-        ))?;
+    let cert2: Option<espresso_types::Certificate2<SeqTypes>> =
+        tx.load_earliest_cert2(height).await?;
+    let Some(cert2) = cert2 else {
+        return Err(missing_cert2(tx, height).await?);
+    };
     let final_height = cert2.data.block_number;
     if final_height <= height {
         return Ok(vec![leaf]);
@@ -937,6 +936,15 @@ async fn new_protocol_leaf_chain<Mode: TransactionMode>(
     }
     leaves.push(final_leaf);
     Ok(leaves)
+}
+
+/// The error for a cert2 at `height` that is not stored, which says so if it was stripped.
+async fn missing_cert2<Mode: TransactionMode>(
+    tx: &mut Transaction<Mode>,
+    height: u64,
+) -> anyhow::Result<anyhow::Error> {
+    let stripped = stripped_cert2(height, tx.load_stripped_height().await?);
+    Ok(stripped.unwrap_or_else(|| anyhow!("no cert2 available for new-protocol leaf at {height}")))
 }
 
 /// The most heights read with one query while a leaf chain is built, so a chain of small leaves
@@ -1223,7 +1231,13 @@ impl CatchupStorage for SqlStorage {
             .read()
             .await
             .context("opening transaction to fetch cert2")?;
-        Ok(tx.load_cert2(height).await?)
+        let cert2 = tx.load_cert2(height).await?;
+        if cert2.is_none()
+            && let Some(err) = stripped_cert2(height, tx.load_stripped_height().await?)
+        {
+            return Err(err);
+        }
+        Ok(cert2)
     }
 
     async fn get_leaf(&self, height: u64) -> anyhow::Result<Leaf2> {
@@ -2363,7 +2377,7 @@ pub(crate) mod impl_testable_data_source {
             Transaction as _,
             storage::{
                 MerklizedStateHeightStorage as _, SerializableRetry as _,
-                UpdateAvailabilityStorage as _, pruning::PrunedHeightStorage as _,
+                UpdateAvailabilityStorage as _, pruning::StrippedHeight,
                 sql::StorageConnectionType,
             },
         },
@@ -2504,6 +2518,26 @@ pub(crate) mod impl_testable_data_source {
             tx.commit().await
         }
 
+        async fn set_stripped_height(
+            db: &SqlStorage,
+            stripped: StrippedHeight,
+        ) -> anyhow::Result<()> {
+            let mut tx = db.write().await?;
+            tx.upsert(
+                "stripped_height",
+                ["id", "first_height", "last_height", "epoch_height"],
+                ["id"],
+                [(
+                    1,
+                    stripped.first_height as i64,
+                    stripped.height as i64,
+                    stripped.epoch_height as i64,
+                )],
+            )
+            .await?;
+            tx.commit().await
+        }
+
         // The node may be writing new blocks meanwhile, so a serialization conflict is retried.
         async fn prune_data_to(db: &SqlStorage, pruned: u64) -> anyhow::Result<()> {
             serializable_retry!(db, || async {
@@ -2619,6 +2653,7 @@ mod tests {
 
     use alloy::primitives::{Address, U256};
     use committable::{Commitment, Committable};
+    use espresso_api::error::AvailabilityError;
     use espresso_types::{
         BLOCK_MERKLE_TREE_HEIGHT, BackoffParams, BlockMerkleTree, FEE_MERKLE_TREE_HEIGHT,
         FeeAccount, FeeAmount, FeeMerkleTree, Leaf2, NodeState,
@@ -2631,7 +2666,8 @@ mod tests {
         data_source::{
             Transaction, VersionedDataSource,
             storage::{
-                AvailabilityStorage, UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
+                AvailabilityStorage, UpdateAvailabilityStorage,
+                pruning::{PrunedHeightStorage, StrippedHeight},
                 sql::StorageConnectionType,
             },
         },
@@ -2659,12 +2695,15 @@ mod tests {
 
     use super::{
         super::qs::{Config, SqlStorage, Transaction as SqlTransaction, Write, testing::TmpDb},
-        ArchiveStateGc, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
+        ArchiveStateGc, DataSource, LEAF_CHAIN_RESPONSE_BYTES, LEAF_READ_WINDOW, SeqTypes,
         impl_testable_data_source::tmp_options,
         leaf_chain_within, query_as,
     };
     use crate::{
-        api::{RewardMerkleTreeDataSource, data_source::SequencerDataSource},
+        api::{
+            RewardMerkleTreeDataSource,
+            data_source::{SequencerDataSource, testing::TestableSqlDataSource},
+        },
         catchup::{CatchupStorage, SqlStateCatchup},
     };
 
@@ -3772,6 +3811,37 @@ mod tests {
         leaf_chain_within(&storage, 6, LEAF_CHAIN_RESPONSE_BYTES)
             .await
             .unwrap_err();
+    }
+
+    /// A certificate that is missing because it was stripped is told apart from one the node never
+    /// had. The boundary cert2, which is kept, is served and still ends a leaf chain.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_stripped_certificate_is_a_typed_error() {
+        let (_db, storage, leaves) =
+            leaf_chain_storage(NEW_PROTOCOL_VERSION, 0..=CHAIN_TOP, &[5]).await;
+        let stripped = StrippedHeight {
+            first_height: 2,
+            height: 8,
+            epoch_height: 5,
+        };
+        DataSource::set_stripped_height(&storage, stripped)
+            .await
+            .unwrap();
+        let is_stripped =
+            |err: anyhow::Error| matches!(err.downcast_ref(), Some(AvailabilityError::Stripped(_)));
+
+        // An older cert2 has BLS signatures, so this node lacks it but did not delete it.
+        assert_eq!(storage.load_cert2(1).await.unwrap(), None);
+        assert!(is_stripped(storage.load_cert2(3).await.unwrap_err()));
+        assert_eq!(storage.load_cert2(9).await.unwrap(), None);
+        let boundary = storage.load_cert2(5).await.unwrap().unwrap();
+        assert_eq!(boundary.data.leaf_commit, leaves[5].commit());
+
+        let within = |height| leaf_chain_within(&storage, height, LEAF_CHAIN_RESPONSE_BYTES);
+        assert_eq!(within(3).await.unwrap(), leaves[3..=5].to_vec());
+        assert!(is_stripped(within(7).await.unwrap_err()));
+        assert!(!is_stripped(within(9).await.unwrap_err()));
     }
 
     /// Without the requested leaf there is no chain to return.

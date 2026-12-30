@@ -14,6 +14,34 @@ use std::{fmt::Debug, time::Duration};
 
 use anyhow::bail;
 use async_trait::async_trait;
+use hotshot_types::utils::is_last_block;
+
+/// How far a node has deleted the signatures of its SLH-DSA certificates.
+///
+/// Leaves at or below the height are in digest form. The cert2s from the first height up to there
+/// are deleted, except the cert2 of the last block of each epoch, which proves the whole epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrippedHeight {
+    /// The first block of the first epoch that was stripped. The cert2s below it have BLS
+    /// signatures, which are never deleted, so one that is missing there may be fetched.
+    pub first_height: u64,
+    pub height: u64,
+    /// The number of blocks in an epoch.
+    pub epoch_height: u64,
+}
+
+impl StrippedHeight {
+    /// Whether the signatures of a leaf at `height` are deleted.
+    pub fn is_leaf_stripped(&self, height: u64) -> bool {
+        height <= self.height
+    }
+
+    /// Whether a cert2 for `height` is deleted.
+    pub fn is_cert2_stripped(&self, height: u64) -> bool {
+        (self.first_height..=self.height).contains(&height)
+            && !is_last_block(height, self.epoch_height)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PrunerCfg {
@@ -69,6 +97,11 @@ pub trait PrunedHeightStorage: Sized {
     async fn load_state_pruned_height(&mut self) -> anyhow::Result<Option<u64>> {
         Ok(None)
     }
+
+    /// How far signatures are deleted, or `None` if this storage never deleted any.
+    async fn load_stripped_height(&mut self) -> anyhow::Result<Option<StrippedHeight>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -78,6 +111,11 @@ pub trait PrunedHeightDataSource: Sized {
     }
 
     async fn load_state_pruned_height(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// How far signatures are deleted, or `None` if this node never deleted any.
+    async fn load_stripped_height(&self) -> anyhow::Result<Option<StrippedHeight>> {
         Ok(None)
     }
 }

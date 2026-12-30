@@ -17,7 +17,10 @@ use hotshot_query_service::{
     availability::{
         AvailabilityDataSource, LeafId, LeafQueryData, PayloadQueryData, VidCommonQueryData,
     },
-    data_source::{VersionedDataSource, storage::NodeStorage},
+    data_source::{
+        VersionedDataSource,
+        storage::{NodeStorage, pruning::PrunedHeightDataSource},
+    },
     merklized_state::{MerklizedStateDataSource, MerklizedStateHeightPersistence, Snapshot},
     node::BlockId,
     types::HeightIndexed,
@@ -53,7 +56,13 @@ pub(crate) async fn get_leaf_proof<State>(
     chain_limit: usize,
 ) -> Result<LeafProof, Error>
 where
-    State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Clone + Send + Sync + 'static,
+    State: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
+        + VersionedDataSource
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
 {
     let requested = requested_leaf.height() as usize;
@@ -104,6 +113,7 @@ where
     State: AvailabilityDataSource<SeqTypes>
         + MerklizedStateDataSource<SeqTypes, BlockMerkleTree, { BlockMerkleTree::ARITY }>
         + MerklizedStateHeightPersistence
+        + PrunedHeightDataSource
         + VersionedDataSource
         + Clone
         + Send
@@ -290,7 +300,13 @@ pub(crate) async fn get_leaf_proof_with_leaf_chain<State>(
     chain_limit: usize,
 ) -> Result<LeafProof, Error>
 where
-    State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Clone + Send + Sync + 'static,
+    State: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
+        + VersionedDataSource
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
 {
     let requested = requested_leaf.height() as usize;
@@ -352,7 +368,13 @@ pub(crate) async fn get_leaf_proof_with_cert2<State>(
     chain_limit: usize,
 ) -> Result<LeafProof, Error>
 where
-    State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Clone + Send + Sync + 'static,
+    State: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
+        + VersionedDataSource
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
 {
     let mut proof = LeafProof::default();
@@ -380,7 +402,13 @@ async fn complete_proof_with_cert2<State>(
     chain_limit: usize,
 ) -> Result<(), Error>
 where
-    State: AvailabilityDataSource<SeqTypes> + VersionedDataSource + Clone + Send + Sync + 'static,
+    State: AvailabilityDataSource<SeqTypes>
+        + PrunedHeightDataSource
+        + VersionedDataSource
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> State::ReadOnly<'a>: NodeStorage<SeqTypes>,
 {
     let start_height = leaf.height();
@@ -403,10 +431,16 @@ where
     let earliest = stored.as_ref().map(|cert2| cert2.data.block_number);
     let Some(cert2) = stored.filter(|cert2| cert2.data.block_number <= start_height + limit) else {
         // An indirectly finalized leaf has no cert2 of its own, so its descendants are asked, one
-        // at a time. A cert2 no peer has never resolves, hence the timeout per step.
-        let known_height = async {
+        // at a time. A cert2 no peer has never resolves, hence the timeout per step. This node has
+        // no use for a cert2 it stripped, so those are not asked for.
+        let heights = async {
+            let stripped = state.load_stripped_height().await?;
             let mut tx = state.read().await?;
-            anyhow::Ok(NodeStorage::block_height(&mut tx).await? as u64)
+            let known_height = NodeStorage::block_height(&mut tx).await? as u64;
+            let heights = start_height..(start_height + limit + 1).min(known_height);
+            anyhow::Ok(heights.filter(move |height| {
+                !stripped.is_some_and(|stripped| stripped.is_cert2_stripped(*height))
+            }))
         }
         .await
         // A miss either way, and a failing store should not be asked once more per height.
@@ -414,15 +448,14 @@ where
             tracing::warn!(
                 %err,
                 height = start_height,
-                "failed to load block height, skipping cert2 fetch"
+                "failed to load the stored heights, skipping cert2 fetch"
             )
         })
         .ok();
-        if let Some(known_height) = known_height {
-            let end = (start_height + limit + 1).min(known_height);
+        if let Some(heights) = heights {
             let state = state.clone();
             spawn(async move {
-                for height in start_height..end {
+                for height in heights {
                     if state
                         .get_cert2(height)
                         .await
@@ -995,7 +1028,11 @@ mod test {
         availability::{BlockQueryData, TransactionIndex, VidCommonQueryData},
         data_source::{
             Transaction,
-            storage::{AvailabilityStorage, UpdateAvailabilityStorage, pruning::PrunerCfg},
+            storage::{
+                AvailabilityStorage, UpdateAvailabilityStorage,
+                pruning::{PrunerCfg, StrippedHeight},
+                sql::StorageConnectionType,
+            },
         },
         fetching::provider::TrustedQueryServiceProvider,
         merklized_state::{MerklizedState, UpdateStateData},
@@ -2459,6 +2496,9 @@ mod test {
         assert!(err.to_string().contains("exceeds maximum size"), "{err:#}");
     }
 
+    const NOT_FOUND: axum::http::StatusCode = axum::http::StatusCode::NOT_FOUND;
+    const GONE: axum::http::StatusCode = axum::http::StatusCode::GONE;
+
     /// A peer with one cert2, 404ing every other height as a node does for a leaf finalized
     /// indirectly. Records the heights it is asked for.
     async fn serve_cert2(
@@ -2489,10 +2529,11 @@ mod test {
         (provider, requested)
     }
 
-    /// A peer serving `cert2` over the catchup route at every height, or 404ing when it has none.
-    /// Records the heights it is asked for.
+    /// A peer serving `cert2` over the catchup route at every height, or answering with the status
+    /// `without` when it has none. Records the heights it is asked for.
     async fn serve_catchup_cert2(
         cert2: Option<espresso_types::Certificate2<SeqTypes>>,
+        without: axum::http::StatusCode,
     ) -> (QueryServiceClient, Arc<Mutex<Vec<u64>>>) {
         let requested = Arc::new(Mutex::new(Vec::new()));
         let seen = requested.clone();
@@ -2505,7 +2546,7 @@ mod test {
                     respond(
                         &headers,
                         served.ok_or_else(|| ServerError {
-                            status: axum::http::StatusCode::NOT_FOUND,
+                            status: without,
                             message: format!("no cert2 available for height {height}"),
                         }),
                     )
@@ -2632,6 +2673,47 @@ mod test {
         );
     }
 
+    /// A cert2 this node stripped is not asked for again to complete a proof.
+    #[apply(sql_data_sources)]
+    async fn test_cert2_recovery_skips_stripped_heights<D: TestableSqlDataSource>(
+        _d: PhantomData<D>,
+    ) {
+        let leaves = leaf_chain(1..=4, NEW_PROTOCOL_VERSION).await;
+        let (peer, requested) = serve_cert2(cert2_for_leaf(&leaves[2])).await;
+        let storage = D::create_storage().await;
+        let ds = D::on_request_data_source(&storage, Provider::default().with_cert2_provider(peer))
+            .await
+            .unwrap();
+        let mut tx = ds.write().await.unwrap();
+        for leaf in &leaves {
+            tx.insert_leaf(leaf).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let db = D::connect(&D::tmp_options(&storage), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let stripped = StrippedHeight {
+            first_height: 1,
+            height: 2,
+            epoch_height: 100,
+        };
+        D::set_stripped_height(&db, stripped).await.unwrap();
+
+        let err = get_leaf_proof_with_cert2(&ds, leaves[0].clone(), Duration::from_secs(1), 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        timeout(Duration::from_secs(30), async {
+            while requested.lock().unwrap().is_empty() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("no cert2 was asked for");
+        assert_eq!(*requested.lock().unwrap(), [3]);
+    }
+
     #[tokio::test]
     async fn test_fallback_client_asks_every_peer_for_cert2() {
         let leaves = leaf_chain(1..=2, NEW_PROTOCOL_VERSION).await;
@@ -2641,7 +2723,8 @@ mod test {
         let mut peers = Vec::new();
         let mut requests = Vec::new();
         for holds_cert2 in [false, false, false, false, true] {
-            let (peer, requested) = serve_catchup_cert2(holds_cert2.then(|| cert2.clone())).await;
+            let (peer, requested) =
+                serve_catchup_cert2(holds_cert2.then(|| cert2.clone()), NOT_FOUND).await;
             peers.push(peer);
             requests.push(requested);
         }
@@ -2655,5 +2738,16 @@ mod test {
                 "peer {i} was not asked exactly once"
             );
         }
+    }
+
+    /// A cert2 is absent when every peer lacks it, also if some of them deleted it.
+    #[tokio::test]
+    async fn test_fallback_client_takes_a_deleted_cert2_as_absent() {
+        let mut peers = Vec::new();
+        for status in [NOT_FOUND, GONE, GONE] {
+            peers.push(serve_catchup_cert2(None, status).await.0);
+        }
+        let client = FallbackClient::new(peers).unwrap();
+        assert_eq!(client.cert2(3).await.unwrap(), None);
     }
 }

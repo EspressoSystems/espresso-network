@@ -1001,6 +1001,7 @@ where
     }
 }
 
+/// This storage is an append-only log, so it neither prunes blocks nor strips signatures.
 impl<T: Revert> PrunedHeightStorage for Transaction<T> {}
 
 impl<Types> HasMetrics for FileSystemStorage<Types>

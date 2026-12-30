@@ -26,7 +26,7 @@ use hotshot_types::{data::VidShare, traits::node_implementation::NodeType};
 use super::{
     Aggregate, AggregatesStorage, AvailabilityStorage, NodeStorage, UpdateAggregatesStorage,
     UpdateAvailabilityStorage,
-    pruning::{PruneStorage, PrunedHeightStorage, PrunerCfg, PrunerConfig},
+    pruning::{PruneStorage, PrunedHeightStorage, PrunerCfg, PrunerConfig, StrippedHeight},
 };
 use crate::{
     Header, Payload, QueryError, QueryResult,
@@ -542,6 +542,11 @@ where
     async fn load_state_pruned_height(&mut self) -> anyhow::Result<Option<u64>> {
         self.maybe_fail_read(FailableAction::Any).await?;
         self.inner.load_state_pruned_height().await
+    }
+
+    async fn load_stripped_height(&mut self) -> anyhow::Result<Option<StrippedHeight>> {
+        self.maybe_fail_read(FailableAction::Any).await?;
+        self.inner.load_stripped_height().await
     }
 }
 
