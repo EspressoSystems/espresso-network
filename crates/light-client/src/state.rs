@@ -1525,7 +1525,7 @@ mod test {
 
     use super::*;
     use crate::{
-        storage::SqlStorage,
+        storage::{LightClientSqliteOptions, SqlStorage},
         testing::{
             AlwaysTrueQuorum, TestClient, leaf_chain, random_validator, register_validator_events,
         },
@@ -1774,6 +1774,35 @@ mod test {
             .unwrap_err();
         assert!(
             err.to_string().contains("the header under trusted leaf 4"),
+            "{err:#}"
+        );
+    }
+
+    /// Fetching more old leaves than the cache holds does not make the client forget the newest leaf
+    /// it trusts, and with it accept signatures for the leaves in between.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_range_fetch_keeps_the_trusted_leaf() {
+        const NUM_LEAVES: usize = 3;
+        let client = TestClient::default();
+        client.set_upgrade(1, SLH_DSA_VERSION).await;
+        client.leaf(20).await;
+        let db = LightClientSqliteOptions {
+            num_leaves: NUM_LEAVES as u32,
+            ..Default::default()
+        }
+        .connect()
+        .await
+        .unwrap();
+        db.insert_leaf(client.leaf(20).await).await.unwrap();
+        let lc = LightClient::from_genesis(db, client.clone(), client.genesis().await);
+
+        // Backfill goes from old to new leaves, so no leaf of the range is above the next one.
+        lc.fetch_leaves_in_range(1, 3 + NUM_LEAVES).await.unwrap();
+        client.ignore_finalized_hints().await;
+        let err = lc.fetch_leaf(LeafId::Number(10)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("server returned a signature proof"),
             "{err:#}"
         );
     }

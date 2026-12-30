@@ -86,18 +86,31 @@ enum DbPool {
     Postgres(PgPool),
 }
 
+/// The order in which cached leaves are evicted: least recently used first, but the highest one last.
+///
+/// The highest leaf is above every other request, so while it is there, the client accepts no proof by
+/// signatures alone for a leaf below it. Caching a long range of old leaves must not evict it.
+#[cfg(feature = "client")]
+macro_rules! eviction_order {
+    () => {
+        " ORDER BY height = (SELECT max(height) FROM leaf) ASC, last_used ASC, height ASC"
+    };
+}
+
 #[cfg(feature = "client")]
 impl DbPool {
-    /// The size in bytes of every cached leaf, least recently used first. The size functions do not
-    /// read the leaf itself, which can be megabytes.
+    /// The size in bytes of every cached leaf, in eviction order. The size functions do not read the
+    /// leaf itself, which can be megabytes.
     fn leaf_sizes_query(&self) -> &'static str {
         match self {
             Self::Sqlite(_) => {
-                "SELECT octet_length(data) FROM leaf ORDER BY last_used ASC, height ASC"
+                concat!("SELECT octet_length(data) FROM leaf", eviction_order!())
             },
             Self::Postgres(_) => {
-                "SELECT CAST(pg_column_size(data) AS BIGINT) FROM leaf ORDER BY last_used ASC, \
-                 height ASC"
+                concat!(
+                    "SELECT CAST(pg_column_size(data) AS BIGINT) FROM leaf",
+                    eviction_order!()
+                )
             },
         }
     }
@@ -356,7 +369,7 @@ pub struct LightClientSqliteOptions {
     /// Maximum size in bytes of the leaves cached in the local DB.
     ///
     /// Certificates with post-quantum signatures make a leaf about 3 MB instead of a few KB. This
-    /// limit applies together with the one on the number of leaves, and the newest leaf is always
+    /// limit applies together with the one on the number of leaves, and the highest leaf is always
     /// kept.
     #[cfg_attr(
         feature = "clap",
@@ -569,8 +582,8 @@ impl SqlStorage {
 
     /// How many leaves to evict, starting with the first, so that the rest fit both limits.
     ///
-    /// `sizes` are the leaves' sizes in bytes, least recently used first. The last one was just
-    /// inserted, and only a limit of 0 leaves evicts it.
+    /// `sizes` are the leaves' sizes in bytes, in eviction order. The last one is the highest leaf,
+    /// and only a limit of 0 leaves evicts it.
     fn leaves_to_evict(&self, sizes: &[i64]) -> usize {
         let over_count = sizes.len().saturating_sub(self.num_leaves as usize);
         let mut kept = 0;
@@ -712,7 +725,7 @@ impl Storage for SqlStorage {
                                 .context("flushing recency touch")?;
                         }
 
-                        // GC: evict least-recently-used leaves until the rest fit the limits.
+                        // GC: evict leaves in eviction order until the rest fit the limits.
                         let sizes = query_scalar::<_, i64>(self.pool.leaf_sizes_query())
                             .fetch_all(tx.as_mut())
                             .await
@@ -720,10 +733,11 @@ impl Storage for SqlStorage {
                         let to_delete = self.leaves_to_evict(&sizes);
                         if to_delete > 0 {
                             tracing::debug!("garbage collecting {to_delete} leaves");
-                            let res = query(
-                                "DELETE FROM leaf WHERE height IN (SELECT height FROM leaf ORDER \
-                                 BY last_used ASC, height ASC LIMIT $1)",
-                            )
+                            let res = query(concat!(
+                                "DELETE FROM leaf WHERE height IN (SELECT height FROM leaf",
+                                eviction_order!(),
+                                " LIMIT $1)"
+                            ))
                             .bind(to_delete as i64)
                             .execute(tx.as_mut())
                             .await
@@ -1405,21 +1419,29 @@ mod test {
     }
 
     #[test_log::test(rstest_reuse::apply(backends))]
-    async fn test_gc_last_inserted(#[case] backend: Backend) {
-        let (db, _guard) = backend.open(1).await;
+    async fn test_gc_keeps_the_highest_leaf(#[case] backend: Backend) {
+        let (db, _guard) = backend.open(2).await;
 
-        let leaves = leaf_chain(0..=1, EPOCH_VERSION).await;
-        db.insert_leaf(leaves[1].clone()).await.unwrap();
+        let leaves = leaf_chain(0..=4, EPOCH_VERSION).await;
+        db.insert_leaf(leaves[3].clone()).await.unwrap();
+        for leaf in &leaves[..3] {
+            db.insert_leaf(leaf.clone()).await.unwrap();
+        }
+        assert_eq!(cached_heights(&db).await, [2, 3]);
+
+        // Once it is not the highest any more, it is a leaf like the others.
+        db.insert_leaf(leaves[4].clone()).await.unwrap();
         db.insert_leaf(leaves[0].clone()).await.unwrap();
+        assert_eq!(cached_heights(&db).await, [0, 4]);
+    }
 
-        assert_eq!(
-            db.leaf_upper_bound(LeafId::Number(0))
+    async fn cached_heights(db: &SqlStorage) -> Vec<i64> {
+        with_pool!(&db.pool, |pool| {
+            query_scalar("SELECT height FROM leaf ORDER BY height")
+                .fetch_all(pool)
                 .await
                 .unwrap()
-                .unwrap(),
-            leaves[0]
-        );
-        assert_eq!(db.leaf_upper_bound(LeafId::Number(1)).await.unwrap(), None);
+        })
     }
 
     /// A leaf with post-quantum certificates takes megabytes, so the count alone does not bound the
@@ -1442,17 +1464,11 @@ mod test {
 
         // Room for two and a half leaves, then for less than one.
         for (max_leaf_bytes, inserted, left) in
-            [(sizes[0] as u64 * 5 / 2, 3, vec![2, 3]), (1, 0, vec![0])]
+            [(sizes[0] as u64 * 5 / 2, 3, vec![2, 3]), (1, 0, vec![3])]
         {
             let db = tmp.connect_with_limits(100, max_leaf_bytes).await;
             db.insert_leaf(leaves[inserted].clone()).await.unwrap();
-            let heights: Vec<i64> = with_pool!(&db.pool, |pool| {
-                query_scalar("SELECT height FROM leaf ORDER BY height")
-                    .fetch_all(pool)
-                    .await
-                    .unwrap()
-            });
-            assert_eq!(heights, left);
+            assert_eq!(cached_heights(&db).await, left);
         }
     }
 
