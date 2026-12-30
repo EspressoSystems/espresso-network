@@ -12,6 +12,7 @@ old 0.8 leaves. If you verify leaf proofs yourself, support the new proof before
 - Your own verifier: ask for the `Inclusion` proof (the `inclusion` arm on v2) and check that the header it holds is at
   the next height, that its `parent_leaf_commitment` is the commitment of the leaf you recomputed, and that its Merkle
   path is valid under the `block_merkle_tree_root` of the anchor. The anchor is at least 2 above the leaf. It is the
-  leaf at the `finalized` height you sent. If you sent none, it comes with the proof, and you must verify its `cert2`
-  against the stake table of the anchor's epoch. Take the leaf from v1: its commitment covers the signatures of its
+  leaf at the `finalized` height you sent. If you sent none, it comes with the proof. You must then check that it is in
+  the same epoch as the leaf, and verify its `cert2` against the stake table of that epoch. Otherwise the keys of any
+  later epoch are enough to forge an old leaf. Take the leaf from v1: its commitment covers the signatures of its
   certificates or their digest, and v2 does not report either for SLH-DSA yet.

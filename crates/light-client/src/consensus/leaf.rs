@@ -83,7 +83,9 @@ pub enum FinalityProof {
     ///   commitment
     /// * `child` proves that header under the anchor's block Merkle root, which covers it only if
     ///   the anchor is at least 2 above the leaf
-    /// * The anchor is finalized
+    /// * The anchor is finalized. If it comes with the proof, it is in the leaf's own epoch, so that
+    ///   the proof rests on the keys of that epoch, as one by signatures does, and not on those of
+    ///   any later epoch the prover picks
     ///
     /// This checks no signature on the leaf or in it, so any certificate there may be in digest
     /// form.
@@ -92,7 +94,8 @@ pub enum FinalityProof {
         child: Box<HeaderProof>,
         /// A QC naming the leaf, needed to rebuild the leaf's query data. It is not verified.
         leaf_qc: Box<QuorumCertificate2<SeqTypes>>,
-        /// [`None`] if the client has stated that it already trusts the anchor.
+        /// [`None`] if the client has stated that it already trusts the anchor. Otherwise a leaf of
+        /// the proven leaf's epoch, usually the last one.
         anchor: Option<Box<CommittedLeaf>>,
     },
 }
@@ -285,6 +288,7 @@ impl LeafProof {
                 LeafProofHint::Quorum(quorum),
             ) => {
                 verify_inclusion(curr, child, &anchor.leaf)?;
+                ensure_same_epoch(leaf, &anchor.leaf, quorum.epoch_height())?;
                 verify_direct_commit(&anchor.cert2, &anchor.leaf, quorum)
                     .await
                     .context("verifying the anchor")?;
@@ -536,6 +540,18 @@ fn verify_inclusion(leaf: &Leaf2, child: &HeaderProof, anchor: &Leaf2) -> Result
         parent_leaf == leaf.commit(),
         "header at height {child_height} commits to parent leaf {parent_leaf}, not to {}",
         leaf.commit()
+    );
+    Ok(())
+}
+
+fn ensure_same_epoch(leaf: &Leaf2, anchor: &Leaf2, epoch_height: u64) -> Result<()> {
+    let epoch = epoch_from_block_number(leaf.height(), epoch_height);
+    let anchor_epoch = epoch_from_block_number(anchor.height(), epoch_height);
+    ensure!(
+        epoch == anchor_epoch,
+        "anchor at height {} is in epoch {anchor_epoch}, but leaf {} is in epoch {epoch}",
+        anchor.height(),
+        leaf.height()
     );
     Ok(())
 }
@@ -1053,22 +1069,21 @@ mod test {
         }
     }
 
-    /// The proof names the epoch of the leaf whose signatures it needs checked, not of the leaf it
-    /// proves.
+    /// The anchor may be any later leaf of the epoch, and its cert2 is checked.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_inclusion_under_committed_anchor() {
-        // Epochs of 3 blocks: leaf 2 is in epoch 1 and leaf 5 in epoch 2.
+        // Epochs of 3 blocks: leaves 4 to 6 are in epoch 2.
         const EPOCH_HEIGHT: u64 = 3;
-        let chain = leaf_chain(0..=5, SLH_DSA_VERSION).await;
-        let anchor = committed_leaf(&chain[5], 2);
-        let proof = inclusion_proof(&chain, &chain[2], 3, 5, Some(anchor));
+        let chain = leaf_chain(0..=6, SLH_DSA_VERSION).await;
+        let anchor = committed_leaf(&chain[6], 2);
+        let proof = inclusion_proof(&chain, &chain[4], 5, 6, Some(anchor));
 
         let epoch = proof.epoch(EPOCH_HEIGHT).unwrap();
         assert_eq!(epoch, Some(EpochNumber::new(2)));
         let valid = AlwaysTrueQuorum::new(EPOCH_HEIGHT);
         assert_eq!(
             proof.verify(LeafProofHint::Quorum(&valid)).await.unwrap(),
-            chain[2]
+            chain[4]
         );
 
         let invalid = AlwaysFalseQuorum::new(EPOCH_HEIGHT);
@@ -1077,6 +1092,26 @@ mod test {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("always false quorum"));
+    }
+
+    /// The keys of a later epoch prove no leaf of an earlier one, even with a valid cert2.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_inclusion_under_anchor_of_later_epoch() {
+        // Epochs of 3 blocks: leaf 5 is in epoch 2.
+        let quorum = AlwaysTrueQuorum::new(3);
+        let chain = leaf_chain(0..=5, SLH_DSA_VERSION).await;
+        for height in 1..=3 {
+            let anchor = committed_leaf(&chain[5], 2);
+            let proof = inclusion_proof(&chain, &chain[height], height + 1, 5, Some(anchor));
+            let err = proof
+                .verify(LeafProofHint::Quorum(&quorum))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("anchor at height 5 is in epoch 2"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
@@ -1164,32 +1199,32 @@ mod test {
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_invalid_inclusion_under_committed_anchor() {
-        // Epochs of 3 blocks: leaf 5 is in epoch 2.
+        // Epochs of 3 blocks: leaves 4 to 6 are in epoch 2.
         let quorum = AlwaysTrueQuorum::new(3);
-        let chain = leaf_chain(0..=5, SLH_DSA_VERSION).await;
+        let chain = leaf_chain(0..=6, SLH_DSA_VERSION).await;
         let for_another_leaf = CommittedLeaf {
-            cert2: unsigned_cert2(&chain[4], 5, 2),
-            leaf: chain[5].leaf().clone(),
+            cert2: unsigned_cert2(&chain[5], 6, 2),
+            leaf: chain[6].leaf().clone(),
         };
 
         for (anchor, root, error) in [
             (
-                committed_leaf(&chain[5], 1),
-                5,
+                committed_leaf(&chain[6], 1),
+                6,
                 "cert2 epoch 1 does not match the leaf's epoch 2",
             ),
             (
                 for_another_leaf,
-                5,
+                6,
                 "cert2 leaf commitment does not match leaf",
             ),
             (
-                committed_leaf(&chain[3], 1),
-                5,
-                "anchor at height 3 is too low",
+                committed_leaf(&chain[5], 2),
+                6,
+                "anchor at height 5 is too low",
             ),
         ] {
-            let proof = inclusion_proof(&chain, &chain[2], 3, root, Some(anchor));
+            let proof = inclusion_proof(&chain, &chain[4], 5, root, Some(anchor));
             let err = proof
                 .verify(LeafProofHint::Quorum(&quorum))
                 .await
