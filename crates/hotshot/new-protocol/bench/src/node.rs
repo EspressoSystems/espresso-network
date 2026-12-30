@@ -181,27 +181,16 @@ async fn build_coordinator(
     .with_tracer(tracer);
 
     let mut state_manager = StateManager::new(instance.clone(), upgrade_lock.clone());
-    let genesis_state = Arc::new(genesis_state);
     state_manager.seed_state(
         ViewNumber::genesis(),
-        genesis_state.clone(),
+        Arc::new(genesis_state),
         genesis_leaf.clone(),
     );
 
     // Seed consensus with genesis cert + proposal so the view-1 leader
     // can self-start without external injection from the orchestrator.
     let genesis_cert1 = build_genesis_cert1(&genesis_leaf);
-    let genesis_proposal = build_genesis_proposal(&genesis_leaf, &genesis_cert1);
-    // The synthetic genesis proposal has a non-null justify_qc so the leaf
-    // derived from it has a different commitment than `genesis_leaf`.
-    // `request_header` for view 1 looks up the parent state by the
-    // proposal's leaf commitment, so seed the same state under that
-    // commitment too (mirrors coordinator builder behavior).
-    state_manager.seed_state(
-        ViewNumber::genesis(),
-        genesis_state,
-        Leaf2::from(genesis_proposal.clone()),
-    );
+    let genesis_proposal = build_genesis_proposal(&genesis_leaf);
     consensus.seed_parent(genesis_cert1, genesis_proposal, std::iter::empty());
     // Enters view 1, the view after the genesis certificate. `Coordinator::start`
     // starts the node in the view consensus is in.
@@ -423,16 +412,19 @@ fn build_genesis_cert1(
     )
 }
 
-/// Create a genesis `Proposal` from the genesis leaf and cert.
+/// The proposal of the genesis leaf.
+///
+/// It carries the leaf's own certificate, as the coordinator's anchor proposal
+/// does, so it commits to the leaf the genesis certificate names. A header
+/// built on it then binds the parent leaf that validation checks it against.
 fn build_genesis_proposal(
     genesis_leaf: &Leaf2<TestTypes>,
-    genesis_cert1: &hotshot_new_protocol::message::Certificate1<TestTypes>,
 ) -> hotshot_new_protocol::message::Proposal<TestTypes> {
     hotshot_new_protocol::message::Proposal {
         block_header: genesis_leaf.block_header().clone(),
         view_number: ViewNumber::genesis(),
         epoch: EpochNumber::genesis(),
-        justify_qc: genesis_cert1.clone(),
+        justify_qc: genesis_leaf.justify_qc().clone(),
         next_epoch_justify_qc: None,
         upgrade_certificate: None,
         view_change_evidence: None,
