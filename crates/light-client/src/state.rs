@@ -1259,6 +1259,18 @@ where
         Q: Send + Quorum,
     {
         let claimed = proof.leaves().first().context("empty leaf chain")?;
+        // A lookup by hash can meet a leaf at the height of the one we trust. There is only one.
+        if let Some(trusted) = trusted
+            && trusted.height() == claimed.height()
+        {
+            ensure!(
+                trusted.commit() == claimed.commit(),
+                "server returned leaf {} at height {}, where we trust leaf {}",
+                claimed.commit(),
+                claimed.height(),
+                trusted.commit()
+            );
+        }
         let trusted = trusted.filter(|trusted| trusted.height() > claimed.height());
 
         let Some(epoch) = proof.epoch(self.epoch_height)? else {
@@ -1776,6 +1788,27 @@ mod test {
             err.to_string().contains("the header under trusted leaf 4"),
             "{err:#}"
         );
+    }
+
+    /// Nor for another leaf at the height of the trusted one, which a lookup by hash can ask for.
+    #[tokio::test]
+    #[test_log::test]
+    async fn test_verify_leaf_proof_rejects_other_leaf_at_trusted_height() {
+        let client = TestClient::default();
+        let trusted = client.leaf(1).await;
+        let lc = trusting(&client, 1).await;
+        let quorum = |_| AlwaysTrueQuorum::new(100);
+
+        let mut forked = LeafProof::default();
+        for leaf in leaf_chain(1..=3, DRB_AND_HEADER_UPGRADE_VERSION).await {
+            forked.push(leaf);
+        }
+        lc.verify_leaf_proof(&forked, None, quorum).await.unwrap();
+        let err = lc
+            .verify_leaf_proof(&forked, Some(trusted.leaf()), quorum)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("where we trust leaf"), "{err:#}");
     }
 
     /// Fetching more old leaves than the cache holds does not make the client forget the newest leaf
