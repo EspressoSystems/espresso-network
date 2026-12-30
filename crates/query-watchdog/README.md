@@ -51,7 +51,7 @@ cargo run -p query-watchdog -- --nodes https://query.decaf.testnet.espresso.netw
 Per chunk of at most 100 heights. Follow probes the heights settled since its last chunk (10 blocks behind the node's
 own height), up to 100 per chunk, so near the tip a chunk is a few heights and `lc_leaf_proof` samples the last height
 of each such chunk. The sweep covers its window in chunks of 100 and so samples one height per 100 for `lc_leaf_proof`.
-Probes are HEAD requests.
+Probes are HEAD requests, except for `boundary_cert2`.
 
 | Kind                          | Unit    | Route                                                   |
 | ----------------------------- | ------- | ------------------------------------------------------- |
@@ -68,9 +68,13 @@ Probes are HEAD requests.
   body. `lc_leaf_proof` probes the last height of the chunk and counts one height per missing row, per-epoch kinds one
   epoch.
 - `boundary_cert2` probes the last block of each epoch, block `e * epoch_height`. Its cert2 is the only certificate that
-  proves the epoch, and no other probe notices when it is missing. Blocks from before protocol version 0.6 have no
-  cert2, so a 404 is followed by a GET of `v1/availability/header/{height}`: with a header older than 0.6 nothing is
-  missing, with a later one the 404 stands, and a failed header request counts with its own status.
+  proves the epoch, and no other probe notices when it is missing. The probe is a GET, about 1.5 MB with SLH-DSA
+  signatures: a node that lost the signatures still answers 200, with the certificate in digest form, which proves
+  nothing and counts as a 404. Blocks from before protocol version 0.6 have no cert2, so a real 404 is followed by a GET
+  of `v1/availability/header/{height}`: with a header older than 0.6 nothing is missing, with a later one the 404
+  stands, and a failed header request counts with its own status. The node asks its peers for a cert2 it lacks, so a gap
+  heals if any peer has it. A cert2 that no node stored, which can be the case for epochs that ended before the nodes
+  ran the release that stores every boundary cert2, stays reported: check the first sweep before you alert on this kind.
 - `state_cert` takes two steps. The first HEAD reads the node's database only: 200 is present, 404 goes to step 2,
   anything else fails as for the other kinds. Step 2 is a HEAD of `v1/availability/state-cert-v2/{epoch}` with a 5 s
   timeout; the node fetches the cert from peers and stores it, so the probe heals a node whose peers have the cert. 200
