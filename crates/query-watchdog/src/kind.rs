@@ -60,10 +60,13 @@ pub enum RangeKind {
     VidCommon,
 }
 
-/// Kinds probed at the last height of a chunk.
+/// Kinds probed at single heights: a light client proof at the last height of a chunk, the cert2 at
+/// the last block of each epoch. That cert2 is the only certificate that proves its epoch, and the
+/// leaf probes do not notice when it is missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, VariantArray)]
 pub enum PointKind {
     LcLeafProof,
+    BoundaryCert2,
 }
 
 /// Kinds probed once per epoch, with the chunk holding the epoch's root block.
@@ -98,6 +101,7 @@ pub enum DataKind {
     Block,
     VidCommon,
     LcLeafProof,
+    BoundaryCert2,
     StakeTable,
     StateCert,
     LcStakeTable,
@@ -119,6 +123,7 @@ impl DataKind {
             Self::Block => KindClass::Range(RangeKind::Block),
             Self::VidCommon => KindClass::Range(RangeKind::VidCommon),
             Self::LcLeafProof => KindClass::Point(PointKind::LcLeafProof),
+            Self::BoundaryCert2 => KindClass::Point(PointKind::BoundaryCert2),
             Self::StakeTable => KindClass::Epoch(EpochKind::StakeTable),
             Self::StateCert => KindClass::Epoch(EpochKind::StateCert),
             Self::LcStakeTable => KindClass::Epoch(EpochKind::LcStakeTable),
@@ -150,6 +155,7 @@ impl From<PointKind> for DataKind {
     fn from(kind: PointKind) -> Self {
         match kind {
             PointKind::LcLeafProof => Self::LcLeafProof,
+            PointKind::BoundaryCert2 => Self::BoundaryCert2,
         }
     }
 }
@@ -217,7 +223,11 @@ impl Probe {
                 }
             },
             Self::Point { kind, height } => match kind {
-                PointKind::LcLeafProof => format!("v1/light-client/leaf/{height}"),
+                // A node that deleted old signatures has no other proof for most old leaves.
+                PointKind::LcLeafProof => {
+                    format!("v1/light-client/leaf/{height}?inclusion=true")
+                },
+                PointKind::BoundaryCert2 => format!("v1/availability/cert2/{height}"),
             },
             Self::Epoch { kind, epoch } => {
                 let epoch = epoch.0;
@@ -300,14 +310,34 @@ pub fn probes(chunk: &Range<Height>, epochs: Epochs) -> Vec<Probe> {
         heights: chunk.clone(),
     });
     let last = Height(chunk.end.0.saturating_sub(1));
-    let points = PointKind::VARIANTS
-        .iter()
-        .map(|&kind| Probe::Point { kind, height: last });
+    let lc_leaf_proof = Probe::Point {
+        kind: PointKind::LcLeafProof,
+        height: last,
+    };
     let epoch_probes = match epochs {
         Epochs::Off => Vec::new(),
-        Epochs::On(config) => epoch_probes(chunk, last, config),
+        Epochs::On(config) => {
+            let mut probes = boundary_cert2_probes(chunk, config);
+            probes.extend(epoch_probes(chunk, last, config));
+            probes
+        },
     };
-    ranges.chain(points).chain(epoch_probes).collect()
+    ranges.chain([lc_leaf_proof]).chain(epoch_probes).collect()
+}
+
+/// Boundary cert2 probes of a chunk: the last block of every epoch, from the first epoch, that lies
+/// in it.
+fn boundary_cert2_probes(chunk: &Range<Height>, config: EpochConfig) -> Vec<Probe> {
+    let epoch_height = config.epoch_height.get();
+    let first = config.epoch_of(config.epoch_start_block).0;
+    (first.max(chunk.start.0.div_ceil(epoch_height))..)
+        .map(|epoch| Height(epoch.saturating_mul(epoch_height)))
+        .take_while(|&height| height < chunk.end)
+        .map(|height| Probe::Point {
+            kind: PointKind::BoundaryCert2,
+            height,
+        })
+        .collect()
 }
 
 /// Epoch probes of a chunk: every epoch whose root block lies in it, from the first epoch (`+ 2`
@@ -357,7 +387,7 @@ mod tests {
         Height(range.start)..Height(range.end)
     }
 
-    /// The range kinds cover the chunk; the point kinds only its last height.
+    /// The range kinds cover the chunk; the light client proof only its last height.
     fn per_height(chunk: Range<u64>) -> Vec<Probe> {
         let last = Height(chunk.end - 1);
         let mut probes: Vec<_> = RangeKind::VARIANTS
@@ -367,12 +397,21 @@ mod tests {
                 heights: h(chunk.clone()),
             })
             .collect();
-        probes.extend(
-            PointKind::VARIANTS
-                .iter()
-                .map(|&kind| Probe::Point { kind, height: last }),
-        );
+        probes.push(Probe::Point {
+            kind: PointKind::LcLeafProof,
+            height: last,
+        });
         probes
+    }
+
+    fn boundary_cert2_probes(heights: &[u64]) -> Vec<Probe> {
+        heights
+            .iter()
+            .map(|&height| Probe::Point {
+                kind: PointKind::BoundaryCert2,
+                height: Height(height),
+            })
+            .collect()
     }
 
     fn epoch_probes(kinds: &[(EpochKind, u64)]) -> Vec<Probe> {
@@ -388,7 +427,8 @@ mod tests {
     #[test]
     fn probes_epochs() {
         // First epoch = ceil(61 / 30) = 3, `lc_stake_table` starts at 5. A stake table of epoch e
-        // is probed with the chunk holding block (e - 2) * 30, a state cert with e * 30.
+        // is probed with the chunk holding block (e - 2) * 30, a state cert and a boundary cert2
+        // with e * 30.
         #[allow(clippy::type_complexity)]
         let cases: Vec<(&str, Range<u64>, Epochs, Vec<Probe>)> = vec![
             ("no epochs", 0..100, Epochs::Off, per_height(0..100)),
@@ -404,6 +444,7 @@ mod tests {
                 EPOCHS,
                 [
                     per_height(60..100),
+                    boundary_cert2_probes(&[90]),
                     epoch_probes(&[(StakeTable, 4), (StakeTable, 5), (StateCert, 3)]),
                     epoch_probes(&[(LcStakeTable, 5)]),
                 ]
@@ -415,6 +456,7 @@ mod tests {
                 EPOCHS,
                 [
                     per_height(100..220),
+                    boundary_cert2_probes(&[120, 150, 180, 210]),
                     epoch_probes(&[
                         (StakeTable, 6),
                         (StakeTable, 7),
@@ -442,6 +484,7 @@ mod tests {
                 EPOCHS,
                 [
                     per_height(90..100),
+                    boundary_cert2_probes(&[90]),
                     epoch_probes(&[(StakeTable, 5), (StateCert, 3), (LcStakeTable, 5)]),
                 ]
                 .concat(),
@@ -509,11 +552,21 @@ mod tests {
 
     #[test]
     fn point_route_uses_the_height() {
-        let probe = Probe::Point {
-            kind: PointKind::LcLeafProof,
-            height: Height(1199),
+        let route = |kind| {
+            Probe::Point {
+                kind,
+                height: Height(1199),
+            }
+            .route()
         };
-        assert_eq!(probe.route(), "v1/light-client/leaf/1199");
+        assert_eq!(
+            route(PointKind::LcLeafProof),
+            "v1/light-client/leaf/1199?inclusion=true"
+        );
+        assert_eq!(
+            route(PointKind::BoundaryCert2),
+            "v1/availability/cert2/1199"
+        );
     }
 
     #[tokio::test]
@@ -546,7 +599,7 @@ mod tests {
 
     #[test]
     fn there_is_no_aggregate_kind() {
-        assert_eq!(DataKind::VARIANTS.len(), 7);
+        assert_eq!(DataKind::VARIANTS.len(), 8);
         let labels: Vec<&str> = DataKind::VARIANTS.iter().map(|&k| k.into()).collect();
         assert!(!labels.contains(&"aggregate"));
         let routes: Vec<String> = probes(&h(0..100), EPOCHS)

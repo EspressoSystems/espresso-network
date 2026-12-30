@@ -6,7 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use tokio::sync::watch;
 
 use crate::kind::Height;
@@ -111,6 +111,50 @@ impl HeaderJson {
     }
 }
 
+/// The protocol version of a v0.2+ header.
+#[derive(Deserialize)]
+pub struct HeaderVersionJson {
+    version: TaggedVersion,
+}
+
+#[derive(Deserialize)]
+struct TaggedVersion {
+    #[serde(rename = "Version")]
+    version: ProtocolVersion,
+}
+
+#[derive(PartialEq, PartialOrd, Deserialize)]
+struct ProtocolVersion {
+    major: u16,
+    minor: u16,
+}
+
+impl HeaderVersionJson {
+    /// Whether consensus finalized the block with a cert2, as it does from version 0.6 on.
+    pub fn has_cert2(&self) -> bool {
+        self.version.version >= ProtocolVersion { major: 0, minor: 6 }
+    }
+}
+
+/// A cert2, as far as it shows whether the node still has its signatures.
+#[derive(Deserialize)]
+pub struct Cert2Json {
+    /// `["<scheme tag>~<signatures>", <signer bits>]`.
+    signatures: Option<(String, IgnoredAny)>,
+}
+
+impl Cert2Json {
+    /// Whether the certificate proves anything. A node that lost the signatures still answers 200,
+    /// with the digest form of the certificate, which has a tag of its own.
+    pub fn has_signatures(&self) -> bool {
+        self.signatures.as_ref().is_some_and(|(signatures, _)| {
+            signatures
+                .split_once('~')
+                .is_some_and(|(tag, _)| !tag.ends_with("_QC_DIGEST"))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +221,25 @@ mod tests {
     #[test]
     fn the_route_names_the_height() {
         assert_eq!(header_route(Height(7)), "v1/availability/header/7");
+    }
+
+    /// Checked against the encodings that the node's own reference tests pin.
+    #[test]
+    fn only_a_certificate_in_digest_form_lacks_signatures() {
+        let has_signatures = |signatures: &str| {
+            serde_json::from_str::<Cert2Json>(&format!(r#"{{"signatures":{signatures}}}"#))
+                .unwrap()
+                .has_signatures()
+        };
+        assert!(has_signatures(include_str!(
+            "../../../data/v7/certificate_signatures.json"
+        )));
+        assert!(has_signatures(include_str!(
+            "../../../data/v8/certificate_signatures_slh_dsa.json"
+        )));
+        assert!(!has_signatures(include_str!(
+            "../../../data/v8/certificate_signatures_slh_dsa_digest.json"
+        )));
+        assert!(!has_signatures("null"));
     }
 }
