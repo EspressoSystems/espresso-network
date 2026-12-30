@@ -60,6 +60,7 @@ use super::common::{
     utils::{MockBlock, TestData},
 };
 use crate::{
+    cert_fetch::FETCH_GRACE,
     coordinator::Coordinator,
     helpers::test_upgrade_lock,
     message::{
@@ -668,11 +669,11 @@ impl DualKeyNode {
             client,
             EPOCH_HEIGHT,
             Duration::from_secs(60),
+            FETCH_GRACE,
             UpgradeSetup {
                 lock: test_upgrade_lock(),
                 config: UpgradeConfig::default(),
             },
-            None,
             mpsc::unbounded_channel().0,
         )
         .await;

@@ -50,11 +50,11 @@ pub use crate::bindings::{
     safe_exit_timelock::SafeExitTimelock,
     stake_table::StakeTable,
     stake_table_v2::{self, StakeTableV2},
-    stake_table_v3::{
+    stake_table_v3::{self, StakeTableV3},
+    stake_table_v4::{
         self, BN254::G2Point as G2PointSol, EdOnBN254::EdOnBN254Point as EdOnBN254PointSol,
-        StakeTableV3,
+        StakeTableV4,
     },
-    stake_table_v4::{self, StakeTableV4},
 };
 
 // For types that we need to interact with some functions but their bindings are not generated
@@ -183,26 +183,14 @@ impl From<LightClientV2Mock::votingStakeTableStateReturn> for StakeTableStateSol
     }
 }
 
-impl From<stake_table_v3::BN254::G1Point> for G1PointSol {
-    fn from(v: stake_table_v3::BN254::G1Point) -> Self {
+impl From<stake_table_v4::BN254::G1Point> for G1PointSol {
+    fn from(v: stake_table_v4::BN254::G1Point) -> Self {
         Self { x: v.x, y: v.y }
     }
 }
 
-impl From<G1PointSol> for stake_table_v3::BN254::G1Point {
+impl From<G1PointSol> for stake_table_v4::BN254::G1Point {
     fn from(v: G1PointSol) -> Self {
-        Self { x: v.x, y: v.y }
-    }
-}
-
-impl From<stake_table_v4::EdOnBN254::EdOnBN254Point> for EdOnBN254PointSol {
-    fn from(v: stake_table_v4::EdOnBN254::EdOnBN254Point) -> Self {
-        Self { x: v.x, y: v.y }
-    }
-}
-
-impl From<EdOnBN254PointSol> for stake_table_v4::EdOnBN254::EdOnBN254Point {
-    fn from(v: EdOnBN254PointSol) -> Self {
         Self { x: v.x, y: v.y }
     }
 }

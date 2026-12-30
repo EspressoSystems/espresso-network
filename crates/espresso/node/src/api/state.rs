@@ -4888,7 +4888,7 @@ mod tests {
         );
     }
 
-    /// Covers the four shapes and all seven arms: every version's vector must select the arm named
+    /// Covers the four shapes and all eight arms: every version's vector must select the arm named
     /// after it, and the proto message must carry exactly the fields v1 serializes, so neither a
     /// new protocol version nor a proto edit can add or drop a header field without failing here.
     /// A version may drop a field its shape still declares, which the shape then renders empty;
@@ -4903,6 +4903,7 @@ mod tests {
             ("v5", "HeaderV5", None),
             ("v6", "HeaderV5", None),
             ("v7", "HeaderV5", Some("builder_commitment")),
+            ("v8", "HeaderV5", Some("builder_commitment")),
         ] {
             let (header, fields) = reference_header(version);
             let mut expected = fields.clone();
@@ -5023,6 +5024,14 @@ mod tests {
                     );
                     assert_shared_fields!(&header);
                     "v7"
+                },
+                Header::V8(header) => {
+                    assert_eq!(
+                        header.builder_commitment, "",
+                        "0.8 carries no builder commitment"
+                    );
+                    assert_shared_fields!(&header);
+                    "v8"
                 },
             };
             assert_eq!(arm, version, "{version} header selected the {arm} arm");
@@ -6662,11 +6671,9 @@ mod tests {
     #[test]
     fn stake_table_events_carry_every_v1_field() {
         use espresso_types::{testing::TestValidator, v0_3::StakeTableEvent};
-        use hotshot_contract_adapter::sol_types::{
-            StakeTableV3::{
-                CommissionUpdated, Delegated, Undelegated, UndelegatedV2, ValidatorExitV2,
-            },
-            StakeTableV4::{ConsensusKeysUpdatedV4, SlhDsaKeyUpdated, ValidatorRegisteredV4},
+        use hotshot_contract_adapter::sol_types::StakeTableV4::{
+            CommissionUpdated, ConsensusKeysUpdatedV4, Delegated, SlhDsaKeyUpdated, Undelegated,
+            UndelegatedV2, ValidatorExitV2, ValidatorRegisteredV4,
         };
 
         let validator = TestValidator::random();
@@ -6711,7 +6718,7 @@ mod tests {
             validator.p2p_update("10.0.0.1:9000"),
             StakeTableEvent::RegisterV4(ValidatorRegisteredV4 {
                 account: validator.account,
-                schnorrVK: validator.schnorr_vk.into(),
+                schnorrVK: validator.schnorr_vk,
                 commission: 250,
                 schnorrSig: validator.schnorr_sig.clone(),
                 metadataUri: "https://example.com".to_string(),
@@ -6727,7 +6734,7 @@ mod tests {
             }),
             StakeTableEvent::KeyUpdateV4(ConsensusKeysUpdatedV4 {
                 account: validator.account,
-                schnorrVK: validator.schnorr_vk.into(),
+                schnorrVK: validator.schnorr_vk,
                 schnorrSig: validator.schnorr_sig.clone(),
                 slhDsaVK: [5; 32].into(),
                 slhDsaSig: slh_dsa_sig,

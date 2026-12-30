@@ -12,24 +12,25 @@ use hotshot_example_types::node_types::TestTypes;
 use hotshot_types::{
     data::{EpochNumber, ViewNumber},
     signature_key::BLSPubKey,
-    simple_certificate::Certificate2,
-    simple_vote::Vote2Data,
+    simple_certificate::{Certificate1, Certificate2, LightClientStateUpdateCertificateV2},
+    simple_vote::{QuorumData2, Vote2Data},
     traits::signature_key::SignatureKey,
     vote::HasViewNumber,
 };
 use tokio::time::timeout;
 
 use super::common::{
-    assertions::{any, is_cert2},
+    assertions::{any, is_cert2, is_epoch_root_certificates},
     harness::TestHarness,
     utils::{TestData, build_timeout_cert, timeout_cert_input},
 };
 use crate::{
     cert_fetch::{FETCH_GRACE, FETCH_RETRY},
+    cert_verifier::ValidCert,
     consensus::{ConsensusInput, DECIDE_BUFFER},
     message::{
         Message, MessageType, Validated,
-        certificate::{CertificateFetchMessage, FetchedCertificate},
+        certificate::{CertificateFetchMessage, EpochRootCertificate1, FetchedCertificate},
     },
 };
 
@@ -64,6 +65,40 @@ async fn a_late_answer_reaches_consensus() {
     )
     .await
     .expect("the late answer reaches consensus");
+}
+
+/// Catch-up can bring the root QC during the grace period. The node must
+/// still ask the announcer for the pair to propose on the root.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advance_during_grace_keeps_the_root_fetch_alive() {
+    let root = TestData::epoch_root().await;
+    let answer = FetchedCertificate::EpochRootCertificate1(Box::new(EpochRootCertificate1 {
+        cert1: root.cert1.clone(),
+        state_cert: root.state_cert.unwrap(),
+    }));
+    let id = answer.id();
+    let mut harness = TestHarness::new(0).await;
+
+    harness.message(from_peer(CertificateFetchMessage::Hint(id)));
+    harness.apply_and_process(ConsensusInput::AdvanceView(ValidCert::new(
+        root.cert1, id.epoch,
+    )));
+    assert!(
+        harness
+            .coordinator()
+            .consensus()
+            .cert1_in(id.view, id.epoch)
+            .is_some()
+    );
+
+    harness.process_for(2 * FETCH_GRACE).await;
+    harness.message(from_peer(CertificateFetchMessage::Response(answer)));
+    timeout(
+        Duration::from_secs(10),
+        harness.process_until(|inputs| any(inputs, is_epoch_root_certificates)),
+    )
+    .await
+    .expect("the pair reaches consensus");
 }
 
 /// A timeout certificate advances the local view without advancing the
@@ -121,6 +156,26 @@ async fn a_peer_whose_answer_awaits_its_stake_table_is_still_heard() {
     assert!(heard_after_answering(FetchedCertificate::Certificate2(parked)).await);
 }
 
+/// The same holds for the `Certificate1` of an epoch root, which waits with
+/// its state certificate in a verifier of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_epoch_root_answer_awaits_its_stake_table_is_still_heard() {
+    let data = QuorumData2 {
+        leaf_commit: Commitment::from_raw([7; 32]),
+        epoch: Some(EpochNumber::new(3)),
+        block_number: Some(25),
+    };
+    let view = ViewNumber::new(5);
+    let parked = EpochRootCertificate1 {
+        cert1: Certificate1::new(data, Commitment::from_raw([9; 32]), view, None, PhantomData),
+        state_cert: LightClientStateUpdateCertificateV2::genesis(),
+    };
+
+    assert!(
+        heard_after_answering(FetchedCertificate::EpochRootCertificate1(Box::new(parked))).await
+    );
+}
+
 /// A peer whose answer the verifier rejects is silenced: the node does not
 /// ask it for the next certificate it announces, and drops that answer.
 #[tokio::test(flavor = "multi_thread")]
@@ -130,6 +185,16 @@ async fn a_peer_whose_answer_is_rejected_is_silenced() {
     forged.signatures = views[0].cert2.signatures.clone();
 
     assert!(!heard_after_answering(FetchedCertificate::Certificate2(forged)).await);
+}
+
+/// So is a peer that answers a request for the `Certificate1` of an epoch
+/// root with the certificate alone: the node drops it, and at the peer's
+/// deadline has no copy left to verify.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_answers_with_a_root_certificate1_alone_is_silenced() {
+    let root = TestData::epoch_root().await;
+
+    assert!(!heard_after_answering(FetchedCertificate::Certificate1(root.cert1)).await);
 }
 
 /// Have the peer announce `first` and answer with it when asked, then let

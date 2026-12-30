@@ -17,6 +17,7 @@ client = [
     "dep:tokio",
     "espresso-types/node",
     "hotshot-contract-adapter",
+    "hotshot-types/openssl",
     "hotshot-query-service-types/sqlx",
     "hotshot-query-service-types/web",
 ]
