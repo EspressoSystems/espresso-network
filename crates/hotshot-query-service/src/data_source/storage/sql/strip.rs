@@ -25,7 +25,7 @@ use hotshot_metrics::{Gauge, Metrics};
 use hotshot_types::{
     data::{EpochNumber, digest_form::HasDigestForm, strip::StripSignatures},
     slh_dsa::{ConsensusParameterSet, ParameterSet},
-    traits::{block_contents::BlockHeader, node_implementation::NodeType},
+    traits::{block_contents::BlockHeader, node_implementation::NodeType, signature_key::SchemeId},
     utils::epoch_from_block_number,
 };
 use tokio::time::sleep;
@@ -218,10 +218,7 @@ impl SqlStorage {
         else {
             return Ok(None);
         };
-        let first_height = stripped.map_or_else(
-            || (epoch_from_block_number(from, cfg.epoch_height) - 1) * cfg.epoch_height + 1,
-            |stripped| stripped.first_height,
-        );
+        let mut first_height = stripped.map(|stripped| stripped.first_height);
         loop {
             let epoch = epoch_from_block_number(from, cfg.epoch_height);
             if epoch > cfg.last_stripped_epoch(newest) {
@@ -229,13 +226,23 @@ impl SqlStorage {
             }
             let last = epoch * cfg.epoch_height;
             let mut tx = self.read().await?;
-            if let Some(reason) = tx.check_epoch_end::<Types>(last, epoch).await? {
-                return Ok(Some(UnprovenEpoch {
-                    height: last,
-                    reason,
-                }));
-            }
+            let scheme = match tx.check_epoch_end::<Types>(last, epoch).await? {
+                Ok(scheme) => scheme,
+                Err(reason) => {
+                    return Ok(Some(UnprovenEpoch {
+                        height: last,
+                        reason,
+                    }));
+                },
+            };
             drop(tx);
+            // The first 0.8 epochs still have BLS certificates. None of them is deleted, so these
+            // epochs do not count as stripped.
+            if scheme == SchemeId::Bls && first_height.is_none() {
+                from = last + 1;
+                continue;
+            }
+            let first_height = *first_height.get_or_insert(last + 1 - cfg.epoch_height);
             tracing::info!(epoch, from, last, "deleting the signatures of an epoch");
             let stripped = StrippedHeight {
                 first_height,
@@ -516,8 +523,8 @@ impl<Mode: TransactionMode> Transaction<Mode> {
         }
     }
 
-    /// Why the stored cert2 does not prove the stored leaf at `height`, the last block of `epoch`,
-    /// or `None` if it does.
+    /// The scheme of the stored cert2 at `height`, the last block of `epoch`, or why it does not
+    /// prove the stored leaf there.
     ///
     /// The view of the cert2 may be later than the one of the leaf, as the last block of an epoch
     /// can be voted on again. The signatures are compared with their digest in the cert2, and not
@@ -526,32 +533,37 @@ impl<Mode: TransactionMode> Transaction<Mode> {
         &mut self,
         height: u64,
         epoch: u64,
-    ) -> anyhow::Result<Option<UnprovenReason>>
+    ) -> anyhow::Result<Result<SchemeId, UnprovenReason>>
     where
         Types: NodeType,
         Header<Types>: QueryableHeader<Types>,
         Payload<Types>: QueryablePayload<Types>,
     {
         let Some(leaf) = self.leaf_row::<Types>(height).await? else {
-            return Ok(Some(UnprovenReason::MissingLeaf));
+            return Ok(Err(UnprovenReason::MissingLeaf));
         };
         let Some(cert2) = self.load_cert2_row::<Types>(height).await? else {
-            return Ok(Some(UnprovenReason::MissingCert2));
+            return Ok(Err(UnprovenReason::MissingCert2));
         };
         if let Some(mismatch) = mismatch(&leaf, &cert2, epoch) {
-            return Ok(Some(UnprovenReason::MismatchedCert2(mismatch)));
+            return Ok(Err(UnprovenReason::MismatchedCert2(mismatch)));
         }
+        let scheme = if cert2.has_digest_form() {
+            SchemeId::SlhDsa
+        } else {
+            SchemeId::Bls
+        };
         let signatures = self
             .load_signatures(height, CertificateSource::Cert2)
             .await?;
         Ok(match cert2.restore_signatures(&signatures) {
-            Err(err) => Some(UnprovenReason::MismatchedCert2(format!(
+            Err(err) => Err(UnprovenReason::MismatchedCert2(format!(
                 "the stored signatures are not the ones it had: {err}"
             ))),
             Ok(cert2) if cert2.signatures.is_none() || cert2.has_digest_form() => {
-                Some(UnprovenReason::MissingCert2)
+                Err(UnprovenReason::MissingCert2)
             },
-            Ok(_) => None,
+            Ok(_) => Ok(scheme),
         })
     }
 
@@ -570,7 +582,6 @@ impl<Mode: TransactionMode> Transaction<Mode> {
 
 #[cfg(test)]
 mod test {
-    use hotshot_types::traits::signature_key::SchemeId;
     use pretty_assertions::assert_eq;
     use tokio::{spawn, time::timeout};
 
@@ -970,6 +981,47 @@ mod test {
         }
         assert_eq!(strip(&storage, 0).await, None);
         assert_eq!(stripped_height(&storage).await, Some(15));
+    }
+
+    /// After the upgrade to 0.8 the first epochs still sign with BLS. Their cert2s stay and do not
+    /// count as stripped, so that a missing one is still fetched.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_the_first_epochs_after_the_upgrade_are_not_stripped() {
+        let db = TmpDb::init().await;
+        let bls = chain_to(5, SchemeId::Bls).await;
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        let mut blocks = chain.blocks().to_vec();
+        for block in &mut blocks[..=5] {
+            // As good as a leaf with BLS certificates: there are no signatures beside it.
+            block.leaf = block.leaf.clone().into_digest_form();
+        }
+        let storage = storage_with(&db, &blocks).await;
+        let bls_cert2 = |height: usize| {
+            let mut cert2 = chain.cert2(&chain.blocks()[height]).unwrap();
+            cert2.signatures = bls.cert2(&bls.blocks()[height]).unwrap().signatures;
+            cert2
+        };
+        for height in 1..=5 {
+            store_cert2(&storage, height as u64, bls_cert2(height)).await;
+        }
+        store_cert2s(&storage, &chain, 6..=TIP).await;
+
+        // Only the BLS epoch is old enough.
+        assert_eq!(strip(&storage, 2).await, None);
+        assert_eq!(stripped_height(&storage).await, None);
+
+        assert_eq!(strip(&storage, 0).await, None);
+        let mut tx = storage.read().await.unwrap();
+        let stripped = tx.load_stripped_height().await.unwrap().unwrap();
+        assert_eq!((stripped.first_height, stripped.height), (6, 15));
+        for height in 1..=5 {
+            let cert2 = tx.load_cert2(height as u64).await.unwrap();
+            assert_eq!(cert2, Some(bls_cert2(height)));
+            assert!(!stripped.is_cert2_stripped(height as u64));
+        }
+        let cert2: Option<Certificate2<MockTypes>> = tx.load_cert2(6).await.unwrap();
+        assert_eq!(cert2, None);
+        assert!(stripped.is_cert2_stripped(6));
     }
 
     /// Epochs with BLS signatures are not checked, so their blocks may be missing.
