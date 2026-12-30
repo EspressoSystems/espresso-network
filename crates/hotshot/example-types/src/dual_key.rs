@@ -80,9 +80,9 @@ fn key_of(validator: &ValidatorConfig<TestTypesDualKey>, scheme: SchemeId) -> Co
         .expect("the validator's private key holds no SLH-DSA secret")
 }
 
-/// A membership of `quorum` and `da` that names them by their BLS keys before
-/// `switch_epoch` and by their SLH-DSA keys from it on.
-///
+/// With a scheduled switch, quorum and DA members use their SLH-DSA keys from that epoch.
+/// With no override, each decided root selects the quorum by its protocol version; the
+/// configured DA committee keeps its genesis keys.
 /// Each quorum validator's SLH-DSA key is registered for its BLS key, as its
 /// record on L1 would hold it.
 ///
@@ -97,7 +97,7 @@ pub fn switching_membership(
     da: &[ValidatorConfig<TestTypesDualKey>],
     epoch_height: u64,
     first_epoch: EpochNumber,
-    switch_epoch: EpochNumber,
+    switch_epoch: impl Into<Option<EpochNumber>>,
 ) -> DualKeyMembership {
     let membership = DualKeyMembership::new(
         peer_configs(quorum, SchemeId::Bls),
@@ -112,8 +112,13 @@ pub fn switching_membership(
             key_of(validator, SchemeId::SlhDsa),
         );
     }
-    membership.add_quorum_committee(switch_epoch, peer_configs(quorum, SchemeId::SlhDsa));
-    membership.add_da_committee(switch_epoch, peer_configs(da, SchemeId::SlhDsa));
+    let signing_quorum = peer_configs(quorum, SchemeId::SlhDsa);
+    if let Some(epoch) = switch_epoch.into() {
+        membership.add_quorum_committee(epoch, signing_quorum);
+        membership.add_da_committee(epoch, peer_configs(da, SchemeId::SlhDsa));
+    } else {
+        membership.set_signing_quorum(signing_quorum);
+    }
     membership
 }
 

@@ -20,16 +20,14 @@ use hotshot_contract_adapter::{
         EspToken::{EspTokenErrors, approveCall, transferCall},
         G1PointSol,
         RewardClaim::{RewardClaimErrors, claimRewardsCall},
-        StakeTableV3::{
-            StakeTableV3Errors, claimValidatorExitCall, claimWithdrawalCall, delegateCall,
-            deregisterValidatorCall, registerValidatorCall, registerValidatorV2Call,
-            registerValidatorV3Call, undelegateCall, updateCommissionCall, updateConsensusKeysCall,
-            updateConsensusKeysV2Call, updateMetadataUriCall, updateNetworkConfigCall,
-            updateP2pAddrCall, updateX25519KeyCall,
-        },
+        StakeTableV3::StakeTableV3Errors,
         StakeTableV4::{
-            StakeTableV4Errors, registerValidatorV4Call, updateConsensusKeysV4Call,
-            updateSlhDsaKeyCall,
+            StakeTableV4Errors, claimValidatorExitCall, claimWithdrawalCall, delegateCall,
+            deregisterValidatorCall, registerValidatorCall, registerValidatorV2Call,
+            registerValidatorV3Call, registerValidatorV4Call, undelegateCall, updateCommissionCall,
+            updateConsensusKeysCall, updateConsensusKeysV2Call, updateConsensusKeysV4Call,
+            updateMetadataUriCall, updateNetworkConfigCall, updateP2pAddrCall, updateSlhDsaKeyCall,
+            updateX25519KeyCall,
         },
     },
     stake_table::{StakeTableContractVersion, StateSignatureSol},
@@ -286,24 +284,26 @@ impl Transaction {
                         None,
                     )
                 },
+                // V4 deprecates `registerValidatorV3`, so its binding has no parameter names; the
+                // calldata is the same as V3's.
                 StakeTableContractVersion::V3 => (
                     stake_table,
-                    registerValidatorV3Call {
-                        blsVK: payload.bls_vk.into(),
-                        schnorrVK: payload.schnorr_vk.into(),
-                        blsSig: G1PointSol::from(payload.bls_signature).into(),
-                        schnorrSig: StateSignatureSol::from(payload.schnorr_signature).into(),
-                        commission: commission.to_evm(),
-                        metadataUri: metadata_uri.to_string(),
-                        x25519Key: FixedBytes(
+                    registerValidatorV3Call::from((
+                        payload.bls_vk.into(),
+                        payload.schnorr_vk.into(),
+                        G1PointSol::from(payload.bls_signature).into(),
+                        StateSignatureSol::from(payload.schnorr_signature).into(),
+                        commission.to_evm(),
+                        metadata_uri.to_string(),
+                        FixedBytes(
                             x25519_key
                                 .context("V3 registration requires --x25519-key")?
                                 .as_bytes(),
                         ),
-                        p2pAddr: p2p_addr
+                        p2p_addr
                             .context("V3 registration requires --p2p-addr")?
                             .to_string(),
-                    }
+                    ))
                     .abi_encode()
                     .into(),
                     None,
@@ -364,7 +364,7 @@ impl Transaction {
             } => (
                 stake_table,
                 registerValidatorV4Call {
-                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk).into(),
+                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk),
                     schnorrSig: StateSignatureSol::from(schnorr_signature).into(),
                     commission: commission.to_evm(),
                     metadataUri: metadata_uri.to_string(),
@@ -385,7 +385,7 @@ impl Transaction {
             } => (
                 stake_table,
                 updateConsensusKeysV4Call {
-                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk).into(),
+                    schnorrVK: EdOnBN254PointSol::from(schnorr_vk),
                     schnorrSig: StateSignatureSol::from(schnorr_signature).into(),
                     slhDsaVK: slh_dsa_vk_word(&slh_dsa)?,
                     slhDsaSig: slh_dsa_sig_bytes(&slh_dsa),

@@ -161,22 +161,6 @@ impl TryFrom<[u8; 32]> for SecretKey {
     }
 }
 
-impl TryFrom<&str> for PublicKey {
-    type Error = InvalidPublicKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Ok(Self(cliquenet_types::x25519::PublicKey::try_from(s)?))
-    }
-}
-
-impl TryFrom<&str> for SecretKey {
-    type Error = InvalidSecretKey;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Ok(Self(cliquenet_types::x25519::SecretKey::try_from(s)?))
-    }
-}
-
 const X25519_PUBLIC_KEY: &str = "X25519_PK";
 
 impl TryFrom<TaggedBase64> for PublicKey {
@@ -198,6 +182,7 @@ impl TryFrom<PublicKey> for TaggedBase64 {
     }
 }
 
+/// Parses the TaggedBase64 form `X25519_PK~...`, which `Display` prints.
 impl FromStr for PublicKey {
     type Err = Tb64Error;
 
@@ -224,5 +209,14 @@ impl TryFrom<SecretKey> for TaggedBase64 {
 
     fn try_from(k: SecretKey) -> Result<Self, Self::Error> {
         TaggedBase64::new(X25519_SECRET_KEY, &k.as_bytes()[..])
+    }
+}
+
+/// Parses the TaggedBase64 form `X25519_SK~...`, as [`PublicKey`] parses `X25519_PK~...`.
+impl FromStr for SecretKey {
+    type Err = Tb64Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s.parse::<TaggedBase64>()?)
     }
 }

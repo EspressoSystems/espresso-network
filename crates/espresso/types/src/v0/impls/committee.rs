@@ -2055,6 +2055,85 @@ mod tests {
             .expect("genesis without duplicate keys")
     }
 
+    /// Keep the registered records fixed across the upgrade. Only the root version
+    /// selects the key, and each root may install only its R+2 committee.
+    #[tokio::test]
+    async fn signing_roots_select_the_committee_two_epochs_later() {
+        use hotshot_contract_adapter::stake_table::SlhDsaKeyBytes;
+        use hotshot_types::{addr::NetAddr, slh_dsa::SlhDsaPubKey, x25519};
+
+        use crate::v0_3::RegisteredValidator;
+
+        let slh_bytes = [7u8; 32];
+        let validator = RegisteredValidator {
+            slh_dsa_key: Some(SlhDsaKeyBytes::from(slh_bytes)),
+            x25519_key: Some(
+                x25519::Keypair::generated_from_seed_indexed([5; 32], 0)
+                    .unwrap()
+                    .public_key(),
+            ),
+            p2p_addr: Some(NetAddr::named("validator.test".to_owned(), 9000)),
+            ..RegisteredValidator::<BLSPubKey>::mock()
+        };
+        let bls = PubKey::Bls(validator.stake_table_key.unwrap());
+        let slh = PubKey::SlhDsa(SlhDsaPubKey::try_from(slh_bytes.as_slice()).unwrap());
+        let state = StakeTableState::new(
+            [(validator.account, validator)].into_iter().collect(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let hash = state.commit();
+        let mut fetcher = Fetcher::mock();
+        fetcher.replayed_state = Some(Arc::new(state));
+        *fetcher.initial_supply.write().await = Some(U256::from(1_000_000_000u64));
+        let committees = build_committees_with_fetcher(1, fetcher, EpochNumber::new(1));
+        let coordinator = EpochMembershipCoordinator::<SeqTypes>::new(
+            committees.clone(),
+            std::num::NonZeroU64::new(100).unwrap(),
+            &hotshot_example_types::storage_types::TestStorage::default(),
+        );
+
+        for (json, height, selected_epoch, expected_key) in [
+            (
+                include_str!("../../../../../../data/v7/header.json"),
+                95,
+                3,
+                bls,
+            ),
+            (
+                include_str!("../../../../../../data/v8/header.json"),
+                195,
+                4,
+                slh,
+            ),
+        ] {
+            let mut root: Header = serde_json::from_str(json).unwrap();
+            *root.height_mut() = height;
+            root.set_next_stake_table_hash(hash);
+            coordinator.add_epoch_root(root).await.unwrap();
+            let epoch = EpochNumber::new(selected_epoch);
+            let membership = coordinator.stake_table_for_epoch(epoch).unwrap();
+            assert_eq!(
+                membership
+                    .stake_table()
+                    .map(|peer| peer.stake_table_entry.stake_key)
+                    .collect::<Vec<_>>(),
+                [expected_key]
+            );
+            assert!(committees.snapshot(epoch + 1).is_none());
+        }
+        assert!(
+            coordinator
+                .stake_table_for_epoch(EpochNumber::new(3))
+                .unwrap()
+                .stake(&bls)
+                .is_some()
+        );
+    }
+
     /// Persistence stub holding stake tables for epochs 7 and 8, plus a DRB
     /// result and an epoch root header for epoch 7 only. `stored_headers`
     /// records headers written via `store_epoch_root`, independent of
@@ -4473,7 +4552,7 @@ mod tests {
             (
                 (1, 1),
                 crate::v0_3::StakeTableEvent::Delegate(
-                    hotshot_contract_adapter::sol_types::StakeTableV3::Delegated {
+                    hotshot_contract_adapter::sol_types::StakeTableV4::Delegated {
                         delegator: Address::ZERO,
                         validator: validator.account,
                         amount: U256::from(100),
@@ -5012,6 +5091,41 @@ mod tests {
         assert!(committees.snapshot(seven).is_none());
         assert!(snapshot.has_drb());
         assert!(snapshot.inner.committee.header.is_some());
+    }
+
+    /// `wait_for_stake_table` returns a stored table whose DRB result cannot be acquired: storage
+    /// holds none for epoch 8, no peer serves one, and the coordinator has no difficulty selector
+    /// to compute one with.
+    #[tokio::test]
+    async fn wait_for_stake_table_does_not_wait_for_the_drb() {
+        use hotshot_types::epoch_membership::ResidentEpochReadiness;
+
+        let store = MockStakeStore {
+            header: build_epoch_root_header().await,
+            stored_headers: Default::default(),
+            fail_next_store: Default::default(),
+        };
+        let fetcher = Fetcher::new(
+            Arc::new(crate::mock::MockStateCatchup::default()),
+            Arc::new(AsyncMutex::new(store)),
+            crate::L1Client::new(vec!["http://localhost:3331".parse().unwrap()])
+                .expect("Failed to create L1 client"),
+            crate::ChainConfig::default(),
+        );
+        // Epochs 6 and 7 are seeded, so the walk to epoch 8 is one storage read.
+        let committees = build_committees_with_fetcher(4, fetcher, EpochNumber::new(6));
+        let coordinator = coordinator_for(committees);
+        let epoch = EpochNumber::new(8);
+
+        coordinator
+            .wait_for_stake_table(epoch)
+            .await
+            .expect("the stake table of epoch 8 is stored");
+
+        assert_eq!(
+            coordinator.resident_readiness(epoch),
+            ResidentEpochReadiness::StakeTable
+        );
     }
 
     /// A prune below the cutoff keeps a table until the table above it is held, which is when it

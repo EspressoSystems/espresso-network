@@ -1,3 +1,4 @@
+mod credentials;
 mod lifecycle;
 mod push_task;
 mod rate_limit;
@@ -7,13 +8,14 @@ pub mod token;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use credentials::{TOKEN_LENGTH_HEADER, split_token_from_body};
 pub use lifecycle::{TelemetryHandle, TelemetryOptions, init, registry, set_registry};
 use prometheus::proto::{LabelPair, MetricFamily, MetricType};
 use prost::Message;
 use remote_write::{Label, Sample, TimeSeries, WriteRequest};
 pub use token::{
-    Token, TokenParseError, TokenVerifyError, UnauthenticatedToken, load_bls_signing_key,
-    parse_bls_signing_key,
+    SigningKey, Token, TokenParseError, TokenVerifyError, UnauthenticatedToken,
+    load_bls_signing_key, parse_bls_signing_key,
 };
 
 const NAME_LABEL: &str = "__name__";
