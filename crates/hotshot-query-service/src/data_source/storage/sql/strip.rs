@@ -91,6 +91,10 @@ impl SqlStorage {
     ///
     /// Each batch is one transaction that also moves the stripped height, so a run that is
     /// interrupted resumes where it stopped.
+    ///
+    /// On Postgres a write that began before a batch does not see the new stripped height, and can
+    /// commit signatures below it after the batch. Each run first deletes the ones that such writes
+    /// left. Until then they are only extra data, as they come with their certificates.
     pub async fn strip_signatures(&self, cfg: &StripCfg) -> anyhow::Result<Option<u64>> {
         let missing = self.strip_epochs(cfg).await?;
         let gauge = &self.strip_metrics.missing_cert2_height;
@@ -101,6 +105,9 @@ impl SqlStorage {
     async fn strip_epochs(&self, cfg: &StripCfg) -> anyhow::Result<Option<u64>> {
         ensure!(cfg.epoch_height > 0, "stripping signatures needs epochs");
         let stripped = self.load_stripped_height(cfg.epoch_height).await?;
+        if let Some(stripped) = stripped {
+            self.strip_leftovers(stripped).await?;
+        }
         let Some((mut from, newest)) = self.heights_to_strip(stripped).await? else {
             return Ok(None);
         };
@@ -164,34 +171,59 @@ impl SqlStorage {
         Ok(heights.map(|(_, newest)| (from, newest)))
     }
 
+    /// Delete what a write that overlapped an earlier batch stored below its stripped height.
+    async fn strip_leftovers(&self, stripped: StrippedHeight) -> anyhow::Result<()> {
+        let from = stripped.first_height;
+        let mut tx = self.read().await?;
+        let Some(height) = tx.first_height_with_rows(from, stripped).await? else {
+            return Ok(());
+        };
+        drop(tx);
+        tracing::info!(height, "deleting signatures stored during an earlier batch");
+        self.strip_blocks(height, stripped).await
+    }
+
     /// Strip the blocks from height `from` on, until `target` is the stripped height.
+    ///
+    /// Heights without anything to delete take no batch and no pause, as a node that fetched old
+    /// blocks from stripped peers has millions of them.
     async fn strip_blocks(&self, from: u64, target: StrippedHeight) -> anyhow::Result<()> {
         let mut from = from;
         while from <= target.height {
+            let mut tx = self.read().await?;
+            let first = tx.first_height_with_rows(from, target).await?;
+            drop(tx);
             let stripped = StrippedHeight {
-                height: min(from + BATCH_BLOCKS - 1, target.height),
+                height: first.map_or(target.height, |first| {
+                    min(first + BATCH_BLOCKS - 1, target.height)
+                }),
                 ..target
             };
-            with_retries("deleting signatures", || self.strip_batch(from, stripped)).await?;
-            self.strip_metrics.height.set(stripped.height as usize);
-            with_retries("vacuuming deleted signatures", || {
-                self.vacuum(self.vacuum_pages())
-            })
-            .await?;
+            let stored =
+                with_retries("deleting signatures", || self.strip_batch(from, stripped)).await?;
+            self.strip_metrics.height.set(stored as usize);
+            if first.is_some() {
+                with_retries("vacuuming deleted signatures", || {
+                    self.vacuum(self.vacuum_pages())
+                })
+                .await?;
+                sleep(BATCH_PAUSE).await;
+            }
             from = stripped.height + 1;
-            sleep(BATCH_PAUSE).await;
         }
         Ok(())
     }
 
-    async fn strip_batch(&self, from: u64, stripped: StrippedHeight) -> anyhow::Result<()> {
+    /// Strip one batch, and return the stripped height after it.
+    async fn strip_batch(&self, from: u64, stripped: StrippedHeight) -> anyhow::Result<u64> {
         let mut tx = self
             .prune_write()
             .await
             .context("opening transaction to delete signatures")?;
         tx.strip_batch(from, stripped).await?;
-        tx.save_stripped_height(stripped).await?;
-        tx.commit().await.context("committing deleted signatures")
+        let stored = tx.save_stripped_height(stripped).await?;
+        tx.commit().await.context("committing deleted signatures")?;
+        Ok(stored)
     }
 }
 
@@ -201,9 +233,22 @@ const DIGEST_TAG: &str = ConsensusParameterSet::CERTIFICATE_DIGEST_TAG;
 impl Transaction<Prune> {
     /// Delete the signatures and cert2s from height `from` on that are deleted once `stripped` is
     /// the stripped height.
+    ///
+    /// The signatures go first. On Postgres each statement sees what was committed before it, so a
+    /// cert2 that is stored between the two may stay, but only with its signatures. Without them it
+    /// would prove nothing, and a reader that looks for the earliest cert2 would find it before the
+    /// whole one that ends the epoch.
     async fn strip_batch(&mut self, from: u64, stripped: StrippedHeight) -> anyhow::Result<()> {
-        // Without its signatures a cert2 proves nothing, and a reader that looks for the earliest
-        // one would find it before the whole one that ends the epoch.
+        let signatures = query(
+            "DELETE FROM certificate_signatures WHERE height >= $1 AND height <= $2
+             AND (source <> 'cert2' OR height % $3 <> 0)",
+        )
+        .bind(from as i64)
+        .bind(stripped.height as i64)
+        .bind(stripped.epoch_height as i64)
+        .execute(self.as_mut())
+        .await
+        .context("deleting certificate signatures")?;
         let cert2s = query(
             "DELETE FROM cert2 WHERE height >= $1 AND height <= $2 AND height % $3 <> 0
              AND CAST(data AS TEXT) LIKE $4",
@@ -215,16 +260,6 @@ impl Transaction<Prune> {
         .execute(self.as_mut())
         .await
         .context("deleting cert2s")?;
-        let signatures = query(
-            "DELETE FROM certificate_signatures WHERE height >= $1 AND height <= $2
-             AND (source <> 'cert2' OR height % $3 <> 0)",
-        )
-        .bind(from as i64)
-        .bind(stripped.height as i64)
-        .bind(stripped.epoch_height as i64)
-        .execute(self.as_mut())
-        .await
-        .context("deleting certificate signatures")?;
         tracing::debug!(
             from,
             to = stripped.height,
@@ -237,6 +272,35 @@ impl Transaction<Prune> {
 }
 
 impl<Mode: TransactionMode> Transaction<Mode> {
+    /// The lowest height from `from` on with a row that is deleted once `stripped` is the stripped
+    /// height.
+    async fn first_height_with_rows(
+        &mut self,
+        from: u64,
+        stripped: StrippedHeight,
+    ) -> anyhow::Result<Option<u64>> {
+        let (signatures, cert2) = query_as::<(Option<i64>, Option<i64>)>(
+            "SELECT (SELECT MIN(height) FROM certificate_signatures
+                      WHERE height >= $1 AND height <= $2
+                        AND (source <> 'cert2' OR height % $3 <> 0)),
+                    (SELECT MIN(height) FROM cert2
+                      WHERE height >= $1 AND height <= $2 AND height % $3 <> 0
+                        AND CAST(data AS TEXT) LIKE $4)",
+        )
+        .bind(from as i64)
+        .bind(stripped.height as i64)
+        .bind(stripped.epoch_height as i64)
+        .bind(format!("%{DIGEST_TAG}%"))
+        .fetch_one(self.as_mut())
+        .await
+        .context("looking for signatures to delete")?;
+        Ok(signatures
+            .into_iter()
+            .chain(cert2)
+            .min()
+            .map(|height| height as u64))
+    }
+
     /// The lowest height at or above `from` with signatures and the height of the newest block, if
     /// there are both.
     async fn signed_heights(&mut self, from: u64) -> anyhow::Result<Option<(u64, u64)>> {
@@ -277,8 +341,12 @@ mod test {
         traits::signature_key::SchemeId,
     };
     use pretty_assertions::assert_eq;
+    use tokio::{spawn, time::timeout};
 
-    use super::{super::testing::TmpDb, *};
+    use super::{
+        super::{Backend as _, Db, DbKind, testing::TmpDb},
+        *,
+    };
     use crate::{
         availability::LeafId,
         data_source::storage::{
@@ -392,6 +460,105 @@ mod test {
         assert_stripped_to(&storage, &chain, Some(10)).await;
     }
 
+    /// A write that began before a batch may commit rows of the batch's blocks while the batch runs.
+    /// They come with their signatures, and the next run deletes them.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_a_write_that_overlaps_a_batch_is_stripped_later() {
+        if Db::KIND == DbKind::Sqlite {
+            // A batch and a write wait for each other from their start.
+            return;
+        }
+        let db = TmpDb::init().await;
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        let blocks = chain.blocks();
+        let without_7 = [&blocks[..7], &blocks[8..]].concat();
+        let storage = storage_with(&db, &without_7).await;
+        store_cert2s(&storage, &chain, (1..=TIP).filter(|height| *height != 7)).await;
+        assert_eq!(storage.strip_signatures(&retaining(2)).await.unwrap(), None);
+
+        // The write reads the stripped height, which is 5, and stores block 7.
+        let mut write = storage.write().await.unwrap();
+        write.insert_leaf_range([&blocks[7].leaf]).await.unwrap();
+        let cert2 = chain.cert2(&blocks[7]).unwrap();
+        write.insert_cert2(7, cert2.clone()).await.unwrap();
+
+        // It commits while the batch waits for a lock to delete the cert2s.
+        let mut lock = storage.write().await.unwrap();
+        query("SELECT height FROM cert2 WHERE height = 8 FOR UPDATE")
+            .execute(lock.as_mut())
+            .await
+            .unwrap();
+        let run = spawn({
+            let storage = storage.clone();
+            async move { storage.strip_signatures(&retaining(1)).await }
+        });
+        wait_for_blocked_delete(&storage).await;
+        write.commit().await.unwrap();
+        lock.revert().await;
+        assert_eq!(run.await.unwrap().unwrap(), None);
+
+        let mut tx = storage.read().await.unwrap();
+        assert_eq!(tx.load_earliest_cert2(6).await.unwrap(), Some(cert2));
+        drop(tx);
+        assert_eq!(storage.strip_signatures(&retaining(1)).await.unwrap(), None);
+        assert_stripped_to(&storage, &chain, Some(10)).await;
+    }
+
+    /// The same when the write commits after the batch, which takes no more than a slow write.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_a_write_that_outlasts_a_batch_is_stripped_later() {
+        if Db::KIND == DbKind::Sqlite {
+            return;
+        }
+        let db = TmpDb::init().await;
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        let blocks = chain.blocks();
+        let storage = storage_with(&db, &[&blocks[..7], &blocks[8..]].concat()).await;
+        store_cert2s(&storage, &chain, (1..=TIP).filter(|height| *height != 7)).await;
+
+        let mut write = storage.write().await.unwrap();
+        write.insert_leaf_range([&blocks[7].leaf]).await.unwrap();
+        let cert2 = chain.cert2(&blocks[7]).unwrap();
+        write.insert_cert2(7, cert2).await.unwrap();
+        assert_eq!(storage.strip_signatures(&retaining(0)).await.unwrap(), None);
+        write.commit().await.unwrap();
+        assert!(
+            signature_rows(&storage, 7)
+                .await
+                .iter()
+                .any(|row| row.0 == 7)
+        );
+
+        assert_eq!(storage.strip_signatures(&retaining(0)).await.unwrap(), None);
+        assert_stripped_to(&storage, &chain, Some(15)).await;
+    }
+
+    /// Blocks without anything to delete do not cost a pause each: at 10 blocks for a pause, the
+    /// epoch here takes over four minutes.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_blocks_without_signatures_are_skipped() {
+        let db = TmpDb::init().await;
+        let storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        let target = StrippedHeight {
+            first_height: 1,
+            height: 10_000,
+            epoch_height: 10_000,
+        };
+        let chain = chain_to(TIP, SchemeId::SlhDsa).await;
+        store_cert2(&storage, 5_000, chain.cert2(&chain.blocks()[7]).unwrap()).await;
+        timeout(Duration::from_secs(60), storage.strip_blocks(1, target))
+            .await
+            .expect("skips the blocks without signatures")
+            .unwrap();
+
+        let mut tx = storage.read().await.unwrap();
+        assert_eq!(tx.load_stripped_height().await.unwrap(), Some(target));
+        drop(tx);
+        assert_eq!(signature_rows(&storage, 0).await, []);
+    }
+
     /// Epochs with BLS signatures, which come first, keep every row.
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn test_bls_certificates_are_not_stripped() {
@@ -488,6 +655,29 @@ mod test {
         };
         storage.strip_signatures(&cfg).await.unwrap_err();
         assert_stripped_to(&storage, &chain, Some(10)).await;
+    }
+
+    /// Waits until a `DELETE FROM cert2` waits for a lock.
+    async fn wait_for_blocked_delete(storage: &SqlStorage) {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let mut tx = storage.read().await.unwrap();
+                let (blocked,) = query_as::<(i64,)>(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM cert2%'",
+                )
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+                if blocked > 0 {
+                    return;
+                }
+                drop(tx);
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the batch did not reach the lock");
     }
 
     async fn chain_to(tip: u64, scheme: SchemeId) -> MockChain {
