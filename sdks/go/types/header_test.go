@@ -112,7 +112,68 @@ func TestHeader0_8(t *testing.T) {
 	require.Equal(t, common_types.Version{Major: 0, Minor: 8}, header.Version())
 	require.Equal(t, uint64(42), header.GetBlockHeight())
 	require.Nil(t, header.GetBuilderCommitment())
-	requireCommitment(t, header, "BLOCK~t47tZILerFugnNE7EkZ0psJoi71QcjsCtmu-KwT4DgPp")
+	require.Equal(t,
+		"COMMIT~AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQGG",
+		header.(*Header0_8).GetParentLeafCommitment().String())
+	requireCommitment(t, header, "BLOCK~GwpWInBCADI_crkcFEv8kaoTzLu-c5JjxXwjIIeBv8OL")
+}
+
+func TestHeader0_8RequiresParentLeafCommitment(t *testing.T) {
+	err := unmarshalEditedHeader(t, "v8", func(_, fields map[string]any) {
+		delete(fields, "parent_leaf_commitment")
+	})
+	require.ErrorContains(t, err, "Field parent_leaf_commitment of type Header is required")
+}
+
+// Dropping the field would make `Commit` return a wrong value without an error.
+func TestHeaderRejectsUnknownField(t *testing.T) {
+	objects := [][]string{
+		{}, // the header itself
+		{"chain_config", "chain_config", "Left"},
+		{"l1_finalized"},
+		{"ns_table"},
+		{"fee_info"},
+		{"builder_signature"},
+	}
+	for _, version := range []string{"v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"} {
+		for _, path := range objects {
+			err := unmarshalEditedHeader(t, version, func(_, fields map[string]any) {
+				object := fields
+				for _, name := range path {
+					object = object[name].(map[string]any)
+				}
+				object["new_field"] = 1
+			})
+			require.ErrorContains(t, err, `unknown field "new_field"`, "%s %v", version, path)
+		}
+	}
+}
+
+// 0.1 headers have no version, so a header that names it is unknown too.
+func TestHeaderRejectsUnknownVersion(t *testing.T) {
+	for _, minor := range []int{1, 9} {
+		err := unmarshalEditedHeader(t, "v8", func(header, _ map[string]any) {
+			header["version"] = map[string]any{"Version": map[string]any{"major": 0, "minor": minor}}
+		})
+		require.ErrorContains(t, err, "unknown header version")
+	}
+}
+
+// Decode the reference header of `version` after `edit`, which gets the whole header and its
+// fields; for 0.1 they are the same object.
+func unmarshalEditedHeader(t *testing.T, version string, edit func(header, fields map[string]any)) error {
+	data, err := os.ReadFile("../../../data/" + version + "/header.json")
+	require.NoError(t, err)
+	var header map[string]any
+	require.NoError(t, json.Unmarshal(data, &header))
+	fields, ok := header["fields"].(map[string]any)
+	if !ok {
+		fields = header
+	}
+	edit(header, fields)
+	data, err = json.Marshal(header)
+	require.NoError(t, err)
+	return json.Unmarshal(data, new(HeaderImpl))
 }
 
 // A header from mainnet, which runs 0.6, against the hash the query service reports for its

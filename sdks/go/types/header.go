@@ -197,11 +197,10 @@ func parseHeader(data []byte) (HeaderInterface, error) {
 		header = new(v06.Header)
 	case 7:
 		header = new(v07.Header)
-	default:
-		// A version this SDK does not know yet is read through the newest shape it does, as each
-		// upgrade so far has kept the fields of the one before. `Version` and `Commit` then
-		// report that shape's version, not the header's.
+	case 8:
 		header = new(v08.Header)
+	default:
+		return nil, fmt.Errorf("unknown header version %d.%d: upgrade the SDK", version.Major, version.Minor)
 	}
 	if err := json.Unmarshal(rawHeader.Fields, header); err != nil {
 		return nil, err

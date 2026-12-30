@@ -137,6 +137,7 @@ impl MockChain {
             timestamp_millis: timestamp * 1000,
             random: 0,
             version: NEW_PROTOCOL_VERSION,
+            parent_leaf_commitment: parent.commit().into(),
         };
         let leaf = Leaf2::from_quorum_proposal(&QuorumProposalWrapper {
             proposal: QuorumProposal2 {

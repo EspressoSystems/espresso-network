@@ -2,7 +2,6 @@ package v0_5
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 
 	common_types "github.com/EspressoSystems/espresso-network/sdks/go/types/common"
@@ -110,7 +109,7 @@ func (h *Header) UnmarshalJSON(b []byte) error {
 	}
 
 	var dec Dec
-	if err := json.Unmarshal(b, &dec); err != nil {
+	if err := common_types.UnmarshalStrict(b, &dec); err != nil {
 		return err
 	}
 

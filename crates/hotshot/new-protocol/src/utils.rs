@@ -513,6 +513,7 @@ mod test {
                     timestamp_millis: 0,
                     random: 0,
                     version,
+                    parent_leaf_commitment: justify_qc.data().leaf_commit.into(),
                 },
                 view_number: ViewNumber::new(view),
                 epoch: Some(EpochNumber::new(epoch)),

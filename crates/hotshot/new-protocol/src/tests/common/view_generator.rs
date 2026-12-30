@@ -142,6 +142,7 @@ impl TestViewGenerator {
             metadata,
             random: thread_rng().gen_range(0..=u64::MAX),
             version,
+            parent_leaf_commitment: last.leaf.commit().into(),
         };
         self.propose(
             view_number,

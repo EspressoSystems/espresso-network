@@ -4891,23 +4891,29 @@ mod tests {
     /// Covers the four shapes and all eight arms: every version's vector must select the arm named
     /// after it, and the proto message must carry exactly the fields v1 serializes, so neither a
     /// new protocol version nor a proto edit can add or drop a header field without failing here.
-    /// A version may drop a field its shape still declares, which the shape then renders empty;
-    /// the table names that field so the check stays exact for the rest.
+    /// A shape may declare a field that one of its versions does not carry, which it then renders
+    /// empty or absent; the table names those fields so the check stays exact for the rest.
     #[test]
     fn every_header_version_maps_to_its_arm_and_fields() {
-        for (version, shape, dropped) in [
-            ("v1", "HeaderV1", None),
-            ("v2", "HeaderV1", None),
-            ("v3", "HeaderV3", None),
-            ("v4", "HeaderV4", None),
-            ("v5", "HeaderV5", None),
-            ("v6", "HeaderV5", None),
-            ("v7", "HeaderV5", Some("builder_commitment")),
-            ("v8", "HeaderV5", Some("builder_commitment")),
-        ] {
+        let table: [(&str, &str, &[&str]); 8] = [
+            ("v1", "HeaderV1", &[]),
+            ("v2", "HeaderV1", &[]),
+            ("v3", "HeaderV3", &[]),
+            ("v4", "HeaderV4", &[]),
+            ("v5", "HeaderV5", &["parent_leaf_commitment"]),
+            ("v6", "HeaderV5", &["parent_leaf_commitment"]),
+            (
+                "v7",
+                "HeaderV5",
+                &["builder_commitment", "parent_leaf_commitment"],
+            ),
+            ("v8", "HeaderV5", &["builder_commitment"]),
+        ];
+        for (version, shape, not_carried) in table {
             let (header, fields) = reference_header(version);
             let mut expected = fields.clone();
-            if let Some(field) = dropped {
+            for field in not_carried {
+                assert!(expected.get(field).is_none(), "{version} carries {field}");
                 expected[field] = String::new().into();
             }
             assert_same_fields(shape, &expected);
@@ -5010,11 +5016,13 @@ mod tests {
                 Header::V5(header) => {
                     assert_builder_commitment!(&header);
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v5"
                 },
                 Header::V6(header) => {
                     assert_builder_commitment!(&header);
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v6"
                 },
                 Header::V7(header) => {
@@ -5023,6 +5031,7 @@ mod tests {
                         "0.7 carries no builder commitment"
                     );
                     assert_shared_fields!(&header);
+                    assert_eq!(header.parent_leaf_commitment, None);
                     "v7"
                 },
                 Header::V8(header) => {
@@ -5031,6 +5040,10 @@ mod tests {
                         "0.8 carries no builder commitment"
                     );
                     assert_shared_fields!(&header);
+                    assert_eq!(
+                        header.parent_leaf_commitment.as_deref().unwrap(),
+                        fields["parent_leaf_commitment"].as_str().unwrap()
+                    );
                     "v8"
                 },
             };
@@ -5041,7 +5054,10 @@ mod tests {
     #[test]
     fn v6_header_mirrors_the_reference_vector() {
         let (header, fields) = reference_header("v6");
-        assert_same_fields("HeaderV5", &fields);
+        let mut expected = fields.clone();
+        // The shape declares it for 0.8.
+        expected["parent_leaf_commitment"] = String::new().into();
+        assert_same_fields("HeaderV5", &expected);
         let proto::HeaderResponse { header: converted } = (&header).into();
         let Some(proto::header_response::Header::V6(converted)) = converted else {
             panic!("a 0.6 header must convert to the V6 arm, got {converted:?}");
