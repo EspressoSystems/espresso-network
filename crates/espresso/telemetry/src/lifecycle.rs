@@ -1,8 +1,8 @@
 //! In-process OTel logs export plus a periodic Prometheus remote-write push for
-//! metrics. Both pipelines share one six-month BLS-BN254 JWT minted from the
-//! staking key. Tracing events go through an OTLP/HTTP batch exporter; an
-//! externally supplied `prometheus::Registry` is scraped on a tokio interval and
-//! POSTed to `/api/v1/write` as snappy-compressed protobuf.
+//! metrics. Both pipelines share one six-month JWT signed with the node's BLS
+//! key, its SLH-DSA key, or both. Tracing events go through an OTLP/HTTP batch
+//! exporter; an externally supplied `prometheus::Registry` is scraped on a tokio
+//! interval and POSTed to `/api/v1/write` as snappy-compressed protobuf.
 //!
 //! Failure modes:
 //! - Proxy down: `BatchLogProcessor` queue fills (~2k records) then drops;
@@ -21,7 +21,6 @@ use std::{
 use anyhow::Context;
 use clap::Parser;
 use derivative::Derivative;
-use jf_signature::bls_over_bn254::{SignKey, VerKey};
 use opentelemetry::KeyValue;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{Compression, LogExporter, Protocol, WithExportConfig, WithHttpConfig};
@@ -33,20 +32,27 @@ use tracing_subscriber::{EnvFilter, Layer, registry::LookupSpan};
 use url::Url;
 
 use crate::{
-    UnauthenticatedToken, push_task, redact_exporter::RedactingLogExporter, remote_write::Label,
+    SigningKey, UnauthenticatedToken,
+    credentials::{Credentials, bearer},
+    push_task,
+    redact_exporter::RedactingLogExporter,
+    remote_write::Label,
 };
 
 const SERVICE_NAME: &str = "espresso-node";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-const PUBKEY_SLUG_LEN: usize = 24;
+/// Characters of the key itself that an instance id keeps, after the tag that names the scheme.
+const PUBKEY_SLUG_KEY_LEN: usize = 12;
 
-fn pubkey_slug(staking_key: &SignKey) -> String {
-    VerKey::from(staking_key)
-        .to_string()
-        .chars()
-        .take(PUBKEY_SLUG_LEN)
-        .collect()
+/// The tag of a tagged public key and the start of the key.
+///
+/// The tags differ in length, so a slug of fixed length would cut an SLH-DSA key inside its tag
+/// and give every node the same one.
+fn pubkey_slug(pubkey: &str) -> &str {
+    let tag_len = pubkey.find('~').map_or(0, |separator| separator + 1);
+    let len = (tag_len + PUBKEY_SLUG_KEY_LEN).min(pubkey.len());
+    &pubkey[..len]
 }
 
 fn segment(value: Option<&str>) -> String {
@@ -56,12 +62,12 @@ fn segment(value: Option<&str>) -> String {
     }
 }
 
-fn instance_id(company: Option<&str>, node: Option<&str>, staking_key: &SignKey) -> String {
+fn instance_id(company: Option<&str>, node: Option<&str>, pubkey: &str) -> String {
     format!(
         "{}-{}-{}",
         segment(company),
         segment(node),
-        pubkey_slug(staking_key)
+        pubkey_slug(pubkey)
     )
     .to_lowercase()
 }
@@ -173,14 +179,14 @@ struct MetricsPushHandle {
 }
 
 /// Owns the OTel logger provider and, optionally, the metrics push task, so
-/// both flush on graceful shutdown. Stashes the JWT and endpoint so the push
+/// both flush on graceful shutdown. Stashes the token and endpoint so the push
 /// task can be spawned later via [`TelemetryHandle::attach_metrics_push`] once
 /// the API setup has built the `Registry`.
 pub struct TelemetryHandle {
     /// `None` when only metrics are enabled (logs pipeline disabled).
     logger_provider: Option<SdkLoggerProvider>,
     log_filter: String,
-    jwt: String,
+    credentials: Credentials,
     endpoint: String,
     metrics_interval: Duration,
     metrics_push: Option<MetricsPushHandle>,
@@ -257,7 +263,7 @@ impl TelemetryHandle {
             },
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let jwt = self.jwt.clone();
+        let credentials = self.credentials.clone();
         let interval = self.metrics_interval;
         let rate_limit_warned = self.rate_limit_warned.clone();
         let telemetry_log_filter = self.telemetry_log_filter.clone();
@@ -281,7 +287,7 @@ impl TelemetryHandle {
                 rt.block_on(push_task::run(
                     registry,
                     push_endpoint,
-                    jwt,
+                    credentials,
                     interval,
                     external_labels,
                     rate_limit_warned,
@@ -346,9 +352,9 @@ impl TelemetryHandle {
 /// JWT mint failure). The returned warnings are produced before any subscriber is
 /// installed; callers MUST replay them via `tracing::warn!` afterward or they are
 /// lost.
-pub fn init(
+pub fn init<'a>(
     opts: &TelemetryOptions,
-    staking_key: &SignKey,
+    signing_key: impl Into<SigningKey<'a>>,
     node_name: Option<&str>,
     company_name: Option<&str>,
     endpoint: &Url,
@@ -371,9 +377,9 @@ pub fn init(
         ));
     }
 
-    let jwt = UnauthenticatedToken::generate_with(staking_key, node_name, company_name)
-        .context("mint telemetry JWT")?
-        .encode();
+    let token = UnauthenticatedToken::generate_with(signing_key, node_name, company_name)
+        .context("mint telemetry JWT")?;
+    let credentials = Credentials::new(token.encode());
 
     // Both signals share this base URL. Reject non-http(s) so the metrics push
     // can't silently no-op later.
@@ -388,10 +394,14 @@ pub fn init(
     let telemetry_log_filter: Arc<String> = Arc::new(opts.log_filter.clone());
     let rate_limit_warned: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
-    let instance = instance_id(company_name, node_name, staking_key);
+    let instance = instance_id(company_name, node_name, token.instance_key());
 
     let logger_provider = if logs_on {
-        Some(build_logger_provider(jwt.clone(), &endpoint, &instance)?)
+        Some(build_logger_provider(
+            credentials.clone(),
+            &endpoint,
+            &instance,
+        )?)
     } else {
         None
     };
@@ -410,7 +420,7 @@ pub fn init(
     let mut handle = TelemetryHandle {
         logger_provider,
         log_filter: opts.log_filter.clone(),
-        jwt,
+        credentials,
         endpoint,
         metrics_interval,
         metrics_push: None,
@@ -428,24 +438,25 @@ pub fn init(
 }
 
 fn build_logger_provider(
-    jwt: String,
+    credentials: Credentials,
     endpoint: &str,
     instance: &str,
 ) -> anyhow::Result<SdkLoggerProvider> {
     let logs_endpoint = format!("{}/v1/logs", endpoint.trim_end_matches('/'));
-
-    let mut headers = HashMap::new();
-    headers.insert("authorization".to_string(), format!("Bearer {jwt}"));
 
     // Logs are highly compressible; gzip keeps flush payloads small.
     let exporter = LogExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .with_compression(Compression::Gzip)
-        .with_endpoint(logs_endpoint)
-        .with_headers(headers)
-        .build()
-        .context("build OTLP log exporter")?;
+        .with_endpoint(logs_endpoint);
+    let exporter = match credentials {
+        Credentials::Header(jwt) => {
+            exporter.with_headers(HashMap::from([("authorization".to_string(), bearer(&jwt))]))
+        },
+        Credentials::Body(token) => exporter.with_http_client(token.log_export_client()?),
+    };
+    let exporter = exporter.build().context("build OTLP log exporter")?;
 
     let resource = Resource::builder()
         .with_service_name(SERVICE_NAME)
@@ -459,6 +470,7 @@ fn build_logger_provider(
 
 #[cfg(test)]
 mod tests {
+    use hotshot_types::slh_dsa::{SlhDsaPrivKey, SlhDsaPubKey};
     use jf_signature::{SignatureScheme, bls_over_bn254::BLSOverBN254CurveSignatureScheme};
 
     use super::*;
@@ -467,9 +479,10 @@ mod tests {
     fn instance_id_appends_pubkey_slug() {
         let key = BLSOverBN254CurveSignatureScheme::key_gen(&(), &mut rand::thread_rng())
             .unwrap()
-            .0;
+            .1
+            .to_string();
         let slug = pubkey_slug(&key);
-        assert_eq!(slug.len(), PUBKEY_SLUG_LEN);
+        assert_eq!(slug.len(), 24);
         assert!(slug.starts_with("BLS_VER_KEY~"));
 
         let slug = slug.to_lowercase();
@@ -482,5 +495,23 @@ mod tests {
             instance_id(Some("  "), Some("node-1"), &key),
             format!("unk-node-1-{slug}")
         );
+    }
+
+    #[test]
+    fn pubkey_slug_of_an_slh_dsa_key_keeps_key_characters() {
+        let key = || SlhDsaPrivKey::generate().unwrap().public_key().to_string();
+        let (first, second) = (key(), key());
+
+        let slug = pubkey_slug(&first);
+        let (tag, start) = slug.split_once('~').unwrap();
+        assert_eq!(tag, SlhDsaPubKey::TAG);
+        assert_eq!(start.len(), PUBKEY_SLUG_KEY_LEN);
+        assert_ne!(slug, pubkey_slug(&second));
+    }
+
+    #[test]
+    fn pubkey_slug_of_an_untagged_or_short_key_is_its_start() {
+        assert_eq!(pubkey_slug("0123456789abcdef"), "0123456789ab");
+        assert_eq!(pubkey_slug("TAG~abc"), "TAG~abc");
     }
 }

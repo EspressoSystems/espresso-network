@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt, str::FromStr};
 
 use ed25519_compact::x25519;
 #[cfg(feature = "serde")]
@@ -176,10 +176,10 @@ impl TryFrom<&[u8]> for SecretKey {
     }
 }
 
-impl TryFrom<&str> for PublicKey {
-    type Error = InvalidPublicKey;
+impl FromStr for PublicKey {
+    type Err = InvalidPublicKey;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         bs58::decode(s)
             .into_vec()
             .map_err(|_| InvalidPublicKey(()))
@@ -187,10 +187,10 @@ impl TryFrom<&str> for PublicKey {
     }
 }
 
-impl TryFrom<&str> for SecretKey {
-    type Error = InvalidSecretKey;
+impl FromStr for SecretKey {
+    type Err = InvalidSecretKey;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         bs58::decode(s)
             .into_vec()
             .map_err(|_| InvalidSecretKey(()))

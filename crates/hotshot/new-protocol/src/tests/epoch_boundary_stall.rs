@@ -1784,6 +1784,135 @@ async fn first_block_carrying_a_revotes_commit_decides_the_boundary_block() {
     );
 }
 
+/// A node that decided the boundary block by a re-vote's certificates alone
+/// lacks the block's own `Certificate1`, which the next epoch's first block
+/// names, and no longer fetches it. A peer's epoch change brings it: every
+/// node that announced the certificate sends one as it decides the block.
+#[tokio::test]
+async fn epoch_change_brings_the_own_certificate1_to_a_node_decided_by_a_revote() {
+    let test_data = TestData::new_with_epoch_height(BOUNDARY + 1, EPOCH_HEIGHT).await;
+    let boundary = &test_data.views[BOUNDARY];
+    let probe =
+        ConsensusHarness::new_with_upgrade_lock(0, EPOCH_HEIGHT, test_timeout_epoch_lock()).await;
+    let leader = leader_index(&probe, view(14), epoch(2));
+    let mut harness = node_decided_by_a_revote_alone(leader, &test_data).await;
+    let (cert1_12, cert2_12) = revote_certs(&harness, &test_data, view(12));
+    let first_block = |harness: &ConsensusHarness| {
+        harness.outputs().iter().find_map(|o| match o {
+            ConsensusOutput::SendProposal(p) if p.data.view_number == view(14) => {
+                Some(p.data.clone())
+            },
+            _ => None,
+        })
+    };
+
+    // The first view of epoch 2 times out, and this node leads the next.
+    let tc = timeout_cert_of(&harness, epoch(2), view(13), Some(cert1_12));
+    harness.apply(timeout_cert_input(tc)).await;
+    assert!(
+        first_block(&harness).is_none(),
+        "setup: no first block without the certificate it names"
+    );
+
+    harness
+        .apply(ConsensusInput::EpochChange(EpochChangeMessage::validated(
+            boundary.cert1.clone(),
+            cert2_12.clone(),
+            boundary.proposal.data.clone(),
+        )))
+        .await;
+
+    assert_eq!(persisted_boundary_certs(&harness), [&boundary.cert1]);
+    let proposal = first_block(&harness).expect("the leader proposes the first block of epoch 2");
+    assert_eq!(proposal.justify_qc, boundary.cert1);
+    assert_eq!(proposal.next_epoch_justify_qc, Some(cert2_12));
+    assert!(crate::proposal::well_formed(&proposal, epoch_length(EPOCH_HEIGHT)).is_ok());
+}
+
+/// So does the first block of the next epoch, which names the certificate as
+/// its parent's, should no epoch change reach the node.
+#[tokio::test]
+async fn first_block_brings_the_own_certificate1_to_a_node_decided_by_a_revote() {
+    let test_data = TestData::new_with_epoch_height(BOUNDARY + 2, EPOCH_HEIGHT).await;
+    let boundary = &test_data.views[BOUNDARY];
+    let first = &test_data.views[BOUNDARY + 1];
+    let mut harness = node_decided_by_a_revote_alone(0, &test_data).await;
+    let (cert1_12, cert2_12) = revote_certs(&harness, &test_data, view(12));
+
+    // The first block of epoch 2 at view 14, after view 13 timed out.
+    let tc = timeout_cert_of(&harness, epoch(2), view(13), Some(cert1_12));
+    let mut proposal = first.proposal_message();
+    proposal.proposal.data.view_number = view(14);
+    proposal.proposal.data.next_epoch_justify_qc = Some(cert2_12);
+    proposal.proposal.data.view_change_evidence = Some(tc);
+    assert_eq!(proposal.proposal.data.justify_qc, boundary.cert1);
+    assert!(
+        crate::proposal::well_formed(&proposal.proposal.data, epoch_length(EPOCH_HEIGHT)).is_ok()
+    );
+    let node_key = BLSPubKey::generated_from_seed_indexed([0; 32], 0).0;
+    let mut share = first.vid_share_for(&node_key);
+    share.view_number = view(14);
+    let leader = leader_index(&harness, view(14), epoch(2));
+    let leader_key = BLSPubKey::generated_from_seed_indexed([0u8; 32], leader).0;
+    harness
+        .apply_pair((
+            ConsensusInput::Proposal(leader_key, proposal),
+            ConsensusInput::VidShare(share),
+        ))
+        .await;
+
+    assert_eq!(persisted_boundary_certs(&harness), [&boundary.cert1]);
+    assert_eq!(harness.consensus.current_epoch(), epoch(2));
+}
+
+/// A node that decided the boundary block by a re-vote's certificates at view
+/// 12, having missed every message that carries the block's own
+/// `Certificate1`.
+async fn node_decided_by_a_revote_alone(node_index: u64, test_data: &TestData) -> ConsensusHarness {
+    let mut harness =
+        node_before_the_boundary_certificate(node_index, test_data, test_timeout_epoch_lock())
+            .await;
+    let (cert1_12, cert2_12) = revote_certs(&harness, test_data, view(12));
+    harness
+        .apply(ConsensusInput::Certificate1(ValidCert::new(
+            cert1_12,
+            epoch(1),
+        )))
+        .await;
+    harness
+        .apply(ConsensusInput::Certificate2(ValidCert::new(
+            cert2_12,
+            epoch(1),
+        )))
+        .await;
+    assert!(
+        any(harness.outputs(), |o| decides_view(o, 10)),
+        "setup: the re-vote's certificates decide the block"
+    );
+    assert!(
+        harness.consensus.cert1_in(view(10), epoch(1)).is_none()
+            && persisted_boundary_certs(&harness).is_empty(),
+        "setup: without the block's own certificate"
+    );
+    assert!(
+        !harness.consensus.wants_cert1(view(10), epoch(1)),
+        "setup: which a hint no longer makes the node fetch"
+    );
+    harness
+}
+
+/// The boundary certificates the node asked storage to persist.
+fn persisted_boundary_certs(harness: &ConsensusHarness) -> Vec<&Certificate1<TestTypes>> {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|o| match o {
+            ConsensusOutput::PersistBoundaryQc(cert1) => Some(cert1),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A node lacking both the re-vote's block and its payload fetches both.
 #[tokio::test]
 async fn revote_fetches_the_block_and_then_its_payload() {
