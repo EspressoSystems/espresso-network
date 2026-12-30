@@ -16,8 +16,8 @@ use tagged_base64::{Tagged, TaggedBase64, Tb64Error};
 use crate::{
     signature_key::{BLSPrivKey, BLSSignature},
     slh_dsa::{
-        ConsensusParameterSet, ParameterSet, SlhDsaPrivKey, SlhDsaQc, SlhDsaQcDigest,
-        SlhDsaSignature,
+        CertificateError, ConsensusParameterSet, ParameterSet, SignaturesDigest, SlhDsaPrivKey,
+        SlhDsaQc, SlhDsaQcDigest, SlhDsaSignature, StrippedSignatures,
     },
     traits::signature_key::{PrivateSignatureKey, SchemeId},
     utils::bincode_opts,
@@ -100,6 +100,35 @@ impl ConsensusQc {
     /// Whether this is [`Self::SlhDsaDigest`], which holds no signatures.
     pub fn is_digest_form(&self) -> bool {
         matches!(self, Self::SlhDsaDigest(_))
+    }
+
+    /// Turns an SLH-DSA certificate into its digest form, and returns the signatures it had. Any
+    /// other certificate stays as it is.
+    pub fn strip_signatures(&mut self) -> Option<(SignaturesDigest, Vec<u8>)> {
+        let Self::SlhDsa(certificate) = self else {
+            return None;
+        };
+        let digest = certificate.digest().clone();
+        let signatures = certificate.joined_signatures();
+        let removed = (digest.signatures_digest(), signatures);
+        *self = Self::SlhDsaDigest(digest);
+        Some(removed)
+    }
+
+    /// Turns the digest form back into the certificate, if `signatures` has its signatures.
+    ///
+    /// # Errors
+    /// If the signatures under its digest are not the ones the certificate had.
+    pub fn restore_signatures(
+        &mut self,
+        signatures: &StrippedSignatures,
+    ) -> Result<(), CertificateError> {
+        if let Self::SlhDsaDigest(digest) = self
+            && let Some(signatures) = signatures.get(&digest.signatures_digest())
+        {
+            *self = Self::SlhDsa(digest.restore(signatures)?);
+        }
+        Ok(())
     }
 
     /// The bytes a certificate commitment covers.

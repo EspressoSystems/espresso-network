@@ -1430,7 +1430,7 @@ mod test {
         node_types::TEST_VERSIONS,
         state_types::{TestInstanceState, TestValidatedState},
     };
-    use hotshot_types::simple_certificate::Certificate2;
+    use hotshot_types::{simple_certificate::Certificate2, traits::signature_key::SchemeId};
     use jf_merkle_tree_compat::{
         MerkleTreeScheme, ToTraversalPath, UniversalMerkleTreeScheme, prelude::UniversalMerkleTree,
     };
@@ -1438,7 +1438,7 @@ mod test {
 
     use super::{testing::TmpDb, *};
     use crate::{
-        availability::{BlockQueryData, LeafQueryData},
+        availability::{BlockQueryData, LeafId, LeafQueryData},
         data_source::storage::{
             MerklizedStateStorage, UpdateAvailabilityStorage, pruning::PrunedHeightStorage,
         },
@@ -2089,6 +2089,38 @@ mod test {
 
         assert_eq!(count_rows(&storage, "leaf2").await, 0);
         assert_eq!(count_rows(&storage, "cert2").await, 0);
+    }
+
+    /// A pruner run deletes the signatures of the leaves and cert2s it prunes, and keeps the ones
+    /// above.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_certificate_signatures_pruning() {
+        let db = TmpDb::init().await;
+        let mut storage = SqlStorage::connect(db.config(), StorageConnectionType::Query)
+            .await
+            .unwrap();
+        storage.set_pruning_config(Default::default());
+        let mut chain = MockChain::signed(NUM_NODES, EPOCH_HEIGHT, SchemeId::SlhDsa).await;
+        chain.push_empty(4).await;
+        let mut tx = storage.write().await.unwrap();
+        tx.insert_leaf_range(chain.blocks().iter().map(|block| &block.leaf))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        insert_cert2s(&storage, &chain, 1..=4).await;
+        // Two rows for each leaf from height 2 on, and one for each cert2.
+        assert_eq!(count_rows(&storage, "certificate_signatures").await, 10);
+
+        let cfg = PrunerCfg::default();
+        let mut pruner = Some(data_pruner(&cfg, 4));
+        assert_eq!(storage.prune(&mut pruner).await.unwrap(), Some(3));
+        assert_eq!(count_rows(&storage, "certificate_signatures").await, 3);
+
+        let mut tx = storage.read().await.unwrap();
+        let leaf = tx.get_leaf(LeafId::<MockTypes>::Number(4)).await.unwrap();
+        assert_eq!(leaf.leaf(), chain.blocks()[4].leaf.leaf());
+        let cert2 = tx.load_cert2(4).await.unwrap();
+        assert_eq!(cert2, Some(cert2_at(&chain, 4)));
     }
 
     /// A batch deletes the backlog of cert2s that older versions left below the pruned height,

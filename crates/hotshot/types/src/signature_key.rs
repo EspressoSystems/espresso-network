@@ -24,6 +24,7 @@ use crate::{
     consensus_signature::{ConsensusPrivKey, ConsensusQc, ConsensusSignature},
     light_client::{CircuitField, LightClientState, StakeTableState},
     qc::{BitVectorQc, QcParams},
+    slh_dsa::{CertificateError, SignaturesDigest, StrippedSignatures},
     stake_table::StakeTableEntry,
     traits::{
         qc::QuorumCertificateScheme,
@@ -218,6 +219,17 @@ impl SignatureKey for BLSPubKey {
 
     fn is_digest_form(qc: &Self::QcType) -> bool {
         qc.is_digest_form()
+    }
+
+    fn strip_signatures(qc: &mut Self::QcType) -> Option<(SignaturesDigest, Vec<u8>)> {
+        qc.strip_signatures()
+    }
+
+    fn restore_signatures(
+        qc: &mut Self::QcType,
+        signatures: &StrippedSignatures,
+    ) -> Result<(), CertificateError> {
+        qc.restore_signatures(signatures)
     }
 
     fn assemble(

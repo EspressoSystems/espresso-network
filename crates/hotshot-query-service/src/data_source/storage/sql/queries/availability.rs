@@ -58,7 +58,7 @@ where
             .fetch_one(self.as_mut())
             .await?;
         let leaf = LeafQueryData::from_row(&row)?;
-        Ok(leaf)
+        self.restore_leaf_signatures(leaf).await
     }
 
     async fn get_block(&mut self, id: BlockId<Types>) -> QueryResult<BlockQueryData<Types>> {
@@ -166,13 +166,20 @@ where
         let mut query = QueryBuilder::default();
         let where_clause = query.bounds_to_where_clause(range, "height")?;
         let sql = format!("SELECT {LEAF_COLUMNS} FROM leaf2 {where_clause} ORDER BY height ASC");
-        Ok(query
+        let rows: Vec<_> = query
             .query(&sql)
             .fetch(self.as_mut())
             .map(|res| LeafQueryData::from_row(&res?))
-            .map_err(QueryError::from)
             .collect()
-            .await)
+            .await;
+        let mut leaves = Vec::with_capacity(rows.len());
+        for row in rows {
+            leaves.push(match row {
+                Ok(leaf) => self.restore_leaf_signatures(leaf).await,
+                Err(err) => Err(err.into()),
+            });
+        }
+        Ok(leaves)
     }
 
     async fn get_block_range<R>(
@@ -322,13 +329,17 @@ where
         let mut query = QueryBuilder::default();
         let where_clause = query.ranges_to_where_clause(ranges, "height")?;
         let sql = format!("SELECT {LEAF_COLUMNS} FROM leaf2 {where_clause} ORDER BY height ASC");
-        query
+        let rows: Vec<_> = query
             .query(&sql)
             .fetch(self.as_mut())
             .map(|res| LeafQueryData::from_row(&res?))
-            .map_err(QueryError::from)
             .try_collect()
-            .await
+            .await?;
+        let mut leaves = Vec::with_capacity(rows.len());
+        for leaf in rows {
+            leaves.push(self.restore_leaf_signatures(leaf).await?);
+        }
+        Ok(leaves)
     }
 
     async fn get_block_ranges(
@@ -439,7 +450,7 @@ where
             return Ok(None);
         };
         let cert2 = serde_json::from_value(json).decode_error("malformed cert2")?;
-        Ok(cert2)
+        self.restore_cert2_signatures(height, cert2).await
     }
 }
 
