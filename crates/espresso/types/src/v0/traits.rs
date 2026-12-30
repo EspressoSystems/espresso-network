@@ -1053,7 +1053,8 @@ pub trait SequencerPersistence:
         proposal: &Proposal<SeqTypes, QuorumProposalWrapper<SeqTypes>>,
     ) -> anyhow::Result<()>;
 
-    /// Persist cert2 for the given view.
+    /// Persist the cert2 of the leaf at `view`, which need not be decided yet.
+    /// [`process_decided_events`](Self::process_decided_events) delivers it with that leaf.
     async fn append_cert2(
         &self,
         _view: ViewNumber,
@@ -1255,6 +1256,14 @@ impl<P: SequencerPersistence> NewProtocolStorage<SeqTypes> for Arc<P> {
 
     async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<SeqTypes>>> {
         (**self).load_boundary_qc2().await
+    }
+
+    async fn append_boundary_cert2(
+        &self,
+        leaf_view: ViewNumber,
+        cert2: Certificate2<SeqTypes>,
+    ) -> anyhow::Result<()> {
+        (**self).append_cert2(leaf_view, cert2).await
     }
 }
 

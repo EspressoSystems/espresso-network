@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 use crate::{
     coordinator::metrics::{Measurement, finish_measurement},
     helpers::proposal_commitment,
-    message::{Certificate1, Proposal},
+    message::{Certificate1, Certificate2, Proposal},
 };
 
 const RETRY_DELAY: Duration = Duration::from_millis(300);
@@ -56,6 +56,14 @@ pub trait NewProtocolStorage<T: NodeType>: StorageTrait<T> {
 
     /// Load the persisted boundary certificate, if any.
     async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>>;
+
+    /// Persist the `Certificate2` of the last block of an epoch, under the
+    /// view of the block's leaf, where a decide of that leaf looks for it.
+    async fn append_boundary_cert2(
+        &self,
+        leaf_view: ViewNumber,
+        cert2: Certificate2<T>,
+    ) -> anyhow::Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -337,6 +345,11 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
     ///
     /// The leader's signature is stored with it: after a restart this node
     /// answers fetches from the stored copy, and the fetching peer checks it.
+    ///
+    /// The stored form has no field for `next_epoch_justify_qc`, the only
+    /// proof of the epoch before, so that is stored on its own. It goes first:
+    /// a node restarted with this proposal then also has the certificate for
+    /// the block before, should it decide that one as an ancestor.
     pub fn append_proposal(&mut self, proposal: SignedProposal<T, Proposal<T>>) {
         let view = proposal.data.view_number;
         let commitment = proposal_commitment(&proposal.data);
@@ -345,7 +358,18 @@ impl<T: NodeType, S: NewProtocolStorage<T>> Storage<T, S> {
             .metrics
             .as_ref()
             .map(|m| Measurement::start(m.append_proposal.clone()));
+        let parent_view = proposal.data.justify_qc.view_number();
+        let parent_cert2 = proposal.data.next_epoch_justify_qc.clone();
         let handle = self.tasks.spawn(async move {
+            if let Some(cert2) = parent_cert2 {
+                while let Err(err) = storage
+                    .append_boundary_cert2(parent_view, cert2.clone())
+                    .await
+                {
+                    warn!(%err, view = %parent_view, "failed to append boundary cert2, retrying");
+                    sleep(RETRY_DELAY).await;
+                }
+            }
             let signed = SignedProposal {
                 data: QuorumProposalWrapper::from(proposal.data),
                 signature: proposal.signature,
@@ -441,5 +465,14 @@ impl<T: NodeType> NewProtocolStorage<T> for TestStorage<T> {
 
     async fn load_boundary_qc2(&self) -> anyhow::Result<Option<Certificate1<T>>> {
         Ok(self.boundary_qc_cloned().await)
+    }
+
+    async fn append_boundary_cert2(
+        &self,
+        leaf_view: ViewNumber,
+        cert2: Certificate2<T>,
+    ) -> anyhow::Result<()> {
+        self.insert_cert2(leaf_view, cert2).await;
+        Ok(())
     }
 }

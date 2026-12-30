@@ -3555,9 +3555,13 @@ impl<T: NodeType> Consensus<T> {
             .as_ref()
             .or_else(|| self.cert2_over(block.view_number, child.justify_qc.data.leaf_commit));
         if cert2.is_none() {
-            // The stored form of a proposal lacks `next_epoch_justify_qc`, so
-            // a node restarted between the two blocks may hold no copy.
-            warn!(view = %block.view_number, "no cert2 held for the last block of an epoch");
+            // A proposal restored from storage lacks `next_epoch_justify_qc`.
+            // Storage keeps the certificate under the view of `block` and adds
+            // it when it delivers the leaf (see `Storage::append_proposal`).
+            warn!(
+                view = %block.view_number,
+                "no cert2 in memory for the last block of an epoch, relying on the stored one"
+            );
         }
         cert2
     }
