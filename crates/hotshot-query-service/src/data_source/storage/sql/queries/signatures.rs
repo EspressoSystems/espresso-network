@@ -83,9 +83,9 @@ impl<Mode: TransactionMode> Transaction<Mode> {
     /// `leaf`, as read from its row, with the signatures this node still has.
     ///
     /// [`get_leaf`](AvailabilityStorage::get_leaf) returns a leaf like this, and the range reads
-    /// return it as it is in its row. The QC stays in digest form, as its signatures are never
-    /// stored. If signatures are damaged, the whole leaf stays in digest form, as most readers need
-    /// only its hash.
+    /// return it in digest form. The QC stays in digest form, as its signatures are never stored.
+    /// If signatures are damaged, the whole leaf stays in digest form, as most readers need only
+    /// its hash.
     pub async fn restore_leaf_signatures<Types: NodeType>(
         &mut self,
         leaf: LeafQueryData<Types>,
@@ -249,6 +249,33 @@ mod test {
             let restored = tx.restore_leaf_signatures(leaf).await.unwrap();
             assert_eq!(restored, as_read(&block.leaf));
         }
+    }
+
+    /// A range read returns the digest form even of a row that holds whole certificates.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_leaf_ranges_of_whole_rows_are_in_digest_form() {
+        let db = TmpDb::init().await;
+        let (storage, chain) = storage_with_chain(&db, SchemeId::SlhDsa).await;
+        let mut tx = storage.write().await.unwrap();
+        for block in chain.blocks() {
+            query("UPDATE leaf2 SET leaf = $1, qc = $2 WHERE height = $3")
+                .bind(serde_json::to_value(block.leaf.leaf()).unwrap())
+                .bind(serde_json::to_value(block.leaf.qc()).unwrap())
+                .bind(block.height() as i64)
+                .execute(tx.as_mut())
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut tx = storage.read().await.unwrap();
+        let expected = chain
+            .blocks()
+            .iter()
+            .map(|block| block.leaf.clone().into_digest_form())
+            .collect::<Vec<_>>();
+        assert_eq!(leaf_range(&mut tx).await, expected);
+        assert_eq!(leaf_ranges(&mut tx).await, expected);
     }
 
     /// The rows hold the digest form, and the signatures are in the table once per row that has

@@ -169,7 +169,7 @@ where
         Ok(query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
             .map_err(QueryError::from)
             .collect()
             .await)
@@ -325,7 +325,7 @@ where
         query
             .query(&sql)
             .fetch(self.as_mut())
-            .map(|res| LeafQueryData::from_row(&res?))
+            .map(|res| LeafQueryData::from_row(&res?).map(LeafQueryData::into_digest_form))
             .map_err(QueryError::from)
             .try_collect()
             .await
