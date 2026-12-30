@@ -900,9 +900,14 @@ where
             .await?;
 
         // Save the new decided leaf.
+        //
+        // The caller deletes its own copy of the leaf and the cert2 once this returns `Ok`, and no
+        // peer is certain to have the cert2. So, unlike for the rest of the block, a failure to
+        // store them is an error.
         self.fetcher
-            .store(&(info.leaf.clone(), info.cert2.clone()))
-            .await;
+            .try_store(&(info.leaf.clone(), info.cert2.clone()))
+            .await
+            .context("storing leaf and cert2")?;
 
         // Trigger a fetch of the parent leaf, if we don't already have it.
         leaf::trigger_fetch_for_parent(&self.fetcher, &info.leaf);
@@ -2131,32 +2136,39 @@ where
         obj.notify(&self.notifiers).await;
     }
 
+    /// Store an object that was fetched.
+    ///
+    /// It is unfortunate if this fails, but the caller can still proceed by notifying with the
+    /// object, keeping it in memory. So the error is only logged.
     async fn store<T>(&self, obj: &T)
     where
         T: Storable<Types>,
     {
-        let try_store = || async {
+        if self.try_store(obj).await.is_err() {
+            tracing::warn!(obj = obj.debug_name(), "giving up on storing object");
+        }
+    }
+
+    /// Store an object, retrying a few times. The error is that of the last try.
+    async fn try_store<T>(&self, obj: &T) -> anyhow::Result<()>
+    where
+        T: Storable<Types>,
+    {
+        let try_once = || async {
             let mut tx = self.storage.write().await?;
             obj.clone().store(&mut tx, self.leaf_only).await?;
             tx.commit().await
         };
 
-        // Store the object in local storage, so we can avoid fetching it in the future.
         let mut backoff = self.backoff.build();
         loop {
-            let Err(err) = try_store().await else {
-                break;
+            let Err(err) = try_once().await else {
+                return Ok(());
             };
-            // It is unfortunate if this fails, but we can still proceed by notifying with the
-            // object that we fetched, keeping it in memory. Log the error, retry a few times, and
-            // eventually move on.
-            tracing::warn!(
-                obj = obj.debug_name(),
-                "failed to store fetched object: {err:#}"
-            );
+            tracing::warn!(obj = obj.debug_name(), "failed to store object: {err:#}");
 
             let Some(delay) = backoff.next() else {
-                break;
+                return Err(err);
             };
             tracing::info!(?delay, "retrying failed operation");
             sleep(delay).await;
