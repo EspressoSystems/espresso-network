@@ -11,5 +11,8 @@ limits that were counts are now also bounded in bytes:
   `LIGHT_CLIENT_DB_NUM_LEAVES` is reached. Raise it if you raised the number of leaves.
 
 `ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT` (default 500, a count) is new. It sets the largest leaf range and the
-longest light client leaf proof that a query node serves. Nodes that catch up ask their peers for up to 500 leaves at
-once, so lower it only on a node that no other node lists as a peer.
+longest light client leaf proof that a query node serves. Keep the default on any node that other nodes list as a peer
+or that light clients use: they ask for up to 500 leaves at once and do not read the limit that the node advertises. A
+lower limit fails those requests, and a node that has no other peer to ask can get stuck repeating them. A leaf range
+does not need a lower limit because of post-quantum certificates: it holds them in digest form, under 2 MB for 500
+leaves.

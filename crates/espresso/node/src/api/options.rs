@@ -384,9 +384,10 @@ pub struct Query {
     /// Most small objects, such as leaves, to serve for one range request, and most leaves to put
     /// in one light client leaf proof (default 500).
     ///
-    /// Certificates with post-quantum signatures make a leaf about 3 MB, so 500 of them are a
-    /// 1.5 GB response. But nodes that catch up ask their peers for up to 500 leaves at once, and
-    /// get an error from a peer with a lower limit.
+    /// Leaf ranges hold certificates in digest form, so 500 leaves stay under 2 MB also with
+    /// post-quantum signatures, and there is rarely a reason to lower this. Nodes that catch up and
+    /// light clients ask for up to 500 leaves at once whatever `/limits` advertises. A lower limit
+    /// fails those requests, and a node that has no other peer to ask can get stuck repeating them.
     #[clap(long, env = "ESPRESSO_NODE_API_SMALL_OBJECT_RANGE_LIMIT")]
     pub small_object_range_limit: Option<NonZeroUsize>,
 
